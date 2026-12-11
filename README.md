@@ -17,13 +17,11 @@ A lexer, parser, and **three execution tiers**:
 - an opt-in **bytecode VM** — functions compile whole (or not at all — no deoptimization) to
   a stack machine with slot-homed locals, per-site inline caches for property and free-name
   access backed by object shapes (hidden classes), and dense-array element fast paths;
-- a **native template JIT** — bytecode lowers to real ARM64 machine code on macOS, Linux,
-  and Windows, with a correctness-first x86-64 backend on Intel macOS, Linux, and Windows:
-  per-op templates with the interpreter as the shared slow path, inline-cache reads baked
-  into the instruction stream, fused compare-and-branch, exact-`ToInt32` bitops, and numeric
-  *register chains* that keep runs of arithmetic entirely in FP registers. The full set of
-  inline fast paths currently lives in the ARM64 backend; x86-64 starts with native control
-  flow and checked per-op helpers. Other architectures degrade to the bytecode VM.
+- a **native template JIT** for ARM64 and x86-64 on macOS, Linux, and Windows.
+  Both backends use guarded inline caches and native arithmetic, with checked
+  runtime helpers for other cases. On x86-64, eligible calls enter compiled
+  code directly using pooled frames. Numeric loops can keep locals and stable
+  object fields in registers. Other architectures use the bytecode VM.
 
 Tier selection: `--tier=interp|bytecode|jit` (**jit is the default**; where the JIT is
 unavailable it degrades to the bytecode VM). Functions tier up after a call-count threshold —
@@ -182,6 +180,13 @@ cargo build --release -p lumen --bin lumen
 ./target/release/lumen file.js [more.js ...]
 ```
 
+For the standalone engine on Linux x86-64, `bash scripts/build-profiled-engine.sh`
+builds `target/profiled-engine/lumen` using compiler profile-guided optimization.
+It requires Node and LLVM tools matching rustc. Set `LLVM_PROFDATA` to the path
+of `llvm-profdata` when using a toolchain outside rustup. Training uses the
+local engine benchmarks, including the focused JIT scripts. Use the external
+eight-workload suite below for an independent measurement.
+
 For the opt-in profiled Linux x86-64 CLI, install Node and the Rust toolchain's
 LLVM tools, then build into a new output directory:
 
@@ -228,6 +233,35 @@ cargo run --release -p lumen-difftest -- --count 2000
 ```
 
 ## Benchmarks
+
+To compare warmed numeric loops, calls and field updates with V8, run the same
+scripts in the release shell and Node. Check that the checksums match. The
+tier-up benchmark separately times 400 functions crossing Lumen's default
+call threshold. Run it without tier overrides.
+
+```sh
+cargo build --release -p lumen --bin lumen
+for engine in target/release/lumen node; do
+    "$engine" crates/lumen/benches/numeric_loops.js
+    "$engine" crates/lumen/benches/jit_hot_paths.js
+    "$engine" crates/lumen/benches/jit_names_calls.js
+    "$engine" crates/lumen/benches/jit_regions.js
+done
+target/release/lumen crates/lumen/benches/jit_tier_up.js
+```
+
+For the [js-engine-benchmark](https://github.com/ahaoboy/js-engine-benchmark)
+comparison, run `node scripts/bench-js-engine.mjs target/release/lumen node`.
+This downloads the eight workloads and driver at a pinned revision and runs
+the same combined script on each engine with a 15-minute timeout. To use a
+local checkout instead, set `JS_ENGINE_BENCHMARK_DIR` to its root. Compare
+scores on the same machine. The public Ubuntu leaderboard uses its own hardware.
+
+On x86-64, functions with 128–8,192 bytecode operations that cross the call
+threshold can run in the bytecode VM while a worker emits machine code. The
+JavaScript thread installs the result on a later call. Functions compiled on
+their first call because they contain loops stay synchronous, as does
+`--tier-threshold=0`.
 
 For warm Map/Set build and lookup scaling at 100, 1,000, and 10,000 keys, run
 `cargo bench -p lumen --bench collections`. Functions are defined once and reused

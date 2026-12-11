@@ -1,0 +1,263 @@
+//! The worker only lowers owned bytecode and scalar metadata to bytes. Cache and
+//! probe addresses are opaque immediates, never dereferenced off the JS thread.
+//! The receiving Chunk owns the caches and pins the probes until installation.
+//! Dropping a Chunk cancels publication, even if its job is already in flight.
+use super::{emit_code, install, Chunk, Image, JitCode, Op, PropProbes};
+use crate::{bytecode::IcState, interpreter::InterpLayout, value::JitLayout};
+use std::{
+    rc::Rc,
+    sync::{mpsc, OnceLock},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Guard {
+    pub expected: usize,
+    pub env: usize,
+    pub argc: u16,
+    pub check_this: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Site {
+    pub cache: usize,
+    pub preferred: Option<IcState>,
+    pub guard: Option<Guard>,
+    pub array: bool,
+    pub string: bool,
+}
+
+impl Site {
+    fn read(chunk: &Chunk, pc: usize) -> Self {
+        let mut site = Self::default();
+        match chunk.jit_ops()[pc] {
+            Op::InstanceOf(c) | Op::UpdateProp(_, c, _) => site.cache = chunk.jit_cache_ptr(c),
+            Op::Const(k) if chunk.jit_const_is_str(k) => {
+                site.cache = chunk.jit_const_ptr(k) as usize
+            }
+            Op::LoadName(_, c) | Op::LoadNameForCall(_, c) => {
+                site.cache = chunk.jit_name_cache_ptr(c);
+            }
+            Op::GetProp(_, c)
+            | Op::GetMethod(_, c)
+            | Op::GetPropThis(_, c)
+            | Op::GetPropLocal(_, _, c) => {
+                site.cache = chunk.jit_cache_ptr(c);
+                site.preferred = chunk.jit_cache_preferred(c);
+                if let Op::GetMethod(n, _) = chunk.jit_ops()[pc] {
+                    let name = chunk.jit_name(n);
+                    site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                    site.string = site.array && name != "length" && name != "description";
+                }
+            }
+            Op::SetPropThisDrop(_, c) | Op::SetPropLocalDrop(_, _, c) => {
+                site.cache = chunk.jit_cache_ptr(c)
+            }
+            Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
+                site.cache = chunk.jit_call_cache_ptr(c);
+            }
+            Op::InlineGuard(t, _) if !chunk.inline_closure_target(t) => {
+                let target = chunk.jit_inline_target(t);
+                site.guard = Some(Guard {
+                    expected: target.expected,
+                    env: target.expected_env,
+                    argc: target.argc,
+                    check_this: target.check_this,
+                });
+            }
+            _ => {}
+        }
+        site
+    }
+}
+
+pub(super) enum Source<'a> {
+    Live(&'a Chunk),
+    Owned(Snapshot),
+}
+
+pub(super) struct Snapshot {
+    ops: Vec<Op>,
+    sites: Vec<Site>,
+    constants: Vec<Option<(u64, u64)>>,
+}
+
+impl Source<'_> {
+    pub(super) fn jit_ops(&self) -> &[Op] {
+        match self {
+            Self::Live(c) => c.jit_ops(),
+            Self::Owned(s) => &s.ops,
+        }
+    }
+    pub(super) fn site(&self, pc: usize) -> Site {
+        match self {
+            Self::Live(c) => Site::read(c, pc),
+            Self::Owned(s) => s.sites[pc],
+        }
+    }
+    pub(super) fn constant(&self, k: u32) -> Option<(u64, u64)> {
+        match self {
+            Self::Live(c) => c.jit_const_copyable(k).then(|| c.jit_const_bits(k)),
+            Self::Owned(s) => s.constants[k as usize],
+        }
+    }
+    pub(super) fn jit_const_num(&self, k: u32) -> Option<u64> {
+        match self.constant(k) {
+            Some((4, bits)) => Some(bits),
+            _ => None,
+        }
+    }
+}
+
+struct Job {
+    source: Snapshot,
+    layout: JitLayout,
+    ilayout: InterpLayout,
+    entries: Option<[usize; 5]>,
+    reply: mpsc::Sender<Image>,
+}
+
+fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(8);
+            std::thread::Builder::new()
+                .name("lumen-jit".into())
+                .spawn(move || {
+                    for job in rx {
+                        let image = emit_code(
+                            &Source::Owned(job.source),
+                            &job.layout,
+                            &job.ilayout,
+                            job.entries,
+                        );
+                        let _ = job.reply.send(image);
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+pub(crate) struct Pending {
+    reply: mpsc::Receiver<Image>,
+    probes: Option<Rc<PropProbes>>,
+    max_stack: usize,
+}
+
+/// None means keep executing bytecode. A disconnected or full queue falls
+/// back to synchronous compilation, never a blocking wait on the worker.
+pub(crate) fn poll_or_start(
+    chunk: &Chunk,
+    layout: &JitLayout,
+    ilayout: &InterpLayout,
+) -> Option<Option<JitCode>> {
+    let mut pending = chunk.pending_jit.borrow_mut();
+    if let Some(job) = pending.as_ref() {
+        match job.reply.try_recv() {
+            Ok(image) => {
+                let job = pending.take().unwrap();
+                return Some(install(image, job.max_stack, job.probes));
+            }
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                pending.take();
+                return Some(super::compile(chunk, layout, ilayout));
+            }
+        }
+    }
+    let Some(queue) = worker() else {
+        return Some(super::compile(chunk, layout, ilayout));
+    };
+    let Some((max_stack, probes)) = super::prepare(chunk, layout) else {
+        return Some(None);
+    };
+    let ops = chunk.jit_ops();
+    let live = Source::Live(chunk);
+    let mut constants = Vec::new();
+    for &op in ops {
+        if let Op::Const(k) = op {
+            if k as usize >= constants.len() {
+                constants.resize(k as usize + 1, None);
+            }
+            constants[k as usize] = live.constant(k);
+        }
+    }
+    let source = Snapshot {
+        ops: ops.to_vec(),
+        sites: (0..ops.len()).map(|pc| live.site(pc)).collect(),
+        constants,
+    };
+    let (tx, rx) = mpsc::channel();
+    let entries = probes.as_deref().map(PropProbes::addresses);
+    let job = Job {
+        source,
+        layout: *layout,
+        ilayout: *ilayout,
+        entries,
+        reply: tx,
+    };
+    if queue.try_send(job).is_err() {
+        return Some(install(
+            emit_code(&live, layout, ilayout, entries),
+            max_stack,
+            probes,
+        ));
+    }
+    *pending = Some(Box::new(Pending {
+        reply: rx,
+        probes,
+        max_stack,
+    }));
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        bytecode::Tier,
+        value::{Callable, Value},
+        Completion, Engine,
+    };
+
+    #[test]
+    fn publishes_on_owner_thread_and_keeps_live_cache_addresses() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(1);
+        let body = "o.x+=1;".repeat(50);
+        let source = format!("function hot(o){{{body} return Math.sqrt(o.x);}} hot({{x:14}})");
+        let check = |engine: &mut Engine, source: &str| {
+            assert!(matches!(engine.eval(source,false).unwrap(),Completion::Value(v) if v=="8"));
+        };
+        check(&mut engine, &source);
+        check(&mut engine, "hot({x:14})");
+        let env = engine.interp.global_env.clone();
+        let Ok(Value::Obj(obj)) = engine.interp.get_var("hot", &env) else {
+            panic!()
+        };
+        let func = {
+            let object = obj.borrow();
+            let Callable::User(user) = &object.call else {
+                panic!()
+            };
+            user.func.clone()
+        };
+        let chunk = func.code.get().unwrap().as_ref().unwrap();
+        assert!((128..=8192).contains(&chunk.jit_ops().len()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while chunk.jit.get().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no compilation result"
+            );
+            check(&mut engine, "hot({x:14})");
+            std::thread::yield_now();
+        }
+        assert!(chunk.jit.get().unwrap().is_some());
+        assert!(chunk.pending_jit.borrow().is_none());
+        check(&mut engine, "hot({other:1,x:14})");
+        check(&mut engine, "hot({x:14})");
+    }
+}

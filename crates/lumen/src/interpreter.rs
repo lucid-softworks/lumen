@@ -5329,10 +5329,14 @@ impl Interp {
                     let l = interp_layout(self);
                     self.interp_layout.set(l);
                 }
-                let _ = chunk.jit.set(
-                    crate::jit::compile(chunk, &layout, &self.interp_layout.get())
-                        .map(std::rc::Rc::new),
-                );
+                if let Some(code) = crate::jit::compile_hot(
+                    chunk,
+                    &layout,
+                    &self.interp_layout.get(),
+                    self.tier_threshold != 0 && func.calls.get() > self.tier_threshold,
+                ) {
+                    let _ = chunk.jit.set(code.map(Rc::new));
+                }
             }
             if let Some(Some(code)) = chunk.jit.get() {
                 jit_code = Some(code.clone());

@@ -1,0 +1,247 @@
+//! A second, internal entry for small arithmetic functions. Arguments stay in
+//! the caller's operand stack. Only expressions with no calls, writes, coercions
+//! or observable frame inspection can finish here. A failed guard leaves r8
+//! (the matched CallIc), r10 (helper argument) and all owners untouched.
+use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
+use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
+use std::mem::offset_of;
+
+pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
+    let normal = a.label();
+    a.bytes(&[0x41, 0xf6, 0x80]);
+    a.bytes(&(offset_of!(CallIc, direct) as i32).to_le_bytes());
+    a.bytes(&[crate::bytecode::CALL_IC_NUMERIC]);
+    a.jcc(0x84, normal);
+    // The live, identity-checked callee owns this code through its Chunk.
+    a.bytes(&[0x49, 0x8b, 0x80]);
+    a.bytes(&(offset_of!(CallIc, code) as i32).to_le_bytes());
+    a.bytes(&[0xb9]);
+    a.bytes(&(u32::from(argc) * 2 + u32::from(method)).to_le_bytes());
+    a.bytes(&[0xff, 0x90]);
+    a.bytes(&(offset_of!(JitCode, numeric_entry) as i32).to_le_bytes());
+    a.bytes(&[0x85, 0xc0]);
+    a.jcc(0x85, done);
+    a.bind(normal);
+}
+
+pub(super) fn emit(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    ilayout: &InterpLayout,
+) -> Option<usize> {
+    // The background queue handles bodies larger than the leaf budget.
+    let Source::Live(chunk) = source else {
+        return None;
+    };
+    let (argc, _) = chunk.jit_frame();
+    let ops = chunk.jit_ops();
+    if ops.len() > 20
+        || argc > 4
+        || !ilayout.valid
+        || !chunk.jit_no_activation()
+        || !chunk.jit_var_force_resets().is_empty()
+    {
+        return None;
+    }
+    let [body @ .., Op::Return, Op::ReturnUndef] = ops else {
+        return None;
+    };
+    let offsets = prop_probe_offsets(layout)?;
+    let strong = offsets[10];
+    let depth_off = i32::try_from(ilayout.depth).ok()?;
+    let tick = i32::try_from(ilayout.gc_tick).ok()?;
+    let mut depth = 0u8;
+    let mut reads_this = false;
+    for &op in body {
+        match op {
+            Op::LoadLocal(s) if (s as usize) < argc => depth += 1,
+            Op::Const(k) if chunk.jit_const_num(k).is_some() => depth += 1,
+            Op::GetPropThis(..) => {
+                reads_this = true;
+                depth += 1;
+            }
+            Op::Add | Op::Sub | Op::Mul | Op::Div if depth >= 2 => depth -= 1,
+            _ => return None,
+        }
+        if depth > 6 {
+            return None;
+        }
+    }
+    if depth != 1 {
+        return None;
+    }
+    let start = a.code.len();
+    let miss = a.label();
+    let callee = -16 * (argc as i32 + 1);
+    let receiver = callee - 16;
+    a.bytes(&[0x89, 0xc8, 0xd1, 0xe8, 0x83, 0xf8, argc as u8]); // eax=ecx>>1
+    a.jcc(0x85, miss);
+    if reads_this {
+        a.bytes(&[0xf6, 0xc1, 1]);
+        a.jcc(0x84, miss);
+        a.cmp_byte_r13(receiver, 8);
+        a.jcc(0x85, miss);
+    }
+    // Check even unused parameters: the commit discards them without drops.
+    for i in 0..argc {
+        a.cmp_byte_r13(callee + 16 * (i as i32 + 1), 4);
+        a.jcc(0x85, miss);
+    }
+    depth = 0;
+    for &op in body {
+        match op {
+            Op::LoadLocal(s) => {
+                a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x85 | depth << 3]);
+                a.bytes(&(callee + 24 + 16 * i32::from(s)).to_le_bytes());
+                depth += 1;
+            }
+            Op::Const(k) => {
+                super::numeric_loop::constant(a, depth, chunk.jit_const_num(k).unwrap());
+                depth += 1;
+            }
+            Op::GetPropThis(_, cache) => {
+                field(
+                    a,
+                    layout,
+                    offsets,
+                    chunk.jit_cache_ptr(cache),
+                    Some(receiver),
+                    depth,
+                    miss,
+                );
+                depth += 1;
+            }
+            _ => {
+                depth -= 1;
+                let opcode = match op {
+                    Op::Add => 0x58,
+                    Op::Sub => 0x5c,
+                    Op::Mul => 0x59,
+                    _ => 0x5e,
+                };
+                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
+            }
+        }
+    }
+    // Keep the normal call's depth limit and GC polling cadence. The helper
+    // owns the polling call, including any collection or exception it raises.
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11=interp
+    a.bytes(&[0x41, 0x81, 0xbb]);
+    a.bytes(&depth_off.to_le_bytes());
+    a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
+    a.jcc(0x83, miss);
+    a.bytes(&[0x41, 0x8b, 0x83]);
+    a.bytes(&tick.to_le_bytes());
+    a.bytes(&[0xff, 0xc0, 0xa9]);
+    a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
+    a.jcc(0x84, miss);
+    a.bytes(&[0x49, 0x8b, 0x95]);
+    a.bytes(&(callee + 8).to_le_bytes()); // rdx=callee RcBox
+    a.bytes(&[0x48, 0x83, 0xba]);
+    a.bytes(&strong.to_le_bytes());
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    let plain = a.label();
+    let pop_this = a.label();
+    a.bytes(&[0xf6, 0xc1, 1]);
+    a.jcc(0x84, plain);
+    a.cmp_byte_r13(receiver, 0);
+    a.jcc(0x84, pop_this);
+    a.cmp_byte_r13(receiver, 8);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x8d]);
+    a.bytes(&(receiver + 8).to_le_bytes());
+    a.bytes(&[0x48, 0x39, 0xd1]);
+    a.jcc(0x84, miss); // avoid decrementing the same owner twice
+    a.bytes(&[0x48, 0x83, 0xb9]);
+    a.bytes(&strong.to_le_bytes());
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    a.bytes(&[0x48, 0xff, 0x89]);
+    a.bytes(&strong.to_le_bytes());
+    a.bind(pop_this);
+    a.add_sp(-16);
+    a.bind(plain);
+    a.bytes(&[0x41, 0x89, 0x83]);
+    a.bytes(&tick.to_le_bytes());
+    a.bytes(&[0x48, 0xff, 0x8a]);
+    a.bytes(&strong.to_le_bytes());
+    a.add_sp(-16 * (argc as i8));
+    a.bytes(&[
+        0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0, 0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8,
+    ]);
+    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(miss);
+    a.bytes(&[0x31, 0xc0, 0xc3]);
+    Some(start)
+}
+
+// First-way own numeric field only. A cold or polymorphic miss lets the
+// ordinary callee populate its cache. No accessor can run inside this entry.
+pub(super) fn field(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    receiver: Option<i32>,
+    dst: u8,
+    miss: usize,
+) {
+    own_entry(a, layout, offsets, cache, receiver, miss);
+    a.bytes(&[0xf2, 0x0f, 0x10, 0x80 | dst << 3]);
+    a.bytes(&offsets[9].to_le_bytes());
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | dst << 3 | dst]);
+    a.jcc(0x8a, miss); // packed tags and NaNs
+}
+
+// On success rax points at the guarded data entry and r11 at the object body.
+pub(super) fn own_entry(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    receiver: Option<i32>,
+    miss: usize,
+) {
+    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
+    let [body, exotic, plain, shape, _, entries, len, size, flags, _, _] = offsets;
+    a.bytes(&[0x49, 0xb9]); // r9=callee property cache
+    a.bytes(&(cache as u64).to_le_bytes());
+    a.bytes(&[0x41, 0x80, 0xb9]);
+    a.bytes(&IC_OFF_DEPTH.to_le_bytes());
+    a.bytes(&[0]);
+    a.jcc(0x85, miss);
+    if let Some(receiver) = receiver {
+        a.bytes(&[0x4d, 0x8b, 0x9d]);
+        a.bytes(&(receiver + 8).to_le_bytes());
+    }
+    a.bytes(&[0x49, 0x81, 0xc3]);
+    a.bytes(&body.to_le_bytes());
+    a.bytes(&[0x41, 0x80, 0xbb]);
+    a.bytes(&exotic.to_le_bytes());
+    a.bytes(&[layout.exotic_none_tag]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x80, 0xbb]);
+    a.bytes(&plain.to_le_bytes());
+    a.bytes(&[0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x41, 0x8b, 0x81]);
+    a.bytes(&IC_OFF_RECV_SHAPE.to_le_bytes());
+    a.bytes(&[0x41, 0x39, 0x83]);
+    a.bytes(&shape.to_le_bytes());
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x8b, 0x81]);
+    a.bytes(&IC_OFF_SLOT.to_le_bytes());
+    a.bytes(&[0x49, 0x39, 0x83]);
+    a.bytes(&len.to_le_bytes());
+    a.jcc(0x86, miss);
+    a.bytes(&[0x48, 0x69, 0xc0]);
+    a.bytes(&size.to_le_bytes());
+    a.bytes(&[0x49, 0x03, 0x83]);
+    a.bytes(&entries.to_le_bytes());
+    a.bytes(&[0xf6, 0x80]);
+    a.bytes(&flags.to_le_bytes());
+    a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+    a.jcc(0x85, miss);
+}

@@ -16821,3 +16821,18 @@ fn interp_layout_probes() {
     assert!(words(l.fnf_ptr_word, l.fnf_len_word, l.fnf_cap_word));
     assert!(words(l.fp_ptr_word, l.fp_len_word, l.fp_cap_word));
 }
+
+#[test]
+fn gc_sparse_registry_reindexes_surviving_objects() {
+    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
+    let survivor = objects.last().unwrap().clone();
+    drop(objects);
+    let before = gc_registry_stats();
+    gc_restore_registry_slots();
+    let after = gc_registry_stats();
+    assert_eq!(after, (before.0 - before.1, 0));
+    assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
+    drop(survivor);
+    assert_eq!(gc_registry_stats(), (after.0, 1));
+}

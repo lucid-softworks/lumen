@@ -980,7 +980,13 @@ pub(crate) fn gc_snapshot_into(live: &mut Vec<Gc>) {
 pub(crate) fn gc_restore_registry_slots() {
     GC_STATE.with(|current| {
         let state = current.borrow();
-        let reg = state.registry.borrow();
+        let mut reg = state.registry.borrow_mut();
+        // Slots are already invalid while marking. Repack sparse registries before
+        // restoring the indices so subsequent snapshots visit only live objects.
+        if reg.free.len() > reg.entries.len() / 4 {
+            reg.entries.retain(|ptr| !ptr.is_null());
+            reg.free.clear();
+        }
         for (slot, &ptr) in reg.entries.iter().enumerate() {
             if !ptr.is_null() {
                 let slot: u32 = slot.try_into().expect("object registry exceeded u32 slots");

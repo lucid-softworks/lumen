@@ -296,6 +296,13 @@ pub struct CallIc {
 /// first gate routes them to the helper.
 pub const CALL_IC_NEEDS_ENV: u8 = 16;
 
+/// The x64 callee has an additional entry that accepts numeric arguments in place.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+pub(crate) const CALL_IC_NUMERIC: u8 = 32;
+
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
 /// in-bounds index case to a byte load (see `crate::lstr::ASCII_HINT`).
 pub const INTRINSIC_ASCII_CODE_UNIT: u8 = 1;
@@ -753,6 +760,12 @@ pub struct Chunk {
     pub(crate) jit_runs: std::cell::Cell<u32>,
     /// Whether the one-shot inline recompile has been attempted for this chunk.
     pub(crate) inline_attempted: std::cell::Cell<bool>,
+    /// JS-thread receiver for an in-flight native compilation.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    pub(crate) pending_jit: std::cell::RefCell<Option<Box<crate::jit::x64::background::Pending>>>,
     /// Machine-code tier state: the compile result once attempted (`None` inside = the chunk
     /// cannot JIT — async, or an unsupported platform — and runs on the bytecode VM forever).
     pub(crate) jit: std::cell::OnceCell<Option<Rc<crate::jit::JitCode>>>,
@@ -2257,6 +2270,11 @@ fn compile_inner(
         inline_targets: c.inline_targets,
         jit_runs: std::cell::Cell::new(0),
         inline_attempted: std::cell::Cell::new(false),
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
+        pending_jit: Default::default(),
         jit: std::cell::OnceCell::new(),
     }))
 }
@@ -6428,7 +6446,7 @@ impl Chunk {
             f |= 1;
         }
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "macos", target_os = "linux", target_os = "windows")
         ))]
         {
@@ -6444,10 +6462,17 @@ impl Chunk {
             }
         }
         #[cfg(not(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "macos", target_os = "linux", target_os = "windows")
         )))]
         let _ = code;
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
+        if code.numeric_entry != 0 {
+            f |= CALL_IC_NUMERIC;
+        }
         f
     }
     pub(crate) fn jit_var_force_resets(&self) -> &[u16] {
@@ -7226,19 +7251,17 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let regexp = match chunk.load_name_ic(i, &env, *re_name, *re_cache) {
-        Ok(v) => v,
-        Err(ab) => {
-            ctx.error = Some(ab);
-            return 2;
-        }
+    let Some(regexp) = chunk
+        .name_ic_hit(i, &env, *re_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *re_name, *re_cache))
+    else {
+        decline!();
     };
-    let strings = match chunk.load_name_ic(i, &env, *array_name, *array_cache) {
-        Ok(v) => v,
-        Err(ab) => {
-            ctx.error = Some(ab);
-            return 2;
-        }
+    let Some(strings) = chunk
+        .name_ic_hit(i, &env, *array_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *array_name, *array_cache))
+    else {
+        decline!();
     };
     drop(env);
 
@@ -7302,6 +7325,7 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     if !matches!(array.exotic, crate::value::Exotic::Array) {
         decline!();
     }
+    // A late guard miss must never replay earlier lastIndex updates.
     for k in start..limit {
         let Some(prop) = array.props.get_index(k as u32) else {
             decline!();
@@ -7309,12 +7333,18 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
         if prop.accessor() {
             decline!();
         }
-        let Value::Str(subject) = prop.value() else {
+        if !matches!(prop.value(), Value::Str(_)) {
             decline!();
+        }
+    }
+    for k in start..limit {
+        let Value::Str(subject) = array.props.get_index(k as u32).unwrap().value() else {
+            unreachable!()
         };
         match crate::builtins::regexp_exec_discard_direct(i, re_obj, &regexp_matcher, &subject) {
             Ok(_) => {}
             Err(v) => {
+                *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
                 ctx.error = Some(Abrupt::Throw(v));
                 return 2;
             }
@@ -7385,12 +7415,11 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_exec_discard(
             }
             unsafe { Rc::increment_strong_count(env_ptr) };
             let env = unsafe { Rc::from_raw(env_ptr) };
-            let array_value = match chunk.load_name_ic(i, &env, array, array_cache) {
-                Ok(value) => value,
-                Err(abrupt) => {
-                    ctx.error = Some(abrupt);
-                    return 2;
-                }
+            let Some(array_value) = chunk
+                .name_ic_hit(i, &env, array_cache)
+                .or_else(|| chunk.name_ic_fill(i, &env, array, array_cache))
+            else {
+                decline!();
             };
             drop(env);
             let Value::Obj(array_obj) = array_value else {
@@ -7478,12 +7507,11 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_replace_discard(
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let array_value = match chunk.load_name_ic(i, &env, *array, *array_cache) {
-        Ok(value) => value,
-        Err(abrupt) => {
-            ctx.error = Some(abrupt);
-            return 2;
-        }
+    let Some(array_value) = chunk
+        .name_ic_hit(i, &env, *array_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *array, *array_cache))
+    else {
+        decline!();
     };
     drop(env);
     let Value::Obj(array_obj) = array_value else {
@@ -7573,12 +7601,11 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_match_discard(
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let array_value = match chunk.load_name_ic(i, &env, *array, *array_cache) {
-        Ok(value) => value,
-        Err(abrupt) => {
-            ctx.error = Some(abrupt);
-            return 2;
-        }
+    let Some(array_value) = chunk
+        .name_ic_hit(i, &env, *array_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *array, *array_cache))
+    else {
+        decline!();
     };
     drop(env);
     let Value::Obj(array_obj) = array_value else {

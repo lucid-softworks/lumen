@@ -71,19 +71,26 @@ impl AsRef<[Option<(usize, usize)>]> for Captures {
     }
 }
 
+struct AsciiLiteral {
+    bytes: Box<[u8]>,
+    start: bool,
+    end: bool,
+}
+
 /// A compiled regular expression.
 pub struct Regex {
+    identity: Rc<()>,
     prog: Vec<Inst>,
     nmarks: usize,
     /// Start-position prescan derived from the program (see [`first_filter`]): lets the scan
     /// skip positions that cannot begin a match instead of running the backtracker at each.
     first: FirstFilter,
     /// Exact leading ASCII byte, when the first-set proof has only one case-sensitive literal.
-    /// The byte input scans this eight bytes at a time before entering the backtracker.
+    /// The byte input scans for this byte in blocks before entering the backtracker.
     first_byte: Option<u8>,
     /// Capture-free, case-sensitive ASCII literal program. Searching it directly is equivalent
-    /// to executing `Save(0), Char*, Save(1), Match`, without paying the backtracking VM dispatch.
-    literal_ascii: Option<Box<[u8]>>,
+    /// to executing the literal and any non-multiline boundary assertions in the VM.
+    literal_ascii: Option<AsciiLiteral>,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
     /// becomes one load per position.
     first_lut: Option<Box<[bool; 256]>>,
@@ -520,6 +527,11 @@ fn elem_of_cp(cp: u32) -> char {
 /// unicode mode for BMP-only subjects); otherwise `unit_of.len() == elems.len() + 1` with the last
 /// entry the total unit length. JS-visible indices (lastIndex, match.index) are unit offsets.
 pub struct ReText {
+    // One start-of-input search per prepared immutable subject. A weak
+    // token prevents address reuse without retaining the compiled program.
+    // Only the span is cached. lastIndex, legacy statics and any observable
+    // method lookups remain the responsibility of the caller on each use.
+    first_match: std::cell::RefCell<Option<FirstMatch>>,
     /// Wide elements — EMPTY for an ASCII subject, which matches over `ascii_src`'s bytes
     /// directly (see `Regex::exec_text`) with no per-element materialization at all.
     pub elems: Vec<u32>,
@@ -532,6 +544,11 @@ pub struct ReText {
     ascii_src: Option<crate::lstr::LStr>,
 }
 
+struct FirstMatch {
+    program: std::rc::Weak<()>,
+    span: Option<(usize, usize)>,
+}
+
 impl ReText {
     /// Prepare `s` for matching, keeping the caller's `Rc` for zero-copy ASCII slicing.
     pub fn new_rc(unicode: bool, s: &crate::lstr::LStr) -> ReText {
@@ -541,6 +558,7 @@ impl ReText {
         // the byte matcher.
         if s.ascii_hint() {
             return ReText {
+                first_match: Default::default(),
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -557,6 +575,7 @@ impl ReText {
         // ASCII: elements are the bytes, and element index == unit offset in both modes.
         if s.is_ascii() {
             return ReText {
+                first_match: Default::default(),
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -569,6 +588,7 @@ impl ReText {
             if cps.iter().all(|&cp| cp < 0x10000) {
                 // BMP-only: one unit per element.
                 return ReText {
+                    first_match: Default::default(),
                     n_elems: cps.len(),
                     elems: cps,
                     unit_of: None,
@@ -584,6 +604,7 @@ impl ReText {
             }
             unit_of.push(u);
             ReText {
+                first_match: Default::default(),
                 n_elems: cps.len(),
                 elems: cps,
                 unit_of: Some(unit_of),
@@ -593,6 +614,7 @@ impl ReText {
         } else {
             let units = crate::jstr::units(s);
             ReText {
+                first_match: Default::default(),
                 n_elems: units.len(),
                 elems: units.iter().map(|&u| u as u32).collect(),
                 unit_of: None,
@@ -795,13 +817,25 @@ impl Regex {
             None
         };
         let literal_ascii = if !flags.contains('i') && ngroups == 0 {
+            let mut start = false;
+            let mut end = false;
             let chars = if prog.len() >= 4
                 && matches!(prog.first(), Some(Inst::Save(0)))
                 && matches!(prog.get(prog.len() - 2), Some(Inst::Save(1)))
                 && matches!(prog.last(), Some(Inst::Match))
             {
-                prog[1..prog.len() - 2]
-                    .iter()
+                let mut body = &prog[1..prog.len() - 2];
+                if !flags.contains('m') {
+                    if let [Inst::AssertStart, tail @ ..] = body {
+                        start = true;
+                        body = tail;
+                    }
+                    if let [head @ .., Inst::AssertEnd] = body {
+                        end = true;
+                        body = head;
+                    }
+                }
+                body.iter()
                     .map(|inst| match inst {
                         Inst::Char(c) if *c < 0x80 => Some(*c as u8),
                         _ => None,
@@ -811,11 +845,16 @@ impl Regex {
                 None
             }
             .filter(|literal| !literal.is_empty());
-            chars.map(Vec::into_boxed_slice)
+            chars.map(|v| AsciiLiteral {
+                bytes: v.into_boxed_slice(),
+                start,
+                end,
+            })
         } else {
             None
         };
         let mut re = Regex {
+            identity: Rc::new(()),
             unicode,
             nmarks,
             first,
@@ -899,8 +938,21 @@ impl Regex {
     /// Whole-match-only search for operations whose JavaScript result is dead. Capture groups
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
     pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
-        self.exec_text_shared(text, start)
-            .and_then(|captures| captures[0])
+        let search = || self.exec_text_shared(text, start).and_then(|captures| captures[0]);
+        if start != 0 || self.literal_ascii.is_some() {
+            return search();
+        }
+        if let Some(hit) = text.first_match.borrow().as_ref() {
+            if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
+                return hit.span;
+            }
+        }
+        let span = search();
+        text.first_match.replace(Some(FirstMatch {
+            program: Rc::downgrade(&self.identity),
+            span,
+        }));
+        span
     }
 
     fn exec_impl<I: ReInput>(&self, input: I, start: usize) -> Option<Captures> {
@@ -2407,13 +2459,22 @@ const MAX_MATCH_DEPTH: u32 = 3000;
 fn find_ascii_literal(
     subject: &[u8],
     start: usize,
-    literal: &[u8],
+    pattern: &AsciiLiteral,
     sticky: bool,
 ) -> Option<(usize, usize)> {
+    let literal = &pattern.bytes;
     if start > subject.len() || literal.len() > subject.len().saturating_sub(start) {
         return None;
     }
-    if sticky {
+    if pattern.start && start != 0 {
+        return None;
+    }
+    if pattern.end {
+        let at = subject.len() - literal.len();
+        return ((!sticky && !pattern.start || at == start) && subject.ends_with(literal))
+            .then_some((at, subject.len()));
+    }
+    if sticky || pattern.start {
         return subject[start..]
             .starts_with(literal)
             .then_some((start, start + literal.len()));
@@ -2464,6 +2525,25 @@ impl ReInput for &[u8] {
     #[inline]
     fn find_byte(&self, from: usize, byte: u8) -> Option<usize> {
         let bytes = self.get(from..)?;
+        #[cfg(target_arch = "x86_64")]
+        let (from, bytes) = {
+            // SSE2 is baseline on x86-64. Every unaligned load is wholly
+            // contained in its chunk, including the last full vector.
+            use std::arch::x86_64::*;
+            let mut blocks = bytes.chunks_exact(16);
+            unsafe {
+                let needle = _mm_set1_epi8(byte as i8);
+                for (index, block) in blocks.by_ref().enumerate() {
+                    let input = _mm_loadu_si128(block.as_ptr().cast());
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(input, needle));
+                    if mask != 0 {
+                        return Some(from + index * 16 + mask.trailing_zeros() as usize);
+                    }
+                }
+            }
+            let tail = blocks.remainder();
+            (from + bytes.len() - tail.len(), tail)
+        };
         let repeated = u64::from_ne_bytes([byte; 8]);
         let low_bits = 0x0101_0101_0101_0101u64;
         let high_bits = 0x8080_8080_8080_8080u64;
