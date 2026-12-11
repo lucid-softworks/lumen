@@ -4883,6 +4883,12 @@ fn emit_direct_call(
     a.str_imm(4, 19, cx_code_base);
     a.ldur(4, 31, 48);
     a.str_imm(4, 19, cx_pc_offsets);
+    // A return inside try can bypass PopHandler. Discard the callee's
+    // entries before restoring the caller's floor, or a later throw will
+    // interpret a callee catch PC against the caller's code. The entries
+    // are plain (u32, usize) pairs, so truncation needs no drops.
+    a.ldr_imm(4, 19, cx_floor);
+    a.str_imm(4, 19, handlers_len_off as u32);
     a.ldur(4, 31, 56);
     a.str_imm(4, 19, cx_floor);
     a.ldur(4, 31, 64);
