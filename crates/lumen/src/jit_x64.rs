@@ -4,6 +4,24 @@
 //! dispatch, while individual operations enter the existing checked helpers. Hot inline templates
 //! can then be ported without duplicating runtime semantics or compromising deoptimization.
 
+#[path = "jit/x64/background.rs"]
+pub(crate) mod background;
+use background::Source;
+#[path = "jit/x64/direct.rs"]
+mod direct;
+#[path = "jit/x64/elements.rs"]
+mod elements;
+#[path = "jit/x64/fast_paths.rs"]
+mod fast_paths;
+#[path = "jit/x64/names.rs"]
+mod names;
+#[path = "jit/x64/numeric_call.rs"]
+mod numeric_call;
+#[path = "jit/x64/numeric_loop.rs"]
+mod numeric_loop;
+#[path = "jit/x64/predicates.rs"]
+mod predicates;
+
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
     H_EXEC, H_GET_PROP, H_INLINE_CLOSURE, H_NEW, H_POP_HANDLER, H_PUSH_HANDLER, H_RETURN,
@@ -197,6 +215,14 @@ impl Asm {
     fn numeric_bitop(&mut self, op: &Op, slow: usize) {
         self.to_int32(-24, false, slow);
         self.to_int32(-8, true, slow);
+        self.bitop_result(op, 0);
+        self.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
+        self.store_pair_r13(-32);
+        self.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
+        self.bytes(&(-24i32).to_le_bytes());
+        self.add_sp(-16);
+    }
+    fn bitop_result(&mut self, op: &Op, dst: u8) {
         match op {
             Op::BitAnd => self.bytes(&[0x21, 0xc8]),
             Op::BitOr => self.bytes(&[0x09, 0xc8]),
@@ -208,15 +234,10 @@ impl Asm {
         }
         if matches!(op, Op::UShr) {
             // The 32-bit shift zero-extends eax, so the 64-bit signed conversion is uint32.
-            self.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]);
+            self.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0 | dst << 3]);
         } else {
-            self.bytes(&[0xf2, 0x0f, 0x2a, 0xc0]);
+            self.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | dst << 3]);
         }
-        self.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
-        self.store_pair_r13(-32);
-        self.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
-        self.bytes(&(-24i32).to_le_bytes());
-        self.add_sp(-16);
     }
     /// Leave a truthiness flag in rdx; numeric/boolean/nullish operands need no helper.
     /// Refcounted values retain the helper's destructor and [[IsHTMLDDA]] handling.
@@ -583,8 +604,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
 pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
-    entries: [usize; 4],
-    layout_key: ([i32; 11], [u8; 3]),
+    entries: [usize; 5],
+    layout_key: ([i32; 11], [u8; 3], [i32; 3]),
 }
 
 thread_local! {
@@ -592,6 +613,9 @@ thread_local! {
 }
 
 impl PropProbes {
+    fn addresses(&self) -> [usize; 5] {
+        self.entries.map(|off| self.mem as usize + off)
+    }
     fn for_layout(layout: &crate::value::JitLayout) -> Option<Rc<Self>> {
         let layout_key = (
             prop_probe_offsets(layout)?,
@@ -599,6 +623,11 @@ impl PropProbes {
                 layout.exotic_none_tag,
                 layout.exotic_array_tag,
                 layout.exotic_strwrap_tag,
+            ],
+            [
+                layout.scope_gen.try_into().ok()?,
+                layout.binding_init.try_into().ok()?,
+                (layout.binding_value + 8).try_into().ok()?,
             ],
         );
         PROP_PROBES.with(|cache| {
@@ -610,9 +639,13 @@ impl PropProbes {
                 return Some(probes.clone());
             }
             let mut a = Asm::new();
-            let mut entries = [0; 4];
+            let mut entries = [0; 5];
             for (key, entry) in entries.iter_mut().enumerate() {
                 *entry = a.code.len();
+                if key == 4 {
+                    names::emit(&mut a, layout);
+                    continue;
+                }
                 let recv = if key == 0 {
                     PropRecv::This
                 } else {
@@ -652,7 +685,7 @@ impl Drop for PropProbes {
 /// and live cache; a failed guard returns to the existing checked property helper.
 fn emit_live_prop_value(
     a: &mut Asm,
-    probes: Option<&PropProbes>,
+    probes: Option<[usize; 5]>,
     cache: usize,
     recv: PropRecv,
     slow: usize,
@@ -667,7 +700,7 @@ fn emit_live_prop_value(
         } => usize::from(string_proto.is_some()) | (usize::from(array) << 1),
         _ => 0,
     };
-    let target = unsafe { probes.mem.add(probes.entries[key]) };
+    let target = probes[key];
     emit_prop_receiver(a, recv, slow);
     a.bytes(&[0x49, 0xb8]); // r8=cache
     a.bytes(&(cache as u64).to_le_bytes());
@@ -969,11 +1002,10 @@ fn emit_set_elem_local_number(
 /// pc/way argument in r10d. The following helper performs all observable call bookkeeping.
 fn emit_call_probe(
     a: &mut Asm,
-    chunk: &Chunk,
     layout: &crate::value::JitLayout,
     pc: usize,
     argc: u16,
-    cache: u32,
+    cache: usize,
     slow: usize,
 ) -> bool {
     use crate::bytecode::{CallIc, CALL_IC_EPOCH, CALL_IC_WAYS};
@@ -989,7 +1021,7 @@ fn emit_call_probe(
     // existing checked entry, matching the ARM backend's eligibility restriction.
     if !layout.valid
         || pc > u16::MAX as usize
-        || chunk.dynamic_inline_location(pc)
+        || cache == 0
         || offsets.iter().any(|&offset| offset > i32::MAX as usize)
     {
         return false;
@@ -1003,7 +1035,7 @@ fn emit_call_probe(
     a.bytes(&[0x49, 0x81, 0xc1]); // convert to Rc::as_ptr identity
     a.bytes(&data.to_le_bytes());
     a.bytes(&[0x49, 0xb8]); // r8=first call-cache way (pinned by the owning Chunk)
-    a.bytes(&(chunk.jit_call_cache_ptr(cache) as u64).to_le_bytes());
+    a.bytes(&(cache as u64).to_le_bytes());
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
     a.bytes(&[0x44, 0x8b, 0x10]); // r10d=live epoch (aligned atomic load on x64)
@@ -1041,23 +1073,59 @@ pub(super) fn compile(
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
 ) -> Option<JitCode> {
+    let (max_stack, probes) = prepare(chunk, layout)?;
+    let image = emit_code(
+        &Source::Live(chunk),
+        layout,
+        ilayout,
+        probes.as_deref().map(PropProbes::addresses),
+    );
+    install(image, max_stack, probes)
+}
+
+fn prepare(
+    chunk: &Chunk,
+    layout: &crate::value::JitLayout,
+) -> Option<(usize, Option<Rc<PropProbes>>)> {
     let ops = chunk.jit_ops();
     if ops.is_empty() || ops.len() > u32::MAX as usize || ops.iter().any(|o| matches!(o, Op::Await))
     {
         return None;
     }
     let max_stack = crate::jit_ir::Cfg::build(chunk).ok()?.jit_stack_capacity();
-    let mut a = Asm::new();
     let prop_probes = ops
         .iter()
         .any(|op| {
             matches!(
                 op,
-                Op::GetMethod(..) | Op::GetPropThis(..) | Op::GetPropLocal(..)
+                Op::GetMethod(..)
+                    | Op::GetProp(..)
+                    | Op::GetPropThis(..)
+                    | Op::GetPropLocal(..)
+                    | Op::LoadName(..)
+                    | Op::LoadNameForCall(..)
             )
         })
         .then(|| PropProbes::for_layout(layout))
         .flatten();
+    Some((max_stack, prop_probes))
+}
+
+struct Image {
+    numeric_offset: Option<usize>,
+    code: Vec<u8>,
+    pc_offsets: Vec<u32>,
+    needs_global: bool,
+}
+
+fn emit_code(
+    chunk: &Source<'_>,
+    layout: &crate::value::JitLayout,
+    ilayout: &crate::interpreter::InterpLayout,
+    prop_probes: Option<[usize; 5]>,
+) -> Image {
+    let ops = chunk.jit_ops();
+    let mut a = Asm::new();
     let pcs: Vec<_> = (0..ops.len()).map(|_| a.label()).collect();
     let unwind = a.label();
     let ret_ok = a.label();
@@ -1084,14 +1152,51 @@ pub(super) fn compile(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    let mut direct_stub = None;
+    let mut element_stub = None;
     let mut pc_offsets = Vec::with_capacity(ops.len());
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        // A declined region leaves every original bytecode entry available.
+        let region = match op {
+            Op::LoadLocal(_) => {
+                super::regexp_exec_loop_exit(ops, pc).map(|e| (e, super::H_REGEXP_EXEC_LOOP))
+            }
+            Op::MakeRegExp(..) => super::regexp_literal_exec_exit(ops, pc)
+                .map(|e| (e, super::H_REGEXP_LITERAL_EXEC_DISCARD)),
+            _ => None,
+        }
+        .or_else(|| {
+            super::regexp_literal_replace_exit(ops, pc)
+                .map(|e| (e, super::H_REGEXP_LITERAL_REPLACE_DISCARD))
+        })
+        .or_else(|| {
+            super::regexp_literal_match_exit(ops, pc)
+                .map(|e| (e, super::H_REGEXP_LITERAL_MATCH_DISCARD))
+        });
+        if let Some((exit, helper)) = region.filter(|(exit, _)| *exit < pcs.len()) {
+            a.call_helper_ptr(helper, pc as u32);
+            a.bytes(&[0x83, 0xf8, 1]);
+            a.jcc(0x84, pcs[exit]);
+            a.bytes(&[0x83, 0xf8, 2]);
+            a.jcc(0x84, unwind);
+        }
         match op {
-            Op::Const(k) if chunk.jit_const_copyable(*k) => {
-                let (lo, hi) = chunk.jit_const_bits(*k);
+            Op::MakeObject(..) => a.helper_spflag(super::H_MAKE_OBJECT, pc as u32, unwind),
+            Op::MakeArray(..) => a.helper_spflag(super::H_MAKE_ARRAY, pc as u32, unwind),
+            Op::MakeRegExp(..) => a.helper_spflag(super::H_MAKE_REGEXP, pc as u32, unwind),
+            Op::Const(k) if chunk.constant(*k).is_some() => {
+                let (lo, hi) = chunk.constant(*k).unwrap();
                 a.mov_pair_imm(lo, hi);
+                a.store_pair_r13(0);
+                a.add_sp(16);
+            }
+            Op::Const(_) if rc_ok && chunk.site(pc).cache != 0 => {
+                a.bytes(&[0x48, 0xb8]);
+                a.bytes(&chunk.site(pc).cache.to_le_bytes());
+                a.bytes(&[0x48, 0x8b, 0x50, 8, 0xb8, 6, 0, 0, 0]);
+                a.inc_strong_rdx(rc_strong);
                 a.store_pair_r13(0);
                 a.add_sp(16);
             }
@@ -1099,6 +1204,58 @@ pub(super) fn compile(
                 a.bytes(&[0x31, 0xc0, 0x31, 0xd2]); // zero both Value words
                 a.store_pair_r13(0);
                 a.add_sp(16);
+            }
+            Op::LoadName(..) | Op::LoadNameForCall(..) => {
+                let done = a.label();
+                if let Some(entries) = prop_probes {
+                    names::load(
+                        &mut a,
+                        chunk.site(pc).cache,
+                        entries[4],
+                        matches!(op, Op::LoadNameForCall(..)),
+                        done,
+                    );
+                }
+                a.helper_spflag(super::H_LOAD_CACHED_NAME, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::LoadThis if rc_ok => {
+                let slow = a.label();
+                let copy = a.label();
+                let done = a.label();
+                a.bytes(&[0x49, 0x8b, 0x4c, 0x24, 0x30]); // rcx=ctx.this_raw
+                a.bytes(&[0x48, 0x8b, 0x01, 0x48, 0x8b, 0x51, 8]);
+                a.bytes(&[0x3c, 5]);
+                a.jcc(0x84, slow);
+                a.jcc(0x82, copy);
+                a.inc_strong_rdx(rc_strong);
+                a.bind(copy);
+                a.store_pair_r13(0);
+                a.add_sp(16);
+                a.jmp(done);
+                a.bind(slow);
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::ResetSlots(first, count) if *count <= 8 => {
+                // A second-stage inline reuses these locals. Only clear trivial
+                // values here; the helper drops any prior heap owners.
+                let slow = a.label();
+                let done = a.label();
+                for n in 0..*count {
+                    let off = (i32::from(*first) + i32::from(n)) * 16;
+                    a.bytes(&[0x41, 0x80, 0xbf]);
+                    a.bytes(&off.to_le_bytes());
+                    a.bytes(&[5]);
+                    a.jcc(0x83, slow);
+                    a.bytes(&[0x41, 0xc6, 0x87]);
+                    a.bytes(&off.to_le_bytes());
+                    a.bytes(&[0]);
+                }
+                a.jmp(done);
+                a.bind(slow);
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.bind(done);
             }
             Op::LoadLocal(slot) => {
                 let slow = a.label();
@@ -1291,18 +1448,59 @@ pub(super) fn compile(
                 a.helper_spflag(H_EXEC, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq => {
+            Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq if rc_ok => {
                 let slow = a.label();
                 let done = a.label();
-                a.load_byte_r13(-32);
-                a.bytes(&[0x83, 0xf8, 0x04]);
+                predicates::equality(&mut a, layout, *op, slow);
+                predicates::finish(&mut a, ops, &pcs, pc, done);
+                a.bind(slow);
+                let helper = if matches!(op, Op::StrictEq | Op::StrictNotEq) {
+                    super::H_STRICT_EQ
+                } else {
+                    H_EXEC
+                };
+                a.helper_spflag(helper, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::InstanceOf(_) => {
+                let slow = a.label();
+                let done = a.label();
+                if predicates::instance(&mut a, layout, ilayout, chunk.site(pc).cache, slow) {
+                    predicates::finish(&mut a, ops, &pcs, pc, done);
+                }
+                a.bind(slow);
+                a.helper_spflag(super::H_INSTANCEOF, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::Not => {
+                let slow = a.label();
+                let done = a.label();
+                a.cmp_byte_r13(-16, 3);
                 a.jcc(0x85, slow);
-                a.load_byte_r13(-16);
-                a.bytes(&[0x83, 0xf8, 0x04]);
-                a.jcc(0x85, slow);
-                let ne = matches!(op, Op::NotEq | Op::StrictNotEq);
-                a.numeric_compare(if ne { 0x95 } else { 0x94 }, !ne);
+                a.bytes(&[0x41, 0x80, 0x75, 0xf1, 1]); // invert Boolean payload
                 a.jmp(done);
+                a.bind(slow);
+                a.truthy(true);
+                a.bytes(&[0x83, 0xf2, 1, 0xc1, 0xe2, 8, 0x8d, 0x42, 3, 0x31, 0xd2]);
+                a.store_pair_r13(0);
+                a.add_sp(16);
+                a.bind(done);
+            }
+            Op::ToPropKey | Op::ToPropKeyLocal(_) => {
+                let done = a.label();
+                a.cmp_byte_r13(-16, 4);
+                a.jcc(0x84, done);
+                a.cmp_byte_r13(-16, 6);
+                a.jcc(0x84, done);
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::UpdateProp(_, _, kind) => {
+                let slow = a.label();
+                let done = a.label();
+                if fast_paths::update(&mut a, layout, chunk.site(pc).cache, *kind, slow) {
+                    a.jmp(done);
+                }
                 a.bind(slow);
                 a.helper_spflag(H_EXEC, pc as u32, unwind);
                 a.bind(done);
@@ -1357,7 +1555,11 @@ pub(super) fn compile(
                 a.helper_spflag(H_EXEC, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::Jump(target) => a.jmp(pcs[*target as usize]),
+            Op::Jump(target) => {
+                if !numeric_loop::emit(&mut a, chunk, layout, &pcs, *target as usize, pc) {
+                    a.jmp(pcs[*target as usize]);
+                }
+            }
             Op::JumpIfFalse(target) => {
                 a.truthy(true);
                 a.bytes(&[0x48, 0x85, 0xd2]);
@@ -1383,25 +1585,53 @@ pub(super) fn compile(
                 a.jcc(0x85, pcs[*target as usize]);
                 a.bind(nullish);
             }
-            Op::InlineGuard(_t, target) => {
-                // The x64 backend keeps the wide Value ABI and uses the checked helper for
-                // shared-function guards. Besides the pinned object identity, the helper checks
-                // the live function, shared lexical environment, ordinary-object state, and
-                // reflective frame prerequisites required by fresh-closure inlining.
-                a.call_helper_ptr(H_INLINE_CLOSURE, pc as u32);
-                a.bytes(&[0x48, 0x85, 0xc0]); // test rax, rax
-                a.jcc(0x84, pcs[*target as usize]);
+            Op::InlineGuard(_, target) => {
+                let miss = pcs[*target as usize];
+                if let Some(guard) = chunk.site(pc).guard.filter(|_| layout.valid) {
+                    // The weak pin prevents identity reuse. Value stores the RcBox base,
+                    // while the bytecode target uses Rc::as_ptr (the data pointer).
+                    let off = -(i32::from(guard.argc) + 1) * 16;
+                    a.cmp_byte_r13(off, 8);
+                    a.jcc(0x85, miss);
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(
+                        &(guard.expected.wrapping_sub(layout.gc_data_off) as u64).to_le_bytes(),
+                    );
+                    a.cmp_qword_r13_rax(off + 8);
+                    a.jcc(0x85, miss);
+                    if guard.check_this {
+                        a.cmp_byte_r13(off - 16, 8);
+                        a.jcc(0x85, miss);
+                    }
+                    if guard.env != 0 {
+                        a.bytes(&[0x48, 0xb8]);
+                        a.bytes(&(guard.env as u64).to_le_bytes());
+                        a.bytes(&[0x49, 0x39, 0x84, 0x24]);
+                        a.bytes(
+                            &(std::mem::offset_of!(super::JitCtx, env_raw) as i32).to_le_bytes(),
+                        );
+                        a.jcc(0x85, miss);
+                    }
+                } else {
+                    // Fresh closures require the full environment and frame checks.
+                    a.call_helper_ptr(H_INLINE_CLOSURE, pc as u32);
+                    a.bytes(&[0x48, 0x85, 0xc0]);
+                    a.jcc(0x84, miss);
+                }
             }
             Op::Return => {
-                a.call_helper_ptr(H_RETURN, 1);
-                a.bytes(&[0x49, 0x89, 0xc5]);
+                // Each activation starts with ret=Undefined. Move the result
+                // directly into the frame and exclude it from stack cleanup.
+                let off = std::mem::offset_of!(super::JitCtx, ret) as i32;
+                a.add_sp(-16);
+                a.load_pair_r13(0);
+                a.bytes(&[0x49, 0x89, 0x84, 0x24]);
+                a.bytes(&off.to_le_bytes());
+                a.bytes(&[0x49, 0x89, 0x94, 0x24]);
+                a.bytes(&(off + 8).to_le_bytes());
                 a.jmp(ret_ok);
             }
-            Op::ReturnUndef => {
-                a.call_helper_ptr(H_RETURN, 0);
-                a.bytes(&[0x49, 0x89, 0xc5]);
-                a.jmp(ret_ok);
-            }
+            Op::ReturnUndef => a.jmp(ret_ok),
             Op::PushHandler(target) => {
                 a.call_helper_ptr(H_PUSH_HANDLER, *target as u32);
                 a.bytes(&[0x49, 0x89, 0xc5]);
@@ -1414,10 +1644,45 @@ pub(super) fn compile(
                 a.helper_spflag(H_EXEC, pc as u32, unwind);
                 a.jmp(unwind);
             }
-            Op::Call(argc, cache) | Op::CallWithThis(argc, cache) => {
+            Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
                 let slow = a.label();
                 let done = a.label();
-                if emit_call_probe(&mut a, chunk, layout, pc, *argc, *cache, slow) {
+                if emit_call_probe(&mut a, layout, pc, *argc, chunk.site(pc).cache, slow) {
+                    if *argc <= 4 {
+                        numeric_call::dispatch(
+                            &mut a,
+                            *argc,
+                            matches!(op, Op::CallWithThis(..)),
+                            done,
+                        );
+                    }
+                    if *argc == 1 && rc_ok {
+                        fast_paths::sqrt(
+                            &mut a,
+                            rc_strong,
+                            matches!(op, Op::CallWithThis(..)),
+                            done,
+                        );
+                    }
+                    if matches!(op, Op::CallWithThis(..)) {
+                        fast_paths::builtin(
+                            &mut a,
+                            pc,
+                            *argc,
+                            matches!(ops.get(pc + 1), Some(Op::Pop)),
+                            done,
+                            unwind,
+                        );
+                    }
+                    let stub = *direct_stub.get_or_insert_with(|| a.label());
+                    direct::dispatch(
+                        &mut a,
+                        stub,
+                        *argc,
+                        matches!(op, Op::CallWithThis(..)),
+                        done,
+                        unwind,
+                    );
                     a.helper_spflag_r10(H_CALL_HIT, unwind);
                     a.jmp(done);
                 }
@@ -1428,18 +1693,30 @@ pub(super) fn compile(
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
-            Op::GetElemLocal(slot) => {
+            Op::GetElem | Op::GetElemLocal(_) => {
                 let slow = a.label();
                 let done = a.label();
-                if emit_elem_local_number(&mut a, layout, *slot, slow) {
-                    a.jmp(done);
-                    a.bind(slow);
-                    a.helper_spflag(H_EXEC, pc as u32, unwind);
-                    a.bind(done);
+                let slot = if let Op::GetElemLocal(slot) = op {
+                    Some(*slot)
                 } else {
-                    a.helper_spflag(H_EXEC, pc as u32, unwind);
+                    None
+                };
+                if let Some(s) = slot {
+                    let generic = a.label();
+                    if emit_elem_local_number(&mut a, layout, s, generic) {
+                        a.jmp(done);
+                    }
+                    a.bind(generic);
                 }
+                if prop_probe_offsets(layout).is_some() {
+                    let stub = *element_stub.get_or_insert_with(|| a.label());
+                    elements::read(&mut a, stub, slot, rc_strong, slow, done);
+                }
+                a.bind(slow);
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.bind(done);
             }
+            Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
             Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
                 let slow = a.label();
                 let done = a.label();
@@ -1447,92 +1724,84 @@ pub(super) fn compile(
                 if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
                     a.jmp(done);
                     a.bind(slow);
-                    a.helper_spflag(H_EXEC, pc as u32, unwind);
+                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
                     a.bind(done);
                 } else {
-                    a.helper_spflag(H_EXEC, pc as u32, unwind);
+                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
                 }
             }
-            Op::GetPropThis(_, cache) => {
-                let slow = a.label();
-                let done = a.label();
-                let emitted = chunk
-                    .jit_cache_preferred(*cache)
-                    .is_some_and(|st| emit_prop_value(&mut a, layout, st, PropRecv::This, slow))
-                    || emit_live_prop_value(
-                        &mut a,
-                        prop_probes.as_deref(),
-                        chunk.jit_cache_ptr(*cache),
-                        PropRecv::This,
-                        slow,
-                    );
-                if emitted {
-                    a.jmp(done);
-                    a.bind(slow);
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
-                }
-            }
-            Op::GetPropLocal(slot, _, cache) => {
-                let slow = a.label();
-                let done = a.label();
-                let emitted = chunk.jit_cache_preferred(*cache).is_some_and(|st| {
-                    emit_prop_value(&mut a, layout, st, PropRecv::Slot(*slot), slow)
-                }) || emit_live_prop_value(
-                    &mut a,
-                    prop_probes.as_deref(),
-                    chunk.jit_cache_ptr(*cache),
-                    PropRecv::Slot(*slot),
-                    slow,
-                );
-                if emitted {
-                    a.jmp(done);
-                    a.bind(slow);
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
-                }
-            }
-            Op::GetMethod(name, cache) => {
-                let slow = a.label();
-                let done = a.label();
-                let name = chunk.jit_name(*name);
-                let non_index = !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
-                let string_proto =
-                    (ilayout.valid && non_index && name != "length" && name != "description")
-                        .then(|| i32::try_from(ilayout.string_proto).ok())
-                        .flatten();
-                let recv = PropRecv::StackMethod {
-                    string_proto,
-                    array: non_index,
+            Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::GetMethod(..) => {
+                let site = chunk.site(pc);
+                let recv = match op {
+                    Op::GetPropLocal(slot, ..) => PropRecv::Slot(*slot),
+                    Op::GetPropThis(..) => PropRecv::This,
+                    _ => PropRecv::StackMethod {
+                        string_proto: (ilayout.valid && site.string)
+                            .then(|| i32::try_from(ilayout.string_proto).ok())
+                            .flatten(),
+                        array: site.array,
+                    },
                 };
-                let emitted = chunk
-                    .jit_cache_preferred(*cache)
+                let slow = a.label();
+                let done = a.label();
+                let emitted = site
+                    .preferred
                     .is_some_and(|st| emit_prop_value(&mut a, layout, st, recv, slow))
-                    || emit_live_prop_value(
-                        &mut a,
-                        prop_probes.as_deref(),
-                        chunk.jit_cache_ptr(*cache),
-                        recv,
-                        slow,
-                    );
+                    || emit_live_prop_value(&mut a, prop_probes, site.cache, recv, slow);
                 if emitted {
                     a.jmp(done);
-                    a.bind(slow);
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
                 }
+                a.bind(slow);
+                a.helper_spflag(H_GET_PROP, pc as u32, unwind);
+                a.bind(done);
             }
-            Op::GetProp(..) => a.helper_spflag(H_GET_PROP, pc as u32, unwind),
-            Op::SetProp(..)
-            | Op::SetPropDrop(..)
-            | Op::SetPropThisDrop(..)
-            | Op::SetPropLocalDrop(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
+            Op::GetProp(..) => {
+                let slow = a.label();
+                let done = a.label();
+                if let Some(probes) = prop_probes {
+                    a.cmp_byte_r13(-16, 8);
+                    a.jcc(0x85, slow);
+                    a.bytes(&[0x4d, 0x8b, 0x55, 0xf8]); // r10 = receiver
+                    a.bytes(&[0x49, 0x83, 0xba]);
+                    a.bytes(&rc_strong.to_le_bytes());
+                    a.bytes(&[1]);
+                    a.jcc(0x86, slow); // final drop needs Rust
+                                       // The integer-only probe can replace the receiver in place.
+                    a.bytes(&[0x66, 0x49, 0x0f, 0x6e, 0xc2]); // xmm0 = r10
+                    a.add_sp(-16);
+                    a.bytes(&[0x49, 0xb8]);
+                    a.bytes(&(chunk.site(pc).cache as u64).to_le_bytes());
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(&(probes[0] as u64).to_le_bytes());
+                    a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+                    let miss = a.label();
+                    a.jcc(0x84, miss);
+                    a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xc2, 0x49, 0xff, 0x8a]);
+                    a.bytes(&rc_strong.to_le_bytes());
+                    a.jmp(done);
+                    a.bind(miss);
+                    a.add_sp(16);
+                }
+                a.bind(slow);
+                a.helper_spflag(H_GET_PROP, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..) => {
+                let recv = if let Op::SetPropLocalDrop(slot, ..) = op {
+                    PropRecv::Slot(*slot)
+                } else {
+                    PropRecv::This
+                };
+                let slow = a.label();
+                let done = a.label();
+                if fast_paths::store(&mut a, layout, recv, chunk.site(pc).cache, slow) {
+                    a.jmp(done);
+                }
+                a.bind(slow);
+                a.helper_spflag(H_SET_PROP, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::SetProp(..) | Op::SetPropDrop(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
             _ => a.helper_spflag(H_EXEC, pc as u32, unwind),
         }
     }
@@ -1560,20 +1829,42 @@ pub(super) fn compile(
     a.bind(ret_throw);
     epilogue(&mut a, false);
 
-    let code = a.finish();
+    if let Some(stub) = element_stub {
+        elements::emit(&mut a, stub, layout);
+    }
+    if let Some(stub) = direct_stub {
+        direct::emit(&mut a, stub);
+    }
+    let numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
+    Image {
+        numeric_offset,
+        code: a.finish(),
+        pc_offsets,
+        needs_global: ops
+            .iter()
+            .any(|o| matches!(o, Op::LoadName(..) | Op::LoadNameForCall(..))),
+    }
+}
+
+fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) -> Option<JitCode> {
+    let Image {
+        numeric_offset,
+        code,
+        pc_offsets,
+        needs_global,
+    } = image;
     let len = code.len();
     let mem = unsafe { sys::alloc_exec(code.as_ptr(), len) };
     if mem.is_null() {
         return None;
     }
     Some(JitCode {
+        numeric_entry: numeric_offset.map_or(0, |offset| mem as usize + offset),
         _prop_probes: prop_probes,
         mem,
         len,
         pc_offsets,
         max_stack,
-        needs_global: ops
-            .iter()
-            .any(|o| matches!(o, Op::LoadName(..) | Op::LoadNameForCall(..))),
+        needs_global,
     })
 }

@@ -336,6 +336,12 @@ pub struct JitCode {
     /// Whether any template reads `JitCtx::global_body` (free-name caches): frame setup skips
     /// the realm-global borrow otherwise.
     pub needs_global: bool,
+    /// Optional internal x64 entry for a guarded numeric expression. Owned by mem.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    pub(crate) numeric_entry: usize,
     /// Pins the shared x64 leaf probes referenced by this code allocation.
     #[cfg(all(
         target_arch = "x86_64",
@@ -1453,7 +1459,7 @@ mod asm {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1468,7 +1474,7 @@ fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_exec_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1501,7 +1507,7 @@ fn regexp_literal_exec_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<us
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_replace_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1523,7 +1529,7 @@ fn regexp_literal_replace_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_match_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -3775,7 +3781,26 @@ pub fn compile(
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[path = "jit_x64.rs"]
-mod x64;
+pub(crate) mod x64;
+
+/// The outer None keeps a pending chunk in the bytecode VM. An inner None
+/// permanently records an unsupported chunk. Forced-immediate JIT, small
+/// bodies and exceptionally large snapshots stay synchronous.
+pub(crate) fn compile_hot(
+    chunk: &Chunk,
+    layout: &crate::value::JitLayout,
+    ilayout: &crate::interpreter::InterpLayout,
+    _allow_background: bool,
+) -> Option<Option<JitCode>> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    if _allow_background && (128..=8192).contains(&chunk.jit_ops().len()) {
+        return x64::background::poll_or_start(chunk, layout, ilayout);
+    }
+    Some(compile(chunk, layout, ilayout))
+}
 
 #[cfg(all(
     target_arch = "x86_64",
