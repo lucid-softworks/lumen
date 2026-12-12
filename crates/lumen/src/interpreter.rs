@@ -5701,6 +5701,79 @@ impl Interp {
         }
     }
 
+    /// Commit a validated initializer on a fresh instance. The plan assigns
+    /// each argument at most once. On return all argument owners are consumed.
+    unsafe fn initialize_fields(
+        &self,
+        this: &Gc,
+        args: *mut Value,
+        argc: usize,
+        initializer_chunk: &crate::bytecode::Chunk,
+        plan: &crate::bytecode::InitializerPlan,
+        final_shape: u32,
+    ) {
+        let mut object = this.borrow_mut();
+        for field in 0..plan.len() {
+            let (slot, default, name, _) = initializer_chunk.jit_initializer_field(plan, field);
+            let value = if slot < argc {
+                let arg = unsafe { args.add(slot) };
+                if default.is_some() && !self.to_boolean(unsafe { &*arg }) {
+                    default.expect("default checked").clone()
+                } else {
+                    let value = unsafe { arg.read() };
+                    unsafe { arg.write(Value::Undefined) };
+                    value
+                }
+            } else {
+                default.cloned().unwrap_or(Value::Undefined)
+            };
+            object
+                .props
+                .append_proven_plain(name.clone(), Property::plain(value));
+        }
+        object.props.finish_proven_plain_shape(final_shape);
+        drop(object);
+        for k in 0..argc {
+            unsafe {
+                std::ptr::drop_in_place(args.add(k));
+            }
+        }
+    }
+
+    /// A forwarded constructor with a warmed, side-effect-free field plan
+    /// needs no physical frame. Recheck both live property paths and pinned
+    /// identities. Any miss leaves the fresh instance and arguments untouched.
+    unsafe fn cached_initializer(
+        &self,
+        chunk: &crate::bytecode::Chunk,
+        this: &Gc,
+        proto_ptr: usize,
+        args: *mut Value,
+        argc: usize,
+    ) -> Option<()> {
+        let epoch = crate::value::proto_epoch();
+        if epoch == u32::MAX || self.depth > MAX_EVAL_DEPTH - 2 {
+            return None;
+        }
+        let (name, init_cache, apply_cache) = chunk.jit_arguments_apply_forwarder()?;
+        let Value::Obj(init) = self.ic_shape_probe(Rc::as_ptr(this), name, init_cache.get())?
+        else {
+            return None;
+        };
+        let Value::Obj(apply) =
+            self.ic_shape_probe(Rc::as_ptr(&init), "apply", apply_cache.get())?
+        else {
+            return None;
+        };
+        let runtime = chunk.jit_forwarder_runtime(&init, Rc::as_ptr(&apply) as usize)?;
+        let plan = runtime.jit_initializer_plan()?;
+        let shapes = plan.cached_shapes(epoch, proto_ptr, 0)?;
+        unsafe {
+            self.initialize_fields(this, args, argc, &runtime, plan, shapes[plan.len() - 1]);
+        }
+        Some(())
+    }
+
     /// Execute `this.<initializer>.apply(this, arguments);` by forwarding the constructor's
     /// still-owned argument frame directly. The synthetic depth/gc step represents the elided
     /// native `Function.prototype.apply` call; the initializer's own call performs its normal
@@ -5797,7 +5870,7 @@ impl Interp {
                         if let Some(runtime) = &runtime {
                             chunk.cache_jit_forwarder_runtime(
                                 initializer_obj,
-                                apply_ptr,
+                                apply_obj,
                                 runtime.clone(),
                             );
                         }
@@ -5873,30 +5946,16 @@ impl Interp {
                 .jit_initializer_plan()
                 .expect("initializer plan checked above");
             chunk.note_forwarded_capacity(plan.len());
-            let mut object = this.borrow_mut();
-            for field in 0..plan.len() {
-                let (slot, default, name, _) = initializer_chunk.jit_initializer_field(plan, field);
-                let value = if slot < argc {
-                    let arg = unsafe { args.add(slot) };
-                    if default.is_some() && !self.to_boolean(unsafe { &*arg }) {
-                        default.expect("default checked").clone()
-                    } else {
-                        let value = unsafe { arg.read() };
-                        unsafe { arg.write(Value::Undefined) };
-                        value
-                    }
-                } else {
-                    default.cloned().unwrap_or(Value::Undefined)
-                };
-                object
-                    .props
-                    .append_proven_plain(name.clone(), Property::plain(value));
+            unsafe {
+                self.initialize_fields(
+                    this,
+                    args,
+                    argc,
+                    initializer_chunk,
+                    plan,
+                    shapes[plan.len() - 1],
+                );
             }
-            object
-                .props
-                .finish_proven_plain_shape(shapes[plan.len() - 1]);
-            drop(object);
-            drop_args();
             return Some(Ok(Value::Undefined));
         }
 
@@ -6189,6 +6248,12 @@ impl Interp {
                 self.depth -= 1;
                 return Some(Ok(Value::Obj(this)));
             }
+        }
+        if arguments_apply_forwarder
+            && unsafe { self.cached_initializer(chunk, &this, proto_ptr, args, argc) }.is_some()
+        {
+            self.depth -= 1;
+            return Some(Ok(Value::Obj(this)));
         }
         let this_val = Value::Obj(this.clone());
         let saved_ctor = std::mem::replace(&mut self.constructing, false);

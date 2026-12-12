@@ -799,7 +799,7 @@ struct ArgumentsForwarder {
 
 struct ForwarderRuntime {
     initializer: usize,
-    apply: usize,
+    apply: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     pin: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     chunk: Rc<Chunk>,
 }
@@ -6242,7 +6242,7 @@ impl Chunk {
             .as_ref()
             .filter(|runtime| {
                 runtime.initializer == initializer_ptr
-                    && runtime.apply == apply
+                    && runtime.apply.as_ptr() as usize == apply
                     && runtime.pin.as_ptr() == Rc::as_ptr(initializer)
             })
             .map(|runtime| runtime.chunk.clone())
@@ -6251,13 +6251,13 @@ impl Chunk {
     pub(crate) fn cache_jit_forwarder_runtime(
         &self,
         initializer: &crate::value::Gc,
-        apply: usize,
+        apply: &crate::value::Gc,
         runtime_chunk: Rc<Chunk>,
     ) {
         let initializer_ptr = Rc::as_ptr(initializer) as usize;
         *self.arguments_forwarder_runtime.borrow_mut() = Some(ForwarderRuntime {
             initializer: initializer_ptr,
-            apply,
+            apply: Rc::downgrade(apply),
             pin: Rc::downgrade(initializer),
             chunk: runtime_chunk,
         });
