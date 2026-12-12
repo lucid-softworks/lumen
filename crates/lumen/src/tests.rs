@@ -11899,6 +11899,58 @@ fn regexp_split_uses_species_and_captures() {
 }
 
 #[test]
+fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
+    assert_eq!(
+        run(r#"
+        let r = /(?<letter>[a-z])(\d)?/gd;
+        let text = "a1/b/".replace(r, "!");
+        let out = [text, r.lastIndex, RegExp.$1, RegExp.$2, RegExp.rightContext];
+        let sticky = /b/y;
+        sticky.lastIndex = 1;
+        out.push("abc".replace(sticky, "B"), sticky.lastIndex,
+                 "abc".replace(sticky, "B"), sticky.lastIndex);
+        out.push("😀".replace(/(?:)/gu, "_"), "😀".replace(/(?:)/g, "_").length,
+                 "\ud83dx\ude00".replace(/x/, ""));
+        out.join("|")
+        "#),
+        "!/!/|0|b||/|aBc|2|abc|0|_😀_|5|😀"
+    );
+}
+
+#[test]
+fn regexp_replacement_rechecks_exec_after_coercion_and_observes_last_index() {
+    assert_eq!(
+        run(r#"
+        let hits = [], r = /a/g;
+        let replacement = {toString() {
+            Object.defineProperty(r, "exec", {get() {
+                hits.push("get");
+                return function() { hits.push("call"); return null; };
+            }});
+            return "b";
+        }};
+        let a = "a".replace(r, replacement);
+        let sticky = /a/y;
+        sticky.lastIndex = {valueOf() {hits.push("index"); return 1;}};
+        let b = "ba".replace(sticky, "c");
+        let plain = /b/;
+        Object.defineProperty(plain, "flags", { get() {
+            hits.push("flags");
+            plain.exec = () => null;
+            return "";
+        }});
+        let c = "b".replace(plain, "z");
+        [a,b,c,sticky.lastIndex,hits.join(",")].join("|")
+        "#),
+        "a|bc|b|2|get,call,index,flags"
+    );
+    assert_eq!(
+        throws(r#"let r = /a/y; Object.freeze(r); "a".replace(r, "x")"#),
+        "TypeError"
+    );
+}
+
+#[test]
 fn regexp_replace_dollar_substitutions() {
     assert_eq!(
         run("'John Smith'.replace(/(\\w+)\\s(\\w+)/, '$2 $1')"),
