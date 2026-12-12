@@ -1,0 +1,56 @@
+{
+  "host": "Linux x86-64, AMD Ryzen 7 PRO 8845HS, rustc 1.99.1",
+  "shells": {
+    "merged": "51994e76041258bc765738edced4f30f677e4a3c",
+    "followup": "5887bec17cdcaea3734211364541c94d16825770",
+    "node": "24.22.3",
+    "bun": "1.4.4"
+  },
+  "revision": "1478218bdbfb0a2a01177b850f1c05a12637d14d",
+  "build": "cargo build --release -p lumen --bin lumen",
+  "order": "Each table records separate shell processes in execution order. Scores use scripts/bench-js-engine.mjs. Batch times use scripts/bench-js-workloads.mjs. Graph times use scripts/bench-js-graphs.js.",
+  "scores": [
+    {"shell":"merged","Richards":3633,"DeltaBlue":2112,"Crypto":13140,"RayTrace":5113,"EarleyBoyer":1765,"RegExp":2987,"Splay":6462,"NavierStokes":34326,"Score":5278},
+    {"shell":"followup","Richards":3509,"DeltaBlue":2140,"Crypto":13812,"RayTrace":5207,"EarleyBoyer":1901,"RegExp":3091,"Splay":6177,"NavierStokes":33768,"Score":5341},
+    {"shell":"followup","Richards":3580,"DeltaBlue":2147,"Crypto":14141,"RayTrace":5254,"EarleyBoyer":1850,"RegExp":2872,"Splay":6055,"NavierStokes":34429,"Score":5310},
+    {"shell":"merged","Richards":3488,"DeltaBlue":2105,"Crypto":12882,"RayTrace":5144,"EarleyBoyer":1829,"RegExp":2968,"Splay":5770,"NavierStokes":33882,"Score":5177},
+    {"shell":"node","Richards":54294,"DeltaBlue":117644,"Crypto":61734,"RayTrace":108260,"EarleyBoyer":110690,"RegExp":16762,"Splay":43915,"NavierStokes":60399,"Score":61702},
+    {"shell":"bun","Richards":72387,"DeltaBlue":71665,"Crypto":76118,"RayTrace":158654,"EarleyBoyer":81283,"RegExp":19871,"Splay":69007,"NavierStokes":52979,"Score":66224}
+  ],
+  "applicationBatchesMs": [
+    {"shell":"merged","acorn":"8.18.0","parse":{"iterations":3,"samples":[379,419,366],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[1290,1312,1308],"length":1427,"hash":979963346}},
+    {"shell":"followup","acorn":"8.18.0","parse":{"iterations":3,"samples":[332,380,337],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[88,86,88],"length":1427,"hash":979963346}},
+    {"shell":"node","acorn":"8.18.0","parse":{"iterations":3,"samples":[30,22,19],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[20,16,15],"length":1427,"hash":979963346}},
+    {"shell":"bun","acorn":"8.18.0","parse":{"iterations":3,"samples":[22,19,20],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[16,14,15],"length":1427,"hash":979963346}},
+    {"shell":"bun","acorn":"8.18.0","parse":{"iterations":3,"samples":[23,21,19],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[19,14,13],"length":1427,"hash":979963346}},
+    {"shell":"node","acorn":"8.18.0","parse":{"iterations":3,"samples":[30,24,21],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[21,16,17],"length":1427,"hash":979963346}},
+    {"shell":"followup","acorn":"8.18.0","parse":{"iterations":3,"samples":[353,389,359],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[91,90,87],"length":1427,"hash":979963346}},
+    {"shell":"merged","acorn":"8.18.0","parse":{"iterations":3,"samples":[377,387,332],"length":847005,"hash":1083474276},"scan":{"iterations":1000,"samples":[1302,1314,1312],"length":1427,"hash":979963346}}
+  ],
+  "graphsMs": [
+    {"shell":"node","layout":9,"shortHistory":18,"longHistory":52},
+    {"shell":"bun","layout":8,"shortHistory":11,"longHistory":14},
+    {"shell":"merged","layout":173,"shortHistory":290,"longHistory":384},
+    {"shell":"followup","layout":116,"shortHistory":287,"longHistory":430},
+    {"shell":"followup","layout":114,"shortHistory":277,"longHistory":390},
+    {"shell":"merged","layout":181,"shortHistory":308,"longHistory":396},
+    {"shell":"bun","layout":7,"shortHistory":10,"longHistory":16},
+    {"shell":"node","layout":10,"shortHistory":15,"longHistory":44},
+    {"shell":"node","layout":9,"shortHistory":17,"longHistory":47},
+    {"shell":"bun","layout":7,"shortHistory":11,"longHistory":17},
+    {"shell":"merged","layout":172,"shortHistory":325,"longHistory":431},
+    {"shell":"followup","layout":122,"shortHistory":285,"longHistory":405},
+    {"shell":"followup","layout":121,"shortHistory":301,"longHistory":398},
+    {"shell":"merged","layout":172,"shortHistory":295,"longHistory":382},
+    {"shell":"bun","layout":7,"shortHistory":10,"longHistory":15},
+    {"shell":"node","layout":9,"shortHistory":15,"longHistory":43},
+    {"shell":"node","layout":12,"shortHistory":19,"longHistory":50},
+    {"shell":"bun","layout":8,"shortHistory":13,"longHistory":17},
+    {"shell":"merged","layout":168,"shortHistory":293,"longHistory":388},
+    {"shell":"followup","layout":118,"shortHistory":291,"longHistory":397},
+    {"shell":"followup","layout":117,"shortHistory":270,"longHistory":396},
+    {"shell":"merged","layout":175,"shortHistory":306,"longHistory":398},
+    {"shell":"bun","layout":7,"shortHistory":12,"longHistory":15},
+    {"shell":"node","layout":10,"shortHistory":16,"longHistory":42}
+  ]
+}

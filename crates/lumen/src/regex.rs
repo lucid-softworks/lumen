@@ -174,9 +174,10 @@ enum FirstFilter {
 }
 
 /// Compute the [`FirstFilter`] by ε-walking the program from its entry: through saves, jumps,
-/// splits, capture clears and marks, collecting the first thing each path does. Anything not
-/// modelled (assertions other than a uniform leading `^`, backrefs, lookarounds, inline flags,
-/// or an ε-reachable `Match` — an empty-matchable pattern) disables the filter.
+/// splits, capture clears and marks. A successful assertion consumes no input, so the
+/// following atom is still required at the same position. The matcher checks the assertion
+/// and any captures at each candidate. Backreferences, inline flags and paths reaching
+/// Match without consuming input disable the filter.
 fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
     let mut atoms: Vec<Rep> = Vec::new();
     let mut asserts = 0usize;
@@ -188,7 +189,13 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
         }
         seen[pc] = true;
         match &prog[pc] {
-            Inst::Save(_) | Inst::ClearCaps(..) | Inst::SetMark(_) => stack.push(pc + 1),
+            Inst::Save(_)
+            | Inst::ClearCaps(..)
+            | Inst::SetMark(_)
+            | Inst::WordBoundary(_)
+            | Inst::Look { .. }
+            | Inst::LookBehind { .. }
+            | Inst::AssertEnd => stack.push(pc + 1),
             Inst::Jmp(t) => stack.push(*t),
             Inst::Split(a, b) => {
                 stack.push(*a);
@@ -890,8 +897,7 @@ impl Regex {
     }
 
     /// Whether a match could begin with element `c` — the [`FirstFilter::Atoms`] predicate.
-    /// Deliberately a superset of what the matcher accepts (e.g. `Any` only excludes `\n`), so a
-    /// pass costs a wasted attempt at worst; only a reject skips work.
+    /// Only a rejection skips work. Every candidate still runs the full matcher.
     fn first_matches(&self, atoms: &[Rep], c: u32) -> bool {
         let unicode = self.unicode || self.flags.contains('v');
         atoms.iter().any(|rep| match rep {
@@ -910,7 +916,7 @@ impl Regex {
                         }
                     })
             }
-            Rep::Any => self.dotall || c != '\n' as u32,
+            Rep::Any => self.dotall || !is_line_terminator_u32(c),
             Rep::Class(cc) => cc.matches(c, self.ignore_case, unicode),
         })
     }
@@ -2646,7 +2652,7 @@ impl<I: ReInput> Matcher<I> {
     fn rep_matches(&self, rep: &Rep, c: u32) -> bool {
         match rep {
             Rep::Char(ch) => self.eqc_uu(c, *ch),
-            Rep::Any => self.dotall() || c != '\n' as u32,
+            Rep::Any => self.dotall() || !is_line_terminator_u32(c),
             Rep::Class(cc) => cc.matches(c, self.icase(), self.unicode),
         }
     }
@@ -2703,7 +2709,9 @@ impl<I: ReInput> Matcher<I> {
                     }
                     match (self.caps[2 * group], self.caps[2 * group + 1]) {
                         (Some(a), Some(b)) if a != b => {
-                            let first = self.input.at(a.min(b));
+                            let first =
+                                self.input
+                                    .at(if self.back { a.max(b) - 1 } else { a.min(b) });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
@@ -2729,7 +2737,7 @@ impl<I: ReInput> Matcher<I> {
                     });
                     match captured {
                         Some((a, b)) if a != b => {
-                            let first = self.input.at(a);
+                            let first = self.input.at(if self.back { b - 1 } else { a });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
@@ -2894,17 +2902,22 @@ impl<I: ReInput> Matcher<I> {
                     greedy,
                 } => {
                     let (min, max, greedy) = (*min, *max, *greedy);
-                    // Consume as many as the input allows (up to `max`), iteratively.
-                    let cap = max.unwrap_or(usize::MAX);
+                    // A lazy repeat can finish at its minimum. Scanning the full
+                    // suffix first makes repeated short matches quadratic.
                     let room = if self.back {
                         pos
                     } else {
                         self.input.len() - pos
                     };
-                    let idx = |k: usize| if self.back { pos - 1 - k } else { pos + k };
+                    let limit = max.unwrap_or(room).min(room);
+                    if min > limit {
+                        return false;
+                    }
+                    let cap = if greedy { limit } else { min };
+                    let back = self.back;
+                    let idx = |k: usize| if back { pos - 1 - k } else { pos + k };
                     let mut avail = 0;
                     while avail < cap
-                        && avail < room
                         && self.rep_matches(rep, self.input.at(idx(avail)))
                     {
                         avail += 1;
@@ -2939,7 +2952,7 @@ impl<I: ReInput> Matcher<I> {
                             {
                                 return true;
                             }
-                            if n == avail {
+                            if n == limit || !self.rep_matches(rep, self.input.at(idx(n))) {
                                 return false;
                             }
                             n += 1;
@@ -3490,6 +3503,87 @@ mod internal_engine_diagnostics {
     fn legacy_identity_escaped_punctuation_compiles() {
         super::Regex::new(r#"(^|[^\\])\"\\\/Qngr\((-?[0-9]+)\)\\\/\""#, "g")
             .expect("internal matcher should accept legacy identity escapes");
+    }
+
+    #[test]
+    fn assertions_filter_search_starts_but_still_check_each_candidate() {
+        let input = crate::lstr::LStr::from("xaa xab ab");
+        let text = super::ReText::new_rc(false, &input);
+        for (pattern, span) in [
+            (r"\bab", Some((8, 10))),
+            (r"\Bab", Some((5, 7))),
+            (r"(?<=x)ab", Some((5, 7))),
+            (r"(?<!x)ab", Some((8, 10))),
+            (r"(?=ab)aa", None),
+            (r"(?!aa)a", Some((2, 3))),
+            (r"\b(?:ab|)", Some((0, 0))),
+            (r"(?=x)|ab", Some((0, 0))),
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            assert_eq!(
+                re.exec_text_shared(&text, 0).and_then(|m| m[0]),
+                span,
+                "{pattern}"
+            );
+        }
+        let re = super::Regex::new(r"(?=(ab))a", "y").unwrap();
+        assert!(re.exec_text_shared(&text, 4).is_none());
+        let caps = re.exec_text_shared(&text, 5).unwrap();
+        assert_eq!(caps[0], Some((5, 6)));
+        assert_eq!(caps[1], Some((5, 7)));
+    }
+
+    #[test]
+    fn repeated_dot_respects_all_line_terminators_and_scoped_flags() {
+        for separator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            let input = crate::lstr::LStr::from(format!("a{separator}b").as_str());
+            let text = super::ReText::new_rc(false, &input);
+            for pattern in [r"^.+$", r"^.*?b$", r"^.{3}$", r"(?=.{2})a", r"(?<=.{2})b"] {
+                for (flags, matches) in [("", false), ("s", true)] {
+                    let re = super::Regex::new(pattern, flags).unwrap();
+                    assert_eq!(
+                        re.exec_text_shared(&text, 0).is_some(),
+                        matches,
+                        "{pattern}"
+                    );
+                }
+            }
+            for (pattern, flags, matches) in [(r"^(?s:.*)b", "", true), (r"^(?-s:.*)b", "s", false)]
+            {
+                let re = super::Regex::new(pattern, flags).unwrap();
+                assert_eq!(re.exec_text_shared(&text, 0).is_some(), matches);
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_repeat_bounds_and_reverse_backreferences() {
+        let input = crate::lstr::LStr::from("ab12abX");
+        let text = super::ReText::new_rc(false, &input);
+        for pattern in [
+            r"(?<=\1.*?(ab))X",
+            r"(?<=\1.{1,2}?(ab))X",
+            r"(?<=\k<t>.*?(?:(?<t>ab)|(?<t>cd)))X",
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            let m = re.exec_text_shared(&text, 0).unwrap();
+            assert_eq!(m[0], Some((6, 7)));
+            assert_eq!(m[1], Some((4, 6)));
+        }
+        for (pattern, span) in [
+            (r"^a.*?b", Some((0, 2))),
+            (r"^a.{1,3}?b", None),
+            (r"^a.{1,4}?b", Some((0, 6))),
+            (r"^a.{0,0}?b", Some((0, 2))),
+            (r"^a\d*?X", None),
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            assert_eq!(
+                re.exec_text_shared(&text, 0).and_then(|m| m[0]),
+                span,
+                "{pattern}"
+            );
+        }
     }
 
     #[test]

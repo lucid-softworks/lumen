@@ -60,7 +60,16 @@ pub(super) fn store(
     {
         return false;
     }
-    let stack = matches!(recv, PropRecv::StackStore);
+    let append = matches!(recv, PropRecv::StackAppend);
+    let stack = matches!(recv, PropRecv::StackStore | PropRecv::StackAppend);
+    if append {
+        // Only Number + Number is side-effect free. Keep the original
+        // operands for string concatenation, coercions and failed stores.
+        a.cmp_byte_r13(-32, 4);
+        a.jcc(0x85, slow);
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, slow);
+    }
     emit_prop_receiver(a, recv, slow);
     if stack {
         // The receiver will be released after the field is replaced.
@@ -114,6 +123,29 @@ pub(super) fn store(
         crate::value::PROP_WRITABLE as u8,
     ]);
     a.jcc(0x85, slow);
+    if append {
+        // The RHS can change the property. Add the saved LHS, then
+        // replace the live entry checked above, never re-read the LHS.
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xe8]); // xmm0 = lhs
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x58, 0x45, 0xf8]); // += rhs
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, slow); // canonicalize NaNs in the helper
+        a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xc0]); // r8 = result
+    } else {
+        pack_top(a, slow);
+    }
+    replace(a, value, strong, stack, false, slow);
+    if stack {
+        a.bytes(&[0x49, 0xff, 0x8a]); // dec [r10 + strong]
+        a.bytes(&strong.to_le_bytes());
+        a.add_sp(if append { -48 } else { -32 });
+    } else {
+        a.add_sp(-16);
+    }
+    true
+}
+
+fn pack_top(a: &mut Asm, slow: usize) {
     use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
     // rax is the destination entry, r8 holds the incoming packed word.
     let packed = a.label();
@@ -152,15 +184,6 @@ pub(super) fn store(
     }
     a.jmp(slow);
     a.bind(packed);
-    replace(a, value, strong, stack, false, slow);
-    if stack {
-        a.bytes(&[0x49, 0xff, 0x8a]); // dec [r10 + strong]
-        a.bytes(&strong.to_le_bytes());
-        a.add_sp(-32);
-    } else {
-        a.add_sp(-16);
-    }
-    true
 }
 
 // rax addresses a checked, writable own entry. The shape alone
@@ -415,4 +438,68 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.jcc(0x85, miss);
     a.bytes(&[0x48, 0x8b, 0x90]); // rdx = array length, always a number
     a.bytes(&value.to_le_bytes());
+}
+
+/// charCodeAt and codePointAt agree for in-bounds ASCII characters. The
+/// identity probe has selected a live CallIc. Keep r8 and r10 intact for
+/// the normal call if the receiver, index, ownership or poll checks fail.
+pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
+    let other = a.label();
+    a.mem(
+        &[0x41, 0x80],
+        0xb8,
+        std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32,
+    );
+    a.bytes(&[bytecode::INTRINSIC_ASCII_CODE_UNIT]);
+    a.jcc(0x85, other);
+    a.bytes(&[0xe8]);
+    a.rel32(stub);
+    a.bytes(&[0x85, 0xc0]);
+    a.jcc(0x85, done);
+    a.bind(other);
+}
+
+pub(super) fn code_unit_stub(
+    a: &mut Asm,
+    stub: usize,
+    strong: i32,
+    interp: &crate::interpreter::InterpLayout,
+) {
+    use crate::lstr;
+    let miss = a.label();
+    a.bind(stub);
+    a.cmp_byte_r13(-48, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8]); // r9 = string
+    a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
+    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, miss);
+    // ToIntegerOrInfinity truncates. cvttsd2si gives i64::MIN for NaN
+    // and overflow. Unsigned comparison sends those and negatives to JS.
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = index
+    a.mem(&[0x41, 0x8b], 0x81, lstr::LEN_OFF as i32);
+    a.bytes(&[0x48, 0x39, 0xc1]);
+    a.jcc(0x83, miss);
+    a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx = callee
+    a.mem(&[0x49, 0x83], 0xb9, 0); // LStr strong count
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x48, 0x83], 0xba, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    super::numeric_call::poll(a, interp.depth as i32, interp.gc_tick as i32, miss);
+    a.mem(&[0x41, 0x89], 0x83, interp.gc_tick as i32);
+    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
+    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
+    a.bytes(&[0x49, 0xff, 0x09]);
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]); // xmm0 = code unit as double
+    a.add_sp(-32);
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(miss);
+    a.bytes(&[0x31, 0xc0, 0xc3]);
 }

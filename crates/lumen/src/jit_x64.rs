@@ -43,6 +43,7 @@ enum PropRecv {
     This,
     Slot(u16),
     StackStore,
+    StackAppend,
     StackMethod {
         string_proto: Option<i32>,
         array: bool,
@@ -492,10 +493,15 @@ fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
             a.jcc(0x85, slow);
             a.mem(&[0x4d, 0x8b], 0x97, off + 8);
         }
-        PropRecv::StackStore => {
-            a.cmp_byte_r13(-32, 8);
+        PropRecv::StackStore | PropRecv::StackAppend => {
+            let off = if matches!(recv, PropRecv::StackAppend) {
+                -48
+            } else {
+                -32
+            };
+            a.cmp_byte_r13(off, 8);
             a.jcc(0x85, slow);
-            a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]); // r10 = receiver below value
+            a.bytes(&[0x4d, 0x8b, 0x55, (off + 8) as u8]); // r10 = receiver below operand(s)
         }
         PropRecv::StackMethod { string_proto, .. } => {
             let object = a.label();
@@ -1286,6 +1292,7 @@ fn emit_code(
     let mut retries = Vec::new();
     let mut direct_stub = None;
     let mut element_stub = None;
+    let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
     for (pc, op) in ops.iter().enumerate() {
@@ -1827,6 +1834,15 @@ fn emit_code(
                         );
                     }
                     if matches!(op, Op::CallWithThis(..)) {
+                        if *argc == 1
+                            && rc_ok
+                            && ilayout.valid
+                            && i32::try_from(ilayout.depth).is_ok()
+                            && i32::try_from(ilayout.gc_tick).is_ok()
+                        {
+                            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+                            fast_paths::code_unit(&mut a, stub, done);
+                        }
                         fast_paths::builtin(
                             &mut a,
                             pc,
@@ -1977,19 +1993,28 @@ fn emit_code(
                 a.helper_spflag(H_GET_PROP, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..) | Op::SetPropDrop(..) => {
+            Op::SetPropThisDrop(..)
+            | Op::SetPropLocalDrop(..)
+            | Op::SetPropDrop(..)
+            | Op::AppendProp(..) => {
                 let recv = match op {
                     Op::SetPropLocalDrop(slot, ..) => PropRecv::Slot(*slot),
                     Op::SetPropDrop(..) => PropRecv::StackStore,
+                    Op::AppendProp(..) => PropRecv::StackAppend,
                     _ => PropRecv::This,
                 };
                 let slow = a.label();
                 let done = a.label();
+                let helper = if matches!(op, Op::AppendProp(..)) {
+                    H_EXEC
+                } else {
+                    H_SET_PROP
+                };
                 if fast_paths::store(&mut a, layout, recv, chunk.site(pc).cache, slow) {
-                    cold.push((slow, done, H_SET_PROP, pc as u32));
+                    cold.push((slow, done, helper, pc as u32));
                 } else {
                     a.bind(slow);
-                    a.helper_spflag(H_SET_PROP, pc as u32, unwind);
+                    a.helper_spflag(helper, pc as u32, unwind);
                 }
                 a.bind(done);
             }
@@ -2036,6 +2061,9 @@ fn emit_code(
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
+    }
+    if let Some(stub) = code_unit_stub {
+        fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
     }
     if let Some(stub) = direct_stub {
         direct::emit(&mut a, stub);

@@ -53,9 +53,18 @@ pub(super) fn emit(
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
     let mut depth = 0u8;
     let mut reads_this = false;
+    let mut objects = 0u8;
+    let mut numbers = 0u8;
     for &op in body {
         match op {
-            Op::LoadLocal(s) if (s as usize) < argc => depth += 1,
+            Op::LoadLocal(s) if (s as usize) < argc => {
+                numbers |= 1 << s;
+                depth += 1;
+            }
+            Op::GetPropLocal(s, ..) if (s as usize) < argc => {
+                objects |= 1 << s;
+                depth += 1;
+            }
             Op::Const(k) if chunk.jit_const_num(k).is_some() => depth += 1,
             Op::GetPropThis(..) => {
                 reads_this = true;
@@ -68,7 +77,7 @@ pub(super) fn emit(
             return None;
         }
     }
-    if depth != 1 {
+    if depth != 1 || objects & numbers != 0 {
         return None;
     }
     let start = a.code.len();
@@ -83,9 +92,12 @@ pub(super) fn emit(
         a.cmp_byte_r13(receiver, 8);
         a.jcc(0x85, miss);
     }
-    // Check even unused parameters: the commit discards them without drops.
+    // Unused arguments must still be numbers. Object arguments stay
+    // rooted in their slots until all data and ownership guards pass.
+    let argument = |i: usize| callee + 16 * (i as i32 + 1);
+    let borrowed = (0..argc).filter(|i| objects & (1 << i) != 0);
     for i in 0..argc {
-        a.cmp_byte_r13(callee + 16 * (i as i32 + 1), 4);
+        a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
     }
     depth = 0;
@@ -100,13 +112,16 @@ pub(super) fn emit(
                 super::numeric_loop::constant(a, depth, chunk.jit_const_num(k).unwrap());
                 depth += 1;
             }
-            Op::GetPropThis(_, cache) => {
+            Op::GetPropThis(_, cache) | Op::GetPropLocal(_, _, cache) => {
                 field(
                     a,
                     layout,
                     offsets,
                     chunk.jit_cache_ptr(cache),
-                    Some(receiver),
+                    Some(match op {
+                        Op::GetPropLocal(slot, ..) => argument(slot as usize),
+                        _ => receiver,
+                    }),
                     depth,
                     miss,
                 );
@@ -124,24 +139,31 @@ pub(super) fn emit(
             }
         }
     }
-    // Keep the normal call's depth limit and GC polling cadence. The helper
-    // owns the polling call, including any collection or exception it raises.
-    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11=interp
-    a.bytes(&[0x41, 0x81, 0xbb]);
-    a.bytes(&depth_off.to_le_bytes());
-    a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
-    a.jcc(0x83, miss);
-    a.bytes(&[0x41, 0x8b, 0x83]);
-    a.bytes(&tick.to_le_bytes());
-    a.bytes(&[0xff, 0xc0, 0xa9]);
-    a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
-    a.jcc(0x84, miss);
+    poll(a, depth_off, tick, miss);
     a.bytes(&[0x49, 0x8b, 0x95]);
     a.bytes(&(callee + 8).to_le_bytes()); // rdx=callee RcBox
     a.bytes(&[0x48, 0x83, 0xba]);
     a.bytes(&strong.to_le_bytes());
     a.bytes(&[1]);
     a.jcc(0x86, miss);
+    // A decrement is drop-free only while another strong owner remains.
+    // If two inputs alias, use the regular call to handle their combined
+    // count. Nothing below can invoke JS between checking and committing.
+    for i in borrowed.clone() {
+        a.mem(&[0x4d, 0x8b], 0x8d, argument(i) + 8); // r9 = argument RcBox
+        a.bytes(&[0x49, 0x39, 0xd1]); // compare with callee
+        a.jcc(0x84, miss);
+        for j in borrowed.clone().take_while(|&j| j < i) {
+            a.mem(&[0x4d, 0x39], 0x8d, argument(j) + 8);
+            a.jcc(0x84, miss);
+        }
+        a.mem(&[0x49, 0x83], 0xb9, strong);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    if objects != 0 {
+        a.bytes(&[0x4d, 0x89, 0xe9]); // r9 = argument top before popping this
+    }
     let plain = a.label();
     let pop_this = a.label();
     a.bytes(&[0xf6, 0xc1, 1]);
@@ -158,11 +180,19 @@ pub(super) fn emit(
     a.bytes(&strong.to_le_bytes());
     a.bytes(&[1]);
     a.jcc(0x86, miss);
+    for i in borrowed.clone() {
+        a.mem(&[0x49, 0x39], 0x8d, argument(i) + 8); // compare with receiver
+        a.jcc(0x84, miss);
+    }
     a.bytes(&[0x48, 0xff, 0x89]);
     a.bytes(&strong.to_le_bytes());
     a.bind(pop_this);
     a.add_sp(-16);
     a.bind(plain);
+    for i in borrowed {
+        a.mem(&[0x49, 0x8b], 0x89, argument(i) + 8); // rcx = argument RcBox
+        a.mem(&[0x48, 0xff], 0x89, strong);
+    }
     a.bytes(&[0x41, 0x89, 0x83]);
     a.bytes(&tick.to_le_bytes());
     a.bytes(&[0x48, 0xff, 0x8a]);
@@ -175,6 +205,23 @@ pub(super) fn emit(
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
     Some(start)
+}
+
+/// On success r11 holds the interpreter and eax the next GC tick.
+/// Commit that tick only after all other guards have passed.
+pub(super) fn poll(a: &mut Asm, depth_off: i32, tick: i32, miss: usize) {
+    // Keep the normal call's depth limit and GC polling cadence. The helper
+    // owns the polling call, including any collection or exception it raises.
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11=interp
+    a.bytes(&[0x41, 0x81, 0xbb]);
+    a.bytes(&depth_off.to_le_bytes());
+    a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
+    a.jcc(0x83, miss);
+    a.bytes(&[0x41, 0x8b, 0x83]);
+    a.bytes(&tick.to_le_bytes());
+    a.bytes(&[0xff, 0xc0, 0xa9]);
+    a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
+    a.jcc(0x84, miss);
 }
 
 // First-way own numeric field only. A cold or polymorphic miss lets the

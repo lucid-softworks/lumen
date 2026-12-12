@@ -36,6 +36,52 @@ Each engine runs twice in reverse order with three timed batches per process.
 These tests exercise parsing, allocation, serialization and capture handling.
 They do not cover module loading, I/O or end-to-end application startup.
 
+## Graph workloads
+
+Run `scripts/bench-js-graphs.js` directly in each shell. The script reports
+elapsed milliseconds and checksums for three synthetic workloads. Layout
+updates velocities and coordinates across a spring graph with pinned nodes,
+then hashes every final position rounded to a thousandth. The history runs
+build 192 linked task lists of 4,096 nodes each. One retains two revisions
+and the other retains 56. Both verify the surviving links and sum task and
+group IDs. These results are separate from the eight-workload score.
+
+```sh
+node scripts/bench-js-graphs.js
+bun scripts/bench-js-graphs.js
+target/release/lumen scripts/bench-js-graphs.js
+```
+
+## Follow-up to #62
+
+The [follow-up measurements](benchmarks/x64-followup-2026-12-12.json)
+compare the merged tree at `51994e76` with `5887bec1` on the same host.
+Save the merged shell as `target/merged` and rebuild the follow-up release.
+Run each command separately. Repeat the graph loop three times.
+
+```sh
+node scripts/bench-js-engine.mjs target/merged target/release/lumen target/release/lumen target/merged node bun
+node scripts/bench-js-workloads.mjs target/merged target/release/lumen node bun bun node target/release/lumen target/merged
+for engine in node bun target/merged target/release/lumen target/release/lumen target/merged bun node
+do
+  "$engine" scripts/bench-js-graphs.js
+done
+```
+
+The suite scores moved from 5,278 and 5,177 to 5,341 and 5,310. Node scored
+61,702 and Bun scored 66,224. Two runs per Lumen build give limited evidence
+for a small overall change. The clearest gains were in the source scan that
+uses capture names and offsets, and the spring layout. The long-history
+median rose slightly and the timing ranges overlapped.
+
+| Median milliseconds over six samples | Merged #62 | Follow-up | Node | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| Parse and serialize | 378 | 356 | 23 | 20.5 |
+| Source scan with captures | 1,310 | 88 | 16.5 | 14.5 |
+| Layout | 172.5 | 117.5 | 9.5 | 7 |
+| Two revisions retained | 300.5 | 286 | 16.5 | 11 |
+| 56 revisions retained | 392 | 397.5 | 45.5 | 15.5 |
+
 ## What the engine checks
 
 - **Numeric and array loops.** The x86-64 backend guards external values,
@@ -48,11 +94,25 @@ They do not cover module loading, I/O or end-to-end application startup.
   before consuming a result. A changed receiver can still use another way in
   the live property cache. The first two named entries fit inside an x86-64
   object. Native probes check storage and length before reading a slot.
+  Small arithmetic functions can borrow numeric fields from object arguments
+  when each argument has another owner. Aliases, getters and proxies use
+  ordinary calls. Numeric `+=` uses the saved left operand and rechecks
+  whether the field is writable after evaluating the right operand.
+- **Strings.** Direct byte loads for `charCodeAt` and `codePointAt` require
+  the original builtin, an ASCII receiver and an in-bounds numeric index.
+  The full implementation handles Unicode, coercions and missing indices.
+- **Collection.** The sweep checks for a GC pin before probing the tables
+  for maps, typed arrays and other pinned objects. The heap snapshot keeps
+  the object alive until its metadata has been removed.
 - **Literal construction.** Small primitive arrays share a buffer until
   mutation. Each array has its own identity, length and named properties.
 - **RegExp.** A non-global replacement must still coerce `lastIndex`, even
   when the match starts at zero. A customized value takes the full builtin
-  path. The split fast path checks the realm's actual species getter.
+  path. The split fast path checks the realm's actual species getter. Search
+  can rule out positions by looking past zero-width assertions to the first
+  required character. The matcher still checks assertions and computes
+  captures at each candidate. Lazy single-atom repeats start at their minimum
+  and consume more input only when the continuation fails.
 
 Run `cargo test -p lumen` for the engine tests. The regression cases compare
 the interpreter and JIT across mutation, aliases, exceptions, numeric edge

@@ -42,12 +42,13 @@ impl Props {
         self.note_structural();
         self.entries.clear();
         self.elems.clear();
-        self.elems.mirror_clear();
         self.mirror_flags = MIRROR_OK | MIRROR_ALL_I32 | MIRROR_NO_HOLES;
         self.mirror_holes = 0;
         self.len_slot.set(NO_SLOT);
         self.proto_slot.set(NO_SLOT);
-        self.shape = shape_fresh();
+        // All keys are gone. Reuse the empty shape instead of consuming
+        // a new shape id for every unreachable object in a cycle.
+        self.shape = super::SHAPE_EMPTY;
     }
 
     /// Insert a key *known to be absent* (the caller shape-validated the map), landing on a

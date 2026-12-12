@@ -64,7 +64,10 @@ impl Site {
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
-            Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) | Op::SetPropDrop(n, c) => {
+            Op::SetPropThisDrop(n, c)
+            | Op::SetPropLocalDrop(_, n, c)
+            | Op::SetPropDrop(n, c)
+            | Op::AppendProp(n, c) => {
                 // Indexed keys must also maintain the numeric element mirror.
                 if !chunk
                     .jit_name(n)
