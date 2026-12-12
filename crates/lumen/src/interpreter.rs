@@ -6086,7 +6086,6 @@ impl Interp {
         };
         let proto_ptr = Rc::as_ptr(&proto) as usize;
         let this = crate::value::Object::new_with_capacity(Some(proto), instance_capacity);
-        let this_val = Value::Obj(this.clone());
         // --- committed: identical shape to call_jit_cached's committed path ---
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -6188,9 +6187,10 @@ impl Interp {
                     }
                 }
                 self.depth -= 1;
-                return Some(Ok(this_val));
+                return Some(Ok(Value::Obj(this)));
             }
         }
+        let this_val = Value::Obj(this.clone());
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         // The body runs with new.target = the callee (what the layered path's pending-new-target
         // handoff produces for `new F()`); compiled chunks can't read it directly, but natives
