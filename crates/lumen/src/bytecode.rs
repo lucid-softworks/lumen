@@ -32,8 +32,6 @@ pub(crate) mod inline_closure;
 mod inline_frames;
 mod inlining;
 mod iterator_entry;
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod literal_factory;
 #[cfg(test)]
 mod logical_assignment;
 mod name_path;
@@ -44,7 +42,6 @@ mod computed_objects;
 mod named_functions;
 mod object_literal;
 mod parameters;
-pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
@@ -747,9 +744,6 @@ pub struct Chunk {
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
-    #[cfg(target_arch = "x86_64")]
-    literal_program: std::cell::RefCell<Option<Box<literal_factory::Program>>>,
-    regexp_loops: std::cell::OnceCell<Vec<regexp_loop::Loop>>,
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
     /// One [`CallSite`] per `Call`/`CallWithThis` site (the JIT→JIT fast call's callee cache).
     call_caches: Vec<CallSite>,
@@ -2275,9 +2269,6 @@ fn compile_inner(
         simple_constructor_plan: std::cell::OnceCell::new(),
         arguments_forwarder: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
-        #[cfg(target_arch = "x86_64")]
-        literal_program: Default::default(),
-        regexp_loops: std::cell::OnceCell::new(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
@@ -7371,8 +7362,9 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     }
 }
 
-/// Process discarded regexp calls at the loop header. Any guard miss
-/// leaves the index and all observable JS state untouched.
+/// Batch the canonical `for (i=...; i<limit; i++) re.exec(strings[i]);` shape. The generated
+/// code calls this before the ordinary loop header. A zero result declines without side effects,
+/// one means the helper completed the loop and updated the index slot, and two propagates a throw.
 pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     ctx: *mut crate::jit::JitCtx,
     head: u32,
@@ -7388,9 +7380,20 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
     let pc = head as usize;
-    let [Op::LoadLocal(local0), Op::Const(limit_const), ..] = &chunk.ops[pc..] else {
+    let Some(
+        [Op::LoadLocal(local0), Op::Const(limit_const), Op::Lt, Op::JumpIfFalse(exit), Op::LoadName(re_name, re_cache), Op::GetMethod(exec_name, _), Op::LoadName(array_name, array_cache), Op::LoadLocal(local1), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, Op::UpdateLocal(local2, UpdKind::IncDiscard), Op::Jump(back)],
+    ) = chunk.ops.get(pc..pc + 13)
+    else {
         decline!();
     };
+    if local0 != local1
+        || local0 != local2
+        || *back != head
+        || *exit as usize != pc + 13
+        || chunk.names[*exec_name as usize].as_ref() != "exec"
+    {
+        decline!();
+    }
     let Value::Num(limit_num) = chunk.consts[*limit_const as usize] else {
         decline!();
     };
@@ -7401,7 +7404,7 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     {
         decline!();
     }
-    let Value::Num(index_num) = *ctx.slots.add(*local0 as usize) else {
+    let Value::Num(mut index_num) = *ctx.slots.add(*local0 as usize) else {
         decline!();
     };
     if !index_num.is_finite()
@@ -7420,18 +7423,107 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let Some(final_index) = regexp_loop::run(
-        chunk,
-        i,
-        &env,
-        pc,
-        *local0,
-        index_num as usize,
-        limit_num as usize,
-    ) else {
+    let Some(regexp) = chunk
+        .name_ic_hit(i, &env, *re_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *re_name, *re_cache))
+    else {
         decline!();
     };
-    *ctx.slots.add(*local0 as usize) = Value::Num(final_index);
+    let Some(strings) = chunk
+        .name_ic_hit(i, &env, *array_cache)
+        .or_else(|| chunk.name_ic_fill(i, &env, *array_name, *array_cache))
+    else {
+        decline!();
+    };
+    drop(env);
+
+    // Prove the repeated GetMethod is the realm's untouched built-in RegExp#exec data property.
+    let (Value::Obj(re_obj), Value::Obj(array_obj)) = (&regexp, &strings) else {
+        decline!();
+    };
+    let Some(re_proto) = i.extra_protos.get("RegExp") else {
+        return 0;
+    };
+    {
+        let b = re_obj.borrow();
+        if b.props.contains("exec")
+            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, re_proto))
+            || !i.regexps.contains_key(&(Rc::as_ptr(re_obj) as usize))
+        {
+            decline!();
+        }
+    }
+    let canonical_exec = {
+        let p = re_proto.borrow();
+        match p.props.get("exec") {
+            Some(prop) if !prop.accessor() => prop.value(),
+            _ => decline!(),
+        }
+    };
+    let Value::Obj(exec_obj) = canonical_exec else {
+        decline!();
+    };
+    if !matches!(
+        exec_obj.borrow().call,
+        crate::value::Callable::Native(function)
+            if function as usize == crate::builtins::regexp_exec as *const () as usize
+    ) {
+        decline!();
+    }
+
+    let regexp_matcher = match i.regexps.get(&(Rc::as_ptr(re_obj) as usize)) {
+        Some(matcher) => matcher.clone(),
+        None => decline!(),
+    };
+    {
+        let b = re_obj.borrow();
+        let Some(last_index) = b.props.get("lastIndex") else {
+            decline!();
+        };
+        if last_index.accessor()
+            || !last_index.writable()
+            || !matches!(
+                last_index.value(),
+                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
+            )
+        {
+            decline!();
+        }
+    }
+
+    let limit = limit_num as usize;
+    let start = index_num as usize;
+    let array = array_obj.borrow();
+    if !matches!(array.exotic, crate::value::Exotic::Array) {
+        decline!();
+    }
+    // A late guard miss must never replay earlier lastIndex updates.
+    for k in start..limit {
+        let Some(prop) = array.props.get_index(k as u32) else {
+            decline!();
+        };
+        if prop.accessor() {
+            decline!();
+        }
+        if !matches!(prop.value(), Value::Str(_)) {
+            decline!();
+        }
+    }
+    for k in start..limit {
+        let Value::Str(subject) = array.props.get_index(k as u32).unwrap().value() else {
+            unreachable!()
+        };
+        match crate::builtins::regexp_exec_discard_direct(i, re_obj, &regexp_matcher, &subject) {
+            Ok(_) => {}
+            Err(v) => {
+                *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
+                ctx.error = Some(Abrupt::Throw(v));
+                return 2;
+            }
+        }
+        index_num += 1.0;
+    }
+    *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
     1
 }
 

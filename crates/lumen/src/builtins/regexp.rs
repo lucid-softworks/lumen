@@ -640,7 +640,7 @@ pub(super) fn re_sym_replace_discard_direct(
             .set_value(Value::Num(0.0));
     }
     loop {
-        let matched = regexp_exec_discard_direct(i, obj, re, input);
+        let matched = regexp_exec_discard_direct(i, obj, re, input)?;
         if !matched || !global {
             break;
         }
@@ -984,7 +984,10 @@ pub(super) fn re_sym_split_discard_fast(
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
+    let ctor = i.extra_protos.get("%RegExpCtor%")?.clone();
     let split_key = well_known_key(i, "split")?;
+    let species_key = well_known_key(i, "species")?;
+
     {
         let b = obj.borrow();
         if !matches!(b.exotic, Exotic::None)
@@ -1008,71 +1011,6 @@ pub(super) fn re_sym_split_discard_fast(
             return None;
         }
     }
-    split_dependencies(i)?;
-    // A sticky split loop that advances one unit after every miss is equivalent to one ordinary
-    // forward search for its next success. Removing `y` performs that search in the matcher while
-    // preserving the successful captures and their legacy-static side effects.
-    let search_re = if re.sticky {
-        let flags: String = re.flags.chars().filter(|&flag| flag != 'y').collect();
-        match i.compiled_regexp(&re.source, &flags) {
-            Ok(search) => search,
-            Err(Abrupt::Throw(value)) => return Some(Err(value)),
-            Err(_) => unreachable!("regexp compilation only throws"),
-        }
-    } else {
-        re
-    };
-    split_discard(i, &search_re, input);
-    Some(Ok(Value::Undefined))
-}
-
-pub(crate) fn split_discard(
-    i: &mut Interp,
-    search_re: &Rc<crate::regex::Regex>,
-    input: &crate::lstr::LStr,
-) -> bool {
-    let mut found = false;
-    let text = i.re_text(search_re.unicode, input);
-    let size = text.unit_index(text.len());
-    if size == 0 {
-        if let Some(whole) = search_re.find_text_shared(&text, 0) {
-            found = true;
-            update_regexp_legacy_statics_lazy(i, search_re, whole, 0, &text, input);
-        }
-        return found;
-    }
-
-    let unicode = search_re.unicode;
-    let mut p = 0usize;
-    let mut q = 0usize;
-    while q < size {
-        let search_start = text.elem_at_unit(q);
-        let Some(whole @ (a, e)) = search_re.find_text_shared(&text, search_start) else {
-            break;
-        };
-        let a = text.unit_index(a);
-        let e = text.unit_index(e);
-        // RegExp@@split's sticky loop stops before attempting a match at the final position.
-        if a >= size {
-            break;
-        }
-        found = true;
-        update_regexp_legacy_statics_lazy(i, search_re, whole, search_start, &text, input);
-        if e == p {
-            q = advance_string_index(a, input, unicode);
-        } else {
-            p = e;
-            q = p;
-        }
-    }
-    found
-}
-
-pub(super) fn split_dependencies(i: &Interp) -> Option<()> {
-    let proto = i.extra_protos.get("RegExp")?.clone();
-    let ctor = i.extra_protos.get("%RegExpCtor%")?.clone();
-    let split_key = well_known_key(i, "split")?;
-    let species_key = well_known_key(i, "species")?;
     if !literal_match_dependencies_canonical(i) {
         return None;
     }
@@ -1138,7 +1076,51 @@ pub(super) fn split_dependencies(i: &Interp) -> Option<()> {
         return None;
     }
 
-    Some(())
+    // A sticky split loop that advances one unit after every miss is equivalent to one ordinary
+    // forward search for its next success. Removing `y` performs that search in the matcher while
+    // preserving the successful captures and their legacy-static side effects.
+    let search_re = if re.sticky {
+        let flags: String = re.flags.chars().filter(|&flag| flag != 'y').collect();
+        match i.compiled_regexp(&re.source, &flags) {
+            Ok(search) => search,
+            Err(Abrupt::Throw(value)) => return Some(Err(value)),
+            Err(_) => unreachable!("regexp compilation only throws"),
+        }
+    } else {
+        re
+    };
+    let text = i.re_text(search_re.unicode, input);
+    let size = text.unit_index(text.len());
+    if size == 0 {
+        if let Some(whole) = search_re.find_text_shared(&text, 0) {
+            update_regexp_legacy_statics_lazy(i, &search_re, whole, 0, &text, input);
+        }
+        return Some(Ok(Value::Undefined));
+    }
+
+    let unicode = search_re.unicode;
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while q < size {
+        let search_start = text.elem_at_unit(q);
+        let Some(whole @ (a, e)) = search_re.find_text_shared(&text, search_start) else {
+            break;
+        };
+        let a = text.unit_index(a);
+        let e = text.unit_index(e);
+        // RegExp@@split's sticky loop stops before attempting a match at the final position.
+        if a >= size {
+            break;
+        }
+        update_regexp_legacy_statics_lazy(i, &search_re, whole, search_start, &text, input);
+        if e == p {
+            q = advance_string_index(a, input, unicode);
+        } else {
+            p = e;
+            q = p;
+        }
+    }
+    Some(Ok(Value::Undefined))
 }
 
 pub(super) fn re_sym_split(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {

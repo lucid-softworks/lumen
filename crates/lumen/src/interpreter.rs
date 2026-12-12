@@ -4471,7 +4471,7 @@ impl Interp {
                 }
                 let internal = b.gc_internal.get() as usize;
                 let strong = Rc::strong_count(o);
-                let keys = b.props.diagnostic_keys();
+                let keys: Vec<&str> = b.props.iter().take(4).map(|(k, _)| &**k).collect();
                 eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
                 shown += 1;
                 if shown >= 60 {

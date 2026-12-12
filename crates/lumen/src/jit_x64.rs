@@ -1277,19 +1277,6 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
-    if crate::bytecode::literal_factory::candidate(ops) {
-        #[cfg(not(windows))]
-        a.bytes(&[0x4c, 0x89, 0xe7]);
-        #[cfg(windows)]
-        a.bytes(&[0x48, 0x83, 0xec, 32, 0x4c, 0x89, 0xe1]);
-        a.bytes(&[0x48, 0xb8]);
-        a.bytes(&(crate::bytecode::literal_factory::enter as *const () as usize).to_le_bytes());
-        a.bytes(&[0xff, 0xd0]);
-        #[cfg(windows)]
-        a.bytes(&[0x48, 0x83, 0xc4, 32]);
-        a.bytes(&[0x85, 0xc0]);
-        a.jcc(0x85, ret_ok);
-    }
     if layout.valid {
         ssa::function(&mut a, chunk, &pcs, layout);
     }

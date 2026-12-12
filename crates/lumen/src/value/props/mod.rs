@@ -10,8 +10,6 @@ mod elements;
 mod entries;
 #[cfg(target_arch = "x86_64")]
 use entries::Entries;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use entries::{Literal, LiteralObject};
 #[cfg(not(target_arch = "x86_64"))]
 type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
@@ -116,16 +114,6 @@ impl Default for Props {
 }
 
 impl Props {
-    /// The collector temporarily owns the registry. Even diagnostic
-    /// logging must not force allocations while traversing the graph.
-    pub(crate) fn diagnostic_keys(&self) -> Vec<&str> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(keys) = self.pending_keys() {
-            return keys;
-        }
-        self.iter().take(4).map(|(k, _)| &**k).collect()
-    }
-
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }

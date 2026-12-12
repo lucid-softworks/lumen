@@ -37,7 +37,6 @@ impl Props {
             (InlinePacked::default(), Some(Box::new(packed)))
         };
         let elems = DenseStorage(Some(std::rc::Rc::new(DenseBuffers {
-            string_prefix: Default::default(),
             index: Default::default(),
             packed,
             inline_packed,

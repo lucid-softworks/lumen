@@ -4,31 +4,6 @@ use super::{Props, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT};
 use crate::value::{index_key, Property, Value};
 
 impl Props {
-    /// Validate the entire slice without cloning any strings or unpacking
-    /// unrelated elements. A hole requires an observable prototype lookup.
-    pub(crate) fn has_string_range(&self, start: usize, end: usize) -> bool {
-        if let Some(packed) = self.elems.packed_ref() {
-            let Some(slice) = packed.get(start..end) else {
-                return false;
-            };
-            let prefix = self.elems.string_prefix.get();
-            if end <= prefix {
-                return true;
-            }
-            if !slice.iter().all(Property::is_string_data) {
-                return false;
-            }
-            if start <= prefix {
-                self.elems.string_prefix.set(end);
-            }
-            return true;
-        }
-        (start..end).all(|k| {
-            self.get_index(k as u32)
-                .is_some_and(Property::is_string_data)
-        })
-    }
-
     /// Reserve the exact backing storage for a dense array whose initial length is known.
     /// `entries` needs one additional slot for the array's own `length` property. Small arrays
     /// and nonnumeric arrays use the keyless packed representation: it avoids allocating/cloning

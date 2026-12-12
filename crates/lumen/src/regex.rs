@@ -527,12 +527,11 @@ fn elem_of_cp(cp: u32) -> char {
 /// unicode mode for BMP-only subjects); otherwise `unit_of.len() == elems.len() + 1` with the last
 /// entry the total unit length. JS-visible indices (lastIndex, match.index) are unit offsets.
 pub struct ReText {
-    // One recent search per prepared immutable subject, including the
-    // actual start offset for sticky and global programs. A weak
+    // One start-of-input search per prepared immutable subject. A weak
     // token prevents address reuse without retaining the compiled program.
     // Only the span is cached. lastIndex, legacy statics and any observable
     // method lookups remain the responsibility of the caller on each use.
-    recent_match: std::cell::RefCell<Option<RecentMatch>>,
+    first_match: std::cell::RefCell<Option<FirstMatch>>,
     /// Wide elements — EMPTY for an ASCII subject, which matches over `ascii_src`'s bytes
     /// directly (see `Regex::exec_text`) with no per-element materialization at all.
     pub elems: Vec<u32>,
@@ -545,8 +544,7 @@ pub struct ReText {
     ascii_src: Option<crate::lstr::LStr>,
 }
 
-struct RecentMatch {
-    start: usize,
+struct FirstMatch {
     program: std::rc::Weak<()>,
     span: Option<(usize, usize)>,
 }
@@ -560,7 +558,7 @@ impl ReText {
         // the byte matcher.
         if s.ascii_hint() {
             return ReText {
-                recent_match: Default::default(),
+                first_match: Default::default(),
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -577,7 +575,7 @@ impl ReText {
         // ASCII: elements are the bytes, and element index == unit offset in both modes.
         if s.is_ascii() {
             return ReText {
-                recent_match: Default::default(),
+                first_match: Default::default(),
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -590,7 +588,7 @@ impl ReText {
             if cps.iter().all(|&cp| cp < 0x10000) {
                 // BMP-only: one unit per element.
                 return ReText {
-                    recent_match: Default::default(),
+                    first_match: Default::default(),
                     n_elems: cps.len(),
                     elems: cps,
                     unit_of: None,
@@ -606,7 +604,7 @@ impl ReText {
             }
             unit_of.push(u);
             ReText {
-                recent_match: Default::default(),
+                first_match: Default::default(),
                 n_elems: cps.len(),
                 elems: cps,
                 unit_of: Some(unit_of),
@@ -616,7 +614,7 @@ impl ReText {
         } else {
             let units = crate::jstr::units(s);
             ReText {
-                recent_match: Default::default(),
+                first_match: Default::default(),
                 n_elems: units.len(),
                 elems: units.iter().map(|&u| u as u32).collect(),
                 unit_of: None,
@@ -917,26 +915,6 @@ impl Regex {
         })
     }
 
-    /// Search a raw ASCII string before allocating or looking up a
-    /// prepared subject. The outer option distinguishes unsupported
-    /// programs or encodings from a definitive miss.
-    #[inline]
-    pub(crate) fn find_ascii_start(
-        &self,
-        subject: &crate::lstr::LStr,
-    ) -> Option<Option<(usize, usize)>> {
-        let literal = self.literal_ascii.as_ref()?;
-        if !subject.ascii_hint() {
-            return None;
-        }
-        Some(find_ascii_literal(
-            subject.as_bytes(),
-            0,
-            literal,
-            self.sticky,
-        ))
-    }
-
     /// Match a prepared subject and return shared capture spans.
     pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
         match &text.ascii_src {
@@ -961,17 +939,16 @@ impl Regex {
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
     pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
         let search = || self.exec_text_shared(text, start).and_then(|captures| captures[0]);
-        if self.literal_ascii.is_some() {
+        if start != 0 || self.literal_ascii.is_some() {
             return search();
         }
-        if let Some(hit) = text.recent_match.borrow().as_ref() {
-            if hit.start == start && hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
+        if let Some(hit) = text.first_match.borrow().as_ref() {
+            if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
                 return hit.span;
             }
         }
         let span = search();
-        text.recent_match.replace(Some(RecentMatch {
-            start,
+        text.first_match.replace(Some(FirstMatch {
             program: Rc::downgrade(&self.identity),
             span,
         }));

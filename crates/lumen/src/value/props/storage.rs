@@ -74,9 +74,6 @@ impl Drop for InlinePacked {
 
 #[derive(Clone, Default)]
 pub(in crate::value) struct DenseBuffers {
-    // All accesses exposing mutable packed properties invalidate this
-    // proof. Raw numeric writers cannot address string elements.
-    pub(super) string_prefix: std::cell::Cell<usize>,
     pub(in crate::value) index: OnceCell<Box<crate::fasthash::FastMap<Rc<str>, usize>>>,
     pub(in crate::value) packed: Option<Box<Vec<Property>>>,
     pub(super) inline_packed: InlinePacked,
@@ -100,7 +97,6 @@ struct EmptyDenseBuffers(DenseBuffers);
 unsafe impl Sync for EmptyDenseBuffers {}
 
 static EMPTY_DENSE_BUFFERS: EmptyDenseBuffers = EmptyDenseBuffers(DenseBuffers {
-    string_prefix: std::cell::Cell::new(0),
     index: OnceCell::new(),
     packed: None,
     inline_packed: InlinePacked::EMPTY,
@@ -144,7 +140,6 @@ impl DenseStorage {
     }
     pub(in crate::value) fn packed_mut(&mut self) -> Option<&mut Vec<Property>> {
         let dense = self.0.as_mut().map(Rc::make_mut)?;
-        dense.string_prefix.set(0);
         if dense.packed.is_none() && dense.inline_packed.len != 0 {
             dense.packed = Some(Box::new(dense.inline_packed.into_vec()));
         }
@@ -174,11 +169,9 @@ impl DenseStorage {
     pub(in crate::value) fn set_packed(&mut self, packed: Option<Box<Vec<Property>>>) {
         if packed.is_some() {
             let dense = self.buffers_mut();
-            dense.string_prefix.set(0);
             dense.inline_packed = InlinePacked::default();
             dense.packed = packed;
         } else if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
-            d.string_prefix.set(0);
             d.packed = None;
             d.inline_packed = InlinePacked::default();
         }

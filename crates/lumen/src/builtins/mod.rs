@@ -31,7 +31,6 @@ mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
-pub(crate) use regexp::split_discard;
 mod shadowrealm;
 mod string_code_point;
 mod string_substring;
@@ -2138,7 +2137,7 @@ pub(crate) fn regexp_exec_discard_fast(
             _ => return None,
         }
     }
-    Some(Ok(regexp_exec_discard_direct(i, obj, &re, input)))
+    Some(regexp_exec_discard_direct(i, obj, &re, input))
 }
 
 /// Committed half of [`regexp_exec_discard_fast`] for a caller that has already proven the
@@ -2149,7 +2148,7 @@ pub(crate) fn regexp_exec_discard_direct(
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> bool {
+) -> Result<bool, Value> {
     let use_last = re.global || re.sticky;
     let read_units = if use_last {
         let b = obj.borrow();
@@ -2176,7 +2175,7 @@ pub(crate) fn regexp_exec_discard_direct(
         if use_last {
             set_last(0);
         }
-        return false;
+        return Ok(false);
     }
     let last = text.elem_at_unit(last_units);
     match re.find_text_shared(&text, last) {
@@ -2184,14 +2183,14 @@ pub(crate) fn regexp_exec_discard_direct(
             if use_last {
                 set_last(0);
             }
-            false
+            Ok(false)
         }
         Some(whole @ (_, end)) => {
             if use_last {
                 set_last(text.unit_index(end));
             }
             update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            true
+            Ok(true)
         }
     }
 }
@@ -2473,14 +2472,6 @@ pub(crate) fn string_replace_discard_fast(
     Some(regexp::re_sym_replace_discard_direct(i, obj, &re, input))
 }
 
-pub(crate) fn regexp_literal_split_is_canonical(i: &Interp) -> bool {
-    i.string_proto.borrow().props.get("split")
-        .filter(|p| !p.accessor())
-        .is_some_and(|p| matches!(p.value(),Value::Obj(f) if matches!(
-            f.borrow().call,Callable::Native(n) if n as usize == nf_string_split as *const () as usize
-        ))) && regexp::split_dependencies(i).is_some()
-}
-
 /// Allocation-free dead-result `String.prototype.split` for a direct ordinary RegExp separator.
 /// The child routine validates every protocol/species/flag dependency before touching state.
 pub(crate) fn string_split_discard_fast(
@@ -2536,7 +2527,7 @@ fn update_regexp_legacy_statics(
     });
 }
 
-pub(crate) fn update_regexp_legacy_statics_lazy(
+fn update_regexp_legacy_statics_lazy(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     whole: (usize, usize),
