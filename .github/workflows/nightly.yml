@@ -9,9 +9,16 @@ name: Nightly
 #                                that users grab to actually run programs
 # from https://github.com/lucid-softworks/lumen/releases/download/nightly/<asset>.
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+
+# Let an active run finish replacing the rolling release before another starts.
+concurrency:
+  group: lumen-nightly
+  queue: max
 
 permissions:
   contents: write
