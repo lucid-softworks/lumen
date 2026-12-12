@@ -7316,10 +7316,16 @@ fn emit_mirror_store(
         let i32_bit = asm::logical_imm_w(crate::value::MIRROR_ALL_I32 as u32).unwrap();
         a.logic_imm_w(0, 9, 13, i32_bit);
         a.cbz(9, false, i32_done);
+        // Stack stores keep the original double in d1, which the i32
+        // round-trip also uses. Compare against the original bits and
+        // restore them before writing the mirror (including -0 and NaN).
+        a.fmov_x_d(12, dv);
         a.fcvtzs_w_d(9, dv);
         a.scvtf_d_w(1, 9);
         a.fmov_x_d(9, 1);
-        a.fmov_x_d(12, dv);
+        if dv == 1 {
+            a.fmov_d_x(1, 12);
+        }
         a.cmp_reg_x(9, 12);
         a.b_cond(C_EQ, i32_done);
         let clear = asm::logical_imm_w(!(crate::value::MIRROR_ALL_I32 as u32)).unwrap();
