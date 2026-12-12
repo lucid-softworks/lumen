@@ -734,3 +734,23 @@ fn repeated_discard_calls_keep_last_index_and_guard_each_callee() {
     "#,
     );
 }
+
+#[test]
+fn discarded_replace_observes_non_global_last_index_coercion() {
+    compare(
+        r#"
+        var re=/a/, hits=0, text=['aba','bab','ab'];
+        function replaceAll() {
+            for (var i=0;i<3;i++) text[i].replace(re, 'z');
+        }
+        for(var k=0;k<80;k++) replaceAll();
+        re.lastIndex={valueOf:function(){hits++;return 1;}};
+        replaceAll();
+        var before=hits;
+        re.lastIndex={valueOf:function(){hits++;throw Error('observed');}};
+        var message='skipped';
+        try{replaceAll();}catch(e){message=e.message;}
+        [before,hits,message].join('/');
+    "#,
+    );
+}

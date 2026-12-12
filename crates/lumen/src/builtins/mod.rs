@@ -2441,8 +2441,9 @@ pub(crate) fn string_replace_discard_fast(
         if last.accessor() || !last.writable() {
             return None;
         }
-        if re.sticky
-            && !re.global
+        // RegExpBuiltinExec coerces lastIndex even when a non-sticky
+        // match starts at zero. Only global replace resets it first.
+        if !re.global
             && !matches!(
                 last.value(),
                 Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
