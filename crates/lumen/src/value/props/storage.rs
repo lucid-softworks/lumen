@@ -104,9 +104,17 @@ static EMPTY_DENSE_BUFFERS: EmptyDenseBuffers = EmptyDenseBuffers(DenseBuffers {
     mirror: Vec::new(),
 });
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 #[repr(transparent)]
-pub(in crate::value) struct DenseStorage(pub(in crate::value) Option<Box<DenseBuffers>>);
+pub(in crate::value) struct DenseStorage(pub(in crate::value) Option<Rc<DenseBuffers>>);
+
+impl Clone for DenseStorage {
+    fn clone(&self) -> Self {
+        // Generic clones can contain heap edges or writable JIT buffers.
+        // Only compiler-proven primitive literals may share their slots.
+        Self(self.0.as_deref().cloned().map(Rc::new))
+    }
+}
 
 impl std::ops::Deref for DenseStorage {
     type Target = DenseBuffers;
@@ -118,15 +126,20 @@ impl std::ops::Deref for DenseStorage {
 impl DenseStorage {
     #[inline]
     pub(in crate::value) fn buffers_mut(&mut self) -> &mut DenseBuffers {
-        self.0.get_or_insert_with(Default::default)
+        Rc::make_mut(self.0.get_or_insert_with(Default::default))
     }
     pub(in crate::value) fn index_mut(
         &mut self,
     ) -> Option<&mut crate::fasthash::FastMap<Rc<str>, usize>> {
-        self.0.as_deref_mut()?.index.get_mut().map(Box::as_mut)
+        self.0
+            .as_mut()
+            .map(Rc::make_mut)?
+            .index
+            .get_mut()
+            .map(Box::as_mut)
     }
     pub(in crate::value) fn packed_mut(&mut self) -> Option<&mut Vec<Property>> {
-        let dense = self.0.as_deref_mut()?;
+        let dense = self.0.as_mut().map(Rc::make_mut)?;
         if dense.packed.is_none() && dense.inline_packed.len != 0 {
             dense.packed = Some(Box::new(dense.inline_packed.into_vec()));
         }
@@ -149,7 +162,7 @@ impl DenseStorage {
     ) {
         if let Some(index) = index {
             self.buffers_mut().index = index.into();
-        } else if let Some(d) = self.0.as_deref_mut() {
+        } else if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
             d.index.take();
         }
     }
@@ -158,7 +171,7 @@ impl DenseStorage {
             let dense = self.buffers_mut();
             dense.inline_packed = InlinePacked::default();
             dense.packed = packed;
-        } else if let Some(d) = self.0.as_deref_mut() {
+        } else if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
             d.packed = None;
             d.inline_packed = InlinePacked::default();
         }
@@ -173,7 +186,10 @@ impl DenseStorage {
     }
     #[inline]
     pub(in crate::value) fn get_mut(&mut self, index: usize) -> Option<&mut u32> {
-        self.0.as_deref_mut().and_then(|d| d.elems.get_mut(index))
+        self.0
+            .as_mut()
+            .map(Rc::make_mut)
+            .and_then(|d| d.elems.get_mut(index))
     }
     pub(in crate::value) fn reserve_exact(&mut self, additional: usize) {
         if additional != 0 {
@@ -186,13 +202,16 @@ impl DenseStorage {
     }
     #[inline]
     pub(in crate::value) fn pop(&mut self) -> Option<u32> {
-        self.0.as_deref_mut().and_then(|d| d.elems.pop())
+        self.0
+            .as_mut()
+            .map(Rc::make_mut)
+            .and_then(|d| d.elems.pop())
     }
     pub(in crate::value) fn clear(&mut self) {
         self.0 = None;
     }
     pub(in crate::value) fn clear_elems(&mut self) {
-        if let Some(d) = self.0.as_deref_mut() {
+        if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
             d.elems.clear();
             d.mirror.clear();
         }
@@ -213,16 +232,22 @@ impl DenseStorage {
         self.0.as_deref().and_then(|d| d.mirror.get(index))
     }
     pub(in crate::value) fn mirror_get_mut(&mut self, index: usize) -> Option<&mut f64> {
-        self.0.as_deref_mut().and_then(|d| d.mirror.get_mut(index))
+        self.0
+            .as_mut()
+            .map(Rc::make_mut)
+            .and_then(|d| d.mirror.get_mut(index))
     }
     pub(in crate::value) fn mirror_push(&mut self, value: f64) {
         self.buffers_mut().mirror.push(value);
     }
     pub(in crate::value) fn mirror_pop(&mut self) -> Option<f64> {
-        self.0.as_deref_mut().and_then(|d| d.mirror.pop())
+        self.0
+            .as_mut()
+            .map(Rc::make_mut)
+            .and_then(|d| d.mirror.pop())
     }
     pub(in crate::value) fn mirror_clear(&mut self) {
-        if let Some(d) = self.0.as_deref_mut() {
+        if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
             d.mirror.clear();
         }
     }

@@ -2440,8 +2440,9 @@ pub(crate) fn string_replace_discard_fast(
         if last.accessor() || !last.writable() {
             return None;
         }
-        if re.sticky
-            && !re.global
+        // RegExpBuiltinExec coerces lastIndex even when a non-sticky
+        // match starts at zero. Only global replace resets it first.
+        if !re.global
             && !matches!(
                 last.value(),
                 Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
@@ -4856,6 +4857,7 @@ pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Resu
 /// exact generic builtin path. `Ok(length)` means the argument's ownership moved into the array.
 pub(crate) fn jit_array_push_one(i: &mut Interp, o: &Gc, value: Value) -> Result<Value, Value> {
     if !matches!(o.borrow().exotic, Exotic::Array)
+        || !o.borrow().extensible
         || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
         || !i.array_append_unshadowed(o)
     {

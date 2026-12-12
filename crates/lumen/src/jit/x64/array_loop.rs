@@ -1,7 +1,13 @@
-//! Lower a straight-line counted loop to affine streams. The first iteration
-//! executes normally. On a back edge, validate the entire remaining range
-//! before the first write. Loads and stores stay in source order, so different
-//! parameters may refer to the same array, including overlapping ranges.
+//! Lower counted loops over dense arrays. Affine streams validate their
+//! entire range at the header. Computed indices use a checked access with
+//! a precise side exit. Both keep loads and stores in source order.
+#[path = "array_loop/countdown.rs"]
+mod countdown;
+#[path = "array_loop/indexed.rs"]
+mod indexed;
+#[path = "array_loop/integer.rs"]
+mod integer;
+
 use super::{Asm, Op, Source, UpdKind};
 use crate::{
     jit::JitCtx,
@@ -10,13 +16,14 @@ use crate::{
 use std::{mem::ManuallyDrop, rc::Rc};
 
 enum Bound {
+    Countdown,
     Constant(f64),
     Local(u16),
     Name(u32),
     Length(u16),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Index {
     slot: u16,
     delta: i32,
@@ -28,19 +35,53 @@ struct Stream {
     write: bool,
 }
 
-pub(in crate::jit) struct Guards {
+// Machine code embeds pointers to these guards. Growing the vector
+// must leave all previously emitted addresses valid.
+#[allow(clippy::vec_box)]
+pub(in crate::jit) type Pins = Vec<Box<Guards>>;
+
+pub(in crate::jit) enum Guards {
+    Affine(Affine),
+    Indexed(indexed::Data),
+}
+
+pub(in crate::jit) struct Affine {
     bound: Bound,
     inclusive: bool,
     counter: u16,
     increments: Vec<u16>,
     scalars: Vec<u16>,
+    scratch: Vec<u16>,
     streams: Vec<Stream>,
+}
+
+impl Affine {
+    // The same induction variable plus offset denotes the same range.
+    // Share the address and request the strongest permission needed by
+    // any use. This alone never reorders a load relative to a store.
+    fn stream(&mut self, array: u16, index: Index, write: bool) -> usize {
+        if let Some(i) = self
+            .streams
+            .iter()
+            .position(|s| s.array == array && s.index == index)
+        {
+            self.streams[i].write |= write;
+            return i;
+        }
+        self.streams.push(Stream {
+            array,
+            index,
+            write,
+        });
+        self.streams.len() - 1
+    }
 }
 
 enum Inst {
     Load(u8, u16),
     Constant(u8, u64),
     Binary(u8, u8),
+    Bitwise(u8, Op, Option<i32>),
     Read(u8, usize),
     Write(u8, usize),
     Save(u8, u16),
@@ -53,7 +94,7 @@ enum Operand {
 }
 
 struct Plan {
-    guards: Guards,
+    guards: Affine,
     code: Vec<Inst>,
     peak: u8,
 }
@@ -61,12 +102,10 @@ struct Plan {
 impl Plan {
     fn build(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
         let ops = source.jit_ops();
-        let [Op::LoadLocal(counter), bound, cmp, Op::JumpIfFalse(exit), body @ ..] =
-            ops.get(head..jump)?
-        else {
+        let [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] = ops.get(head..jump)? else {
             return None;
         };
-        if *exit as usize != jump + 1 || !matches!(cmp, Op::Lt | Op::Le) || body.len() > 96 {
+        if *exit as usize != jump + 1 || body.len() > 96 {
             return None;
         }
         if !body.iter().any(|op| {
@@ -77,11 +116,22 @@ impl Plan {
         }) {
             return None;
         }
-        let bound = match *bound {
-            Op::LoadLocal(s) => Bound::Local(s),
-            Op::Const(k) => Bound::Constant(f64::from_bits(source.jit_const_num(k)?)),
-            Op::LoadName(_, c) => Bound::Name(c),
-            Op::GetPropLocal(s, ..) if source.site(head + 1).length => Bound::Length(s),
+        let (counter, bound) = match (init, bound, cmp) {
+            (Op::UpdateLocal(s, UpdKind::PreDec), Op::Const(k), Op::Ge)
+                if f64::from_bits(source.jit_const_num(*k)?) == 0.0 =>
+            {
+                (s, Bound::Countdown)
+            }
+            (Op::LoadLocal(s), _, Op::Lt | Op::Le) => (
+                s,
+                match *bound {
+                    Op::LoadLocal(s) => Bound::Local(s),
+                    Op::Const(k) => Bound::Constant(f64::from_bits(source.jit_const_num(k)?)),
+                    Op::LoadName(_, c) => Bound::Name(c),
+                    Op::GetPropLocal(s, ..) if source.site(head + 1).length => Bound::Length(s),
+                    _ => return None,
+                },
+            ),
             _ => return None,
         };
         let mut increments = Vec::new();
@@ -94,15 +144,16 @@ impl Plan {
                 increments.push(*s);
             }
         }
-        if !increments.contains(counter) {
+        if increments.contains(counter) == matches!(bound, Bound::Countdown) {
             return None;
         }
-        let mut guards = Guards {
+        let mut guards = Affine {
             bound,
             inclusive: matches!(cmp, Op::Le),
             counter: *counter,
             increments,
             scalars: vec![],
+            scratch: vec![],
             streams: vec![],
         };
         let mut advanced = Vec::new();
@@ -148,6 +199,23 @@ impl Plan {
                     stack.push(Operand::Num(depth));
                     depth += 1;
                 }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                    let Operand::Num(rhs) = stack.pop()? else {
+                        return None;
+                    };
+                    let Operand::Num(lhs) = *stack.last()? else {
+                        return None;
+                    };
+                    let immediate = match code.last() {
+                        Some(&Inst::Constant(r, bits)) if r == rhs => {
+                            code.pop();
+                            Some(crate::eval::to_int32(f64::from_bits(bits)))
+                        }
+                        _ => None,
+                    };
+                    code.push(Inst::Bitwise(lhs, *op, immediate));
+                    depth -= 1;
+                }
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {
                     let Operand::Num(rhs) = stack.pop()? else {
                         return None;
@@ -182,12 +250,7 @@ impl Plan {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
                     };
-                    code.push(Inst::Read(depth, guards.streams.len()));
-                    guards.streams.push(Stream {
-                        array,
-                        index,
-                        write: false,
-                    });
+                    code.push(Inst::Read(depth, guards.stream(array, index, false)));
                     stack.push(Operand::Num(depth));
                     depth += 1;
                 }
@@ -198,12 +261,7 @@ impl Plan {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
                     };
-                    code.push(Inst::Write(src, guards.streams.len()));
-                    guards.streams.push(Stream {
-                        array,
-                        index,
-                        write: true,
-                    });
+                    code.push(Inst::Write(src, guards.stream(array, index, true)));
                     if matches!(op, Op::SetElemLocal(_)) {
                         stack.push(Operand::Num(src));
                     } else {
@@ -219,6 +277,7 @@ impl Plan {
                     }
                     if !guards.scalars.contains(&s) {
                         guards.scalars.push(s);
+                        guards.scratch.push(s);
                     }
                     assigned.push(s);
                     code.push(Inst::Save(src, s));
@@ -233,6 +292,12 @@ impl Plan {
                 return None;
             }
         }
+        if matches!(guards.bound, Bound::Countdown) && guards.scalars.contains(counter) {
+            return None;
+        }
+        // Prefer loop-carried and scratch locals to read-only inputs. A
+        // spill of an input only costs a load, a spilled update costs both.
+        guards.scalars.sort_by_key(|s| !assigned.contains(s));
         if !stack.is_empty() || peak > 6 || guards.streams.len() > 16 {
             return None;
         }
@@ -251,7 +316,10 @@ fn natural(n: f64) -> Option<usize> {
 // collection or fallback is possible between successful preparation and exit.
 unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *mut View) -> usize {
     let ctx = &*ctx;
-    let g = &*guards;
+    let g = match &*guards {
+        Guards::Affine(g) => g,
+        Guards::Indexed(data) => return data.prepare(ctx, views).unwrap_or(0),
+    };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
         Value::Num(n) => Some(n),
@@ -259,6 +327,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
     };
     let run = || -> Option<usize> {
         let limit = match g.bound {
+            Bound::Countdown => number(g.counter)?,
             Bound::Constant(n) => n,
             Bound::Local(s) => number(s)?,
             Bound::Name(cache) => {
@@ -289,16 +358,24 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 n
             }
         };
-        let count = (natural(limit)? + usize::from(g.inclusive))
-            .checked_sub(natural(number(g.counter)?)?)?;
-        if count < 2 {
+        let count = if matches!(g.bound, Bound::Countdown) {
+            natural(limit)?
+        } else {
+            (natural(limit)? + usize::from(g.inclusive))
+                .checked_sub(natural(number(g.counter)?)?)?
+        };
+        if count == 0 {
             return None;
         }
         for &s in &g.increments {
             natural(number(s)?)?;
         }
         for &s in &g.scalars {
-            number(s)?;
+            if !matches!(slots[s as usize], Value::Num(_))
+                && !(matches!(slots[s as usize], Value::Undefined) && g.scratch.contains(&s))
+            {
+                return None;
+            }
         }
         for (i, stream) in g.streams.iter().enumerate() {
             let Value::Obj(o) = &slots[stream.array as usize] else {
@@ -318,7 +395,41 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         TRIPS.set(TRIPS.get() + count);
         Some(count)
     };
-    run().unwrap_or(0)
+    let Some(count) = run() else { return 0 };
+    // These slots are overwritten before their first read. Only touch
+    // them after every guard succeeded, including the trip-count check.
+    for &s in &g.scratch {
+        ctx.slots.add(s as usize).write(Value::Num(0.0));
+    }
+    count
+}
+
+// ToInt32 with no calls or side exits, even after earlier array writes.
+// cvttsd2si returns i64::MIN for overflow and nonfinite inputs. For
+// |x| >= 2^63 only the low mantissa word can affect the result, shifted
+// left by exponent - 52. At 2^84 and above (including nonfinite) it is zero.
+fn truncate(a: &mut Asm, src: u8, rhs: bool) {
+    let done = a.label();
+    let zero = a.label();
+    let target = u8::from(rhs);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | target << 3 | src]);
+    a.bytes(&[0x49, 0xba]);
+    a.bytes(&i64::MIN.to_le_bytes());
+    a.bytes(&[0x4c, 0x39, 0xd0 | target]);
+    a.jcc(0x85, done);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]); // movq rdx,xmm
+    a.bytes(&[0x48, 0x89, 0xd1, 0x48, 0xc1, 0xe9, 52]); // rcx = sign and exponent
+    a.bytes(&[0x81, 0xe1, 0xff, 7, 0, 0, 0x81, 0xe9]);
+    a.bytes(&1075u32.to_le_bytes());
+    a.bytes(&[0x83, 0xf9, 32]);
+    a.jcc(0x83, zero);
+    a.bytes(&[0x49, 0x89, 0xd2, 0x41, 0xf7, 0xda]); // neg r10d
+    a.bytes(&[0x48, 0x85, 0xd2, 0x41, 0x0f, 0x48, 0xd2]); // cmovs edx,r10d
+    a.bytes(&[0xd3, 0xe2, 0x89, 0xd0 | target]); // shl edx,cl; mov result,edx
+    a.jmp(done);
+    a.bind(zero);
+    a.bytes(&[0x31, if rhs { 0xc9 } else { 0xc0 }]);
+    a.bind(done);
 }
 
 fn load(a: &mut Asm, dst: u8, s: u16) {
@@ -330,6 +441,54 @@ fn store(a: &mut Asm, src: u8, s: u16) {
     a.bytes(&(i32::from(s) * 16 + 8).to_le_bytes());
 }
 
+fn view(shadow: usize, i: usize, word: usize) -> [u8; 4] {
+    ((shadow + i * std::mem::size_of::<View>() + word * 8) as u32).to_le_bytes()
+}
+
+fn canonicalize(a: &mut Asm, src: u8) {
+    // Canonicalize NaNs on the packed heap boundary without
+    // changing the assignment expression's original register.
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]); // movq rdx,xmm
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | src << 3 | src]);
+    let ordered = a.label();
+    a.jcc(0x8b, ordered);
+    a.bytes(&[0x48, 0xba]);
+    a.bytes(&crate::value::PACK_CANON_NAN.to_le_bytes());
+    a.bind(ordered);
+}
+
+// rdx holds a canonical packed number. Publish to both mirrors before
+// advancing the stream. No guards or helper calls between these stores.
+fn write(a: &mut Asm, layout: &JitLayout, shadow: usize, i: usize) {
+    a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    a.bytes(&[0x4a, 0x89, 0x14, 0xc8]); // mirror[r9]=rdx
+    a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
+    a.bytes(&view(shadow, i, 1));
+    a.bytes(&[0x42, 0x8b, 0x04, 0x88]); // eax=slots[r9]
+    a.bytes(&[0x48, 0x69, 0xc0]);
+    a.bytes(&(layout.entry_size as u32).to_le_bytes());
+    a.bytes(&[0x48, 0x03, 0x84, 0x24]);
+    a.bytes(&view(shadow, i, 2));
+    a.bytes(&[0x48, 0x89, 0x90]);
+    a.bytes(&(layout.entry_value as u32).to_le_bytes());
+}
+
+fn setup(a: &mut Asm, guard: &Guards, size: u32, miss: usize) {
+    a.bytes(&[0x48, 0x81, 0xec]);
+    a.bytes(&size.to_le_bytes());
+    #[cfg(not(windows))]
+    a.bytes(&[0x4c, 0x89, 0xe7, 0x48, 0x89, 0xe2, 0x48, 0xbe]); // ctx, guards, rsp
+    #[cfg(windows)]
+    a.bytes(&[0x4c, 0x89, 0xe1, 0x4c, 0x8d, 0x44, 0x24, 32, 0x48, 0xba]);
+    a.bytes(&(guard as *const Guards as usize).to_le_bytes());
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(prepare as *const () as usize).to_le_bytes());
+    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x49, 0x89, 0xc0]); // r8=count
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
@@ -337,7 +496,7 @@ pub(super) fn emit(
     pcs: &[usize],
     head: usize,
     jump: usize,
-    pins: &mut Vec<Box<Guards>>,
+    pins: &mut Pins,
 ) -> bool {
     if head >= jump
         || jump + 1 >= pcs.len()
@@ -347,29 +506,27 @@ pub(super) fn emit(
         return false;
     }
     let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
-        return false;
+        return indexed::emit(a, source, layout, pcs, head, jump, pins);
     };
     let shadow = if cfg!(windows) { 32 } else { 0 };
     let size =
         (shadow + std::mem::size_of::<View>() * guards.streams.len()).next_multiple_of(16) as u32;
-    let guard = Box::new(guards);
+    let pin = Box::new(Guards::Affine(guards));
+    let Guards::Affine(guard) = &*pin else {
+        unreachable!()
+    };
     let miss = a.label();
     let repeat = a.label();
-    a.bytes(&[0x48, 0x81, 0xec]);
-    a.bytes(&size.to_le_bytes());
-    #[cfg(not(windows))]
-    a.bytes(&[0x4c, 0x89, 0xe7, 0x48, 0x89, 0xe2, 0x48, 0xbe]); // ctx, guards, rsp
-    #[cfg(windows)]
-    a.bytes(&[0x4c, 0x89, 0xe1, 0x4c, 0x8d, 0x44, 0x24, 32, 0x48, 0xba]);
-    a.bytes(&(&*guard as *const Guards as usize).to_le_bytes());
-    a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(prepare as *const () as usize).to_le_bytes());
-    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
-    a.jcc(0x84, miss);
-    a.bytes(&[0x49, 0x89, 0xc0, 0x45, 0x31, 0xc9]); // r8=count, r9=iteration
+    if !countdown::emit(a, guard, layout, size, shadow, miss) {
+        setup(a, &pin, size, miss);
+    }
+    a.bytes(&[0x45, 0x31, 0xc9]); // r9=iteration
 
+    let finished = a.label();
+    integer::emit(a, guard, &code, peak, shadow, layout, finished);
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
-    let homes = &guard.scalars[..guard.scalars.len().min((6 - peak) as usize)];
+    let regs = if cfg!(windows) { 6 } else { 8 };
+    let homes = &guard.scalars[..guard.scalars.len().min((regs - peak) as usize)];
     let home = |slot| {
         homes
             .iter()
@@ -377,11 +534,10 @@ pub(super) fn emit(
             .map(|i| peak + i as u8)
     };
     for &s in homes {
-        load(a, home(s).unwrap(), s);
+        if !guard.scratch.contains(&s) {
+            load(a, home(s).unwrap(), s);
+        }
     }
-    let view = |i: usize, word: usize| {
-        ((shadow + i * std::mem::size_of::<View>() + word * 8) as u32).to_le_bytes()
-    };
     a.bind(repeat);
     for inst in &code {
         match *inst {
@@ -400,34 +556,25 @@ pub(super) fn emit(
                     store(a, src, s);
                 }
             }
+            Inst::Bitwise(dst, op, immediate) => {
+                truncate(a, dst, false);
+                if let Some(n) = immediate {
+                    a.bytes(&[0xb9]);
+                    a.bytes(&n.to_le_bytes());
+                } else {
+                    truncate(a, dst + 1, true);
+                }
+                a.bitop_result(&op, dst);
+            }
             Inst::Binary(dst, op) => a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | (dst + 1)]),
             Inst::Read(dst, i) => {
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
-                a.bytes(&view(i, 0));
+                a.bytes(&view(shadow, i, 0));
                 a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
             }
             Inst::Write(src, i) => {
-                // Canonicalize NaNs on the packed heap boundary without
-                // changing the assignment expression's original register.
-                a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]); // movq rdx,xmm
-                a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | src << 3 | src]);
-                let ordered = a.label();
-                a.jcc(0x8b, ordered);
-                a.bytes(&[0x48, 0xba]);
-                a.bytes(&crate::value::PACK_CANON_NAN.to_le_bytes());
-                a.bind(ordered);
-                a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
-                a.bytes(&view(i, 0));
-                a.bytes(&[0x4a, 0x89, 0x14, 0xc8]); // mirror[r9]=rdx
-                a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
-                a.bytes(&view(i, 1));
-                a.bytes(&[0x42, 0x8b, 0x04, 0x88]); // eax=slots[r9]
-                a.bytes(&[0x48, 0x69, 0xc0]);
-                a.bytes(&(layout.entry_size as u32).to_le_bytes());
-                a.bytes(&[0x48, 0x03, 0x84, 0x24]);
-                a.bytes(&view(i, 2));
-                a.bytes(&[0x48, 0x89, 0x90]);
-                a.bytes(&(layout.entry_value as u32).to_le_bytes());
+                canonicalize(a, src);
+                write(a, layout, shadow, i);
             }
         }
     }
@@ -441,6 +588,7 @@ pub(super) fn emit(
             store(a, home(s).unwrap(), s);
         }
     }
+    a.bind(finished);
     // Both the starting indices and count are bounded by uint32 range,
     // so adding the trip count is exact even when the final index exceeds it.
     a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,r8
@@ -449,14 +597,18 @@ pub(super) fn emit(
         a.bytes(&[0xf2, 0x0f, 0x58, 0xc1]);
         store(a, 0, s);
     }
-    pins.push(guard);
+    if matches!(guard.bound, Bound::Countdown) {
+        // The last failed --n >= 0 also decrements the counter.
+        super::numeric_loop::constant(a, 0, (-1.0f64).to_bits());
+        store(a, 0, guard.counter);
+    }
+    pins.push(pin);
     a.bytes(&[0x48, 0x81, 0xc4]);
     a.bytes(&size.to_le_bytes());
     a.jmp(pcs[jump + 1]);
     a.bind(miss);
     a.bytes(&[0x48, 0x81, 0xc4]);
     a.bytes(&size.to_le_bytes());
-    a.jmp(pcs[head]);
     true
 }
 
@@ -489,4 +641,32 @@ fn enters_native_loop() {
         .unwrap();
     assert!(matches!(result, Completion::Value(_)));
     assert!(TRIPS.get() >= 250);
+}
+
+#[test]
+fn countdown_enters_at_header_with_uninitialized_scratch() {
+    use crate::{bytecode::Tier, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval("var a=[]; for(var k=0;k<64;k++) a.push(k);", false)
+        .unwrap();
+    TRIPS.set(0);
+    engine
+        .eval(
+            r#"
+        function mask(a,n) {
+            var i=0,j=0,x;
+            while (--n>=0) {
+                x=a[i++]|0;
+                a[j++]=(x<<1)&31;
+            }
+        }
+        mask(a,64);
+    "#,
+            false,
+        )
+        .unwrap();
+    assert_eq!(TRIPS.get(), 64);
 }

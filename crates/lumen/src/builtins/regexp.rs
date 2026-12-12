@@ -390,6 +390,14 @@ pub(super) fn install_regexp(it: &mut Interp) {
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     install_species(it, &ctor);
+    // Pin the realm's actual getter. A native function may have a different
+    // machine address in another codegen unit, even in the same binary.
+    if let Some(key) = well_known_key(it, "species") {
+        if let Some(Value::Obj(getter)) = ctor.borrow().props.get(&key).and_then(Property::getter) {
+            it.extra_protos
+                .insert("%RegExpSpeciesGetter%", getter.clone());
+        }
+    }
 
     // The @@match/@@replace/@@search/@@split/@@matchAll methods on RegExp.prototype (what
     // String.prototype.{match,replace,...} dispatch to).
@@ -1038,16 +1046,10 @@ pub(super) fn re_sym_split_discard_fast(
     }
     {
         let c = ctor.borrow();
+        let getter = i.extra_protos.get("%RegExpSpeciesGetter%")?;
         let species_ok = c.props.get(&species_key).is_some_and(|property| {
-            matches!(
-                property.getter(),
-                Some(Value::Obj(function))
-                    if matches!(
-                        function.borrow().call,
-                        Callable::Native(native)
-                            if native as usize == super::nf_species_getter as *const () as usize
-                    )
-            ) && property.setter().is_none()
+            matches!(property.getter(), Some(Value::Obj(found)) if Rc::ptr_eq(found, getter))
+                && property.setter().is_none()
         });
         let prototype_ok = c
             .props

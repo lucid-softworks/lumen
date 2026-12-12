@@ -159,3 +159,27 @@ fn forwarded_initializers_recheck_apply_prototype_and_descriptors() {
     "#,
     );
 }
+
+#[test]
+fn shared_forwarder_rechecks_each_prototype_and_apply() {
+    check(
+        r#"
+        function factory(f) {
+            function C(){this.initialize.apply(this,arguments)}
+            C.prototype={initialize:f};
+            return C;
+        }
+        function one(x){this.a=x}
+        function two(x){this.b=x}
+        let A=factory(one), B=factory(two);
+        for(let i=0;i<100;i++) {
+            assert(new A(i).a===i && new B(i).b===i);
+        }
+        A.prototype.initialize=two;
+        B.prototype.initialize=one;
+        assert(new A(42).b===42 && new B(7).a===7);
+        two.apply=function(receiver,args){receiver.c=args[0]};
+        assert(new A(9).c===9 && new B(7).a===7);
+    "#,
+    );
+}

@@ -6,6 +6,8 @@ use crate::value::{Property, Value};
 use std::cell::Cell;
 
 impl Props {
+    pub(crate) const INLINE_CAPACITY: usize = INLINE_PACKED_CAPACITY;
+
     /// Construct from initialized stack values relinquished by the caller.
     ///
     /// # Safety
@@ -34,6 +36,32 @@ impl Props {
             assert_eq!(packed.len(), len, "incorrect exact iterator length");
             (InlinePacked::default(), Some(Box::new(packed)))
         };
+        let elems = DenseStorage(Some(std::rc::Rc::new(DenseBuffers {
+            index: Default::default(),
+            packed,
+            inline_packed,
+            elems: Vec::new(),
+            mirror: Vec::new(),
+        })));
+        Self::from_packed(len, elems)
+    }
+
+    /// A template has only primitive inline elements, never heap object
+    /// edges or raw JIT write targets. Each instance owns its length and
+    /// named properties. The first mutable access detaches the sidecar.
+    pub(crate) fn instantiate_array_literal(&self) -> Props {
+        let len = self.elems.inline_packed.len as usize;
+        debug_assert!(len > 0 && self.elems.packed.is_none());
+        debug_assert!(self
+            .elems
+            .inline_packed
+            .as_slice()
+            .iter()
+            .all(|p| !p.accessor() && !matches!(p.value(), Value::Obj(_))));
+        Self::from_packed(len, DenseStorage(self.elems.0.clone()))
+    }
+
+    fn from_packed(len: usize, elems: DenseStorage) -> Props {
         let length_key = fn_key(0);
         let shape = ARRAY_LENGTH_SHAPE.with(|cached| {
             let shape = cached.get();
@@ -46,18 +74,16 @@ impl Props {
             }
         });
         Props {
-            entries: vec![(
-                length_key,
-                Property::data(Value::Num(len as f64), true, false, false),
-            )],
+            entries: {
+                let mut entries = super::Entries::with_capacity(1);
+                entries.push((
+                    length_key,
+                    Property::data(Value::Num(len as f64), true, false, false),
+                ));
+                entries
+            },
             shape,
-            elems: DenseStorage(Some(Box::new(DenseBuffers {
-                index: Default::default(),
-                packed,
-                inline_packed,
-                elems: Vec::new(),
-                mirror: Vec::new(),
-            }))),
+            elems,
             mirror_flags: 0,
             mirror_holes: 0,
             proto_flag: Cell::new(false),

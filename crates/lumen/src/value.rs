@@ -348,8 +348,9 @@ pub struct JitLayout {
     pub obj_is_constructor: usize,
     pub obj_extensible: usize,
     pub props_shape: usize,
+    pub props_len_slot: usize,
     pub props_proto_flag: usize,
-    /// The `entries` `Vec` within `Props`.
+    /// Named entry storage (inline or heap on x64, a Vec elsewhere).
     pub props_entries: usize,
     /// The data-pointer word within a `Vec` (not necessarily offset 0 — RawVec layout is unstable).
     pub vec_ptr_off: usize,
@@ -484,15 +485,15 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         && vec_len_off.is_some_and(|o| v32words[o / 8] == 1)
         && vec_cap_off.is_some_and(|o| v32words[o / 8] == 3);
 
-    // DenseStorage is deliberately a transparent nullable pointer to boxed buffer headers. The
-    // JIT first follows this pointer and then uses the probed Vec offsets above. Verify the niche
-    // than relying on it silently if a future compiler changes the representation.
-    let thin_some = DenseStorage(Some(Box::new(DenseBuffers::default())));
+    // Probe the Rc header offset as well as the null niche. All native
+    // dense offsets below are relative to the stored Rc allocation base.
+    let thin_some = DenseStorage(Some(Rc::new(DenseBuffers::default())));
     let thin_word = unsafe { *(&thin_some as *const DenseStorage as *const usize) };
     let thin_expected = thin_some.0.as_deref().unwrap() as *const DenseBuffers as usize;
     let thin_none = DenseStorage(None);
     let thin_none_word = unsafe { *(&thin_none as *const DenseStorage as *const usize) };
-    let thin_vec_ok = thin_word == thin_expected && thin_none_word == 0;
+    let dense_base = thin_expected.wrapping_sub(thin_word);
+    let thin_vec_ok = dense_base == gc_data_off && thin_none_word == 0;
 
     // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
     // header words independently. The JIT follows the Box pointer, then uses the same located
@@ -562,17 +563,18 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         obj_is_constructor: offset_of!(Object, is_constructor),
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
+        props_len_slot: offset_of!(Props, len_slot),
         props_proto_flag: offset_of!(Props, proto_flag),
         props_entries: offset_of!(Props, entries),
         vec_ptr_off: vec_ptr_off.unwrap_or(0),
         vec_len_off: vec_len_off.unwrap_or(0),
         vec_cap_off: vec_cap_off.unwrap_or(0),
         props_elems: offset_of!(Props, elems),
-        dense_elems: offset_of!(DenseBuffers, elems),
-        dense_mirror: offset_of!(DenseBuffers, mirror),
-        dense_packed: offset_of!(DenseBuffers, packed),
-        dense_inline_len: DenseBuffers::inline_len_offset(),
-        dense_inline_slots: DenseBuffers::inline_slots_offset(),
+        dense_elems: dense_base + offset_of!(DenseBuffers, elems),
+        dense_mirror: dense_base + offset_of!(DenseBuffers, mirror),
+        dense_packed: dense_base + offset_of!(DenseBuffers, packed),
+        dense_inline_len: dense_base + DenseBuffers::inline_len_offset(),
+        dense_inline_slots: dense_base + DenseBuffers::inline_slots_offset(),
         props_mirror_flags: offset_of!(Props, mirror_flags),
         entry_size: std::mem::size_of::<(Rc<str>, Property)>(),
         entry_key: offset_of!((Rc<str>, Property), 0),
@@ -786,25 +788,28 @@ impl Exotic {
     }
 }
 
+// Group the receiver guards and shape at the front of the allocation.
+// The layout probe supplies the offsets to generated code.
+#[cfg_attr(target_arch = "x86_64", repr(C))]
 pub struct Object {
     pub(crate) proto: Option<Gc>,
-    pub(crate) props: Props,
+    /// GC scratch: mark bit and internal-reference count while collection runs. Between
+    /// collections `gc_internal` holds this object's raw-registry slot; the collector restores
+    /// every slot before sweeping can drop an object.
+    pub(crate) gc_internal: Cell<u32>,
+    pub(crate) gc_mark: Cell<bool>,
     pub(crate) extensible: bool,
-    pub(crate) call: Callable,
-    pub(crate) exotic: Exotic,
+    /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
+    pub(crate) is_constructor: bool,
     /// `false` for objects whose behavior lives in an interpreter side table — proxies, typed
     /// arrays, module namespaces — which the `exotic` tag can't reveal. The JIT's inline
     /// property/element caches check this byte on the receiver and take the checked helper when
     /// clear, so ONE proxy existing somewhere no longer disables the caches for every plain
     /// object in the program (the old global `inline_ic_safe` latch).
     pub(crate) ic_plain: Cell<bool>,
-    /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
-    pub(crate) is_constructor: bool,
-    /// GC scratch: mark bit and internal-reference count while collection runs. Between
-    /// collections `gc_internal` holds this object's raw-registry slot; the collector restores
-    /// every slot before sweeping can drop an object.
-    pub(crate) gc_mark: Cell<bool>,
-    pub(crate) gc_internal: Cell<u32>,
+    pub(crate) exotic: Exotic,
+    pub(crate) props: Props,
+    pub(crate) call: Callable,
     // A coroutine can release the last handle on a different OS thread. Keep the allocating
     // registry alive and remove the slot there, rather than consulting the dropping thread's TLS.
     gc_owner: Rc<GcState>,
@@ -1356,6 +1361,11 @@ impl Property {
     pub(crate) fn into_value(mut self) -> Value {
         self.take_value()
     }
+    #[inline]
+    pub(crate) fn is_hole(&self) -> bool {
+        self.packed.tag() == PACK_EMPTY
+    }
+
     #[inline]
     pub(crate) fn value(&self) -> Value {
         self.packed.unpack()

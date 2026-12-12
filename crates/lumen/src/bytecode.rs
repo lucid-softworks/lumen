@@ -617,6 +617,8 @@ pub enum Op {
     /// JS RegExp object while `Interp::regexp_programs` shares the immutable compiled matcher.
     MakeRegExp(u32, u32),
     MakeArray(u16),
+    /// Fresh array sharing immutable primitive slots until its first mutation.
+    MakeConstArray(u32),
     /// Append one value, or exhaust one iterable, into a fresh private array literal.
     ArrayLiteralAppend(bool),
     /// Append a run of already-evaluated items without invoking the iterator protocol.
@@ -663,6 +665,8 @@ pub struct Chunk {
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
+    array_templates: Vec<crate::value::Props>,
+    string_adds: std::cell::RefCell<Option<Box<[Option<StringAdd>; 4]>>>,
     names: Vec<Rc<str>>,
     n_slots: usize,
     /// Slot names, for TDZ ReferenceError messages.
@@ -737,7 +741,7 @@ pub struct Chunk {
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
-    arguments_forwarder_runtime: std::cell::RefCell<Option<ForwarderRuntime>>,
+    arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -798,7 +802,9 @@ struct ArgumentsForwarder {
 }
 
 struct ForwarderRuntime {
-    initializer: usize,
+    proto_hint: usize,
+    init_path: IcState,
+    apply_path: IcState,
     apply: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     pin: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     chunk: Rc<Chunk>,
@@ -2229,6 +2235,8 @@ fn compile_inner(
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
         consts: c.consts,
+        array_templates: c.array_templates,
+        string_adds: Default::default(),
         names: c.names,
         n_slots: c.slot_names.len(),
         slot_names: c.slot_names,
@@ -2260,7 +2268,7 @@ fn compile_inner(
         simple_constructor_shapes: std::cell::Cell::new(InitializerShapes::default()),
         simple_constructor_plan: std::cell::OnceCell::new(),
         arguments_forwarder: std::cell::OnceCell::new(),
-        arguments_forwarder_runtime: std::cell::RefCell::new(None),
+        arguments_forwarder_runtime: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
@@ -2282,13 +2290,57 @@ fn compile_inner(
 /// How many machine-code runs of a chunk trigger the one-shot inline recompile
 /// (`LUMEN_INLINE_AT` overrides; 0 disables).
 pub(crate) fn inline_recompile_at() -> u32 {
-    static AT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    inline_override().unwrap_or(100)
+}
+
+fn inline_override() -> Option<u32> {
+    static AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *AT.get_or_init(|| {
         std::env::var("LUMEN_INLINE_AT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(100)
     })
+}
+
+impl Chunk {
+    /// A single run can already make thousands of calls. Check once after
+    /// warmup for a stable user call inside a small loop. Leave polymorphic
+    /// sites and explicit LUMEN_INLINE_AT settings on their original schedule.
+    #[inline]
+    pub(crate) fn should_inline(&self, threshold: u32) -> bool {
+        let runs = self.jit_runs.get().wrapping_add(1);
+        self.jit_runs.set(runs);
+        runs == threshold
+            || (cfg!(target_arch = "x86_64")
+                && runs == 8
+                && inline_override().is_none()
+                && self.has_monomorphic_loop_call())
+    }
+
+    #[cold]
+    fn has_monomorphic_loop_call(&self) -> bool {
+        if self.call_caches.is_empty() || !self.inline_targets.is_empty() {
+            return false;
+        }
+        self.ops.iter().enumerate().any(|(pc, op)| {
+            let Op::Jump(head) = *op else { return false };
+            let head = head as usize;
+            head < pc
+                && pc - head <= 64
+                && self.ops[head..pc].iter().any(|op| {
+                    let (Op::CallWithThis(_, c) | Op::Call(_, c)) = *op else {
+                        return false;
+                    };
+                    let mut ways = self
+                        .call_site(c)
+                        .entries
+                        .iter()
+                        .map(|entry| entry.get())
+                        .filter(|ic| ic.callee != 0);
+                    ways.next().is_some_and(|ic| ic.native == 0) && ways.next().is_none()
+                })
+        })
+    }
 }
 
 mod inline_plan;
@@ -2308,6 +2360,7 @@ struct Compiler {
     homed_pending: FastSet<String>,
     ops: Vec<Op>,
     consts: Vec<Value>,
+    array_templates: Vec<crate::value::Props>,
     names: Vec<Rc<str>>,
     /// Lexical scopes for slot resolution: (name, slot, is_const), innermost last.
     scopes: Vec<Vec<(String, u16, bool)>>,
@@ -3978,11 +4031,11 @@ impl Compiler {
             }
             Expr::Paren(inner) => self.expr(inner),
             Expr::Seq(exprs) => {
-                for (k, ex) in exprs.iter().enumerate() {
-                    self.expr(ex)?;
-                    if k + 1 < exprs.len() {
-                        self.emit(Op::Pop);
+                if let Some((last, discarded)) = exprs.split_last() {
+                    for ex in discarded {
+                        self.expr_stmt(ex)?;
                     }
+                    self.expr(last)?;
                 }
                 Ok(())
             }
@@ -5394,6 +5447,7 @@ fn run_vm(
                     i.make_regexp(&chunk.names[body as usize], &chunk.names[flags as usize])?,
                 );
             }
+            Op::MakeConstArray(t) => stack.push(chunk.const_array(i, t)),
             Op::MakeArray(n) => {
                 let at = stack.len() - n as usize;
                 let items: Vec<Value> = stack.split_off(at);
@@ -6231,32 +6285,89 @@ impl Chunk {
         ))
     }
 
+    /// A factory can share one constructor body across several prototypes.
+    /// The prototype address only selects a candidate. Both property paths
+    /// and the weakly pinned callable identities must still match.
+    pub(crate) fn probe_forwarder(&self, prototype: &crate::value::Gc) -> Option<Rc<Chunk>> {
+        use crate::value::{Exotic, Gc};
+        // The receiver is freshly allocated and empty. Restrict this path to
+        // one-hop ordinary lookups, checking the live holder and descriptor.
+        // Deeper chains still use the general property IC in the caller.
+        #[inline]
+        fn read(holder: &Gc, path: IcState) -> Option<Gc> {
+            let h = holder.borrow();
+            if path.depth != 1
+                || !h.ic_plain.get()
+                || !matches!(h.exotic, Exotic::None)
+                || h.props.shape() != path.holder_shape
+            {
+                return None;
+            }
+            let (_, prop) = h.props.entry_at(path.slot as usize)?;
+            if prop.accessor() {
+                return None;
+            }
+            let Value::Obj(found) = prop.value() else {
+                return None;
+            };
+            Some(found)
+        }
+        let entries = self.arguments_forwarder_runtime.borrow();
+        let entry = entries
+            .iter()
+            .find(|e| e.proto_hint == Rc::as_ptr(prototype) as usize)?;
+        if entry.init_path.recv_shape != 0 {
+            return None;
+        }
+        let init = read(prototype, entry.init_path)?;
+        if entry.pin.as_ptr() != Rc::as_ptr(&init) {
+            return None;
+        }
+        let f = init.borrow();
+        if !f.ic_plain.get()
+            || !matches!(f.exotic, Exotic::None)
+            || f.props.shape() != entry.apply_path.recv_shape
+        {
+            return None;
+        }
+        let apply = read(f.proto.as_ref()?, entry.apply_path)?;
+        (entry.apply.as_ptr() == Rc::as_ptr(&apply)).then(|| entry.chunk.clone())
+    }
+
     pub(crate) fn jit_forwarder_runtime(
         &self,
         initializer: &crate::value::Gc,
         apply: usize,
     ) -> Option<Rc<Chunk>> {
-        let initializer_ptr = Rc::as_ptr(initializer) as usize;
         self.arguments_forwarder_runtime
             .borrow()
-            .as_ref()
-            .filter(|runtime| {
-                runtime.initializer == initializer_ptr
-                    && runtime.apply.as_ptr() as usize == apply
-                    && runtime.pin.as_ptr() == Rc::as_ptr(initializer)
+            .iter()
+            .find(|e| {
+                e.pin.as_ptr() == Rc::as_ptr(initializer) && e.apply.as_ptr() as usize == apply
             })
-            .map(|runtime| runtime.chunk.clone())
+            .map(|e| e.chunk.clone())
     }
 
     pub(crate) fn cache_jit_forwarder_runtime(
         &self,
+        proto: usize,
         initializer: &crate::value::Gc,
         apply: &crate::value::Gc,
         runtime_chunk: Rc<Chunk>,
     ) {
-        let initializer_ptr = Rc::as_ptr(initializer) as usize;
-        *self.arguments_forwarder_runtime.borrow_mut() = Some(ForwarderRuntime {
-            initializer: initializer_ptr,
+        let Some((_, init_path, apply_path)) = self.jit_arguments_apply_forwarder() else {
+            return;
+        };
+        let mut entries = self.arguments_forwarder_runtime.borrow_mut();
+        if let Some(i) = entries.iter().position(|e| e.proto_hint == proto) {
+            entries.swap_remove(i);
+        } else if entries.len() == CALL_IC_WAYS {
+            entries.remove(0);
+        }
+        entries.push(ForwarderRuntime {
+            proto_hint: proto,
+            init_path: init_path.get(),
+            apply_path: apply_path.get(),
             apply: Rc::downgrade(apply),
             pin: Rc::downgrade(initializer),
             chunk: runtime_chunk,
@@ -6490,6 +6601,22 @@ impl Chunk {
     pub(crate) fn jit_const_ptr(&self, k: u32) -> *const Value {
         &self.consts[k as usize] as *const Value
     }
+    /// These typeof comparisons depend only on the wide Value tag.
+    /// Object, function and undefined also need callable/HTMLDDA checks.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_typeof_tag(&self, k: u32) -> Option<u8> {
+        let Value::Str(name) = &self.consts[k as usize] else {
+            return None;
+        };
+        match &**name {
+            "boolean" => Some(3),
+            "number" => Some(4),
+            "bigint" => Some(5),
+            "string" => Some(6),
+            "symbol" => Some(7),
+            _ => None,
+        }
+    }
     /// Whether const `k` is a string (payload strong count at offset 0 — the template's bump).
     pub(crate) fn jit_const_is_str(&self, k: u32) -> bool {
         matches!(self.consts[k as usize], Value::Str(_))
@@ -6649,6 +6776,7 @@ impl Chunk {
             Op::CallWithThis(argc, _) => (*argc as usize + 2, 1),
             Op::New(argc, _) => (*argc as usize + 1, 1),
             Op::MakeRegExp(..) => (0, 1),
+            Op::MakeConstArray(_) => (0, 1),
             Op::MakeArray(n) => (*n as usize, 1),
             Op::ArrayLiteralAppend(_) => (2, 1),
             Op::ArrayLiteralItems(n) => (*n as usize + 1, 1),
@@ -6827,6 +6955,15 @@ pub(crate) unsafe extern "C" fn jit_make_regexp(
     }
 }
 
+/// Small per-chunk cache for repeated concatenation of shared immutable
+/// inputs. Holding both keys prevents address reuse and in-place mutation.
+/// Unique temporaries (including string builders) stay on the growing path.
+struct StringAdd {
+    left: crate::lstr::LStr,
+    right: crate::lstr::LStr,
+    result: crate::lstr::LStr,
+}
+
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
 /// the stack lets a temporary concatenation grow in place; otherwise the replacement reserves
 /// spare capacity so a following concatenation can do so. This is the ordinary string-add
@@ -6852,8 +6989,43 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     };
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
+    let chunk = unsafe { &*ctx.chunk };
+    let cacheable =
+        left.strong_count() > 1 && right.strong_count() > 1 && left.len() + right.len() <= 128;
+    let site = pc as usize % 4;
+    if cacheable {
+        if let Some(hit) = chunk
+            .string_adds
+            .borrow()
+            .as_ref()
+            .and_then(|entries| entries[site].as_ref())
+            .filter(|hit| {
+                crate::lstr::LStr::ptr_eq(&hit.left, &left)
+                    && crate::lstr::LStr::ptr_eq(&hit.right, &right)
+            })
+        {
+            unsafe { base.write(Value::Str(hit.result.clone())) };
+            return crate::jit::SpFlag {
+                sp: unsafe { base.add(1) },
+                flag: 0,
+            };
+        }
+    }
+    let key = cacheable.then(|| (left.clone(), right.clone()));
     match concat_string_values(i, left, right) {
-        Ok(value) => unsafe { base.write(value) },
+        Ok(value) => {
+            if let (Some((left, right)), Value::Str(result)) = (key, &value) {
+                chunk
+                    .string_adds
+                    .borrow_mut()
+                    .get_or_insert_with(Default::default)[site] = Some(StringAdd {
+                    left,
+                    right,
+                    result: result.clone(),
+                });
+            }
+            unsafe { base.write(value) };
+        }
         Err(abrupt) => {
             ctx.error = Some(abrupt);
             return crate::jit::SpFlag { sp: base, flag: 1 };
@@ -7772,9 +7944,7 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     jit_callstat(i, ctx, &ic, argc, with_this, sp);
     if ic.native == 0 {
         let chunk_ref = &*ic.chunk;
-        let runs = chunk_ref.jit_runs.get().wrapping_add(1);
-        chunk_ref.jit_runs.set(runs);
-        if runs == ctx.inline_recompile_at {
+        if chunk_ref.should_inline(ctx.inline_recompile_at) {
             i.try_inline_recompile(ic.func, chunk_ref, ic.env);
         }
     }
@@ -7867,12 +8037,14 @@ pub(crate) unsafe extern "C" fn jit_make_array(
     let ctx = unsafe { &mut *ctx };
     jit_opstat(ctx, pc);
     let chunk = unsafe { &*ctx.chunk };
-    let Op::MakeArray(count) = chunk.ops[pc as usize] else {
-        unreachable!("jit_make_array emitted only for MakeArray");
+    let value = match chunk.ops[pc as usize] {
+        Op::MakeConstArray(t) => chunk.const_array(unsafe { &*ctx.interp }, t),
+        Op::MakeArray(count) => {
+            sp = unsafe { sp.sub(count as usize) };
+            unsafe { (&*ctx.interp).make_array_from_raw(sp, count as usize) }
+        }
+        _ => unreachable!("expected array literal"),
     };
-    let base = unsafe { sp.sub(count as usize) };
-    let value = unsafe { (&*ctx.interp).make_array_from_raw(base, count as usize) };
-    sp = base;
     unsafe { sp.write(value) };
     crate::jit::SpFlag {
         sp: unsafe { sp.add(1) },
@@ -9334,6 +9506,9 @@ unsafe fn jit_exec_inner(
         }
         Op::MakeRegExp(body, flags) => {
             push!(chunk.make_regexp_literal(i, pc as usize, body, flags)?);
+        }
+        Op::MakeConstArray(t) => {
+            push!(chunk.const_array(i, t));
         }
         Op::MakeArray(n) => {
             let n = n as usize;

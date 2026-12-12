@@ -1,6 +1,6 @@
 //! A shared call stub per caller. The inline probe has proved identity, epoch
-//! and realm. Rust moves the frame owners, then generated code calls the
-//! cached machine entry directly. No IC borrow survives the call.
+//! and realm. Move the frame owners and call the cached machine entry
+//! from one native frame. No IC borrow survives the call.
 use super::Asm;
 use crate::{
     bytecode::{jit_direct_finish, CallIc, Chunk},
@@ -9,15 +9,11 @@ use crate::{
     value::Value,
 };
 use std::{
-    mem::{offset_of, replace, size_of, take},
+    mem::{offset_of, replace, take},
     ptr,
 };
 
-#[repr(C)]
 struct Saved {
-    // Filled by the stub, also available on a declined entry.
-    packed: u32,
-    kind: u32,
     base: *mut Value,
     slots: *mut Value,
     env: *const u8,
@@ -28,20 +24,20 @@ struct Saved {
     floor: usize,
     code: *const u8,
     offsets: *const u32,
-    callee: *mut Value,
 }
 
-unsafe extern "C" fn enter(
-    ctx: *mut JitCtx,
+// The low bit of a nonzero result distinguishes an escaping exception.
+unsafe extern "C" fn invoke(
+    raw: *mut JitCtx,
     ic: *const CallIc,
     sp: *mut Value,
-    out: *mut Saved,
-) -> *const u8 {
-    let packed = ptr::addr_of!((*out).packed).read();
-    let kind = ptr::addr_of!((*out).kind).read();
+    meta: u64,
+) -> usize {
+    let packed = meta as u32;
+    let kind = (meta >> 32) as u32;
     let argc = (kind >> 1) as usize;
     let method = kind & 1 != 0;
-    let ctx = &mut *ctx;
+    let ctx = &mut *raw;
     let ic = &*ic;
     let args = sp.sub(argc);
     let callee = args.sub(1);
@@ -55,7 +51,7 @@ unsafe extern "C" fn enter(
         || ctx.error.is_some()
         || !matches!(ctx.ret, Value::Undefined)
     {
-        return ptr::null();
+        return 0;
     }
     let i = &mut *ctx.interp;
     let tick = i.gc_tick.wrapping_add(1);
@@ -66,10 +62,14 @@ unsafe extern "C" fn enter(
         || i.frame_pool.0.is_empty()
         || i.fn_frames.len() == i.fn_frames.capacity()
     {
-        return ptr::null();
+        return 0;
     }
-    (*ctx.chunk).record_jit_inline_location(ctx, (packed & 0xffff) as usize);
-    let i = &mut *ctx.interp;
+    // Site::read leaves dynamic inline chains on the checked helper.
+    let pc = (packed & 0xffff) as usize;
+    debug_assert!(!(*ctx.chunk).dynamic_inline_location(pc));
+    if let Some(caller) = i.fn_frames.last_mut() {
+        caller.inline = (*ctx.chunk).inline_location(pc);
+    }
     let slots = i.frame_pool.0.pop().unwrap().as_ptr();
     i.depth += 1;
     i.gc_tick = tick;
@@ -81,7 +81,12 @@ unsafe extern "C" fn enter(
         inline: ptr::null(),
     });
     let count = ic.n_slots as usize;
-    ptr::copy_nonoverlapping(args, slots, argc);
+    match argc {
+        0 => {}
+        1 => ptr::copy_nonoverlapping(args, slots, 1),
+        2 => ptr::copy_nonoverlapping(args, slots, 2),
+        _ => ptr::copy_nonoverlapping(args, slots, argc),
+    }
     for k in argc..count {
         slots.add(k).cast::<u8>().write(0);
     }
@@ -90,10 +95,7 @@ unsafe extern "C" fn enter(
     } else {
         Value::Undefined
     };
-    out.write(Saved {
-        packed,
-        kind,
-        callee,
+    let s = Saved {
         base: replace(&mut ctx.stack_base, slots.add(count)),
         slots: replace(&mut ctx.slots, slots),
         env: replace(&mut ctx.env_raw, ic.env.cast()),
@@ -104,16 +106,11 @@ unsafe extern "C" fn enter(
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
         code: replace(&mut ctx.code_base, ic.code_mem),
         offsets: replace(&mut ctx.pc_offsets, ic.pc_offs_ptr),
-    });
-    ic.code_mem
-}
-
-// Every epilogue sets final_sp. The caller's live top stays in r13.
-// Use the low bit of the aligned result pointer for an escaping exception.
-unsafe extern "C" fn leave(ctx: *mut JitCtx, saved: *mut Saved, ok: u32) -> usize {
-    let s = saved.read();
-    let threw = jit_direct_finish(ctx, ok ^ 1, ptr::null_mut());
-    let ctx = &mut *ctx;
+    };
+    let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
+    let ok = entry(raw);
+    let threw = jit_direct_finish(raw, ok as u32 ^ 1, ptr::null_mut());
+    let ctx = &mut *raw;
     ctx.handlers.truncate(ctx.handler_floor);
     ctx.stack_base = s.base;
     ctx.slots = s.slots;
@@ -125,8 +122,8 @@ unsafe extern "C" fn leave(ctx: *mut JitCtx, saved: *mut Saved, ok: u32) -> usiz
     ctx.handler_floor = s.floor;
     ctx.code_base = s.code;
     ctx.pc_offsets = s.offsets;
-    ptr::drop_in_place(s.callee);
-    let result = s.callee.sub((s.kind & 1) as usize);
+    ptr::drop_in_place(callee);
+    let result = callee.sub((kind & 1) as usize);
     if threw != 0 {
         return result as usize | 1;
     }
@@ -161,38 +158,20 @@ pub(super) fn dispatch(
 
 pub(super) fn emit(a: &mut Asm, stub: usize) {
     a.bind(stub);
-    let off = if cfg!(windows) { 32u8 } else { 0 };
-    let size = (size_of::<Saved>().next_multiple_of(16) as u32 + 8 + off as u32).to_le_bytes();
-    a.bytes(&[0x48, 0x81, 0xec]);
-    a.bytes(&size);
-    a.bytes(&[0x44, 0x89, 0x54, 0x24, off, 0x89, 0x4c, 0x24, off + 4]); // packed, kind
+    // Pack kind and pc into one argument. The call site still needs r10
+    // if the fast call declines. Saving it also aligns the native stack.
+    a.bytes(&[0x41, 0x52, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1]);
     #[cfg(not(windows))]
-    a.bytes(&[
-        0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xc6, 0x4c, 0x89, 0xea, 0x48, 0x89, 0xe1,
-    ]); // ctx, IC, sp, saved
+    a.bytes(&[0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xc6, 0x4c, 0x89, 0xea]);
     #[cfg(windows)]
     a.bytes(&[
-        0x4c, 0x89, 0xe1, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xe8, 0x4c, 0x8d, 0x4c, 0x24, off,
+        0x48, 0x83, 0xec, 32, 0x49, 0x89, 0xc9, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xe8, 0x4c, 0x89,
+        0xe1,
     ]);
     a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(enter as *const () as usize).to_le_bytes());
-    a.bytes(&[0xff, 0xd0, 0x44, 0x8b, 0x54, 0x24, off, 0x48, 0x85, 0xc0]);
-    let end = a.label();
-    a.jcc(0x84, end);
-    #[cfg(not(windows))]
-    a.bytes(&[
-        0x4c, 0x89, 0xe7, 0xff, 0xd0, 0x4c, 0x89, 0xe7, 0x48, 0x89, 0xe6, 0x89, 0xc2,
-    ]); // entry(ctx), then ctx, saved, ok
-    #[cfg(windows)]
-    a.bytes(&[
-        0x4c, 0x89, 0xe1, 0xff, 0xd0, 0x4c, 0x89, 0xe1, 0x48, 0x8d, 0x54, 0x24, off, 0x41, 0x89,
-        0xc0,
-    ]);
-    a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(leave as *const () as usize).to_le_bytes());
+    a.bytes(&(invoke as *const () as usize).to_le_bytes());
     a.bytes(&[0xff, 0xd0]);
-    a.bind(end);
-    a.bytes(&[0x48, 0x81, 0xc4]);
-    a.bytes(&size);
-    a.bytes(&[0xc3]);
+    #[cfg(windows)]
+    a.bytes(&[0x48, 0x83, 0xc4, 32]);
+    a.bytes(&[0x41, 0x5a, 0xc3]);
 }

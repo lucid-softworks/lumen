@@ -238,8 +238,7 @@ pub(super) fn own_entry(
     a.jcc(0x86, miss);
     a.bytes(&[0x48, 0x69, 0xc0]);
     a.bytes(&size.to_le_bytes());
-    a.bytes(&[0x49, 0x03, 0x83]);
-    a.bytes(&entries.to_le_bytes());
+    a.add_entries(layout, entries);
     a.bytes(&[0xf6, 0x80]);
     a.bytes(&flags.to_le_bytes());
     a.bytes(&[crate::value::PROP_ACCESSOR as u8]);

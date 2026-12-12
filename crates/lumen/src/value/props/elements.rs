@@ -90,9 +90,7 @@ impl Props {
     #[inline]
     pub(crate) fn get_index(&self, n: u32) -> Option<&Property> {
         if let Some(packed) = self.elems.packed_ref() {
-            return packed
-                .get(n as usize)
-                .filter(|p| !matches!(p.value(), Value::Empty));
+            return packed.get(n as usize).filter(|p| !p.is_hole());
         }
         let slot = *self.elems.get(n as usize)?;
         if slot == NO_SLOT {
@@ -112,7 +110,7 @@ impl Props {
                 .packed_mut()
                 .expect("packed storage checked")
                 .get_mut(n as usize)
-                .filter(|p| !matches!(p.value(), Value::Empty));
+                .filter(|p| !p.is_hole());
         }
         let dense = self.elems.buffers_mut();
         let slot = *dense.elems.get(n as usize)?;
@@ -213,7 +211,7 @@ impl Props {
                 return None;
             }
             let p = packed.last()?;
-            if matches!(p.value(), Value::Empty) || p.accessor() || !p.configurable() {
+            if p.is_hole() || p.accessor() || !p.configurable() {
                 return None;
             }
             self.note_structural();

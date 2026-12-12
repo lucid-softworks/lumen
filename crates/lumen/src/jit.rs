@@ -353,7 +353,7 @@ pub struct JitCode {
         target_arch = "x86_64",
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
-    _array_guards: Vec<Box<x64::array_loop::Guards>>,
+    _array_guards: x64::array_loop::Pins,
 }
 
 impl JitCode {
@@ -1760,9 +1760,8 @@ pub fn compile(
         a.bind(write_fallback_labels[pc]);
         // Expressions only publish operands; hidden callees remain in their owning locals.
         numeric_expr::try_emit(&mut a, chunk, &cfg, pc, &pc_labels, &mut targeted, layout);
-        // A web-trace regexp workload is dominated by tiny loops whose body is exactly
-        // `re.exec(strings[i])` with the result discarded. Let one guarded Rust entry process
-        // the dense string range; a declined guard falls through to these untouched templates.
+        // A guarded loop of discarded regexp calls can process a dense string range.
+        // A declined guard falls through to the original templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
         if let Some(exit) = regexp_exec_loop_exit(ops, pc) {
@@ -3613,7 +3612,7 @@ pub fn compile(
             Op::MakeObject(..) => {
                 emit_op_helper(&mut a, H_MAKE_OBJECT, pc as u32, l_unwind);
             }
-            Op::MakeArray(..) => {
+            Op::MakeArray(..) | Op::MakeConstArray(_) => {
                 emit_op_helper(&mut a, H_MAKE_ARRAY, pc as u32, l_unwind);
             }
             Op::New(argc, _) => {

@@ -60,19 +60,18 @@ pub(super) fn store(
     {
         return false;
     }
+    let stack = matches!(recv, PropRecv::StackStore);
     emit_prop_receiver(a, recv, slow);
-    a.bytes(&[0x4d, 0x8d, 0x9a]); // r11=object
-    a.bytes(&body.to_le_bytes());
-    a.bytes(&[0x41, 0x80, 0xbb]);
-    a.bytes(&exotic.to_le_bytes());
-    a.bytes(&[layout.exotic_none_tag]);
-    a.jcc(0x85, slow);
-    a.bytes(&[0x41, 0x80, 0xbb]);
-    a.bytes(&plain.to_le_bytes());
-    a.bytes(&[0]);
-    a.jcc(0x84, slow);
-    a.bytes(&[0x41, 0x8b, 0x83]); // eax=shape
-    a.bytes(&shape.to_le_bytes());
+    if stack {
+        // The receiver will be released after the field is replaced.
+        a.bytes(&[0x49, 0x83, 0xba]);
+        a.bytes(&strong.to_le_bytes());
+        a.bytes(&[1]);
+        a.jcc(0x86, slow);
+    }
+    a.mem(&[0x4d, 0x8d], 0x9a, body);
+    a.ordinary(3, plain, exotic, layout.exotic_none_tag, slow);
+    a.mem(&[0x41, 0x8b], 0x83, shape);
     a.bytes(&[0x49, 0xb8]);
     a.bytes(&(cache as u64).to_le_bytes());
     a.bytes(&[0xb9]);
@@ -100,8 +99,7 @@ pub(super) fn store(
     a.bytes(&[0x4d, 0x39, 0x8b]);
     a.bytes(&len.to_le_bytes());
     a.jcc(0x86, slow);
-    a.bytes(&[0x49, 0x8b, 0x83]);
-    a.bytes(&entries.to_le_bytes());
+    a.entries(layout, entries, 3, 0);
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]); // rax=entry
@@ -154,6 +152,43 @@ pub(super) fn store(
     }
     a.jmp(slow);
     a.bind(packed);
+    replace(a, value, strong, stack, false, slow);
+    if stack {
+        a.bytes(&[0x49, 0xff, 0x8a]); // dec [r10 + strong]
+        a.bytes(&strong.to_le_bytes());
+        a.add_sp(-32);
+    } else {
+        a.add_sp(-16);
+    }
+    true
+}
+
+// rax addresses a checked, writable own entry. The shape alone
+// does not prove the descriptor is still writable.
+fn destination(
+    a: &mut Asm,
+    layout: &JitLayout,
+    recv: PropRecv,
+    st: bytecode::IcState,
+    miss: usize,
+) -> bool {
+    if st.depth != 0 || !super::emit_prop_word(a, layout, st, Some(recv), miss) {
+        return false;
+    }
+    let offset = (layout.entry_size * st.slot as usize) as i32;
+    a.mem(&[0xf6], 0x80, offset + layout.entry_writable as i32);
+    a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+    a.jcc(0x84, miss);
+    if offset != 0 {
+        a.mem(&[0x48, 0x8d], 0x80, offset);
+    }
+    true
+}
+
+// For a borrowed field, r9 is the incoming object to retain (or
+// zero for a scalar). No final releases or helper calls are allowed.
+fn replace(a: &mut Asm, value: i32, strong: i32, stack: bool, borrowed: bool, slow: usize) {
+    use crate::value::PACK_OBJ;
     let store = a.label();
     a.bytes(&[0x48, 0x8b, 0x90]);
     a.bytes(&value.to_le_bytes());
@@ -168,6 +203,12 @@ pub(super) fn store(
     a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x85, store); // negative double
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]);
+    if stack {
+        // The old value could own the receiver too. Leave self-references
+        // to the checked helper rather than consuming its last owner.
+        a.bytes(&[0x4c, 0x39, 0xd2]);
+        a.jcc(0x84, slow);
+    }
     a.bytes(&[0x48, 0x83, 0xba]);
     a.bytes(&strong.to_le_bytes());
     a.bytes(&[1]);
@@ -175,10 +216,52 @@ pub(super) fn store(
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
     a.bind(store);
+    if borrowed {
+        let scalar = a.label();
+        a.bytes(&[0x4d, 0x85, 0xc9]);
+        a.jcc(0x84, scalar);
+        a.mem(&[0x49, 0xff], 0x81, strong);
+        a.bind(scalar);
+    }
     a.bytes(&[0x4c, 0x89, 0x80]);
     a.bytes(&value.to_le_bytes());
-    a.add_sp(-16);
-    true
+}
+
+// A property move with two independently guarded receivers. The
+// original source owner remains rooted while we validate both ends.
+pub(super) fn copy_field(
+    a: &mut Asm,
+    layout: &JitLayout,
+    recv: PropRecv,
+    st: bytecode::IcState,
+    miss: usize,
+) {
+    use crate::value::{PACK_BIGINT, PACK_OBJ, PACK_SYM};
+    let scalar = a.label();
+    a.bytes(&[0x49, 0x89, 0xd0, 0x45, 0x31, 0xc9, 0x48, 0xc1, 0xea, 48]);
+    a.bytes(&[0x81, 0xfa]);
+    a.bytes(&((PACK_BIGINT >> 48) as u32).to_le_bytes());
+    a.jcc(0x82, scalar);
+    a.bytes(&[0x81, 0xfa]);
+    a.bytes(&((PACK_SYM >> 48) as u32).to_le_bytes());
+    a.jcc(0x86, miss);
+    a.bytes(&[0x81, 0xfa]);
+    a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
+    a.jcc(0x85, scalar);
+    a.bytes(&[0x4d, 0x89, 0xc1, 0x49, 0xc1, 0xe1, 16, 0x49, 0xc1, 0xe9, 16]);
+    a.bind(scalar);
+    if !destination(a, layout, recv, st, miss) {
+        a.jmp(miss);
+        return;
+    }
+    replace(
+        a,
+        layout.entry_value as i32,
+        layout.rc_strong_off as i32,
+        false,
+        true,
+        miss,
+    );
 }
 
 // The call probe has already checked the live function identity. Keep the
@@ -272,4 +355,64 @@ pub(super) fn update(
         }
     }
     true
+}
+
+/// Array shapes exclude index keys, so use the object's own length-slot
+/// memo. A missing memo takes the ordinary path, which may repopulate it.
+pub(super) fn array_length(a: &mut Asm, layout: &JitLayout, recv: Option<PropRecv>, done: usize) {
+    let Some([.., strong]) = prop_probe_offsets(layout) else {
+        return;
+    };
+    let miss = a.label();
+    if let Some(recv) = recv {
+        emit_prop_receiver(a, recv, miss);
+    } else {
+        a.cmp_byte_r13(-16, 8);
+        a.jcc(0x85, miss);
+        a.bytes(&[0x4d, 0x8b, 0x55, 0xf8, 0x49, 0x83, 0xba]);
+        a.bytes(&strong.to_le_bytes());
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    length_word(a, layout, miss);
+    a.bytes(&[0xb8, 4, 0, 0, 0]);
+    if recv.is_none() {
+        a.bytes(&[0x49, 0xff, 0x8a]);
+        a.bytes(&strong.to_le_bytes());
+        a.add_sp(-16);
+    }
+    a.store_pair_r13(0);
+    a.add_sp(16);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+/// r10 is a borrowed object, rdx receives the packed numeric length.
+pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
+    let [body, exotic, plain, _, _, entries, len, size, flags, value, _] =
+        prop_probe_offsets(layout).unwrap();
+    a.bytes(&[0x4d, 0x8d, 0x9a]); // r11 = object
+    a.bytes(&body.to_le_bytes());
+    a.bytes(&[0x41, 0x80, 0xbb]);
+    a.bytes(&exotic.to_le_bytes());
+    a.bytes(&[layout.exotic_array_tag]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x80, 0xbb]);
+    a.bytes(&plain.to_le_bytes());
+    a.bytes(&[0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x41, 0x8b, 0x83]);
+    a.bytes(&((layout.obj_props + layout.props_len_slot) as i32).to_le_bytes());
+    a.bytes(&[0x49, 0x39, 0x83]); // slot < entries.len
+    a.bytes(&len.to_le_bytes());
+    a.jcc(0x86, miss);
+    a.bytes(&[0x48, 0x69, 0xc0]);
+    a.bytes(&size.to_le_bytes());
+    a.add_entries(layout, entries);
+    a.bytes(&[0xf6, 0x80]);
+    a.bytes(&flags.to_le_bytes());
+    a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x48, 0x8b, 0x90]); // rdx = array length, always a number
+    a.bytes(&value.to_le_bytes());
 }

@@ -30,11 +30,15 @@ fn drop_pair(a: &mut Asm, strong: i32) {
 // eax = boolean. Bypass boolean materialization and truthiness dispatch for
 // a consumed condition. Only the successful arm skips the original bytecodes.
 pub(super) fn finish(a: &mut Asm, ops: &[Op], pcs: &[usize], pc: usize, done: usize) {
-    if let Some(Op::JumpIfFalse(target)) = ops.get(pc + 1).filter(|_| pc + 2 < pcs.len()) {
+    if let Some((dest, other, cc)) = match &ops[pc + 1..] {
+        [Op::JumpIfFalse(t), _, ..] => Some((pcs[*t as usize], pcs[pc + 2], 0x84)),
+        [Op::Not, Op::JumpIfFalse(t), _, ..] => Some((pcs[*t as usize], pcs[pc + 3], 0x85)),
+        _ => None,
+    } {
         a.add_sp(-32);
         a.bytes(&[0x84, 0xc0]);
-        a.jcc(0x84, pcs[*target as usize]);
-        a.jmp(pcs[pc + 2]);
+        a.jcc(cc, dest);
+        a.jmp(other);
     } else {
         a.bytes(&[0x0f, 0xb6, 0xc0, 0xc1, 0xe0, 8, 0x83, 0xc8, 3, 0x31, 0xd2]);
         a.store_pair_r13(-32);
@@ -186,5 +190,326 @@ pub(super) fn instance(
     a.bytes(&[0xb0, 1]);
     a.bind(end);
     drop_pair(a, strong);
+    true
+}
+
+/// Borrow the operands for a consumed comparison, so even a reference in a
+/// hot null check never needs a clone/drop pair. Every guard miss goes back
+/// to the original load with the operand stack still untouched.
+pub(super) fn local_branch(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+    lhs: i32,
+    slow: usize,
+) {
+    if let [Op::Typeof, Op::Const(_), op, _, ..] = &source.jit_ops()[pc + 1..] {
+        if let Some(tag) = source.site(pc + 1).typeof_tag {
+            if matches!(op, Op::StrictEq | Op::StrictNotEq | Op::EqEq | Op::NotEq) {
+                a.load_byte_r15(lhs);
+                a.bytes(&[0x3c, 1]);
+                a.jcc(0x84, slow); // TDZ
+                a.bytes(&[0x3c, tag]);
+                let ne = matches!(op, Op::NotEq | Op::StrictNotEq);
+                if let Op::JumpIfFalse(t) = source.jit_ops()[pc + 4] {
+                    if let Some(&yes) = pcs.get(pc + 5) {
+                        a.jcc(if ne { 0x84 } else { 0x85 }, pcs[t as usize]);
+                        a.jmp(yes);
+                        return;
+                    }
+                }
+                a.bytes(&[
+                    0x0f,
+                    if ne { 0x95 } else { 0x94 },
+                    0xc0,
+                    0x0f,
+                    0xb6,
+                    0xc0,
+                    0xc1,
+                    0xe0,
+                    8,
+                    0x83,
+                    0xc8,
+                    3,
+                    0x31,
+                    0xd2,
+                ]);
+                a.store_pair_r13(0);
+                a.add_sp(16);
+                a.jmp(pcs[pc + 4]);
+                return;
+            }
+        }
+    }
+    let [rhs, cmp, Op::JumpIfFalse(target), ..] = &source.jit_ops()[pc + 1..] else {
+        return;
+    };
+    let Some(&yes) = pcs.get(pc + 4) else { return };
+    let no = pcs[*target as usize];
+    let invert = matches!(cmp, Op::NotEq | Op::StrictNotEq);
+    let strict = matches!(cmp, Op::StrictEq | Op::StrictNotEq);
+    let equality = strict || matches!(cmp, Op::EqEq | Op::NotEq);
+    let (equal, different) = if invert { (no, yes) } else { (yes, no) };
+    let constant = match *rhs {
+        Op::Const(k) => source.constant(k),
+        Op::Undef => Some((0, 0)),
+        _ => None,
+    };
+    if let Some((tag @ (0 | 2), _)) = constant.filter(|_| equality && layout.valid) {
+        a.load_byte_r15(lhs);
+        a.bytes(&[0x3c, 1]); // Empty
+        a.jcc(0x84, slow);
+        if strict {
+            a.bytes(&[0x3c, tag as u8]);
+            a.jcc(0x84, equal);
+        } else {
+            a.bytes(&[0x3c, 2]);
+            a.jcc(0x86, equal);
+            a.bytes(&[0x3c, 8]);
+            a.jcc(0x85, different);
+            a.mem(&[0x49, 0x8b], 0x97, lhs + 8);
+            a.mem(
+                &[0x80],
+                0xba,
+                (layout.obj_from_rc + layout.obj_ic_plain) as i32,
+            );
+            a.bytes(&[0]);
+            a.jcc(0x84, slow); // Possible HTMLDDA.
+        }
+        a.jmp(different);
+        return;
+    }
+    if !equality && !matches!(cmp, Op::Lt | Op::Le | Op::Gt | Op::Ge) {
+        return;
+    }
+    let other = match (*rhs, constant) {
+        (Op::LoadLocal(s), _) => Some(i32::from(s) * 16),
+        (_, Some((4, _))) => None,
+        _ => return,
+    };
+    for off in [Some(lhs), other].into_iter().flatten() {
+        a.mem(&[0x41, 0x80], 0xbf, off);
+        a.bytes(&[4]);
+        a.jcc(0x85, slow);
+    }
+    a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87, lhs + 8);
+    if let Some(off) = other {
+        a.mem(&[0x66, 0x41, 0x0f, 0x2e], 0x87, off + 8);
+    } else {
+        super::numeric_loop::constant(a, 1, constant.unwrap().1);
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]);
+    }
+    // Unordered sets ZF/PF/CF. Only != accepts it.
+    if !matches!(cmp, Op::Gt | Op::Ge) {
+        a.jcc(0x8a, different);
+    }
+    a.jcc(
+        match cmp {
+            Op::Lt => 0x82,
+            Op::Le => 0x86,
+            Op::Gt => 0x87,
+            Op::Ge => 0x83,
+            _ => 0x84,
+        },
+        equal,
+    );
+    a.jmp(different);
+}
+
+/// RDX contains a borrowed packed property. Follow own data properties in
+/// place, without expanding temporary receivers or touching their counts.
+/// All misses retry the original receiver. No helper or mutation can run
+/// between the first guard and the final use.
+pub(super) fn consume_field(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+    retry: usize,
+) -> bool {
+    use crate::value::{PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
+    let ops = source.jit_ops();
+    if matches!(ops[pc], Op::GetMethod(..)) {
+        if !guard_method(a, source, layout, pc, false, retry) {
+            return false;
+        }
+        a.jmp(pcs[pc + 3]);
+        return true;
+    }
+    let mut end = pc + 1;
+    while matches!(ops.get(end), Some(Op::GetProp(..))) && end + 1 < ops.len() {
+        let Some(st) = source.site(end).preferred.filter(|s| s.depth == 0) else {
+            break;
+        };
+        unpack_object(a, retry);
+        if !super::emit_prop_word(a, layout, st, None, retry) {
+            a.jmp(retry);
+            return true;
+        }
+        end += 1;
+    }
+    if end + 1 < ops.len() && matches!(ops[end], Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..))
+    {
+        if let Some(st) = source.site(end).preferred.filter(|s| s.depth == 0) {
+            let recv = if let Op::SetPropLocalDrop(slot, ..) = ops[end] {
+                super::PropRecv::Slot(slot)
+            } else {
+                super::PropRecv::This
+            };
+            super::fast_paths::copy_field(a, layout, recv, st, retry);
+            a.jmp(pcs[end + 1]);
+            return true;
+        }
+    }
+    if let [Op::GetMethod(..), Op::InlineGuard(..), Op::Pop, Op::StoreLocal(slot), _, ..] =
+        &ops[end..]
+    {
+        if let Some(st) = source.site(end).preferred.filter(|s| s.depth <= 3) {
+            if source.site(end + 1).guard.is_some_and(|g| g.argc == 0) {
+                unpack_object(a, retry);
+                a.bytes(&[0x4d, 0x89, 0xd0]); // retain raw receiver in r8
+                if !super::emit_prop_word(a, layout, st, None, retry)
+                    || !guard_method(a, source, layout, end, true, retry)
+                {
+                    a.jmp(retry);
+                    return true;
+                }
+                // The old slot is still owned. Decline if replacing it
+                // would need a destructor. No mutation precedes the guards.
+                let off = 16 * i32::from(*slot);
+                let strong = layout.rc_strong_off as i32;
+                let commit = a.label();
+                a.load_byte_r15(off);
+                a.bytes(&[0x83, 0xf8, 5]);
+                a.jcc(0x84, retry);
+                a.jcc(0x82, commit);
+                a.load_pair_r15(off);
+                a.guard_dec_strong_rdx(strong, retry);
+                a.bind(commit);
+                a.bytes(&[0x4c, 0x89, 0xc2, 0xb8, 8, 0, 0, 0]);
+                a.inc_strong_rdx(strong);
+                a.store_pair_r15(off);
+                a.jmp(pcs[end + 4]);
+                return true;
+            }
+        }
+    }
+    if let [Op::Const(k), cmp, Op::JumpIfFalse(target), _, ..] = &ops[end..] {
+        if matches!(cmp, Op::StrictEq | Op::StrictNotEq | Op::EqEq | Op::NotEq)
+            && matches!(source.constant(*k), Some((0 | 2, _)))
+        {
+            let mut eq = pcs[end + 3];
+            let mut ne = pcs[*target as usize];
+            if matches!(cmp, Op::StrictNotEq | Op::NotEq) {
+                std::mem::swap(&mut eq, &mut ne);
+            }
+            a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48]);
+            if matches!(cmp, Op::EqEq | Op::NotEq) {
+                // Loose equality includes undefined and HTMLDDA.
+                a.bytes(&[0x3d]);
+                a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
+                let primitive = a.label();
+                a.jcc(0x85, primitive);
+                a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]);
+                a.mem(
+                    &[0x80],
+                    0xba,
+                    (layout.obj_from_rc + layout.obj_ic_plain) as i32,
+                );
+                a.bytes(&[0]);
+                a.jcc(0x84, retry);
+                a.jmp(ne);
+                a.bind(primitive);
+                a.bytes(&[0x3d]);
+                a.bytes(&((PACK_UNDEFINED >> 48) as u32).to_le_bytes());
+                a.jcc(0x84, eq);
+                a.bytes(&[0x3d]);
+                a.bytes(&((PACK_NULL >> 48) as u32).to_le_bytes());
+            } else {
+                let bits = if source.constant(*k) == Some((2, 0)) {
+                    PACK_NULL
+                } else {
+                    PACK_UNDEFINED
+                };
+                a.bytes(&[0x3d]);
+                a.bytes(&((bits >> 48) as u32).to_le_bytes());
+            }
+            a.jcc(0x84, eq);
+            a.jmp(ne);
+            return true;
+        }
+    }
+    if end == pc + 1 {
+        return false;
+    }
+    super::clone_packed(a, layout.rc_strong_off as i32, retry);
+    a.jmp(pcs[end]);
+    true
+}
+
+/// Unpack a borrowed object field into r10 without creating a temporary
+/// owner. The original frame retains the root until all guards succeed.
+pub(super) fn unpack_object(a: &mut Asm, retry: usize) {
+    a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48, 0x3d]);
+    a.bytes(&((crate::value::PACK_OBJ >> 48) as u32).to_le_bytes());
+    a.jcc(0x85, retry);
+    a.bytes(&[0x49, 0x89, 0xd2, 0x49, 0xc1, 0xe2, 16, 0x49, 0xc1, 0xea, 16]);
+}
+
+/// InlineGuard and Pop can consume a borrowed callee directly. An
+/// object receiver has already passed the guard required by sloppy this.
+fn guard_method(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    layout: &JitLayout,
+    pc: usize,
+    object: bool,
+    retry: usize,
+) -> bool {
+    let ops = source.jit_ops();
+    if !matches!(
+        ops.get(pc + 1..),
+        Some([Op::InlineGuard(..), Op::Pop, _, ..])
+    ) {
+        return false;
+    }
+    let Some(guard) = source.site(pc + 1).guard.filter(|g| g.argc == 0) else {
+        return false;
+    };
+    target(a, layout, guard, object, retry)
+}
+
+pub(super) fn target(
+    a: &mut Asm,
+    layout: &JitLayout,
+    guard: super::background::Guard,
+    object: bool,
+    retry: usize,
+) -> bool {
+    use crate::value::PACK_OBJ;
+    // The receiver stays on the operand stack. Match the live callee
+    // against the weakly pinned target before eliding its clone/pop.
+    let ptr = guard.expected.wrapping_sub(layout.gc_data_off) as u64;
+    if ptr >> 48 != 0 {
+        return false;
+    }
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(PACK_OBJ | ptr).to_le_bytes());
+    a.bytes(&[0x48, 0x39, 0xc2]);
+    a.jcc(0x85, retry);
+    if guard.check_this && !object {
+        a.cmp_byte_r13(-16, 8);
+        a.jcc(0x85, retry);
+    }
+    if guard.env != 0 {
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&guard.env.to_le_bytes());
+        a.bytes(&[0x49, 0x39, 0x84, 0x24]);
+        a.bytes(&(std::mem::offset_of!(crate::jit::JitCtx, env_raw) as i32).to_le_bytes());
+        a.jcc(0x85, retry);
+    }
     true
 }

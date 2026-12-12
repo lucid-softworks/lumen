@@ -1,7 +1,7 @@
 //! Named lookup, slot access, and ordered reflection.
 use super::shapes::index_key;
 use super::{Props, NO_SLOT};
-use crate::value::{canonical_index, Property, Value};
+use crate::value::{canonical_index, Property};
 use std::rc::Rc;
 
 impl Props {
@@ -59,6 +59,7 @@ impl Props {
                     self.elems
                         .0
                         .as_ref()
+                        .filter(|dense| Rc::strong_count(dense) == 1)
                         .map(|dense| dense.index.get_or_init(|| self.make_index()))
                 })
                 .flatten()
@@ -105,7 +106,7 @@ impl Props {
                 .elems
                 .packed_ref()
                 .and_then(|p| p.get(n as usize))
-                .is_some_and(|p| !matches!(p.value(), Value::Empty))
+                .is_some_and(|p| !p.is_hole())
             {
                 return self.elems.packed_mut().and_then(|p| p.get_mut(n as usize));
             }
@@ -157,7 +158,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter().enumerate())
-            .filter(|(_, p)| !matches!(p.value(), Value::Empty))
+            .filter(|(_, p)| !p.is_hole())
             .map(|(n, _)| index_key(n))
             .chain(self.entries.iter().map(|(k, _)| k.clone()))
             .filter(|k| !crate::interpreter::Interp::is_private_key(k))
@@ -175,11 +176,11 @@ impl Props {
                 packed
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| !matches!(p.value(), Value::Empty))
+                    .filter(|(_, p)| !p.is_hole())
                     .map(|(n, _)| (n as u32, index_key(n))),
             );
         }
-        for (k, _) in &self.entries {
+        for (k, _) in self.entries.iter() {
             if crate::interpreter::Interp::is_private_key(k) {
                 continue; // private-element slot — not an observable own key
             }
@@ -219,9 +220,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter().enumerate())
-            .filter_map(|(n, p)| {
-                (!matches!(p.value(), Value::Empty) && !p.configurable() && n >= from).then_some(n)
-            });
+            .filter_map(|(n, p)| (!p.is_hole() && !p.configurable() && n >= from).then_some(n));
         let entries = self.entries.iter().filter_map(|(k, p)| {
             (!p.configurable())
                 .then(|| canonical_index(k).map(|n| n as usize))
@@ -237,7 +236,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter())
-            .filter(|p| !matches!(p.value(), Value::Empty))
+            .filter(|p| !p.is_hole())
             .all(valid)
             && self
                 .entries

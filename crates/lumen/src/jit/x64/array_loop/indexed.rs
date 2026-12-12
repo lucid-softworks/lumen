@@ -1,0 +1,394 @@
+//! Checked numeric loops with data-dependent indices and forward branches.
+//! Locals are committed in source order. On a failed index guard, restore
+//! only the expression stack and resume at the failing bytecode.
+use super::{
+    natural, Asm, Bound, Exotic, Guards, JitCtx, JitLayout, ManuallyDrop, Op, Rc, Source, UpdKind,
+    Value, View,
+};
+
+const TEMP: u8 = if cfg!(windows) { 5 } else { 7 };
+
+pub(in crate::jit) struct Data {
+    counter: u16,
+    limit: Bound,
+    inclusive: bool,
+    scalars: Vec<u16>,
+    arrays: Vec<(u16, bool)>,
+    names: Vec<u32>,
+}
+
+impl Data {
+    fn plan(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
+        let ops = source.jit_ops();
+        let [Op::LoadLocal(counter), bound, cmp @ (Op::Lt | Op::Le), Op::JumpIfFalse(exit), body @ .., Op::UpdateLocal(s, UpdKind::IncDiscard)] =
+            ops.get(head..jump)?
+        else {
+            return None;
+        };
+        if *exit as usize != jump + 1
+            || counter != s
+            || body.len() > 256
+            || !body.iter().any(|op| matches!(op, Op::GetElemLocal(_)))
+        {
+            return None;
+        }
+        let limit = match *bound {
+            Op::Const(k) => Bound::Constant(f64::from_bits(source.jit_const_num(k)?)),
+            Op::LoadLocal(s) if s != *counter => Bound::Local(s),
+            Op::LoadName(_, c) => Bound::Name(c),
+            _ => return None,
+        };
+        let mut data = Data {
+            counter: *counter,
+            limit,
+            inclusive: matches!(cmp, Op::Le),
+            scalars: vec![],
+            arrays: vec![],
+            names: vec![],
+        };
+        let mut depth = 0u8;
+        let mut targets = Vec::new();
+        let mut empty = Vec::new();
+        for (j, op) in body.iter().enumerate() {
+            let pc = head + 4 + j;
+            if depth == 0 {
+                empty.push(pc);
+            }
+            let (take, give) = match *op {
+                Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _) => {
+                    if !matches!(op, Op::LoadLocal(_))
+                        && (s == *counter || matches!(data.limit,Bound::Local(l) if l==s))
+                    {
+                        return None;
+                    }
+                    if !data.scalars.contains(&s) {
+                        data.scalars.push(s);
+                    }
+                    match op {
+                        Op::LoadLocal(_) => (0, 1),
+                        Op::StoreLocal(_) => (1, 0),
+                        Op::UpdateLocal(_, UpdKind::PreInc | UpdKind::PostInc) => (0, 1),
+                        Op::UpdateLocal(_, UpdKind::IncDiscard) if depth < TEMP => (0, 0),
+                        _ => return None,
+                    }
+                }
+                Op::Const(k) => {
+                    source.jit_const_num(k)?;
+                    (0, 1)
+                }
+                Op::LoadName(_, cache) => {
+                    data.names.push(cache);
+                    (0, 1)
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::UShr => (2, 1),
+                Op::Lt | Op::Le | Op::Gt | Op::Ge
+                    if depth == 2 && matches!(ops[pc + 1], Op::JumpIfFalse(_)) =>
+                {
+                    (2, 1)
+                }
+                Op::JumpIfFalse(target)
+                    if depth == 1 && matches!(ops[pc - 1], Op::Lt | Op::Le | Op::Gt | Op::Ge) =>
+                {
+                    targets.push((pc, target as usize));
+                    (1, 0)
+                }
+                Op::Jump(target) if depth == 0 => {
+                    targets.push((pc, target as usize));
+                    (0, 0)
+                }
+                Op::GetElemLocal(s) | Op::SetElemLocalDrop(s) => {
+                    let write = matches!(op, Op::SetElemLocalDrop(_));
+                    if let Some(entry) = data.arrays.iter_mut().find(|e| e.0 == s) {
+                        entry.1 |= write;
+                    } else {
+                        data.arrays.push((s, write));
+                    }
+                    if write {
+                        (2, 0)
+                    } else {
+                        (1, 1)
+                    }
+                }
+                _ => return None,
+            };
+            depth = depth.checked_sub(take)? + give;
+            if depth > TEMP {
+                return None;
+            }
+        }
+        empty.push(jump - 1);
+        if depth != 0
+            || data.arrays.len() > 12
+            || data.names.len() > 12
+            || !targets.iter().all(|(pc, t)| t > pc && empty.contains(t))
+        {
+            return None;
+        }
+        Some(data)
+    }
+
+    // Native stack area holds the three pointers per array, followed by
+    // lengths and loop-invariant numeric binding values.
+    pub(super) unsafe fn prepare(&self, ctx: &JitCtx, views: *mut View) -> Option<usize> {
+        let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
+        let number = |slot: u16| match slots[slot as usize] {
+            Value::Num(n) => Some(n),
+            _ => None,
+        };
+        let name = |cache| {
+            if ctx.env_raw.is_null() {
+                return None;
+            }
+            let env = ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
+            match (*ctx.chunk).name_ic_hit(&*ctx.interp, &env, cache)? {
+                Value::Num(n) => Some(n),
+                _ => None,
+            }
+        };
+        let bound = match self.limit {
+            Bound::Constant(x) => x,
+            Bound::Local(s) => number(s)?,
+            Bound::Name(c) => name(c)?,
+            _ => return None,
+        };
+        let count = (natural(bound)? + usize::from(self.inclusive))
+            .checked_sub(natural(number(self.counter)?)?)?;
+        if count < 2 {
+            return None;
+        }
+        for &s in &self.scalars {
+            number(s)?;
+        }
+        let lengths = views.add(self.arrays.len()).cast::<usize>();
+        for (i, &(s, write)) in self.arrays.iter().enumerate() {
+            let Value::Obj(obj) = &slots[s as usize] else {
+                return None;
+            };
+            let mut b = obj.try_borrow_mut().ok()?;
+            if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
+                return None;
+            }
+            let Value::Num(len) = b.props.length_property()?.value() else {
+                return None;
+            };
+            let n = natural(len)?;
+            views.add(i).write(b.props.jit_numeric_range(0, n, write)?);
+            lengths.add(i).write(n);
+        }
+        let names = lengths.add(self.arrays.len()).cast::<f64>();
+        for (i, &c) in self.names.iter().enumerate() {
+            names.add(i).write(name(c)?);
+        }
+        #[cfg(test)]
+        TRIPS.set(TRIPS.get() + count);
+        Some(count)
+    }
+}
+
+#[cfg(test)]
+thread_local! {static TRIPS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
+pub(super) fn emit(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    head: usize,
+    jump: usize,
+    pins: &mut super::Pins,
+) -> bool {
+    let Some(data) = Data::plan(source, head, jump) else {
+        return false;
+    };
+    let pin = Box::new(Guards::Indexed(data));
+    let Guards::Indexed(data) = &*pin else {
+        unreachable!()
+    };
+    let shadow = if cfg!(windows) { 32 } else { 0 };
+    let arrays = data.arrays.len();
+    let size = (shadow + arrays * 32 + data.names.len() * 8).next_multiple_of(16) as u32;
+    let miss = a.label();
+    let start = head + 4;
+    let labels: Vec<_> = (start..jump).map(|_| a.label()).collect();
+    let mut exits = Vec::new();
+    super::setup(a, &pin, size, miss);
+    let ops = source.jit_ops();
+    let mut depth = 0u8;
+    let mut name = 0;
+    for pc in start..jump {
+        a.bind(labels[pc - start]);
+        let op = ops[pc];
+        match op {
+            Op::LoadLocal(s) => {
+                super::load(a, depth, s);
+                depth += 1;
+            }
+            Op::StoreLocal(s) => {
+                depth -= 1;
+                super::store(a, depth, s);
+            }
+            Op::LoadName(..) => {
+                a.bytes(&[0xf2, 0x0f, 0x10, 0x84 | depth << 3, 0x24]);
+                a.bytes(&((shadow + 32 * arrays + 8 * name) as u32).to_le_bytes());
+                name += 1;
+                depth += 1;
+            }
+            Op::Const(k) => {
+                super::super::numeric_loop::constant(a, depth, source.jit_const_num(k).unwrap());
+                depth += 1;
+            }
+            Op::UpdateLocal(s, kind) => {
+                super::load(a, depth, s);
+                super::super::numeric_loop::constant(a, TEMP, 1f64.to_bits());
+                let dst = if matches!(kind, UpdKind::PostInc) {
+                    TEMP
+                } else {
+                    depth
+                };
+                let rhs = if dst == TEMP { depth } else { TEMP };
+                a.bytes(&[0xf2, 0x0f, 0x58, 0xc0 | dst << 3 | rhs]);
+                super::store(a, dst, s);
+                if !matches!(kind, UpdKind::IncDiscard) {
+                    depth += 1;
+                }
+            }
+            Op::Add | Op::Mul | Op::Sub | Op::Div => {
+                let code = match op {
+                    Op::Add => 0x58,
+                    Op::Sub => 0x5c,
+                    Op::Mul => 0x59,
+                    _ => 0x5e,
+                };
+                depth -= 1;
+                a.bytes(&[0xf2, 0x0f, code, 0xc0 | (depth - 1) << 3 | depth]);
+            }
+            Op::BitOr | Op::BitAnd | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                depth -= 1;
+                super::truncate(a, depth - 1, false);
+                super::truncate(a, depth, true);
+                a.bitop_result(&op, depth - 1);
+            }
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                let Op::JumpIfFalse(t) = ops[pc + 1] else {
+                    unreachable!()
+                };
+                let target = labels[t as usize - start];
+                // Reverse the operands for < and <=. JBE/JB then
+                // simultaneously handle an unordered input (NaN).
+                let rm = if matches!(op, Op::Lt | Op::Le) {
+                    0xc8
+                } else {
+                    0xc1
+                };
+                a.bytes(&[0x66, 0x0f, 0x2e, rm]);
+                a.jcc(
+                    if matches!(op, Op::Lt | Op::Gt) {
+                        0x86
+                    } else {
+                        0x82
+                    },
+                    target,
+                );
+                depth = 0;
+            }
+            Op::JumpIfFalse(_) => {}
+            Op::Jump(t) => a.jmp(labels[t as usize - start]),
+            Op::GetElemLocal(s) | Op::SetElemLocalDrop(s) => {
+                let write = matches!(op, Op::SetElemLocalDrop(_));
+                let i = data.arrays.iter().position(|e| e.0 == s).unwrap();
+                let exit = a.label();
+                exits.push((exit, pc, depth));
+                let index = depth - if write { 2 } else { 1 };
+                a.bytes(&[0xf2, 0x4c, 0x0f, 0x2c, 0xc8 | index]); // cvttsd2si r9, index
+                a.bytes(&[0x4c, 0x3b, 0x8c, 0x24]);
+                a.bytes(&((shadow + 24 * arrays + 8 * i) as u32).to_le_bytes());
+                a.jcc(0x83, exit); // Includes negatives, NaN and overflow.
+                a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc1 | TEMP << 3]);
+                a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | TEMP << 3 | index]);
+                a.jcc(0x85, exit);
+                if write {
+                    super::canonicalize(a, depth - 1);
+                    super::write(a, layout, shadow, i);
+                    depth -= 2;
+                } else {
+                    a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
+                    a.bytes(&super::view(shadow, i, 0));
+                    a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | index << 3, 0xc8]);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    a.bytes(&[0x49, 0xff, 0xc8]); // dec r8
+    a.jcc(0x85, labels[0]);
+    let release = |a: &mut Asm| {
+        a.bytes(&[0x48, 0x81, 0xc4]);
+        a.bytes(&size.to_le_bytes());
+    };
+    release(a);
+    a.jmp(pcs[jump + 1]);
+    for (exit, pc, depth) in exits {
+        a.bind(exit);
+        release(a);
+        for reg in 0..depth {
+            a.bytes(&[
+                0x41,
+                0xc6,
+                0x45,
+                0,
+                4,
+                0xf2,
+                0x41,
+                0x0f,
+                0x11,
+                0x45 | reg << 3,
+                8,
+            ]);
+            a.add_sp(16);
+        }
+        a.jmp(pcs[pc]);
+    }
+    a.bind(miss);
+    release(a);
+    pins.push(pin);
+    true
+}
+
+#[test]
+fn enters_indexed_loop_with_a_branch() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function gather(a,map,out,n) {
+            var x=0;
+            for(var i=0;i<n;i++){
+                x=a[map[i]];
+                if(x>20) x=x-1;
+                out[i]=x*2;
+            }
+            return out[0];
+        }
+        var a=[],indices=[],out=[];
+        for(var j=0;j<64;j++){a.push(j); indices.push(63-j); out.push(0);}
+        gather(a,indices,out,64);
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert!(TRIPS.get() >= 60);
+}
