@@ -5710,43 +5710,34 @@ impl Interp {
         }
     }
 
-    /// Commit a validated initializer on a fresh instance. The plan assigns
-    /// each argument at most once. On return all argument owners are consumed.
-    unsafe fn initialize_fields(
+    /// Validate the complete chain of field creations before consuming any
+    /// arguments. Every receiver here is a fresh ordinary instance.
+    fn initializer_shape(
         &self,
-        this: &Gc,
-        args: *mut Value,
-        argc: usize,
-        initializer_chunk: &crate::bytecode::Chunk,
+        chunk: &crate::bytecode::Chunk,
         plan: &crate::bytecode::InitializerPlan,
-        final_shape: u32,
-    ) {
-        let mut object = this.borrow_mut();
-        for field in 0..plan.len() {
-            let (slot, default, name, _) = initializer_chunk.jit_initializer_field(plan, field);
-            let value = if slot < argc {
-                let arg = unsafe { args.add(slot) };
-                if default.is_some() && !self.to_boolean(unsafe { &*arg }) {
-                    default.expect("default checked").clone()
-                } else {
-                    let value = unsafe { arg.read() };
-                    unsafe { arg.write(Value::Undefined) };
-                    value
-                }
-            } else {
-                default.cloned().unwrap_or(Value::Undefined)
-            };
-            object
-                .props
-                .append_proven_plain(name.clone(), Property::plain(value));
+        proto: usize,
+    ) -> Option<u32> {
+        let epoch = crate::value::proto_epoch();
+        if epoch == u32::MAX {
+            return None;
         }
-        object.props.finish_proven_plain_shape(final_shape);
-        drop(object);
-        for k in 0..argc {
-            unsafe {
-                std::ptr::drop_in_place(args.add(k));
-            }
+        if let Some(shape) = plan.cached_shape(epoch, proto) {
+            return Some(shape);
         }
+        let mut shape = crate::value::Props::EMPTY_SHAPE;
+        for cache in chunk.initializer_caches(plan) {
+            shape = (0..crate::bytecode::PROP_IC_WAYS).find_map(|way| {
+                let state = self.ic_way(cache, way).get();
+                (state.depth == crate::bytecode::IC_CREATE
+                    && state.recv_shape == shape
+                    && state.mid_shape == epoch
+                    && (((state.mid2_shape as u64) << 32) | state.slot as u64) as usize == proto)
+                    .then_some(state.holder_shape)
+            })?;
+        }
+        plan.cache_shape(epoch, proto, shape);
+        Some(shape)
     }
 
     /// A forwarded constructor with a warmed, side-effect-free field plan
@@ -5766,10 +5757,8 @@ impl Interp {
         }
         let runtime = chunk.probe_forwarder(this.borrow().proto.as_ref()?)?;
         let plan = runtime.jit_initializer_plan()?;
-        let shapes = plan.cached_shapes(epoch, proto_ptr, 0)?;
-        unsafe {
-            self.initialize_fields(this, args, argc, &runtime, plan, shapes[plan.len() - 1]);
-        }
+        let shape = plan.cached_shape(epoch, proto_ptr)?;
+        unsafe { plan.initialize(self, this, args, argc, shape) };
         Some(())
     }
 
@@ -5871,57 +5860,19 @@ impl Interp {
                 }
             };
 
-        let plan_shapes = initializer_plan.as_ref().and_then(|initializer_chunk| {
-            let plan = initializer_chunk
-                .jit_initializer_plan()
-                .expect("initializer plan checked above");
-            let epoch = crate::value::proto_epoch();
-            let object = this.borrow();
-            let proto_ptr = object
-                .proto
-                .as_ref()
-                .map_or(0, |proto| Rc::as_ptr(proto) as usize);
-            let start_shape = object.props.shape();
-            drop(object);
-            if epoch == u32::MAX {
-                return None;
-            }
-            if let Some(shapes) = plan.cached_shapes(epoch, proto_ptr, start_shape) {
-                return Some((epoch, proto_ptr, shapes));
-            }
-            let mut shape = start_shape;
-            let mut shapes = [0u32; 16];
-            for field in 0..plan.len() {
-                let (_, _, _, cache) = initializer_chunk.jit_initializer_field(plan, field);
-                let transition = (0..crate::bytecode::PROP_IC_WAYS).find_map(|way| {
-                    let state = self.ic_way(cache, way).get();
-                    (state.depth == crate::bytecode::IC_CREATE
-                        && state.recv_shape == shape
-                        && state.mid_shape == epoch
-                        && (((state.mid2_shape as u64) << 32) | state.slot as u64) as usize
-                            == proto_ptr)
-                        .then_some(state.holder_shape)
-                });
-                match transition {
-                    Some(next) => {
-                        shape = next;
-                        shapes[field] = next;
-                    }
-                    None => return None,
-                }
-            }
-            plan.cache_shapes(epoch, proto_ptr, start_shape, &shapes[..plan.len()]);
-            Some((epoch, proto_ptr, shapes))
-        });
         let drop_args = || unsafe {
             for k in 0..argc {
                 std::ptr::drop_in_place(args.add(k));
             }
         };
 
-        if let (Some(initializer_chunk), Some((_epoch, proto_ptr, shapes))) =
-            (initializer_plan.as_ref(), plan_shapes)
-        {
+        let validated = initializer_plan.as_ref().and_then(|runtime| {
+            let plan = runtime.jit_initializer_plan()?;
+            let proto = Rc::as_ptr(this.borrow().proto.as_ref()?) as usize;
+            let shape = self.initializer_shape(runtime, plan, proto)?;
+            Some((runtime, plan, proto, shape))
+        });
+        if let Some((initializer_chunk, plan, proto_ptr, shape)) = validated {
             // Account for both elided calls in the recursion limit. The plan contains no calls,
             // allocation, coercion, or other user-code boundary, so it needs neither physical
             // reflection frames nor separate GC polls.
@@ -5932,9 +5883,6 @@ impl Interp {
                 ));
             }
 
-            let plan = initializer_chunk
-                .jit_initializer_plan()
-                .expect("initializer plan checked above");
             chunk.cache_jit_forwarder_runtime(
                 proto_ptr,
                 initializer_obj,
@@ -5942,16 +5890,7 @@ impl Interp {
                 initializer_chunk.clone(),
             );
             chunk.note_forwarded_capacity(plan.len());
-            unsafe {
-                self.initialize_fields(
-                    this,
-                    args,
-                    argc,
-                    initializer_chunk,
-                    plan,
-                    shapes[plan.len() - 1],
-                );
-            }
+            unsafe { plan.initialize(self, this, args, argc, shape) };
             return Some(Ok(Value::Undefined));
         }
 
@@ -6129,7 +6068,11 @@ impl Interp {
             }
         };
         let chunk = unsafe { &*ic.chunk };
-        let static_capacity = chunk.instance_capacity_hint();
+        let initializer = chunk.jit_initializer_plan();
+        // A whole-body plan knows the final field count even when a
+        // conditional default ends the straight-line capacity scan early.
+        let static_capacity =
+            initializer.map_or_else(|| chunk.instance_capacity_hint(), |p| p.len());
         // A non-zero chunk hint is already the exact straight-line `this.x = ...` prefix that
         // dominates ordinary constructors. Avoid two constructor-identity hash probes per
         // allocation (read learned hint now, observe/write it after return) in that common case.
@@ -6168,79 +6111,9 @@ impl Interp {
         // parameter ownership directly from the caller frame. No function identity or source
         // name participates; a cold/polymorphic/accessor/prototype-mutated site simply executes
         // the ordinary compiled constructor and refreshes its live ICs.
-        if let Some(simple) = chunk.jit_simple_constructor() {
-            let epoch = crate::value::proto_epoch();
-            // A freshly allocated ordinary object always starts at the shared empty shape, and
-            // its prototype is the live object just read above. Avoid re-borrowing the new
-            // RefCell twice merely to rediscover those construction invariants.
-            let start_shape = 0;
-            let shapes = if epoch == u32::MAX {
-                None
-            } else if let Some(cached) = simple.cached_shapes(epoch, proto_ptr, start_shape) {
-                Some(cached)
-            } else {
-                let mut shape = start_shape;
-                let mut transitions = [0u32; 16];
-                let mut valid = true;
-                for field in 0..simple.len() {
-                    let (_, _, cache) = simple.field(field);
-                    let transition = (0..crate::bytecode::PROP_IC_WAYS).find_map(|way| {
-                        let state = self.ic_way(cache, way).get();
-                        (state.depth == crate::bytecode::IC_CREATE
-                            && state.recv_shape == shape
-                            && state.mid_shape == epoch
-                            && (((state.mid2_shape as u64) << 32) | state.slot as u64) as usize
-                                == proto_ptr)
-                            .then_some(state.holder_shape)
-                    });
-                    match transition {
-                        Some(next) => {
-                            shape = next;
-                            transitions[field] = next;
-                        }
-                        None => {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if valid {
-                    simple.cache_shapes(
-                        epoch,
-                        proto_ptr,
-                        start_shape,
-                        &transitions[..simple.len()],
-                    );
-                    Some(transitions)
-                } else {
-                    None
-                }
-            };
-            if let Some(shapes) = shapes {
-                let mut object = this.borrow_mut();
-                for field in 0..simple.len() {
-                    let (slot, name, _) = simple.field(field);
-                    let value = if slot < argc {
-                        let arg = unsafe { args.add(slot) };
-                        let value = unsafe { arg.read() };
-                        unsafe { arg.write(Value::Undefined) };
-                        value
-                    } else {
-                        Value::Undefined
-                    };
-                    object
-                        .props
-                        .append_proven_plain(name.clone(), Property::plain(value));
-                }
-                object
-                    .props
-                    .finish_proven_plain_shape(shapes[simple.len() - 1]);
-                drop(object);
-                unsafe {
-                    for k in 0..argc {
-                        std::ptr::drop_in_place(args.add(k));
-                    }
-                }
+        if let Some(plan) = initializer {
+            if let Some(shape) = self.initializer_shape(chunk, plan, proto_ptr) {
+                unsafe { plan.initialize(self, &this, args, argc, shape) };
                 self.depth -= 1;
                 return Some(Ok(Value::Obj(this)));
             }

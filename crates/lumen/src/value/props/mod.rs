@@ -114,6 +114,9 @@ impl Default for Props {
 }
 
 impl Props {
+    pub(crate) const PLAIN_FIELD_LIMIT: usize = shapes::INDEX_THRESHOLD;
+    pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }
