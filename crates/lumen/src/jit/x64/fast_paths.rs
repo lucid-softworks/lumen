@@ -60,7 +60,16 @@ pub(super) fn store(
     {
         return false;
     }
-    let stack = matches!(recv, PropRecv::StackStore);
+    let append = matches!(recv, PropRecv::StackAppend);
+    let stack = matches!(recv, PropRecv::StackStore | PropRecv::StackAppend);
+    if append {
+        // Only Number + Number is side-effect free. Keep the original
+        // operands for string concatenation, coercions and failed stores.
+        a.cmp_byte_r13(-32, 4);
+        a.jcc(0x85, slow);
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, slow);
+    }
     emit_prop_receiver(a, recv, slow);
     if stack {
         // The receiver will be released after the field is replaced.
@@ -114,6 +123,29 @@ pub(super) fn store(
         crate::value::PROP_WRITABLE as u8,
     ]);
     a.jcc(0x85, slow);
+    if append {
+        // The RHS can change the property. Add the saved LHS, then
+        // replace the live entry checked above, never re-read the LHS.
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xe8]); // xmm0 = lhs
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x58, 0x45, 0xf8]); // += rhs
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, slow); // canonicalize NaNs in the helper
+        a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xc0]); // r8 = result
+    } else {
+        pack_top(a, slow);
+    }
+    replace(a, value, strong, stack, false, slow);
+    if stack {
+        a.bytes(&[0x49, 0xff, 0x8a]); // dec [r10 + strong]
+        a.bytes(&strong.to_le_bytes());
+        a.add_sp(if append { -48 } else { -32 });
+    } else {
+        a.add_sp(-16);
+    }
+    true
+}
+
+fn pack_top(a: &mut Asm, slow: usize) {
     use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
     // rax is the destination entry, r8 holds the incoming packed word.
     let packed = a.label();
@@ -152,15 +184,6 @@ pub(super) fn store(
     }
     a.jmp(slow);
     a.bind(packed);
-    replace(a, value, strong, stack, false, slow);
-    if stack {
-        a.bytes(&[0x49, 0xff, 0x8a]); // dec [r10 + strong]
-        a.bytes(&strong.to_le_bytes());
-        a.add_sp(-32);
-    } else {
-        a.add_sp(-16);
-    }
-    true
 }
 
 // rax addresses a checked, writable own entry. The shape alone
