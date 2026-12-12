@@ -19,6 +19,8 @@ mod fast_paths;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
+#[path = "jit/x64/ssa.rs"]
+mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
 mod numeric_loop;
 #[path = "jit/x64/predicates.rs"]
@@ -1158,6 +1160,9 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    if layout.valid {
+        ssa::function(&mut a, chunk, &pcs, layout);
+    }
     let mut direct_stub = None;
     let mut element_stub = None;
     let mut array_guards = Vec::new();
@@ -1639,6 +1644,9 @@ fn emit_code(
                             &(std::mem::offset_of!(super::JitCtx, env_raw) as i32).to_le_bytes(),
                         );
                         a.jcc(0x85, miss);
+                    }
+                    if rc_ok && !guard.check_this {
+                        ssa::inline(&mut a, chunk, &pcs, pc, guard.argc, rc_strong, layout);
                     }
                 } else {
                     // Fresh closures require the full environment and frame checks.
