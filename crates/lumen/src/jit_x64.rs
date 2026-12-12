@@ -297,7 +297,7 @@ impl Asm {
             self.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | dst << 3]);
         }
     }
-    /// Leave a truthiness flag in rdx; numeric/boolean/nullish operands need no helper.
+    /// Leave a truthiness flag in rdx. A string is falsy exactly when its byte length is zero.
     /// Final drops and possible HTMLDDA values stay with the helper.
     fn truthy(&mut self, pop: bool, layout: &crate::value::JitLayout) {
         let boolean = self.label();
@@ -314,6 +314,17 @@ impl Asm {
         self.bytes(&[0x83, 0xf8, 2]);
         self.jcc(0x86, falsy);
         if let Some([body, _, plain, .., strong]) = prop_probe_offsets(layout) {
+            let other = self.label();
+            self.bytes(&[0x3c, 6]);
+            self.jcc(0x85, other);
+            self.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx=LStr header
+            if pop {
+                self.guard_dec_strong_rdx(strong, slow);
+            }
+            self.mem(&[0x83], 0xba, crate::lstr::LEN_OFF as i32);
+            self.bytes(&[0, 0x0f, 0x95, 0xc2, 0x0f, 0xb6, 0xd2]);
+            self.jmp(commit);
+            self.bind(other);
             // An ordinary object is truthy. Host HTMLDDA objects clear ic_plain.
             self.bytes(&[0x83, 0xf8, 8]);
             self.jcc(0x85, slow);
@@ -1637,6 +1648,13 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Not => {
+                if let [Op::JumpIfFalse(t), _, ..] = &ops[pc + 1..] {
+                    a.truthy(true, layout);
+                    a.bytes(&[0x85, 0xd2]);
+                    a.jcc(0x85, pcs[*t as usize]);
+                    a.jmp(pcs[pc + 2]);
+                    continue;
+                }
                 let slow = a.label();
                 let done = a.label();
                 a.cmp_byte_r13(-16, 3);
