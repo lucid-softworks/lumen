@@ -1645,7 +1645,7 @@ fn emit_code(
                         );
                         a.jcc(0x85, miss);
                     }
-                    if rc_ok && !guard.check_this {
+                    if rc_ok {
                         ssa::inline(&mut a, chunk, &pcs, pc, guard.argc, rc_strong, layout);
                     }
                 } else {

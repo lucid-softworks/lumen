@@ -56,8 +56,16 @@ impl Site {
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
-            Op::SetPropThisDrop(_, c) | Op::SetPropLocalDrop(_, _, c) => {
-                site.cache = chunk.jit_cache_ptr(c)
+            Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) => {
+                // Indexed keys must also maintain the numeric element mirror.
+                if !chunk
+                    .jit_name(n)
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+                {
+                    site.cache = chunk.jit_cache_ptr(c);
+                }
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
                 site.cache = chunk.jit_call_cache_ptr(c);

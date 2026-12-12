@@ -97,3 +97,68 @@ fn versions_and_last_uses_keep_distinct_values() {
     "#,
     );
 }
+
+#[test]
+fn warmed_method_handles_aliases_and_late_guard_failures() {
+    compare(
+        r#"
+        function dot(v) { return this.x*v.x + this.y*v.y; }
+        function caller(a,b) {return a.dot(b);}
+        function drive(a,b) {
+            let sum=0;
+            for(let i=0;i<500;i++) sum+=caller(a,b);
+            return sum;
+        }
+        let a={x:2,y:3,dot}, b={x:5,y:7}, hits=0;
+        let out=[drive(a,b),caller(a,a),caller(a,{x:8,y:9})];
+        Object.defineProperty(b,'y',{get(){hits++;return 4;}});
+        out.push(caller(a,b),hits);
+        Object.defineProperty(a,'x',{get(){hits++;throw 'x';}});
+        try {caller(a,b);}catch(e){out.push(e,hits);}
+        a.dot=function(v){return v.y+10;};
+        out.push(caller(a,b),hits);
+        out.join(',');
+    "#,
+    );
+}
+
+#[test]
+fn packed_field_transfers_preserve_owners_and_descriptors() {
+    compare(
+        r#"
+        function write(o,v) {o.link=v;return o.link;}
+        function set(v) {this.link=v;}
+        let o={link:null,set}, a={k:7}, b={k:8}, out=[];
+        let values=[a,a,b,null,true,false,void 0,2,-3.25,-0,NaN,Infinity,42n,'str',o];
+        for(let i=0;i<400;i++){
+            let v=values[i%values.length];
+            out.push(Object.is(write(o,v),v));
+            o.set(v);
+            out.push(Object.is(o.link,v));
+        }
+        write(o,{x:9});write(o,b);
+        let calls=0;
+        Object.defineProperty(o,'link',{get(){return a;},set(v){calls++;}});
+        out.push(write(o,7)===a,calls);
+        Object.defineProperty(o,'link',{value:8,writable:false});
+        out.push(write(o,9));
+        let p=new Proxy(o,{set(){calls++;return false;}});
+        write(p,b);
+        out.push(calls,a.k,b.k);
+        out.join(',');
+    "#,
+    );
+}
+
+#[test]
+fn null_checks_keep_host_exceptions_and_operand_order() {
+    compare(
+        r#"
+        function check(v){return [v==null, null!=v,undefined==v,v!=undefined,v===null].join(',');}
+        let values=[null,undefined,false,1,'',Symbol(),{},function(){},$262.IsHTMLDDA];
+        let out=[];
+        for(let i=0;i<120;i++)out.push(check(values[i%values.length]));
+        out.join('/');
+    "#,
+    );
+}

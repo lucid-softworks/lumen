@@ -11,7 +11,7 @@ enum Node {
     Local(u16),
     Argument(i32),
     Constant(u64),
-    Field(Option<u16>, u32, usize),
+    Field(Option<Id>, u32, usize),
     Binary(u8, Id, Id),
 }
 
@@ -26,8 +26,8 @@ struct Graph {
     nodes: Vec<Node>,
     locals: Vec<(u16, Value)>,
     objects: Vec<Vec<(String, Id)>>,
-    receivers: Vec<u16>,
-    numbers: Vec<u16>,
+    receivers: Vec<Id>,
+    numbers: Vec<Id>,
 }
 
 impl Graph {
@@ -48,13 +48,7 @@ impl Graph {
             .map(|x| x.1)
     }
 
-    fn field(
-        &mut self,
-        source: &Source<'_>,
-        pc: usize,
-        slot: Option<u16>,
-        name: u32,
-    ) -> Option<Id> {
+    fn field(&mut self, source: &Source<'_>, pc: usize, slot: Option<Id>, name: u32) -> Option<Id> {
         if let Some(s) = slot {
             if self.numbers.contains(&s) {
                 return None;
@@ -87,11 +81,11 @@ impl Graph {
                     let Value::Number(id) = self.get(s)? else {
                         return None;
                     };
-                    if let Node::Local(input) = self.nodes[id] {
-                        if self.receivers.contains(&input) {
+                    if matches!(self.nodes[id], Node::Local(_) | Node::Argument(_)) {
+                        if self.receivers.contains(&id) {
                             return None;
                         }
-                        self.numbers.push(input);
+                        self.numbers.push(id);
                     }
                     id
                 }
@@ -129,11 +123,10 @@ impl Graph {
                             .find(|(k, _)| k == chunk.jit_name(key))?
                             .1
                     }
-                    Value::Number(id) if !inline => {
-                        let Node::Local(input) = self.nodes[id] else {
-                            return None;
-                        };
-                        self.field(source, pc, Some(input), key)?
+                    Value::Number(id)
+                        if matches!(self.nodes[id], Node::Local(_) | Node::Argument(_)) =>
+                    {
+                        self.field(source, pc, Some(id), key)?
                     }
                     _ => return None,
                 },
@@ -230,27 +223,18 @@ impl Graph {
         };
         let slow = a.label();
         // Even dead arithmetic must guard inputs. Coercion may run arbitrary JS.
-        for &node in &self.nodes {
+        for (id, &node) in self.nodes.iter().enumerate() {
             match node {
                 Node::Local(s) => {
                     a.load_byte_r15(i32::from(s) * 16);
-                    a.bytes(&[0x83, 0xf8, if self.receivers.contains(&s) { 8 } else { 4 }]);
+                    a.bytes(&[0x83, 0xf8, if self.receivers.contains(&id) { 8 } else { 4 }]);
                 }
-                Node::Argument(off) => a.cmp_byte_r13(off, 4),
+                Node::Argument(off) => {
+                    a.cmp_byte_r13(off, if self.receivers.contains(&id) { 8 } else { 4 })
+                }
                 _ => continue,
             }
             a.jcc(0x85, slow);
-        }
-        let mut out = 0;
-        if let Some((argc, receiver, strong)) = call {
-            let callee = -(i32::from(argc) + 1) * 16;
-            out = callee - i32::from(receiver) * 16;
-            if receiver {
-                a.cmp_byte_r13(out, 4);
-                a.jcc(0x87, slow); // leave owning receivers to the normal splice
-            }
-            a.load_pair_r13(callee);
-            a.guard_dec_strong_rdx(strong, slow);
         }
         for (i, &node) in self.nodes.iter().enumerate() {
             let Some(dst) = regs[i] else { continue };
@@ -264,16 +248,22 @@ impl Graph {
                     a.bytes(&(off + 8).to_le_bytes());
                 }
                 Node::Field(slot, _, cache) => {
-                    debug_assert!(call.is_none());
-                    if let Some(s) = slot {
-                        a.bytes(&[0x4d, 0x8b, 0x9f]);
-                        a.bytes(&(16 * i32::from(s) + 8).to_le_bytes());
-                    } else {
-                        a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30, 0x80, 0x38, 8]);
-                        a.jcc(0x85, slow);
-                        a.bytes(&[0x4c, 0x8b, 0x58, 8]);
-                    }
-                    super::numeric_call::field(a, layout, offsets, cache, None, dst, slow);
+                    let stack = match slot.map(|id| self.nodes[id]) {
+                        Some(Node::Argument(off)) => Some(off),
+                        Some(Node::Local(s)) => {
+                            a.bytes(&[0x4d, 0x8b, 0x9f]);
+                            a.bytes(&(16 * i32::from(s) + 8).to_le_bytes());
+                            None
+                        }
+                        None => {
+                            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30, 0x80, 0x38, 8]);
+                            a.jcc(0x85, slow);
+                            a.bytes(&[0x4c, 0x8b, 0x58, 8]);
+                            None
+                        }
+                        _ => unreachable!(),
+                    };
+                    super::numeric_call::field(a, layout, offsets, cache, stack, dst, slow);
                 }
                 Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
                 Node::Binary(op, l, r) => {
@@ -283,6 +273,42 @@ impl Graph {
                     }
                     a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | regs[r].unwrap()]);
                 }
+            }
+        }
+        // Only now are all data-property and numeric guards complete. Never
+        // adjust a count until every owner can be released without destruction.
+        let mut out = 0;
+        if let Some((argc, receiver, strong)) = call {
+            let callee = -(i32::from(argc) + 1) * 16;
+            out = callee - i32::from(receiver) * 16;
+            let mut owners = vec![callee];
+            for (id, node) in self.nodes.iter().enumerate() {
+                if let Node::Argument(off) = *node {
+                    if self.receivers.contains(&id) {
+                        owners.push(off);
+                    }
+                }
+            }
+            if receiver && !owners.contains(&out) {
+                a.cmp_byte_r13(out, 4);
+                a.jcc(0x87, slow);
+            }
+            for (i, &offset) in owners.iter().enumerate() {
+                a.load_pair_r13(offset);
+                a.bytes(&[0x48, 0x83, 0xba]);
+                a.bytes(&strong.to_le_bytes());
+                a.bytes(&[1]);
+                a.jcc(0x86, slow);
+                for &prior in &owners[..i] {
+                    a.bytes(&[0x49, 0x39, 0x95]);
+                    a.bytes(&(prior + 8).to_le_bytes());
+                    a.jcc(0x84, slow); // aliases use ordinary binding and cleanup
+                }
+            }
+            for offset in owners {
+                a.load_pair_r13(offset);
+                a.bytes(&[0x48, 0xff, 0x8a]);
+                a.bytes(&strong.to_le_bytes());
             }
         }
         a.bytes(&[0x49, 0xc7, 0x85]);
@@ -354,7 +380,15 @@ pub(super) fn inline(
         return;
     }
     at += 1;
-    let receiver = matches!(ops.get(at), Some(Op::Pop));
+    let receiver = match ops.get(at) {
+        Some(Op::Pop) => true,
+        Some(&Op::StoreLocal(s)) => {
+            let id = g.intern(Node::Argument(-16 * (i32::from(argc) + 2)));
+            g.locals.push((s, Value::Number(id)));
+            true
+        }
+        _ => false,
+    };
     at += usize::from(receiver);
     if let Some((result, exit)) = g.parse(source, at, true) {
         // Only jump to the join after the ordinary call, never into a branch
@@ -362,7 +396,12 @@ pub(super) fn inline(
         let Op::InlineGuard(_, miss) = ops[pc] else {
             return;
         };
-        if exit > miss as usize && matches!(ops[exit - 1], Op::Call(..) | Op::CallWithThis(..)) {
+        if exit > miss as usize
+            && matches!(
+                (receiver, ops[exit - 1]),
+                (false, Op::Call(..)) | (true, Op::CallWithThis(..))
+            )
+        {
             g.emit(a, pcs, result, exit, Some((argc, receiver, strong)), layout);
         }
     }
