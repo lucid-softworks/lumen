@@ -793,8 +793,6 @@ struct GcScratch {
     sidx: crate::fasthash::FastMap<usize, usize>,
     s_internal: Vec<u32>,
     s_mark: Vec<bool>,
-    object_refs: Vec<Gc>,
-    scope_refs: Vec<Env>,
     stack: Vec<Gc>,
     sstack: Vec<Env>,
 }
@@ -806,8 +804,6 @@ impl GcScratch {
         self.sidx.clear();
         self.s_internal.clear();
         self.s_mark.clear();
-        self.object_refs.clear();
-        self.scope_refs.clear();
         self.stack.clear();
         self.sstack.clear();
     }
@@ -4362,17 +4358,16 @@ impl Interp {
     /// This needs no root enumeration, so it is safe to run in the middle of evaluation.
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
     /// object's aliased parameter scope, and a class constructor's field-initializer environment.
-    fn obj_scope_refs_into(&self, o: &Gc, out: &mut Vec<Env>) {
-        out.clear();
+    fn visit_scope_edges(&self, o: &Gc, mut visit: impl FnMut(&Env)) {
         if let Callable::User(user) = &o.borrow().call {
-            out.push(user.env.clone());
+            visit(&user.env);
         }
         let ptr = Rc::as_ptr(o) as usize;
         if let Some((env, _)) = self.mapped_arguments.get(&ptr) {
-            out.push(env.clone());
+            visit(env);
         }
         if let Some(ci) = self.class_info.get(&ptr) {
-            out.push(ci.field_env.clone());
+            visit(&ci.field_env);
         }
     }
 
@@ -4404,22 +4399,16 @@ impl Interp {
             b.gc_mark.set(false);
             b.gc_internal.set(0);
         }
-        let object_refs = &mut scratch.object_refs;
-        let scope_refs = &mut scratch.scope_refs;
-        object_refs.clear();
-        scope_refs.clear();
         for o in live {
-            crate::value::gc_edges::object_refs_into(o, object_refs);
-            for p in object_refs.drain(..) {
+            crate::value::gc_edges::visit(o, |p| {
                 let pb = p.borrow();
                 pb.gc_internal.set(pb.gc_internal.get() + 1);
-            }
-            self.obj_scope_refs_into(o, scope_refs);
-            for e in scope_refs.drain(..) {
-                if let Some(&k) = sidx.get(&(Rc::as_ptr(&e) as usize)) {
+            });
+            self.visit_scope_edges(o, |e| {
+                if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                     s_internal[k] += 1;
                 }
-            }
+            });
         }
         for e in scopes {
             let b = e.borrow();
@@ -4508,22 +4497,19 @@ impl Interp {
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
-                crate::value::gc_edges::object_refs_into(&o, object_refs);
-                for p in object_refs.drain(..) {
-                    if !p.borrow().gc_mark.get() {
-                        p.borrow().gc_mark.set(true);
-                        stack.push(p);
+                crate::value::gc_edges::visit(&o, |p| {
+                    if !p.borrow().gc_mark.replace(true) {
+                        stack.push(p.clone());
                     }
-                }
-                self.obj_scope_refs_into(&o, scope_refs);
-                for e in scope_refs.drain(..) {
-                    if let Some(&k) = sidx.get(&(Rc::as_ptr(&e) as usize)) {
+                });
+                self.visit_scope_edges(&o, |e| {
+                    if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                         if !s_mark[k] {
                             s_mark[k] = true;
-                            sstack.push(e);
+                            sstack.push(e.clone());
                         }
                     }
-                }
+                });
                 continue;
             }
             let Some(e) = sstack.pop() else { break };
