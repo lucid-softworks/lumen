@@ -1,11 +1,9 @@
 # lumen
 
-A from-scratch JavaScript **engine** in Rust — std only, zero dependencies — and a
-**runtime** being built on top of it, the way Node/Deno/Bun wrap a JS engine with an event
-loop and host APIs. The engine and runtime crates are std-only: no `tokio`, `mio`,
-`libc`, `rustyline`, or `serde`. Default native CLI builds have no third-party dependencies.
-The Linux CLI has an optional `mimalloc` allocator feature for the profiled build
-described below; enabling it adds a native allocator and its Cargo build dependencies.
+Lumen is a JavaScript **engine** written from scratch in Rust and a **runtime**
+that adds an event loop and host APIs. On Linux x86-64, the CLI defaults to
+the bytecode VM, `mimalloc`, and stackful fibers backed by `corosensei`.
+The standalone engine still defaults to the JIT and uses only the standard library.
 
 ## The engine (`crates/lumen`)
 
@@ -14,7 +12,7 @@ A lexer, parser, and **three execution tiers**:
 - a **tree-walking interpreter** — the reference oracle: the spec semantics live here, and
   every other tier must match it observably (a differential fuzzer, `lumen-difftest`, holds
   them to that);
-- an opt-in **bytecode VM** — functions compile whole (or not at all — no deoptimization) to
+- a **bytecode VM** — functions compile whole (or not at all — no deoptimization) to
   a stack machine with slot-homed locals, per-site inline caches for property and free-name
   access backed by object shapes (hidden classes), and dense-array element fast paths;
 - a **native template JIT** for ARM64 and x86-64 on macOS, Linux, and Windows.
@@ -23,10 +21,11 @@ A lexer, parser, and **three execution tiers**:
   code directly using pooled frames. Numeric loops can keep locals and stable
   object fields in registers. Other architectures use the bytecode VM.
 
-Tier selection: `--tier=interp|bytecode|jit` (**jit is the default**; where the JIT is
-unavailable it degrades to the bytecode VM). Functions tier up after a call-count threshold —
-immediately if the body contains a loop. Force the reference tree-walker with `--tier=interp`
-(or `LUMEN_TIER=interp`).
+Select a tier with `--tier=interp|bytecode|jit` before the script name or set
+`LUMEN_TIER`. A command-line choice takes precedence. The standalone engine
+and the CLI on other platforms default to JIT where supported. Functions
+tier up after a call-count threshold, or immediately for bodies with loops.
+For long-running, CPU-intensive programs, try `lumen-cli --tier=jit file.js`.
 
 The language surface: generators and `async`/`await` running on stackful coroutines (async
 bodies suspend on the bytecode VM itself), full `RegExp` (including `\p{…}` and inline
@@ -40,7 +39,7 @@ of the release binary). Build with `--no-default-features` for a small engine: t
 methods degrade to their locale-independent forms, the way engines built without i18n do. Either
 feature can be enabled independently.
 
-On dependencies and `unsafe`: the engine and runtime stay std-only — the JIT maps executable memory
+The JIT maps executable memory
 through raw platform declarations (`mmap`/`mprotect`, macOS `MAP_JIT`, or Windows
 `VirtualAlloc`/`VirtualProtect`) rather than libc. Pages are writable only while code is copied,
 then executable/read-only, and instruction caches are synchronized where required. The
@@ -125,7 +124,7 @@ On top of that:
 ### Workspace crates
 
 ```
-lumen          engine (std-only, zero-dep; `embed` feature gates the runtime API)
+lumen          engine (std-only by default; `embed` feature gates the runtime API)
 lumen-host     substrate: OpState, ResourceTable, Extension, the thread-pool/callback primitives
 lumen-timers   setTimeout/setInterval/queueMicrotask/setImmediate
 lumen-fs       filesystem (sync + async)
@@ -164,7 +163,22 @@ depends on the Unix-only TLS backend.
 
 ## Usage
 
-Run scripts / open a REPL through the runtime:
+For a local release on Linux x86-64 with glibc, install Node and the LLVM
+tools matching rustc. The default build recipe trains on the CLI defaults
+and optimizes for the build machine's CPU.
+
+```sh
+rustup component add llvm-tools-preview
+bash scripts/build-profiled-cli.sh
+./target/profiled-cli/lumen-cli file.js [args]
+```
+
+Use `--portable` for a generic x86-64 CPU, as the Linux x86-64 nightly and
+release workflows do. Supply a new output directory after the options to
+repeat the build. Set `LLVM_PROFDATA` when using LLVM tools outside rustup.
+
+For a single-pass build on any supported runtime platform, use Cargo.
+It enables the same runtime defaults without training or native CPU flags.
 
 ```sh
 cargo build --release -p lumen-cli
@@ -187,30 +201,32 @@ of `llvm-profdata` when using a toolchain outside rustup. Training uses the
 local engine benchmarks, including the focused JIT scripts. Use the external
 eight-workload suite below for an independent measurement.
 
-For the opt-in profiled Linux x86-64 CLI, install Node and the Rust toolchain's
-LLVM tools, then build into a new output directory:
+### Runtime performance
+
+The profiled CLI build trains on generated parsing and module workloads,
+engine benchmarks, and filesystem and hashing operations. Vite, Rollup,
+esbuild, and the benchmark app are excluded. Build logs, training results,
+and the compiler profile stay in the output directory.
+
+To compare the profiled CLI with Node and Bun, put Bun on PATH or set
+`BUN_BIN` to its absolute path. Omit `--lumen` to measure the Cargo build.
 
 ```sh
-rustup component add llvm-tools-preview
-bash scripts/build-profiled-cli.sh target/profiled-cli
-./target/profiled-cli/lumen-cli file.js [args]
+npm ci --prefix examples/vite-app
+node scripts/bench-vite.mjs --lumen target/profiled-cli/lumen-cli --require-parity --out target/warm.json
+node scripts/bench-vite.mjs --lumen target/profiled-cli/lumen-cli --require-parity --cold-cache --out target/cold.json
 ```
 
-This build enables the CLI's `mimalloc` feature and compiler profile-guided
-optimization. Training uses generated parsing/module workloads, existing engine
-benchmarks, and filesystem/hash operations; it excludes Vite, Rollup, esbuild,
-and the benchmark app. The recipe targets generic x86-64, without host-specific
-CPU instructions. Its logs, training results, and profile stay in the output
-directory. Set `LLVM_PROFDATA` if using a matching LLVM installation outside rustup.
+Linux x86-64 fibers run generators and interpreted async functions on the
+driver thread. Each stack reserves 64 MiB of virtual address space and commits
+pages on demand. The pool retains up to eight completed stacks per thread.
+As with the worker backend, abandoning a suspended coroutine retains its
+stack and captures until process exit. The allocator can also use more
+resident memory, particularly with Linux transparent huge pages.
 
-Run this recipe locally to obtain the profiled Linux CLI. Published artifacts
-retain their existing build recipes.
-
-The allocator can use substantially more resident memory, particularly when Linux
-transparent huge pages are available. Performance depends on the workload and
-host memory conditions. Use the default Cargo build above for the std-only
-allocator; `cargo build --release -p lumen-cli --features mimalloc` enables only
-the allocator, without profile-guided optimization.
+Use `cargo build --release -p lumen-cli --no-default-features` to restore the
+standard-library allocator, pooled worker threads and JIT default.
+The standalone engine and other platforms keep their previous defaults.
 
 See the [locked Vite comparison](docs/benchmarks/vite-profiled-2026-11-20/README.md)
 for measured build times, memory costs, validation limits, and reproduction commands.

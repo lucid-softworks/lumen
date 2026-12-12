@@ -10,7 +10,11 @@ rust-version.workspace = true
 publish = false
 
 [features]
-# Optional Linux release allocator. Default builds keep the std-only allocator.
+default = ["fibers", "bytecode-default", "linux-x64-allocator"]
+bytecode-default = ["lumen-runtime/bytecode-default"]
+linux-x64-allocator = ["dep:mimalloc"]
+fibers = ["lumen-host/fibers"]
+# Explicit opt-in on other Linux architectures.
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]

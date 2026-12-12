@@ -19,7 +19,11 @@ fn optional(r: &mut Reader, item: fn(&mut Reader) -> R<()>) -> R<()> {
 }
 
 fn string(r: &mut Reader) -> R<()> {
-    r.str_slice().map(|_| ())
+    let bytes = r.string_bytes()?;
+    if !bytes.is_ascii() {
+        std::str::from_utf8(bytes).map_err(|_| "snapshot: bad utf8")?;
+    }
+    Ok(())
 }
 fn boolean(r: &mut Reader) -> R<()> {
     r.bool().map(|_| ())

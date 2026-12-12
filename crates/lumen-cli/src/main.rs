@@ -6,7 +6,7 @@
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
 //!   lumen-cli -e '<code>'              evaluate a string
 //!   lumen-cli -v | --version           print the version
-//!   --tier=interp|bytecode, --tier-threshold=N   select the engine execution tier
+//!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
 
 use std::io::{IsTerminal, Read};
 
@@ -18,14 +18,26 @@ use lumen_runtime::Runtime;
 // parsing otherwise pay system malloc/free costs for every short-lived AST/object.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(all(target_os = "linux", feature = "mimalloc"))
+    not(all(
+        target_os = "linux",
+        any(
+            feature = "mimalloc",
+            all(target_arch = "x86_64", feature = "linux-x64-allocator")
+        )
+    ))
 ))]
 #[global_allocator]
 static GLOBAL_ALLOC: lumen_host::ClassAlloc = lumen_host::ClassAlloc;
 
-// This is confined to the opt-in Linux CLI build; engine and runtime crates keep
-// using their embedder's allocator and have no third-party Rust dependencies.
-#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+// This is confined to the Linux CLI; engine and runtime crates keep
+// using their embedder's allocator.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "mimalloc",
+        all(target_arch = "x86_64", feature = "linux-x64-allocator")
+    )
+))]
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -41,8 +53,9 @@ fn main() {
         if let Some(t) = a.strip_prefix("--tier=") {
             tier = Some(match t {
                 "bytecode" => lumen_host::Tier::Bytecode,
+                "jit" => lumen_host::Tier::Jit,
                 "interp" => lumen_host::Tier::Interp,
-                other => die(2, &format!("unknown tier '{other}' (interp|bytecode)")),
+                other => die(2, &format!("unknown tier '{other}' (interp|bytecode|jit)")),
             });
         } else if let Some(n) = a.strip_prefix("--tier-threshold=") {
             threshold = n.parse::<u32>().ok();
@@ -55,7 +68,7 @@ fn main() {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode]"
+                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]"
             );
             return;
         } else if a == "-v" || a == "--version" {
@@ -68,10 +81,7 @@ fn main() {
         }
     }
 
-    let mut runtime = Runtime::new();
-    if let Some(t) = tier {
-        runtime.engine().set_tier(t);
-    }
+    let mut runtime = Runtime::with_tier(tier);
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
     }

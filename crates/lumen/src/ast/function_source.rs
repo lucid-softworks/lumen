@@ -5,7 +5,7 @@ use std::{ops::Deref, rc::Rc};
 enum Backing {
     Text(String),
     Snapshot {
-        bytes: Rc<[u8]>,
+        bytes: Rc<Vec<u8>>,
         start: usize,
         end: usize,
     },
@@ -21,7 +21,7 @@ impl SharedSource {
 
     /// `text` is the validated UTF-8 view returned by the snapshot reader. Check that it names
     /// this exact immutable backing range without scanning its contents a second time.
-    pub(crate) fn snapshot(bytes: Rc<[u8]>, start: usize, text: &str) -> Self {
+    pub(crate) fn snapshot(bytes: Rc<Vec<u8>>, start: usize, text: &str) -> Self {
         let end = start
             .checked_add(text.len())
             .expect("source range overflow");

@@ -172,7 +172,16 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     let argv0_str = std::env::args()
         .next()
         .unwrap_or_else(|| "lumen".to_string());
-    let argv: Vec<Value> = std::env::args().map(Value::from_string).collect();
+    // Tier flags before the entry point belong to the host. Keep script arguments intact.
+    let mut args = std::env::args();
+    let argv =
+        args.next()
+            .into_iter()
+            .chain(args.skip_while(|arg| {
+                arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
+            }))
+            .map(Value::from_string)
+            .collect();
     let argv = ctx.make_array(argv);
     let _ = ctx.set_member(&process, "argv", argv);
 

@@ -55,9 +55,26 @@ impl Runtime {
     /// An engine with the runtime globals installed: timers, streaming `console`, minimal
     /// `process`, `queueMicrotask`.
     pub fn new() -> Runtime {
+        Self::with_tier(None)
+    }
+
+    /// Apply a CLI override before running any extension initialization scripts.
+    pub fn with_tier(tier: Option<lumen_host::Tier>) -> Runtime {
         let (tx, rx) = mpsc::channel();
         let pool = ThreadPool::new(POOL_SIZE, tx.clone());
         let mut engine = Engine::new();
+        let tier = tier.or_else(|| {
+            // Engine::new already handles explicit LUMEN_TIER settings.
+            (cfg!(all(
+                feature = "bytecode-default",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )) && std::env::var_os("LUMEN_TIER").is_none())
+            .then_some(lumen_host::Tier::Bytecode)
+        });
+        if let Some(tier) = tier {
+            engine.set_tier(tier);
+        }
         // Substrate first: fs's js_init runs during install and its ops need these.
         engine.ctx().op_state().put(pool.handle());
         // Dedicated-thread completions for unbounded-blocking work (child stdio) that must not

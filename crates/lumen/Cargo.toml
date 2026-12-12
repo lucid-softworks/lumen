@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# A from-scratch JavaScript engine. No dependencies — std only — so it builds in ~1s and links no
+# A from-scratch JavaScript engine. Std only by default, so it builds in ~1s and links no
 # native code (the opposite of V8). It is the eventual replacement for the `v8` backend in the `js`
 # crate; today it covers the language core and is driven by the test262 conformance loop. See the
 # `js` crate's `backend-lumen` feature for how it slots in.
@@ -29,6 +29,8 @@ embed = []
 # Exposes internal compilation stages (`lumen::bench_api`) for the `internals` benchmark. Not a
 # stability commitment — for measurement only.
 bench = []
+# Optional stack switching for short-lived Linux x86-64 tooling processes.
+fibers = ["dep:corosensei"]
 
 [lints]
 workspace = true
@@ -59,3 +61,6 @@ harness = false
 name = "internals"
 harness = false
 required-features = ["bench"]
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+corosensei = { version = "0.3", optional = true }

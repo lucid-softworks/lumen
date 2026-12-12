@@ -1,7 +1,10 @@
-//! Stackful coroutines for generators (and async functions), built on OS threads.
+//! Stackful coroutines for generators (and async functions), using pooled threads by default.
+//!
+//! The opt-in Linux x86-64 fibers backend switches stacks on the driver thread.
+//! It falls back to the thread backend if stack allocation fails.
 //!
 //! lumen is a tree-walking interpreter, so suspending a generator mid-body means parking its native
-//! call stack. Each live coroutine runs on an OS thread; control is handed back and forth with a
+//! call stack. In the default backend each coroutine has an OS thread; control is handed back and forth with a
 //! pair of channels in strict ping-pong — exactly one of {driver, coroutine thread} runs at any
 //! instant, the other parked in `recv`. The shared [`Interp`] is therefore never touched
 //! concurrently, which is why shuttling a `*mut Interp` across the thread boundary (see
@@ -16,10 +19,10 @@
 //! eval finds the right channel and nested coroutines (each on their own worker) need no extra
 //! bookkeeping — every thread reads its own thread-local.
 //!
-//! Address stability: a coroutine never outlives the `Engine` that owns the interpreter, and that
-//! `Engine` is not moved between the `eval` calls that create and drive the coroutine, so the
-//! captured pointer stays valid for the coroutine's whole life.
+//! Engine owns a boxed interpreter so driver moves preserve suspended stack pointers.
 
+#[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+mod fiber;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -81,6 +84,10 @@ thread_local! {
 
 /// Whether the current thread is executing a generator body (so `yield` is legal here).
 pub fn in_coroutine() -> bool {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if fiber::active() {
+        return true;
+    }
     YIELDER.with(|y| y.borrow().is_some())
 }
 
@@ -94,11 +101,11 @@ pub fn in_async_gen() -> bool {
     ASYNC_GEN.with(|c| c.get())
 }
 
-/// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
-/// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined) or a
-/// bytecode [`VmCoro`](crate::bytecode::VmCoro) (async bodies that compile) — both drive the same
-/// way, so `drive_async`/`drive_generator` are agnostic.
+/// Compiled async bodies suspend in the VM. Generators and interpreted async
+/// bodies use a native call stack, either a fiber or a pooled worker.
 pub enum Coroutine {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    Fiber(fiber::Fiber),
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
 }
@@ -107,6 +114,8 @@ impl Coroutine {
     #[inline]
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.resume(i, signal),
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
         }
@@ -115,6 +124,8 @@ impl Coroutine {
     #[inline]
     pub fn done(&self) -> bool {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.done,
             Coroutine::Thread(c) => c.done,
             Coroutine::Vm(c) => c.done,
         }
@@ -123,6 +134,8 @@ impl Coroutine {
     #[inline]
     pub fn started(&self) -> bool {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.started,
             Coroutine::Thread(c) => c.started,
             Coroutine::Vm(c) => c.started,
         }
@@ -212,6 +225,12 @@ impl Drop for ThreadCoro {
 /// resumed. Restores the body's scalar context (which the driver mutated while it ran).
 fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if fiber::active() {
+        let resumed = fiber::park(msg);
+        (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
+        return resumed;
+    }
     let resumed = YIELDER.with(|y| {
         let b = y.borrow();
         let yl = b.as_ref().expect("suspend outside a coroutine");
@@ -338,9 +357,13 @@ fn run_job(job: Job) {
     YIELDER.with(|y| *y.borrow_mut() = None);
 }
 
-/// Spawn a coroutine over `body` on a pooled worker, parked until its first [`Coroutine::resume`].
+/// Create a stackful coroutine, parked until its first [`Coroutine::resume`].
 /// `Err` when the platform cannot spawn threads (wasm32).
 pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if let Ok(stack) = fiber::stack() {
+        return Ok(Coroutine::Fiber(fiber::Fiber::new(interp, body, stack)));
+    }
     let (resume_tx, resume_rx) = channel::<Resume>();
     let (suspend_tx, suspend_rx) = channel::<Suspend>();
     let worker = get_worker()?;

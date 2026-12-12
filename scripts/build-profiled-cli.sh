@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build an opt-in Linux CLI using mimalloc and compiler PGO from generated workloads.
-# Usage: bash scripts/build-profiled-cli.sh [new-output-directory]
+# Build the Linux x86-64 CLI with compiler PGO from generated workloads.
+# Usage: bash scripts/build-profiled-cli.sh [--portable] [new-output-directory]
 # Requires Node and llvm-profdata from the compiler's llvm-tools-preview component.
 set -euo pipefail
 pgo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,6 +13,18 @@ fi
 if [[ -n "${RUSTFLAGS:-}" || -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
   echo 'Run with RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS unset.' >&2
   exit 1
+fi
+# Train the actual CLI defaults. Keep the package build portable across x86-64 CPUs.
+unset LUMEN_TIER LUMEN_TIER_THRESHOLD
+pgo_flags='-Ctarget-cpu=native'
+case ${1:-} in
+  --portable) pgo_flags=''; shift ;;
+  --local-tooling) shift ;; # Original spelling, now the default.
+  -*) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then
+  echo 'Expected at most one output directory.' >&2
+  exit 2
 fi
 command -v node >/dev/null
 pgo_profdata="${LLVM_PROFDATA:-$(rustc --print sysroot)/lib/rustlib/$pgo_target/bin/llvm-profdata}"
@@ -28,19 +40,23 @@ fi
 mkdir -p "$pgo_directory/raw"
 export LUMEN_PGO_DIR="$pgo_directory"
 export CARGO_TARGET_DIR="$pgo_directory/build"
-export LUMEN_TIER=jit LUMEN_TIER_THRESHOLD=8
+printf 'features=default\ntier=default\nflags=%q\n' "$pgo_flags" > "$pgo_directory/config.txt"
 rustc -vV > "$pgo_directory/rustc.txt"
 "$pgo_profdata" --version > "$pgo_directory/llvm-profdata.txt"
 node scripts/pgo/prepare-training.mjs
 printf 'Building unprofiled control in %s\n' "$pgo_directory"
-cargo build --locked --release --target="$pgo_target" -p lumen-cli --features mimalloc > "$pgo_directory/control-build.log" 2>&1 || {
+CARGO_ENCODED_RUSTFLAGS="$pgo_flags" \
+  cargo build --locked --release --target="$pgo_target" -p lumen-cli > "$pgo_directory/control-build.log" 2>&1 || {
   cat "$pgo_directory/control-build.log" >&2
   exit 1
 }
 cp "$CARGO_TARGET_DIR/$pgo_target/release/lumen-cli" "$pgo_directory/lumen-baseline"
+if [[ -n "$pgo_flags" ]]; then
+  pgo_flags+=$'\x1f'
+fi
 printf 'Building instrumented CLI\n'
-CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$pgo_directory/raw" \
-  cargo build --locked --release --target="$pgo_target" -p lumen-cli --features mimalloc > "$pgo_directory/generate-build.log" 2>&1 || {
+CARGO_ENCODED_RUSTFLAGS="${pgo_flags}-Cprofile-generate=$pgo_directory/raw" \
+  cargo build --locked --release --target="$pgo_target" -p lumen-cli > "$pgo_directory/generate-build.log" 2>&1 || {
   cat "$pgo_directory/generate-build.log" >&2
   exit 1
 }
@@ -49,8 +65,8 @@ node scripts/pgo/train.mjs "$pgo_directory/lumen-instrumented" "$pgo_directory/l
 "$pgo_profdata" merge -o "$pgo_directory/merged.profdata" "$pgo_directory/raw"
 "$pgo_profdata" show "$pgo_directory/merged.profdata" > "$pgo_directory/profile-summary.txt"
 printf 'Building profile-optimized CLI\n'
-CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$pgo_directory/merged.profdata"$'\x1f''-Cllvm-args=-pgo-warn-missing-function' \
-  cargo build --locked --release --target="$pgo_target" -p lumen-cli --features mimalloc > "$pgo_directory/use-build.log" 2>&1 || {
+CARGO_ENCODED_RUSTFLAGS="${pgo_flags}-Cprofile-use=$pgo_directory/merged.profdata"$'\x1f''-Cllvm-args=-pgo-warn-missing-function' \
+  cargo build --locked --release --target="$pgo_target" -p lumen-cli > "$pgo_directory/use-build.log" 2>&1 || {
   cat "$pgo_directory/use-build.log" >&2
   exit 1
 }
