@@ -5878,7 +5878,7 @@ impl Chunk {
     /// generation compare, and a value clone. `None` = miss (including TDZ — the slow path
     /// throws the proper error).
     #[inline]
-    fn name_ic_hit(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
+    pub(crate) fn name_ic_hit(&self, i: &Interp, env: &Env, c: u32) -> Option<Value> {
         if let Some(value) = self.name_path_hit(i, env, c) {
             return Some(value);
         }

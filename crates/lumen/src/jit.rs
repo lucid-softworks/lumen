@@ -348,6 +348,12 @@ pub struct JitCode {
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
     _prop_probes: Option<std::rc::Rc<x64::PropProbes>>,
+    /// Stable addresses referenced by the x64 array loop preheaders.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    _array_guards: Vec<Box<x64::array_loop::Guards>>,
 }
 
 impl JitCode {

@@ -24,6 +24,7 @@ pub(super) struct Site {
     pub guard: Option<Guard>,
     pub array: bool,
     pub string: bool,
+    pub length: bool,
 }
 
 impl Site {
@@ -34,7 +35,10 @@ impl Site {
             Op::Const(k) if chunk.jit_const_is_str(k) => {
                 site.cache = chunk.jit_const_ptr(k) as usize
             }
-            Op::LoadName(_, c) | Op::LoadNameForCall(_, c) => {
+            Op::LoadName(_, c)
+            | Op::LoadNameForCall(_, c)
+            | Op::UpdateNameCached(_, c, _)
+            | Op::StoreNameCached(_, c) => {
                 site.cache = chunk.jit_name_cache_ptr(c);
             }
             Op::GetProp(_, c)
@@ -43,6 +47,9 @@ impl Site {
             | Op::GetPropLocal(_, _, c) => {
                 site.cache = chunk.jit_cache_ptr(c);
                 site.preferred = chunk.jit_cache_preferred(c);
+                if let Op::GetPropLocal(_, n, _) = chunk.jit_ops()[pc] {
+                    site.length = chunk.jit_name(n) == "length";
+                }
                 if let Op::GetMethod(n, _) = chunk.jit_ops()[pc] {
                     let name = chunk.jit_name(n);
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
@@ -112,7 +119,7 @@ struct Job {
     source: Snapshot,
     layout: JitLayout,
     ilayout: InterpLayout,
-    entries: Option<[usize; 5]>,
+    entries: Option<[usize; 6]>,
     reply: mpsc::Sender<Image>,
 }
 

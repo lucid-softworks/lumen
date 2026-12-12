@@ -7,6 +7,8 @@
 #[path = "jit/x64/background.rs"]
 pub(crate) mod background;
 use background::Source;
+#[path = "jit/x64/array_loop.rs"]
+pub(super) mod array_loop;
 #[path = "jit/x64/direct.rs"]
 mod direct;
 #[path = "jit/x64/elements.rs"]
@@ -604,8 +606,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
 pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
-    entries: [usize; 5],
-    layout_key: ([i32; 11], [u8; 3], [i32; 3]),
+    entries: [usize; 6],
+    layout_key: ([i32; 11], [u8; 3], [i32; 4]),
 }
 
 thread_local! {
@@ -613,7 +615,7 @@ thread_local! {
 }
 
 impl PropProbes {
-    fn addresses(&self) -> [usize; 5] {
+    fn addresses(&self) -> [usize; 6] {
         self.entries.map(|off| self.mem as usize + off)
     }
     fn for_layout(layout: &crate::value::JitLayout) -> Option<Rc<Self>> {
@@ -627,6 +629,7 @@ impl PropProbes {
             [
                 layout.scope_gen.try_into().ok()?,
                 layout.binding_init.try_into().ok()?,
+                layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,
             ],
         );
@@ -639,11 +642,11 @@ impl PropProbes {
                 return Some(probes.clone());
             }
             let mut a = Asm::new();
-            let mut entries = [0; 5];
+            let mut entries = [0; 6];
             for (key, entry) in entries.iter_mut().enumerate() {
                 *entry = a.code.len();
-                if key == 4 {
-                    names::emit(&mut a, layout);
+                if key >= 4 {
+                    names::emit(&mut a, layout, key == 5);
                     continue;
                 }
                 let recv = if key == 0 {
@@ -685,7 +688,7 @@ impl Drop for PropProbes {
 /// and live cache; a failed guard returns to the existing checked property helper.
 fn emit_live_prop_value(
     a: &mut Asm,
-    probes: Option<[usize; 5]>,
+    probes: Option<[usize; 6]>,
     cache: usize,
     recv: PropRecv,
     slow: usize,
@@ -1102,6 +1105,8 @@ fn prepare(
                     | Op::GetProp(..)
                     | Op::GetPropThis(..)
                     | Op::GetPropLocal(..)
+                    | Op::UpdateNameCached(..)
+                    | Op::StoreNameCached(..)
                     | Op::LoadName(..)
                     | Op::LoadNameForCall(..)
             )
@@ -1112,6 +1117,7 @@ fn prepare(
 }
 
 struct Image {
+    array_guards: Vec<Box<array_loop::Guards>>,
     numeric_offset: Option<usize>,
     code: Vec<u8>,
     pc_offsets: Vec<u32>,
@@ -1122,7 +1128,7 @@ fn emit_code(
     chunk: &Source<'_>,
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
-    prop_probes: Option<[usize; 5]>,
+    prop_probes: Option<[usize; 6]>,
 ) -> Image {
     let ops = chunk.jit_ops();
     let mut a = Asm::new();
@@ -1154,6 +1160,7 @@ fn emit_code(
 
     let mut direct_stub = None;
     let mut element_stub = None;
+    let mut array_guards = Vec::new();
     let mut pc_offsets = Vec::with_capacity(ops.len());
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
@@ -1217,6 +1224,16 @@ fn emit_code(
                     );
                 }
                 a.helper_spflag(super::H_LOAD_CACHED_NAME, pc as u32, unwind);
+                a.bind(done);
+            }
+            Op::UpdateNameCached(..) | Op::StoreNameCached(..) => {
+                let done = a.label();
+                let slow = a.label();
+                if let Some(entries) = prop_probes {
+                    names::write(&mut a, chunk.site(pc).cache, entries[5], *op, slow, done);
+                }
+                a.bind(slow);
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
                 a.bind(done);
             }
             Op::LoadThis if rc_ok => {
@@ -1556,6 +1573,17 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                if array_loop::emit(
+                    &mut a,
+                    chunk,
+                    layout,
+                    &pcs,
+                    *target as usize,
+                    pc,
+                    &mut array_guards,
+                ) {
+                    continue;
+                }
                 if !numeric_loop::emit(&mut a, chunk, layout, &pcs, *target as usize, pc) {
                     a.jmp(pcs[*target as usize]);
                 }
@@ -1838,17 +1866,25 @@ fn emit_code(
     let numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
     Image {
         numeric_offset,
+        array_guards,
         code: a.finish(),
         pc_offsets,
-        needs_global: ops
-            .iter()
-            .any(|o| matches!(o, Op::LoadName(..) | Op::LoadNameForCall(..))),
+        needs_global: ops.iter().any(|o| {
+            matches!(
+                o,
+                Op::LoadName(..)
+                    | Op::LoadNameForCall(..)
+                    | Op::StoreNameCached(..)
+                    | Op::UpdateNameCached(..)
+            )
+        }),
     }
 }
 
 fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) -> Option<JitCode> {
     let Image {
         numeric_offset,
+        array_guards,
         code,
         pc_offsets,
         needs_global,
@@ -1861,6 +1897,7 @@ fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) 
     Some(JitCode {
         numeric_entry: numeric_offset.map_or(0, |offset| mem as usize + offset),
         _prop_probes: prop_probes,
+        _array_guards: array_guards,
         mem,
         len,
         pc_offsets,
