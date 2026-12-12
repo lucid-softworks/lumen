@@ -6,6 +6,14 @@ pub(in crate::value) use storage::DenseStorage;
 mod access;
 mod array_builder;
 mod elements;
+#[cfg(target_arch = "x86_64")]
+mod entries;
+#[cfg(target_arch = "x86_64")]
+use entries::Entries;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use entries::{Literal, LiteralObject};
+#[cfg(not(target_arch = "x86_64"))]
+type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
 mod mirror;
 mod mutation;
@@ -14,13 +22,8 @@ mod storage;
 pub(crate) use shapes::{bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr};
 pub(in crate::value) use storage::DenseBuffers;
 #[derive(Clone)]
+#[cfg_attr(target_arch = "x86_64", repr(C))]
 pub struct Props {
-    pub(in crate::value) entries: Vec<(Rc<str>, Property)>,
-    /// This object serves (or once served) as some object's prototype: structural/descriptor changes
-    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
-    /// (their fill-time chain walks proved "no hop shadows this name" — see
-    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
-    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// Object shape (hidden class): the id encoding this map's ordered key sequence (see
     /// [`shapes::ShapeTable`]). Two `Props` share an id exactly when they added the same keys in the same
     /// order, so an inline cache that recorded (shape, slot) from one object can trust that slot
@@ -28,11 +31,11 @@ pub struct Props {
     /// new-key insert, to a fresh unique on a structural removal. Only consulted for non-exotic
     /// objects (arrays keep the key-compare path — same shape can mean different element counts).
     pub(in crate::value) shape: u32,
-    /// One nullable cold-sidecar pointer shared by the optional hash index, packed elements,
-    /// dense slot map and numeric mirror. Ordinary small named-property objects allocate none of
-    /// it. Within the sidecar, `elems[n]` is the `entries` slot of canonical-index key `n`, or
-    /// `NO_SLOT`; see `note_inserted` and `get_index`.
-    pub(in crate::value) elems: DenseStorage,
+    /// This object serves (or once served) as some object's prototype: structural/descriptor changes
+    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
+    /// (their fill-time chain walks proved "no hop shadows this name" — see
+    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
+    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// Raw-f64 read mirror of the dense elements. While `mirror_flags & MIRROR_OK`:
     /// `mirror.len() == elems.len()`, and for every `n`: `mirror[n]` is [`MIRROR_HOLE`] exactly
     /// when `elems[n]` names no element, else the element is a plain writable data property
@@ -43,9 +46,6 @@ pub struct Props {
     /// `entry_at_mut` on an index key) invalidates the mirror instead of tracking it.
     /// [`MIRROR_OK`] | [`MIRROR_ALL_I32`] | [`MIRROR_NO_HOLES`].
     pub(in crate::value) mirror_flags: u8,
-    /// Live hole count in `mirror` (descending array fills pad with holes and then fill them:
-    /// `MIRROR_NO_HOLES` comes back when this returns to zero).
-    pub(in crate::value) mirror_holes: u32,
     /// Some canonical-index key lives ONLY in the string-keyed map (inserted too far past the
     /// dense frontier — see `note_inserted`): `elems` coverage is no longer proof of element
     /// absence, so the dense append/pop fast paths stand down. One-way (sparse arrays are rare
@@ -58,6 +58,15 @@ pub struct Props {
     /// so elements must not churn it: a stable shape is what lets `arr.push(..)`/`arr.length`
     /// sites cache at all.
     pub(in crate::value) elem_mode: std::cell::Cell<bool>,
+    pub(in crate::value) entries: Entries,
+    /// One nullable cold-sidecar pointer shared by the optional hash index, packed elements,
+    /// dense slot map and numeric mirror. Ordinary small named-property objects allocate none of
+    /// it. Within the sidecar, `elems[n]` is the `entries` slot of canonical-index key `n`, or
+    /// `NO_SLOT`; see `note_inserted` and `get_index`.
+    pub(in crate::value) elems: DenseStorage,
+    /// Live hole count in `mirror` (descending array fills pad with holes and then fill them:
+    /// `MIRROR_NO_HOLES` comes back when this returns to zero).
+    pub(in crate::value) mirror_holes: u32,
     /// The `entries` slot of the `"prototype"` key, or `NO_SLOT` — same memo discipline as
     /// `len_slot`. Every `new` reads the constructor's `.prototype`; function objects are
     /// ordinary maps, so this skips the scan on the construct hot path.
@@ -107,15 +116,25 @@ impl Default for Props {
 }
 
 impl Props {
+    /// The collector temporarily owns the registry. Even diagnostic
+    /// logging must not force allocations while traversing the graph.
+    pub(crate) fn diagnostic_keys(&self) -> Vec<&str> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(keys) = self.pending_keys() {
+            return keys;
+        }
+        self.iter().take(4).map(|(k, _)| &**k).collect()
+    }
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Props {
-        Self::with_entries(Vec::with_capacity(capacity))
+        Self::with_entries(Entries::with_capacity(capacity))
     }
 
-    pub(super) fn with_entries(entries: Vec<(Rc<str>, Property)>) -> Props {
+    pub(super) fn with_entries(entries: Entries) -> Props {
         debug_assert!(entries.is_empty());
         Props {
             entries,
@@ -142,8 +161,8 @@ impl Props {
         I: ExactSizeIterator<Item = Value>,
     {
         assert_eq!(values.len(), self.entries.len(), "object-template arity");
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for (key, _) in &self.entries {
+        let mut entries = Entries::with_capacity(self.entries.len());
+        for (key, _) in self.entries.iter() {
             entries.push((
                 key.clone(),
                 Property::plain(values.next().expect("object-template value")),

@@ -2,10 +2,48 @@
 use super::*;
 use crate::value::Property;
 
+impl Chunk {
+    pub(super) fn const_array(&self, i: &Interp, template: u32) -> Value {
+        Value::Obj(crate::value::Object::new_with_parts(
+            Some(i.array_proto.clone()),
+            self.array_templates[template as usize].instantiate_array_literal(),
+            crate::value::Exotic::Array,
+        ))
+    }
+}
+
 impl Compiler {
     pub(super) fn array_literal(&mut self, elems: &[ArrayElem]) -> CResult {
         if elems.len() > u16::MAX as usize || elems.iter().any(|e| matches!(e, ArrayElem::Hole)) {
             return Err(Bail);
+        }
+        // Only constant primitives can share slots without creating hidden
+        // object edges. Inline storage is read-only to the native templates.
+        if (1..=crate::value::Props::INLINE_CAPACITY).contains(&elems.len()) {
+            let values: Option<Vec<_>> = elems
+                .iter()
+                .map(|elem| {
+                    let ArrayElem::Item(expr) = elem else {
+                        return None;
+                    };
+                    Some(match expr {
+                        Expr::Num(x) => Value::Num(*x),
+                        Expr::Bool(b) => Value::Bool(*b),
+                        Expr::Null => Value::Null,
+                        Expr::Str(s) => Value::Str(s.clone()),
+                        _ => return None,
+                    })
+                })
+                .collect();
+            if let Some(values) = values {
+                let index = self.array_templates.len() as u32;
+                self.array_templates
+                    .push(crate::value::Props::packed_array_from_values(
+                        values.into_iter(),
+                    ));
+                self.emit(Op::MakeConstArray(index));
+                return Ok(());
+            }
         }
         let mut pending = 0u16;
         let mut has_array = false;

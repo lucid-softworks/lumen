@@ -147,3 +147,130 @@ fn native_calls_and_fields_recheck_identity_shape_and_descriptors() {
     "#,
     );
 }
+
+#[test]
+fn hoisted_reads_follow_live_values_and_accessor_changes() {
+    check(
+        r#"
+        var scale = 2;
+        let bias = 3, hits = 0;
+        function linear(n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=scale*i+bias;
+            return sum;
+        }
+        function chain(root,n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=root.child.leaf.x;
+            return sum;
+        }
+        const root={child:{leaf:{x:4}}};
+        const out=[linear(40),chain(root,40)];
+        scale=-1; bias=0.5; root.child={leaf:{x:8}};
+        out.push(linear(40),chain(root,40));
+        Object.defineProperty(root.child,"leaf",{get(){return {x:++hits}}});
+        out.push(chain(root,12),hits);
+        bias="a"; out.push(linear(4));
+        out.join("|")
+    "#,
+    );
+}
+
+#[test]
+fn loop_writes_commit_on_exit_and_before_conversion_bailout() {
+    check(
+        r#"
+        let counter=30;
+        function count(n) { for(let i=0;i<n;i++) counter--; return counter; }
+        function update(o,n) { for(let i=0;i<n;i++) o.x=o.x+i; return o.x; }
+        function bits(o,x) {
+            let sum=0;
+            for(let i=0;i<12;i++) {
+                o.x=o.x+i;
+                sum+=x^i;
+                x*=100000;
+            }
+            return [sum,o.x];
+        }
+        function divide(o,n) { for(let i=0;i<n;i++) o.x=o.x/(i-2); return o.x; }
+        let out=[count(12),count(0),count(9),update({x:2},12),bits({x:3},7),
+                 divide({x:0},5),update(Object.freeze({x:3}),5)];
+        let hits=0, v=1;
+        let accessor={get x(){hits++;return v},set x(x){hits++;v=x}};
+        out.push(update(accessor,8),hits);
+        counter="5";out.push(count(3));
+        out.join("|")
+    "#,
+    );
+}
+
+#[test]
+fn loop_call_guards_and_partial_argument_exits() {
+    check(
+        r#"
+        function f(x,y) { const p={x:x,y:y}; return p.x*p.x+p.y*p.y; }
+        function run(n,x) {
+            let sum=0;
+            for(let i=0;i<n;i++) {
+                sum+=f(x&255,3);
+                x*=100000;
+            }
+            return sum;
+        }
+        function roots(n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=Math.sqrt(i);
+            return sum;
+        }
+        let hits=0, out=[];
+        for(let i=0;i<200;i++) run(5,1);
+        out.push(run(12,3),roots(100));
+        f=function(x,y){hits++;return x-y};
+        Math.sqrt=function(x){hits++;return x+1};
+        out.push(run(12,3),roots(12),hits);
+        Object.defineProperty(Math,"sqrt",{get(){hits++;return x=>x*2}});
+        out.push(roots(12),hits);
+        out.join("|")
+    "#,
+    );
+}
+
+#[test]
+fn method_loops_revalidate_receiver_arguments_and_callee() {
+    check(
+        r#"
+        "use strict";
+        function plus(i) { return this.x+i; }
+        function dot(v) { return this.x*v.x+this.y*v.y+v.x; }
+        function varying(o,n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=o.plus(i);
+            return sum;
+        }
+        function fixed(o,v,n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=o.dot(v);
+            return sum;
+        }
+        let hits=0, o={x:2,y:3,plus,dot}, v={x:4,y:5};
+        for(let k=0;k<150;k++){varying(o,10);fixed(o,v,10)}
+        let out=[varying(o,50),fixed(o,v,50)];
+        o.x=11;v.y=-2;out.push(varying(o,16),fixed(o,v,16));
+        Object.defineProperty(v,"x",{get(){return ++hits}});
+        out.push(fixed(o,v,8),hits);
+        Object.defineProperty(o,"x",{get(){return ++hits}});
+        out.push(varying(o,8),hits);
+        o.plus=function(i){hits++;return i-7};
+        out.push(varying(o,8),hits);
+        let next={plus,x:5}, current={x:0,plus};
+        Object.defineProperty(current,"x",{get(){current=next;return 4}});
+        function replace(n) {
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=current.plus(i);
+            return sum;
+        }
+        out.push(replace(8));
+        out.join("|")
+    "#,
+    );
+}

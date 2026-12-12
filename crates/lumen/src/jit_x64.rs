@@ -15,6 +15,10 @@ mod direct;
 mod elements;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
+#[path = "jit/x64/field_math.rs"]
+mod field_math;
+#[path = "jit/x64/getter.rs"]
+mod getter;
 #[path = "jit/x64/names.rs"]
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
@@ -38,6 +42,7 @@ use std::{cell::RefCell, rc::Rc};
 enum PropRecv {
     This,
     Slot(u16),
+    StackStore,
     StackMethod {
         string_proto: Option<i32>,
         array: bool,
@@ -117,46 +122,95 @@ impl Asm {
         self.bytes(&((helper * 8) as i32).to_le_bytes());
         self.bytes(&[0x48, 0x83, 0xc4, 0x20]);
     }
+    /// A stack or frame access with a ModRM byte in disp32 form. These
+    /// bases have no SIB and the common small offsets fit a signed byte.
+    fn mem(&mut self, op: &[u8], modrm: u8, disp: i32) {
+        self.bytes(op);
+        if let Ok(d) = i8::try_from(disp) {
+            self.bytes(&[modrm - 0x40, d as u8]);
+        } else {
+            self.code.push(modrm);
+            self.bytes(&disp.to_le_bytes());
+        }
+    }
+    // Entries has a usize length, then a repr(C, u8) storage tag.
+    // The payload at tag+8 holds inline elements or the backing Vec.
+    fn entries(&mut self, layout: &crate::value::JitLayout, tag: i32, base: u8, dst: u8) {
+        let inline = self.label();
+        let done = self.label();
+        self.mem(&[0x41, 0x80], 0xb8 | base, tag);
+        self.bytes(&[0]);
+        self.jcc(0x84, inline);
+        let rm = 0x80 | dst << 3 | base;
+        let rex = if dst == 0 { 0x49 } else { 0x4d };
+        self.mem(&[rex, 0x8b], rm, tag + 8 + layout.vec_ptr_off as i32);
+        self.jmp(done);
+        self.bind(inline);
+        self.mem(&[rex, 0x8d], rm, tag + 8);
+        self.bind(done);
+    }
+
+    // rax is an entry offset. Add the base without clobbering other
+    // registers, including the pinned receiver in r10.
+    fn add_entries(&mut self, layout: &crate::value::JitLayout, tag: i32) {
+        let inline = self.label();
+        let done = self.label();
+        self.mem(&[0x41, 0x80], 0xbb, tag);
+        self.bytes(&[0]);
+        self.jcc(0x84, inline);
+        self.mem(&[0x49, 0x03], 0x83, tag + 8 + layout.vec_ptr_off as i32);
+        self.jmp(done);
+        self.bind(inline);
+        self.bytes(&[0x49, 0x8d, 0x84, 0x03]);
+        self.bytes(&(tag + 8).to_le_bytes());
+        self.bind(done);
+    }
+
+    // Adjacent ic_plain and Exotic bytes let an ordinary receiver
+    // pass both guards with one unaligned compare. The layout probe
+    // supplies the live tag and verifies adjacency before use.
+    fn ordinary(&mut self, base: u8, plain: i32, exotic: i32, tag: u8, miss: usize) {
+        if plain + 1 == exotic {
+            self.mem(&[0x66, 0x41, 0x81], 0xb8 | base, plain);
+            self.bytes(&[1, tag]);
+            self.jcc(0x85, miss);
+        } else {
+            self.mem(&[0x41, 0x80], 0xb8 | base, exotic);
+            self.bytes(&[tag]);
+            self.jcc(0x85, miss);
+            self.mem(&[0x41, 0x80], 0xb8 | base, plain);
+            self.bytes(&[0]);
+            self.jcc(0x84, miss);
+        }
+    }
     fn cmp_byte_r13(&mut self, disp: i32, imm: u8) {
-        self.bytes(&[0x41, 0x80, 0xbd]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x41, 0x80], 0xbd, disp);
         self.code.push(imm);
     }
     fn cmp_qword_r13_rax(&mut self, disp: i32) {
-        self.bytes(&[0x49, 0x39, 0x85]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x49, 0x39], 0x85, disp);
     }
     fn load_byte_r13(&mut self, disp: i32) {
-        self.bytes(&[0x41, 0x0f, 0xb6, 0x85]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x41, 0x0f, 0xb6], 0x85, disp);
     }
     fn load_byte_r15(&mut self, disp: i32) {
-        self.bytes(&[0x41, 0x0f, 0xb6, 0x87]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x41, 0x0f, 0xb6], 0x87, disp);
     }
     fn load_pair_r13(&mut self, disp: i32) {
-        self.bytes(&[0x49, 0x8b, 0x85]);
-        self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0x8b, 0x95]);
-        self.bytes(&(disp + 8).to_le_bytes());
+        self.mem(&[0x49, 0x8b], 0x85, disp);
+        self.mem(&[0x49, 0x8b], 0x95, disp + 8);
     }
     fn load_pair_r15(&mut self, disp: i32) {
-        self.bytes(&[0x49, 0x8b, 0x87]);
-        self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0x8b, 0x97]);
-        self.bytes(&(disp + 8).to_le_bytes());
+        self.mem(&[0x49, 0x8b], 0x87, disp);
+        self.mem(&[0x49, 0x8b], 0x97, disp + 8);
     }
     fn store_pair_r13(&mut self, disp: i32) {
-        self.bytes(&[0x49, 0x89, 0x85]);
-        self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0x89, 0x95]);
-        self.bytes(&(disp + 8).to_le_bytes());
+        self.mem(&[0x49, 0x89], 0x85, disp);
+        self.mem(&[0x49, 0x89], 0x95, disp + 8);
     }
     fn store_pair_r15(&mut self, disp: i32) {
-        self.bytes(&[0x49, 0x89, 0x87]);
-        self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0x89, 0x97]);
-        self.bytes(&(disp + 8).to_le_bytes());
+        self.mem(&[0x49, 0x89], 0x87, disp);
+        self.mem(&[0x49, 0x89], 0x97, disp + 8);
     }
     fn add_sp(&mut self, amount: i8) {
         self.bytes(&[
@@ -173,8 +227,7 @@ impl Asm {
         self.bytes(&hi.to_le_bytes());
     }
     fn inc_strong_rdx(&mut self, disp: i32) {
-        self.bytes(&[0x48, 0xff, 0x82]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x48, 0xff], 0x82, disp);
     }
     fn guard_dec_strong_rdx(&mut self, disp: i32, slow: usize) {
         self.bytes(&[0x48, 0x8b, 0x82]); // rax=[payload+strong]
@@ -244,8 +297,8 @@ impl Asm {
         }
     }
     /// Leave a truthiness flag in rdx; numeric/boolean/nullish operands need no helper.
-    /// Refcounted values retain the helper's destructor and [[IsHTMLDDA]] handling.
-    fn truthy(&mut self, pop: bool) {
+    /// Final drops and possible HTMLDDA values stay with the helper.
+    fn truthy(&mut self, pop: bool, layout: &crate::value::JitLayout) {
         let boolean = self.label();
         let number = self.label();
         let falsy = self.label();
@@ -259,7 +312,22 @@ impl Asm {
         self.jcc(0x84, number);
         self.bytes(&[0x83, 0xf8, 2]);
         self.jcc(0x86, falsy);
-        self.jmp(slow);
+        if let Some([body, _, plain, .., strong]) = prop_probe_offsets(layout) {
+            // An ordinary object is truthy. Host HTMLDDA objects clear ic_plain.
+            self.bytes(&[0x83, 0xf8, 8]);
+            self.jcc(0x85, slow);
+            self.bytes(&[0x49, 0x8b, 0x55, 0xf8, 0x80, 0xba]);
+            self.bytes(&(body + plain).to_le_bytes());
+            self.bytes(&[0]);
+            self.jcc(0x84, slow);
+            if pop {
+                self.guard_dec_strong_rdx(strong, slow);
+            }
+            self.bytes(&[0xba, 1, 0, 0, 0]);
+            self.jmp(commit);
+        } else {
+            self.jmp(slow);
+        }
         self.bind(boolean);
         self.load_byte_r13(-15); // Bool payload is the byte following its tag.
         self.bytes(&[0x89, 0xc2]); // edx=eax
@@ -321,13 +389,88 @@ impl Asm {
         self.bytes(&[0x49, 0x89, 0xc5, 0x48, 0x85, 0xd2]);
         self.jcc(0x85, unwind);
     }
-    fn finish(mut self) -> Vec<u8> {
-        for (at, label) in self.patches {
+    /// Shorten branches whose displacement already fits. Compaction can
+    /// only reduce the distance. Remap every externally visible entry point
+    /// with the same cumulative byte counts as the internal labels.
+    fn finish(mut self, pcs: &mut [u32], entries: &mut [usize]) -> Vec<u8> {
+        let mut cuts = Vec::with_capacity(self.patches.len());
+        let mut removed = 0;
+        for &(at, label) in &self.patches {
+            let end = at + 4;
             let target = self.labels[label].expect("unbound x64 JIT label");
-            let delta = target as i64 - (at + 4) as i64;
-            let delta: i32 = delta.try_into().expect("x64 JIT branch exceeds rel32");
-            self.code[at..at + 4].copy_from_slice(&delta.to_le_bytes());
+            let delta = target as i64 - end as i64;
+            let saved = match self.code[at - 1] {
+                0xe8 => 0, // call rel32
+                0xe9 if delta == 0 => 5,
+                0xe9 if i8::try_from(delta).is_ok() => 3,
+                0x80..=0x8f if i8::try_from(delta).is_ok() => 4,
+                _ => 0,
+            };
+            if saved != 0 {
+                removed += saved;
+                cuts.push((end, removed));
+            }
         }
+        let relocate = |off: usize| {
+            let i = cuts.partition_point(|&(end, _)| end <= off);
+            if i == 0 {
+                off
+            } else {
+                off - cuts[i - 1].1
+            }
+        };
+        for offset in pcs {
+            *offset = relocate(*offset as usize) as u32;
+        }
+        for offset in entries {
+            *offset = relocate(*offset);
+        }
+        for pos in self.labels.iter_mut().flatten() {
+            *pos = relocate(*pos);
+        }
+        let mut cursor = 0;
+        let mut removed = 0;
+        let mut cuts = cuts.into_iter().peekable();
+        for (at, label) in self.patches {
+            let end = at + 4;
+            let new_removed = if cuts.peek().is_some_and(|&(pos, _)| pos == end) {
+                cuts.next().unwrap().1
+            } else {
+                removed
+            };
+            let saved = new_removed - removed;
+            let start = at
+                - match saved {
+                    3 | 5 => 1,
+                    4 => 2,
+                    _ => 0,
+                };
+            if removed != 0 {
+                self.code.copy_within(cursor..start, cursor - removed);
+            }
+            let new_end = end - new_removed;
+            let delta = self.labels[label].unwrap() as i64 - new_end as i64;
+            match saved {
+                5 => {}
+                3 | 4 => {
+                    let op = if saved == 3 {
+                        0xeb
+                    } else {
+                        self.code[at - 1] - 0x10
+                    };
+                    self.code[new_end - 2] = op;
+                    self.code[new_end - 1] = i8::try_from(delta).unwrap() as u8;
+                }
+                _ => {
+                    let delta: i32 = delta.try_into().expect("x64 JIT branch exceeds rel32");
+                    self.code[new_end - 4..new_end].copy_from_slice(&delta.to_le_bytes());
+                }
+            }
+            removed = new_removed;
+            cursor = end;
+        }
+        self.code.copy_within(cursor.., cursor - removed);
+        self.code.truncate(self.code.len() - removed);
         self.code
     }
 }
@@ -337,7 +480,7 @@ fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
     match recv {
         PropRecv::This => {
             // rax=ctx.this_raw; receiver must be Value::Obj; r10=stored Rc pointer.
-            a.bytes(&[0x49, 0x8b, 0x84, 0x24, 0x30, 0, 0, 0]);
+            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30]);
             a.bytes(&[0x80, 0x38, 0x08]);
             a.jcc(0x85, slow);
             a.bytes(&[0x4c, 0x8b, 0x50, 0x08]);
@@ -347,8 +490,12 @@ fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
             a.load_byte_r15(off);
             a.bytes(&[0x83, 0xf8, 0x08]);
             a.jcc(0x85, slow);
-            a.bytes(&[0x4d, 0x8b, 0x97]);
-            a.bytes(&(off + 8).to_le_bytes());
+            a.mem(&[0x4d, 0x8b], 0x97, off + 8);
+        }
+        PropRecv::StackStore => {
+            a.cmp_byte_r13(-32, 8);
+            a.jcc(0x85, slow);
+            a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]); // r10 = receiver below value
         }
         PropRecv::StackMethod { string_proto, .. } => {
             let object = a.label();
@@ -376,12 +523,18 @@ fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
 // rax addresses the property entry (or entries base with baked offsets). All fallible guards
 // precede the refcount increment and stack append, so the slow path sees untouched owners.
 fn emit_cloned_prop(a: &mut Asm, accessor_off: i32, value_off: i32, strong: i32, slow: usize) {
-    a.bytes(&[0xf6, 0x80]);
-    a.bytes(&accessor_off.to_le_bytes());
+    load_packed(a, accessor_off, value_off, slow);
+    clone_packed(a, strong, slow);
+}
+
+fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
+    a.mem(&[0xf6], 0x80, accessor_off);
     a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
     a.jcc(0x85, slow);
-    a.bytes(&[0x48, 0x8b, 0x90]); // rdx=packed value
-    a.bytes(&value_off.to_le_bytes());
+    a.mem(&[0x48, 0x8b], 0x90, value_off);
+}
+
+fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
     a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 0x30]); // eax=upper 16 bits
     let number = a.label();
     let object = a.label();
@@ -442,16 +595,17 @@ fn emit_cloned_prop(a: &mut Asm, accessor_off: i32, value_off: i32, strong: i32,
 
 /// Compact monomorphic property load. Every cached structural fact is rechecked against
 /// the live object graph; a miss reaches H_GET_PROP before stack or refcount state changes.
-fn emit_prop_value(
+fn emit_prop_word(
     a: &mut Asm,
     layout: &crate::value::JitLayout,
     st: crate::bytecode::IcState,
-    recv: PropRecv,
+    recv: Option<PropRecv>,
     slow: usize,
 ) -> bool {
     if !layout.valid
-        || st.depth > 2
-        || (st.depth == 2 && st.mid_ok & 1 == 0)
+        || st.depth > 3
+        || (st.depth >= 2 && st.mid_ok & 1 == 0)
+        || (st.depth == 3 && st.mid_ok & 2 == 0)
         || layout.entry_size.checked_mul(st.slot as usize).is_none()
     {
         return false;
@@ -471,16 +625,10 @@ fn emit_prop_value(
     let Ok(proto) = i32::try_from(layout.obj_proto) else {
         return false;
     };
-    let Ok(entries) = i32::try_from(layout.obj_props + layout.props_entries + layout.vec_ptr_off)
-    else {
+    let Ok(entries) = i32::try_from(layout.obj_props + layout.props_entries + 8) else {
         return false;
     };
-    let Ok(entries_len) =
-        i32::try_from(layout.obj_props + layout.props_entries + layout.vec_len_off)
-    else {
-        return false;
-    };
-    let Ok(strong) = i32::try_from(layout.rc_strong_off) else {
+    let Ok(entries_len) = i32::try_from(layout.obj_props + layout.props_entries) else {
         return false;
     };
     let Some(entry_base) = layout.entry_size.checked_mul(st.slot as usize) else {
@@ -493,87 +641,52 @@ fn emit_prop_value(
         return false;
     };
 
-    emit_prop_receiver(a, recv, slow);
+    // None means the preceding field has already placed an object in
+    // r10. Restrict such chained reads to ordinary objects throughout.
+    if let Some(recv) = recv {
+        emit_prop_receiver(a, recv, slow);
+    }
 
-    let guard_object = |a: &mut Asm, expected: u32, receiver: bool, slow: usize| {
-        // r11 = Object body for the stored Rc in r10.
-        a.bytes(&[0x4d, 0x89, 0xd3, 0x49, 0x81, 0xc3]);
-        a.bytes(&rcv.to_le_bytes());
-        a.bytes(&[0x41, 0x80, 0xbb]);
-        a.bytes(&exotic.to_le_bytes());
-        a.bytes(&[layout.exotic_none_tag]);
-        if receiver && matches!(recv, PropRecv::StackMethod { .. }) {
-            let accepted = a.label();
-            a.jcc(0x84, accepted);
-            if let PropRecv::StackMethod {
-                string_proto,
-                array,
-            } = recv
-            {
-                // Array element changes do not move the shape. Accept an array only as a
-                // non-holder for a name that cannot be an element index. String-wrapper
-                // named entries are shape-pinned; length/index reads are excluded at emission.
-                for tag in [
-                    (array && st.depth >= 1).then_some(layout.exotic_array_tag),
-                    string_proto.map(|_| layout.exotic_strwrap_tag),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    a.bytes(&[0x41, 0x80, 0xbb]);
-                    a.bytes(&exotic.to_le_bytes());
-                    a.bytes(&[tag]);
-                    a.jcc(0x84, accepted);
-                }
-            }
-            a.jmp(slow);
-            a.bind(accepted);
-        } else {
-            a.jcc(0x85, slow);
-        }
-        a.bytes(&[0x41, 0x80, 0xbb]);
-        a.bytes(&plain.to_le_bytes());
-        a.bytes(&[0]);
-        a.jcc(0x84, slow);
-        a.bytes(&[0x41, 0x81, 0xbb]);
-        a.bytes(&shape.to_le_bytes());
+    let guard_object = |a: &mut Asm, expected: u32, slow: usize| {
+        // Fold the Rc header into field offsets, retaining the raw pointer.
+        // Array and string method receivers can use the live PIC
+        // when the ordinary-object snapshot declines.
+        a.ordinary(2, rcv + plain, rcv + exotic, layout.exotic_none_tag, slow);
+        a.mem(&[0x41, 0x81], 0xba, rcv + shape);
         a.bytes(&expected.to_le_bytes());
         a.jcc(0x85, slow);
     };
-    guard_object(a, st.recv_shape, true, slow);
-    if st.depth >= 1 {
-        a.bytes(&[0x4d, 0x8b, 0x93]); // r10=[r11+proto]
-        a.bytes(&proto.to_le_bytes());
+    guard_object(a, st.recv_shape, slow);
+    for hop in 1..=st.depth {
+        a.mem(&[0x4d, 0x8b], 0x92, rcv + proto);
         a.bytes(&[0x4d, 0x85, 0xd2]);
         a.jcc(0x84, slow);
-        guard_object(
-            a,
-            if st.depth == 1 {
-                st.holder_shape
-            } else {
-                st.mid_shape
-            },
-            false,
-            slow,
-        );
-    }
-    if st.depth == 2 {
-        a.bytes(&[0x4d, 0x8b, 0x93]);
-        a.bytes(&proto.to_le_bytes());
-        a.bytes(&[0x4d, 0x85, 0xd2]);
-        a.jcc(0x84, slow);
-        guard_object(a, st.holder_shape, false, slow);
+        let expected = if hop == st.depth {
+            st.holder_shape
+        } else if hop == 1 {
+            st.mid_shape
+        } else {
+            st.mid2_shape
+        };
+        guard_object(a, expected, slow);
     }
 
     // Recheck the live length before dereferencing a cached entry, even after shape guards.
-    a.bytes(&[0x49, 0x81, 0xbb]); // cmp qword [r11+entries_len],slot
-    a.bytes(&entries_len.to_le_bytes());
+    a.mem(&[0x49, 0x81], 0xba, rcv + entries_len);
     a.bytes(&st.slot.to_le_bytes());
     a.jcc(0x86, slow);
-    // rax=entries data; reject a live accessor descriptor, then clone its packed value.
-    a.bytes(&[0x49, 0x8b, 0x83]);
-    a.bytes(&entries.to_le_bytes());
-    emit_cloned_prop(a, accessor_off, value_off, strong, slow);
+    // rax=entries data. Only borrow the packed word after the descriptor check.
+    if st.slot >= 2 {
+        // The live length check rules out an inline map.
+        a.mem(
+            &[0x49, 0x8b],
+            0x82,
+            rcv + entries + 8 + layout.vec_ptr_off as i32,
+        );
+    } else {
+        a.entries(layout, rcv + entries, 2, 0);
+    }
+    load_packed(a, accessor_off, value_off, slow);
     true
 }
 
@@ -587,8 +700,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
         layout.obj_ic_plain,
         layout.obj_props + layout.props_shape,
         layout.obj_proto,
-        layout.obj_props + layout.props_entries + layout.vec_ptr_off,
-        layout.obj_props + layout.props_entries + layout.vec_len_off,
+        layout.obj_props + layout.props_entries + 8,
+        layout.obj_props + layout.props_entries,
         layout.entry_size,
         layout.entry_accessor,
         layout.entry_value,
@@ -661,7 +774,7 @@ impl PropProbes {
                 };
                 emit_prop_probe(&mut a, layout, recv);
             }
-            let code = a.finish();
+            let code = a.finish(&mut [], &mut entries);
             let mem = unsafe { sys::alloc_exec(code.as_ptr(), code.len()) };
             if mem.is_null() {
                 return None;
@@ -722,8 +835,8 @@ fn emit_live_prop_value(
 fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv) {
     let slow = a.label();
     use crate::bytecode::{
-        IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_MID_OK, IC_OFF_MID_SHAPE, IC_OFF_RECV_SHAPE,
-        IC_OFF_SLOT,
+        IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_MID2_SHAPE, IC_OFF_MID_OK, IC_OFF_MID_SHAPE,
+        IC_OFF_RECV_SHAPE, IC_OFF_SLOT,
     };
     let [rcv, exotic, plain, shape, proto, entries, entries_len, entry_size, accessor, value, strong] =
         prop_probe_offsets(layout).expect("validated property probe layout");
@@ -740,22 +853,11 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x49, 0x89, 0xd2]); // restore r10=receiver
     a.bytes(&[0x45, 0x0f, 0xb6, 0x88]);
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
-    a.bytes(&[0x41, 0x83, 0xf9, 2]);
+    a.bytes(&[0x41, 0x83, 0xf9, 3]);
     a.jcc(0x87, miss);
-    let depth_ok = a.label();
-    a.jcc(0x85, depth_ok);
-    a.bytes(&[0x41, 0xf6, 0x80]);
-    a.bytes(&IC_OFF_MID_OK.to_le_bytes());
-    a.bytes(&[1]);
-    a.jcc(0x84, miss);
-    a.bind(depth_ok);
 
     let guard_object = |a: &mut Asm, cache_shape: u32, receiver: bool| {
-        a.bytes(&[0x4d, 0x89, 0xd3, 0x49, 0x81, 0xc3]); // r11=Object body
-        a.bytes(&rcv.to_le_bytes());
-        a.bytes(&[0x41, 0x80, 0xbb]);
-        a.bytes(&exotic.to_le_bytes());
-        a.bytes(&[layout.exotic_none_tag]);
+        a.mem(&[0x4d, 0x8d], 0x9a, rcv); // r11 = Object
         if let (
             true,
             PropRecv::StackMethod {
@@ -764,6 +866,8 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
             },
         ) = (receiver, recv)
         {
+            a.mem(&[0x41, 0x80], 0xbb, exotic);
+            a.bytes(&[layout.exotic_none_tag]);
             let accepted = a.label();
             a.jcc(0x84, accepted);
             if array {
@@ -784,13 +888,12 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
             }
             a.jmp(miss);
             a.bind(accepted);
+            a.mem(&[0x41, 0x80], 0xbb, plain);
+            a.bytes(&[0]);
+            a.jcc(0x84, miss);
         } else {
-            a.jcc(0x85, miss);
+            a.ordinary(3, plain, exotic, layout.exotic_none_tag, miss);
         }
-        a.bytes(&[0x41, 0x80, 0xbb]);
-        a.bytes(&plain.to_le_bytes());
-        a.bytes(&[0]);
-        a.jcc(0x84, miss);
         a.bytes(&[0x41, 0x8b, 0x80]); // eax=cache shape
         a.bytes(&cache_shape.to_le_bytes());
         a.bytes(&[0x41, 0x39, 0x83]); // cmp [r11+shape],eax
@@ -811,8 +914,18 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     follow_proto(a);
     a.bytes(&[0x41, 0x83, 0xf9, 1]);
     a.jcc(0x84, single_hop);
-    guard_object(a, IC_OFF_MID_SHAPE, false);
-    follow_proto(a);
+    for (bit, offset) in [(1, IC_OFF_MID_SHAPE), (2, IC_OFF_MID2_SHAPE)] {
+        a.bytes(&[0x41, 0xf6, 0x80]);
+        a.bytes(&IC_OFF_MID_OK.to_le_bytes());
+        a.bytes(&[bit]);
+        a.jcc(0x84, miss);
+        guard_object(a, offset, false);
+        follow_proto(a);
+        if bit == 1 {
+            a.bytes(&[0x41, 0x83, 0xf9, 2]);
+            a.jcc(0x84, single_hop);
+        }
+    }
     a.bind(single_hop);
     guard_object(a, IC_OFF_HOLDER_SHAPE, false);
     a.bind(holder);
@@ -823,8 +936,7 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x4d, 0x39, 0x8b]); // cmp [r11+entries_len],r9
     a.bytes(&entries_len.to_le_bytes());
     a.jcc(0x86, miss);
-    a.bytes(&[0x49, 0x8b, 0x83]); // rax=entries
-    a.bytes(&entries.to_le_bytes());
+    a.entries(layout, entries, 3, 0);
     a.bytes(&[0x4d, 0x69, 0xc9]); // imul r9,r9,entry_size
     a.bytes(&entry_size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]); // rax+=r9
@@ -944,8 +1056,8 @@ fn emit_set_elem_local_number(
     let offsets = [
         layout.dense_elems + layout.vec_ptr_off,
         layout.dense_elems + layout.vec_len_off,
-        layout.obj_props + layout.props_entries + layout.vec_ptr_off,
-        layout.obj_props + layout.props_entries + layout.vec_len_off,
+        layout.obj_props + layout.props_entries + 8,
+        layout.obj_props + layout.props_entries,
         layout.entry_size,
         layout.entry_value,
         layout.obj_props + layout.props_mirror_flags,
@@ -979,8 +1091,7 @@ fn emit_set_elem_local_number(
     a.jcc(0x83, slow);
     a.bytes(&[0x4d, 0x69, 0xc0]); // r8 *= entry stride
     a.bytes(&stride.to_le_bytes());
-    a.bytes(&[0x4d, 0x8b, 0x93]); // r10=entries.data
-    a.bytes(&entries.to_le_bytes());
+    a.entries(layout, entries, 3, 2);
     a.bytes(&[0x4d, 0x01, 0xc2]); // r10=entry
     // MIRROR_OK|NO_HOLES proves every covered property is writable numeric data.
     // No allocation, JS call or fallible guard occurs between this point and commit.
@@ -1098,6 +1209,12 @@ fn prepare(
         return None;
     }
     let max_stack = crate::jit_ir::Cfg::build(chunk).ok()?.jit_stack_capacity();
+    if let Ok(pattern) = std::env::var("LUMEN_JIT_DUMP") {
+        let names = chunk.jit_slot_names();
+        if names.iter().any(|s| s.contains(&pattern)) {
+            eprintln!("[jit-x64] {names:?} {ops:?}");
+        }
+    }
     let prop_probes = ops
         .iter()
         .any(|op| {
@@ -1119,7 +1236,7 @@ fn prepare(
 }
 
 struct Image {
-    array_guards: Vec<Box<array_loop::Guards>>,
+    array_guards: array_loop::Pins,
     numeric_offset: Option<usize>,
     code: Vec<u8>,
     pc_offsets: Vec<u32>,
@@ -1160,16 +1277,50 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    if crate::bytecode::literal_factory::candidate(ops) {
+        #[cfg(not(windows))]
+        a.bytes(&[0x4c, 0x89, 0xe7]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xec, 32, 0x4c, 0x89, 0xe1]);
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&(crate::bytecode::literal_factory::enter as *const () as usize).to_le_bytes());
+        a.bytes(&[0xff, 0xd0]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xc4, 32]);
+        a.bytes(&[0x85, 0xc0]);
+        a.jcc(0x85, ret_ok);
+    }
     if layout.valid {
         ssa::function(&mut a, chunk, &pcs, layout);
     }
+    // Keep helper calls off the hot fall-through path. The slow arm
+    // resumes at the same bytecode boundary as an inline successful op.
+    let mut cold = Vec::new();
+    let mut retries = Vec::new();
     let mut direct_stub = None;
     let mut element_stub = None;
     let mut array_guards = Vec::new();
+    let mut back_edges = vec![None; ops.len()];
+    for (pc, op) in ops.iter().enumerate() {
+        if let Op::Jump(head) = *op {
+            if (head as usize) < pc {
+                back_edges[head as usize] = Some(pc);
+            }
+        }
+    }
     let mut pc_offsets = Vec::with_capacity(ops.len());
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if let Some(jump) = back_edges[pc] {
+            array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+        }
+        if rc_ok
+            && matches!(op, Op::LoadThis | Op::LoadLocal(_))
+            && matches!(ops.get(pc + 1), Some(Op::GetMethod(..)))
+        {
+            getter::emit(&mut a, chunk, layout, &pcs, pc, &mut element_stub);
+        }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
             Op::LoadLocal(_) => {
@@ -1196,7 +1347,9 @@ fn emit_code(
         }
         match op {
             Op::MakeObject(..) => a.helper_spflag(super::H_MAKE_OBJECT, pc as u32, unwind),
-            Op::MakeArray(..) => a.helper_spflag(super::H_MAKE_ARRAY, pc as u32, unwind),
+            Op::MakeArray(..) | Op::MakeConstArray(_) => {
+                a.helper_spflag(super::H_MAKE_ARRAY, pc as u32, unwind)
+            }
             Op::MakeRegExp(..) => a.helper_spflag(super::H_MAKE_REGEXP, pc as u32, unwind),
             Op::Const(k) if chunk.constant(*k).is_some() => {
                 let (lo, hi) = chunk.constant(*k).unwrap();
@@ -1254,14 +1407,12 @@ fn emit_code(
                 a.bind(copy);
                 a.store_pair_r13(0);
                 a.add_sp(16);
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::ResetSlots(first, count) if *count <= 8 => {
-                // A second-stage inline reuses these locals. Only clear trivial
-                // values here; the helper drops any prior heap owners.
+                // Inline temporaries are dead. A partial clear is safe on a
+                // later miss because the helper sees Undefined in cleared slots.
                 let slow = a.label();
                 let done = a.label();
                 for n in 0..*count {
@@ -1269,14 +1420,27 @@ fn emit_code(
                     a.bytes(&[0x41, 0x80, 0xbf]);
                     a.bytes(&off.to_le_bytes());
                     a.bytes(&[5]);
-                    a.jcc(0x83, slow);
+                    if rc_ok {
+                        let clear = a.label();
+                        a.jcc(0x82, clear);
+                        a.jcc(0x84, slow); // BigInt
+                        a.bytes(&[0x49, 0x8b, 0x97]);
+                        a.bytes(&(off + 8).to_le_bytes());
+                        a.bytes(&[0x48, 0x83, 0xba]);
+                        a.bytes(&rc_strong.to_le_bytes());
+                        a.bytes(&[1]);
+                        a.jcc(0x86, slow);
+                        a.bytes(&[0x48, 0xff, 0x8a]);
+                        a.bytes(&rc_strong.to_le_bytes());
+                        a.bind(clear);
+                    } else {
+                        a.jcc(0x83, slow);
+                    }
                     a.bytes(&[0x41, 0xc6, 0x87]);
                     a.bytes(&off.to_le_bytes());
                     a.bytes(&[0]);
                 }
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::LoadLocal(slot) => {
@@ -1284,6 +1448,7 @@ fn emit_code(
                 let done = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
+                predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, slow);
                 a.load_byte_r15(off);
                 a.bytes(&[0x83, 0xf8, 0x01]); // Empty is a TDZ throw
                 a.jcc(0x84, slow);
@@ -1305,9 +1470,7 @@ fn emit_code(
                 a.store_pair_r13(0);
                 a.add_sp(16);
                 let exit = a.label();
-                a.jmp(exit);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
             Op::StoreLocal(slot) => {
@@ -1331,9 +1494,7 @@ fn emit_code(
                 a.load_pair_r13(-16); // move, including refcounted values
                 a.store_pair_r15(off);
                 a.add_sp(-16);
-                a.jmp(exit);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
             Op::Pop => {
@@ -1354,9 +1515,7 @@ fn emit_code(
                 }
                 a.bind(commit);
                 a.add_sp(-16);
-                a.jmp(exit);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
             Op::Dup => {
@@ -1380,9 +1539,7 @@ fn emit_code(
                 a.load_pair_r13(-16);
                 a.store_pair_r13(0);
                 a.add_sp(16);
-                a.jmp(exit);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -1405,17 +1562,12 @@ fn emit_code(
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
                 a.bytes(&(-24i32).to_le_bytes()); // keep lhs Number tag
                 a.add_sp(-16);
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(
-                    if matches!(op, Op::Add) {
-                        H_ADD_STRINGS
-                    } else {
-                        H_EXEC
-                    },
-                    pc as u32,
-                    unwind,
-                );
+                let helper = if matches!(op, Op::Add) {
+                    H_ADD_STRINGS
+                } else {
+                    H_EXEC
+                };
+                cold.push((slow, done, helper, pc as u32));
                 a.bind(done);
             }
             Op::Neg | Op::Plus => {
@@ -1429,9 +1581,7 @@ fn emit_code(
                     a.bytes(&[0x49, 0x31, 0x85]); // xor payload sign bit
                     a.bytes(&(-8i32).to_le_bytes());
                 }
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::UpdateLocal(slot, kind) => {
@@ -1465,9 +1615,7 @@ fn emit_code(
                     a.store_pair_r13(0);
                     a.add_sp(16);
                 }
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq if rc_ok => {
@@ -1502,7 +1650,7 @@ fn emit_code(
                 a.bytes(&[0x41, 0x80, 0x75, 0xf1, 1]); // invert Boolean payload
                 a.jmp(done);
                 a.bind(slow);
-                a.truthy(true);
+                a.truthy(true, layout);
                 a.bytes(&[0x83, 0xf2, 1, 0xc1, 0xe2, 8, 0x8d, 0x42, 3, 0x31, 0xd2]);
                 a.store_pair_r13(0);
                 a.add_sp(16);
@@ -1543,9 +1691,7 @@ fn emit_code(
                     _ => (0x93, false),
                 };
                 a.numeric_compare(setcc, reject_unordered);
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
@@ -1558,9 +1704,7 @@ fn emit_code(
                 a.bytes(&[0x83, 0xf8, 0x04]);
                 a.jcc(0x85, slow);
                 a.numeric_bitop(op, slow);
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::BitNot => {
@@ -1572,34 +1716,29 @@ fn emit_code(
                 a.bytes(&[0xf7, 0xd0, 0xf2, 0x0f, 0x2a, 0xc0]); // not eax; cvtsi2sd xmm0,eax
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
                 a.bytes(&(-8i32).to_le_bytes());
-                a.jmp(done);
-                a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
             Op::Jump(target) => {
-                if array_loop::emit(
+                if !numeric_loop::emit(
                     &mut a,
                     chunk,
                     layout,
                     &pcs,
                     *target as usize,
                     pc,
-                    &mut array_guards,
+                    prop_probes.map(|p| p[5]),
                 ) {
-                    continue;
-                }
-                if !numeric_loop::emit(&mut a, chunk, layout, &pcs, *target as usize, pc) {
                     a.jmp(pcs[*target as usize]);
                 }
             }
             Op::JumpIfFalse(target) => {
-                a.truthy(true);
+                a.truthy(true, layout);
                 a.bytes(&[0x48, 0x85, 0xd2]);
                 a.jcc(0x84, pcs[*target as usize]);
             }
             Op::JumpIfFalsePeek(target) | Op::JumpIfTruePeek(target) => {
-                a.truthy(false);
+                a.truthy(false, layout);
                 a.bytes(&[0x48, 0x85, 0xd2]);
                 a.jcc(
                     if matches!(op, Op::JumpIfFalsePeek(_)) {
@@ -1780,21 +1919,50 @@ fn emit_code(
                 };
                 let slow = a.label();
                 let done = a.label();
-                let emitted = site
-                    .preferred
-                    .is_some_and(|st| emit_prop_value(&mut a, layout, st, recv, slow))
-                    || emit_live_prop_value(&mut a, prop_probes, site.cache, recv, slow);
-                if emitted {
-                    a.jmp(done);
+                if site.length {
+                    fast_paths::array_length(&mut a, layout, Some(recv), done);
                 }
-                a.bind(slow);
-                a.helper_spflag(H_GET_PROP, pc as u32, unwind);
+                // A site can become polymorphic after compilation. Consult its
+                // live ways on a snapshot miss before falling back to Rust.
+                if let Some(st) = site.preferred {
+                    let retry = a.label();
+                    if emit_prop_word(&mut a, layout, st, Some(recv), retry) {
+                        let numeric = !matches!(op, Op::GetMethod(..))
+                            && field_math::emit(
+                                &mut a,
+                                chunk,
+                                layout,
+                                &pcs,
+                                pc,
+                                prop_probes.map(|p| p[5]),
+                                retry,
+                            );
+                        if !numeric
+                            && !predicates::consume_field(&mut a, chunk, layout, &pcs, pc, retry)
+                        {
+                            clone_packed(&mut a, rc_strong, retry);
+                        }
+                        retries.push((retry, site.cache, recv, slow, done));
+                        cold.push((slow, done, H_GET_PROP, pc as u32));
+                        a.bind(done);
+                        continue;
+                    }
+                }
+                if emit_live_prop_value(&mut a, prop_probes, site.cache, recv, slow) {
+                    cold.push((slow, done, H_GET_PROP, pc as u32));
+                } else {
+                    a.bind(slow);
+                    a.helper_spflag(H_GET_PROP, pc as u32, unwind);
+                }
                 a.bind(done);
             }
             Op::GetProp(..) => {
                 let slow = a.label();
                 let done = a.label();
                 if let Some(probes) = prop_probes {
+                    if chunk.site(pc).length {
+                        fast_paths::array_length(&mut a, layout, None, done);
+                    }
                     a.cmp_byte_r13(-16, 8);
                     a.jcc(0x85, slow);
                     a.bytes(&[0x4d, 0x8b, 0x55, 0xf8]); // r10 = receiver
@@ -1822,22 +1990,23 @@ fn emit_code(
                 a.helper_spflag(H_GET_PROP, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..) => {
-                let recv = if let Op::SetPropLocalDrop(slot, ..) = op {
-                    PropRecv::Slot(*slot)
-                } else {
-                    PropRecv::This
+            Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..) | Op::SetPropDrop(..) => {
+                let recv = match op {
+                    Op::SetPropLocalDrop(slot, ..) => PropRecv::Slot(*slot),
+                    Op::SetPropDrop(..) => PropRecv::StackStore,
+                    _ => PropRecv::This,
                 };
                 let slow = a.label();
                 let done = a.label();
                 if fast_paths::store(&mut a, layout, recv, chunk.site(pc).cache, slow) {
-                    a.jmp(done);
+                    cold.push((slow, done, H_SET_PROP, pc as u32));
+                } else {
+                    a.bind(slow);
+                    a.helper_spflag(H_SET_PROP, pc as u32, unwind);
                 }
-                a.bind(slow);
-                a.helper_spflag(H_SET_PROP, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetProp(..) | Op::SetPropDrop(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
+            Op::SetProp(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
             _ => a.helper_spflag(H_EXEC, pc as u32, unwind),
         }
     }
@@ -1865,17 +2034,31 @@ fn emit_code(
     a.bind(ret_throw);
     epilogue(&mut a, false);
 
+    for (retry, cache, recv, slow, done) in retries {
+        a.bind(retry);
+        if emit_live_prop_value(&mut a, prop_probes, cache, recv, slow) {
+            a.jmp(done);
+        } else {
+            a.jmp(slow);
+        }
+    }
+    for (slow, resume, helper, pc) in cold {
+        a.bind(slow);
+        a.helper_spflag(helper, pc, unwind);
+        a.jmp(resume);
+    }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
     }
     if let Some(stub) = direct_stub {
         direct::emit(&mut a, stub);
     }
-    let numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
+    let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
+    let code = a.finish(&mut pc_offsets, numeric_offset.as_mut_slice());
     Image {
         numeric_offset,
         array_guards,
-        code: a.finish(),
+        code,
         pc_offsets,
         needs_global: ops.iter().any(|o| {
             matches!(

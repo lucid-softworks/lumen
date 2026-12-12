@@ -196,32 +196,14 @@ impl Graph {
         Some(regs)
     }
 
-    fn emit(
+    fn emit_values(
         &self,
         a: &mut Asm,
-        pcs: &[usize],
-        result: Id,
-        exit: usize,
-        call: Option<(u16, bool, i32)>,
+        regs: &[Option<u8>],
         layout: &crate::value::JitLayout,
+        offsets: [i32; 11],
+        slow: usize,
     ) {
-        let Some(regs) = self.allocate(result) else {
-            return;
-        };
-        // A dead property read could still invoke a getter on a miss.
-        // Require a live guard for every such read, or decline the region.
-        if self
-            .nodes
-            .iter()
-            .enumerate()
-            .any(|(i, n)| matches!(n, Node::Field(..)) && regs[i].is_none())
-        {
-            return;
-        }
-        let Some(offsets) = super::prop_probe_offsets(layout) else {
-            return;
-        };
-        let slow = a.label();
         // Even dead arithmetic must guard inputs. Coercion may run arbitrary JS.
         for (id, &node) in self.nodes.iter().enumerate() {
             match node {
@@ -275,6 +257,35 @@ impl Graph {
                 }
             }
         }
+    }
+
+    fn emit(
+        &self,
+        a: &mut Asm,
+        pcs: &[usize],
+        result: Id,
+        exit: usize,
+        call: Option<(u16, bool, i32)>,
+        layout: &crate::value::JitLayout,
+    ) {
+        let Some(regs) = self.allocate(result) else {
+            return;
+        };
+        // A dead property read could still invoke a getter on a miss.
+        // Require a live guard for every such read, or decline the region.
+        if self
+            .nodes
+            .iter()
+            .enumerate()
+            .any(|(i, n)| matches!(n, Node::Field(..)) && regs[i].is_none())
+        {
+            return;
+        }
+        let Some(offsets) = super::prop_probe_offsets(layout) else {
+            return;
+        };
+        let slow = a.label();
+        self.emit_values(a, &regs, layout, offsets, slow);
         // Only now are all data-property and numeric guards complete. Never
         // adjust a count until every owner can be released without destruction.
         let mut out = 0;
@@ -403,6 +414,175 @@ pub(super) fn inline(
             )
         {
             g.emit(a, pcs, result, exit, Some((argc, receiver, strong)), layout);
+        }
+    }
+}
+
+/// Pure numeric inline body whose arguments already occupy consecutive XMM
+/// registers or local slots. The loop checks the callee before entry.
+pub(super) struct LoopExpr {
+    graph: Graph,
+    regs: Vec<Option<u8>>,
+    result: Id,
+    pub argc: u8,
+    pub width: u8,
+    pub exit: usize,
+}
+
+impl LoopExpr {
+    pub fn parse(source: &Source<'_>, pc: usize, method: Option<(u16, u16)>) -> Option<Self> {
+        let ops = source.jit_ops();
+        let Op::InlineGuard(_, miss) = ops[pc] else {
+            return None;
+        };
+        let guard = source.site(pc).guard?;
+        if (guard.check_this && method.is_none())
+            || !(1..=6).contains(&guard.argc)
+            || (method.is_some() && guard.argc != 1)
+        {
+            return None;
+        }
+        let argc = guard.argc as usize;
+        let mut graph = Graph::default();
+        // Stores pop the arguments in reverse. Intern in source order so
+        // register allocation agrees with the loop expression stack.
+        for i in 0..argc {
+            let Op::StoreLocal(s) = *ops.get(pc + argc - i)? else {
+                return None;
+            };
+            let id =
+                graph.intern(method.map_or(Node::Argument(i as i32), |(_, arg)| Node::Local(arg)));
+            graph.locals.push((s, Value::Number(id)));
+        }
+        let at = pc + argc + 1;
+        match (method, ops.get(at..at + 2)?) {
+            (None, [Op::Pop, Op::Pop]) => {}
+            (Some((receiver, _)), [Op::Pop, Op::StoreLocal(s)]) => {
+                let id = graph.intern(Node::Local(receiver));
+                graph.locals.push((*s, Value::Number(id)));
+            }
+            _ => return None,
+        }
+        let (result, exit) = graph.parse(source, at + 2, true)?;
+        if exit != miss as usize + 1
+            || !matches!(ops[exit-1], Op::CallWithThis(n, _) if n == guard.argc)
+            || (method.is_none() && !graph.receivers.is_empty())
+        {
+            return None;
+        }
+        let regs = graph.allocate(result)?;
+        if method.is_none() && (0..argc).any(|i| regs[i] != Some(i as u8)) {
+            return None;
+        }
+        // A method may use its receiver only for own data reads. Never
+        // discard an unguarded read, even if its value is dead.
+        if method.is_some()
+            && (graph.numbers.iter().any(|&id| id != 0)
+                || graph
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, n)| matches!(n, Node::Field(..)) && regs[i].is_none()))
+        {
+            return None;
+        }
+        let width = regs.iter().flatten().max()? + 1;
+        Some(Self {
+            graph,
+            regs,
+            result,
+            argc: argc as u8,
+            width,
+            exit,
+        })
+    }
+
+    pub fn invariant(&self) -> bool {
+        self.graph.numbers.is_empty()
+    }
+
+    pub fn fields(&self) -> usize {
+        self.graph
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, Node::Field(..)))
+            .count()
+    }
+
+    /// If all inputs are invariant, guard and compute the entire result once.
+    /// Otherwise hoist only the receiver fields above the expression stack.
+    pub fn prepare_method(
+        &self,
+        a: &mut Asm,
+        layout: &crate::value::JitLayout,
+        offsets: [i32; 11],
+        miss: usize,
+        home: u8,
+    ) {
+        if self.invariant() {
+            self.graph.emit_values(a, &self.regs, layout, offsets, miss);
+            a.bytes(&[
+                0x66,
+                0x0f,
+                0x28,
+                0xc0 | home << 3 | self.regs[self.result].unwrap(),
+            ]);
+        } else {
+            let mut dst = home;
+            for node in &self.graph.nodes {
+                if let Node::Field(Some(id), _, cache) = *node {
+                    let Node::Local(slot) = self.graph.nodes[id] else {
+                        unreachable!()
+                    };
+                    a.load_byte_r15(16 * i32::from(slot));
+                    a.bytes(&[0x83, 0xf8, 8]);
+                    a.jcc(0x85, miss);
+                    a.bytes(&[0x4d, 0x8b, 0x9f]);
+                    a.bytes(&(16 * i32::from(slot) + 8).to_le_bytes());
+                    super::numeric_call::field(a, layout, offsets, cache, None, dst, miss);
+                    dst -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn emit(&self, a: &mut Asm, base: u8, method: Option<(u8, u8)>) {
+        if let Some((home, _)) = method {
+            if self.invariant() {
+                a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | base << 3 | home]);
+                return;
+            }
+        }
+        let mut field = 0;
+        let reg = |id: Id| base + self.regs[id].unwrap();
+        for (id, &node) in self.graph.nodes.iter().enumerate() {
+            if self.regs[id].is_none() {
+                continue;
+            }
+            let dst = reg(id);
+            match node {
+                Node::Argument(_) => {}
+                Node::Local(_) => a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3 | method.unwrap().1]),
+                Node::Field(..) => {
+                    a.bytes(&[
+                        0x66,
+                        0x0f,
+                        0x28,
+                        0xc0 | dst << 3 | (method.unwrap().0 - field),
+                    ]);
+                    field += 1;
+                }
+                Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
+                Node::Binary(op, l, r) => {
+                    if dst != reg(l) {
+                        a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3 | reg(l)]);
+                    }
+                    a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | reg(r)]);
+                }
+            }
+        }
+        if reg(self.result) != base {
+            a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | base << 3 | reg(self.result)]);
         }
     }
 }

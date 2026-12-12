@@ -9,6 +9,13 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(proto) = &object.proto {
         edge(proto);
     }
+    // Unobserved literal templates contain no JS edges other than
+    // their realm prototypes. Do not allocate children during tracing.
+    #[cfg(target_arch = "x86_64")]
+    if object.props.visit_pending(&mut edge) {
+        debug_assert!(matches!(object.call, Callable::None));
+        return;
+    }
     for property in object.props.values() {
         property.visit_edges(&mut edge);
     }

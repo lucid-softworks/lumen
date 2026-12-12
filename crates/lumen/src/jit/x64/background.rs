@@ -25,12 +25,18 @@ pub(super) struct Site {
     pub array: bool,
     pub string: bool,
     pub length: bool,
+    pub typeof_tag: Option<u8>,
 }
 
 impl Site {
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
+            Op::Typeof => {
+                if let Some(Op::Const(k)) = chunk.jit_ops().get(pc + 1) {
+                    site.typeof_tag = chunk.jit_typeof_tag(*k);
+                }
+            }
             Op::InstanceOf(c) | Op::UpdateProp(_, c, _) => site.cache = chunk.jit_cache_ptr(c),
             Op::Const(k) if chunk.jit_const_is_str(k) => {
                 site.cache = chunk.jit_const_ptr(k) as usize
@@ -47,7 +53,9 @@ impl Site {
             | Op::GetPropLocal(_, _, c) => {
                 site.cache = chunk.jit_cache_ptr(c);
                 site.preferred = chunk.jit_cache_preferred(c);
-                if let Op::GetPropLocal(_, n, _) = chunk.jit_ops()[pc] {
+                if let Op::GetPropLocal(_, n, _) | Op::GetProp(n, _) | Op::GetPropThis(n, _) =
+                    chunk.jit_ops()[pc]
+                {
                     site.length = chunk.jit_name(n) == "length";
                 }
                 if let Op::GetMethod(n, _) = chunk.jit_ops()[pc] {
@@ -56,7 +64,7 @@ impl Site {
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
-            Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) => {
+            Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) | Op::SetPropDrop(n, c) => {
                 // Indexed keys must also maintain the numeric element mirror.
                 if !chunk
                     .jit_name(n)
@@ -65,6 +73,7 @@ impl Site {
                     .is_some_and(u8::is_ascii_digit)
                 {
                     site.cache = chunk.jit_cache_ptr(c);
+                    site.preferred = chunk.jit_cache_preferred(c).filter(|s| s.depth == 0);
                 }
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {

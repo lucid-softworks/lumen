@@ -75,9 +75,7 @@ impl Interp {
         // splicing its own hot monomorphic callees (see `bytecode::plan_inlines`).
         {
             let chunk_ref = unsafe { &**ic.chunk };
-            let runs = chunk_ref.jit_runs.get().wrapping_add(1);
-            chunk_ref.jit_runs.set(runs);
-            if runs == crate::bytecode::inline_recompile_at() {
+            if chunk_ref.should_inline(crate::bytecode::inline_recompile_at()) {
                 self.try_inline_recompile(ic.func, chunk_ref, ic.env);
             }
         }

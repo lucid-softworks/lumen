@@ -116,8 +116,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     a.jcc(0x83, miss);
     a.bytes(&[0x48, 0x69, 0xc0]);
     a.bytes(&size.to_le_bytes());
-    a.bytes(&[0x49, 0x03, 0x83]);
-    a.bytes(&entries.to_le_bytes());
+    a.add_entries(layout, entries);
     a.bytes(&[0x48, 0x05]);
     a.bytes(&(value - layout.property_value as i32).to_le_bytes());
     a.bind(load);

@@ -99,8 +99,7 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, write: bool) {
     a.bytes(&[0x4d, 0x39, 0x8b]);
     a.bytes(&len.to_le_bytes());
     a.jcc(0x86, slow);
-    a.bytes(&[0x49, 0x8b, 0x83]);
-    a.bytes(&entries.to_le_bytes());
+    a.entries(layout, entries, 3, 0);
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]);

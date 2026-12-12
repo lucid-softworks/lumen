@@ -4471,7 +4471,7 @@ impl Interp {
                 }
                 let internal = b.gc_internal.get() as usize;
                 let strong = Rc::strong_count(o);
-                let keys: Vec<&str> = b.props.iter().take(4).map(|(k, _)| &**k).collect();
+                let keys = b.props.diagnostic_keys();
                 eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
                 shown += 1;
                 if shown >= 60 {
@@ -5755,17 +5755,7 @@ impl Interp {
         if epoch == u32::MAX || self.depth > MAX_EVAL_DEPTH - 2 {
             return None;
         }
-        let (name, init_cache, apply_cache) = chunk.jit_arguments_apply_forwarder()?;
-        let Value::Obj(init) = self.ic_shape_probe(Rc::as_ptr(this), name, init_cache.get())?
-        else {
-            return None;
-        };
-        let Value::Obj(apply) =
-            self.ic_shape_probe(Rc::as_ptr(&init), "apply", apply_cache.get())?
-        else {
-            return None;
-        };
-        let runtime = chunk.jit_forwarder_runtime(&init, Rc::as_ptr(&apply) as usize)?;
+        let runtime = chunk.probe_forwarder(this.borrow().proto.as_ref()?)?;
         let plan = runtime.jit_initializer_plan()?;
         let shapes = plan.cached_shapes(epoch, proto_ptr, 0)?;
         unsafe {
@@ -5855,8 +5845,7 @@ impl Interp {
                         true
                     };
                     if same_realm {
-                        let runtime = user
-                            .func
+                        user.func
                             .code2
                             .get()
                             .or_else(|| user.func.code.get())
@@ -5866,15 +5855,7 @@ impl Interp {
                                     && initializer_chunk.jit_no_activation()
                                     && initializer_chunk.jit_initializer_plan().is_some()
                             })
-                            .cloned();
-                        if let Some(runtime) = &runtime {
-                            chunk.cache_jit_forwarder_runtime(
-                                initializer_obj,
-                                apply_obj,
-                                runtime.clone(),
-                            );
-                        }
-                        runtime
+                            .cloned()
                     } else {
                         None
                     }
@@ -5929,7 +5910,7 @@ impl Interp {
             }
         };
 
-        if let (Some(initializer_chunk), Some((_epoch, _proto_ptr, shapes))) =
+        if let (Some(initializer_chunk), Some((_epoch, proto_ptr, shapes))) =
             (initializer_plan.as_ref(), plan_shapes)
         {
             // Account for both elided calls in the recursion limit. The plan contains no calls,
@@ -5945,6 +5926,12 @@ impl Interp {
             let plan = initializer_chunk
                 .jit_initializer_plan()
                 .expect("initializer plan checked above");
+            chunk.cache_jit_forwarder_runtime(
+                proto_ptr,
+                initializer_obj,
+                apply_obj,
+                initializer_chunk.clone(),
+            );
             chunk.note_forwarded_capacity(plan.len());
             unsafe {
                 self.initialize_fields(

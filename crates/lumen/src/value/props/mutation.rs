@@ -77,6 +77,7 @@ impl Props {
         debug_assert!(self.entries.len() < INDEX_THRESHOLD);
         debug_assert!(canonical_index(&key).is_none());
         debug_assert!(self.elems.0.is_none());
+        #[cfg(not(target_arch="x86_64"))]
         self.reserve_entry();
         self.entries.push((key, prop));
     }
@@ -154,9 +155,10 @@ impl Props {
             Some(n) => (n as usize) < from,
             None => true,
         };
-        let packed_remove = self.elems.packed_ref().is_some_and(|p| {
-            p.len() > from && p[from..].iter().any(|p| !matches!(p.value(), Value::Empty))
-        });
+        let packed_remove = self
+            .elems
+            .packed_ref()
+            .is_some_and(|p| p.len() > from && p[from..].iter().any(|p| !p.is_hole()));
         if !packed_remove && self.entries.iter().all(|(k, _)| keep(k)) {
             return;
         }
@@ -183,10 +185,7 @@ impl Props {
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
         if let (Some(n), Some(packed)) = (canonical_index(key), self.elems.packed_ref()) {
-            if packed
-                .get(n as usize)
-                .is_some_and(|p| !matches!(p.value(), Value::Empty))
-            {
+            if packed.get(n as usize).is_some_and(|p| !p.is_hole()) {
                 self.note_structural();
                 self.elems.packed_mut().unwrap()[n as usize] = Property::plain(Value::Empty);
                 return true;

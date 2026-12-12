@@ -96,7 +96,7 @@ impl Props {
             let Some(p) = packed.get_mut(n as usize) else {
                 return Err(v);
             };
-            if matches!(p.value(), Value::Empty) || p.accessor() || !p.writable() {
+            if p.is_hole() || p.accessor() || !p.writable() {
                 return Err(v);
             }
             p.set_value(v);

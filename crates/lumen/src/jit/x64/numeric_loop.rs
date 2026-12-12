@@ -1,31 +1,123 @@
 //! Enter on a backward Jump, after the ordinary templates ran the first iteration.
 //! XMM0..5 are volatile on both x64 ABIs. Stack temporaries grow up from XMM0,
-//! local slots grow down from XMM5. No calls or observable effects are allowed.
+//! local slots grow down from XMM5 (XMM7 for SysV loops with external inputs).
+//! Guards run before any changes. No JS can run until all writes are committed.
+#[path = "numeric_loop/guards.rs"]
+mod guards;
 #[path = "numeric_loop/integer.rs"]
 mod integer;
 use super::{Asm, Op, Source, UpdKind};
 
-const REGS: u8 = 6;
+struct Input {
+    pc: usize,
+    receiver: Option<u16>,
+    end: usize,
+}
+
+enum Body {
+    Inline(super::ssa::LoopExpr),
+    Method(super::ssa::LoopExpr, u16),
+    Sqrt,
+}
+
+struct Call {
+    load: usize,
+    guard: usize,
+    base: u8,
+    body: Body,
+    exit: usize,
+}
 
 struct Plan {
+    call: Option<Call>,
     slots: Vec<u16>,
-    fields: Vec<(usize, u16)>,
+    inputs: Vec<Input>,
+    write: bool,
+    regs: u8,
 }
 
 impl Plan {
     fn build(chunk: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
         let ops = chunk.jit_ops();
         let mut slots = Vec::new();
-        let mut fields = Vec::new();
+        let mut inputs: Vec<Input> = Vec::new();
+        let mut write = false;
         let mut depth = 0u8;
         let mut peak = 0;
         let mut tested = false;
+        let mut pending = None;
+        // Method receivers must stay rooted and unchanged. Reserve registers
+        // for either their numeric fields or the entire invariant result.
+        let mut homes = 0;
+        let mut objects = Vec::new();
+        let mut call = None;
+        let mut skip = 0;
         for pc in head..jump {
-            match ops[pc] {
-                Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _) => {
-                    if !slots.contains(&s) {
-                        slots.push(s);
+            if pc < skip {
+                continue;
+            }
+            if let Some((_, base)) = pending {
+                // A failed argument conversion resumes at the name load.
+                // No prior argument may have changed any state.
+                if depth < base
+                    || !matches!(
+                        ops[pc],
+                        Op::LoadLocal(_)
+                            | Op::Const(_)
+                            | Op::Add
+                            | Op::Sub
+                            | Op::Mul
+                            | Op::Div
+                            | Op::BitAnd
+                            | Op::BitOr
+                            | Op::BitXor
+                            | Op::Shl
+                            | Op::Shr
+                            | Op::UShr
+                            | Op::InlineGuard(..)
+                            | Op::CallWithThis(1, _)
+                    )
+                {
+                    return None;
+                }
+            }
+            if tested && pending.is_none() && call.is_none() {
+                if let [Op::LoadLocal(receiver), Op::GetMethod(..), Op::LoadLocal(arg), Op::InlineGuard(..), ..] =
+                    ops[pc..jump]
+                {
+                    let expr = super::ssa::LoopExpr::parse(chunk, pc + 3, Some((receiver, arg)))?;
+                    if receiver == arg || expr.exit > jump {
+                        return None;
                     }
+                    objects.push(receiver);
+                    if expr.invariant() {
+                        objects.push(arg);
+                        homes = 1;
+                    } else {
+                        if !slots.contains(&arg) {
+                            slots.push(arg);
+                        }
+                        homes = expr.fields();
+                        peak = peak.max(depth + expr.width);
+                    }
+                    skip = expr.exit;
+                    call = Some(Call {
+                        load: pc,
+                        guard: pc + 3,
+                        base: depth,
+                        exit: skip,
+                        body: Body::Method(expr, arg),
+                    });
+                    depth += 1;
+                    peak = peak.max(depth);
+                    continue;
+                }
+            }
+            match ops[pc] {
+                Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _)
+                    if !slots.contains(&s) =>
+                {
+                    slots.push(s);
                 }
                 _ => {}
             }
@@ -36,8 +128,97 @@ impl Plan {
                 }
                 Op::LoadLocal(_) => depth += 1,
                 Op::GetPropLocal(slot, ..) => {
-                    fields.push((pc, slot));
+                    inputs.push(Input {
+                        pc,
+                        receiver: Some(slot),
+                        end: pc,
+                    });
                     depth += 1;
+                }
+                Op::GetProp(..)
+                    if pc > head
+                        && matches!(ops[pc - 1], Op::GetPropLocal(..) | Op::GetProp(..)) =>
+                {
+                    inputs.last_mut()?.end = pc;
+                }
+                Op::LoadNameForCall(..) if tested && call.is_none() => {
+                    pending = Some((pc, depth));
+                }
+                Op::InlineGuard(..) => {
+                    let (load, base) = pending.take()?;
+                    if !matches!(ops[load], Op::LoadNameForCall(..)) {
+                        return None;
+                    }
+                    let expr = super::ssa::LoopExpr::parse(chunk, pc, None)?;
+                    if depth != base + expr.argc || expr.exit > jump {
+                        return None;
+                    }
+                    peak = peak.max(base + expr.width);
+                    depth = base + 1;
+                    skip = expr.exit;
+                    call = Some(Call {
+                        load,
+                        guard: pc,
+                        base,
+                        exit: expr.exit,
+                        body: Body::Inline(expr),
+                    });
+                }
+                Op::LoadName(..)
+                    if tested
+                        && call.is_none()
+                        && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) =>
+                {
+                    let (Source::Live(live), Op::GetMethod(key, _)) = (chunk, ops[pc + 1]) else {
+                        return None;
+                    };
+                    if live.jit_name(key) != "sqrt" {
+                        return None;
+                    }
+                    pending = Some((pc, depth));
+                    skip = pc + 2;
+                }
+                Op::CallWithThis(1, _) => {
+                    let (load, base) = pending.take()?;
+                    if !matches!(ops[load], Op::LoadName(..)) || depth != base + 1 {
+                        return None;
+                    }
+                    call = Some(Call {
+                        load,
+                        guard: pc,
+                        base,
+                        body: Body::Sqrt,
+                        exit: pc + 1,
+                    });
+                }
+                Op::LoadName(..) => {
+                    inputs.push(Input {
+                        pc,
+                        receiver: None,
+                        end: pc,
+                    });
+                    depth += 1;
+                }
+                Op::UpdateNameCached(_, _, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
+                    inputs.push(Input {
+                        pc,
+                        receiver: None,
+                        end: pc,
+                    });
+                    write = true;
+                    peak = peak.max(depth + 1);
+                }
+                Op::SetPropLocalDrop(s, key, _) if tested => {
+                    let input = inputs.first()?;
+                    if write
+                        || input.pc != input.end
+                        || chunk.site(pc).cache == 0
+                        || !matches!(ops[input.pc], Op::GetPropLocal(r, k, _) if s == r && k == key)
+                    {
+                        return None;
+                    }
+                    write = true;
+                    depth = depth.checked_sub(1)?;
                 }
                 Op::StoreLocal(_) if tested => depth = depth.checked_sub(1)?,
                 Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
@@ -73,19 +254,58 @@ impl Plan {
                 _ => return None,
             }
             peak = peak.max(depth);
-            if peak as usize + slots.len() + fields.len() > REGS as usize {
-                return None;
-            }
         }
-        (tested && depth == 0 && fields.iter().all(|(_, slot)| !slots.contains(slot)))
-            .then_some(Self { slots, fields })
+        // Only one externally visible location may be written. With no other
+        // heap inputs, aliasing cannot make a hoisted read stale.
+        let regs = if (inputs.is_empty() && call.is_none()) || cfg!(windows) {
+            6
+        } else {
+            8
+        };
+        if pending.is_some()
+            || (call.is_some() && !inputs.is_empty())
+            || !tested
+            || depth != 0
+            || (write && inputs.len() != 1)
+            || peak as usize + slots.len() + inputs.len() + homes > regs as usize
+            || objects.iter().any(|s| slots.contains(s))
+            || inputs
+                .iter()
+                .any(|i| i.receiver.is_some_and(|s| slots.contains(&s)))
+        {
+            return None;
+        }
+        Some(Self {
+            call,
+            slots,
+            inputs,
+            write,
+            regs,
+        })
+    }
+
+    fn input(&self, index: usize) -> u8 {
+        self.regs - 1 - (self.slots.len() + index) as u8
     }
 
     fn reg(&self, slot: u16) -> u8 {
-        REGS - 1 - self.slots.iter().position(|&s| s == slot).unwrap() as u8
+        self.regs - 1 - self.slots.iter().position(|&s| s == slot).unwrap() as u8
     }
 
     fn flush(&self, a: &mut Asm) {
+        if self.write {
+            // r8 holds the guarded address throughout the loop. Canonicalize
+            // NaNs before writing a potentially packed property.
+            let src = self.input(0);
+            let ordered = a.label();
+            a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]);
+            a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | src << 3 | src]);
+            a.jcc(0x8b, ordered);
+            a.bytes(&[0x48, 0xba]);
+            a.bytes(&crate::value::PACK_CANON_NAN.to_le_bytes());
+            a.bind(ordered);
+            a.bytes(&[0x49, 0x89, 0x10]);
+        }
         for &slot in &self.slots {
             a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x87 | self.reg(slot) << 3]);
             a.bytes(&(i32::from(slot) * 16 + 8).to_le_bytes());
@@ -106,6 +326,7 @@ pub(super) fn emit(
     pcs: &[usize],
     head: usize,
     jump: usize,
+    name_probe: Option<usize>,
 ) -> bool {
     if head >= jump || jump + 1 >= pcs.len() || jump - head > 64 {
         return false;
@@ -113,30 +334,8 @@ pub(super) fn emit(
     let Some(plan) = Plan::build(chunk, head, jump) else {
         return false;
     };
-    // No heap writes or calls occur in this plan. Validate each own data
-    // field once before entering the loop, while all locals are still intact.
-    if !plan.fields.is_empty() {
-        let Some(offsets) = super::prop_probe_offsets(layout) else {
-            return false;
-        };
-        for (index, &(pc, slot)) in plan.fields.iter().enumerate() {
-            let off = i32::from(slot) * 16;
-            a.load_byte_r15(off);
-            a.bytes(&[0x83, 0xf8, 8]);
-            a.jcc(0x85, pcs[head]);
-            a.bytes(&[0x4d, 0x8b, 0x9f]); // r11=object
-            a.bytes(&(off + 8).to_le_bytes());
-            let dst = REGS - 1 - (plan.slots.len() + index) as u8;
-            super::numeric_call::field(
-                a,
-                layout,
-                offsets,
-                chunk.site(pc).cache,
-                None,
-                dst,
-                pcs[head],
-            );
-        }
+    if !guards::emit(a, chunk, layout, &plan, pcs[head], name_probe) {
+        return false;
     }
     for &slot in &plan.slots {
         let off = i32::from(slot) * 16;
@@ -149,21 +348,44 @@ pub(super) fn emit(
     let start = a.label();
     let exit = a.label();
     let mut bailouts = Vec::new();
-    if plan.fields.is_empty() {
+    if plan.inputs.is_empty() && plan.call.is_none() {
         integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
     }
     a.bind(start);
     let mut depth = 0u8;
     for pc in head..jump {
+        if let Some(call) = &plan.call {
+            if matches!(call.body, Body::Method(..)) && (call.load..call.guard).contains(&pc) {
+                continue;
+            }
+            if pc == call.load || (matches!(call.body, Body::Sqrt) && pc == call.load + 1) {
+                continue;
+            }
+            if pc == call.guard {
+                match &call.body {
+                    Body::Inline(expr) => expr.emit(a, call.base, None),
+                    Body::Method(expr, arg) => {
+                        let src = if expr.invariant() { 0 } else { plan.reg(*arg) };
+                        expr.emit(a, call.base, Some((plan.input(0), src)));
+                    }
+                    Body::Sqrt => a.bytes(&[0xf2, 0x0f, 0x51, 0xc0 | call.base << 3 | call.base]),
+                }
+                depth = call.base + 1;
+            }
+            if (call.guard..call.exit).contains(&pc) {
+                continue;
+            }
+        }
         let op = chunk.jit_ops()[pc];
         match op {
             Op::Const(k) => {
                 constant(a, depth, chunk.jit_const_num(k).unwrap());
                 depth += 1;
             }
-            Op::GetPropLocal(..) => {
-                let index = plan.fields.iter().position(|&(p, _)| p == pc).unwrap();
-                let src = REGS - 1 - (plan.slots.len() + index) as u8;
+            Op::GetProp(..) => {} // folded into the root load
+            Op::GetPropLocal(..) | Op::LoadName(..) => {
+                let index = plan.inputs.iter().position(|i| i.pc == pc).unwrap();
+                let src = plan.input(index);
                 a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | depth << 3 | src]);
                 depth += 1;
             }
@@ -175,14 +397,22 @@ pub(super) fn emit(
                 depth -= 1;
                 a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | plan.reg(s) << 3 | depth]);
             }
-            Op::UpdateLocal(s, kind) => {
+            Op::SetPropLocalDrop(..) => {
+                depth -= 1;
+                a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | plan.input(0) << 3 | depth]);
+            }
+            Op::UpdateLocal(_, kind) | Op::UpdateNameCached(_, _, kind) => {
+                let dst = match op {
+                    Op::UpdateLocal(s, _) => plan.reg(s),
+                    _ => plan.input(0),
+                };
                 constant(a, depth, 1f64.to_bits());
                 let opcode = if matches!(kind, UpdKind::IncDiscard) {
                     0x58
                 } else {
                     0x5c
                 };
-                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | plan.reg(s) << 3 | depth]);
+                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | dst << 3 | depth]);
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
@@ -196,7 +426,15 @@ pub(super) fn emit(
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 let slow = a.label();
-                bailouts.push((slow, pc, depth));
+                if let Some(call) = plan
+                    .call
+                    .as_ref()
+                    .filter(|c| (c.load..c.guard).contains(&pc))
+                {
+                    bailouts.push((slow, call.load, call.base));
+                } else {
+                    bailouts.push((slow, pc, depth));
+                }
                 a.bytes(&[0x49, 0xba]);
                 a.bytes(&i64::MIN.to_le_bytes());
                 for rhs in 0..=1 {
