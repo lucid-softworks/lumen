@@ -2,7 +2,7 @@
 //! parsed once at build time and *decoded* (much cheaper than lex+parse) on every boot.
 //!
 //! Design points:
-//! - **Optimization, not source of truth.** [`decode`] can fail (version skew, truncation); the
+//! - **Optimization, not source of truth.** [`decode_owned`] can fail (version skew, truncation); the
 //!   caller falls back to re-parsing the original source, so a codec bug can never miscompile —
 //!   at worst it costs a parse. A `MAGIC`+`VERSION` header makes skew a clean decode error.
 //! - **Only parser output is encoded.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
@@ -28,7 +28,7 @@ use crate::token::{keyword_ref, punctuation_ref};
 mod validate;
 
 struct DecodedSource {
-    bytes: Rc<[u8]>,
+    bytes: Rc<Vec<u8>>,
     body_end: usize,
     roots: Vec<SharedSource>,
     body_ends: RefCell<crate::fasthash::FastMap<usize, usize>>,
@@ -169,7 +169,15 @@ impl<'a> Reader<'a> {
         self.pos += 1;
         Ok(b)
     }
+    #[inline]
     fn uv(&mut self) -> R<u64> {
+        if let Some(&byte @ 0..=127) = self.buf.get(self.pos) {
+            self.pos += 1;
+            return Ok(byte as u64);
+        }
+        self.long_varint()
+    }
+    fn long_varint(&mut self) -> R<u64> {
         let mut result = 0u64;
         let mut shift = 0;
         loop {
@@ -203,8 +211,9 @@ impl<'a> Reader<'a> {
             _ => Err("snapshot: bad boolean".into()),
         }
     }
-    fn str_slice(&mut self) -> R<&'a str> {
-        let len = self.count()?;
+    #[inline]
+    fn string_bytes(&mut self) -> R<&'a [u8]> {
+        let len = usize::try_from(self.uv()?).map_err(|_| "snapshot: length overflow")?;
         let end = self
             .pos
             .checked_add(len)
@@ -214,7 +223,11 @@ impl<'a> Reader<'a> {
             .get(self.pos..end)
             .ok_or("snapshot: truncated str")?;
         self.pos = end;
-        std::str::from_utf8(bytes).map_err(|_| "snapshot: bad utf8".into())
+        Ok(bytes)
+    }
+    #[inline]
+    fn str_slice(&mut self) -> R<&'a str> {
+        std::str::from_utf8(self.string_bytes()?).map_err(|_| "snapshot: bad utf8".into())
     }
     fn str(&mut self) -> R<String> {
         Ok(self.str_slice()?.to_owned())
@@ -273,7 +286,10 @@ fn encode_with_limit(body: &[Stmt], limit: Option<usize>) -> Option<Vec<u8>> {
 
 /// Load every root before decoding any AST node. Deferred bodies then see an immutable table
 /// regardless of when they are materialized; the AST reader cannot run into the table bytes.
-fn decode_header(bytes: &[u8], backing: Option<&Rc<[u8]>>) -> R<(usize, usize, Vec<SharedSource>)> {
+fn decode_header(
+    bytes: &[u8],
+    backing: Option<&Rc<Vec<u8>>>,
+) -> R<(usize, usize, Vec<SharedSource>)> {
     let mut r = Reader {
         buf: bytes,
         pos: 0,
@@ -320,8 +336,14 @@ fn decode_header(bytes: &[u8], backing: Option<&Rc<[u8]>>) -> R<(usize, usize, V
 
 /// Decode a snapshot blob back into a script body. `Err` (skew/truncation/corruption) tells the
 /// caller to fall back to parsing the original source.
+#[cfg(test)]
 pub fn decode(bytes: &[u8]) -> R<Vec<Stmt>> {
-    let bytes: Rc<[u8]> = Rc::from(bytes);
+    decode_owned(bytes.to_vec())
+}
+
+/// Keep the cache reader's allocation alive for deferred bodies and source views.
+pub(crate) fn decode_owned(bytes: Vec<u8>) -> R<Vec<Stmt>> {
+    let bytes = Rc::new(bytes);
     let (body_start, body_end, roots) = decode_header(&bytes, Some(&bytes))?;
     let source = Rc::new(DecodedSource {
         bytes,
@@ -339,7 +361,7 @@ pub fn decode(bytes: &[u8]) -> R<Vec<Stmt>> {
 }
 
 /// Boot snapshots execute immediately; decode directly without an encoded backing copy or
-/// a separate validation pass. Disk-cache loads use `decode` to defer unused dependency bodies.
+/// a separate validation pass. Disk-cache loads use `decode_owned` to defer unused dependency bodies.
 pub(crate) fn decode_eager(bytes: &[u8]) -> R<Vec<Stmt>> {
     let (body_start, body_end, roots) = decode_header(bytes, None)?;
     decode_reader(Reader {

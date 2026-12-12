@@ -52,7 +52,18 @@ jobs:
           max-size: '2GiB'
           pr-comment: false
       - run: cargo build --release -p lumen --bin lumen
-      - if: runner.os != 'Windows'
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build portable profile-optimized runtime
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup component add llvm-tools-preview
+          bash scripts/build-profiled-cli.sh --portable
+          cp target/profiled-cli/lumen-cli target/release/lumen-cli
+      - if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-gnu'
         run: cargo build --release -p lumen-cli --bin lumen-cli
       - run: cp target/release/lumen${{ matrix.ext }} lumen-${{ matrix.target }}${{ matrix.ext }}
       - if: runner.os != 'Windows'

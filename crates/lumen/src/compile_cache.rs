@@ -68,34 +68,41 @@ impl CompileCache {
         Ok(body)
     }
     fn read(&self, path: &Path, source: &str, module: bool) -> Option<Vec<Stmt>> {
-        let file = std::fs::File::open(path).ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || !private(&metadata) || metadata.len() > MAX_ENTRY as u64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_ENTRY as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > MAX_ENTRY || bytes.get(..8)? != MAGIC || *bytes.get(8)? != u8::from(module)
-        {
+        let mut header = [0; 25];
+        file.read_exact(&mut header).ok()?;
+        if &header[..8] != MAGIC || header[8] != u8::from(module) {
             return None;
         }
-        let source_len = u64::from_le_bytes(bytes.get(9..17)?.try_into().ok()?);
+        let source_len = u64::from_le_bytes(header[9..17].try_into().ok()?);
         if source_len != source.len() as u64 {
             return None;
         }
-        let checksum = u64::from_le_bytes(bytes.get(17..25)?.try_into().ok()?);
-        let source_end = 25usize.checked_add(source.len())?;
-        // Comparing the full source makes filename-hash collisions a cache miss.
-        if bytes.get(25..source_end)? != source.as_bytes() {
+        let checksum = u64::from_le_bytes(header[17..].try_into().ok()?);
+        let payload_len = (metadata.len() as usize)
+            .checked_sub(header.len())?
+            .checked_sub(source.len())?;
+        // Compare the full source, but keep only the snapshot in memory after loading.
+        let mut scratch = [0; 16384];
+        for chunk in source.as_bytes().chunks(scratch.len()) {
+            let buf = &mut scratch[..chunk.len()];
+            file.read_exact(buf).ok()?;
+            if buf != chunk {
+                return None;
+            }
+        }
+        let mut payload = Vec::with_capacity(payload_len);
+        file.take(payload_len as u64 + 1)
+            .read_to_end(&mut payload)
+            .ok()?;
+        if payload.len() != payload_len || hash(&payload[..]) != checksum {
             return None;
         }
-        let payload = bytes.get(source_end..)?;
-        if hash(payload) != checksum {
-            return None;
-        }
-        crate::snapshot::decode(payload).ok()
+        crate::snapshot::decode_owned(payload).ok()
     }
     fn write(&self, path: &Path, source: &str, module: bool, body: &[Stmt]) {
         if source.len() > MAX_ENTRY / 4 {
@@ -216,6 +223,29 @@ mod tests {
         assert!(cache
             .read(&cache.path(source, false), "different source", false)
             .is_none());
+    }
+
+    #[test]
+    fn cache_checks_source_across_buffer_boundaries() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        // The UTF-8 character straddles the first comparison buffer.
+        let source = format!(
+            "/*{}λ{}*/ function f() {{ return 'λ'; }} f()",
+            "a".repeat(16381),
+            "b".repeat(17000)
+        );
+        let path = cache.path(&source, false);
+        assert!(cache.parse(&source, false).is_ok());
+        let body = cache.read(&path, &source, false).unwrap();
+        let changed = source.replace("*/", " */").replacen('b', "", 1);
+        assert_eq!(source.len(), changed.len());
+        assert!(cache.read(&path, &changed, false).is_none());
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+        let mut engine = crate::Engine::new();
+        let result = engine.interp.run_program(&body).ok().unwrap();
+        assert!(matches!(result, crate::value::Value::Str(s) if &*s == "λ"));
     }
 
     #[test]

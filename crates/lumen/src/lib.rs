@@ -139,7 +139,9 @@ pub enum Completion {
 /// A JavaScript engine instance: one realm (global object + intrinsics) that persists across
 /// [`eval`](Engine::eval) calls.
 pub struct Engine {
-    interp: Interp,
+    // Suspended coroutines retain an interpreter pointer across eval calls.
+    // Keep the allocation stable even when a caller moves its Engine.
+    interp: Box<Interp>,
 }
 
 impl Default for Engine {
@@ -152,7 +154,7 @@ impl Engine {
     pub fn new() -> Engine {
         interpreter::sym_for_reset();
         Engine {
-            interp: Interp::new(),
+            interp: Box::new(Interp::new()),
         }
     }
 

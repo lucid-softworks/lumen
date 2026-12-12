@@ -10,6 +10,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# The CLI enables this for its main realm and workers.
+bytecode-default = []
+
 [dependencies]
 lumen-fs = { path = "../lumen-fs" }
 lumen-host = { path = "../lumen-host" }
