@@ -1,0 +1,280 @@
+{
+  "date": "2026-12-12",
+  "baseline_commit": "b15c24e9eab7f3d9ed117fd2eefd340b5b12e328",
+  "tested_commit": "0a19965a8f579e63f6a670d0fbfd20e3131478d8",
+  "platform": "Linux x86-64, AMD Ryzen 7 PRO 8845HS, rustc 1.99.1, Node 24.22.3, Bun 1.4.4",
+  "build": "cargo build --release -p lumen --bin lumen",
+  "focused_method": "Run each crates/lumen/benches/<name>.js in a fresh process with default settings. Each list contains three runs in execution order. Each entry is the median reported by the fixture. A zero is below the clock resolution. All results and checksums matched across runs and engines.",
+  "focused_order": [
+    "baseline updated node bun",
+    "bun node updated baseline",
+    "node baseline bun updated"
+  ],
+  "suite_method": "node scripts/bench-js-engine.mjs <engine...> at workload revision 1478218bdbfb0a2a01177b850f1c05a12637d14d. Higher scores are better. Two updated runs and one run per reference engine. Serial on a shared host with no CPU pinning.",
+  "suite_order": [
+    "updated node bun baseline updated"
+  ],
+  "suite": {
+    "baseline": [
+      {
+        "Richards": 2144,
+        "DeltaBlue": 1495,
+        "Crypto": 2797,
+        "RayTrace": 4034,
+        "EarleyBoyer": 1560,
+        "RegExp": 3100,
+        "Splay": 3606,
+        "NavierStokes": 19196,
+        "Score": 3239
+      }
+    ],
+    "updated": [
+      {
+        "Richards": 3548,
+        "DeltaBlue": 2145,
+        "Crypto": 13145,
+        "RayTrace": 5175,
+        "EarleyBoyer": 1860,
+        "RegExp": 1350991,
+        "Splay": 21440,
+        "NavierStokes": 33835,
+        "Score": 13238
+      },
+      {
+        "Richards": 3643,
+        "DeltaBlue": 2288,
+        "Crypto": 13135,
+        "RayTrace": 5180,
+        "EarleyBoyer": 1826,
+        "RegExp": 1367571,
+        "Splay": 21065,
+        "NavierStokes": 34394,
+        "Score": 13378
+      }
+    ],
+    "node": [
+      {
+        "Richards": 53934,
+        "DeltaBlue": 117697,
+        "Crypto": 61880,
+        "RayTrace": 112182,
+        "EarleyBoyer": 109628,
+        "RegExp": 16151,
+        "Splay": 47452,
+        "NavierStokes": 60547,
+        "Score": 62204
+      }
+    ],
+    "bun": [
+      {
+        "Richards": 72143,
+        "DeltaBlue": 84261,
+        "Crypto": 78287,
+        "RayTrace": 169161,
+        "EarleyBoyer": 83096,
+        "RegExp": 22570,
+        "Splay": 65780,
+        "NavierStokes": 53222,
+        "Score": 69245
+      }
+    ]
+  },
+  "focused": {
+    "numeric_loops": {
+      "sum": {
+        "unit": "ms",
+        "value": "3500000000000",
+        "baseline": [8, 8, 8],
+        "updated": [8, 8, 8],
+        "node": [6, 6, 6],
+        "bun": [3, 3, 3]
+      },
+      "polynomial": {
+        "unit": "ms",
+        "value": "116663166672497860",
+        "baseline": [9, 9, 9],
+        "updated": [9, 9, 9],
+        "node": [6, 6, 6],
+        "bun": [6, 6, 6]
+      },
+      "mixed": {
+        "unit": "ms",
+        "value": "986835785250",
+        "baseline": [7, 7, 7],
+        "updated": [7, 7, 7],
+        "node": [5, 5, 5],
+        "bun": [4, 4, 4]
+      }
+    },
+    "jit_hot_paths": {
+      "user calls": {
+        "unit": "ms per million",
+        "value": "7000070",
+        "baseline": [8, 8, 8],
+        "updated": [1, 1, 1],
+        "node": [0, 0, 0],
+        "bun": [0, 0, 0]
+      },
+      "sqrt": {
+        "unit": "ms per million",
+        "value": "1043498360.4219174",
+        "baseline": [13, 13, 12],
+        "updated": [2, 2, 2],
+        "node": [2, 2, 2],
+        "bun": [2, 2, 2]
+      },
+      "field updates": {
+        "unit": "ms per million",
+        "value": "175000000000",
+        "baseline": [9, 9, 9],
+        "updated": [1, 1, 1],
+        "node": [1, 1, 0],
+        "bun": [0, 0, 0]
+      },
+      "integer shifts": {
+        "unit": "ms per million",
+        "value": "623388579800",
+        "baseline": [0.4, 0.4, 0.4],
+        "updated": [0.4, 0.4, 0.4],
+        "node": [0.4, 0.4, 0.4],
+        "bun": [0.4, 0.4, 0.4]
+      }
+    },
+    "jit_names_calls": {
+      "globals": {
+        "unit": "ms",
+        "value": "42000095000021",
+        "baseline": [22, 22, 22],
+        "updated": [2, 2, 2],
+        "node": [1, 2, 2],
+        "bun": [1, 1, 1]
+      },
+      "direct": {
+        "unit": "ms",
+        "value": "14000069000015",
+        "baseline": [23, 22, 22],
+        "updated": [2, 2, 3],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 1]
+      },
+      "method": {
+        "unit": "ms",
+        "value": "14000013000003",
+        "baseline": [26, 26, 27],
+        "updated": [1, 1, 1],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 1]
+      }
+    },
+    "jit_regions": {
+      "calls": {
+        "unit": "ms",
+        "value": "500000500000",
+        "baseline": [39, 39, 39],
+        "updated": [11, 10, 11],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 0]
+      },
+      "fields": {
+        "unit": "ms",
+        "value": "15000000",
+        "baseline": [4, 4, 4],
+        "updated": [4, 4, 4],
+        "node": [2, 2, 2],
+        "bun": [1, 1, 1]
+      },
+      "chained": {
+        "unit": "ms",
+        "value": "14000000",
+        "baseline": [21, 20, 21],
+        "updated": [2, 1, 1],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 1]
+      },
+      "allocate": {
+        "unit": "ms",
+        "value": "10000000000",
+        "baseline": [15, 15, 15],
+        "updated": [16, 16, 16],
+        "node": [0, 0, 0],
+        "bun": [1, 1, 1]
+      },
+      "patterns": {
+        "unit": "ms",
+        "value": "ab",
+        "baseline": [7, 6, 6],
+        "updated": [7, 7, 7],
+        "node": [3, 3, 3],
+        "bun": [1, 0, 0]
+      },
+      "predicates": {
+        "unit": "ms",
+        "value": "250000",
+        "baseline": [36, 35, 35],
+        "updated": [43, 41, 40],
+        "node": [2, 1, 2],
+        "bun": [1, 1, 1]
+      },
+      "arrayReads": {
+        "unit": "ms",
+        "value": "2500000",
+        "baseline": [15, 14, 14],
+        "updated": [12, 12, 11],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 1]
+      }
+    },
+    "jit_array_regions": {
+      "dot": {
+        "unit": "ms",
+        "value": "2518068195",
+        "baseline": [3, 3, 2],
+        "updated": [3, 3, 3],
+        "node": [3, 3, 3],
+        "bun": [3, 3, 3]
+      },
+      "stencil": {
+        "unit": "ms",
+        "value": "12177205",
+        "baseline": [6, 6, 6],
+        "updated": [6, 6, 6],
+        "node": [4, 5, 5],
+        "bun": [5, 5, 5]
+      },
+      "updates": {
+        "unit": "ms",
+        "value": "28959823925",
+        "baseline": [21, 21, 21],
+        "updated": [3, 3, 3],
+        "node": [3, 3, 3],
+        "bun": [1, 1, 1]
+      }
+    },
+    "jit_scalar_regions": {
+      "points": {
+        "unit": "ms",
+        "value": "152041458653",
+        "baseline": [12, 11, 11],
+        "updated": [2, 2, 2],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 0]
+      },
+      "arithmetic": {
+        "unit": "ms",
+        "value": "154753833871",
+        "baseline": [11, 11, 12],
+        "updated": [2, 2, 2],
+        "node": [1, 1, 1],
+        "bun": [1, 1, 1]
+      },
+      "fields": {
+        "unit": "ms",
+        "value": "231000693",
+        "baseline": [16, 16, 16],
+        "updated": [1, 1, 1],
+        "node": [1, 1, 1],
+        "bun": [0, 0, 0]
+      }
+    }
+  }
+}
