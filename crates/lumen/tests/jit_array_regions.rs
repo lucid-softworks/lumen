@@ -309,6 +309,21 @@ fn primitive_literal_instances_detach_before_any_mutation() {
 }
 
 #[test]
+fn warmed_push_respects_prevent_extensions_on_shared_literals() {
+    compare(
+        r#"
+        function make() { return [1, 2]; }
+        function append(a, x) { return a.push(x); }
+        for (let i = 0; i < 24; ++i) append(make(), i);
+        let a = Object.preventExtensions(make());
+        let result;
+        try { result = append(a, {}); } catch (e) { result = e.name; }
+        [result, a.length, 2 in a, make().join()].join('/');
+    "#,
+    );
+}
+
+#[test]
 fn discarded_split_rechecks_species() {
     compare(
         r#"
