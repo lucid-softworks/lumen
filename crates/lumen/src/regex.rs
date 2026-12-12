@@ -1459,7 +1459,7 @@ impl Parser {
                             return Err("expected '{' after \\q".into());
                         }
                         let mut set = ClassSet::default();
-                        let mut cur: Vec<char> = Vec::new();
+                        let mut cur: Vec<u32> = Vec::new();
                         loop {
                             match self.peek() {
                                 None => return Err("unterminated \\q{...}".into()),
@@ -1475,11 +1475,11 @@ impl Parser {
                                 Some('\\') => {
                                     self.bump();
                                     let v = self.class_set_escape_char()?;
-                                    cur.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                                    cur.push(v);
                                 }
                                 Some(c) => {
                                     self.bump();
-                                    cur.push(c);
+                                    cur.push(cp_of_elem(c));
                                 }
                             }
                         }
@@ -3159,7 +3159,8 @@ impl<I: ReInput> Matcher<I> {
 #[derive(Default, Clone)]
 struct ClassSet {
     ranges: Vec<(u32, u32)>,
-    strings: Vec<Vec<char>>,
+    // JavaScript strings can include isolated surrogates, which Rust char excludes.
+    strings: Vec<Vec<u32>>,
 }
 
 impl ClassSet {
@@ -3314,9 +3315,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        strings.push(vec![c, '\u{FE0F}']);
-                    }
+                    strings.push(vec![u, 0xFE0F]);
                 }
             }
             let mut set = ep;
@@ -3327,7 +3326,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "Emoji_Keycap_Sequence" => {
             let mut strings = Vec::new();
             for c in "#*0123456789".chars() {
-                strings.push(vec![c, '\u{FE0F}', '\u{20E3}']);
+                strings.push(vec![c as u32, 0xFE0F, 0x20E3]);
             }
             Some(ClassSet {
                 ranges: Vec::new(),
@@ -3339,10 +3338,8 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &bases {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        for m in 0x1F3FB..=0x1F3FF {
-                            strings.push(vec![c, char::from_u32(m).unwrap()]);
-                        }
+                    for m in 0x1F3FB..=0x1F3FF {
+                        strings.push(vec![u, m]);
                     }
                 }
             }
@@ -3355,14 +3352,14 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_FLAG_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji_ZWJ_Sequence" => Some(ClassSet {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_ZWJ_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji" => {
@@ -3372,9 +3369,9 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
                 strings: Vec::new(),
             };
             for s in crate::regex_emoji::RGI_EMOJI_ALL {
-                let cs: Vec<char> = s.chars().collect();
+                let cs: Vec<u32> = s.chars().map(u32::from).collect();
                 if cs.len() == 1 {
-                    set.ranges.push((cs[0] as u32, cs[0] as u32));
+                    set.ranges.push((cs[0], cs[0]));
                 } else {
                     set.strings.push(cs);
                 }
@@ -3385,11 +3382,11 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "RGI_Emoji_Tag_Sequence" => {
             // The three RGI tag sequences: england, scotland, wales.
             let mk = |tags: &str| {
-                let mut v = vec!['\u{1F3F4}'];
+                let mut v = vec![0x1F3F4];
                 for c in tags.chars() {
-                    v.push(char::from_u32(0xE0000 + c as u32).unwrap());
+                    v.push(0xE0000 + c as u32);
                 }
-                v.push('\u{E007F}');
+                v.push(0xE007F);
                 v
             };
             Some(ClassSet {
@@ -3402,36 +3399,22 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
 }
 
 /// A `\q{...}` alternative: a single char joins the ranges; longer sequences join the strings.
-fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
+fn push_q_alternative(set: &mut ClassSet, alt: Vec<u32>) {
     match alt.len() {
         0 => set.strings.push(Vec::new()),
-        1 => set.ranges.push((alt[0] as u32, alt[0] as u32)),
+        1 => set.ranges.push((alt[0], alt[0])),
         _ => set.strings.push(alt),
     }
 }
 
 /// Compile a computed class set: an alternation of its strings (longest first, so the greedy
-/// match prefers the longest sequence) plus a plain range class. Lone-surrogate ranges are
-/// dropped (input is scalar values).
+/// match prefers the longest sequence) plus a plain range class. Both operate on the same u32
+/// code points as ReText, including unmatched UTF-16 surrogates.
 fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for &(lo, hi) in &set.ranges {
-        let mut push = |a: u32, b: u32| {
-            if a <= b {
-                ranges.push((a, b));
-            }
-        };
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            push(lo, 0xD7FF);
-            push(0xE000, hi);
-        } else if !(0xD800..=0xDFFF).contains(&lo) || !(0xD800..=0xDFFF).contains(&hi) {
-            push(lo.clamp(0, 0x10FFFF), hi.min(0x10FFFF));
-        }
-    }
     let class = Node::Class(CharClass {
         negate: false,
-        ranges,
+        ranges: set.ranges,
         builtins: Vec::new(),
         props: Vec::new(),
     });
@@ -3446,7 +3429,7 @@ fn class_set_to_node(mut set: ClassSet) -> Node {
             if cs.is_empty() {
                 Node::Empty
             } else {
-                Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect())
+                Node::Concat(cs.into_iter().map(Node::Char).collect())
             }
         })
         .collect();

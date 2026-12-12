@@ -14398,6 +14398,21 @@ fn cross_realm_calls_and_constructs() {
 }
 
 #[test]
+fn regexp_v_classes_include_lone_surrogates() {
+    assert_eq!(
+        run(r#"
+        let s = "\ud800X\udfff😀";
+        [s.replace(/[^\x00-\x7f]/gv, "!"),
+         s.replace(/[\uD800-\uDFFF]/gv, "!"),
+         s.replace(/[\q{\uD800X|\uDFFF}]/gv, "!"),
+         /[\q{\uD800X}]/v.test("\ufffdX"),
+         /[\p{Any}--[\uDC00-\uDFFF]]/v.test("\ud800")].join("|")
+        "#),
+        "!X!!|!X!😀|!!😀|false|true"
+    );
+}
+
+#[test]
 fn regexp_v_flag_class_sets() {
     // Set operations: difference, intersection, nested classes.
     assert_eq!(run("String(/[\\d--[0-5]]/v.test('7'))"), "true");
