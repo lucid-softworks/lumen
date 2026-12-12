@@ -995,8 +995,8 @@ pub struct Interp {
     /// GC pins: one `Gc` clone per object that has an entry in a pointer-keyed side table
     /// (typed_arrays, promises, array_buffers, …). The pin keeps the object from being freed by
     /// plain refcounting — which would let a later allocation reuse its address and inherit the
-    /// stale side-table entry — so such objects die only in `gc_collect`'s sweep, which evicts
-    /// their table entries first. The collector discounts pins when finding roots.
+    /// stale side-table entry — so the sweep can use pin membership to skip side-table probes
+    /// for ordinary objects. The collection snapshot holds objects alive during eviction.
     pub(crate) gc_pins: crate::fasthash::FastMap<usize, Gc>,
     /// The backing ArrayBuffer *object* for each TypedArray (so the `buffer` getter can return it
     /// without storing it as an observable own property). Keyed by the TypedArray's pointer.
@@ -4567,26 +4567,30 @@ impl Interp {
                     garbage += 1;
                 }
                 let ptr = Rc::as_ptr(o) as usize;
-                self.class_info.remove(&ptr);
-                self.map_data.remove(&ptr);
-                self.typed_arrays.remove(&ptr);
-                self.data_views.remove(&ptr);
-                self.regexps.remove(&ptr);
-                self.proxies.remove(&ptr);
-                self.promises.remove(&ptr);
-                self.temporal.remove(&ptr);
-                self.array_buffers.remove(&ptr);
-                self.ta_buffer.remove(&ptr);
-                self.shared_buffers.remove(&ptr);
-                self.immutable_buffers.remove(&ptr);
-                self.generators.remove(&ptr);
-                self.async_gens.remove(&ptr);
-                self.async_gen_busy.remove(&ptr);
-                self.async_gen_queue.remove(&ptr);
-                self.mapped_arguments.remove(&ptr);
+                // Module namespaces are retained in the module registry.
+                // All tables in the block below require a GC pin. The
+                // snapshot keeps the object alive through eviction.
                 self.deferred_ns.remove(&ptr);
-                self.promise_forward.remove(&ptr);
-                self.gc_pins.remove(&ptr);
+                if self.gc_pins.remove(&ptr).is_some() {
+                    self.class_info.remove(&ptr);
+                    self.map_data.remove(&ptr);
+                    self.typed_arrays.remove(&ptr);
+                    self.data_views.remove(&ptr);
+                    self.regexps.remove(&ptr);
+                    self.proxies.remove(&ptr);
+                    self.promises.remove(&ptr);
+                    self.temporal.remove(&ptr);
+                    self.array_buffers.remove(&ptr);
+                    self.ta_buffer.remove(&ptr);
+                    self.shared_buffers.remove(&ptr);
+                    self.immutable_buffers.remove(&ptr);
+                    self.generators.remove(&ptr);
+                    self.async_gens.remove(&ptr);
+                    self.async_gen_busy.remove(&ptr);
+                    self.async_gen_queue.remove(&ptr);
+                    self.mapped_arguments.remove(&ptr);
+                    self.promise_forward.remove(&ptr);
+                }
                 let mut b = o.borrow_mut();
                 b.props.clear();
                 b.proto = None;

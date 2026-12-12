@@ -14941,6 +14941,51 @@ fn dbg_slice_to_immutable() {
 }
 
 #[test]
+fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
+    let mut engine = Engine::new();
+    let counts = |e: &Engine| {
+        [
+            e.interp.map_data.len(),
+            e.interp.regexps.len(),
+            e.interp.typed_arrays.len(),
+            e.interp.data_views.len(),
+            e.interp.proxies.len(),
+        ]
+    };
+    engine.interp.gc_collect();
+    let before = counts(&engine);
+    let result = engine
+        .eval(
+            r#"
+        function bundle(n) {
+            let buf = new ArrayBuffer(8);
+            let a = new Uint8Array(buf);
+            a[0] = n;
+            let obj = { map: new Map(), pattern: new RegExp('ok'), bytes: a,
+                        view: new DataView(buf), proxy: new Proxy({n}, {}) };
+            obj.map.set('id', n);
+            obj.self = obj;
+            return obj;
+        }
+        let kept = bundle(42);
+        for (let i = 0; i < 10; ++i) bundle(i);
+        'done'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(counts(&engine), before.map(|n| n + 11));
+    engine.interp.gc_collect();
+    assert_eq!(counts(&engine), before.map(|n| n + 1));
+    let result = engine.eval(
+        "const k=kept.self; [k.map.get('id'),k.pattern.test('ok'),k.bytes[0],k.view.getUint8(0),k.proxy.n].join(',')",
+        false,
+    ).unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42,true,42,42,42"));
+}
+
+#[test]
 fn gc_side_table_pinning() {
     // Churn enough objects with side-table entries (buffers, views, symbol-keyed coercion
     // closures) to cross the GC trigger; recycled addresses must not inherit stale metadata.
