@@ -14465,6 +14465,21 @@ fn regexp_v_classes_include_lone_surrogates() {
 }
 
 #[test]
+fn regexp_v_case_folding_precedes_set_operations_and_tracks_modifiers() {
+    assert_eq!(
+        run(r#"
+        [/[^\p{ASCII}]/iv.test("K"), /\P{ASCII}/iv.test("ſ"),
+         /[\p{Lu}&&a]/iv.test("a"), /[\p{Any}--\q{k}]/iv.test("K"),
+         /^[\q{AB}&&\q{ab}]$/iv.test("Ab"), /[\W]/iv.test("ſ"),
+         /(?i:[^a])[^a]/v.test("AA"), /(?i:[^a])[^a]/v.test("bA"),
+         /(?-i:[^a])[^a]/iv.test("AA"), /(?-i:[^a])[^a]/iv.test("Ab"),
+         /\P{ASCII}/iu.test("ſ")].join("|")
+        "#),
+        "false|false|true|false|true|false|false|true|false|true|true"
+    );
+}
+
+#[test]
 fn regexp_v_flag_class_sets() {
     // Set operations: difference, intersection, nested classes.
     assert_eq!(run("String(/[\\d--[0-5]]/v.test('7'))"), "true");

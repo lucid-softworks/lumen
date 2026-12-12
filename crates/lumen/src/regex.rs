@@ -484,6 +484,8 @@ struct Parser {
     /// contains a named group (`(?<name>…)`). Otherwise `\k` is the literal character `k` (Annex B).
     /// The `v` flag: classes are ClassSetExpressions (nested classes, `&&`, `--`, `\q{}`).
     unicode_sets: bool,
+    /// The active i flag, including inline modifiers, for v-mode set arithmetic.
+    ignore_case: bool,
     named_mode: bool,
     /// `\k<name>` references collected during parsing, validated against `names` afterwards.
     name_refs: Vec<String>,
@@ -760,6 +762,7 @@ impl Regex {
             names: Vec::new(),
             unicode,
             unicode_sets,
+            ignore_case: flags.contains('i'),
             named_mode,
             name_refs: Vec::new(),
         };
@@ -1331,7 +1334,10 @@ impl Parser {
         if (add.0 && remove.0) || (add.1 && remove.1) || (add.2 && remove.2) {
             return Err("inline modifier flag added and removed".into());
         }
+        let outer = self.ignore_case;
+        self.ignore_case = (outer || add.0) && !remove.0;
         let inner = self.parse_alt()?;
+        self.ignore_case = outer;
         self.expect(')')?;
         Ok(Node::Modifier {
             add,
@@ -1352,7 +1358,7 @@ impl Parser {
         let mut set = self.parse_class_set_expression()?;
         self.expect(']')?;
         if negate {
-            set = set.complement()?;
+            set = set.folded(self.ignore_case).complement()?;
         }
         Ok(class_set_to_node(set))
     }
@@ -1365,24 +1371,24 @@ impl Parser {
         let first = self.parse_class_set_operand()?;
         // Decide the expression kind from the following operator.
         if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
                 self.bump();
                 self.bump();
                 if self.peek() == Some('&') {
                     return Err("unexpected '&&&' in class set".into());
                 }
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.intersect(rhs);
             }
             return Ok(acc);
         }
         if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
                 self.bump();
                 self.bump();
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.subtract(rhs);
             }
             return Ok(acc);
@@ -1446,7 +1452,7 @@ impl Parser {
                 let mut set = self.parse_class_set_expression()?;
                 self.expect(']')?;
                 if negate {
-                    set = set.complement()?;
+                    set = set.folded(self.ignore_case).complement()?;
                 }
                 Ok(set)
             }
@@ -1488,7 +1494,7 @@ impl Parser {
                     }
                     Some(b @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
                         self.bump();
-                        Ok(builtin_class_set(b))
+                        Ok(builtin_class_set(b, self.ignore_case))
                     }
                     Some(pc @ ('p' | 'P')) => {
                         self.bump();
@@ -1569,8 +1575,9 @@ impl Parser {
                     ranges: ranges.to_vec(),
                     strings: Vec::new(),
                 };
-                if negate != complement {
-                    set.complement()
+                let set = if complement { set.complement()? } else { set };
+                if negate {
+                    set.folded(self.ignore_case).complement()
                 } else {
                     Ok(set)
                 }
@@ -3181,6 +3188,33 @@ impl ClassSet {
         self.strings.dedup();
     }
 
+    /// Close character ranges under the matcher's case equivalence *before*
+    /// complement, intersection or subtraction. Only the table's nontrivial
+    /// orbits need checking, even for a range spanning all of Unicode.
+    /// String alternatives use one representative per element for set comparisons.
+    fn folded(mut self, ignore_case: bool) -> Self {
+        if !ignore_case {
+            return self;
+        }
+        let original = self.ranges.len();
+        for orbit in crate::regex_fold::FOLD_ORBITS.chunk_by(|a, b| a.0 == b.0) {
+            let contains = |&(_, point): &(u32, u32)| {
+                let ranges = &self.ranges[..original];
+                let k = ranges.partition_point(|&(_, hi)| hi < point);
+                ranges.get(k).is_some_and(|&(lo, _)| lo <= point)
+            };
+            if orbit.iter().any(contains) && !orbit.iter().all(contains) {
+                self.ranges
+                    .extend(orbit.iter().map(|&(_, point)| (point, point)));
+            }
+        }
+        for point in self.strings.iter_mut().flatten() {
+            *point = fold_canon(*point);
+        }
+        self.normalize();
+        self
+    }
+
     fn union(mut self, other: ClassSet) -> ClassSet {
         self.ranges.extend(other.ranges);
         self.strings.extend(other.strings);
@@ -3259,7 +3293,7 @@ impl ClassSet {
 }
 
 /// The concrete ranges of a `\d`/`\w`/`\s` class escape (for `v`-mode set arithmetic).
-fn builtin_class_set(b: char) -> ClassSet {
+fn builtin_class_set(b: char, ignore_case: bool) -> ClassSet {
     let base = match b.to_ascii_lowercase() {
         'd' => vec![(0x30, 0x39)],
         'w' => vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
@@ -3287,7 +3321,7 @@ fn builtin_class_set(b: char) -> ClassSet {
         strings: Vec::new(),
     };
     if b.is_ascii_uppercase() {
-        set = set.complement().unwrap();
+        set = set.folded(ignore_case).complement().unwrap();
     }
     set
 }
