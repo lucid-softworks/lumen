@@ -4215,6 +4215,11 @@ impl Interp {
     /// cache entirely (the O(len) walk is trivial; caching them would just churn the LRU under
     /// code that touches thousands of small strings once each).
     pub(crate) fn units_of(&mut self, s: &crate::lstr::LStr) -> StrUnits {
+        // An ASCII header already proves byte and UTF-16 indices agree.
+        // Avoid rescanning short strings or retaining long ones in the LRU.
+        if s.ascii_hint() {
+            return StrUnits::Ascii;
+        }
         if s.len() < 64 {
             return if s.is_ascii() {
                 StrUnits::Ascii

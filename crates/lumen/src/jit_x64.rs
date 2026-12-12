@@ -1292,6 +1292,7 @@ fn emit_code(
     let mut retries = Vec::new();
     let mut direct_stub = None;
     let mut element_stub = None;
+    let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
     for (pc, op) in ops.iter().enumerate() {
@@ -1833,6 +1834,15 @@ fn emit_code(
                         );
                     }
                     if matches!(op, Op::CallWithThis(..)) {
+                        if *argc == 1
+                            && rc_ok
+                            && ilayout.valid
+                            && i32::try_from(ilayout.depth).is_ok()
+                            && i32::try_from(ilayout.gc_tick).is_ok()
+                        {
+                            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+                            fast_paths::code_unit(&mut a, stub, done);
+                        }
                         fast_paths::builtin(
                             &mut a,
                             pc,
@@ -2051,6 +2061,9 @@ fn emit_code(
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
+    }
+    if let Some(stub) = code_unit_stub {
+        fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
     }
     if let Some(stub) = direct_stub {
         direct::emit(&mut a, stub);
