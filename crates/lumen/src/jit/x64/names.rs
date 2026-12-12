@@ -1,11 +1,11 @@
-//! Shared leaf for LoadName and LoadNameForCall. Read the live NameIc on
-//! every entry. Validate the scope generation before following a cached
-//! binding pointer, and the global shape and descriptor before cloning.
+//! Shared probes for reads and numeric writes through a live NameIc. Validate
+//! scope generations before following a binding pointer and check the global
+//! shape and descriptor before cloning a value or returning a writable address.
 use super::{emit_cloned_prop, prop_probe_offsets, Asm};
 use crate::{bytecode::NameIc, jit::JitCtx, value::JitLayout};
 use std::mem::offset_of;
 
-pub(super) fn emit(a: &mut Asm, layout: &JitLayout) {
+pub(super) fn emit(a: &mut Asm, layout: &JitLayout, write: bool) {
     let [_, exotic, plain, shape, _, entries, len, size, flags, value, strong] =
         prop_probe_offsets(layout).unwrap();
     let generation = layout.scope_gen as i32;
@@ -43,20 +43,34 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout) {
     a.bytes(&(layout.binding_init as i32).to_le_bytes());
     a.bytes(&[0]);
     a.jcc(0x84, slow);
-    a.bytes(&[0x48, 0x8b, 0x81]);
-    a.bytes(&(layout.binding_value as i32).to_le_bytes());
-    a.bytes(&[0x48, 0x8b, 0x91]);
-    a.bytes(&((layout.binding_value + 8) as i32).to_le_bytes());
-    a.bytes(&[0x3c, 5]); // cmp al,BigInt
-    a.jcc(0x84, slow);
-    let copy = a.label();
-    a.jcc(0x82, copy);
-    a.inc_strong_rdx(strong);
-    a.bind(copy);
-    a.store_pair_r13(0);
-    a.add_sp(16);
-    a.jmp(done);
-
+    if write {
+        // IC fills exclude imports. Recheck mutability and the live tag.
+        a.bytes(&[0x80, 0xb9]);
+        a.bytes(&(layout.binding_mutable as i32).to_le_bytes());
+        a.bytes(&[0]);
+        a.jcc(0x84, slow);
+        a.bytes(&[0x80, 0xb9]);
+        a.bytes(&(layout.binding_value as i32).to_le_bytes());
+        a.bytes(&[4]);
+        a.jcc(0x85, slow);
+        a.bytes(&[0x48, 0x8d, 0x81]);
+        a.bytes(&((layout.binding_value + 8) as i32).to_le_bytes());
+        a.bytes(&[0xc3]); // return the numeric payload address
+    } else {
+        a.bytes(&[0x48, 0x8b, 0x81]);
+        a.bytes(&(layout.binding_value as i32).to_le_bytes());
+        a.bytes(&[0x48, 0x8b, 0x91]);
+        a.bytes(&((layout.binding_value + 8) as i32).to_le_bytes());
+        a.bytes(&[0x3c, 5]); // cmp al,BigInt
+        a.jcc(0x84, slow);
+        let copy = a.label();
+        a.jcc(0x82, copy);
+        a.inc_strong_rdx(strong);
+        a.bind(copy);
+        a.store_pair_r13(0);
+        a.add_sp(16);
+        a.jmp(done);
+    }
     a.bind(global);
     a.bytes(&[0x49, 0xff, 0xc3, 0x4d, 0x39, 0xcb]); // env|1
     a.jcc(0x85, slow);
@@ -90,9 +104,29 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout) {
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]);
-    emit_cloned_prop(a, flags, value, strong, slow);
-    a.bind(done);
-    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    if write {
+        use crate::value::{PROP_ACCESSOR, PROP_WRITABLE};
+        a.bytes(&[0x0f, 0xb6, 0x90]);
+        a.bytes(&flags.to_le_bytes());
+        a.bytes(&[
+            0x83,
+            0xe2,
+            (PROP_ACCESSOR | PROP_WRITABLE) as u8,
+            0x83,
+            0xfa,
+            PROP_WRITABLE as u8,
+        ]);
+        a.jcc(0x85, slow);
+        a.bytes(&[0x48, 0x05]);
+        a.bytes(&value.to_le_bytes());
+        a.bytes(&[0xf2, 0x0f, 0x10, 0x00, 0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, slow); // packed tags and NaNs
+        a.bytes(&[0xc3]);
+    } else {
+        emit_cloned_prop(a, flags, value, strong, slow);
+        a.bind(done);
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    }
     a.bind(slow);
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }
@@ -118,4 +152,67 @@ pub(super) fn load(a: &mut Asm, cache: usize, probe: usize, for_call: bool, done
     } else {
         a.jcc(0x85, done);
     }
+}
+
+// No calls between the probe and commit. Both wide and packed numeric
+// destinations accept a raw non-NaN double. Other values use the normal op.
+pub(super) fn write(
+    a: &mut Asm,
+    cache: usize,
+    probe: usize,
+    op: super::Op,
+    slow: usize,
+    done: usize,
+) {
+    use super::{Op, UpdKind::*};
+    a.bytes(&[0x49, 0xb8]);
+    a.bytes(&cache.to_le_bytes());
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&probe.to_le_bytes());
+    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
+    a.jcc(0x84, slow);
+    if let Op::UpdateNameCached(_, _, kind) = op {
+        a.bytes(&[0xf2, 0x0f, 0x10, 0x00, 0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, slow);
+        a.bytes(&[0x66, 0x0f, 0x28, 0xd0]); // xmm2 = previous value
+        a.bytes(&[0xb9, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xc9]);
+        let opcode = if matches!(kind, PreInc | PostInc | IncDiscard) {
+            0x58
+        } else {
+            0x5c
+        };
+        a.bytes(&[0xf2, 0x0f, opcode, 0xc1, 0xf2, 0x0f, 0x11, 0x00]);
+        if !matches!(kind, IncDiscard | DecDiscard) {
+            let src = if matches!(kind, PostInc | PostDec) {
+                2
+            } else {
+                0
+            };
+            a.bytes(&[
+                0x49,
+                0xc7,
+                0x45,
+                0,
+                4,
+                0,
+                0,
+                0,
+                0xf2,
+                0x41,
+                0x0f,
+                0x11,
+                0x45 | src << 3,
+                8,
+            ]);
+            a.add_sp(16);
+        }
+    } else {
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, slow);
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8, 0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, slow);
+        a.bytes(&[0xf2, 0x0f, 0x11, 0x00]);
+        a.add_sp(-16);
+    }
+    a.jmp(done);
 }

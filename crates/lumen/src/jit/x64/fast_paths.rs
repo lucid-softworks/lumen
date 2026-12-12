@@ -39,8 +39,8 @@ pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
     a.bind(miss);
 }
 
-/// Store into an existing own numeric field of a plain object. Neither the
-/// receiver nor the old/new numbers require a reference-count transfer.
+/// Replace a plain writable field. The stack transfers its owner to the
+/// packed entry only after all descriptor, value and lifetime guards pass.
 pub(super) fn store(
     a: &mut Asm,
     layout: &JitLayout,
@@ -49,21 +49,17 @@ pub(super) fn store(
     slow: usize,
 ) -> bool {
     use bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS};
-    let Some([body, exotic, plain, shape, _, entries, len, size, flags, value, _]) =
+    let Some([body, exotic, plain, shape, _, entries, len, size, flags, value, strong]) =
         prop_probe_offsets(layout)
     else {
         return false;
     };
-    if layout.entry_accessor != layout.entry_writable
+    if cache == 0
+        || layout.entry_accessor != layout.entry_writable
         || layout.entry_accessor != layout.entry_value + 8
     {
         return false;
     }
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, slow);
-    // Reject NaN payloads that could collide with the packed tag space.
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8, 0x66, 0x0f, 0x2e, 0xc0]);
-    a.jcc(0x8a, slow);
     emit_prop_receiver(a, recv, slow);
     a.bytes(&[0x4d, 0x8d, 0x9a]); // r11=object
     a.bytes(&body.to_le_bytes());
@@ -120,13 +116,66 @@ pub(super) fn store(
         crate::value::PROP_WRITABLE as u8,
     ]);
     a.jcc(0x85, slow);
-    // All packed non-number tags are NaN bit patterns. Conservatively
-    // route genuine old NaNs through the helper as well.
-    a.bytes(&[0xf2, 0x0f, 0x10, 0x88]);
-    a.bytes(&value.to_le_bytes());
-    a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
+    use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
+    // rax is the destination entry, r8 holds the incoming packed word.
+    let packed = a.label();
+    let non_number = a.label();
+    a.bytes(&[0x4d, 0x8b, 0x45, 0xf8]);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, non_number);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8, 0x66, 0x0f, 0x2e, 0xc0]);
     a.jcc(0x8a, slow);
-    a.bytes(&[0xf2, 0x0f, 0x11, 0x80]);
+    a.jmp(packed);
+    a.bind(non_number);
+    for (tag, bits) in [
+        (8, PACK_OBJ),
+        (2, PACK_NULL),
+        (0, PACK_UNDEFINED),
+        (3, PACK_BOOL),
+    ] {
+        let next = a.label();
+        a.cmp_byte_r13(-16, tag);
+        a.jcc(0x85, next);
+        if tag == 8 {
+            a.bytes(&[0x4c, 0x89, 0xc2, 0x48, 0xc1, 0xea, 48]);
+            a.jcc(0x85, slow); // pointer must fit the packed payload
+            a.bytes(&[0x48, 0xba]);
+            a.bytes(&bits.to_le_bytes());
+            a.bytes(&[0x49, 0x09, 0xd0]);
+        } else {
+            a.bytes(&[0x49, 0xb8]);
+            a.bytes(&bits.to_le_bytes());
+            if tag == 3 {
+                a.bytes(&[0x41, 0x0f, 0xb6, 0x55, 0xf1, 0x49, 0x09, 0xd0]);
+            }
+        }
+        a.jmp(packed);
+        a.bind(next);
+    }
+    a.jmp(slow);
+    a.bind(packed);
+    let store = a.label();
+    a.bytes(&[0x48, 0x8b, 0x90]);
+    a.bytes(&value.to_le_bytes());
+    a.bytes(&[0x48, 0x89, 0xd1, 0x48, 0xc1, 0xe9, 48]); // old tag
+    a.bytes(&[0x81, 0xf9]);
+    a.bytes(&0x7ffdu32.to_le_bytes());
+    a.jcc(0x82, store); // positive doubles and non-owning scalars
+    a.bytes(&[0x81, 0xf9]);
+    a.bytes(&0x7fffu32.to_le_bytes());
+    a.jcc(0x86, slow); // BigInt, string, symbol
+    a.bytes(&[0x81, 0xf9]);
+    a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
+    a.jcc(0x85, store); // negative double
+    a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]);
+    a.bytes(&[0x48, 0x83, 0xba]);
+    a.bytes(&strong.to_le_bytes());
+    a.bytes(&[1]);
+    a.jcc(0x86, slow);
+    a.bytes(&[0x48, 0xff, 0x8a]);
+    a.bytes(&strong.to_le_bytes());
+    a.bind(store);
+    a.bytes(&[0x4c, 0x89, 0x80]);
     a.bytes(&value.to_le_bytes());
     a.add_sp(-16);
     true

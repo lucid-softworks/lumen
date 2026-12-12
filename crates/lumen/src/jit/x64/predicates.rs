@@ -2,10 +2,7 @@
 //! The ordinary templates remain valid branch targets, even when a successful
 //! predicate jumps directly to a successor of the following conditional.
 use super::{numeric_call, prop_probe_offsets, Asm, Op};
-use crate::{
-    interpreter::{Interp, InterpLayout},
-    value::JitLayout,
-};
+use crate::{interpreter::InterpLayout, value::JitLayout};
 
 // Both operands are objects in r8/r9. Check both decrements before either
 // commit. Two aliases need a third live reference.
@@ -102,18 +99,21 @@ pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
     a.jcc(0x86, scalar);
     a.bytes(&[0x83, 0xf8, 5]);
     a.jcc(0x84, slow);
-    if !strict {
-        // HTMLDDA objects require the checked comparison.
-        a.bytes(&[0x49, 0x8b, 0x54, 0x24, 72, 0x48, 0x83, 0xba]);
-        a.bytes(
-            &((std::mem::offset_of!(Interp, htmldda) + layout.vec_len_off) as i32).to_le_bytes(),
-        );
-        a.bytes(&[0]);
-        a.jcc(0x85, slow);
-    }
     a.bytes(&[
         0x49, 0x8b, 0x55, 0xf8, 0x41, 0x38, 0x45, 0xe0, 0x49, 0x0f, 0x44, 0x55, 0xe8,
     ]);
+    if !strict {
+        // Host installation clears ic_plain on each HTMLDDA object. Check
+        // the actual operand, even when another realm has installed one.
+        let ordinary = a.label();
+        a.bytes(&[0x83, 0xf8, 8]);
+        a.jcc(0x85, ordinary);
+        a.bytes(&[0x80, 0xba]);
+        a.bytes(&((layout.obj_from_rc + layout.obj_ic_plain) as i32).to_le_bytes());
+        a.bytes(&[0]);
+        a.jcc(0x84, slow);
+        a.bind(ordinary);
+    }
     a.guard_dec_strong_rdx(strong, slow);
     a.bytes(&[0x31, 0xc0]);
     a.jmp(have);

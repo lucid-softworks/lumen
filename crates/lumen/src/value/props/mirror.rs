@@ -167,3 +167,37 @@ impl Props {
         }
     }
 }
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+impl Props {
+    /// Borrow a dense interval until the next call or structural mutation.
+    /// The generated kernel must update both the mirror and the authoritative
+    /// entry for each store. A declined guard may conservatively clear ALL_I32.
+    pub(crate) fn jit_numeric_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        write: bool,
+    ) -> Option<[*mut u8; 3]> {
+        let required = MIRROR_OK | MIRROR_NO_HOLES;
+        if self.mirror_flags & required != required
+            || end > self.elems.mirror_len()
+            || end > self.elems.len()
+            || start >= end
+        {
+            return None;
+        }
+        if write {
+            self.mirror_flags &= !MIRROR_ALL_I32;
+        }
+        let dense = self.elems.buffers_mut();
+        Some([
+            dense.mirror.as_mut_ptr().wrapping_add(start).cast(),
+            dense.elems.as_mut_ptr().wrapping_add(start).cast(),
+            self.entries.as_mut_ptr().cast(),
+        ])
+    }
+}

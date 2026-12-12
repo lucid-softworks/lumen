@@ -1,24 +1,25 @@
 //! Heap edges for cycle collection, without materializing non-object property values.
 use super::{Callable, Gc, Property, Value, PACK_EMPTY, PACK_OBJ};
 
-/// Release the source borrow before the collector follows edges, including self references.
-pub(crate) fn object_refs_into(object: &Gc, refs: &mut Vec<Gc>) {
-    refs.clear();
+/// Only shared borrows are held. The collector updates Cells, so self-edges
+/// and cycles can be visited without cloning an owner for every edge.
+#[inline]
+pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     let object = object.borrow();
     if let Some(proto) = &object.proto {
-        refs.push(proto.clone());
+        edge(proto);
     }
     for property in object.props.values() {
-        property.append_object_refs(refs);
+        property.visit_edges(&mut edge);
     }
     if let Callable::Bound(bound) = &object.call {
-        refs.push(bound.target.clone());
+        edge(&bound.target);
         if let Value::Obj(object) = &bound.this {
-            refs.push(object.clone());
+            edge(object);
         }
         for argument in &bound.args {
             if let Value::Obj(object) = argument {
-                refs.push(object.clone());
+                edge(object);
             }
         }
     }
@@ -29,17 +30,18 @@ impl Property {
         self.packed.tag() == PACK_EMPTY
     }
 
-    fn append_object_refs(&self, refs: &mut Vec<Gc>) {
+    fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
         if self.packed.tag() == PACK_OBJ {
-            // PACK_OBJ is installed only by packing an owned Gc. Clone that owner while
-            // retaining the property's ownership, exactly as PackedValue::unpack does.
-            refs.push(unsafe { self.packed.clone_word::<Gc>() });
+            // read_word reconstructs the handle owned by the property. Never
+            // release that owner or let the borrowed handle escape the visit.
+            let owner = std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<Gc>() });
+            edge(&owner);
         }
         if let Some(Value::Obj(object)) = self.getter() {
-            refs.push(object.clone());
+            edge(object);
         }
         if let Some(Value::Obj(object)) = self.setter() {
-            refs.push(object.clone());
+            edge(object);
         }
     }
 }
@@ -70,7 +72,7 @@ mod tests {
             let empty = matches!(value, Value::Empty);
             let property = Property::plain(value);
             let mut refs = Vec::new();
-            property.append_object_refs(&mut refs);
+            property.visit_edges(&mut |o| refs.push(o.clone()));
             assert!(refs.is_empty());
             assert_eq!(property.is_empty(), empty);
         }
@@ -85,7 +87,7 @@ mod tests {
         assert!(!property.accessor());
         let before = Rc::strong_count(&target);
         let mut refs = Vec::new();
-        property.append_object_refs(&mut refs);
+        property.visit_edges(&mut |o| refs.push(o.clone()));
         assert_eq!(refs.len(), 3);
         assert!(refs.iter().all(|edge| Rc::ptr_eq(edge, &target)));
         assert_eq!(Rc::strong_count(&target), before + 3);
@@ -127,8 +129,8 @@ mod tests {
             );
         }
         let before = Rc::strong_count(&target);
-        let mut refs = vec![target.clone()];
-        object_refs_into(&object, &mut refs);
+        let mut refs = Vec::new();
+        visit(&object, |o| refs.push(o.clone()));
         assert_eq!(refs.len(), 5);
         assert_eq!(
             refs.iter()

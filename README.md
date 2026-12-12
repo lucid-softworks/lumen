@@ -246,6 +246,8 @@ for engine in target/release/lumen node; do
     "$engine" crates/lumen/benches/jit_hot_paths.js
     "$engine" crates/lumen/benches/jit_names_calls.js
     "$engine" crates/lumen/benches/jit_regions.js
+    "$engine" crates/lumen/benches/jit_array_regions.js
+    "$engine" crates/lumen/benches/jit_scalar_regions.js
 done
 target/release/lumen crates/lumen/benches/jit_tier_up.js
 ```
