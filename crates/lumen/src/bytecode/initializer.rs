@@ -8,6 +8,7 @@ use std::cell::Cell;
 
 pub(crate) struct InitializerPlan {
     fields: Vec<Field>,
+    positional: bool,
     shape: Cell<Option<CreationShape>>,
 }
 
@@ -67,6 +68,31 @@ impl InitializerPlan {
     ) {
         let args = unsafe { std::slice::from_raw_parts_mut(args, argc) };
         let mut object = this.borrow_mut();
+        if self.positional && argc == self.fields.len() {
+            // Each argument is consumed exactly once in order. The caller
+            // relinquishes the entire range, so no placeholders or drop pass
+            // are needed. Missing and surplus arguments take the general path.
+            let mut append = |field: &Field, arg: &mut Value| {
+                let value = unsafe { std::ptr::read(arg) };
+                object.props.append_proven_plain(field.name.clone(), Property::plain(value));
+            };
+            // Unroll the inline storage cases so the compiler can keep
+            // the field offsets and the argument positions constant.
+            match (self.fields.as_slice(), args) {
+                ([field], [arg]) => append(field, arg),
+                ([a, b], [x, y]) => {
+                    append(a, x);
+                    append(b, y);
+                }
+                (fields, args) => {
+                    for (field, arg) in fields.iter().zip(args) {
+                        append(field, arg);
+                    }
+                }
+            }
+            object.props.finish_proven_plain_shape(shape);
+            return;
+        }
         for field in &self.fields {
             let value = match &field.source {
                 Source::Constant(value) => value.clone(),
@@ -188,7 +214,11 @@ impl Chunk {
                 used |= bit;
             }
         }
+        let positional = fields.iter().enumerate().all(|(index, field)| {
+            matches!(field.source, Source::Parameter { slot, fallback: None, last_use: true } if slot as usize == index)
+        });
         Some(InitializerPlan {
+            positional,
             fields,
             shape: Cell::new(None),
         })

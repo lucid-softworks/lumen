@@ -50,39 +50,39 @@ enum PropRecv {
     },
 }
 
-struct Asm {
+pub(crate) struct Asm {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
     patches: Vec<(usize, usize)>,
 }
 
 impl Asm {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             code: Vec::new(),
             labels: Vec::new(),
             patches: Vec::new(),
         }
     }
-    fn label(&mut self) -> usize {
+    pub(crate) fn label(&mut self) -> usize {
         self.labels.push(None);
         self.labels.len() - 1
     }
-    fn bind(&mut self, label: usize) {
+    pub(crate) fn bind(&mut self, label: usize) {
         self.labels[label] = Some(self.code.len());
     }
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.code.extend_from_slice(bytes);
     }
-    fn rel32(&mut self, label: usize) {
+    pub(crate) fn rel32(&mut self, label: usize) {
         self.patches.push((self.code.len(), label));
         self.code.extend_from_slice(&[0; 4]);
     }
-    fn jmp(&mut self, label: usize) {
+    pub(crate) fn jmp(&mut self, label: usize) {
         self.code.push(0xe9);
         self.rel32(label);
     }
-    fn jcc(&mut self, cc: u8, label: usize) {
+    pub(crate) fn jcc(&mut self, cc: u8, label: usize) {
         self.bytes(&[0x0f, cc]);
         self.rel32(label);
     }
@@ -125,7 +125,7 @@ impl Asm {
     }
     /// A stack or frame access with a ModRM byte in disp32 form. These
     /// bases have no SIB and the common small offsets fit a signed byte.
-    fn mem(&mut self, op: &[u8], modrm: u8, disp: i32) {
+    pub(crate) fn mem(&mut self, op: &[u8], modrm: u8, disp: i32) {
         self.bytes(op);
         if let Ok(d) = i8::try_from(disp) {
             self.bytes(&[modrm - 0x40, d as u8]);
@@ -404,7 +404,7 @@ impl Asm {
     /// Shorten branches whose displacement already fits. Compaction can
     /// only reduce the distance. Remap every externally visible entry point
     /// with the same cumulative byte counts as the internal labels.
-    fn finish(mut self, pcs: &mut [u32], entries: &mut [usize]) -> Vec<u8> {
+    pub(crate) fn finish(mut self, pcs: &mut [u32], entries: &mut [usize]) -> Vec<u8> {
         let mut cuts = Vec::with_capacity(self.patches.len());
         let mut removed = 0;
         for &(at, label) in &self.patches {
@@ -1359,6 +1359,19 @@ fn emit_code(
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        #[cfg(target_os = "linux")]
+        if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
+            let miss = a.label();
+            a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+            a.bytes(&(pc as u32).to_le_bytes());
+            a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+            a.bytes(&(crate::bytecode::region::enter as *const () as usize).to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+            a.jcc(0x84, miss);
+            a.add_sp(16);
+            a.jmp(pcs[end]);
+            a.bind(miss);
+        }
         if let Some(jump) = back_edges[pc] {
             array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
         }

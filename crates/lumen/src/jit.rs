@@ -183,7 +183,7 @@ mod sys {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod sys {
+pub(crate) mod sys {
     extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
@@ -22511,7 +22511,7 @@ pub(crate) unsafe fn run_moved_env(
         chunk.jit_prepare_moved_entry(i, unsafe { &*definition_env }, &this_val, args_ref);
     // Only owned activation/materialized values survive here; the borrowed actual arguments
     // can now be moved into the frame.
-    unsafe {
+    let result = unsafe {
         run_moved_inner(
             i,
             chunk,
@@ -22523,7 +22523,11 @@ pub(crate) unsafe fn run_moved_env(
             frame,
             materialized,
         )
+    };
+    if !Rc::ptr_eq(&activation, unsafe { &*definition_env }) {
+        crate::interpreter::release_local_closures(&activation);
     }
+    result
 }
 
 #[cfg(any(
