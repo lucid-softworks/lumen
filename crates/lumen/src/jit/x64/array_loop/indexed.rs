@@ -222,6 +222,50 @@ pub(super) fn emit(
     let mut exits = Vec::new();
     super::setup(a, &pin, size, miss);
     let ops = source.jit_ops();
+    // SysV leaves XMM8..15 free above the expression stack. Cache the
+    // most frequently accessed mutable locals there across branches.
+    // Initialize all homes before entry and flush even on a side exit.
+    let mut homes = Vec::new();
+    if !cfg!(windows) {
+        let body = &ops[start..jump];
+        for &slot in &data.scalars {
+            if body
+                .iter()
+                .any(|op| matches!(*op, Op::StoreLocal(s) | Op::UpdateLocal(s, _) if s==slot))
+            {
+                let uses = body.iter().filter(|op| {
+                    matches!(**op, Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _) if s == slot)
+                }).count();
+                homes.push((slot, uses));
+            }
+        }
+        homes.sort_by_key(|&(_, uses)| std::cmp::Reverse(uses));
+        homes.truncate(8);
+    }
+    let home = |s| {
+        homes
+            .iter()
+            .position(|&(slot, _)| slot == s)
+            .map(|i| i as u8)
+    };
+    for (i, &(s, _)) in homes.iter().enumerate() {
+        a.bytes(&[0xf2, 0x45, 0x0f, 0x10, 0x87 | (i as u8) << 3]);
+        a.bytes(&(i32::from(s) * 16 + 8).to_le_bytes());
+    }
+    let load = |a: &mut Asm, dst: u8, s| {
+        if let Some(src) = home(s) {
+            a.bytes(&[0x66, 0x41, 0x0f, 0x28, 0xc0 | dst << 3 | src]);
+        } else {
+            super::load(a, dst, s);
+        }
+    };
+    let store = |a: &mut Asm, src: u8, s| {
+        if let Some(dst) = home(s) {
+            a.bytes(&[0x66, 0x44, 0x0f, 0x28, 0xc0 | dst << 3 | src]);
+        } else {
+            super::store(a, src, s);
+        }
+    };
     let mut depth = 0u8;
     let mut name = 0;
     for pc in start..jump {
@@ -229,12 +273,12 @@ pub(super) fn emit(
         let op = ops[pc];
         match op {
             Op::LoadLocal(s) => {
-                super::load(a, depth, s);
+                load(a, depth, s);
                 depth += 1;
             }
             Op::StoreLocal(s) => {
                 depth -= 1;
-                super::store(a, depth, s);
+                store(a, depth, s);
             }
             Op::LoadName(..) => {
                 a.bytes(&[0xf2, 0x0f, 0x10, 0x84 | depth << 3, 0x24]);
@@ -247,7 +291,7 @@ pub(super) fn emit(
                 depth += 1;
             }
             Op::UpdateLocal(s, kind) => {
-                super::load(a, depth, s);
+                load(a, depth, s);
                 super::super::numeric_loop::constant(a, TEMP, 1f64.to_bits());
                 let dst = if matches!(kind, UpdKind::PostInc) {
                     TEMP
@@ -256,7 +300,7 @@ pub(super) fn emit(
                 };
                 let rhs = if dst == TEMP { depth } else { TEMP };
                 a.bytes(&[0xf2, 0x0f, 0x58, 0xc0 | dst << 3 | rhs]);
-                super::store(a, dst, s);
+                store(a, dst, s);
                 if !matches!(kind, UpdKind::IncDiscard) {
                     depth += 1;
                 }
@@ -274,7 +318,14 @@ pub(super) fn emit(
             Op::BitOr | Op::BitAnd | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 depth -= 1;
                 super::truncate(a, depth - 1, false);
-                super::truncate(a, depth, true);
+                if let Op::Const(k) = ops[pc - 1] {
+                    let rhs =
+                        crate::eval::to_int32(f64::from_bits(source.jit_const_num(k).unwrap()));
+                    a.bytes(&[0xb9]);
+                    a.bytes(&rhs.to_le_bytes());
+                } else {
+                    super::truncate(a, depth, true);
+                }
                 a.bitop_result(&op, depth - 1);
             }
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
@@ -312,6 +363,9 @@ pub(super) fn emit(
                 a.bytes(&[0x4c, 0x3b, 0x8c, 0x24]);
                 a.bytes(&((shadow + 24 * arrays + 8 * i) as u32).to_le_bytes());
                 a.jcc(0x83, exit); // Includes negatives, NaN and overflow.
+
+                // Break the false dependency on the previous conversion's upper bits.
+                a.bytes(&[0x0f, 0x57, 0xc0 | TEMP << 3 | TEMP]);
                 a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc1 | TEMP << 3]);
                 a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | TEMP << 3 | index]);
                 a.jcc(0x85, exit);
@@ -331,6 +385,10 @@ pub(super) fn emit(
     a.bytes(&[0x49, 0xff, 0xc8]); // dec r8
     a.jcc(0x85, labels[0]);
     let release = |a: &mut Asm| {
+        for (i, &(s, _)) in homes.iter().enumerate() {
+            a.bytes(&[0xf2, 0x45, 0x0f, 0x11, 0x87 | (i as u8) << 3]);
+            a.bytes(&(i32::from(s) * 16 + 8).to_le_bytes());
+        }
         a.bytes(&[0x48, 0x81, 0xc4]);
         a.bytes(&size.to_le_bytes());
     };
@@ -358,7 +416,9 @@ pub(super) fn emit(
         a.jmp(pcs[pc]);
     }
     a.bind(miss);
-    release(a);
+    // Entry guards failed before the XMM homes were initialized.
+    a.bytes(&[0x48, 0x81, 0xc4]);
+    a.bytes(&size.to_le_bytes());
     pins.push(pin);
     true
 }
@@ -391,4 +451,33 @@ fn enters_indexed_loop_with_a_branch() {
         .unwrap();
     assert!(matches!(result, Completion::Value(_)));
     assert!(TRIPS.get() >= 60);
+}
+
+#[test]
+fn indexed_locals_survive_failed_entry_and_mid_loop_exit() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    let result = engine
+        .eval(
+            r#"
+        function gather(a,m,n,x) {
+            var sum=0;
+            for(var i=0;i<n;i++){
+                x++;
+                if (x>2) sum+=x;
+                sum+=a[m[i]]|0;
+            }
+            return [x,sum,i].join('/');
+        }
+        var a=[],m=[];
+        for(var j=0;j<20;j++){a.push(j);m.push(j);}
+        m[9]=45;
+        gather(a,m,20,0)+' '+gather(a,m,20,'0');
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result,Completion::Value(ref v) if v=="20/388/20 20/388/20"));
 }

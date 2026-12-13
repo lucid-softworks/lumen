@@ -7,6 +7,9 @@ mod countdown;
 mod indexed;
 #[path = "array_loop/integer.rs"]
 mod integer;
+#[cfg(not(windows))]
+#[path = "array_loop/jam.rs"]
+mod jam;
 
 use super::{Asm, Op, Source, UpdKind};
 use crate::{
@@ -43,6 +46,8 @@ pub(in crate::jit) type Pins = Vec<Box<Guards>>;
 pub(in crate::jit) enum Guards {
     Affine(Affine),
     Indexed(indexed::Data),
+    #[cfg(not(windows))]
+    Jam(jam::Nest),
 }
 
 pub(in crate::jit) struct Affine {
@@ -319,6 +324,8 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
     let g = match &*guards {
         Guards::Affine(g) => g,
         Guards::Indexed(data) => return data.prepare(ctx, views).unwrap_or(0),
+        #[cfg(not(windows))]
+        Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
@@ -504,6 +511,11 @@ pub(super) fn emit(
         || layout.entry_accessor != layout.entry_value + 8
     {
         return false;
+    }
+    #[cfg(not(windows))]
+    if let Some(nest) = jam::Nest::plan(source, head, jump) {
+        nest.emit(a, layout, pcs[head], pins);
+        return true;
     }
     let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
         return indexed::emit(a, source, layout, pcs, head, jump, pins);
