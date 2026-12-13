@@ -1,0 +1,24 @@
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  title:
+    name: Conventional PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          pattern="^($types)(\\([^()[:space:]]+\\))?!?: [^[:space:]]"
+          if [[ ! "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error::Use type(scope): description, e.g. perf(lumen): optimize constructor initialization. Scope and ! are optional."
+            echo "Allowed types: $types"
+            exit 1
+          fi
