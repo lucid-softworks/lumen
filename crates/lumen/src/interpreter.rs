@@ -3024,7 +3024,21 @@ impl Interp {
         // in-place defineProperty could have flipped them without changing the shape).
         for k in 0..crate::bytecode::PROP_IC_WAYS {
             let st = self.ic_way(cache, k).get();
-            if st.depth == 0 && b.props.shape() == st.recv_shape {
+            if st.recv_shape != b.props.shape() {
+                continue;
+            }
+            // Check creation in the same pass, before the shared stub lookup.
+            // The epoch and pinned prototype revalidate the inherited descriptors.
+            if st.depth == crate::bytecode::IC_CREATE && b.extensible {
+                let epoch = crate::value::proto_epoch();
+                let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
+                let cached = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
+                if st.mid_shape == epoch && epoch != u32::MAX && proto == cached {
+                    b.props.append_new(name.clone(), Property::plain(v.clone()), st.holder_shape);
+                    return true;
+                }
+            }
+            if st.depth == 0 {
                 if let Some((_, p)) = b.props.entry_at(st.slot as usize) {
                     if !p.accessor() && p.writable() {
                         b.props
@@ -3053,33 +3067,6 @@ impl Interp {
                             .1
                             .set_value(v.clone());
                         self.ic_insert(cache, e.st);
-                        return true;
-                    }
-                }
-            }
-        }
-        // Creation fast path (see IC_CREATE), every polymorphic way: a shared base constructor
-        // commonly initializes subclass instances that have the same empty shape but distinct
-        // prototypes. Shape + epoch + prototype identity re-prove the fill-time chain walk, and
-        // the recorded child shape makes the insert a plain append.
-        if b.extensible {
-            let shape = b.props.shape();
-            let epoch = crate::value::proto_epoch();
-            let proto_ptr = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
-            for way in 0..crate::bytecode::PROP_IC_WAYS {
-                let st = self.ic_way(cache, way).get();
-                if st.depth == crate::bytecode::IC_CREATE
-                    && st.recv_shape == shape
-                    && st.mid_shape == epoch
-                    && epoch != u32::MAX
-                {
-                    let cached_proto = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
-                    if cached_proto == proto_ptr {
-                        b.props.append_new(
-                            name.clone(),
-                            Property::plain(v.clone()),
-                            st.holder_shape,
-                        );
                         return true;
                     }
                 }
@@ -4476,7 +4463,7 @@ impl Interp {
                 }
                 let internal = b.gc_internal.get() as usize;
                 let strong = Rc::strong_count(o);
-                let keys: Vec<&str> = b.props.iter().take(4).map(|(k, _)| &**k).collect();
+                let keys = b.props.diagnostic_keys();
                 eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
                 shown += 1;
                 if shown >= 60 {

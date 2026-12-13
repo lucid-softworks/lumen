@@ -1,0 +1,28 @@
+{
+  "baseline": "302c6a669b6eaa0d5b68b743ece7f873eda6eea9",
+  "build": "cargo build --release -p lumen --bin lumen",
+  "host": "AMD Ryzen 7 PRO 8845HS, Linux x86-64, logical CPU 6, shared host",
+  "treeCommand": "taskset -c 6 <shell> scripts/bench-js-trees.js",
+  "treeUnits": "Milliseconds per 20,000 revisions. Every run checked the four Node reference checksums.",
+  "trees": [
+    {"shell": "baseline", "blank-edit": 179, "blank-export": 265, "populated-edit": 178, "populated-export": 269},
+    {"shell": "updated", "blank-edit": 51, "blank-export": 247, "populated-edit": 157, "populated-export": 247},
+    {"shell": "updated", "blank-edit": 50, "blank-export": 239, "populated-edit": 156, "populated-export": 276},
+    {"shell": "baseline", "blank-edit": 215, "blank-export": 285, "populated-edit": 182, "populated-export": 309},
+    {"shell": "baseline", "blank-edit": 190, "blank-export": 288, "populated-edit": 188, "populated-export": 266},
+    {"shell": "updated", "blank-edit": 50, "blank-export": 243, "populated-edit": 167, "populated-export": 260},
+    {"shell": "updated", "blank-edit": 51, "blank-export": 283, "populated-edit": 169, "populated-export": 262},
+    {"shell": "baseline", "blank-edit": 188, "blank-export": 267, "populated-edit": 185, "populated-export": 292},
+    {"shell": "baseline", "blank-edit": 230, "blank-export": 268, "populated-edit": 193, "populated-export": 257},
+    {"shell": "updated", "blank-edit": 49, "blank-export": 235, "populated-edit": 150, "populated-export": 243}
+  ],
+  "suiteCommand": "taskset -c 6 node scripts/bench-js-engine.mjs target/base target/release/lumen target/release/lumen target/base",
+  "suiteRevision": "1478218bdbfb0a2a01177b850f1c05a12637d14d",
+  "suiteUnits": "Upstream scores, higher is faster. Both lists preserve execution order.",
+  "scores": [
+    {"shell": "baseline", "Richards": 3400, "DeltaBlue": 1984, "Crypto": 13114, "RayTrace": 3331, "EarleyBoyer": 1398, "RegExp": 1986, "Splay": 3256, "NavierStokes": 23104, "Score": 3968},
+    {"shell": "updated", "Richards": 1605, "DeltaBlue": 830, "Crypto": 7403, "RayTrace": 5301, "EarleyBoyer": 1627, "RegExp": 2812, "Splay": 22003, "NavierStokes": 33323, "Score": 4523},
+    {"shell": "updated", "Richards": 3438, "DeltaBlue": 2197, "Crypto": 13208, "RayTrace": 5386, "EarleyBoyer": 1741, "RegExp": 3055, "Splay": 18686, "NavierStokes": 32994, "Score": 6036},
+    {"shell": "baseline", "Richards": 3135, "DeltaBlue": 2028, "Crypto": 11376, "RayTrace": 4478, "EarleyBoyer": 1510, "RegExp": 2179, "Splay": 3492, "NavierStokes": 27760, "Score": 4234}
+  ]
+}

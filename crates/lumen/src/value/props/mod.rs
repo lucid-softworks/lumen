@@ -10,6 +10,8 @@ mod elements;
 mod entries;
 #[cfg(target_arch = "x86_64")]
 use entries::Entries;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use entries::{Literal, LiteralObject};
 #[cfg(not(target_arch = "x86_64"))]
 type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
@@ -114,6 +116,16 @@ impl Default for Props {
 }
 
 impl Props {
+    /// The collector temporarily owns the registry. Even diagnostic
+    /// logging must not force allocations while traversing the graph.
+    pub(crate) fn diagnostic_keys(&self) -> Vec<&str> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(keys) = self.pending_keys() {
+            return keys;
+        }
+        self.iter().take(4).map(|(k, _)| &**k).collect()
+    }
+
     pub(crate) const PLAIN_FIELD_LIMIT: usize = shapes::INDEX_THRESHOLD;
     pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
 
@@ -147,19 +159,19 @@ impl Props {
     /// again as the caller overwrote each slot. Object-heavy parsers do this millions of times.
     /// The key/shape and lookup sidecars are the reusable part; plain property descriptors are
     /// cheaper and safer to construct directly around the moved values.
-    pub(crate) fn instantiate_plain<I>(&self, mut values: I) -> Props
+    pub(crate) fn instantiate_plain<I>(&self, values: I) -> Props
     where
         I: ExactSizeIterator<Item = Value>,
     {
-        assert_eq!(values.len(), self.entries.len(), "object-template arity");
-        let mut entries = Entries::with_capacity(self.entries.len());
-        for (key, _) in self.entries.iter() {
-            entries.push((
-                key.clone(),
-                Property::plain(values.next().expect("object-template value")),
-            ));
-        }
-        debug_assert!(values.next().is_none());
+        #[cfg(target_arch = "x86_64")]
+        let entries = self.entries.from_template(values);
+        #[cfg(not(target_arch = "x86_64"))]
+        let entries = {
+            assert_eq!(values.len(), self.entries.len(), "object-template arity");
+            self.entries.iter().zip(values)
+                .map(|((key, _), value)| (key.clone(), Property::plain(value)))
+                .collect()
+        };
         Props {
             entries,
             proto_flag: std::cell::Cell::new(false),

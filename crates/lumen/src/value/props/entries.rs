@@ -2,7 +2,10 @@
 //! tagged storage union so inline entries survive arbitrary moves. Native
 //! readers check the tag before following the vector or borrowing the
 //! inline slice. Only the first `len` inline slots are initialized.
-use super::{Property, Rc};
+use super::{Property, Props, Rc};
+use crate::bytecode::literal_factory::Strings;
+use crate::value::{Exotic, Gc, Object, Value};
+use std::cell::OnceCell;
 use std::{
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
@@ -16,6 +19,7 @@ const N: usize = 2;
 enum Storage {
     Inline([MaybeUninit<Entry>; N]),
     Heap(Vec<Entry>),
+    Pending(Pending),
 }
 
 #[repr(C)]
@@ -31,7 +35,136 @@ const _: () = {
     assert!(std::mem::align_of::<Entry>() == 8);
 };
 
+// Only primitive leaves and literal recipes can be shared. Each edge
+// creates a new JS object on observation, including identical siblings.
+#[derive(Clone)]
+pub(crate) enum Literal {
+    Primitive(Value),
+    Text(usize),
+    Array(Rc<Props>),
+    Object(Rc<LiteralObject>),
+}
+
+pub(crate) struct LiteralObject {
+    pub shape: u32,
+    pub fields: Vec<(Rc<str>, Literal)>,
+    pub nodes: usize,
+    pub observed: Rc<std::cell::Cell<usize>>,
+    pub depth: u32,
+}
+
+struct Pending {
+    template: Rc<LiteralObject>,
+    object_proto: Gc,
+    array_proto: Gc,
+    ready: OnceCell<Vec<Entry>>,
+    strings: Rc<Strings>,
+}
+
+impl LiteralObject {
+    pub(crate) fn instantiate(
+        self: &Rc<Self>,
+        object_proto: &Gc,
+        array_proto: &Gc,
+        strings: &Rc<Strings>,
+    ) -> Gc {
+        // Native entry probes always test len before accessing storage.
+        // Publish zero until we have a normal writable Vec. Shared Rust
+        // reads use a stable OnceCell, preserving repeated child identity.
+        let mut props = Props::new();
+        props.shape = self.shape;
+        props.entries.storage = Storage::Pending(Pending {
+            template: self.clone(),
+            object_proto: object_proto.clone(),
+            array_proto: array_proto.clone(),
+            ready: OnceCell::new(),
+            strings: strings.clone(),
+        });
+        Object::new_with_parts(Some(object_proto.clone()), props, Exotic::None)
+    }
+}
+impl Pending {
+    fn materialize(&self) -> &[Entry] {
+        self.ready.get_or_init(|| {
+            let count = &self.template.observed;
+            count.set(count.get().saturating_add(1));
+            self.template
+                .fields
+                .iter()
+                .map(|(key, literal)| {
+                    let value = match literal {
+                        Literal::Primitive(v) => v.clone(),
+                        Literal::Text(n) => Value::Str(self.strings.get(*n)),
+                        Literal::Array(t) => Value::Obj(Object::new_with_parts(
+                            Some(self.array_proto.clone()),
+                            t.instantiate_array_literal(),
+                            Exotic::Array,
+                        )),
+                        Literal::Object(t) => Value::Obj(t.instantiate(
+                            &self.object_proto,
+                            &self.array_proto,
+                            &self.strings,
+                        )),
+                    };
+                    (key.clone(), Property::plain(value))
+                })
+                .collect()
+        })
+    }
+}
+
+impl Props {
+    pub(super) fn pending_keys(&self) -> Option<Vec<&str>> {
+        let Storage::Pending(p) = &self.entries.storage else {
+            return None;
+        };
+        Some(
+            p.template
+                .fields
+                .iter()
+                .take(4)
+                .map(|(k, _)| &**k)
+                .collect(),
+        )
+    }
+
+    pub(in crate::value) fn visit_pending(&self, edge: &mut impl FnMut(&Gc)) -> bool {
+        if let Storage::Pending(p) = &self.entries.storage {
+            edge(&p.object_proto);
+            edge(&p.array_proto);
+            return p.ready.get().is_none();
+        }
+        false
+    }
+}
+
 impl Entries {
+    /// The template fixes the final length. Choose storage once, instead
+    /// of checking the storage tag and growth path on every field.
+    #[inline]
+    pub(super) fn from_template(&self, values: impl ExactSizeIterator<Item = Value>) -> Self {
+        let len = self.len();
+        assert_eq!(len, values.len(), "object-template arity");
+        let mut fields = self
+            .iter()
+            .zip(values)
+            .map(|((key, _), value)| (key.clone(), Property::plain(value)));
+        let storage = match len {
+            0 => Storage::Inline([const { MaybeUninit::uninit() }; N]),
+            1 => Storage::Inline([
+                MaybeUninit::new(fields.next().unwrap()),
+                MaybeUninit::uninit(),
+            ]),
+            2 => {
+                let first = fields.next().unwrap();
+                let second = fields.next().unwrap();
+                Storage::Inline([MaybeUninit::new(first), MaybeUninit::new(second)])
+            }
+            _ => Storage::Heap(fields.collect()),
+        };
+        Self { len, storage }
+    }
+
     pub(super) fn with_capacity(n: usize) -> Self {
         let storage = if n <= N {
             Storage::Inline([const { MaybeUninit::uninit() }; N])
@@ -43,7 +176,22 @@ impl Entries {
 
     #[inline]
     pub(super) fn len(&self) -> usize {
+        if self.len == 0 {
+            if let Storage::Pending(p) = &self.storage {
+                return p.template.fields.len();
+            }
+        }
         self.len
+    }
+
+    #[cold]
+    fn resolve(&mut self) {
+        if let Storage::Pending(p) = &mut self.storage {
+            p.materialize();
+            let v = p.ready.take().unwrap();
+            self.len = v.len();
+            self.storage = Storage::Heap(v);
+        }
     }
 
     #[inline]
@@ -51,6 +199,7 @@ impl Entries {
         match &self.storage {
             Storage::Inline(_) => N,
             Storage::Heap(v) => v.capacity(),
+            Storage::Pending(p) => p.template.fields.len(),
         }
     }
 
@@ -70,7 +219,11 @@ impl Entries {
 
     #[cold]
     fn grow_and_push(&mut self, item: Entry) {
-        self.spill(2 * N);
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        } else {
+            self.spill(2 * N);
+        }
         let Storage::Heap(v) = &mut self.storage else {
             unreachable!()
         };
@@ -79,6 +232,9 @@ impl Entries {
     }
 
     pub(super) fn pop(&mut self) -> Option<Entry> {
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        }
         if self.len == 0 {
             return None;
         }
@@ -86,10 +242,14 @@ impl Entries {
         match &mut self.storage {
             Storage::Inline(a) => Some(unsafe { a[self.len].assume_init_read() }),
             Storage::Heap(v) => v.pop(),
+            Storage::Pending(_) => unreachable!(),
         }
     }
 
     pub(super) fn reserve_exact(&mut self, extra: usize) {
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        }
         if let Storage::Heap(v) = &mut self.storage {
             v.reserve_exact(extra);
             return;
@@ -116,15 +276,23 @@ impl Entries {
     }
 
     pub(super) fn clear(&mut self) {
+        if matches!(self.storage, Storage::Pending(_)) {
+            *self = Self::with_capacity(0);
+            return;
+        }
         while let Some(item) = self.pop() {
             drop(item);
         }
     }
 
     pub(super) fn remove(&mut self, index: usize) -> Entry {
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        }
         assert!(index < self.len);
         let removed = match &mut self.storage {
             Storage::Heap(v) => v.remove(index),
+            Storage::Pending(_) => unreachable!(),
             Storage::Inline(a) => {
                 let old = unsafe { a[index].assume_init_read() };
                 a[index..self.len].rotate_left(1);
@@ -136,6 +304,9 @@ impl Entries {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        }
         if let Storage::Heap(v) = &mut self.storage {
             // Publish a conservative length even during unwinding.
             self.len = 0;
@@ -171,17 +342,22 @@ impl Deref for Entries {
         match &self.storage {
             Storage::Inline(a) => unsafe { slice::from_raw_parts(a.as_ptr().cast(), self.len) },
             Storage::Heap(v) => v,
+            Storage::Pending(p) => p.materialize(),
         }
     }
 }
 impl DerefMut for Entries {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
+        if matches!(self.storage, Storage::Pending(_)) {
+            self.resolve();
+        }
         match &mut self.storage {
             Storage::Inline(a) => unsafe {
                 slice::from_raw_parts_mut(a.as_mut_ptr().cast(), self.len)
             },
             Storage::Heap(v) => v,
+            Storage::Pending(_) => unreachable!(),
         }
     }
 }
@@ -237,6 +413,7 @@ mod tests {
             let payload = match &map.storage {
                 Storage::Inline(a) => std::ptr::from_ref(a).cast::<u8>(),
                 Storage::Heap(v) => std::ptr::from_ref(v).cast::<u8>(),
+                Storage::Pending(_) => unreachable!(),
             };
             assert_eq!(tag.wrapping_add(8), payload);
             assert_eq!(unsafe { *tag }, u8::from(n > N));

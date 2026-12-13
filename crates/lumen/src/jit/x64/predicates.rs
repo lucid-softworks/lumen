@@ -393,15 +393,66 @@ pub(super) fn consume_field(
     }
     let mut end = pc + 1;
     while matches!(ops.get(end), Some(Op::GetProp(..))) && end + 1 < ops.len() {
-        let Some(st) = source.site(end).preferred.filter(|s| s.depth == 0) else {
+        let site = source.site(end);
+        if site.own_pair.is_none() && !site.preferred.is_some_and(|s| s.depth == 0) {
             break;
-        };
+        }
         unpack_object(a, retry);
-        if !super::emit_prop_word(a, layout, st, None, retry) {
+        if !super::emit_site_word(a, layout, site, None, retry) {
             a.jmp(retry);
             return true;
         }
         end += 1;
+    }
+    // Compare a numeric stack operand with a borrowed numeric field.
+    // Tagged words are NaNs, so unordered comparisons retry before popping.
+    if let [cmp @ (Op::Lt | Op::Gt | Op::Le | Op::Ge), Op::JumpIfFalse(t), _, ..] = &ops[end..] {
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, retry);
+        a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2]); // xmm0 = field
+        a.bytes(&[0x66, 0x41, 0x0f, 0x2e, 0x45, 0xf8]); // field vs lhs
+        a.jcc(0x8a, retry);
+        let yes = a.label();
+        a.jcc(
+            match cmp {
+                Op::Lt => 0x87,
+                Op::Gt => 0x82,
+                Op::Le => 0x83,
+                _ => 0x86,
+            },
+            yes,
+        );
+        a.add_sp(-16);
+        a.jmp(pcs[*t as usize]);
+        a.bind(yes);
+        a.add_sp(-16);
+        a.jmp(pcs[end + 2]);
+        return true;
+    }
+    // Branch on links without acquiring and dropping a temporary owner.
+    let targets = match &ops[end..] {
+        [Op::Not, Op::JumpIfFalse(t), _, ..] => Some((pcs[*t as usize], pcs[end + 2])),
+        [Op::JumpIfFalse(t), _, ..] => Some((pcs[end + 1], pcs[*t as usize])),
+        _ => None,
+    };
+    if let Some((yes, no)) = targets {
+        a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48, 0x3d]);
+        a.bytes(&((PACK_NULL >> 48) as u32).to_le_bytes());
+        a.jcc(0x84, no);
+        a.bytes(&[0x3d]);
+        a.bytes(&((PACK_UNDEFINED >> 48) as u32).to_le_bytes());
+        a.jcc(0x84, no);
+        unpack_object(a, retry);
+        // HTMLDDA objects are falsy and never ic_plain.
+        a.mem(
+            &[0x41, 0x80],
+            0xba,
+            (layout.obj_from_rc + layout.obj_ic_plain) as i32,
+        );
+        a.bytes(&[0]);
+        a.jcc(0x84, retry);
+        a.jmp(yes);
+        return true;
     }
     if end + 1 < ops.len() && matches!(ops[end], Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..))
     {
@@ -564,4 +615,38 @@ pub(super) fn target(
         a.jcc(0x85, retry);
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_fields_retry_on_accessors_and_non_numeric_comparisons() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(8);
+    let result = engine
+        .eval(
+            r#"
+        function check(x,o) {
+            if (!o.link) return -1;
+            if (x < o.link.n) return 1;
+            if (x > o.link.n) return 2;
+            if (x <= o.link.n && x >= o.link.n) return 3;
+            return 4;
+        }
+        var a={link:{n:1,z:0},z:0}, b={z:0,link:{z:0,n:2}};
+        var total=0;
+        for(var i=0;i<500;i++) total+=check(1,i%2?a:b);
+        var calls=0;
+        Object.defineProperty(a.link,"n",{get:function(){calls++;return "5"}});
+        var gt=check(6,a), lt=check("10",a), nan=check(NaN,b);
+        b.link=null;
+        [total,gt,lt,nan,calls,check(1,b)].join("/")
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(
+        matches!(result,Completion::Value(ref v) if v=="1000/2/1/4/3/-1"),
+    );
 }

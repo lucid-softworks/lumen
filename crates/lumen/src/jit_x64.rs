@@ -707,6 +707,35 @@ fn emit_prop_word(
     true
 }
 
+// Both arms borrow into rdx. No stack or owner changes on a miss.
+fn emit_site_word(
+    a: &mut Asm,
+    layout: &crate::value::JitLayout,
+    site: background::Site,
+    recv: Option<PropRecv>,
+    miss: usize,
+) -> bool {
+    if let Some(st) = site.preferred {
+        return emit_prop_word(a, layout, st, recv, miss);
+    }
+    let Some([first, second]) = site.own_pair else {
+        return false;
+    };
+    let next = a.label();
+    let hit = a.label();
+    if !emit_prop_word(a, layout, first, recv, next) {
+        return false;
+    }
+    a.jmp(hit);
+    a.bind(next);
+    // Own reads preserve r10, except if the receiver tag check failed.
+    if !emit_prop_word(a, layout, second, recv, miss) {
+        a.jmp(miss);
+    }
+    a.bind(hit);
+    true
+}
+
 fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
     if !layout.valid {
         return None;
@@ -1294,6 +1323,19 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    if crate::bytecode::literal_factory::candidate(ops) {
+        #[cfg(not(windows))]
+        a.bytes(&[0x4c, 0x89, 0xe7]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xec, 32, 0x4c, 0x89, 0xe1]);
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&(crate::bytecode::literal_factory::enter as *const () as usize).to_le_bytes());
+        a.bytes(&[0xff, 0xd0]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xc4, 32]);
+        a.bytes(&[0x85, 0xc0]);
+        a.jcc(0x85, ret_ok);
+    }
     if layout.valid {
         ssa::function(&mut a, chunk, &pcs, layout);
     }
@@ -1945,9 +1987,9 @@ fn emit_code(
                 }
                 // A site can become polymorphic after compilation. Consult its
                 // live ways on a snapshot miss before falling back to Rust.
-                if let Some(st) = site.preferred {
+                if site.preferred.is_some() || site.own_pair.is_some() {
                     let retry = a.label();
-                    if emit_prop_word(&mut a, layout, st, Some(recv), retry) {
+                    if emit_site_word(&mut a, layout, site, Some(recv), retry) {
                         let numeric = !matches!(op, Op::GetMethod(..))
                             && field_math::emit(
                                 &mut a,
