@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/lucid-softworks/lumen/compare/v0.1.5...v0.1.6) - 2026-12-13
+
+### Added
+
+- *(node)* fill os, fs and path compatibility gaps ([#67](https://github.com/lucid-softworks/lumen/pull/67))
+
+### Other
+
+- *(lumen)* compile temporary object graphs on Linux x64 ([#71](https://github.com/lucid-softworks/lumen/pull/71))
+- *(lumen)* compile recursive calls and private records into guarded x64 regions ([#70](https://github.com/lucid-softworks/lumen/pull/70))
+- *(lumen)* defer repeated literal subtrees and speed up x64 field access ([#69](https://github.com/lucid-softworks/lumen/pull/69))
+- *(lumen)* speed up RegExp matching, splitting and guarded loops ([#68](https://github.com/lucid-softworks/lumen/pull/68))
+- *(lumen)* optimize constructor initialization, x64 conditions and RegExp replacements ([#64](https://github.com/lucid-softworks/lumen/pull/64))
+- *(lumen)* speed up RegExp searches, x64 field operations and ASCII reads ([#63](https://github.com/lucid-softworks/lumen/pull/63))
+- *(lumen)* optimize x64 loops, property access and calls ([#62](https://github.com/lucid-softworks/lumen/pull/62))
+- *(cli)* optimize Vite builds and enable Linux x86-64 runtime defaults ([#60](https://github.com/lucid-softworks/lumen/pull/60))
+
 ## [0.1.5](https://github.com/lucid-softworks/lumen/compare/v0.1.4...v0.1.5) - 2026-12-12
 
 ### Fixed
