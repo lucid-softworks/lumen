@@ -16963,3 +16963,89 @@ fn gc_sparse_registry_reindexes_surviving_objects() {
     drop(survivor);
     assert_eq!(gc_registry_stats(), (after.0, 1));
 }
+
+#[test]
+fn regexp_split_unlimited_handles_empty_matches_captures_and_overrides() {
+    assert_eq!(
+        run(r#"
+        let re = /(,)|(;)/g;
+        re.lastIndex = 7;
+        let parts = 'a,b;'.split(re);
+        let out = [JSON.stringify(parts), parts[2] === undefined, re.lastIndex, RegExp.$2];
+        out.push('a😀b'.split(/(?:)/u).join('-'), '😀'.split(/(?:)/).length,
+                 'abc'.split(/(?=b)|$/).join('-'), ''.split(/(?:)/).length,
+                 ''.split(/,/).length, 'aaa'.split(/a*/).join('-'));
+        let reads = 0;
+        Object.defineProperty(re, Symbol.match, { get() { reads++; return true; } });
+        out.push('a,b'.split(re).join('-'), reads);
+        out.join('|')
+        "#),
+        r#"["a",",",null,"b",null,";",""]|true|7|;|a-😀-b|2|a-bc|0|1|-|a-,--b|1"#
+    );
+}
+
+#[test]
+fn regexp_literal_prefix_keeps_boundaries_captures_and_branches() {
+    assert_eq!(
+        run(r#"
+        let rx = /\b(fun)(ction)\s+(\w+)/gu;
+        let s = '😀funny afunction bad function good function two fu';
+        let a = rx.exec(s), b = rx.exec(s);
+        [a.index, a[1], a[3], b[3], rx.exec(s), /foo|far/.exec('far')[0],
+         /foo(?i:bar)/.exec('foofOOfooBAR')[0], /foo(d)?/.exec('food')[1]].join('|')
+        "#),
+        "22|fun|good|two||far|fooBAR|d"
+    );
+}
+
+#[test]
+fn regexp_test_rechecks_exec_and_preserves_last_index_and_captures() {
+    assert_eq!(
+        run(r#"
+        let re = /(b)/g;
+        let out = [re.test('ab'), re.lastIndex, re.test('ab'), re.lastIndex, RegExp.$1];
+        let input = { toString() { re.exec = () => null; return 'b'; } };
+        out.push(re.test(input));
+        let sticky = /x/y;
+        sticky.lastIndex = { valueOf() { out.push('index'); return 1; } };
+        out.push(sticky.test('ax'), sticky.lastIndex);
+        let frozen = Object.freeze(/a/g);
+        try { frozen.test('a'); } catch (e) { out.push(e.name); }
+        out.join('|')
+        "#),
+        "true|2|false|0|b|false|index|true|2|TypeError"
+    );
+}
+
+#[test]
+fn regexp_ascii_case_insensitive_literals_and_wide_fallback_agree() {
+    assert_eq!(
+        run(r#"
+        let r = /cat/ig;
+        let a = r.exec('cCaTcat'), b = r.exec('cCaTcat');
+        let sticky = /Ab/iy;
+        sticky.lastIndex = 1;
+        [a.index, a[0], b.index, r.lastIndex, sticky.exec('xaB')[0],
+         /^abc$/i.test('ABC'), /xy$/i.exec('nXY')[0], /k/iu.test('K'),
+         /k/i.test('K'), /\x23a/i.test('#A')].join('|')
+        "#),
+        "1|CaT|4|7|aB|true|XY|true|false|true"
+    );
+}
+
+#[test]
+fn regexp_continuation_cache_keeps_program_and_start_position() {
+    assert_eq!(
+        run(r#"
+        let s = 'a1 b2 c3', r = /([a-z])\d/g, other = /(\d)/g, out = [];
+        for (let n = 0; n < 3; n++) {
+            out.push(s.replace(r, '!'), RegExp.$1);
+            r.lastIndex = 5;
+            out.push(r.test(s), RegExp.$1, r.lastIndex);
+            out.push(s.replace(other, '?'), RegExp.$1);
+        }
+        out.join('|')
+        "#),
+        ["! ! !|c|true|c|8|a? b? c?|3"; 3].join("|")
+    );
+}

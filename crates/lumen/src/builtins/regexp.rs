@@ -298,6 +298,18 @@ pub(super) fn install_regexp(it: &mut Interp) {
             return Err(i.make_error("TypeError", "RegExp.prototype.test requires an object"));
         }
         let s = ab(i.to_string(&arg(a, 0)))?;
+        // A boolean result needs no match array. Check after ToString, which
+        // may install a new exec method or recompile the receiver.
+        if !i.multi_realm()
+            && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+            && regexp_literal_exec_is_canonical(i)
+        {
+            if let Value::Obj(obj) = &this {
+                if let Some(re) = inherited_exec_program(i, obj) {
+                    return Ok(Value::Bool(regexp_exec_discard_direct(i, obj, &re, &s)));
+                }
+            }
+        }
         Ok(Value::Bool(!matches!(
             regexp_exec_abstract(i, &this, s)?,
             Value::Null
@@ -626,37 +638,17 @@ pub(super) fn re_sym_replace_discard_direct(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<Value, Value> {
-    let global = re.global;
-    let unicode = re.unicode;
-    if global {
+    if re.global {
+        // The intrinsic global algorithm starts at zero and terminates with a
+        // failed search resetting lastIndex. No user code can see intermediate writes.
         obj.borrow_mut()
             .props
             .get_mut("lastIndex")
-            .expect("direct replace lastIndex guard")
+            .expect("guarded lastIndex")
             .set_value(Value::Num(0.0));
-    }
-    loop {
-        let matched = regexp_exec_discard_direct(i, obj, re, input)?;
-        if !matched || !global {
-            break;
-        }
-        let empty = i
-            .regexp_last
-            .as_ref()
-            .and_then(|last| last.caps.first().copied().flatten())
-            .is_some_and(|(start, end)| start == end);
-        if empty {
-            let li = match obj.borrow().props.get("lastIndex").map(Property::value) {
-                Some(Value::Num(n)) => n as usize,
-                _ => unreachable!("direct replace lastIndex guard"),
-            };
-            let next = advance_string_index(li, input, unicode);
-            obj.borrow_mut()
-                .props
-                .get_mut("lastIndex")
-                .expect("direct replace lastIndex guard")
-                .set_value(Value::Num(next as f64));
-        }
+        regexp_discard_matches(i, re, input, true);
+    } else {
+        regexp_exec_discard_direct(i, obj, re, input);
     }
     Ok(Value::Undefined)
 }
@@ -708,7 +700,7 @@ fn literal_replace_target(
 fn replace_literal(
     i: &mut Interp,
     obj: &Gc,
-    re: &crate::regex::Regex,
+    re: &Rc<crate::regex::Regex>,
     first_unit: usize,
     input: &crate::lstr::LStr,
     replacement: &str,
@@ -739,8 +731,8 @@ fn replace_literal(
     let mut matched = false;
     loop {
         ab(i.gc_check_amortized())?;
-        let Some(caps) = (pos <= text.len())
-            .then(|| re.exec_text_shared(&text, pos))
+        let Some((start, end)) = (pos <= text.len())
+            .then(|| re.find_text_shared(&text, pos))
             .flatten()
         else {
             if re.global || re.sticky {
@@ -748,8 +740,7 @@ fn replace_literal(
             }
             break;
         };
-        let (start, end) = caps[0].unwrap();
-        update_regexp_legacy_statics(i, re, &caps, &text, input);
+        update_regexp_legacy_statics_lazy(i, re, (start, end), pos, &text, input);
         matched = true;
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
@@ -1027,10 +1018,41 @@ pub(super) fn re_sym_split_discard_fast(
     let (Value::Str(input), Value::Obj(obj), Value::Undefined) = (input, separator, limit) else {
         return None;
     };
+    let re = direct_split_program(i, obj)?;
+    // A sticky split loop that advances one unit after every miss is equivalent to one ordinary
+    // forward search for its next success. Removing `y` performs that search in the matcher while
+    // preserving the successful captures and their legacy-static side effects.
+    let search_re = if re.sticky {
+        let flags: String = re.flags.chars().filter(|&flag| flag != 'y').collect();
+        match i.compiled_regexp(&re.source, &flags) {
+            Ok(search) => search,
+            Err(Abrupt::Throw(value)) => return Some(Err(value)),
+            Err(_) => unreachable!("regexp compilation only throws"),
+        }
+    } else {
+        re
+    };
+    discard_split_matches(i, &search_re, input);
+    Some(Ok(Value::Undefined))
+}
+
+pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
     let ctor = i.extra_protos.get("%RegExpCtor%")?.clone();
+    // RegExp construction performs IsRegExp, which reads @@match even when
+    // the pattern has internal slots. Neither lookup may invoke a getter.
+    let match_key = well_known_key(i, "match")?;
+    if obj.borrow().props.contains(&match_key)
+        || !proto
+            .borrow()
+            .props
+            .get(&match_key)
+            .is_some_and(|p| !p.accessor())
+    {
+        return None;
+    }
     let split_key = well_known_key(i, "split")?;
     let species_key = well_known_key(i, "species")?;
 
@@ -1122,56 +1144,91 @@ pub(super) fn re_sym_split_discard_fast(
         return None;
     }
 
-    // A sticky split loop that advances one unit after every miss is equivalent to one ordinary
-    // forward search for its next success. Removing `y` performs that search in the matcher while
-    // preserving the successful captures and their legacy-static side effects.
-    let search_re = if re.sticky {
-        let flags: String = re.flags.chars().filter(|&flag| flag != 'y').collect();
-        match i.compiled_regexp(&re.source, &flags) {
-            Ok(search) => search,
-            Err(Abrupt::Throw(value)) => return Some(Err(value)),
-            Err(_) => unreachable!("regexp compilation only throws"),
-        }
-    } else {
-        re
-    };
-    let text = i.re_text(search_re.unicode, input);
-    let size = text.unit_index(text.len());
-    if size == 0 {
-        if let Some(whole) = search_re.find_text_shared(&text, 0) {
-            update_regexp_legacy_statics_lazy(i, &search_re, whole, 0, &text, input);
-        }
-        return Some(Ok(Value::Undefined));
-    }
+    Some(re)
+}
 
-    let unicode = search_re.unicode;
-    let mut p = 0usize;
-    let mut q = 0usize;
-    while q < size {
-        let search_start = text.elem_at_unit(q);
-        let Some(whole @ (a, e)) = search_re.find_text_shared(&text, search_start) else {
-            break;
-        };
-        let a = text.unit_index(a);
-        let e = text.unit_index(e);
-        // RegExp@@split's sticky loop stops before attempting a match at the final position.
-        if a >= size {
-            break;
+pub(crate) fn discard_split_matches(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+) {
+    split_matches(i, re, input, None);
+}
+
+/// Search in matcher elements so empty matches advance one code point in
+/// Unicode mode and one UTF-16 unit otherwise. The intrinsic sticky splitter
+/// never attempts a match at the end of a nonempty subject.
+fn split_matches(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+    mut output: Option<&mut Vec<Value>>,
+) {
+    let text = i.re_text(re.unicode, input);
+    if text.len() == 0 {
+        if let Some(whole) = re.find_text_shared(&text, 0) {
+            update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
+        } else if let Some(out) = output {
+            out.push(Value::Str(input.clone()));
         }
-        update_regexp_legacy_statics_lazy(i, &search_re, whole, search_start, &text, input);
-        if e == p {
-            q = advance_string_index(a, input, unicode);
-        } else {
-            p = e;
-            q = p;
-        }
+        return;
     }
-    Some(Ok(Value::Undefined))
+    let mut p = 0;
+    let mut q = 0;
+    while q < text.len() {
+        let captures = if output.is_some() && re.ngroups != 0 {
+            let Some(caps) = re.exec_text_shared(&text, q) else {
+                break;
+            };
+            Some(caps)
+        } else {
+            None
+        };
+        let whole = match &captures {
+            Some(caps) => caps[0],
+            None => re.find_text_shared(&text, q),
+        };
+        let Some((a, e)) = whole else { break };
+        if a == text.len() {
+            break;
+        }
+        update_regexp_legacy_statics_lazy(i, re, (a, e), q, &text, input);
+        if e == p {
+            q = a + 1;
+            continue;
+        }
+        if let Some(out) = output.as_deref_mut() {
+            out.push(Value::from_string(text.slice(p, a)));
+            if let Some(caps) = captures {
+                out.extend(caps[1..].iter().map(|span| match span {
+                    Some((start, end)) => Value::from_string(text.slice(*start, *end)),
+                    None => Value::Undefined,
+                }));
+            }
+        }
+        p = e;
+        q = e;
+    }
+    if let Some(out) = output {
+        out.push(Value::from_string(text.slice(p, text.len())));
+    }
 }
 
 pub(super) fn re_sym_split(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
     require_regexp_this(i, &this, "[Symbol.split]")?;
     let s = ab(i.to_string(&arg(a, 0)))?;
+    if !i.multi_realm()
+        && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+        && matches!(arg(a, 1), Value::Undefined)
+    {
+        if let Value::Obj(obj) = &this {
+            if let Some(re) = direct_split_program(i, obj).filter(|re| !re.sticky) {
+                let mut out = Vec::new();
+                split_matches(i, &re, &s, Some(&mut out));
+                return Ok(i.make_array(out));
+            }
+        }
+    }
     // All positions are UTF-16 unit offsets.
     let sunits: Vec<u16> = crate::jstr::units(&s);
     let size = sunits.len();

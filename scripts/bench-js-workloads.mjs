@@ -37,6 +37,31 @@ function workloads(parser, files) {
     }
     return found.join("\n");
   }
+  // Normalize request logs for a route report. Build the corpus outside the
+  // timer. Include malformed records, mixed line endings and non-ASCII paths.
+  var records = [];
+  var sections = ["orders", "café", "users", "検索", "images", "📦"];
+  for (var r = 0; r < 256; ++r) {
+    var path = "/api/" + sections[r % sections.length] + "/" + (1000 + r);
+    if (r % 3) path += "/details?lang=en&page=" + r;
+    var method = r % 5 ? "GET" : "POST";
+    var status = r % 7 ? 200 : 404;
+    records.push(r % 17 ? method + " " + path + " HTTP/1.1 " + status : "invalid record");
+  }
+  var log = records.join("\r\n") + "\nGET /health HTTP/2 204";
+  function routes() {
+    var lines = log.split(/\r?\n/);
+    var request = /^([A-Z]+) ([^? ]+)(?:\?\S*)? HTTP\/[\d.]+ (\d{3})$/;
+    var id = /\/\d+(?=\/|$)/g;
+    var report = [];
+    for (var j = 0; j < lines.length; ++j) {
+      var match = request.exec(lines[j]);
+      if (match) {
+        report.push(match[3] + " " + match[1] + " " + match[2].replace(id, "/:id"));
+      }
+    }
+    return report.join("\n");
+  }
   function measure(fn, iterations) {
     var expected = fn();
     var samples = [];
@@ -57,6 +82,7 @@ function workloads(parser, files) {
     acorn: parser.version,
     parse: measure(parse, 3),
     scan: measure(scan, 1000),
+    routes: measure(routes, 100),
   }));
 }
 
@@ -71,7 +97,7 @@ try {
   console.log("Host", process.version, "Acorn", reference.acorn, "times in ms");
   for (const engine of engines) {
     const result = run(engine);
-    for (const name of ["parse", "scan"]) {
+    for (const name of ["parse", "scan", "routes"]) {
       const { hash, length } = result[name];
       if (hash !== reference[name].hash || length !== reference[name].length) {
         throw Error(`${engine} produced different ${name} output from Node`);

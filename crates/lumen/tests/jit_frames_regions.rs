@@ -212,3 +212,116 @@ fn property_update_rechecks_writability_and_value_type() {
     "#,
     );
 }
+
+#[test]
+fn discarded_regexp_loops_keep_the_last_success_and_reset_global_replace() {
+    compare(
+        r#"
+        function exercise() {
+            var data = ['x', 'a1,a2', 'zz', 'no'], re = /a(\d)/g, sep = /(,)/;
+            function loop() {
+                for (var j = 0; j < 4; j++) {
+                    data[j].split(sep);
+                    data[j].replace(re, '$1');
+                    /v(\d)/.exec(data[j]);
+                    data[j].match(/q/g);
+                }
+                return j;
+            }
+            var out = [];
+            for (var round = 0; round < 30; round++) {
+                re.lastIndex = 8;
+                out.push(loop(), re.lastIndex, RegExp.input, RegExp.lastMatch, RegExp.$1);
+            }
+            data[1] = 'none';
+            out.push(loop(), RegExp.input, RegExp.lastMatch, RegExp.$1);
+            data[3] = 'z,z';
+            out.push(loop(), RegExp.input, RegExp.lastMatch, RegExp.$1);
+            return out.join('|');
+        }
+        exercise()
+        "#,
+    );
+}
+
+#[test]
+fn discarded_regexp_loops_decline_before_observable_operations() {
+    compare(
+        r#"
+        function exercise() {
+            var data = ['aa', 'aa', 'aa'], re = /a/g, other = /b/g, log = [];
+            function loop() {
+                for (var j = 0; j < 3; j++) {
+                    re.exec(data[j]);
+                    data[j].replace(other, '');
+                }
+            }
+            for (var n = 0; n < 30; n++) loop();
+            other = re;
+            loop();
+            log.push(re.lastIndex);
+            other = /b/g;
+            Object.defineProperty(data, 2, {get() { log.push(re.lastIndex); return 'ab'; }});
+            loop();
+            data = ['aa', 'aa', 'aa'];
+            other[Symbol.replace] = function(s) { log.push(s, re.lastIndex); };
+            loop();
+            other = /b/g;
+            re.lastIndex = {valueOf() {log.push('index'); return 1;}};
+            loop();
+            return log.join('|');
+        }
+        exercise()
+        "#,
+    );
+}
+
+#[test]
+fn discarded_regexp_loops_order_stateful_and_independent_matches() {
+    compare(
+        r#"
+        function exercise() {
+            var re = /(x)/g, data = ['x', 'x', 'x'], out = [];
+            function loop() {
+                for (var j = 0; j < 3; j++) {
+                    /(a)/.exec(data[j]);
+                    re.exec(data[j]);
+                    data[j].replace(/(b)/g, '');
+                }
+            }
+            for (var n = 0; n < 40; n++) {
+                data[2] = ['ax', 'ab', 'x', 'xb', 'z'][n % 5];
+                loop();
+                out.push(re.lastIndex, RegExp.input, RegExp.$1);
+            }
+            return out.join('|');
+        }
+        exercise()
+        "#,
+    );
+}
+
+#[test]
+fn regexp_loop_with_runtime_bound_and_string_method_override() {
+    compare(
+        r#"
+        function exercise() {
+            var data = ['a', 'b', 'aa'], re = /(a)/g, calls = 0;
+            function run(n) {
+                for (var j = 0; j < n; j++) {
+                    data[j].replace(re, 'x');
+                    /b/.exec(data[j]);
+                }
+                return [j, RegExp.input, re.lastIndex].join(',');
+            }
+            var out = [run(1), run(0), run(3), run(1.5)];
+            var original = String.prototype.replace;
+            String.prototype.replace = function() { calls++; return ''; };
+            out.push(run(2), calls);
+            String.prototype.replace = original;
+            return out.join('|');
+        }
+        exercise()
+        "#,
+    );
+}
