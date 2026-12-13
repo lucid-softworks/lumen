@@ -195,7 +195,7 @@ impl Model {
                 let Some(num) = self.index(&o).filter(|x| *x != 0) else {
                     return Some(MISS);
                 };
-                (Input::Identity(p.packed_bits()), id(num))
+                (Input::Identity(p.packed_bits(), p.writable()), id(num))
             }
             v => {
                 let Some(n) = word(&v) else { return Some(MISS) };
@@ -296,6 +296,9 @@ impl Model {
                     m.read(holder, slot, dest)?;
                 }
             }
+        }
+        // Resolve inherited fields only after all prototype descriptors are filled.
+        for j in 1..m.objects.len() {
             let proto = m.resolve(j, "prototype");
             if proto < REF {
                 continue;
@@ -307,9 +310,23 @@ impl Model {
                     if i.value_is_constructor(&Value::Obj(m.objects[j].clone()))
                         && proto != m.array =>
                 {
-                    // Every potential CreateDataProperty must take the
-                    // ordinary absent path, even for inherited setters.
-                    if m.fields.iter().any(|key| m.path(p, key).is_some()) {
+                    // A writable inherited method can share a name with a
+                    // private field. Never materialize such slots on output.
+                    if m.fields.iter().any(|key| {
+                        let Some((holder, slot)) = m.path(p, key) else {
+                            return false;
+                        };
+                        let value = m.resolve(p, key);
+                        m.output.is_some()
+                            || !(REF..FRESH).contains(&value)
+                            || !m.objects[holder]
+                                .borrow()
+                                .props
+                                .entry_at(slot)
+                                .unwrap()
+                                .1
+                                .writable()
+                    }) {
                         continue;
                     }
                 }

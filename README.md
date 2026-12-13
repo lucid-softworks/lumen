@@ -275,6 +275,13 @@ the same combined script on each engine with a 15-minute timeout. To use a
 local checkout instead, set `JS_ENGINE_BENCHMARK_DIR` to its root. Compare
 scores on the same machine. The public Ubuntu leaderboard uses its own hardware.
 
+On Linux x86-64 the graph JIT can trace a method loop over private objects.
+It records branches and object addresses, then emits native code that runs
+the loop on a fresh graph for every call. A failed guard discards the private
+graph and falls back to ordinary execution. To isolate the cost of tracing,
+compare `scripts/run-v8bench.sh richards` with
+`LUMEN_JIT_NO_TRACE=1 scripts/run-v8bench.sh richards` on the same build.
+
 On x86-64, functions with 128–8,192 bytecode operations that cross the call
 threshold can run in the bytecode VM while a worker emits machine code. The
 JavaScript thread installs the result on a later call. Functions compiled on

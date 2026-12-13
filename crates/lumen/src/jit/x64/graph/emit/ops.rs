@@ -31,11 +31,12 @@ impl Emitter<'_> {
         self.a.bytes(&[0xa8, 4]);
         self.fail(0x84)
     }
-    pub(super) fn element(&mut self, sp: i32, write: bool) {
-        let base = if write { sp - 12 } else { sp - 8 };
+    pub(super) fn element(&mut self, sp: i32, write: bool, receiver: Option<u16>) {
+        let index = if write { sp - 8 } else { sp - 4 };
+        let base = receiver.map(local).unwrap_or(index - 4);
         self.load(base);
         self.array_check();
-        self.load_c(base + 4);
+        self.load_c(index);
         self.a.bytes(&[0x41, 0x3b, 0x4c, 7, 4]);
         self.fail(0x83);
         self.heap(0x8b, 7, 12);
@@ -46,7 +47,7 @@ impl Emitter<'_> {
             self.heap(0x89, 7, 0)
         } else {
             self.heap(0x8b, 7, 0);
-            self.store(base)
+            self.store(if receiver.is_some() { index } else { base })
         }
     }
     // All singleton tags other than true and nonempty strings are falsy.
@@ -189,6 +190,11 @@ impl Emitter<'_> {
             self.number(0);
             match op {
                 Add | Sub | Mul | Div => self.arithmetic(op),
+                // Signed 29-bit operands are closed under these operations.
+                BitAnd => self.a.bytes(&[0x21, 0xc8]),
+                BitOr => self.a.bytes(&[0x09, 0xc8]),
+                BitXor => self.a.bytes(&[0x31, 0xc8]),
+                Shr => self.a.bytes(&[0xd3, 0xf8]),
                 Lt | Le | Gt | Ge => {
                     self.a.bytes(&[0x39, 0xc8]);
                     self.boolean(match op {
