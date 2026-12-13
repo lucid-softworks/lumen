@@ -191,6 +191,11 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         Some(v) => ctx.coerce_string(v)?.to_string(),
     };
     let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    if let Some(bits) = args.get(2).and_then(Value::as_num_opt) {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(bits as u32);
+    }
     let file = match mode.as_str() {
         "r" => opts.read(true).open(&path),
         "w" => opts.write(true).create(true).truncate(true).open(&path),

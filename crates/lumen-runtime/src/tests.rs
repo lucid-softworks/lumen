@@ -2448,3 +2448,124 @@ fn posix_resolve_and_dirname_match_node_vectors() {
     "#));
     assert_eq!(out.lines(), ["ok"]);
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn node_os_live_host_data() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const os = require("node:os");
+        console.log(os.totalmem() > 0, os.freemem() <= os.totalmem(), os.uptime() > 0);
+        const load = os.loadavg();
+        console.log(load.length, load.every(n => Number.isFinite(n) && n >= 0));
+        const user = os.userInfo();
+        console.log(user.uid === process.geteuid(), user.gid >= 0, user.username.length > 0,
+          os.userInfo({encoding:"buffer"}).username.toString() === user.username);
+        const cpus = os.cpus();
+        console.log(cpus.length > 0, cpus.some(c => c.times.user + c.times.idle > 0));
+        const ips = Object.values(os.networkInterfaces()).flat();
+        console.log(ips.some(i => i.internal && i.address === "127.0.0.1" && i.family === "IPv4"),
+          ips.every(i => i.cidr.startsWith(i.address + "/") && i.mac.length === 17));
+        console.log(os.version().length > 0, os.release().length > 0, os.hostname().length > 0);
+        console.log(os.constants.errno.ENOENT, os.constants.signals.SIGTERM, os.constants.priority.PRIORITY_HIGH);
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true true true",
+            "3 true",
+            "true true true true",
+            "true true",
+            "true true",
+            "true true true",
+            "2 15 -14"
+        ]
+    );
+}
+
+#[test]
+fn node_paths_and_disposable_directories() {
+    let dir = TempDir::new("dispose");
+    let prefix = dir.path("temp-");
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+        const fs = require("node:fs"), path = require("node:path");
+        console.log(path.format({{name:"x", ext:"js"}}), path.parse("x.js").dir === "", path.extname("..") === "");
+        console.log(path.matchesGlob("src/a.js", "**/[ab].{{js,ts}}"), path.matchesGlob(".env","*"), path.matchesGlob("a/b/c","a/*"));
+        let saved;
+        {{
+          using tmp = fs.mkdtempDisposableSync({prefix:?});
+          saved = tmp.path;
+          fs.writeFileSync(path.join(saved,"test"),"data");
+          console.log(fs.statSync(saved).mode & 63, saved.length - {prefix:?}.length);
+        }}
+        console.log(fs.existsSync(saved));
+        (async () => {{
+          const tmp = await require("node:fs/promises").mkdtempDisposable({prefix:?}, "buffer");
+          console.log(Buffer.isBuffer(tmp.path), fs.existsSync(tmp.path));
+          await tmp[Symbol.asyncDispose]();
+          console.log(fs.existsSync(tmp.path));
+          const other = await fs.promises.mkdtempDisposable({prefix:?});
+          await other.remove();
+          console.log(fs.existsSync(other.path));
+        }})().catch(e => console.log(String(e)));
+    "#
+        ),
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "x.js true true",
+            "true false false",
+            "0 6",
+            "false",
+            "true true",
+            "false",
+            "false"
+        ]
+    );
+}
+
+#[test]
+fn node_utf8_stream_flush_rotate_and_end() {
+    let dir = TempDir::new("utf8-stream");
+    let first = dir.path("first.log");
+    let second = dir.path("nested/second.log");
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+        const fs = require("node:fs");
+        const stream = new fs.Utf8Stream({{fd:{first:?}, sync:true, mode:0o600, minLength:10, maxLength:12, mkdir:true}});
+        stream.on("drop", s => console.log("drop",s));
+        stream.write("héllo");
+        console.log(fs.statSync({first:?}).size, fs.statSync({first:?}).mode & 63);
+        stream.write("discard");
+        stream.flushSync();
+        stream.write("!");
+        stream.reopen({second:?});
+        stream.write("last");
+        stream.end();
+        console.log(fs.readFileSync({first:?},"utf8"),fs.readFileSync({second:?},"utf8"));
+        const fd = fs.openSync({second:?}, "a");
+        if (fd <= 2) throw new Error("File descriptor overlaps stdio");
+        const asyncStream = new fs.Utf8Stream({{fd}});
+        asyncStream.on("drain", () => asyncStream.end());
+        asyncStream.on("finish", () => console.log("finish"));
+        asyncStream.on("close", () => console.log(fs.readFileSync({second:?},"utf8")));
+        asyncStream.write(" line");
+    "#
+        ),
+    );
+    assert_eq!(
+        out.lines(),
+        ["0 0", "drop discard", "héllo! last", "finish", "last line"]
+    );
+}

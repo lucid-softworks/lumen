@@ -187,6 +187,14 @@ const nodeFs = {
     const dir = __node.mkdtemp(toPath(prefix));
     return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
   },
+  mkdtempDisposableSync(prefix, options) {
+    const path = nodeFs.mkdtempSync(prefix, options);
+    // Capture the absolute path before callers can change cwd or mutate a Buffer.
+    const raw = toPath(path);
+    const fullPath = __builtins.get("path").isAbsolute(raw) ? raw : process.cwd() + "/" + raw;
+    const remove = () => nodeFs.rmSync(fullPath, { recursive: true });
+    return { path, remove, [Symbol.dispose]: remove };
+  },
   realpathSync(path) {
     return __node.realpath(toPath(path));
   },
@@ -196,7 +204,8 @@ const nodeFs = {
 
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
-    return __fs_native.openSync(toPath(path), flagToMode(flags));
+    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
+    return __fs_native.openSync(toPath(path), flagToMode(flags), mode);
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
@@ -766,6 +775,108 @@ nodeFs.WriteStream = WriteStream;
 nodeFs.FileReadStream = ReadStream;
 nodeFs.FileWriteStream = WriteStream;
 
+// Buffered UTF-8 log writer. Lumen's descriptor writes consume the full buffer.
+// Defer non-sync batches to the next tick so consecutive writes share one flush.
+class Utf8Stream extends __builtins.get("events") {
+  constructor(options = {}) {
+    super();
+    const { fd, minLength = 0, maxLength = 0, periodicFlush = 0, mode,
+      sync = false, fsync = false, append = true, mkdir = false, contentMode = "utf8" } = options;
+    if (typeof fd !== "string" && !(Number.isInteger(fd) && fd >= 0)) {
+      throw new TypeError("fd must be a file path or a non-negative integer");
+    }
+    for (const n of [minLength, maxLength, periodicFlush]) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError("Expected a non-negative integer");
+    }
+    if (contentMode !== "utf8" && contentMode !== "buffer") throw new TypeError("Invalid contentMode");
+    Object.assign(this, { minLength, maxLength, periodicFlush, mode, sync, fsync, append, mkdir, contentMode });
+    this._chunks = [];
+    this._length = 0;
+    this._closed = false;
+    this.writing = false;
+    this.file = typeof fd === "string" ? fd : null;
+    this.fd = this.file === null ? fd : this._open(fd);
+    if (periodicFlush) this._timer = setInterval(() => this.flush(), periodicFlush);
+    process.nextTick(() => { if (!this._closed) this.emit("ready"); });
+  }
+  _open(file) {
+    if (this.mkdir) nodeFs.mkdirSync(__builtins.get("path").dirname(file), { recursive: true });
+    return nodeFs.openSync(file, this.append ? "a" : "w", this.mode);
+  }
+  write(data) {
+    if (this._closed) throw new Error("Stream is closed");
+    if (this.contentMode === "utf8" ? typeof data !== "string" : !Buffer.isBuffer(data)) {
+      throw new TypeError("Invalid data for " + this.contentMode + " stream");
+    }
+    const bytes = typeof data === "string" ? Buffer.from(data) : data;
+    if (this.maxLength && this._length + bytes.length > this.maxLength) {
+      this.emit("drop", data);
+      return this._length < Math.max(16387, this.minLength);
+    }
+    if (!bytes.length) return true;
+    this._chunks.push(bytes);
+    this._length += bytes.length;
+    if (this._length > this.minLength) {
+      if (this.sync) this.flushSync();
+      else if (!this.writing) {
+        this.writing = true;
+        process.nextTick(() => {
+          this.writing = false;
+          if (!this._closed) this.flush();
+        });
+      }
+    }
+    return this._length < Math.max(16387, this.minLength);
+  }
+  flushSync() {
+    if (!this._length) return;
+    const bytes = Buffer.concat(this._chunks);
+    if (this.file === null && (this.fd === 1 || this.fd === 2)) {
+      (this.fd === 1 ? process.stdout : process.stderr).write(bytes);
+    } else {
+      nodeFs.writeSync(this.fd, bytes);
+      if (this.fsync) nodeFs.fsyncSync(this.fd);
+    }
+    this._chunks = [];
+    this._length = 0;
+  }
+  flush(cb) {
+    try { this.flushSync(); }
+    catch (e) { if (cb) cb(e); else this.emit("error", e); return; }
+    if (cb) cb();
+    this.emit("drain");
+  }
+  reopen(file = this.file) {
+    if (this._closed || typeof file !== "string") throw new Error("Cannot reopen stream");
+    this.flushSync();
+    const next = this._open(file);
+    this._closeFd();
+    this.file = file;
+    this.fd = next;
+    process.nextTick(() => { if (!this._closed) this.emit("ready"); });
+  }
+  _closeFd() {
+    if (this.file !== null || this.fd > 2) nodeFs.closeSync(this.fd);
+  }
+  end() {
+    if (this._closed) return;
+    try { this.flushSync(); }
+    catch (e) { this.destroy(); this.emit("error", e); return; }
+    process.nextTick(() => this.emit("finish"));
+    this.destroy();
+  }
+  destroy() {
+    if (this._closed) return;
+    this._closed = true;
+    if (this._timer) clearInterval(this._timer);
+    this._chunks = [];
+    this._length = 0;
+    this._closeFd();
+    process.nextTick(() => this.emit("close"));
+  }
+}
+nodeFs.Utf8Stream = Utf8Stream;
+
 // ---- Promises API ----
 // A FileHandle over an open fd, mirroring node:fs/promises' FileHandle.
 class FileHandle {
@@ -877,6 +988,11 @@ const fsPromises = {
   lutimes: promised(nodeFs.lutimesSync),
   truncate: promised(nodeFs.truncateSync),
   mkdtemp: promised(nodeFs.mkdtempSync),
+  async mkdtempDisposable(prefix, options) {
+    const dir = nodeFs.mkdtempDisposableSync(prefix, options);
+    const remove = promised(dir.remove);
+    return { __proto__: null, path: dir.path, remove, [Symbol.asyncDispose]: remove };
+  },
   realpath: promised(nodeFs.realpathSync),
   opendir: promised(opendirSyncImpl),
   glob: (pattern, options) => {
