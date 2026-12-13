@@ -32,6 +32,9 @@ mod ssa;
 mod numeric_loop;
 #[path = "jit/x64/predicates.rs"]
 mod predicates;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/trace/mod.rs"]
+pub(crate) mod trace;
 
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,

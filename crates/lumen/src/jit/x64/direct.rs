@@ -72,6 +72,22 @@ unsafe extern "C" fn invoke(
     }
     #[cfg(target_os = "linux")]
     if ic.env == std::rc::Rc::as_ptr(&i.global_env) {
+        if method {
+            if let Some(Some(trace)) = (*ic.chunk_raw).numeric_trace.get() {
+                if let Some(value) =
+                    trace.run(i, &*callee.sub(1), std::slice::from_raw_parts(args, argc))
+                {
+                    i.gc_tick = tick;
+                    for k in 0..argc {
+                        ptr::drop_in_place(args.add(k));
+                    }
+                    ptr::drop_in_place(callee);
+                    ptr::drop_in_place(callee.sub(1));
+                    callee.sub(1).write(value);
+                    return callee.sub(1).add(1) as usize;
+                }
+            }
+        }
         if let Some(code) = (*ic.chunk_raw).graph_code.get() {
             if let Some(value) = code.run(i, std::slice::from_raw_parts(args, argc)) {
                 i.gc_tick = tick;

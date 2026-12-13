@@ -5613,6 +5613,22 @@ impl Interp {
         }
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         if ic.env == Rc::as_ptr(&self.global_env) && !self.constructing {
+            let chunk = unsafe { &*ic.chunk };
+            if chunk.jit_runs.get() == 4 || chunk.numeric_trace.get().is_some() {
+                let inputs = unsafe { std::slice::from_raw_parts(args, argc) };
+                if let Some(value) =
+                    crate::jit::x64::trace::run(self, chunk, unsafe { &*this_slot }, inputs)
+                {
+                    self.depth -= 1;
+                    unsafe {
+                        for k in 0..argc {
+                            std::ptr::drop_in_place(args.add(k));
+                        }
+                        std::ptr::drop_in_place(this_slot.cast_mut());
+                    }
+                    return Ok(value);
+                }
+            }
             // A successful graph entry only accepts scalar arguments. The receiver
             // is the sole remaining owner to release on this committed path.
             if let Some(code) = unsafe { &*ic.chunk }.graph_code.get() {
@@ -5711,6 +5727,10 @@ impl Interp {
             return;
         }
         let global_env = self.global_env.clone();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if matches!(chunk.numeric_trace.get(), Some(Some(_))) {
+            return;
+        }
         let plan = crate::bytecode::plan_inlines(chunk, func, &global_env, caller_env);
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let graph = (caller_env == Rc::as_ptr(&global_env))

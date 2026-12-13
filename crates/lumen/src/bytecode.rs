@@ -749,6 +749,8 @@ pub struct Chunk {
     literal_program: literal_factory::Cache,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::x64::graph::Code>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) numeric_trace: std::cell::OnceCell<Option<Box<crate::jit::x64::trace::Code>>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -2184,6 +2186,8 @@ fn compile_inner(
         literal_program: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         graph_code: Default::default(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
