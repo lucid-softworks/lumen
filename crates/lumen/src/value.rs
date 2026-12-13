@@ -1435,6 +1435,8 @@ impl Property {
 
 pub(crate) mod gc_edges;
 mod props;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use props::{Literal, LiteralObject};
 pub use props::Props;
 pub(crate) use props::{
     bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr, MIRROR_ALL_I32,

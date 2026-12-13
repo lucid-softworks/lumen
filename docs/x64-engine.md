@@ -63,6 +63,43 @@ bun scripts/bench-js-graphs.js
 target/release/lumen scripts/bench-js-graphs.js
 ```
 
+## Tree workloads
+
+Splay updates a search tree and checks its sorted keys after timing. It
+allocates a payload for each insertion but never inspects the payload.
+Keep the upstream workload and its score unchanged for comparisons.
+
+Run `scripts/bench-js-trees.js` separately to measure the cost of reading
+and editing the allocated data. This synthetic workload builds split-pane
+layouts and keeps the latest 64 revisions. Blank layouts start with equal
+panes. Populated layouts assign a distinct ID to each pane. Each edit moves
+a cursor and checks that a sibling's cursor stayed independent. The export
+cases also read every pane after every edit. All cases traverse every
+retained revision and check the result against a Node reference.
+
+```sh
+node scripts/bench-js-trees.js
+target/release/lumen scripts/bench-js-trees.js
+```
+
+Each line reports the case, elapsed milliseconds for 20,000 revisions and
+the checksum. Compare times for the same case across builds. These timings
+exclude warmup and include the final traversal. They do not measure UI
+rendering or disk I/O.
+
+The [December 13 runs](benchmarks/x64-trees-2026-12-13.json) compare
+`302c6a66` with the updated x86-64 shell on a shared host. The median of
+five runs per shell fell from 190 to 50 ms for blank edits, 268 to 243 ms
+for blank exports, 185 to 157 ms for populated edits and 269 to 260 ms for
+populated exports. The last difference is small relative to run variability.
+
+For pure recursive functions with repeated arguments, the JIT can reuse
+a construction plan and allocate children when accessed. Each child has
+its own identity. Calls with different argument expressions can skip the
+probe. The engine also samples how many records are read and returns to
+ordinary construction for workloads that traverse most of the tree.
+The timing includes these decisions and any fallback work.
+
 ## Follow-up to #62
 
 The [follow-up measurements](benchmarks/x64-followup-2026-12-12.json)

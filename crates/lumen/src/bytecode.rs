@@ -34,6 +34,8 @@ pub(crate) mod inline_closure;
 mod inline_frames;
 mod inlining;
 mod iterator_entry;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod literal_factory;
 #[cfg(test)]
 mod logical_assignment;
 mod name_path;
@@ -739,6 +741,8 @@ pub struct Chunk {
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
+    #[cfg(target_arch = "x86_64")]
+    literal_program: literal_factory::Cache,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -2168,6 +2172,8 @@ fn compile_inner(
         initializer_plan: std::cell::OnceCell::new(),
         arguments_forwarder: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
+        #[cfg(target_arch = "x86_64")]
+        literal_program: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
@@ -5742,6 +5748,15 @@ impl Chunk {
             (1..PROP_IC_WAYS).all(|way| self.caches[idx as usize + way].get().depth == IC_EMPTY);
         (st.depth != IC_EMPTY && mono).then_some(st)
     }
+    /// A pair of own data layouts can share a borrowed field consumer.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_own_pair(&self, idx: u32) -> Option<[IcState; 2]> {
+        let ways = &self.caches[idx as usize..][..PROP_IC_WAYS];
+        let mut own = ways.iter().map(|way| way.get()).filter(|s| s.depth == 0);
+        let pair = [own.next()?, own.next()?];
+        own.next().is_none().then_some(pair)
+    }
+
     /// The property-cache way for one exact receiver shape at a polymorphic site. Region
     /// planners use this when an earlier guarded discriminator has already proved the receiver
     /// shape (for example, one arm of a virtual task dispatch). Returning `None` for duplicate

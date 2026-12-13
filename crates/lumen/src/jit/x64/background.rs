@@ -20,6 +20,7 @@ pub(super) struct Guard {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Site {
     pub cache: usize,
+    pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
     pub array: bool,
@@ -53,6 +54,9 @@ impl Site {
             | Op::GetPropLocal(_, _, c) => {
                 site.cache = chunk.jit_cache_ptr(c);
                 site.preferred = chunk.jit_cache_preferred(c);
+                if site.preferred.is_none() && !matches!(chunk.jit_ops()[pc], Op::GetMethod(..)) {
+                    site.own_pair = chunk.jit_own_pair(c);
+                }
                 if let Op::GetPropLocal(_, n, _) | Op::GetProp(n, _) | Op::GetPropThis(n, _) =
                     chunk.jit_ops()[pc]
                 {
