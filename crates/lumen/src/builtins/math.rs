@@ -39,7 +39,7 @@ pub(super) fn install_math(it: &mut Interp) {
         };
     }
     unary!("abs", f64::abs);
-    unary!("floor", f64::floor);
+    it.def_method(&math, "floor", 1, nf_math_floor);
     unary!("ceil", f64::ceil);
     // Math.round ties toward +Inf and keeps a negative sign for [-0.5, 0). Computed from floor(x)
     // (not floor(x + 0.5), which wrongly rounds up e.g. 0.5 - ε/4 and some large odd integers).
@@ -196,40 +196,13 @@ pub(super) fn install_math(it: &mut Interp) {
     unary!("atan", f64::atan);
     unary!("asin", f64::asin);
     unary!("acos", f64::acos);
-    it.def_method(&math, "pow", 2, |i, _t, a| {
-        let base = ab(i.to_number(&arg(a, 0)))?;
-        let exp = ab(i.to_number(&arg(a, 1)))?;
-        // Number::exponentiate special cases Rust's powf doesn't share: a NaN exponent is NaN even
-        // for base 1, and a base of ±1 with an infinite exponent is NaN.
-        let r = if exp.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
-            f64::NAN
-        } else {
-            base.powf(exp)
-        };
-        Ok(Value::Num(r))
-    });
+    it.def_method(&math, "pow", 2, nf_math_pow);
     it.def_method(&math, "atan2", 2, |i, _t, a| {
         Ok(Value::Num(
             ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
         ))
     });
-    it.def_method(&math, "max", 2, |i, _t, a| {
-        // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
-        let mut nums = Vec::with_capacity(a.len());
-        for v in a {
-            nums.push(ab(i.to_number(v))?);
-        }
-        let mut m = f64::NEG_INFINITY;
-        for &n in &nums {
-            if n.is_nan() {
-                return Ok(Value::Num(f64::NAN));
-            }
-            if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
-                m = n;
-            }
-        }
-        Ok(Value::Num(m))
-    });
+    it.def_method(&math, "max", 2, nf_math_max);
     it.def_method(&math, "min", 2, |i, _t, a| {
         let mut nums = Vec::with_capacity(a.len());
         for v in a {
@@ -299,4 +272,39 @@ fn fsum_exact(values: &[f64]) -> f64 {
         }
     }
     hi
+}
+
+pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    let base = ab(i.to_number(&arg(a, 0)))?;
+    let exp = ab(i.to_number(&arg(a, 1)))?;
+    // Number::exponentiate special cases Rust's powf doesn't share: a NaN exponent is NaN even
+    // for base 1, and a base of ±1 with an infinite exponent is NaN.
+    let r = if exp.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    };
+    Ok(Value::Num(r))
+}
+
+pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
+    let mut nums = Vec::with_capacity(a.len());
+    for v in a {
+        nums.push(ab(i.to_number(v))?);
+    }
+    let mut m = f64::NEG_INFINITY;
+    for &n in &nums {
+        if n.is_nan() {
+            return Ok(Value::Num(f64::NAN));
+        }
+        if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
+            m = n;
+        }
+    }
+    Ok(Value::Num(m))
+}
+
+pub(crate) fn nf_math_floor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.floor()))
 }
