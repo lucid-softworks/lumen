@@ -21,6 +21,7 @@ enum Storage {
     Heap(Vec<Entry>),
     Pending(Pending),
     Function(FunctionEntries),
+    Graph(Box<DeferredGraph>),
 }
 
 #[repr(C)]
@@ -52,6 +53,33 @@ pub(crate) struct LiteralObject {
     pub nodes: usize,
     pub observed: Rc<std::cell::Cell<usize>>,
     pub depth: u32,
+}
+
+pub(crate) trait RecordGraph: std::any::Any {
+    fn visit(&self, edge: &mut dyn FnMut(&Gc));
+    fn roots(&self) -> Vec<Value>;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+struct DeferredGraph {
+    keys: Vec<Rc<str>>,
+    graph: std::cell::RefCell<Option<Box<dyn RecordGraph>>>,
+    ready: OnceCell<Vec<Entry>>,
+}
+impl DeferredGraph {
+    fn materialize(&self) -> &[Entry] {
+        self.ready.get_or_init(|| {
+            // Release the compact snapshot as soon as the real objects
+            // take ownership of the live edges.
+            let graph = self.graph.take().expect("unresolved graph");
+            let values = graph.roots();
+            assert_eq!(self.keys.len(), values.len());
+            self.keys
+                .iter()
+                .cloned()
+                .zip(values.into_iter().map(Property::plain))
+                .collect()
+        })
+    }
 }
 
 struct Pending {
@@ -145,6 +173,30 @@ impl Pending {
 }
 
 impl Props {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn defer_graph(&mut self, keys: Vec<Rc<str>>, graph: Box<dyn RecordGraph>) {
+        self.entries = Entries {
+            len: 0,
+            storage: Storage::Graph(Box::new(DeferredGraph {
+                keys,
+                graph: std::cell::RefCell::new(Some(graph)),
+                ready: Default::default(),
+            })),
+        };
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn private_graph<T: 'static>(&mut self) -> Option<&mut T> {
+        let Storage::Graph(g) = &mut self.entries.storage else {
+            return None;
+        };
+        g.graph.get_mut().as_mut()?.as_any_mut().downcast_mut()
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn record_candidate(&self) -> bool {
+        !self.proto_flag.get()
+            && self.elems.packed_ref().is_none()
+            && !matches!(self.entries.storage, Storage::Graph(_))
+    }
     pub(crate) fn defer_function_properties(
         owner: &Gc,
         function: Rc<crate::ast::Function>,
@@ -164,6 +216,9 @@ impl Props {
     }
 
     pub(super) fn pending_keys(&self) -> Option<Vec<&str>> {
+        if let Storage::Graph(g) = &self.entries.storage {
+            return Some(g.keys.iter().map(|k| &**k).collect());
+        }
         if matches!(self.entries.storage, Storage::Function(_)) {
             return Some(vec!["length", "name", "prototype"]);
         }
@@ -181,6 +236,13 @@ impl Props {
     }
 
     pub(in crate::value) fn visit_pending(&self, edge: &mut impl FnMut(&Gc)) -> bool {
+        if let Storage::Graph(g) = &self.entries.storage {
+            if let Some(graph) = g.graph.borrow().as_ref() {
+                graph.visit(edge);
+                return true;
+            }
+            return false;
+        }
         if let Storage::Function(f) = &self.entries.storage {
             edge(&f.object_proto);
             return f.ready.get().is_none();
@@ -233,6 +295,9 @@ impl Entries {
     #[inline]
     pub(super) fn len(&self) -> usize {
         if self.len == 0 {
+            if let Storage::Graph(g) = &self.storage {
+                return g.keys.len();
+            }
             if matches!(self.storage, Storage::Function(_)) {
                 return 3;
             }
@@ -245,7 +310,12 @@ impl Entries {
 
     #[cold]
     fn resolve(&mut self) {
-        if let Storage::Function(f) = &mut self.storage {
+        if let Storage::Graph(g) = &mut self.storage {
+            g.materialize();
+            let v = g.ready.take().unwrap();
+            self.len = v.len();
+            self.storage = Storage::Heap(v);
+        } else if let Storage::Function(f) = &mut self.storage {
             f.materialize();
             let v = f.ready.take().unwrap();
             self.len = v.len();
@@ -265,6 +335,7 @@ impl Entries {
             Storage::Heap(v) => v.capacity(),
             Storage::Pending(p) => p.template.fields.len(),
             Storage::Function(_) => 3,
+            Storage::Graph(g) => g.keys.len(),
         }
     }
 
@@ -284,7 +355,10 @@ impl Entries {
 
     #[cold]
     fn grow_and_push(&mut self, item: Entry) {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         } else {
             self.spill(2 * N);
@@ -297,7 +371,10 @@ impl Entries {
     }
 
     pub(super) fn pop(&mut self) -> Option<Entry> {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         }
         if self.len == 0 {
@@ -307,12 +384,15 @@ impl Entries {
         match &mut self.storage {
             Storage::Inline(a) => Some(unsafe { a[self.len].assume_init_read() }),
             Storage::Heap(v) => v.pop(),
-            Storage::Pending(_) | Storage::Function(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
         }
     }
 
     pub(super) fn reserve_exact(&mut self, extra: usize) {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         }
         if let Storage::Heap(v) = &mut self.storage {
@@ -341,7 +421,10 @@ impl Entries {
     }
 
     pub(super) fn clear(&mut self) {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             *self = Self::with_capacity(0);
             return;
         }
@@ -351,13 +434,16 @@ impl Entries {
     }
 
     pub(super) fn remove(&mut self, index: usize) -> Entry {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         }
         assert!(index < self.len);
         let removed = match &mut self.storage {
             Storage::Heap(v) => v.remove(index),
-            Storage::Pending(_) | Storage::Function(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
             Storage::Inline(a) => {
                 let old = unsafe { a[index].assume_init_read() };
                 a[index..self.len].rotate_left(1);
@@ -369,7 +455,10 @@ impl Entries {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         }
         if let Storage::Heap(v) = &mut self.storage {
@@ -409,13 +498,17 @@ impl Deref for Entries {
             Storage::Heap(v) => v,
             Storage::Pending(p) => p.materialize(),
             Storage::Function(f) => f.materialize(),
+            Storage::Graph(g) => g.materialize(),
         }
     }
 }
 impl DerefMut for Entries {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        if matches!(self.storage, Storage::Pending(_) | Storage::Function(_)) {
+        if matches!(
+            self.storage,
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+        ) {
             self.resolve();
         }
         match &mut self.storage {
@@ -423,7 +516,7 @@ impl DerefMut for Entries {
                 slice::from_raw_parts_mut(a.as_mut_ptr().cast(), self.len)
             },
             Storage::Heap(v) => v,
-            Storage::Pending(_) | Storage::Function(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
         }
     }
 }
@@ -479,7 +572,7 @@ mod tests {
             let payload = match &map.storage {
                 Storage::Inline(a) => std::ptr::from_ref(a).cast::<u8>(),
                 Storage::Heap(v) => std::ptr::from_ref(v).cast::<u8>(),
-                Storage::Pending(_) | Storage::Function(_) => unreachable!(),
+                Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
             };
             assert_eq!(tag.wrapping_add(8), payload);
             assert_eq!(unsafe { *tag }, u8::from(n > N));

@@ -11,7 +11,7 @@ mod entries;
 #[cfg(target_arch = "x86_64")]
 use entries::Entries;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use entries::{Literal, LiteralObject};
+pub(crate) use entries::{Literal, LiteralObject, RecordGraph};
 #[cfg(not(target_arch = "x86_64"))]
 type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
@@ -168,7 +168,9 @@ impl Props {
         #[cfg(not(target_arch = "x86_64"))]
         let entries = {
             assert_eq!(values.len(), self.entries.len(), "object-template arity");
-            self.entries.iter().zip(values)
+            self.entries
+                .iter()
+                .zip(values)
                 .map(|((key, _), value)| (key.clone(), Property::plain(value)))
                 .collect()
         };

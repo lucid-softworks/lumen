@@ -6,12 +6,20 @@ use crate::builtins;
 #[derive(Clone)]
 pub(super) enum Body {
     Js(Rc<Chunk>),
+    State(Rc<Chunk>),
+    String,
+    Factory,
     Array,
     Push,
     Pop,
     Call,
 }
 pub(super) struct Model {
+    pub persistent: bool,
+    pub owner: Option<usize>,
+    pub lexical: Vec<usize>,
+    pub record_class: Option<usize>,
+    pub literal_class: Option<i32>,
     pub objects: Vec<Gc>,
     pub guards: Vec<Guard>,
     pub globals: FastMap<Rc<str>, i32>,
@@ -32,7 +40,7 @@ pub(super) fn eligible(c: &Chunk) -> bool {
         && c.jit_frame().1 <= 64
         && c.jit_ops().len() <= 512
 }
-fn body(i: &Interp, o: &Gc) -> Option<Body> {
+fn body(i: &Interp, o: &Gc, persistent: bool) -> Option<Body> {
     match &o.borrow().call {
         Callable::User(u)
             if Rc::ptr_eq(&u.env, &i.global_env)
@@ -41,10 +49,39 @@ fn body(i: &Interp, o: &Gc) -> Option<Body> {
                 && !u.func.is_generator =>
         {
             let c = u.func.code.get()?.as_ref()?;
+            if persistent && crate::bytecode::literal_factory::candidate(c.jit_ops()) {
+                return Some(Body::Factory);
+            }
             eligible(c).then(|| Body::Js(c.clone()))
+        }
+        Callable::User(u)
+            if persistent
+                && !u.func.is_arrow
+                && !u.func.is_async
+                && !u.func.is_generator
+                && !u.env.borrow().under_with =>
+        {
+            let c = u.func.code.get()?.as_ref()?;
+            if !eligible(c) {
+                return None;
+            }
+            if !c.uses_this()
+                && c.jit_frame() == (0, 0)
+                && c.jit_ops()
+                    .iter()
+                    .any(|op| matches!(op, Op::StoreNameCached(..)))
+            {
+                Some(Body::State(c.clone()))
+            } else {
+                Some(Body::Js(c.clone()))
+            }
         }
         Callable::Native(f) => {
             let addr = *f as usize;
+            if persistent {
+                return (addr == builtins::nf_string_ctor as *const () as usize)
+                    .then_some(Body::String);
+            }
             if addr == builtins::nf_array_ctor as *const () as usize {
                 Some(Body::Array)
             } else if addr == builtins::nf_array_push as *const () as usize {
@@ -71,9 +108,27 @@ pub(super) fn id(index: usize) -> i32 {
 }
 
 impl Model {
+    fn field_name(&mut self, name: &str) -> Option<()> {
+        if !key(name) || name == "prototype" {
+            return None;
+        }
+        if !self.field(name) {
+            self.fields.push(Rc::from(name))
+        }
+        if !self.props.iter().any(|k| &**k == name) {
+            self.props.push(Rc::from(name))
+        }
+        (self.fields.len() <= 8).then_some(())
+    }
     fn scan(&mut self, c: &Chunk) -> Option<()> {
         for &op in c.jit_ops() {
             let (index, write) = match op {
+                Op::MakeObject(first, count, _) if self.persistent => {
+                    for k in first..first + u32::from(count) {
+                        self.field_name(c.jit_name(k))?
+                    }
+                    continue;
+                }
                 Op::StoreNameCached(n, _) => {
                     let name = c.jit_name(n);
                     if !key(name) || self.output.as_ref().is_some_and(|x| x.as_ref() != name) {
@@ -134,7 +189,12 @@ impl Model {
         });
         let parent = b.proto.clone();
         drop(b);
-        let target = body(i, &o);
+        let target = body(i, &o, self.persistent);
+        if matches!(target, Some(Body::Js(_)))
+            && matches!(&o.borrow().call,Callable::User(u) if !Rc::ptr_eq(&u.env,&i.global_env))
+        {
+            self.lexical.push(self.objects.len());
+        }
         self.bodies.push(target.clone());
         self.objects.push(o);
         if let Some(Body::Js(c)) = target {
@@ -171,9 +231,12 @@ impl Model {
             .map(|off| self.arena[(obj * STRIDE as usize + off as usize) / 4])
             .unwrap_or(MISS)
     }
-    fn path(&self, mut n: usize, name: &str) -> Option<(usize, usize)> {
+    pub(super) fn path(&self, mut n: usize, name: &str) -> Option<(usize, usize)> {
         for _ in 0..self.objects.len() {
             let b = self.objects[n].borrow();
+            if Some(n) == self.owner {
+                return None;
+            }
             if let Some(slot) = b.props.slot_of(name) {
                 return Some((n, slot));
             }
@@ -195,10 +258,23 @@ impl Model {
                 let Some(num) = self.index(&o).filter(|x| *x != 0) else {
                     return Some(MISS);
                 };
-                (Input::Identity(p.packed_bits(), p.writable()), id(num))
+                if Some(num) == self.owner && n != 0 {
+                    return None;
+                }
+                (
+                    Input::Identity(p.packed_bits(), p.writable()),
+                    if Some(num) == self.owner {
+                        FRESH
+                    } else {
+                        id(num)
+                    },
+                )
             }
             v => {
                 let Some(n) = word(&v) else { return Some(MISS) };
+                if self.persistent && matches!(n, TEXT | EMPTY) {
+                    return Some(MISS);
+                }
                 (Input::Number(vec![dest]), n)
             }
         };
@@ -213,8 +289,13 @@ impl Model {
         self.arena[dest] = x;
         Some(x)
     }
-    pub fn build(i: &Interp, c: &Chunk) -> Option<Self> {
+    pub fn build(i: &Interp, c: &Chunk, persistent: bool, local: Option<&Gc>) -> Option<Self> {
         let mut m = Self {
+            persistent,
+            owner: None,
+            lexical: vec![],
+            record_class: None,
+            literal_class: None,
             objects: vec![],
             guards: vec![],
             globals: Default::default(),
@@ -229,6 +310,71 @@ impl Model {
         };
         m.scan(c)?;
         m.add(i, i.global.clone())?;
+        if persistent {
+            let owner = if let Some(o) = local {
+                o.clone()
+            } else {
+                let global = i.global.borrow();
+                c.jit_ops().windows(2).find_map(|ops| {
+                    let [Op::LoadName(n, _), Op::GetMethod(..)] = ops else {
+                        return None;
+                    };
+                    let p = global.props.get(c.jit_name(*n))?;
+                    if p.accessor() {
+                        return None;
+                    }
+                    let Value::Obj(o) = p.value() else {
+                        return None;
+                    };
+                    let b = o.try_borrow().ok()?;
+                    (matches!(b.call, Callable::None)
+                        && b.props.record_candidate()
+                        && b.props
+                            .iter()
+                            .any(|(_, p)| !p.accessor() && matches!(p.value(), Value::Obj(_))))
+                    .then(|| o.clone())
+                })?
+            };
+            if Rc::ptr_eq(&owner, &i.global) || !ordinary(i, &owner) {
+                return None;
+            }
+            let b = owner.try_borrow().ok()?;
+            if !matches!(b.call, Callable::None) || !b.props.record_candidate() || b.proto.is_none()
+            {
+                return None;
+            }
+            let mut sample = None;
+            for (k, p) in b.props.iter() {
+                if p.accessor() {
+                    return None;
+                }
+                m.field_name(k)?;
+                if sample.is_none() {
+                    if let Value::Obj(o) = p.value() {
+                        sample = Some(o)
+                    }
+                }
+            }
+            let node = sample?;
+            if !ordinary(i, &node) {
+                return None;
+            }
+            let data = node.try_borrow().ok()?;
+            if !data.props.record_candidate() || !matches!(data.call, Callable::None) {
+                return None;
+            }
+            for (key, _) in data.props.iter() {
+                m.field_name(key)?
+            }
+            let proto = data.proto.clone()?;
+            m.add(i, owner.clone())?;
+            m.owner = Some(m.index(&owner)?);
+            m.add(i, proto.clone())?;
+            m.record_class = Some(m.index(&proto)?);
+            if Rc::ptr_eq(&proto, &i.object_proto) {
+                m.literal_class = Some(id(m.record_class?))
+            }
+        }
         m.add(i, i.array_proto.clone())?;
         m.array = id(m.index(&i.array_proto)?);
         // Discover global functions and prototype methods independently of
@@ -240,6 +386,9 @@ impl Model {
             }
             let mut pending = vec![];
             for (j, o) in m.objects.iter().enumerate() {
+                if Some(j) == m.owner {
+                    continue;
+                }
                 let b = o.borrow();
                 for (name, p) in b.props.iter() {
                     let used = if j == 0 {
@@ -247,6 +396,7 @@ impl Model {
                     } else {
                         m.props.contains(name)
                             && (name.as_ref() != "prototype"
+                                || (persistent && matches!(m.bodies[j], Some(Body::Js(_))))
                                 || i.global.borrow().props.iter().any(|(k, g)| {
                                     m.globals.contains_key(k)
                                         && matches!(g.value(),Value::Obj(v) if Rc::ptr_eq(o,&v))
@@ -270,6 +420,24 @@ impl Model {
         }
         // The header stores a class reference. Mutable fields have one
         // offset throughout this region. Methods live on class descriptors.
+        if persistent
+            && (m.output.is_some()
+                || m.fields.len() > 8
+                || m.fields.is_empty()
+                || m.fields.iter().any(|n| n.as_ref() == "prototype"))
+        {
+            return None;
+        }
+        if persistent
+            && m.objects.iter().any(|o| {
+                o.borrow()
+                    .proto
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(p, &m.objects[m.owner.unwrap()]))
+            })
+        {
+            return None;
+        }
         m.props.retain(|p| !m.fields.contains(p));
         m.props.splice(0..0, m.fields.iter().cloned());
         m.size = HEADER + ((m.fields.len() as i32 * 4 + 15) & !15);
@@ -288,6 +456,9 @@ impl Model {
             }
         }
         for j in 1..m.objects.len() {
+            if Some(j) == m.owner {
+                continue;
+            }
             m.arena[j * STRIDE as usize / 4] = id(j);
             for k in 0..m.props.len() {
                 let name = &m.props[k];
@@ -300,7 +471,7 @@ impl Model {
         // Resolve inherited fields only after all prototype descriptors are filled.
         for j in 1..m.objects.len() {
             let proto = m.resolve(j, "prototype");
-            if proto < REF {
+            if !(REF..FRESH).contains(&proto) {
                 continue;
             }
             let p = ((proto - REF) / STRIDE) as usize;
@@ -317,6 +488,17 @@ impl Model {
                             return false;
                         };
                         let value = m.resolve(p, key);
+                        if persistent {
+                            return holder != p
+                                || value != NULL
+                                || !m.objects[holder]
+                                    .borrow()
+                                    .props
+                                    .entry_at(slot)
+                                    .unwrap()
+                                    .1
+                                    .writable();
+                        }
                         m.output.is_some()
                             || !(REF..FRESH).contains(&value)
                             || !m.objects[holder]

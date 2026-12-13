@@ -1,9 +1,10 @@
-//! Native calls over temporary object graphs. The compiled code takes live
-//! parameters, executes the original loops, and builds a new graph on every
-//! entry. A region cannot mutate existing objects or call back into JS.
-//! Unsupported operations abandon the private arena before publication.
+//! Native calls over private object graphs. A region starts with fresh
+//! records or a snapshot of a uniquely owned graph. Generated code cannot
+//! call back into JS. Unsupported operations discard the working copy
+//! before any fields or captured bindings are published.
 mod emit;
 mod link;
+mod records;
 
 use super::{sys, Asm, Chunk, Op, UpdKind};
 use crate::{
@@ -24,9 +25,14 @@ const NULL: i32 = REF - 1;
 const UNDEF: i32 = NULL - 1;
 const FALSE: i32 = NULL - 3;
 const TRUE: i32 = NULL - 4;
-const TEXT: i32 = 0x2000_0000;
+// In persistent regions [INT, MISS) indexes opaque objects, [TEXT,
+// FRACTION) holds pending number-to-string conversions, and the next
+// INT words encode exact positive multiples of 2^-28 below one.
+const TEXT: i32 = 0x2000_0000 - 8;
 const EMPTY: i32 = NULL - 2;
-const MISS: i32 = TEXT + 1;
+const MISS: i32 = TEXT - 1;
+const FRACTION: i32 = TEXT + INT;
+const _: () = assert!(FRACTION + INT < TRUE);
 const REF: i32 = 0x4000_0000;
 const FRESH: i32 = REF + (1 << 17);
 const END: i32 = FRESH + (1 << 20);
@@ -97,6 +103,8 @@ enum Input {
     Number(Vec<usize>),
 }
 pub(crate) struct Code {
+    records: Option<records::Plan>,
+    pub(crate) local_only: bool,
     mem: *mut u8,
     len: usize,
     guards: Vec<Guard>,
@@ -115,7 +123,11 @@ impl Drop for Code {
 }
 
 impl Code {
+    #[cfg(test)]
     pub(crate) fn run(&self, i: &Interp, args: &[Value]) -> Option<Value> {
+        self.run_call(i, &Value::Undefined, args)
+    }
+    pub(crate) fn run_call(&self, i: &Interp, receiver: &Value, args: &[Value]) -> Option<Value> {
         if args.len() != self.params
             || i.depth + MAX_DEPTH + 4 >= MAX_EVAL_DEPTH
             || !i.proxies.is_empty()
@@ -163,6 +175,9 @@ impl Code {
                         } else {
                             word(&p.value())?
                         };
+                        if self.records.is_some() && matches!(n, TEXT | EMPTY) {
+                            return None;
+                        }
                         for off in offsets {
                             arena[*off] = n
                         }
@@ -182,7 +197,25 @@ impl Code {
         arena[2] = 0; // No address metadata survives across invocations.
         let frame = ((END - REF) as usize) / 4;
         arena[frame] = UNDEF;
+        // Frame slot zero is this. Other slots are the arguments in order.
+        // Only the exact owner linked at compile time may use the root ID.
+        let owner_slot = self.records.as_ref().and_then(|p| p.owner_slot);
+        if let Some(slot) = owner_slot {
+            let input = if slot == 0 {
+                receiver
+            } else {
+                args.get(slot - 1)?
+            };
+            let Value::Obj(o) = input else { return None };
+            if self.guards[self.records.as_ref()?.owner].object.as_ptr() != Rc::as_ptr(o) {
+                return None;
+            }
+            arena[frame + slot] = FRESH;
+        }
         for (idx, v) in args.iter().enumerate() {
+            if owner_slot == Some(idx + 1) {
+                continue;
+            }
             if !matches!(
                 v,
                 Value::Undefined | Value::Num(_) | Value::Bool(_) | Value::Null
@@ -194,6 +227,9 @@ impl Code {
         // SAFETY: the emitter uses a private bounded arena, and can call
         // only labels within its own code. The allocation lives with self.
         let entry: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { std::mem::transmute(self.mem) };
+        if let Some(plan) = &self.records {
+            return plan.run(i, self, &mut arena, entry);
+        }
         let result = unsafe { entry(arena.as_mut_ptr()) };
         if self.log && !self.reported.replace(true) {
             eprintln!(
@@ -243,11 +279,65 @@ impl Code {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
-    if c.uses_this()
-        || !link::eligible(c)
+    compile_call(i, c, &Value::Undefined, &[])
+}
+
+// A method defined in a class or module can share this path when it
+// only depends on the receiver and the explicit inputs. Never resolve
+// a captured name against the global object.
+pub(crate) fn local_inputs(c: &Chunk) -> bool {
+    !c.jit_ops().iter().any(|op| {
+        matches!(
+            op,
+            Op::LoadName(..) | Op::LoadNameForCall(..) | Op::StoreNameCached(..)
+        )
+    })
+}
+
+pub(crate) fn compile_call(
+    i: &Interp,
+    c: &Chunk,
+    receiver: &Value,
+    args: &[Value],
+) -> Option<Box<Code>> {
+    let ops = c.jit_ops();
+    let loops = |f: &Chunk| {
+        f.jit_ops()
+            .iter()
+            .enumerate()
+            .any(|(pc, op)| matches!(op, Op::Jump(t) if *t as usize <= pc))
+    };
+    let local_owner = if c.uses_this() {
+        let Value::Obj(o) = receiver else { return None };
+        Some((0, o))
+    } else {
+        args.iter().enumerate().find_map(|(idx, v)| match v {
+            Value::Obj(o) => Some((idx + 1, o)),
+            _ => None,
+        })
+    };
+    let persistent = local_owner.is_some() || !ops.iter().any(|op| matches!(op, Op::New(..)));
+    if !link::eligible(c)
         || c.jit_frame().0 > 4
-        || !c.jit_ops().iter().any(|op| matches!(op, Op::New(..)))
+        || (persistent
+            && (!ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::UpdateLocal(..)
+                        | Op::UpdateProp(..)
+                        | Op::SetPropDrop(..)
+                        | Op::SetPropThisDrop(..)
+                        | Op::SetPropLocalDrop(..)
+                        | Op::GetPropLocal(..)
+                        | Op::GetPropThis(..)
+                )
+            }) || !loops(c)
+                || (local_owner.is_none()
+                    && !ops
+                        .windows(2)
+                        .any(|w| matches!(w, [Op::LoadName(..), Op::GetMethod(..)])))))
         || i.multi_realm()
         || !i.proxies.is_empty()
         || !i.array_prototypes_unshadowed()
@@ -256,12 +346,14 @@ pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
         return None;
     }
     let log = std::env::var_os("LUMEN_JIT_GRAPH_LOG").is_some();
-    let model = link::Model::build(i, c)?;
-    let loops = |f: &Chunk| {
-        f.jit_ops()
-            .iter()
-            .enumerate()
-            .any(|(pc, op)| matches!(op, Op::Jump(t) if *t as usize <= pc))
+    let mut model = link::Model::build(i, c, persistent, local_owner.map(|(_, o)| o))?;
+    let records = if persistent {
+        Some(records::Plan::build(
+            &mut model,
+            local_owner.map(|(slot, _)| slot),
+        )?)
+    } else {
+        None
     };
     if !loops(c)
         && !model
@@ -279,7 +371,11 @@ pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
             model.fields
         );
     }
-    let trace = emit::trace::plan(&model, c, log);
+    let trace = if persistent {
+        None
+    } else {
+        emit::trace::plan(&model, c, log)
+    };
     let bytes = emit::generate(&model, c, log, None, trace.as_ref())
         .or_else(|| emit::generate(&model, c, log, None, None))?;
     if log {
@@ -290,6 +386,8 @@ pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
         return None;
     }
     Some(Box::new(Code {
+        local_only: persistent && local_inputs(c),
+        records,
         mem,
         len: bytes.len(),
         guards: model.guards,

@@ -1,7 +1,7 @@
 use super::*;
 impl Emitter<'_> {
     pub(super) fn get(&mut self, name: &str) -> Option<()> {
-        if name == "length" {
+        if name == "length" && !self.m.persistent {
             self.array_check();
             self.heap(0x8b, 7, 4);
         } else {
@@ -121,6 +121,14 @@ impl Emitter<'_> {
         self.load(sp - 8);
         self.load_c(sp - 4);
         let done = self.a.label();
+        if self.m.persistent
+            && matches!(
+                op,
+                EqEq | NotEq | StrictEq | StrictNotEq | Lt | Gt | Le | Ge
+            )
+        {
+            self.fraction_compare(op, done)
+        }
         if matches!(op, EqEq | NotEq | StrictEq | StrictNotEq) {
             // Text values are markers for dead strings, never identities.
             for reg in [0, 1] {

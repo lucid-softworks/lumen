@@ -45,7 +45,16 @@ impl Emitter<'_> {
     ) -> Option<()> {
         let done = self.a.label();
         self.load(target);
-        for j in self.candidates(c, src) {
+        let candidates = if new && self.m.persistent {
+            self.m
+                .constructors
+                .keys()
+                .map(|k| ((k - REF) / STRIDE) as usize)
+                .collect()
+        } else {
+            self.candidates(c, src)
+        };
+        for j in candidates {
             let next = self.a.label();
             self.cmp(id(j));
             self.a.jcc(0x85, next);
@@ -61,6 +70,15 @@ impl Emitter<'_> {
                         if !array {
                             self.store(target);
                             self.user_call(j, target, argc, propagate)?;
+                            if self.m.persistent {
+                                // Explicit object returns override the new
+                                // receiver, including deferred literals.
+                                self.a.bytes(&[0x8d, 0x90]);
+                                self.imm(-INT);
+                                self.a.bytes(&[0x81, 0xfa]);
+                                self.imm(MISS - INT);
+                                self.a.jcc(0x82, done);
+                            }
                             self.cmp(REF);
                             self.a.jcc(0x8d, done);
                             self.load(target);
@@ -71,6 +89,9 @@ impl Emitter<'_> {
                 }
             } else {
                 match &self.m.bodies[j] {
+                    Some(Body::State(f)) if argc == 0 => self.state(f)?,
+                    Some(Body::Factory) if argc == 2 => self.factory(target),
+                    Some(Body::String) if argc == 1 => self.stringify(target),
                     Some(Body::Js(f)) => {
                         if method {
                             self.load(target - 4);
@@ -176,7 +197,7 @@ impl Emitter<'_> {
         let Body::Js(f) = self.m.bodies[j].as_ref()? else {
             return None;
         };
-        if argc == 2 && f.jit_frame().0 == 2 {
+        if !self.m.persistent && argc == 2 && f.jit_frame().0 == 2 {
             if self.comparator(f, target, false) {
                 return Some(());
             }
@@ -257,6 +278,10 @@ impl Emitter<'_> {
             self.a.bytes(&[0x8d, 0x48, 16]);
             self.heap(0x89, 7, 12);
         } else {
+            if self.m.persistent {
+                self.a.bytes(&[0x41, 0xc7, 0x44, 7, 4]);
+                self.imm(0);
+            }
             for off in (HEADER..size).step_by(16) {
                 self.a.bytes(&[0xf3, 0x41, 0x0f, 0x7f]);
                 if off < 128 {

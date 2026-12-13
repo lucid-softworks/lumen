@@ -88,8 +88,24 @@ unsafe extern "C" fn invoke(
                 }
             }
         }
-        if let Some(code) = (*ic.chunk_raw).graph_code.get() {
-            if let Some(value) = code.run(i, std::slice::from_raw_parts(args, argc)) {
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(code) = (*ic.chunk_raw)
+            .graph_code
+            .get()
+            .filter(|code| code.local_only || ic.env == std::rc::Rc::as_ptr(&i.global_env))
+        {
+            let receiver = if method {
+                &*callee.sub(1)
+            } else {
+                &Value::Undefined
+            };
+            if let Some(value) = code.run_call(i, receiver, std::slice::from_raw_parts(args, argc))
+            {
+                for k in 0..argc {
+                    ptr::drop_in_place(args.add(k));
+                }
                 i.gc_tick = tick;
                 let result = callee.sub(usize::from(method));
                 ptr::drop_in_place(callee);

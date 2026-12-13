@@ -491,3 +491,60 @@ thread_local! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct Recipe {
+    template: Rc<LiteralObject>,
+    strings: Rc<[Text]>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Recipe {
+    // The caller verifies all free function references against the global
+    // binding on every entry. No name cache or JS frame is needed here.
+    pub(crate) fn build(c: &Chunk, i: &Interp, n: i32) -> Option<Self> {
+        if c.n_params != 2
+            || !c.jit_no_activation()
+            || c.uses_this()
+            || !c.var_force_resets.is_empty()
+            || !candidate(c.jit_ops())
+        {
+            return None;
+        }
+        let mut eval = Eval {
+            chunk: c,
+            env: &i.global_env,
+            interp: i,
+            callee: 0,
+            memo: vec![],
+            strings: vec![Text::Input(1)],
+            bindings: vec![],
+            budget: 512,
+            reused: false,
+            observed: None,
+        };
+        let template = eval.call(
+            &[Literal::Primitive(Value::Num(n as f64)), Literal::Text(0)],
+            0,
+        )?;
+        (eval.reused && bounded(&eval.strings)).then(|| Self {
+            template,
+            strings: eval.strings.into(),
+        })
+    }
+    pub(crate) fn make(
+        &self,
+        object: &crate::value::Gc,
+        array: &crate::value::Gc,
+        number: f64,
+    ) -> crate::value::Gc {
+        let mut inputs = [const { None }; 6];
+        inputs[1] = Some(Interp::format_number(number).as_str().into());
+        let strings = Rc::new(Strings {
+            inputs,
+            recipe: self.strings.clone(),
+            ready: Default::default(),
+        });
+        self.template.instantiate(object, array, &strings)
+    }
+}

@@ -304,3 +304,304 @@ fn traced_list_walk_rebuilds_nodes_and_guards_its_entry() {
     assert!(code.run(&e.interp, &[]).is_none());
     assert_eq!(eval(&mut e, "compute()"), "2");
 }
+
+const HISTORY: &str = r#"
+    function Entry(x,prev){this.x=x;this.prev=prev}
+    function History(){this.head=new Entry(-1,null)}
+    History.prototype.add=function(x){
+        this.head=new Entry(x,this.head);
+        this.head.extra=this.head.prev;
+    };
+    var history=new History(), rounds=2, alias=null, r=null;
+    function compute(){
+        for(var j=0;j<rounds;j++)history.add(j);
+    }
+    for(var warm=0;warm<40;warm++)compute();
+    history=new History();
+"#;
+
+#[test]
+fn persistent_records_keep_aliases_order_and_guards() {
+    let mut e = Engine::new();
+    let code = build(&mut e, HISTORY);
+    for _ in 0..3 {
+        assert!(matches!(code.run(&e.interp, &[]), Some(Value::Undefined)));
+    }
+    assert_eq!(eval(&mut e,"r=history.head; [Object.keys(r),r.prev===r.extra,r.x,r.prev.x,r.prev.prev.prev.prev.prev.prev.x].join('/')"),"x,prev,extra/true/1/0/-1");
+    assert!(code.run(&e.interp, &[]).is_none());
+    eval(&mut e, "compute()");
+    assert_eq!(eval(&mut e, "history.head.prev.prev===r"), "true");
+}
+
+#[test]
+fn persistent_records_reject_existing_alias_and_changed_prototype() {
+    let mut e = Engine::new();
+    let code = build(&mut e, HISTORY);
+    eval(&mut e, "alias=history.head");
+    assert!(code.run(&e.interp, &[]).is_none());
+    eval(&mut e, "alias=null");
+    assert!(code.run(&e.interp, &[]).is_some());
+    eval(
+        &mut e,
+        "Object.defineProperty(Entry.prototype,'extra',{set:function(x){this.x=99}})",
+    );
+    assert!(code.run(&e.interp, &[]).is_none());
+    assert_eq!(eval(&mut e, "compute();history.head.x"), "99");
+}
+
+#[test]
+fn failed_record_region_rolls_back_closure_and_fields() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+    function Cell(x){this.x=x}
+    function Boxed(){this.current=new Cell(0)}
+    Boxed.prototype.put=function(x){this.current=new Cell(x)};
+    var box=new Boxed(), stop=false;
+    var source=(function(){var n=0;return function(){n=(n+1)|0;return (n&255)/256}})();
+    function compute(){
+        for(var j=0;j<2;j++){box.put(source());if(stop)throw 'stop'}
+    }
+    for(var warm=0;warm<40;warm++)compute();
+    "#,
+    );
+    assert!(code.run(&e.interp, &[]).is_some());
+    eval(&mut e, "stop=true");
+    assert!(code.run(&e.interp, &[]).is_none());
+    assert_eq!(
+        eval(&mut e, "[box.current.x*256,source()*256].join('/')"),
+        "82/83"
+    );
+}
+
+#[test]
+fn record_literals_keep_per_call_inputs_and_independent_children() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+    function make(depth,s){
+        if(depth==0)return {values:[1,2],label:'n='+s};
+        return {a:make(depth-1,s),b:make(depth-1,s)}
+    }
+    function Cell(data){this.data=data}
+    function View(){this.item=new Cell(null)}
+    View.prototype.set=function(x){this.item=new Cell(x)};
+    var view=new View(), level=2;
+    var source=(function(){var n=0;return function(){n=(n+1)|0;return (n&255)/256}})();
+    function compute(){
+        for(var j=0;j<2;j++)view.set(make(level,String(source())));
+    }
+    for(var warm=0;warm<40;warm++)compute();
+    view=new View();
+    "#,
+    );
+    assert!(code.run(&e.interp, &[]).is_some());
+    eval(&mut e, "level=1");
+    assert!(code.run(&e.interp, &[]).is_some());
+    assert_eq!(
+        eval(
+            &mut e,
+            "var d=view.item.data;d.a.values[0]=9; [d.b.values[0],d.a.label,d.a===d.b].join('/')"
+        ),
+        "1/n=0.328125/false"
+    );
+}
+
+fn global_value(e: &Engine, name: &str) -> Value {
+    e.interp.global.borrow().props.get(name).unwrap().value()
+}
+
+fn bind_owner(e: &Engine, receiver: &Value, args: &[Value]) -> Box<Code> {
+    let Value::Obj(f) = global_value(e, "compute") else {
+        panic!()
+    };
+    let b = f.borrow();
+    let Callable::User(u) = &b.call else { panic!() };
+    let c = u.func.code.get().unwrap().as_ref().unwrap();
+    compile_call(&e.interp, c, receiver, args).expect("persistent graph")
+}
+
+#[test]
+fn argument_queues_preserve_identity_after_compaction() {
+    let mut e = Engine::new();
+    eval(
+        &mut e,
+        r#"
+        function compute(q,n) {
+          for(let j=0;j<n;j++) {
+            const item={id:q.count,next:null,owner:q};
+            q.tail.next=item;
+            q.tail=item;
+            q.head=q.head.next;
+            q.count++;
+          }
+          return q.count;
+        }
+        function queue(){
+          const head={id:0,next:null,owner:null};
+          const tail={id:1,next:null,owner:null};
+          const q={head:head,tail:tail,count:2};
+          head.next=tail;head.owner=q;tail.owner=q;
+          return q;
+        }
+        var jobs=queue(),other=queue();
+        for(var warm=0;warm<40;warm++)compute(other,2);
+    "#,
+    );
+    let args = [global_value(&e, "jobs"), Value::Num(41.)];
+    let code = bind_owner(&e, &Value::Undefined, &args);
+    assert!(code
+        .run(&e.interp, &[global_value(&e, "other"), Value::Num(41.)])
+        .is_none());
+    for batch in 1..=120 {
+        assert!(
+            matches!(code.run(&e.interp,&args),Some(Value::Num(v)) if v==f64::from(2+41*batch))
+        );
+    }
+    assert_eq!(eval(&mut e,"[Object.keys(jobs),Object.keys(jobs.tail),jobs.head.id,jobs.tail.id,jobs.tail.owner===jobs,jobs.head.next===jobs.tail,other.count].join('/')"),"head,tail,count/id,next,owner/4920/4921/true/true/82");
+}
+
+#[test]
+fn class_method_with_circular_links_and_changed_receiver() {
+    let mut e = Engine::new();
+    eval(
+        &mut e,
+        r#"
+        class Group {
+          constructor(){
+            this.head={n:1,next:null};
+            this.tail={n:2,next:this.head};
+            this.head.next=this.tail;
+          }
+          advance(n){
+            for(let k=0;k<n;k++) {
+              this.head.n++;
+              this.head=this.head.next;
+            }
+            return this;
+          }
+        }
+        var compute=Group.prototype.advance, team=new Group(), other=new Group();
+        for(var warm=0;warm<40;warm++)other.advance(1)
+    "#,
+    );
+    let team = global_value(&e, "team");
+    let args = [Value::Num(5.)];
+    let code = bind_owner(&e, &team, &args);
+    assert!(code.local_only);
+    assert!(code
+        .run_call(&e.interp, &global_value(&e, "other"), &args)
+        .is_none());
+    let Some(Value::Obj(result)) = code.run_call(&e.interp, &team, &args) else {
+        panic!()
+    };
+    let Value::Obj(owner) = &team else { panic!() };
+    assert!(Rc::ptr_eq(owner, &result));
+    assert_eq!(eval(&mut e,"[team.head===team.tail,team.tail.n,team.tail.next.n,team.tail.next.next===team.tail].join('/')"),"true/4/4/true");
+}
+
+#[test]
+fn external_alias_blocks_import_even_with_internal_aliases() {
+    let mut e = Engine::new();
+    eval(
+        &mut e,
+        r#"
+        function compute(q) {
+          for(let j=0;j<3;j++){q.first.x++;q.first=q.first.next}
+        }
+        var q={first:{x:0,next:null},last:null};
+        q.last=q.first; q.first.next=q.first;
+        for(var warm=0;warm<40;warm++)compute(q);
+        var held=q.first;
+    "#,
+    );
+    let args = [global_value(&e, "q")];
+    let code = bind_owner(&e, &Value::Undefined, &args);
+    assert!(code.run(&e.interp, &args).is_none());
+    assert_eq!(eval(&mut e, "held.x"), "120");
+    eval(&mut e, "held=null");
+    assert!(code.run(&e.interp, &args).is_some());
+    assert_eq!(
+        eval(
+            &mut e,
+            "[q.first.x,q.first===q.last,q.first===q.first.next].join('/')"
+        ),
+        "123/true/true"
+    );
+}
+
+#[test]
+fn ordinary_lexical_errors_discard_partial_record_writes() {
+    let mut e = Engine::new();
+    eval(
+        &mut e,
+        r#"
+        var q={front:{x:1}},fail=false;
+        function compute(q,fail){
+          for(let i=0;i<2;i++){
+            q.front.x++;
+            if(fail)return late;
+            let late=3;
+          }
+        }
+        for(var warm=0;warm<40;warm++)compute(q,false)
+    "#,
+    );
+    let args = [global_value(&e, "q"), Value::Bool(true)];
+    let code = bind_owner(&e, &Value::Undefined, &args);
+    assert!(code.run(&e.interp, &args).is_none());
+    assert_eq!(eval(&mut e, "q.front.x"), "81");
+    assert_eq!(
+        eval(&mut e, "try{compute(q,true)}catch(e){e.name}"),
+        "ReferenceError"
+    );
+}
+
+#[test]
+fn large_ring_swaps_preserve_live_inputs_and_rollback() {
+    let mut e = Engine::new();
+    eval(
+        &mut e,
+        r#"
+        var step=1;
+        function compute(q,n,fail) {
+          for (let i=0;i<n;i++){
+            q.cursor.x=q.cursor.x+step;
+            q.cursor=q.cursor.next;
+          }
+          if(fail)throw 1;
+          return q.cursor.x;
+        }
+        function ring(n){
+          const start={x:0,next:null};
+          let p=start;
+          for(let j=1;j<n;j++){
+            p.next={x:0,next:null};
+            p=p.next;
+          }
+          p.next=start;
+          return {cursor:start};
+        }
+        var tiny=ring(2);
+        for(var warm=0;warm<40;warm++)compute(tiny,3,false);
+        var jobs=ring(6000);
+    "#,
+    );
+    let mut args = [
+        global_value(&e, "jobs"),
+        Value::Num(6000.),
+        Value::Bool(false),
+    ];
+    let code = bind_owner(&e, &Value::Undefined, &args);
+    assert!(matches!(code.run(&e.interp, &args), Some(Value::Num(1.))));
+    eval(&mut e, "step=7");
+    assert!(matches!(code.run(&e.interp, &args), Some(Value::Num(8.))));
+    args[2] = Value::Bool(true);
+    assert!(code.run(&e.interp, &args).is_none());
+    args[2] = Value::Bool(false);
+    eval(&mut e, "step=-2");
+    assert!(matches!(code.run(&e.interp, &args), Some(Value::Num(6.))));
+    assert_eq!(eval(&mut e, "jobs.cursor.next.x"), "6");
+}
