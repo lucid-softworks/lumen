@@ -325,3 +325,60 @@ fn regexp_loop_with_runtime_bound_and_string_method_override() {
         "#,
     );
 }
+
+#[test]
+fn regexp_spans_follow_rebound_programs_inputs_and_bounds() {
+    compare(
+        r#"
+        function exercise() {
+            var data = ['a1a2', 'b3b4', 'none'], re = /a(\d)/g, out = [];
+            function scan(n) {
+                for (var j = 0; j < n; j++) {
+                    data[j].replace(re, '');
+                }
+                out.push(j, re.lastIndex, RegExp.input, RegExp.lastMatch, RegExp.$1);
+            }
+            for (var k = 0; k < 12; k++) {
+                /seed/.exec('seed');
+                scan(3);
+                re = /b(\d)/;
+                scan(1);
+                scan(3);
+                re = /b(\d)/g;
+                re.lastIndex = 15;
+                scan(2);
+                data[1] = 'b' + k + 'b7';
+                scan(3);
+                re = /a(\d)/g;
+            }
+            return out.join('|');
+        }
+        exercise()
+        "#,
+    );
+}
+
+#[test]
+fn regexp_spans_preserve_unicode_empty_matches_and_stateful_aliases() {
+    compare(
+        r#"
+        function exercise() {
+            var data = ['😀x', '😀y', ''], re = /(.)(?=.)/gu, other = re, out = [];
+            function scan() {
+                for (var j = 0; j < 3; j++) {
+                    data[j].match(/(?=(.))/gu);
+                    other.exec(data[j]);
+                    data[j].replace(re, '');
+                }
+                out.push(other.lastIndex, re.lastIndex, RegExp.input, RegExp.$1, RegExp.leftContext);
+            }
+            for (var k = 0; k < 30; k++) {
+                other = k % 2 ? re : /x/g;
+                scan();
+            }
+            return out.join('|');
+        }
+        exercise()
+        "#,
+    );
+}

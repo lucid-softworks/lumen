@@ -121,24 +121,111 @@ struct Call {
     effect: Effect,
 }
 
+// A loop site selects storage only. The immutable string, compiled program and
+// search mode are the actual key, checked for every call even after a rebind.
+// Holding the string and a weak program reference prevents address reuse.
+struct Entry {
+    input: LStr,
+    program: std::rc::Weak<Regex>,
+    global: bool,
+    span: Option<((usize, usize), usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct SpanCache {
+    sites: crate::fasthash::FastMap<(usize, usize), Vec<Option<Entry>>>,
+    slots: usize,
+}
+
+impl SpanCache {
+    fn entries(&mut self, key: (usize, usize), count: usize) -> &mut [Option<Entry>] {
+        const LIMIT: usize = 32768;
+        if count > LIMIT {
+            return &mut [];
+        }
+        let old = self.sites.get(&key).map_or(0, Vec::len);
+        if self.slots + count.saturating_sub(old) > LIMIT {
+            self.sites.clear();
+            self.slots = 0;
+        }
+        let entries = self.sites.entry(key).or_default();
+        if entries.len() < count {
+            self.slots += count - entries.len();
+            entries.resize_with(count, || None);
+        }
+        entries
+    }
+}
+
+// No JS can observe intermediate legacy statics. Publish the most recent
+// successful search before switching to a builtin that maintains its own.
+#[derive(Default)]
+struct Pending<'a>(Option<(&'a Rc<Regex>, &'a LStr, (usize, usize), usize)>);
+
+impl Pending<'_> {
+    fn publish(&mut self, i: &mut Interp) {
+        if let Some((re, input, whole, start)) = self.0.take() {
+            let text = i.re_text(re.unicode, input);
+            builtins::update_regexp_legacy_statics_lazy(i, re, whole, start, &text, input);
+        }
+    }
+}
+
 impl Call {
-    fn apply(&self, i: &mut Interp, k: usize) {
+    fn apply<'a>(
+        &'a self,
+        i: &mut Interp,
+        k: usize,
+        entry: Option<&'a mut Option<Entry>>,
+        pending: &mut Pending<'a>,
+    ) {
         let s = self.subject.get(k).expect("validated string");
-        match &self.effect {
-            Effect::Search(global) => builtins::regexp_discard_matches(i, &self.re, &s, *global),
+        let global = match &self.effect {
+            Effect::Search(global) => *global,
             Effect::GlobalReplace(obj) => {
                 obj.borrow_mut()
                     .props
                     .get_mut("lastIndex")
                     .unwrap()
                     .set_value(Value::Num(0.));
-                builtins::regexp_discard_matches(i, &self.re, &s, true)
+                true
             }
-            Effect::Split => builtins::discard_split_matches(i, &self.re, &s),
+            Effect::Split => {
+                pending.publish(i);
+                return builtins::discard_split_matches(i, &self.re, &s);
+            }
             Effect::Stateful(obj) => {
+                pending.publish(i);
                 builtins::regexp_exec_discard_direct(i, obj, &self.re, &s);
+                return;
             }
         };
+        let Some(slot) = entry.filter(|_| s.len() <= 4096) else {
+            pending.publish(i);
+            return builtins::regexp_discard_matches(i, &self.re, &s, global);
+        };
+        if !slot.as_ref().is_some_and(|e| {
+            LStr::ptr_eq(&e.input, &s)
+                && e.program.as_ptr() == Rc::as_ptr(&self.re)
+                && e.global == global
+        }) {
+            let span = if self.re.rejects_start(&s) {
+                None
+            } else {
+                let text = i.re_text(self.re.unicode, &s);
+                builtins::last_match_span(&self.re, &text, global)
+            };
+            *slot = Some(Entry {
+                input: s.clone(),
+                program: Rc::downgrade(&self.re),
+                global,
+                span,
+            });
+        }
+        let hit = slot.as_ref().unwrap();
+        if let Some((whole, start)) = hit.span {
+            pending.0 = Some((&self.re, &hit.input, whole, start));
+        }
     }
 }
 
@@ -243,11 +330,16 @@ pub(super) fn run(
                 {
                     return None;
                 }
-                let subject = Subject::Array(a);
-                for k in range.clone() {
-                    subject.get(k)?;
+                {
+                    let array = a.borrow();
+                    for k in range.clone() {
+                        let p = array.props.get_index(k as u32)?;
+                        if p.accessor() || !p.is_string() {
+                            return None;
+                        }
+                    }
                 }
-                subject
+                Subject::Array(a)
             }
             _ => return None,
         };
@@ -301,11 +393,21 @@ pub(super) fn run(
         });
     }
     // Every search runs in source order, even for aliases of the same RegExp.
+    let mut cache = std::mem::take(&mut i.regexp_spans);
+    let mut entries = cache
+        .entries(
+            (chunk as *const Chunk as usize, pc),
+            range.len().saturating_mul(calls.len()),
+        )
+        .iter_mut();
+    let mut pending = Pending::default();
     for k in range {
         for c in &calls {
-            c.apply(i, k);
+            c.apply(i, k, entries.next(), &mut pending);
         }
     }
+    pending.publish(i);
+    i.regexp_spans = cache;
     *slot = Value::Num(limit);
     Some(())
 }
