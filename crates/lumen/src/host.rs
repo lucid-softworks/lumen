@@ -43,10 +43,19 @@ pub type ResourceId = u32;
 /// Open handles (files, sockets, streams): `Rc<dyn Any>` keyed by a small integer that JS code
 /// holds. Ids are never reused within a table's lifetime, so a stale id after `close` is a
 /// lookup miss, not a use-after-free of a recycled slot.
-#[derive(Default)]
 pub struct ResourceTable {
     next: ResourceId,
     map: HashMap<ResourceId, Rc<dyn Any>>,
+}
+
+impl Default for ResourceTable {
+    fn default() -> Self {
+        // JS file handles share a number space with stdin, stdout and stderr.
+        Self {
+            next: 3,
+            map: HashMap::new(),
+        }
+    }
 }
 
 impl ResourceTable {

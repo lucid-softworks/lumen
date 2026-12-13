@@ -35,6 +35,7 @@ mod ffi;
 mod jsx;
 mod napi;
 mod net;
+mod os;
 mod password;
 mod path_posix;
 mod sqlite;
@@ -100,7 +101,13 @@ pub fn extension() -> Extension {
                 "__os",
                 ops![
                     "info" (0) => op_os_info,
-                    "hostname" (0) => op_hostname,
+                    "hostname" (0) => os::hostname,
+                    "memory" (0) => os::memory,
+                    "uptime" (0) => os::uptime,
+                    "loadavg" (0) => os::loadavg,
+                    "userInfo" (0) => os::user_info,
+                    "cpus" (0) => os::cpus,
+                    "interfaces" (0) => os::interfaces,
                     "getPriority" (1) => op_os_getpriority,
                     "setPriority" (2) => op_os_setpriority,
                 ],
@@ -624,17 +631,24 @@ extern "C" {
     fn lchmod(path: *const std::os::raw::c_char, mode: u32) -> i32;
 }
 
-/// `mkdtemp(prefix)` — create a uniquely-named temp directory and return its path. Uniqueness
-/// comes from the OS-assigned pid plus a monotonically bumped counter (no RNG dependency).
+/// Node appends six random characters. Atomic creation handles collisions.
 fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    use std::io::Read;
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
-    let pid = std::process::id();
+    let mut random =
+        std::fs::File::open("/dev/urandom").map_err(|e| fs_error(ctx, "mkdtemp", &prefix, &e))?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     for _ in 0..1000 {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = format!("{prefix}{:06x}{:04x}", pid, n & 0xffff);
-        match std::fs::create_dir(&candidate) {
+        let mut bytes = [0u8; 6];
+        random
+            .read_exact(&mut bytes)
+            .map_err(|e| fs_error(ctx, "mkdtemp", &prefix, &e))?;
+        let mut candidate = prefix.clone();
+        candidate.extend(bytes.map(|b| ALPHABET[b as usize % ALPHABET.len()] as char));
+        match builder.create(&candidate) {
             Ok(()) => return Ok(Value::from_string(candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(fs_error(ctx, "mkdtemp", &candidate, &e)),
@@ -900,7 +914,7 @@ fn op_os_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let release = os_release();
+    let (release, version) = os::kernel();
 
     let obj = Value::Obj(ctx.new_object());
     for (k, v) in [
@@ -910,6 +924,7 @@ fn op_os_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
         ("homedir", home),
         ("tmpdir", tmpdir),
         ("release", release),
+        ("version", version),
         (
             "endianness",
             if cfg!(target_endian = "big") {
@@ -924,30 +939,6 @@ fn op_os_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
     }
     let _ = ctx.set_member(&obj, "cpus", Value::Num(cpus as f64));
     Ok(obj)
-}
-
-fn os_release() -> String {
-    // std exposes no uname(); read the one file Linux publishes it in, else leave it blank
-    // rather than invent a version.
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
-/// Best-effort hostname without a syscall or crate: env, then the file Linux writes it to,
-/// then a safe default.
-fn op_hostname(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let name = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "localhost".to_string());
-    Ok(Value::from_string(name))
 }
 
 // ---- os.getPriority / os.setPriority, over getpriority(2)/setpriority(2) ----

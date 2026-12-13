@@ -47,7 +47,7 @@ function makePath(sep, isWin) {
         i = close + 1;
         continue;
       }
-      if (c === "{") { braceDepth++; re += "(?:"; i++; continue; }
+      if (c === "{" && /^[^}]*,[^}]*}/.test(seg.slice(i + 1))) { braceDepth++; re += "(?:"; i++; continue; }
       if (c === "}" && braceDepth > 0) { braceDepth--; re += ")"; i++; continue; }
       if (c === "," && braceDepth > 0) { re += "|"; i++; continue; }
       re += escRe(c);
@@ -128,18 +128,19 @@ function makePath(sep, isWin) {
     extname(p) {
       const base = path.basename(String(p));
       const i = base.lastIndexOf(".");
-      return i <= 0 ? "" : base.slice(i);
+      return i <= 0 || base === ".." ? "" : base.slice(i);
     },
     parse(p) {
       const root = isAbs(p) ? sep : "";
-      const dir = path.dirname(p);
+      const dir = splitRe.test(p.replace(isWin ? /[\\/]+$/ : /\/+$/, "")) || root ? path.dirname(p) : "";
       const base = path.basename(p);
       const ext = path.extname(base);
-      return { root, dir: dir === "." && root ? root : dir, base, ext, name: ext ? base.slice(0, -ext.length) : base };
+      return { root, dir, base, ext, name: ext ? base.slice(0, -ext.length) : base };
     },
     format(obj) {
       const dir = obj.dir || obj.root || "";
-      const base = obj.base || (obj.name || "") + (obj.ext || "");
+      const ext = obj.ext || "";
+      const base = obj.base || (obj.name || "") + (ext && !ext.startsWith(".") ? "." : "") + ext;
       if (!dir) return base;
       return dir === obj.root ? dir + base : dir + sep + base;
     },
@@ -169,22 +170,6 @@ function makePath(sep, isWin) {
       if (/^[a-zA-Z]:[\\/]/.test(p)) return "\\\\?\\" + p;
       if (/^[\\/][\\/]/.test(p)) return "\\\\?\\UNC\\" + p.slice(2);
       return p;
-    },
-    matchesGlob(p, pattern) {
-      p = String(p);
-      pattern = String(pattern);
-      if (isWin) { p = p.replace(/\\/g, "/"); pattern = pattern.replace(/\\/g, "/"); }
-      let re = "";
-      for (let i = 0; i < pattern.length; i++) {
-        const c = pattern[i];
-        if (c === "*") {
-          if (pattern[i + 1] === "*") { re += ".*"; i++; if (pattern[i + 1] === "/") i++; }
-          else re += "[^/]*";
-        } else if (c === "?") re += "[^/]";
-        else if ("\\^$.|+()[]{}".includes(c)) re += "\\" + c;
-        else re += c;
-      }
-      return new RegExp("^" + re + "$").test(p);
     },
   };
   path._makeLong = path.toNamespacedPath; // legacy alias Node still exports
