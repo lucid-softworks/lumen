@@ -1,0 +1,311 @@
+//! Counted loops of discarded RegExp calls. Resolve and validate the entire body
+//! before committing any effects. No property access in the committed loop can run JS.
+use super::{Chunk, Env, Interp, Op, UpdKind, Value};
+use crate::builtins;
+use crate::lstr::LStr;
+use crate::regex::Regex;
+use crate::value::{Callable, Exotic, Gc};
+use std::rc::Rc;
+
+pub(crate) fn exit(ops: &[Op], pc: usize) -> Option<usize> {
+    let [Op::LoadLocal(index), Op::Const(_) | Op::LoadLocal(_), Op::Lt, Op::JumpIfFalse(end), ..] =
+        ops.get(pc..)?
+    else {
+        return None;
+    };
+    let end = *end as usize;
+    let [body @ .., Op::UpdateLocal(counter, UpdKind::IncDiscard), Op::Jump(back)] =
+        ops.get(pc + 4..end)?
+    else {
+        return None;
+    };
+    if counter != index || *back as usize != pc || body.is_empty() {
+        return None;
+    }
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (_, tail) = call(rest, *index)?;
+        rest = tail;
+    }
+    Some(end)
+}
+
+// Calls have one subject (constant, captured string or indexed captured array)
+// and one regexp (literal or captured). Replacement text must be constant.
+fn call(ops: &[Op], index: u16) -> Option<(&[Op], &[Op])> {
+    let width = match ops {
+        [Op::LoadName(..), Op::LoadLocal(j), Op::GetElem, ..] if *j == index => 3,
+        [Op::LoadName(..) | Op::Const(_) | Op::MakeRegExp(..), ..] => 1,
+        _ => return None,
+    };
+    let [Op::GetMethod(..), args @ ..] = &ops[width..] else {
+        return None;
+    };
+    let len = match args {
+        [Op::LoadName(..), Op::LoadLocal(j), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, ..]
+            if *j == index =>
+        {
+            5
+        }
+        [Op::LoadName(..) | Op::Const(_) | Op::MakeRegExp(..), Op::CallWithThis(1, _), Op::Pop, ..] => {
+            3
+        }
+        [Op::LoadName(..) | Op::MakeRegExp(..), Op::Const(_), Op::CallWithThis(2, _), Op::Pop, ..] => {
+            4
+        }
+        _ => return None,
+    };
+    Some(ops.split_at(width + 1 + len))
+}
+
+enum Subject {
+    Fixed(LStr),
+    Array(Gc),
+}
+
+impl Subject {
+    fn get(&self, index: usize) -> Option<LStr> {
+        match self {
+            Self::Fixed(s) => Some(s.clone()),
+            Self::Array(a) => {
+                let array = a.borrow();
+                let p = array.props.get_index(index as u32)?;
+                if p.accessor() {
+                    return None;
+                }
+                let Value::Str(s) = p.value() else {
+                    return None;
+                };
+                Some(s)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Exec,
+    Replace,
+    Match,
+    Split,
+}
+
+impl Method {
+    fn canonical(self, i: &Interp) -> bool {
+        match self {
+            Self::Exec => builtins::regexp_literal_exec_is_canonical(i),
+            Self::Replace => builtins::regexp_literal_replace_is_canonical(i),
+            Self::Match => builtins::regexp_literal_match_is_canonical(i),
+            Self::Split => {
+                let proto = i.string_proto.borrow();
+                let Some(p) = proto.props.get("split").filter(|p| !p.accessor()) else {
+                    return false;
+                };
+                matches!(p.value(), Value::Obj(f) if matches!(f.borrow().call,
+                    Callable::Native(n) if n as usize == builtins::nf_string_split as *const () as usize))
+            }
+        }
+    }
+}
+
+enum Effect {
+    Search(bool),
+    Split,
+    Stateful(Gc),
+    GlobalReplace(Gc),
+}
+
+struct Call {
+    subject: Subject,
+    re: Rc<Regex>,
+    effect: Effect,
+}
+
+impl Call {
+    fn apply(&self, i: &mut Interp, k: usize) {
+        let s = self.subject.get(k).expect("validated string");
+        match &self.effect {
+            Effect::Search(global) => builtins::regexp_discard_matches(i, &self.re, &s, *global),
+            Effect::GlobalReplace(obj) => {
+                obj.borrow_mut()
+                    .props
+                    .get_mut("lastIndex")
+                    .unwrap()
+                    .set_value(Value::Num(0.));
+                builtins::regexp_discard_matches(i, &self.re, &s, true)
+            }
+            Effect::Split => builtins::discard_split_matches(i, &self.re, &s),
+            Effect::Stateful(obj) => {
+                builtins::regexp_exec_discard_direct(i, obj, &self.re, &s);
+            }
+        };
+    }
+}
+
+pub(super) fn run(
+    i: &mut Interp,
+    chunk: &Chunk,
+    env: &Env,
+    pc: usize,
+    slot: &mut Value,
+    limit: f64,
+) -> Option<()> {
+    let [Op::LoadLocal(index), _, Op::Lt, Op::JumpIfFalse(end), ..] = &chunk.ops[pc..] else {
+        return None;
+    };
+    let Value::Num(start) = &*slot else {
+        return None;
+    };
+    // Only preflight at entry. A late getter must not cause a quadratic rescan on every backedge.
+    if i.multi_realm()
+        || i.depth >= crate::interpreter::MAX_EVAL_DEPTH
+        || *start != 0.
+        || limit.fract() != 0.
+        || *start >= limit
+        || limit > crate::interpreter::MAX_ARRAY_OP_LEN as f64
+    {
+        return None;
+    }
+    let range = *start as usize..limit as usize;
+    let load = |name, cache| {
+        chunk
+            .name_ic_hit(i, env, cache)
+            .or_else(|| chunk.name_ic_fill(i, env, name, cache))
+    };
+    let mut calls = Vec::new();
+
+    let mut rest = &chunk.ops[pc + 4..*end as usize - 2];
+    let mut guards = [false; 4];
+    while !rest.is_empty() {
+        let (ops, tail) = call(rest, *index)?;
+        let base = *end as usize - 2 - rest.len();
+        rest = tail;
+        let method = if matches!(ops[1], Op::GetMethod(..)) {
+            1
+        } else {
+            3
+        };
+        let Op::GetMethod(name, _) = ops[method] else {
+            return None;
+        };
+        let name = &*chunk.names[name as usize];
+        let argc = match ops[ops.len() - 2] {
+            Op::CallWithThis(n, _) => n,
+            _ => return None,
+        };
+        let kind = match (name, argc) {
+            ("exec", 1) if method == 1 => Method::Exec,
+            ("replace", 2) => {
+                let Op::Const(c) = ops[ops.len() - 3] else {
+                    return None;
+                };
+                if !matches!(chunk.consts[c as usize], Value::Str(_)) {
+                    return None;
+                }
+                Method::Replace
+            }
+            ("match", 1) => Method::Match,
+            ("split", 1) => Method::Split,
+            _ => return None,
+        };
+        if !guards[kind as usize] {
+            if !kind.canonical(i) {
+                return None;
+            }
+            guards[kind as usize] = true;
+        }
+        let (rp, subject) = if kind == Method::Exec {
+            (0, &ops[2..ops.len() - 2])
+        } else if ops.len() == method + 3 + argc as usize {
+            (method + 1, &ops[..method])
+        } else {
+            return None;
+        };
+        let subject = match subject {
+            [Op::Const(c)] => {
+                let Value::Str(s) = &chunk.consts[*c as usize] else {
+                    return None;
+                };
+                Subject::Fixed(s.clone())
+            }
+            [Op::LoadName(n, c)] => {
+                let Value::Str(s) = load(*n, *c)? else {
+                    return None;
+                };
+                Subject::Fixed(s)
+            }
+            [Op::LoadName(n, c), Op::LoadLocal(_), Op::GetElem] => {
+                let Value::Obj(a) = load(*n, *c)? else {
+                    return None;
+                };
+                if !i.ordinary_get_ptr(Rc::as_ptr(&a) as usize)
+                    || !matches!(a.borrow().exotic, Exotic::Array)
+                {
+                    return None;
+                }
+                let subject = Subject::Array(a);
+                for k in range.clone() {
+                    subject.get(k)?;
+                }
+                subject
+            }
+            _ => return None,
+        };
+        let (re, effect) = match ops[rp] {
+            Op::MakeRegExp(..) if kind != Method::Split && !i.constructing => {
+                // Never speculate compilation errors ahead of earlier calls.
+                let re = chunk.regexp_literals[base + rp].get()?.clone();
+                let global = kind != Method::Exec && re.global;
+                (re, Effect::Search(global))
+            }
+            Op::LoadName(n, c) => {
+                let Value::Obj(obj) = load(n, c)? else {
+                    return None;
+                };
+                match kind {
+                    Method::Exec => {
+                        let re = builtins::inherited_exec_program(i, &obj)?;
+                        if re.global || re.sticky {
+                            (re, Effect::Stateful(obj))
+                        } else {
+                            (re, Effect::Search(false))
+                        }
+                    }
+                    Method::Replace => {
+                        let re = builtins::direct_replace_program(i, &obj)?;
+                        if re.sticky {
+                            return None;
+                        }
+                        if re.global {
+                            (re, Effect::GlobalReplace(obj))
+                        } else {
+                            (re, Effect::Search(false))
+                        }
+                    }
+                    Method::Split => {
+                        let re = builtins::direct_split_program(i, &obj)?;
+                        if re.sticky {
+                            return None;
+                        }
+                        (re, Effect::Split)
+                    }
+                    Method::Match => return None,
+                }
+            }
+            _ => return None,
+        };
+        calls.push(Call {
+            subject,
+            re,
+            effect,
+        });
+    }
+    // Every search runs in source order, even for aliases of the same RegExp.
+    for k in range {
+        for c in &calls {
+            c.apply(i, k);
+        }
+    }
+    *slot = Value::Num(limit);
+    Some(())
+}

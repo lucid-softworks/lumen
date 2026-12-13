@@ -72,6 +72,7 @@ impl AsRef<[Option<(usize, usize)>]> for Captures {
 }
 
 struct AsciiLiteral {
+    ignore_case: bool,
     bytes: Box<[u8]>,
     start: bool,
     end: bool,
@@ -88,7 +89,9 @@ pub struct Regex {
     /// Exact leading ASCII byte, when the first-set proof has only one case-sensitive literal.
     /// The byte input scans for this byte in blocks before entering the backtracker.
     first_byte: Option<u8>,
-    /// Capture-free, case-sensitive ASCII literal program. Searching it directly is equivalent
+    /// Required ASCII bytes after the first byte, before any branch or modifier.
+    prefix_tail: Box<[u8]>,
+    /// Capture-free ASCII literal program, used only on ASCII subjects. Searching it directly is equivalent
     /// to executing the literal and any non-multiline boundary assertions in the VM.
     literal_ascii: Option<AsciiLiteral>,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
@@ -536,7 +539,7 @@ fn elem_of_cp(cp: u32) -> char {
 /// unicode mode for BMP-only subjects); otherwise `unit_of.len() == elems.len() + 1` with the last
 /// entry the total unit length. JS-visible indices (lastIndex, match.index) are unit offsets.
 pub struct ReText {
-    // One start-of-input search per prepared immutable subject. A weak
+    // Cache the first search and its immediate continuation per immutable subject. A weak
     // token prevents address reuse without retaining the compiled program.
     // Only the span is cached. lastIndex, legacy statics and any observable
     // method lookups remain the responsibility of the caller on each use.
@@ -554,6 +557,7 @@ pub struct ReText {
 }
 
 struct FirstMatch {
+    continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
     span: Option<(usize, usize)>,
 }
@@ -826,7 +830,7 @@ impl Regex {
         } else {
             None
         };
-        let literal_ascii = if !flags.contains('i') && ngroups == 0 {
+        let literal_ascii = if ngroups == 0 {
             let mut start = false;
             let mut end = false;
             let chars = if prog.len() >= 4
@@ -856,6 +860,7 @@ impl Regex {
             }
             .filter(|literal| !literal.is_empty());
             chars.map(|v| AsciiLiteral {
+                ignore_case: flags.contains('i'),
                 bytes: v.into_boxed_slice(),
                 start,
                 end,
@@ -863,12 +868,25 @@ impl Regex {
         } else {
             None
         };
+        // A straight-line literal prefix can reject candidates before setting up
+        // captures or checking assertions. Stop at all control flow and flag changes.
+        let mut prefix = Vec::new();
+        if first_byte.is_some() && literal_ascii.is_none() {
+            for inst in &prog {
+                match inst {
+                    Inst::Save(_) | Inst::WordBoundary(_) => continue,
+                    Inst::Char(c) if *c < 128 => prefix.push(*c as u8),
+                    _ => break,
+                }
+            }
+        }
         let mut re = Regex {
             identity: Rc::new(()),
             unicode,
             nmarks,
             first,
             first_byte,
+            prefix_tail: prefix.get(1..).unwrap_or_default().into(),
             literal_ascii,
             first_lut: None,
             prog,
@@ -924,6 +942,15 @@ impl Regex {
         })
     }
 
+    /// Anchored ASCII literals can reject a subject before preparing its element
+    /// representation. Success still goes through the normal capture/state path.
+    #[inline]
+    pub(crate) fn rejects_start(&self, input: &crate::lstr::LStr) -> bool {
+        self.literal_ascii.as_ref().is_some_and(|literal| {
+            literal.start && !literal.ignore_case && !input.as_bytes().starts_with(&literal.bytes)
+        })
+    }
+
     /// Match a prepared subject and return shared capture spans.
     pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
         match &text.ascii_src {
@@ -944,20 +971,36 @@ impl Regex {
         self.exec_text_shared(text, start)
     }
 
-    /// Whole-match-only search for operations whose JavaScript result is dead. Capture groups
+    /// Whole-match search for callers that do not need individual captures. Capture groups
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
     pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
-        let search = || self.exec_text_shared(text, start).and_then(|captures| captures[0]);
-        if start != 0 || self.literal_ascii.is_some() {
-            return search();
+        let search = || {
+            self.exec_text_shared(text, start)
+                .and_then(|captures| captures[0])
+        };
+        if let (Some(literal), Some(subject)) = (&self.literal_ascii, &text.ascii_src) {
+            return find_ascii_literal(subject.as_bytes(), start, literal, self.sticky);
         }
-        if let Some(hit) = text.first_match.borrow().as_ref() {
+        if let Some(hit) = text.first_match.borrow_mut().as_mut() {
             if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
-                return hit.span;
+                if start == 0 {
+                    return hit.span;
+                }
+                // A global search resumes at the previous end, advancing past
+                // empty matches. Other offsets must never reuse this answer.
+                if let Some((a, b)) = hit.span {
+                    if start == b + usize::from(a == b) {
+                        return *hit.continuation.get_or_insert_with(search);
+                    }
+                }
             }
+        }
+        if start != 0 {
+            return search();
         }
         let span = search();
         text.first_match.replace(Some(FirstMatch {
+            continuation: None,
             program: Rc::downgrade(&self.identity),
             span,
         }));
@@ -1004,6 +1047,12 @@ impl Regex {
                         break 'scan None;
                     };
                     from = found;
+                    if !self.prefix_tail.is_empty()
+                        && !input.matches_bytes(from + 1, &self.prefix_tail)
+                    {
+                        from += 1;
+                        continue;
+                    }
                 } else {
                     match &self.first {
                         FirstFilter::Anchored => {
@@ -2482,23 +2531,36 @@ fn find_ascii_literal(
     if pattern.start && start != 0 {
         return None;
     }
+    // Both operands are ASCII, so legacy and Unicode folding agree.
+    let matches_at = |at: usize| {
+        let candidate = &subject[at..at + literal.len()];
+        if pattern.ignore_case {
+            candidate.eq_ignore_ascii_case(literal)
+        } else {
+            candidate == &**literal
+        }
+    };
     if pattern.end {
         let at = subject.len() - literal.len();
-        return ((!sticky && !pattern.start || at == start) && subject.ends_with(literal))
+        return ((!sticky && !pattern.start || at == start) && matches_at(at))
             .then_some((at, subject.len()));
     }
     if sticky || pattern.start {
-        return subject[start..]
-            .starts_with(literal)
-            .then_some((start, start + literal.len()));
+        return matches_at(start).then_some((start, start + literal.len()));
     }
     let mut from = start;
     while from + literal.len() <= subject.len() {
-        let found = subject.find_byte(from, literal[0])?;
+        let found = if pattern.ignore_case && literal[0].is_ascii_alphabetic() {
+            from + subject[from..]
+                .iter()
+                .position(|b| b.eq_ignore_ascii_case(&literal[0]))?
+        } else {
+            subject.find_byte(from, literal[0])?
+        };
         if found + literal.len() > subject.len() {
             return None;
         }
-        if subject[found..].starts_with(literal) {
+        if matches_at(found) {
             return Some((found, found + literal.len()));
         }
         from = found + 1;
@@ -2514,6 +2576,15 @@ pub trait ReInput: Copy {
     fn at(&self, i: usize) -> u32;
 
     #[inline]
+    fn matches_bytes(&self, from: usize, bytes: &[u8]) -> bool {
+        bytes.len() <= self.len() - from
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(k, &b)| self.at(from + k) == u32::from(b))
+    }
+
+    #[inline]
     fn find_byte(&self, mut from: usize, byte: u8) -> Option<usize> {
         while from < self.len() {
             if self.at(from) == byte as u32 {
@@ -2526,6 +2597,10 @@ pub trait ReInput: Copy {
 }
 
 impl ReInput for &[u8] {
+    #[inline]
+    fn matches_bytes(&self, from: usize, bytes: &[u8]) -> bool {
+        self[from..].starts_with(bytes)
+    }
     #[inline(always)]
     fn len(&self) -> usize {
         <[u8]>::len(self)
@@ -2924,9 +2999,7 @@ impl<I: ReInput> Matcher<I> {
                     let back = self.back;
                     let idx = |k: usize| if back { pos - 1 - k } else { pos + k };
                     let mut avail = 0;
-                    while avail < cap
-                        && self.rep_matches(rep, self.input.at(idx(avail)))
-                    {
+                    while avail < cap && self.rep_matches(rep, self.input.at(idx(avail))) {
                         avail += 1;
                     }
                     if avail < min {

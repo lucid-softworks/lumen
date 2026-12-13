@@ -1469,14 +1469,7 @@ mod asm {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
-    use crate::bytecode::{Op, UpdKind};
-    let [Op::LoadLocal(local0), Op::Const(_), Op::Lt, Op::JumpIfFalse(exit), Op::LoadName(..), Op::GetMethod(..), Op::LoadName(..), Op::LoadLocal(local1), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, Op::UpdateLocal(local2, UpdKind::IncDiscard), Op::Jump(back)] =
-        ops.get(pc..pc + 13)?
-    else {
-        return None;
-    };
-    (*local0 == *local1 && *local0 == *local2 && *back as usize == pc && *exit as usize == pc + 13)
-        .then_some(*exit as usize)
+    crate::bytecode::regexp_loop::exit(ops, pc)
 }
 
 #[cfg(all(

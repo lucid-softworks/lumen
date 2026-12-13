@@ -29,6 +29,17 @@ Use the same Node installation for both sides of a comparison.
 - A search batch runs 1,000 passes over the same files. Each search collects
   function names and source positions from regular expression matches.
   This is a text search and may include examples in comments.
+- A route batch runs 100 passes over 257 synthetic request-log lines. It splits
+  mixed line endings, extracts methods, paths and status codes, then replaces
+  numeric path segments with `/:id`. The report excludes malformed lines and
+  query strings. Paths include non-ASCII characters and surrogate pairs.
+  The driver builds the input once outside the timer. Historical results above
+  predate this workload.
+
+Use the search and route timings alongside the pinned RegExp score. The pinned
+workload discards its return values, while the application workloads use the
+captures and strings they produce. Keep the scores separate because they
+measure different work.
 
 The driver compares every timed result with the warmup output. It checks
 lengths and hashes against a Node reference outside the timed region.

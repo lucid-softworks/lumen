@@ -44,6 +44,7 @@ mod computed_objects;
 mod named_functions;
 mod object_literal;
 mod parameters;
+pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
@@ -7097,169 +7098,42 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     }
 }
 
-/// Batch the canonical `for (i=...; i<limit; i++) re.exec(strings[i]);` shape. The generated
-/// code calls this before the ordinary loop header. A zero result declines without side effects,
-/// one means the helper completed the loop and updated the index slot, and two propagates a throw.
+/// A decline leaves the entire original loop available to the JIT.
 pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     ctx: *mut crate::jit::JitCtx,
     head: u32,
 ) -> u64 {
     (*(*ctx).chunk).record_jit_inline_location(&*ctx, head as usize);
-    macro_rules! decline {
-        () => {{
-            return 0;
-        }};
-    }
     let _wide_slots = unsafe { JitWideSlots::enter(ctx) };
     let ctx = unsafe { &mut *ctx };
-    let i = unsafe { &mut *ctx.interp };
-    let chunk = unsafe { &*ctx.chunk };
-    let pc = head as usize;
-    let Some(
-        [Op::LoadLocal(local0), Op::Const(limit_const), Op::Lt, Op::JumpIfFalse(exit), Op::LoadName(re_name, re_cache), Op::GetMethod(exec_name, _), Op::LoadName(array_name, array_cache), Op::LoadLocal(local1), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, Op::UpdateLocal(local2, UpdKind::IncDiscard), Op::Jump(back)],
-    ) = chunk.ops.get(pc..pc + 13)
-    else {
-        decline!();
-    };
-    if local0 != local1
-        || local0 != local2
-        || *back != head
-        || *exit as usize != pc + 13
-        || chunk.names[*exec_name as usize].as_ref() != "exec"
-    {
-        decline!();
-    }
-    let Value::Num(limit_num) = chunk.consts[*limit_const as usize] else {
-        decline!();
-    };
-    if !limit_num.is_finite()
-        || limit_num < 0.0
-        || limit_num.fract() != 0.0
-        || limit_num > crate::interpreter::MAX_ARRAY_OP_LEN as f64
-    {
-        decline!();
-    }
-    let Value::Num(mut index_num) = *ctx.slots.add(*local0 as usize) else {
-        decline!();
-    };
-    if !index_num.is_finite()
-        || index_num < 0.0
-        || index_num.fract() != 0.0
-        || index_num > limit_num
-    {
-        decline!();
-    }
-
     let env_ptr = ctx
         .env_raw
         .cast::<std::cell::RefCell<crate::interpreter::Scope>>();
     if env_ptr.is_null() {
-        decline!();
+        return 0;
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let Some(regexp) = chunk
-        .name_ic_hit(i, &env, *re_cache)
-        .or_else(|| chunk.name_ic_fill(i, &env, *re_name, *re_cache))
-    else {
-        decline!();
-    };
-    let Some(strings) = chunk
-        .name_ic_hit(i, &env, *array_cache)
-        .or_else(|| chunk.name_ic_fill(i, &env, *array_name, *array_cache))
-    else {
-        decline!();
-    };
-    drop(env);
-
-    // Prove the repeated GetMethod is the realm's untouched built-in RegExp#exec data property.
-    let (Value::Obj(re_obj), Value::Obj(array_obj)) = (&regexp, &strings) else {
-        decline!();
-    };
-    let Some(re_proto) = i.extra_protos.get("RegExp") else {
+    let chunk = unsafe { &*ctx.chunk };
+    let Op::LoadLocal(local) = chunk.ops[head as usize] else {
         return 0;
     };
-    {
-        let b = re_obj.borrow();
-        if b.props.contains("exec")
-            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, re_proto))
-            || !i.regexps.contains_key(&(Rc::as_ptr(re_obj) as usize))
-        {
-            decline!();
-        }
-    }
-    let canonical_exec = {
-        let p = re_proto.borrow();
-        match p.props.get("exec") {
-            Some(prop) if !prop.accessor() => prop.value(),
-            _ => decline!(),
-        }
+    let bound = match chunk.ops[head as usize + 1] {
+        Op::Const(c) => &chunk.consts[c as usize],
+        Op::LoadLocal(j) => unsafe { &*ctx.slots.add(j as usize) },
+        _ => return 0,
     };
-    let Value::Obj(exec_obj) = canonical_exec else {
-        decline!();
-    };
-    if !matches!(
-        exec_obj.borrow().call,
-        crate::value::Callable::Native(function)
-            if function as usize == crate::builtins::regexp_exec as *const () as usize
-    ) {
-        decline!();
-    }
-
-    let regexp_matcher = match i.regexps.get(&(Rc::as_ptr(re_obj) as usize)) {
-        Some(matcher) => matcher.clone(),
-        None => decline!(),
-    };
-    {
-        let b = re_obj.borrow();
-        let Some(last_index) = b.props.get("lastIndex") else {
-            decline!();
-        };
-        if last_index.accessor()
-            || !last_index.writable()
-            || !matches!(
-                last_index.value(),
-                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
-            )
-        {
-            decline!();
-        }
-    }
-
-    let limit = limit_num as usize;
-    let start = index_num as usize;
-    let array = array_obj.borrow();
-    if !matches!(array.exotic, crate::value::Exotic::Array) {
-        decline!();
-    }
-    // A late guard miss must never replay earlier lastIndex updates.
-    for k in start..limit {
-        let Some(prop) = array.props.get_index(k as u32) else {
-            decline!();
-        };
-        if prop.accessor() {
-            decline!();
-        }
-        if !matches!(prop.value(), Value::Str(_)) {
-            decline!();
-        }
-    }
-    for k in start..limit {
-        let Value::Str(subject) = array.props.get_index(k as u32).unwrap().value() else {
-            unreachable!()
-        };
-        match crate::builtins::regexp_exec_discard_direct(i, re_obj, &regexp_matcher, &subject) {
-            Ok(_) => {}
-            Err(v) => {
-                *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
-                ctx.error = Some(Abrupt::Throw(v));
-                return 2;
-            }
-        }
-        index_num += 1.0;
-    }
-    *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
-    1
+    let Value::Num(limit) = *bound else { return 0 };
+    let index = unsafe { &mut *ctx.slots.add(local as usize) };
+    regexp_loop::run(
+        unsafe { &mut *ctx.interp },
+        chunk,
+        &env,
+        head as usize,
+        index,
+        limit,
+    )
+    .is_some() as u64
 }
 
 /// Fuse a dead-result `/<literal>/.exec(strings[i])` or `/<literal>/.exec("<constant>")`

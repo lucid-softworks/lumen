@@ -1990,6 +1990,12 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         .get(&ptr)
         .cloned()
         .ok_or_else(|| i.make_error("TypeError", "exec on non-RegExp"))?;
+    if re.rejects_start(&input) {
+        if re.global || re.sticky {
+            set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
+        }
+        return Ok(Value::Null);
+    }
     // Elements are code units (non-unicode) or code points (u/v); JS-visible indices are units.
     let text = i.re_text(re.unicode, &input);
     let use_last = re.global || re.sticky;
@@ -2019,7 +2025,8 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 )?;
             }
             update_regexp_legacy_statics(i, &re, &caps, &text, &input);
-            let mut items = vec![Value::from_string(text.slice(start, end))];
+            let mut items = Vec::with_capacity(re.ngroups + 1);
+            items.push(Value::from_string(text.slice(start, end)));
             for g in 1..=re.ngroups {
                 items.push(match caps[g] {
                     Some((a, b)) => Value::from_string(text.slice(a, b)),
@@ -2121,6 +2128,22 @@ pub(crate) fn regexp_exec_discard_fast(
     let Value::Obj(obj) = this else {
         return None;
     };
+    let re = direct_exec_program(i, obj)?;
+    Some(Ok(regexp_exec_discard_direct(i, obj, &re, input)))
+}
+
+/// Check the method lookup as well as the object's internal matcher and lastIndex.
+/// Callers must check the realm's prototype exec identity before using this.
+pub(crate) fn inherited_exec_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
+    let re = direct_exec_program(i, obj)?;
+    let b = obj.borrow();
+    if b.props.contains("exec") || !Rc::ptr_eq(b.proto.as_ref()?, i.extra_protos.get("RegExp")?) {
+        return None;
+    }
+    Some(re)
+}
+
+fn direct_exec_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     {
@@ -2137,7 +2160,7 @@ pub(crate) fn regexp_exec_discard_fast(
             _ => return None,
         }
     }
-    Some(regexp_exec_discard_direct(i, obj, &re, input))
+    Some(re)
 }
 
 /// Committed half of [`regexp_exec_discard_fast`] for a caller that has already proven the
@@ -2148,7 +2171,7 @@ pub(crate) fn regexp_exec_discard_direct(
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> Result<bool, Value> {
+) -> bool {
     let use_last = re.global || re.sticky;
     let read_units = if use_last {
         let b = obj.borrow();
@@ -2175,7 +2198,7 @@ pub(crate) fn regexp_exec_discard_direct(
         if use_last {
             set_last(0);
         }
-        return Ok(false);
+        return false;
     }
     let last = text.elem_at_unit(last_units);
     match re.find_text_shared(&text, last) {
@@ -2183,14 +2206,14 @@ pub(crate) fn regexp_exec_discard_direct(
             if use_last {
                 set_last(0);
             }
-            Ok(false)
+            false
         }
         Some(whole @ (_, end)) => {
             if use_last {
                 set_last(text.unit_index(end));
             }
             update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            Ok(true)
+            true
         }
     }
 }
@@ -2296,27 +2319,33 @@ pub(crate) fn regexp_literal_replace_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
-    let text = i.re_text(re.unicode, input);
-    let mut position = 0usize;
-    loop {
-        let search_start = position;
-        let Some((start, end)) = re.find_text_shared(&text, position) else {
-            break;
-        };
-        update_regexp_legacy_statics_lazy(i, re, (start, end), search_start, &text, input);
-        if !re.global {
-            break;
-        }
-        position = if end > start {
-            end
-        } else {
-            end.saturating_add(1)
-        };
-        if position > text.len() {
-            break;
-        }
-    }
+    regexp_discard_matches(i, re, input, re.global);
     Ok(())
+}
+
+/// With no callbacks or intermediate observers only the final success updates legacy statics.
+pub(crate) fn regexp_discard_matches(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+    global: bool,
+) {
+    if re.rejects_start(input) {
+        return;
+    }
+    let text = i.re_text(re.unicode, input);
+    let mut position = 0;
+    let mut last = None;
+    while let Some((start, end)) = re.find_text_shared(&text, position) {
+        last = Some(((start, end), position));
+        if !global || (start == end && end == text.len()) {
+            break;
+        }
+        position = end + usize::from(start == end);
+    }
+    if let Some((whole, search_start)) = last {
+        update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
+    }
 }
 
 /// Live builtin-identity guards for a dead-result `string.match(/literal/)` fusion.
@@ -2376,27 +2405,7 @@ pub(crate) fn regexp_literal_match_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
-    let text = i.re_text(re.unicode, input);
-    let mut position = 0usize;
-    loop {
-        let search_start = position;
-        let Some((start, end)) = re.find_text_shared(&text, position) else {
-            break;
-        };
-        update_regexp_legacy_statics_lazy(i, re, (start, end), search_start, &text, input);
-        if !re.global {
-            break;
-        }
-        position = if end > start {
-            end
-        } else {
-            end.saturating_add(1)
-        };
-        if position > text.len() {
-            break;
-        }
-    }
-    Ok(())
+    regexp_literal_replace_discard(i, re, input)
 }
 
 /// Allocation-free dead-result `String.prototype.replace` for the direct ordinary RegExp case.
@@ -2410,6 +2419,14 @@ pub(crate) fn string_replace_discard_fast(
     let (Value::Str(input), Value::Obj(obj), Value::Str(_)) = (input, search, replacement) else {
         return None;
     };
+    let re = direct_replace_program(i, obj)?;
+    if !regexp_literal_replace_is_canonical(i) {
+        return None;
+    }
+    Some(regexp::re_sym_replace_discard_direct(i, obj, &re, input))
+}
+
+pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
@@ -2451,26 +2468,10 @@ pub(crate) fn string_replace_discard_fast(
             return None;
         }
     }
-    if !regexp::literal_match_dependencies_canonical(i) {
-        return None;
-    }
-    let canonical = {
-        let p = proto.borrow();
-        let Value::Obj(method) = p.props.get(&replace_key)?.value() else {
-            return None;
-        };
-        let canonical = matches!(
-            method.borrow().call,
-            Callable::Native(nf)
-                if nf as usize == regexp::re_sym_replace as *const () as usize
-        );
-        canonical
-    };
-    if !canonical {
-        return None;
-    }
-    Some(regexp::re_sym_replace_discard_direct(i, obj, &re, input))
+    Some(re)
 }
+
+pub(crate) use regexp::{direct_split_program, discard_split_matches};
 
 /// Allocation-free dead-result `String.prototype.split` for a direct ordinary RegExp separator.
 /// The child routine validates every protocol/species/flag dependency before touching state.
