@@ -1448,6 +1448,8 @@ impl Property {
 pub(crate) mod gc_edges;
 mod props;
 pub use props::Props;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use props::RecordGraph;
 pub(crate) use props::{
     bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr, MIRROR_ALL_I32,
     MIRROR_NO_HOLES, MIRROR_OK,

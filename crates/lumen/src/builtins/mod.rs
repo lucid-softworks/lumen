@@ -8612,6 +8612,20 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
     }
 }
 
+pub(crate) fn nf_string_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = match args.first() {
+        None => Value::str(""),
+        // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
+        // instead throws (via ToString below).
+        Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
+            "Symbol({})",
+            s.description.as_deref().unwrap_or("")
+        )),
+        Some(v) => Value::Str(ab(i.to_string(v))?),
+    };
+    maybe_box(i, s)
+}
+
 fn install_string(it: &mut Interp) {
     let sp = it.string_proto.clone();
     // String.prototype[@@iterator]: a lazy String Iterator over the receiver, by code point.
@@ -9105,19 +9119,7 @@ fn install_string(it: &mut Interp) {
         Ok(Value::from_string(out))
     });
 
-    let ctor = it.make_native("String", 1, |i, _this, args| {
-        let s = match args.first() {
-            None => Value::str(""),
-            // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
-            // instead throws (via ToString below).
-            Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
-                "Symbol({})",
-                s.description.as_deref().unwrap_or("")
-            )),
-            Some(v) => Value::Str(ab(i.to_string(v))?),
-        };
-        maybe_box(i, s)
-    });
+    let ctor = it.make_native("String", 1, nf_string_ctor);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(sp.clone()), false, false, false),

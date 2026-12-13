@@ -69,6 +69,67 @@ Splay updates a search tree and checks its sorted keys after timing. It
 allocates a payload for each insertion but never inspects the payload.
 Keep the upstream workload and its score unchanged for comparisons.
 
+On Linux x86-64, a hot loop can update a private graph across calls.
+The owner can be a method receiver, an argument or a global object.
+The JIT counts references within the graph before importing it. A queue
+can have a head and a tail pointing to the same node, doubly linked
+nodes, cycles, links back to the queue, and counters on the queue itself.
+An outside reference to an imported node prevents the optimization.
+
+Each call runs on a working copy. Large graphs swap buffers at commit.
+Failed guards leave the previous graph and captured binding intact.
+Ordinary access materializes all reachable records together, preserving
+identity across fields and property insertion order. This moves some
+allocation work into teardown for Splay. The same compiled loop stops
+importing after the graph has been exposed to ordinary code.
+
+The fast path specializes to one owner identity, one node prototype
+and up to eight distinct data field names. It supports ordinary record
+literals, integer arithmetic and a subset of exact binary fractions.
+Accessors, proxies, unsupported calls and other value types can force
+ordinary execution. Loops that pass objects to callbacks on every
+iteration are unlikely to benefit.
+
+Run `bash scripts/run-v8bench.sh splay` for the standalone score. Set
+`LUMEN_JIT_NO_GRAPH=1` to compare with graph compilation disabled. Use
+`node scripts/bench-js-engine.mjs target/release/lumen` to measure Splay
+as part of the pinned suite.
+
+### Queue workloads
+
+Use these separate checks to measure application code. Times are in
+milliseconds. The telemetry case tracks a rolling sum over the last
+256 samples. The worker case rotates around a ring with a changing
+budget. Both check the final records and a checksum against Node.
+
+```sh
+node scripts/bench-js-queues.js
+target/release/lumen scripts/bench-js-queues.js
+node scripts/bench-js-yallist.mjs node target/release/lumen
+```
+
+The last command reads the installed CommonJS source of Yallist 5 from
+npm. Set `YALLIST_FILE` to the path of its CommonJS entry point if npm
+does not bundle it. The driver rotates jobs through the library's
+`pushNode` and `removeNode` methods and checks order, owner references,
+back links, length and accumulated work. All three workloads include
+final inspection in the timer. Run each shell separately on the same
+machine and repeat the comparison to account for host load.
+
+On a shared Ryzen 7 PRO 8845HS host, the following release timings
+compare the initial single-root implementation with the generalized
+one. Each cell is the median of three runs on CPU 4. The library test
+used Yallist 5.0.0 from npm with Node 24.22.3. These measurements cover
+queue operations in isolation.
+
+| Workload | Single root (ms) | Generalized (ms) |
+| --- | ---: | ---: |
+| Rolling telemetry | 330 | 62 |
+| Worker dispatch | 94 | 22 |
+| Yallist job rotation | 173 | 29 |
+
+### Split-pane layouts
+
 Run `scripts/bench-js-trees.js` separately to measure the cost of reading
 and editing the allocated data. This synthetic workload builds split-pane
 layouts and keeps the latest 64 revisions. Blank layouts start with equal

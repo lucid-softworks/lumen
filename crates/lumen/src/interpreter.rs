@@ -5629,14 +5629,24 @@ impl Interp {
                     return Ok(value);
                 }
             }
-            // A successful graph entry only accepts scalar arguments. The receiver
-            // is the sole remaining owner to release on this committed path.
-            if let Some(code) = unsafe { &*ic.chunk }.graph_code.get() {
-                if let Some(value) =
-                    code.run(self, unsafe { std::slice::from_raw_parts(args, argc) })
-                {
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if !self.constructing {
+            // The graph entry borrows the inputs. Consume the receiver and
+            // every argument exactly once after successful publication.
+            if let Some(code) = unsafe { &*ic.chunk }
+                .graph_code
+                .get()
+                .filter(|code| code.local_only || ic.env == Rc::as_ptr(&self.global_env))
+            {
+                if let Some(value) = code.run_call(self, unsafe { &*this_slot }, unsafe {
+                    std::slice::from_raw_parts(args, argc)
+                }) {
                     self.depth -= 1;
                     unsafe {
+                        for k in 0..argc {
+                            std::ptr::drop_in_place(args.add(k));
+                        }
                         std::ptr::drop_in_place(this_slot.cast_mut());
                     }
                     return Ok(value);
@@ -5716,6 +5726,8 @@ impl Interp {
         func: *const crate::ast::Function,
         chunk: &crate::bytecode::Chunk,
         caller_env: *const RefCell<Scope>,
+        _receiver: &Value,
+        _args: &[Value],
     ) {
         if func.is_null() || chunk.inline_attempted.replace(true) {
             return;
@@ -5733,9 +5745,12 @@ impl Interp {
         }
         let plan = crate::bytecode::plan_inlines(chunk, func, &global_env, caller_env);
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let graph = (caller_env == Rc::as_ptr(&global_env))
-            .then(|| crate::jit::x64::graph::compile(self, chunk))
-            .flatten();
+        let graph = (!(func.is_arrow && chunk.uses_this())
+            && (caller_env == Rc::as_ptr(&global_env)
+                || ((chunk.uses_this() || _args.iter().any(|v| matches!(v, Value::Obj(_))))
+                    && crate::jit::x64::graph::local_inputs(chunk))))
+        .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
+        .flatten();
         if plan.is_empty() {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {

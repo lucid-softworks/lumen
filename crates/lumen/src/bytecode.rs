@@ -7630,7 +7630,17 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     if ic.native == 0 {
         let chunk_ref = &*ic.chunk;
         if chunk_ref.should_inline(ctx.inline_recompile_at) {
-            i.try_inline_recompile(ic.func, chunk_ref, ic.env);
+            i.try_inline_recompile(
+                ic.func,
+                chunk_ref,
+                ic.env,
+                if with_this {
+                    &*sp.sub(argc + 2)
+                } else {
+                    &Value::Undefined
+                },
+                std::slice::from_raw_parts(sp.sub(argc), argc),
+            );
         }
     }
     let args_ptr = sp.sub(argc);

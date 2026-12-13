@@ -76,7 +76,13 @@ impl Interp {
         {
             let chunk_ref = unsafe { &**ic.chunk };
             if chunk_ref.should_inline(crate::bytecode::inline_recompile_at()) {
-                self.try_inline_recompile(ic.func, chunk_ref, ic.env);
+                self.try_inline_recompile(
+                    ic.func,
+                    chunk_ref,
+                    ic.env,
+                    unsafe { &*this_slot },
+                    unsafe { std::slice::from_raw_parts(args, argc) },
+                );
             }
         }
         Some(unsafe { self.call_jit_committed(ic, this_slot, args, argc) })

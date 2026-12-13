@@ -6634,6 +6634,10 @@ impl Interp {
     /// ECMAScript `Number::toString` (base 10): the shortest round-tripping digit string, formatted
     /// fixed or exponential per the spec's exponent thresholds (≥1e21 or <1e-6 → exponential).
     pub(crate) fn num_to_str(&self, n: f64) -> String {
+        Self::format_number(n)
+    }
+
+    pub(crate) fn format_number(n: f64) -> String {
         // Integer fast path: array indices and loop counters dominate ToString(Number) traffic,
         // and integers never need the shortest-float machinery. (-0.0 correctly prints "0".)
         if n.trunc() == n && n.abs() <= 9_007_199_254_740_992.0 {
