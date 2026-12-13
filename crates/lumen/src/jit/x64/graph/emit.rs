@@ -8,10 +8,13 @@ use link::{id, Body, Model};
 mod calls;
 mod fuse;
 mod ops;
+pub(super) mod trace;
 mod visit;
 
 struct Emitter<'a> {
     m: &'a Model,
+    probe: Option<(usize, usize)>,
+    trace: Option<&'a trace::Plan>,
     a: Asm,
     labels: Vec<usize>,
     miss: usize,
@@ -19,7 +22,13 @@ struct Emitter<'a> {
     layout: Option<visit::Layout>,
     record_receiver: bool,
 }
-pub(super) fn generate(m: &Model, c: &Chunk, log: bool) -> Option<Vec<u8>> {
+pub(super) fn generate(
+    m: &Model,
+    c: &Chunk,
+    log: bool,
+    probe: Option<(usize, usize)>,
+    trace: Option<&trace::Plan>,
+) -> Option<Vec<u8>> {
     let mut a = Asm::new();
     let labels = (0..m.bodies.len()).map(|_| a.label()).collect();
     let root = a.label();
@@ -53,6 +62,8 @@ pub(super) fn generate(m: &Model, c: &Chunk, log: bool) -> Option<Vec<u8>> {
         log,
         layout: None,
         record_receiver: false,
+        probe,
+        trace,
     };
     e.layout = e.layout(c);
     e.a.bind(root);
@@ -179,6 +190,19 @@ impl Emitter<'_> {
         let mut skip = 0;
         for (pc, &op) in ops.iter().enumerate() {
             self.a.bind(pcs[pc]);
+            if self.probe == Some((num, pc)) {
+                self.load(0);
+                self.global(0x89, 4);
+                self.a.bytes(&[0x44, 0x89, 0xf0]);
+                self.global(0x89, 8);
+                self.a.bytes(&[0xb8]);
+                self.imm(TRUE);
+                self.global(0x89, 12);
+                self.a.jmp(self.miss);
+            }
+            if let Some(plan) = self.trace.filter(|p| p.method == num && p.head == pc) {
+                self.trace_loop(plan)?;
+            }
             if pc < skip {
                 continue;
             }
@@ -292,9 +316,12 @@ impl Emitter<'_> {
                     self.invalidate(Some(off));
                     self.heap(0x89, 0x37, off);
                 }
-                GetElem | SetElemDrop => self.element(sp, matches!(op, SetElemDrop)),
-                Add | Sub | Mul | Div | EqEq | NotEq | StrictEq | StrictNotEq | Lt | Gt | Le
-                | Ge => self.binary(op, sp),
+                GetElem | SetElemDrop => self.element(sp, matches!(op, SetElemDrop), None),
+                GetElemLocal(s) | SetElemLocalDrop(s) => {
+                    self.element(sp, matches!(op, SetElemLocalDrop(_)), Some(s))
+                }
+                BitAnd | BitOr | BitXor | Shr | Add | Sub | Mul | Div | EqEq | NotEq | StrictEq
+                | StrictNotEq | Lt | Gt | Le | Ge => self.binary(op, sp),
                 Not => {
                     self.load(sp - 4);
                     self.truth();

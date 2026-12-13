@@ -52,7 +52,9 @@ impl Emitter<'_> {
             if new {
                 if let Some(&class) = self.m.constructors.get(&id(j)) {
                     let array = class == self.m.array;
-                    if array && argc != 0 {
+                    if array && argc == 1 {
+                        self.sized_array(class, target + 4);
+                    } else if array && argc != 0 {
                         self.a.jmp(self.miss)
                     } else {
                         self.allocate(class, array);
@@ -212,6 +214,29 @@ impl Emitter<'_> {
         Some(())
     }
 
+    // Private arrays only expose indexed reads, writes, length, push and
+    // pop. With indexed prototypes excluded at entry, holes read as undefined.
+    fn sized_array(&mut self, class: i32, length: i32) {
+        const CAP: i32 = 16;
+        self.load(length);
+        self.cmp(CAP);
+        self.fail(0x87); // unsigned, also excludes negative numbers and tags
+        self.allocate(class, true);
+        // Reserve the rest of the inline buffer after the first two slots.
+        self.a.bytes(&[0x41, 0x83, 0xc6, ((CAP - 2) * 4) as u8]);
+        self.a.bytes(&[0x41, 0x81, 0xfe]);
+        self.imm(END);
+        self.fail(0x87);
+        self.load_c(length);
+        self.heap(0x89, 7, 4);
+        self.a.bytes(&[0x41, 0xc7, 0x44, 7, 8]);
+        self.imm(CAP);
+        for j in 0..CAP {
+            self.a.bytes(&[0x41, 0xc7, 0x44, 7, (16 + 4 * j) as u8]);
+            self.imm(UNDEF);
+        }
+    }
+
     pub(super) fn allocate(&mut self, class: i32, array: bool) {
         let size = if array { 32 } else { self.m.size };
         self.a.bytes(&[0x44, 0x89, 0xf0, 0x41, 0x81, 0xc6]);
@@ -239,6 +264,16 @@ impl Emitter<'_> {
                 } else {
                     self.a.bytes(&[0x84, 7]);
                     self.imm(off)
+                }
+            }
+            // Reads see the inherited value until the first own store.
+            let proto = ((class - REF) / STRIDE) as usize;
+            for key in &self.m.fields {
+                let value = self.m.resolve(proto, key);
+                if value != MISS {
+                    self.a.bytes(&[0x41, 0xc7, 0x84, 7]);
+                    self.imm(self.m.offset(key).unwrap());
+                    self.imm(value);
                 }
             }
         }

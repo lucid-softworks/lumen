@@ -2252,6 +2252,33 @@ impl Chunk {
                 return false;
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if !found
+            && self.n_params == 0
+            && !self.uses_this()
+            && self.ops.iter().any(|op| matches!(op, Op::New(..)))
+        {
+            // A private graph can spend its entire running time inside a
+            // method loop even if the allocating caller has no back edge.
+            for op in &self.ops {
+                let Op::CallWithThis(_, site) = *op else {
+                    continue;
+                };
+                let Some((_, target)) = self.jit_call_target(site) else {
+                    return false;
+                };
+                let b = target.borrow();
+                if let crate::value::Callable::User(u) = &b.call {
+                    if let Some(Some(body)) = u.func.code.get() {
+                        found |= body
+                            .ops
+                            .iter()
+                            .enumerate()
+                            .any(|(pc, op)| matches!(*op, Op::Jump(t) if (t as usize) < pc));
+                    }
+                }
+            }
+        }
         found
     }
 

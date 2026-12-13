@@ -189,3 +189,118 @@ fn arithmetic_uses_both_branches_and_bails_on_inexact_results() {
     assert!(run(-1., 0., 1.).is_none());
     assert!(run(100000., 100000., 1.).is_none());
 }
+
+#[test]
+fn private_method_loop_rechecks_inputs() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var settings={seed:9}, size=4;
+        function Item(v){this.step=v}
+        function Batch(){this.items=new Array(size)}
+        Batch.prototype.step=function(){
+            var n=settings.seed;
+            for(var i=0;i<this.items.length;i++){
+                n=((n>>1) ^ (n&1)) | 2;
+                this.items[i]=new Item(n);
+            }
+            return this.items[0].step
+        };
+        function compute(){var batch=new Batch();return batch.step()}
+        for(var warm=0;warm<12;warm++)compute();
+    "#,
+    );
+    let run = |e: &Engine| code.run(&e.interp, &[]);
+    assert!(matches!(run(&e), Some(Value::Num(7.))));
+    assert!(matches!(run(&e), Some(Value::Num(7.))));
+    eval(&mut e, "settings.seed=-8");
+    assert!(matches!(run(&e), Some(Value::Num(-2.))));
+    eval(&mut e, "size=17");
+    assert!(run(&e).is_none());
+    eval(&mut e, "size=1;settings.seed=4");
+    assert!(matches!(run(&e), Some(Value::Num(2.))));
+    eval(
+        &mut e,
+        "Object.defineProperty(Batch.prototype,'step',{writable:false})",
+    );
+    assert!(run(&e).is_none());
+    eval(
+        &mut e,
+        "Object.defineProperty(Batch.prototype,'step',{value:function(){return 77},writable:true})",
+    );
+    assert!(run(&e).is_none());
+    assert_eq!(eval(&mut e, "compute()"), "77");
+}
+
+#[test]
+fn sized_arrays_clear_holes_and_reject_non_lengths() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        function compute(n){
+            var xs=new Array(n);
+            for(var i=1;i<n;i++)xs[i]=i;
+            xs.push(42);
+            if(xs.pop()!=42)return -1;
+            return xs[0]
+        }
+        compute(3);
+    "#,
+    );
+    for n in [1., 16., 4.] {
+        assert!(matches!(
+            code.run(&e.interp, &[Value::Num(n)]),
+            Some(Value::Undefined)
+        ));
+    }
+    for v in [Value::Num(-1.), Value::Num(17.), Value::Bool(true)] {
+        assert!(code.run(&e.interp, &[v]).is_none());
+    }
+    eval(&mut e, "Array.prototype[0]=17");
+    assert!(code.run(&e.interp, &[Value::Num(2.)]).is_none());
+    assert_eq!(eval(&mut e, "compute(2)"), "17");
+}
+
+#[test]
+fn traced_list_walk_rebuilds_nodes_and_guards_its_entry() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var seed=7;
+        function Link(next, weight){this.next=next; this.weight=weight}
+        Link.prototype.advance=function(acc){
+            acc.total=acc.total+this.weight;
+            return this.next
+        };
+        function Walk(head){this.head=head;this.total=0}
+        Walk.prototype.visit=function(){
+            while(this.head!=null){this.head=this.head.advance(this)}
+        };
+        function compute(){
+            var a=new Link(null,seed),b=new Link(a,3),w=new Walk(b);
+            w.visit();
+            return w.total
+        }
+        for(var warm=0;warm<12;warm++)compute();
+    "#,
+    );
+    for _ in 0..3 {
+        assert!(matches!(code.run(&e.interp, &[]), Some(Value::Num(10.))));
+    }
+    // An ordinary, untraced graph can consume the new weight directly.
+    // The trace must instead reject the changed node before its first store.
+    eval(&mut e, "seed=11");
+    assert!(code.run(&e.interp, &[]).is_none());
+    assert_eq!(eval(&mut e, "compute()"), "14");
+    eval(&mut e, "seed=7");
+    assert!(matches!(code.run(&e.interp, &[]), Some(Value::Num(10.))));
+    eval(
+        &mut e,
+        "Link.prototype.advance=function(acc){acc.total++;return this.next}",
+    );
+    assert!(code.run(&e.interp, &[]).is_none());
+    assert_eq!(eval(&mut e, "compute()"), "2");
+}

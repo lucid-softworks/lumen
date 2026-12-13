@@ -93,7 +93,7 @@ struct Guard {
     reads: Vec<(usize, Input)>,
 }
 enum Input {
-    Identity(u64),
+    Identity(u64, bool),
     Number(Vec<usize>),
 }
 pub(crate) struct Code {
@@ -152,7 +152,8 @@ impl Code {
                     return None;
                 }
                 match input {
-                    Input::Identity(bits) if *bits == p.packed_bits() => {}
+                    Input::Identity(bits, writable)
+                        if *bits == p.packed_bits() && *writable == p.writable() => {}
                     Input::Number(offsets) => {
                         let bits = p.packed_bits();
                         let raw = f64::from_bits(bits);
@@ -243,12 +244,7 @@ impl Code {
 }
 
 pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
-    if !c
-        .jit_ops()
-        .iter()
-        .enumerate()
-        .any(|(pc, op)| matches!(op,Op::Jump(t) if *t as usize<=pc))
-        || c.uses_this()
+    if c.uses_this()
         || !link::eligible(c)
         || c.jit_frame().0 > 4
         || !c.jit_ops().iter().any(|op| matches!(op, Op::New(..)))
@@ -261,6 +257,20 @@ pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
     }
     let log = std::env::var_os("LUMEN_JIT_GRAPH_LOG").is_some();
     let model = link::Model::build(i, c)?;
+    let loops = |f: &Chunk| {
+        f.jit_ops()
+            .iter()
+            .enumerate()
+            .any(|(pc, op)| matches!(op, Op::Jump(t) if *t as usize <= pc))
+    };
+    if !loops(c)
+        && !model
+            .bodies
+            .iter()
+            .any(|b| matches!(b, Some(link::Body::Js(f)) if loops(f)))
+    {
+        return None;
+    }
     if log {
         eprintln!(
             "[graph] {:?} objects={} fields={:?}",
@@ -269,7 +279,9 @@ pub(crate) fn compile(i: &Interp, c: &Chunk) -> Option<Box<Code>> {
             model.fields
         );
     }
-    let bytes = emit::generate(&model, c, log)?;
+    let trace = emit::trace::plan(&model, c, log);
+    let bytes = emit::generate(&model, c, log, None, trace.as_ref())
+        .or_else(|| emit::generate(&model, c, log, None, None))?;
     if log {
         eprintln!("[graph] compiled {} bytes", bytes.len());
     }
