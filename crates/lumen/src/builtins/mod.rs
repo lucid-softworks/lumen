@@ -2336,18 +2336,27 @@ pub(crate) fn regexp_discard_matches(
         return;
     }
     let text = i.re_text(re.unicode, input);
+    if let Some((whole, search_start)) = last_match_span(re, &text, global) {
+        update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
+    }
+}
+
+/// The search offset is needed to reconstruct captures on a later legacy static read.
+pub(crate) fn last_match_span(
+    re: &crate::regex::Regex,
+    text: &crate::regex::ReText,
+    global: bool,
+) -> Option<((usize, usize), usize)> {
     let mut position = 0;
     let mut last = None;
-    while let Some((start, end)) = re.find_text_shared(&text, position) {
+    while let Some((start, end)) = re.find_text_shared(text, position) {
         last = Some(((start, end), position));
         if !global || (start == end && end == text.len()) {
             break;
         }
         position = end + usize::from(start == end);
     }
-    if let Some((whole, search_start)) = last {
-        update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
-    }
+    last
 }
 
 /// Live builtin-identity guards for a dead-result `string.match(/literal/)` fusion.
@@ -2530,7 +2539,7 @@ fn update_regexp_legacy_statics(
     });
 }
 
-fn update_regexp_legacy_statics_lazy(
+pub(crate) fn update_regexp_legacy_statics_lazy(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     whole: (usize, usize),

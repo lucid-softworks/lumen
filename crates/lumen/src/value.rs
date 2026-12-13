@@ -1375,6 +1375,11 @@ impl Property {
     }
 
     #[inline]
+    pub(crate) fn is_string(&self) -> bool {
+        self.packed.tag() == PACK_STR
+    }
+
+    #[inline]
     pub(crate) fn packed_bits(&self) -> u64 {
         self.packed.0
     }
