@@ -747,6 +747,8 @@ pub struct Chunk {
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
     #[cfg(target_arch = "x86_64")]
     literal_program: literal_factory::Cache,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::x64::graph::Code>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -2180,6 +2182,8 @@ fn compile_inner(
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
         literal_program: Default::default(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        graph_code: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
@@ -2233,24 +2237,39 @@ impl Chunk {
         if self.call_caches.is_empty() || !self.inline_targets.is_empty() {
             return false;
         }
-        self.ops.iter().enumerate().any(|(pc, op)| {
-            let Op::Jump(head) = *op else { return false };
-            let head = head as usize;
-            head < pc
-                && pc - head <= 64
-                && self.ops[head..pc].iter().any(|op| {
-                    let (Op::CallWithThis(_, c) | Op::Call(_, c)) = *op else {
-                        return false;
-                    };
-                    let mut ways = self
-                        .call_site(c)
-                        .entries
-                        .iter()
-                        .map(|entry| entry.get())
-                        .filter(|ic| ic.callee != 0);
-                    ways.next().is_some_and(|ic| ic.native == 0) && ways.next().is_none()
-                })
-        })
+        // Compilation is one-shot for the entire chunk. Give a polymorphic
+        // site its full warmup even when a sibling call is monomorphic.
+        let mut found = false;
+        for c in self.loop_calls(64) {
+            let mut ways = self
+                .call_site(c)
+                .entries
+                .iter()
+                .map(|entry| entry.get())
+                .filter(|ic| ic.callee != 0);
+            found |= ways.next().is_some_and(|ic| ic.native == 0);
+            if ways.next().is_some() {
+                return false;
+            }
+        }
+        found
+    }
+
+    // Walking backwards lets a single lower bound cover nested back edges.
+    fn loop_calls(&self, max_len: usize) -> impl Iterator<Item = u32> + '_ {
+        let mut start = usize::MAX;
+        self.ops
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(move |(pc, op)| match *op {
+                Op::Jump(head) if (head as usize) < pc && pc - head as usize <= max_len => {
+                    start = start.min(head as usize);
+                    None
+                }
+                Op::CallWithThis(_, c) | Op::Call(_, c) if pc >= start => Some(c),
+                _ => None,
+            })
     }
 }
 
@@ -6374,6 +6393,10 @@ impl Chunk {
             "symbol" => Some(7),
             _ => None,
         }
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn graph_const(&self, k: u32) -> &Value {
+        &self.consts[k as usize]
     }
     /// Whether const `k` is a string (payload strong count at offset 0 — the template's bump).
     pub(crate) fn jit_const_is_str(&self, k: u32) -> bool {

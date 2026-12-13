@@ -72,7 +72,21 @@ fn plan_inlines_at(
         admission: std::env::var_os("LUMEN_INLINE_ADMISSION").is_some(),
     };
     let mut plan = crate::fasthash::FastMap::default();
-    for (idx, site) in chunk.call_caches.iter().enumerate() {
+    // Spend the shared budget on repeated calls before straight-line setup.
+    let sites = chunk.call_caches.iter().enumerate();
+    let mut repeated = Vec::new();
+    if cfg!(target_arch = "x86_64") && chunk.call_caches.len() > 1 {
+        for c in chunk.loop_calls(usize::MAX) {
+            repeated.resize(chunk.call_caches.len(), false);
+            repeated[c as usize] = true;
+        }
+    }
+    let in_loop = |idx: usize| repeated.get(idx).copied().unwrap_or(false);
+    for (idx, site) in sites
+        .clone()
+        .filter(|(idx, _)| in_loop(*idx))
+        .chain(sites.filter(|(idx, _)| !in_loop(*idx)))
+    {
         let ways = planner.ways(idx, site);
         if !ways.is_empty() {
             plan.insert(idx as u32, InlinePlanEntry { ways });
