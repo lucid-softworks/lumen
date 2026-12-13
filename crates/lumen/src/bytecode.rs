@@ -29,6 +29,8 @@ pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
 mod for_in;
 mod initializer;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod region;
 pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
@@ -435,7 +437,7 @@ pub enum Op {
     /// guarded numeric update; misses retain the complete free-name/ToNumeric semantics.
     UpdateNameCached(u32, u32, UpdKind),
     /// Create a closure over the current environment from `Chunk::funcs[fidx]`. The second
-    /// operand names an anonymous function expression per NamedEvaluation (`names` index, or
+    /// operand names an anonymous function expression per NamedEvaluation (`consts` index, or
     /// `u32::MAX` for none).
     MakeClosure(u32, u32),
     /// `++`/`--` on a local slot, done in place (no LoadLocal/Plus/Add dance). Applies ToNumeric
@@ -736,6 +738,8 @@ pub struct Chunk {
     >,
     /// Complete field initialization plan, shared by direct and forwarded construction.
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    regions: std::cell::RefCell<Vec<region::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
@@ -2170,6 +2174,8 @@ fn compile_inner(
         cap_caches: vec![std::cell::Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: std::cell::RefCell::new(vec![None; cap_cache_len]),
         initializer_plan: std::cell::OnceCell::new(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        regions: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
@@ -3863,7 +3869,7 @@ impl Compiler {
         let fidx = self.funcs.len() as u32;
         self.funcs.push(f.clone());
         let name_idx = match name {
-            Some(n) if f.name.is_none() && !f.is_method => self.name_idx(n),
+            Some(n) if f.name.is_none() && !f.is_method => self.const_idx(Value::Str(n.into())),
             _ => u32::MAX,
         };
         self.emit(Op::MakeClosure(fidx, name_idx));
@@ -4796,10 +4802,11 @@ fn run_vm(
                 step_and_store(i, stack, kind, old, |i, v| i.assign_free_name(name, v, env))?;
             }
             Op::MakeClosure(fidx, name_n) => {
-                let v = i.make_function(chunk.funcs[fidx as usize].clone(), env.clone());
-                if name_n != u32::MAX {
-                    i.set_fn_name(&v, &chunk.names[name_n as usize]);
-                }
+                let v = i.make_named_function(
+                    chunk.funcs[fidx as usize].clone(),
+                    env.clone(),
+                    chunk.consts.get(name_n as usize),
+                );
                 stack.push(v);
             }
             Op::LoadName(n, c) => {
@@ -8575,10 +8582,11 @@ unsafe fn jit_exec_inner(
             }
         }
         Op::MakeClosure(fidx, name_n) => {
-            let v = i.make_function(chunk.funcs[fidx as usize].clone(), env.clone());
-            if name_n != u32::MAX {
-                i.set_fn_name(&v, &chunk.names[name_n as usize]);
-            }
+            let v = i.make_named_function(
+                chunk.funcs[fidx as usize].clone(),
+                env.clone(),
+                chunk.consts.get(name_n as usize),
+            );
             push!(v);
         }
         Op::LoadName(n, c) => {

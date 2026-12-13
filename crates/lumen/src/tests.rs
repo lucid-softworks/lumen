@@ -17049,3 +17049,119 @@ fn regexp_continuation_cache_keeps_program_and_start_position() {
         ["! ! !|c|true|c|8|a? b? c?|3"; 3].join("|")
     );
 }
+
+#[test]
+fn jit_instanceof_primitives_preserves_custom_dispatch() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function C() {}
+            function check(x) { return x instanceof C; }
+            function branch(x) { if (!(x instanceof C)) return 1; return 0; }
+            var obj = new C(), values = [null, undefined, false, 1, "key", Symbol(), 1n];
+            var count = 0;
+            for (var i = 0; i < 500; ++i) {
+                var x = values[i % values.length];
+                if (check(obj) && !check(x)) count += branch(x);
+            }
+            Object.defineProperty(C, Symbol.hasInstance, { value: function(x) {
+                return x === "key";
+            }});
+            [count, check("key"), branch("key"), check(obj)].join("/");
+            "#,
+        ),
+        "500/true/0/false"
+    );
+}
+
+#[test]
+fn jit_closure_names_and_constructor_fields_are_instance_local() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function factory() {
+                var Item = function(a, b) { this.first = a; this.second = b; };
+                return Item;
+            }
+            var old = factory();
+            Object.defineProperty(old, "name", { value: "changed" });
+            var C = factory();
+            var desc = Object.getOwnPropertyDescriptor(C, "name");
+            function pair(a, b) { return new C(a, b); }
+            var tail = null;
+            for (var i = 0; i < 500; ++i) tail = pair({id: i}, tail);
+            var short = new C("a"), extra = new C("b", tail, {});
+            [old.name, C.name, desc.writable, desc.enumerable, desc.configurable,
+             C.prototype.constructor === C, tail.first.id, tail.second.first.id,
+             short.second === undefined, extra.second === tail].join("/");
+            "#,
+        ),
+        "changed/Item/false/false/true/true/499/498/true/true"
+    );
+}
+
+#[test]
+fn ordinary_function_properties_survive_collection_and_redefinition() {
+    let mut engine = Engine::new();
+    engine
+        .eval(
+            r#"
+        function make() { return function F(x, y) { this.x = x; }; }
+        var first = make(), second = make(), held = first.prototype;
+        var untouched = make();
+    "#,
+            false,
+        )
+        .unwrap();
+    engine.interp.gc_collect();
+    let result = engine
+        .eval(
+            r#"
+        var descriptor = Object.getOwnPropertyDescriptor(second, "prototype");
+        var keys = Object.getOwnPropertyNames(second).join(",");
+        var other = second.prototype;
+        second.prototype = { changed: true };
+        [first.prototype === held, held.constructor === first,
+         other !== held, other.constructor === second,
+         (new second()).changed, (new first(42)).x,
+         descriptor.writable, descriptor.enumerable, descriptor.configurable,
+         untouched.length, untouched.name, untouched.prototype.constructor === untouched,
+         keys].join("/");
+    "#,
+            false,
+        )
+        .unwrap();
+    let Completion::Value(value) = result else { panic!("function reflection failed") };
+    assert_eq!(value, "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype");
+}
+
+#[test]
+fn jit_completed_activations_keep_escaped_recursive_closures() {
+    assert_eq!(
+        run_jit(
+            r#"
+            var saved, sibling;
+            function make(n, escape) {
+                var recur = function(k) {
+                    return k ? recur(k - 1) + 1 : n;
+                };
+                var other = function() { return recur(2); };
+                if (escape === 1) saved = recur;
+                if (escape === 2) return other;
+                if (escape === 3) sibling = function() {
+                    return function() { return other() + 1; };
+                }();
+                return other();
+            }
+            var sum = 0;
+            for (var i = 0; i < 1000; ++i) sum += make(i, 0);
+            make(11, 1);
+            var returned = make(31, 2);
+            make(41, 3);
+            for (var i = 0; i < 1000; ++i) make(i, 0);
+            [sum, saved(4), returned(), sibling()].join("/");
+            "#,
+        ),
+        "501500/15/33/44"
+    );
+}

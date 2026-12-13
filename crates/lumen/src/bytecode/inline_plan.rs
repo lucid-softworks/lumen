@@ -29,6 +29,10 @@ pub(crate) fn plan_inlines(
     global_env: &crate::interpreter::Env,
     caller_env: *const std::cell::RefCell<crate::interpreter::Scope>,
 ) -> crate::fasthash::FastMap<u32, InlinePlanEntry> {
+    // Splicing ordinary calls over an active native region would discard
+    // the guarded graph compiled for that site.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if super::region::active(chunk) { return Default::default(); }
     // Bound the *whole* optimized body rather than stopping after one arbitrary nesting level.
     // OO hot loops tend to be call chains (dispatcher -> virtual method -> small scheduler
     // helper); a depth-one cap leaves the most valuable dispatch intact.  The shared source-op

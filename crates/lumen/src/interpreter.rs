@@ -310,6 +310,39 @@ impl Binding {
     }
 }
 
+/// Break cycles between a completed activation and its private closures.
+/// Each counted binding is the sole owner of its function, which in turn
+/// exclusively owns its callable. Thus each accounts for one distinct
+/// reference back to this environment. Any other reference (including
+/// a returned closure, a child scope, or a suspended call) keeps it live.
+pub(crate) fn release_local_closures(env: &Env) {
+    let owners = Rc::strong_count(env);
+    if owners == 1 {
+        return;
+    }
+    let mut scope = env.borrow_mut();
+    let mut private = 0;
+    for binding in scope.vars.values() {
+        let Value::Obj(object) = &binding.value else {
+            continue;
+        };
+        if Rc::strong_count(object) != 1 {
+            continue;
+        }
+        let Ok(object) = object.try_borrow() else {
+            continue;
+        };
+        if let Callable::User(user) = &object.call {
+            if Rc::strong_count(user) == 1 && Rc::ptr_eq(&user.env, env) {
+                private += 1;
+            }
+        }
+    }
+    if private + 1 == owners {
+        scope.vars.clear();
+    }
+}
+
 fn register_scope(e: &Env) {
     crate::value::with_scope_registry(|r| r.borrow_mut().push(Rc::downgrade(e)));
 }
@@ -2259,6 +2292,15 @@ impl Interp {
     }
 
     pub(crate) fn make_function(&self, func: Rc<Function>, env: Env) -> Value {
+        self.make_named_function(func, env, None)
+    }
+
+    pub(crate) fn make_named_function(
+        &self,
+        func: Rc<Function>,
+        env: Env,
+        inferred_name: Option<&Value>,
+    ) -> Value {
         let is_arrow = func.is_arrow;
         let is_method = func.is_method;
         let is_generator = func.is_generator;
@@ -2321,12 +2363,36 @@ impl Interp {
             };
             (p, pp)
         });
-        let obj = Object::new(Some(fn_proto));
-        {
-            let mut b = obj.borrow_mut();
-            b.call = Callable::user(func.clone(), env);
-            b.props = fn_map.clone();
+        #[cfg(target_arch = "x86_64")]
+        // Global functions are long lived and often used as constructors.
+        // Keep their maps directly readable by native property probes.
+        if has_prototype && !is_generator && !Rc::ptr_eq(&env, &self.global_env) {
+            let obj = Object::new(Some(fn_proto));
+            crate::value::Props::defer_function_properties(
+                &obj,
+                func.clone(),
+                self.object_proto.clone(),
+                inferred_name.cloned(),
+            );
+            let mut object = obj.borrow_mut();
+            object.call = Callable::user(func, env);
+            object.is_constructor = true;
+            drop(object);
+            return Value::Obj(obj);
         }
+        let mut props = fn_map.clone();
+        // NamedEvaluation applies only to anonymous expressions. Patch the
+        // fresh map, leaving the shared template and descriptor flags intact.
+        if let Some(name) = inferred_name {
+            debug_assert!(func.name.is_none() && matches!(name, Value::Str(_)));
+            props
+                .entry_at_mut(1)
+                .expect("name slot")
+                .1
+                .set_value(name.clone());
+        }
+        let obj = Object::new_with_parts(Some(fn_proto), props, Exotic::None);
+        obj.borrow_mut().call = Callable::user(func.clone(), env);
         if has_prototype {
             let proto_parent = match (is_generator, is_async) {
                 (true, false) => self.extra_protos.get("%GeneratorPrototype%").cloned(),
@@ -2334,18 +2400,15 @@ impl Interp {
                 _ => None,
             }
             .or_else(|| Some(self.object_proto.clone()));
-            let proto = Object::new(proto_parent);
-            {
-                let mut pb = proto.borrow_mut();
-                pb.props = proto_map.as_ref().expect("prototype template").clone();
-                if !is_generator {
-                    pb.props
-                        .entry_at_mut(0)
-                        .expect("constructor slot")
-                        .1
-                        .set_value(Value::Obj(obj.clone()));
-                }
+            let mut props = proto_map.as_ref().expect("prototype template").clone();
+            if !is_generator {
+                props
+                    .entry_at_mut(0)
+                    .expect("constructor slot")
+                    .1
+                    .set_value(Value::Obj(obj.clone()));
             }
+            let proto = Object::new_with_parts(proto_parent, props, Exotic::None);
             obj.borrow_mut()
                 .props
                 .entry_at_mut(2)
@@ -2403,7 +2466,7 @@ impl Interp {
     /// validated an array receiver can use this without releasing and re-borrowing it merely to
     /// repeat the prototype identity check.
     #[inline]
-    fn array_prototypes_unshadowed(&self) -> bool {
+    pub(crate) fn array_prototypes_unshadowed(&self) -> bool {
         let epoch = crate::value::proto_epoch();
         if epoch == u32::MAX {
             return false; // permanently invalidated — never trust the cache
@@ -6255,9 +6318,11 @@ impl Interp {
             return None;
         }
         let (prototype_shape, prototype_slot) = {
-            let b = o.borrow();
+            // Resolve a deferred closure map into native-readable storage
+            // before publishing its slot to the construct cache.
+            let mut b = o.try_borrow_mut().ok()?;
             let slot = b.props.slot_of("prototype")?;
-            let (_, property) = b.props.entry_at(slot)?;
+            let (_, property) = b.props.entry_at_mut(slot)?;
             if property.accessor() || !matches!(property.value(), Value::Obj(_)) {
                 return None;
             }

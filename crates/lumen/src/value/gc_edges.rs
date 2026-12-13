@@ -13,7 +13,7 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     // their realm prototypes. Do not allocate children during tracing.
     #[cfg(target_arch = "x86_64")]
     if object.props.visit_pending(&mut edge) {
-        debug_assert!(matches!(object.call, Callable::None));
+        debug_assert!(matches!(object.call, Callable::None | Callable::User(_)));
         return;
     }
     for property in object.props.values() {

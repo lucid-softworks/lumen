@@ -4,7 +4,7 @@
 use super::{numeric_call, prop_probe_offsets, Asm, Op};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
-// Both operands are objects in r8/r9. Check both decrements before either
+// Both operands have strong counts in r8/r9. Check both decrements before either
 // commit. Two aliases need a third live reference.
 fn shared_pair(a: &mut Asm, strong: i32, slow: usize) {
     a.bytes(&[0x4d, 0x8b, 0x45, 0xe8, 0x4d, 0x8b, 0x4d, 0xf8]);
@@ -53,6 +53,7 @@ pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
     let have = a.label();
     let different = a.label();
     let both_objects = a.label();
+    let both_strings = a.label();
     let bools = a.label();
     let numbers = a.label();
     a.load_byte_r13(-32);
@@ -62,6 +63,10 @@ pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
     a.jcc(0x84, numbers);
     a.bytes(&[0x83, 0xf8, 8]);
     a.jcc(0x84, both_objects);
+    if layout.rc_strong_off == 0 {
+        a.bytes(&[0x83, 0xf8, 6]);
+        a.jcc(0x84, both_strings);
+    }
     a.bytes(&[0x83, 0xf8, 3]);
     a.jcc(0x87, slow); // string, symbol, BigInt
     a.jcc(0x84, bools);
@@ -84,6 +89,22 @@ pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
     a.bytes(&[0x4d, 0x39, 0xc8, 0x0f, 0x94, 0xc0]);
     drop_pair(a, strong);
     a.jmp(have);
+    a.bind(both_strings);
+    if strong == 0 {
+        // LStr equality is byte equality. Check identity and length
+        // before asking the helper to compare distinct equal-size buffers.
+        let commit = a.label();
+        shared_pair(a, strong, slow);
+        a.bytes(&[0xb0, 1, 0x4d, 0x39, 0xc8]);
+        a.jcc(0x84, commit);
+        let len = crate::lstr::LEN_OFF as u8;
+        a.bytes(&[0x41, 0x8b, 0x48, len, 0x41, 0x3b, 0x49, len]);
+        a.jcc(0x84, slow);
+        a.bytes(&[0x31, 0xc0]);
+        a.bind(commit);
+        drop_pair(a, strong);
+        a.jmp(have);
+    }
     a.bind(different);
     // Normalize to eax=larger tag, ecx=smaller. For loose equality the
     // smaller operand must be nullish or coercion may execute JS.
@@ -155,8 +176,6 @@ pub(super) fn instance(
     let [body, _, _, _, proto, _, _, _, _, value, strong] = offsets;
     a.cmp_byte_r13(-16, 8);
     a.jcc(0x85, slow);
-    a.cmp_byte_r13(-32, 8);
-    a.jcc(0x85, slow);
     a.bytes(&[0x49, 0x8b, 0x44, 0x24, 32, 0x80, 0x38, 0]);
     a.jcc(0x84, slow);
     numeric_call::own_entry(a, layout, offsets, cache, Some(-16), slow);
@@ -175,6 +194,26 @@ pub(super) fn instance(
         0x48, 0x89, 0xca, 0x48, 0xc1, 0xea, 48, 0x81, 0xfa, 0xf9, 0xff, 0, 0,
     ]);
     a.jcc(0x85, slow);
+    // Only after proving the ordinary RHS path may we reject primitives.
+    // String and symbol payloads use the same strong-count offset as objects.
+    let object = a.label();
+    let scalar = a.label();
+    let done = a.label();
+    a.cmp_byte_r13(-32, 8);
+    a.jcc(0x84, object);
+    a.cmp_byte_r13(-32, 5);
+    a.jcc(0x84, slow); // BigInt
+    a.jcc(0x82, scalar);
+    shared_pair(a, strong, slow);
+    drop_pair(a, strong);
+    a.bytes(&[0x31, 0xc0]);
+    a.jmp(done);
+    a.bind(scalar);
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = RHS
+    a.guard_dec_strong_rdx(strong, slow);
+    a.bytes(&[0x31, 0xc0]);
+    a.jmp(done);
+    a.bind(object);
     a.bytes(&[0x48, 0xc1, 0xe1, 16, 0x48, 0xc1, 0xe9, 16]);
     shared_pair(a, strong, slow);
     let walk = a.label();
@@ -190,6 +229,7 @@ pub(super) fn instance(
     a.bytes(&[0xb0, 1]);
     a.bind(end);
     drop_pair(a, strong);
+    a.bind(done);
     true
 }
 

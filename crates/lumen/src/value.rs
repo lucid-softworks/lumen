@@ -824,13 +824,21 @@ impl Object {
     /// chunks derive a conservative straight-line field count, replacing the usual 1 → 2 → 4
     /// growth sequence with one exact allocation. The hint lives on shared code, not instances.
     pub(crate) fn new_with_capacity(proto: Option<Gc>, property_capacity: usize) -> Gc {
-        Self::new_with_parts(proto, Props::with_capacity(property_capacity), Exotic::None)
+        // Keep the empty inline slots uninitialized all the way to the
+        // allocation. Passing a complete map across this boundary copies
+        // the unused payload of every small object.
+        Self::allocate(proto, Props::with_capacity(property_capacity), Exotic::None)
     }
 
     /// Allocate an object around an already-finalized property map. Literal fast paths can build
     /// the map from moved stack values before allocation, avoiding an empty map plus RefCell
     /// replacement on every object.
     pub(crate) fn new_with_parts(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
+        Self::allocate(proto, props, exotic)
+    }
+
+    #[inline(always)]
+    fn allocate(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
         GC_STATE.with(|current| {
             let state = current.borrow();
             state.live.set(state.live.get() + 1);
