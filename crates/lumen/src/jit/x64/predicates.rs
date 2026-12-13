@@ -205,6 +205,58 @@ pub(super) fn local_branch(
     lhs: i32,
     slow: usize,
 ) {
+    // A consumed local condition can borrow the value without ever
+    // materializing an operand stack owner. Keep the ordinary load for
+    // BigInt, TDZ and potential HTMLDDA, and all other branch entries.
+    let branch = match &source.jit_ops()[pc + 1..] {
+        [Op::JumpIfFalse(t), _, ..] => Some((pcs[pc + 2], pcs[*t as usize])),
+        [Op::Not, Op::JumpIfFalse(t), _, ..] => Some((pcs[*t as usize], pcs[pc + 3])),
+        _ => None,
+    };
+    if let Some((yes, no)) = branch {
+        let Some([body, _, plain, ..]) = prop_probe_offsets(layout) else {
+            return;
+        };
+        let boolean = a.label();
+        let number = a.label();
+        let string = a.label();
+        a.load_byte_r15(lhs);
+        a.bytes(&[0x3c, 3]);
+        a.jcc(0x84, boolean);
+        a.bytes(&[0x3c, 4]);
+        a.jcc(0x84, number);
+        a.bytes(&[0x3c, 1]);
+        a.jcc(0x84, slow); // TDZ
+        a.bytes(&[0x3c, 2]);
+        a.jcc(0x86, no);
+        a.bytes(&[0x3c, 7]);
+        a.jcc(0x84, yes); // Symbol
+        a.mem(&[0x49, 0x8b], 0x97, lhs + 8);
+        a.bytes(&[0x3c, 6]);
+        a.jcc(0x84, string);
+        a.bytes(&[0x3c, 8]);
+        a.jcc(0x85, slow);
+        a.mem(&[0x80], 0xba, body + plain);
+        a.bytes(&[0]);
+        a.jcc(0x84, slow);
+        a.jmp(yes);
+        a.bind(number);
+        a.bytes(&[0x66, 0x0f, 0xef, 0xc0]); // xmm0=0
+        a.mem(&[0x66, 0x41, 0x0f, 0x2e], 0x87, lhs + 8);
+        a.jcc(0x84, no); // ZF for both zeroes and NaN
+        a.jmp(yes);
+        a.bind(string);
+        a.mem(&[0x83], 0xba, crate::lstr::LEN_OFF as i32);
+        a.bytes(&[0]);
+        a.jcc(0x84, no);
+        a.jmp(yes);
+        a.bind(boolean);
+        a.mem(&[0x41, 0x80], 0xbf, lhs + 1);
+        a.bytes(&[0]);
+        a.jcc(0x84, no);
+        a.jmp(yes);
+        return;
+    }
     if let [Op::Typeof, Op::Const(_), op, _, ..] = &source.jit_ops()[pc + 1..] {
         if let Some(tag) = source.site(pc + 1).typeof_tag {
             if matches!(op, Op::StrictEq | Op::StrictNotEq | Op::EqEq | Op::NotEq) {

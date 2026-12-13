@@ -158,3 +158,74 @@ fn compound_add_uses_saved_operand_and_checks_the_live_descriptor() {
     "#,
     );
 }
+
+#[test]
+fn constructor_fields_preserve_repeated_arguments_defaults_and_prototype_changes() {
+    compare(
+        r#"
+        function Row(key, value) {
+            this.key = key;
+            this.previous = value;
+            this.active = true;
+            this.current = value;
+            this.label = key ? key : "missing";
+            this.next = null;
+        }
+        function Forward() { this.init.apply(this,arguments); }
+        Forward.prototype.init = Row;
+        function create(F, k, v) { return new F(k, v, {unused:1}); }
+        const out=[];
+        for (const F of [Row, Forward]) {
+            const token={id:42};
+            for (let i=0;i<500;i++) {
+                const r=create(F,i,token);
+                if (r.previous!==token || r.current!==token) throw Error("lost argument");
+            }
+            for (const k of [false, 0, -0, NaN, "", null, undefined, 12, token]) {
+                const r=create(F,k,token);
+                out.push(Object.keys(r),Object.is(r.key,k),r.label,r.active,r.next,
+                         r.previous===r.current,r.current===token);
+            }
+            const empty=new F();
+            out.push(empty.label,empty.key,empty.previous,empty.current);
+            const old=F.prototype;
+            F.prototype=Object.create(old, {
+                active:{set(x){out.push(x,this.previous===token, Object.keys(this));}}
+            });
+            const r=create(F,"changed",token);
+            out.push(Object.keys(r),r.previous===r.current);
+            F.prototype=old;
+            Object.defineProperty(old,"next",{set(x){throw "setter";},configurable:true});
+            try {create(F,0,token);} catch(e){out.push(e);}
+            delete old.next;
+            out.push(create(F,9,token).label);
+        }
+        Forward.prototype.init=function(x){this.key=x;this.next="changed";};
+        out.push(create(Forward,42,{}).next);
+        out.join("|")
+    "#,
+    );
+}
+
+#[test]
+fn constructor_fields_respect_default_order_and_observable_stores() {
+    compare(
+        r#"
+        function Defaults(x,y){if(!x)x=7;this.y=y;this.x=x;this.copy=x;this.first=y;}
+        function Repeat(x,y){this.x=x;this.x=y;this.ok=true;}
+        function Strict(x,y){'use strict';this.x=x;this.y=4;}
+        function run(F,x,y){return new F(x,y);}
+        const out=[];
+        for(const F of [Defaults,Repeat,Strict]){
+            for(let i=0;i<500;i++)run(F,i,i+1);
+            for(const x of [0,1,0n,{},'',false,undefined]){
+                const r=run(F,x,"test");
+                out.push(Object.keys(r),String(r.x),r.y,r.copy===r.x,r.first);
+            }
+            Object.defineProperty(F.prototype,"y",{writable:false,value:19});
+            try{const r=run(F,0,"y");out.push(r.x,r.y);}catch(e){out.push(e.name);}
+        }
+        out.join("|")
+    "#,
+    );
+}

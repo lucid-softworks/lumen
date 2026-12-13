@@ -28,6 +28,8 @@ pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
 mod for_in;
+mod initializer;
+pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
 mod inlining;
@@ -729,14 +731,8 @@ pub struct Chunk {
     cap_pins: std::cell::RefCell<
         Vec<Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>>>,
     >,
-    /// Parsed straight-line initializer body (`this.x = arg` with optional truthy defaults).
+    /// Complete field initialization plan, shared by direct and forwarded construction.
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
-    /// Complete creation-shape chain for an exact straight-line constructor, keyed by the live
-    /// prototype epoch/identity and fresh receiver shape.
-    simple_constructor_shapes: std::cell::Cell<InitializerShapes>,
-    /// Parsed exact straight-line constructor fields; immutable bytecode makes this a one-time
-    /// structural decision rather than work repeated by every `new`.
-    simple_constructor_plan: std::cell::OnceCell<Option<Vec<InitializerField>>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
@@ -775,25 +771,6 @@ pub struct Chunk {
     pub(crate) jit: std::cell::OnceCell<Option<Rc<crate::jit::JitCode>>>,
 }
 
-/// Borrowed description of a constructor whose complete body is a sequence of unique
-/// parameter-to-`this` stores followed by implicit return.
-pub(crate) struct SimpleConstructor<'a> {
-    chunk: &'a Chunk,
-    fields: &'a [InitializerField],
-}
-
-pub(crate) struct InitializerPlan {
-    fields: Vec<InitializerField>,
-    shapes: std::cell::Cell<InitializerShapes>,
-}
-
-struct InitializerField {
-    slot: u16,
-    default: Option<u32>,
-    name: u32,
-    cache: u32,
-}
-
 #[derive(Clone, Copy)]
 struct ArgumentsForwarder {
     initializer: u32,
@@ -808,83 +785,6 @@ struct ForwarderRuntime {
     apply: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     pin: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     chunk: Rc<Chunk>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct InitializerShapes {
-    epoch: u32,
-    proto: usize,
-    start: u32,
-    len: u8,
-    transitions: [u32; 16],
-}
-
-impl InitializerPlan {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    pub(crate) fn cached_shapes(&self, epoch: u32, proto: usize, start: u32) -> Option<[u32; 16]> {
-        let cached = self.shapes.get();
-        (cached.epoch == epoch
-            && cached.proto == proto
-            && cached.start == start
-            && cached.len as usize == self.fields.len())
-        .then_some(cached.transitions)
-    }
-
-    pub(crate) fn cache_shapes(&self, epoch: u32, proto: usize, start: u32, values: &[u32]) {
-        debug_assert!(values.len() <= 16);
-        let mut transitions = [0; 16];
-        transitions[..values.len()].copy_from_slice(values);
-        self.shapes.set(InitializerShapes {
-            epoch,
-            proto,
-            start,
-            len: values.len() as u8,
-            transitions,
-        });
-    }
-}
-
-impl SimpleConstructor<'_> {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    #[inline(always)]
-    pub(crate) fn field(&self, index: usize) -> (usize, &Rc<str>, &std::cell::Cell<IcState>) {
-        let field = &self.fields[index];
-        (
-            field.slot as usize,
-            &self.chunk.names[field.name as usize],
-            &self.chunk.caches[field.cache as usize],
-        )
-    }
-
-    pub(crate) fn cached_shapes(&self, epoch: u32, proto: usize, start: u32) -> Option<[u32; 16]> {
-        let cached = self.chunk.simple_constructor_shapes.get();
-        (cached.epoch == epoch
-            && cached.proto == proto
-            && cached.start == start
-            && cached.len as usize == self.fields.len())
-        .then_some(cached.transitions)
-    }
-
-    pub(crate) fn cache_shapes(&self, epoch: u32, proto: usize, start: u32, values: &[u32]) {
-        debug_assert!(values.len() <= 16);
-        let mut transitions = [0; 16];
-        transitions[..values.len()].copy_from_slice(values);
-        self.chunk.simple_constructor_shapes.set(InitializerShapes {
-            epoch,
-            proto,
-            start,
-            len: values.len() as u8,
-            transitions,
-        });
-    }
 }
 
 impl Chunk {
@@ -2265,8 +2165,6 @@ fn compile_inner(
         cap_caches: vec![std::cell::Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: std::cell::RefCell::new(vec![None; cap_cache_len]),
         initializer_plan: std::cell::OnceCell::new(),
-        simple_constructor_shapes: std::cell::Cell::new(InitializerShapes::default()),
-        simple_constructor_plan: std::cell::OnceCell::new(),
         arguments_forwarder: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
@@ -6372,169 +6270,6 @@ impl Chunk {
             pin: Rc::downgrade(initializer),
             chunk: runtime_chunk,
         });
-    }
-
-    fn parse_initializer_plan(&self) -> Option<InitializerPlan> {
-        if self.arguments_slot.is_some()
-            || !self.var_force_resets.is_empty()
-            || self.needs_env()
-            || self.n_params > 128
-            || !matches!(self.ops.last(), Some(Op::ReturnUndef))
-        {
-            return None;
-        }
-
-        let finish = |fields: Vec<InitializerField>| {
-            let mut used = 0u128;
-            if fields.is_empty()
-                || fields.len() > 8
-                || fields.iter().any(|field| {
-                    if field.slot as usize >= self.n_params {
-                        return true;
-                    }
-                    let bit = 1u128 << field.slot;
-                    let duplicate = used & bit != 0;
-                    used |= bit;
-                    duplicate
-                })
-            {
-                None
-            } else {
-                Some(InitializerPlan {
-                    fields,
-                    shapes: std::cell::Cell::new(InitializerShapes::default()),
-                })
-            }
-        };
-
-        // `this.x = arg ? arg : constant`, repeated, then implicit return.
-        let mut pc = 0usize;
-        let mut fields = Vec::new();
-        while let Some(
-            [Op::LoadLocal(test), Op::JumpIfFalse(on_false), Op::LoadLocal(value), Op::Jump(done), Op::Const(default), Op::SetPropThisDrop(name, cache)],
-        ) = self.ops.get(pc..pc + 6)
-        {
-            if test != value || *on_false as usize != pc + 4 || *done as usize != pc + 5 {
-                break;
-            }
-            fields.push(InitializerField {
-                slot: *test,
-                default: Some(*default),
-                name: *name,
-                cache: *cache,
-            });
-            pc += 6;
-        }
-        if pc + 1 == self.ops.len() && matches!(self.ops[pc], Op::ReturnUndef) {
-            return finish(fields);
-        }
-
-        // `if (!arg) arg = constant` prefixes followed by direct `this.x = arg` stores.
-        let mut defaults = [None; 128];
-        pc = 0;
-        while let Some(
-            [Op::LoadLocal(test), Op::Not, Op::JumpIfFalse(done), Op::Const(default), Op::StoreLocal(store)],
-        ) = self.ops.get(pc..pc + 5)
-        {
-            if test != store
-                || *test as usize >= self.n_params
-                || *done as usize != pc + 5
-                || defaults[*test as usize].is_some()
-            {
-                break;
-            }
-            defaults[*test as usize] = Some(*default);
-            pc += 5;
-        }
-        fields = Vec::new();
-        while let Some([Op::LoadLocal(slot), Op::SetPropThisDrop(name, cache)]) =
-            self.ops.get(pc..pc + 2)
-        {
-            fields.push(InitializerField {
-                slot: *slot,
-                default: defaults.get(*slot as usize).copied().flatten(),
-                name: *name,
-                cache: *cache,
-            });
-            pc += 2;
-        }
-        if pc + 1 == self.ops.len() && matches!(self.ops[pc], Op::ReturnUndef) {
-            return finish(fields);
-        }
-        None
-    }
-
-    pub(crate) fn jit_initializer_plan(&self) -> Option<&InitializerPlan> {
-        self.initializer_plan
-            .get_or_init(|| self.parse_initializer_plan())
-            .as_ref()
-    }
-
-    #[inline(always)]
-    pub(crate) fn jit_initializer_field(
-        &self,
-        plan: &InitializerPlan,
-        index: usize,
-    ) -> (usize, Option<&Value>, &Rc<str>, &std::cell::Cell<IcState>) {
-        let field = &plan.fields[index];
-        (
-            field.slot as usize,
-            field
-                .default
-                .map(|constant| &self.consts[constant as usize]),
-            &self.names[field.name as usize],
-            &self.caches[field.cache as usize],
-        )
-    }
-
-    /// Exact straight-line field constructor recognized without function or benchmark identity.
-    /// Unique parameter slots let the construct path move owned values directly into the fresh
-    /// object. Any computed value, control flow, duplicate parameter use, forced `var` reset, or
-    /// materialized `arguments` object declines to ordinary execution.
-    pub(crate) fn jit_simple_constructor(&self) -> Option<SimpleConstructor<'_>> {
-        let fields = self
-            .simple_constructor_plan
-            .get_or_init(|| {
-                if self.ops.len() < 3
-                    || self.ops.len() > 17
-                    || self.ops.len() % 2 == 0
-                    || !matches!(self.ops.last(), Some(Op::ReturnUndef))
-                    || !self.var_force_resets.is_empty()
-                    || self.arguments_slot.is_some()
-                    || self.rest_slot.is_some()
-                    || self.n_params > 128
-                {
-                    return None;
-                }
-                let count = self.ops.len() / 2;
-                let mut fields = Vec::with_capacity(count);
-                let mut used = 0u128;
-                for pair in self.ops[..count * 2].chunks_exact(2) {
-                    let [Op::LoadLocal(slot), Op::SetPropThisDrop(name, cache)] = pair else {
-                        return None;
-                    };
-                    if *slot as usize >= self.n_params {
-                        return None;
-                    }
-                    let bit = 1u128 << *slot;
-                    if used & bit != 0 {
-                        return None;
-                    }
-                    used |= bit;
-                    fields.push(InitializerField {
-                        slot: *slot,
-                        default: None,
-                        name: *name,
-                        cache: *cache,
-                    });
-                }
-                Some(fields)
-            })
-            .as_deref()?;
-        Some(SimpleConstructor {
-            chunk: self,
-            fields,
-        })
     }
 
     /// Whether calls run without an activation environment (nothing captured, no lexical

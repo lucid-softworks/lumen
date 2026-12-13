@@ -484,6 +484,8 @@ struct Parser {
     /// contains a named group (`(?<name>…)`). Otherwise `\k` is the literal character `k` (Annex B).
     /// The `v` flag: classes are ClassSetExpressions (nested classes, `&&`, `--`, `\q{}`).
     unicode_sets: bool,
+    /// The active i flag, including inline modifiers, for v-mode set arithmetic.
+    ignore_case: bool,
     named_mode: bool,
     /// `\k<name>` references collected during parsing, validated against `names` afterwards.
     name_refs: Vec<String>,
@@ -760,6 +762,7 @@ impl Regex {
             names: Vec::new(),
             unicode,
             unicode_sets,
+            ignore_case: flags.contains('i'),
             named_mode,
             name_refs: Vec::new(),
         };
@@ -1331,7 +1334,10 @@ impl Parser {
         if (add.0 && remove.0) || (add.1 && remove.1) || (add.2 && remove.2) {
             return Err("inline modifier flag added and removed".into());
         }
+        let outer = self.ignore_case;
+        self.ignore_case = (outer || add.0) && !remove.0;
         let inner = self.parse_alt()?;
+        self.ignore_case = outer;
         self.expect(')')?;
         Ok(Node::Modifier {
             add,
@@ -1352,7 +1358,7 @@ impl Parser {
         let mut set = self.parse_class_set_expression()?;
         self.expect(']')?;
         if negate {
-            set = set.complement()?;
+            set = set.folded(self.ignore_case).complement()?;
         }
         Ok(class_set_to_node(set))
     }
@@ -1365,24 +1371,24 @@ impl Parser {
         let first = self.parse_class_set_operand()?;
         // Decide the expression kind from the following operator.
         if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
                 self.bump();
                 self.bump();
                 if self.peek() == Some('&') {
                     return Err("unexpected '&&&' in class set".into());
                 }
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.intersect(rhs);
             }
             return Ok(acc);
         }
         if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
                 self.bump();
                 self.bump();
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.subtract(rhs);
             }
             return Ok(acc);
@@ -1446,7 +1452,7 @@ impl Parser {
                 let mut set = self.parse_class_set_expression()?;
                 self.expect(']')?;
                 if negate {
-                    set = set.complement()?;
+                    set = set.folded(self.ignore_case).complement()?;
                 }
                 Ok(set)
             }
@@ -1459,7 +1465,7 @@ impl Parser {
                             return Err("expected '{' after \\q".into());
                         }
                         let mut set = ClassSet::default();
-                        let mut cur: Vec<char> = Vec::new();
+                        let mut cur: Vec<u32> = Vec::new();
                         loop {
                             match self.peek() {
                                 None => return Err("unterminated \\q{...}".into()),
@@ -1475,11 +1481,11 @@ impl Parser {
                                 Some('\\') => {
                                     self.bump();
                                     let v = self.class_set_escape_char()?;
-                                    cur.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                                    cur.push(v);
                                 }
                                 Some(c) => {
                                     self.bump();
-                                    cur.push(c);
+                                    cur.push(cp_of_elem(c));
                                 }
                             }
                         }
@@ -1488,7 +1494,7 @@ impl Parser {
                     }
                     Some(b @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
                         self.bump();
-                        Ok(builtin_class_set(b))
+                        Ok(builtin_class_set(b, self.ignore_case))
                     }
                     Some(pc @ ('p' | 'P')) => {
                         self.bump();
@@ -1569,8 +1575,9 @@ impl Parser {
                     ranges: ranges.to_vec(),
                     strings: Vec::new(),
                 };
-                if negate != complement {
-                    set.complement()
+                let set = if complement { set.complement()? } else { set };
+                if negate {
+                    set.folded(self.ignore_case).complement()
                 } else {
                     Ok(set)
                 }
@@ -3159,7 +3166,8 @@ impl<I: ReInput> Matcher<I> {
 #[derive(Default, Clone)]
 struct ClassSet {
     ranges: Vec<(u32, u32)>,
-    strings: Vec<Vec<char>>,
+    // JavaScript strings can include isolated surrogates, which Rust char excludes.
+    strings: Vec<Vec<u32>>,
 }
 
 impl ClassSet {
@@ -3178,6 +3186,33 @@ impl ClassSet {
         self.ranges = out;
         self.strings.sort();
         self.strings.dedup();
+    }
+
+    /// Close character ranges under the matcher's case equivalence *before*
+    /// complement, intersection or subtraction. Only the table's nontrivial
+    /// orbits need checking, even for a range spanning all of Unicode.
+    /// String alternatives use one representative per element for set comparisons.
+    fn folded(mut self, ignore_case: bool) -> Self {
+        if !ignore_case {
+            return self;
+        }
+        let original = self.ranges.len();
+        for orbit in crate::regex_fold::FOLD_ORBITS.chunk_by(|a, b| a.0 == b.0) {
+            let contains = |&(_, point): &(u32, u32)| {
+                let ranges = &self.ranges[..original];
+                let k = ranges.partition_point(|&(_, hi)| hi < point);
+                ranges.get(k).is_some_and(|&(lo, _)| lo <= point)
+            };
+            if orbit.iter().any(contains) && !orbit.iter().all(contains) {
+                self.ranges
+                    .extend(orbit.iter().map(|&(_, point)| (point, point)));
+            }
+        }
+        for point in self.strings.iter_mut().flatten() {
+            *point = fold_canon(*point);
+        }
+        self.normalize();
+        self
     }
 
     fn union(mut self, other: ClassSet) -> ClassSet {
@@ -3258,7 +3293,7 @@ impl ClassSet {
 }
 
 /// The concrete ranges of a `\d`/`\w`/`\s` class escape (for `v`-mode set arithmetic).
-fn builtin_class_set(b: char) -> ClassSet {
+fn builtin_class_set(b: char, ignore_case: bool) -> ClassSet {
     let base = match b.to_ascii_lowercase() {
         'd' => vec![(0x30, 0x39)],
         'w' => vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
@@ -3286,7 +3321,7 @@ fn builtin_class_set(b: char) -> ClassSet {
         strings: Vec::new(),
     };
     if b.is_ascii_uppercase() {
-        set = set.complement().unwrap();
+        set = set.folded(ignore_case).complement().unwrap();
     }
     set
 }
@@ -3314,9 +3349,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        strings.push(vec![c, '\u{FE0F}']);
-                    }
+                    strings.push(vec![u, 0xFE0F]);
                 }
             }
             let mut set = ep;
@@ -3327,7 +3360,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "Emoji_Keycap_Sequence" => {
             let mut strings = Vec::new();
             for c in "#*0123456789".chars() {
-                strings.push(vec![c, '\u{FE0F}', '\u{20E3}']);
+                strings.push(vec![c as u32, 0xFE0F, 0x20E3]);
             }
             Some(ClassSet {
                 ranges: Vec::new(),
@@ -3339,10 +3372,8 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &bases {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        for m in 0x1F3FB..=0x1F3FF {
-                            strings.push(vec![c, char::from_u32(m).unwrap()]);
-                        }
+                    for m in 0x1F3FB..=0x1F3FF {
+                        strings.push(vec![u, m]);
                     }
                 }
             }
@@ -3355,14 +3386,14 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_FLAG_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji_ZWJ_Sequence" => Some(ClassSet {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_ZWJ_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji" => {
@@ -3372,9 +3403,9 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
                 strings: Vec::new(),
             };
             for s in crate::regex_emoji::RGI_EMOJI_ALL {
-                let cs: Vec<char> = s.chars().collect();
+                let cs: Vec<u32> = s.chars().map(u32::from).collect();
                 if cs.len() == 1 {
-                    set.ranges.push((cs[0] as u32, cs[0] as u32));
+                    set.ranges.push((cs[0], cs[0]));
                 } else {
                     set.strings.push(cs);
                 }
@@ -3385,11 +3416,11 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "RGI_Emoji_Tag_Sequence" => {
             // The three RGI tag sequences: england, scotland, wales.
             let mk = |tags: &str| {
-                let mut v = vec!['\u{1F3F4}'];
+                let mut v = vec![0x1F3F4];
                 for c in tags.chars() {
-                    v.push(char::from_u32(0xE0000 + c as u32).unwrap());
+                    v.push(0xE0000 + c as u32);
                 }
-                v.push('\u{E007F}');
+                v.push(0xE007F);
                 v
             };
             Some(ClassSet {
@@ -3402,36 +3433,22 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
 }
 
 /// A `\q{...}` alternative: a single char joins the ranges; longer sequences join the strings.
-fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
+fn push_q_alternative(set: &mut ClassSet, alt: Vec<u32>) {
     match alt.len() {
         0 => set.strings.push(Vec::new()),
-        1 => set.ranges.push((alt[0] as u32, alt[0] as u32)),
+        1 => set.ranges.push((alt[0], alt[0])),
         _ => set.strings.push(alt),
     }
 }
 
 /// Compile a computed class set: an alternation of its strings (longest first, so the greedy
-/// match prefers the longest sequence) plus a plain range class. Lone-surrogate ranges are
-/// dropped (input is scalar values).
+/// match prefers the longest sequence) plus a plain range class. Both operate on the same u32
+/// code points as ReText, including unmatched UTF-16 surrogates.
 fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for &(lo, hi) in &set.ranges {
-        let mut push = |a: u32, b: u32| {
-            if a <= b {
-                ranges.push((a, b));
-            }
-        };
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            push(lo, 0xD7FF);
-            push(0xE000, hi);
-        } else if !(0xD800..=0xDFFF).contains(&lo) || !(0xD800..=0xDFFF).contains(&hi) {
-            push(lo.clamp(0, 0x10FFFF), hi.min(0x10FFFF));
-        }
-    }
     let class = Node::Class(CharClass {
         negate: false,
-        ranges,
+        ranges: set.ranges,
         builtins: Vec::new(),
         props: Vec::new(),
     });
@@ -3446,7 +3463,7 @@ fn class_set_to_node(mut set: ClassSet) -> Node {
             if cs.is_empty() {
                 Node::Empty
             } else {
-                Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect())
+                Node::Concat(cs.into_iter().map(Node::Char).collect())
             }
         })
         .collect();

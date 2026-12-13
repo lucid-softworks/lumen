@@ -616,10 +616,6 @@ fn re_sym_search(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Valu
         _ => ab(i.get_member(&result, "index")),
     }
 }
-pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
-    re_sym_replace_impl(i, this, a, false)
-}
-
 /// Committed dead-result `@@replace` for a direct RegExp whose symbol method, flag accessors, and
 /// exec method have all been proven canonical by the caller. The skipped wrapper operations are
 /// therefore side-effect-free; matcher state, legacy statics, `lastIndex`, and empty-match
@@ -665,17 +661,131 @@ pub(super) fn re_sym_replace_discard_direct(
     Ok(Value::Undefined)
 }
 
-fn re_sym_replace_impl(
+/// After coercions and the observable flags lookup, a plain RegExp with
+/// intrinsic exec and a numeric data lastIndex can match without calling JS.
+/// Recheck every dependency here because the coercions can change any of them.
+fn literal_replace_target(
+    i: &Interp,
+    obj: &Gc,
+    flags: &str,
+) -> Option<(Rc<crate::regex::Regex>, usize)> {
+    if i.multi_realm() || i.depth >= crate::interpreter::MAX_EVAL_DEPTH {
+        return None;
+    }
+    let re = i.regexps.get(&(Rc::as_ptr(obj) as usize))?;
+    let b = obj.borrow();
+    if re.flags != flags
+        || !matches!(b.exotic, Exotic::None)
+        || b.props.contains("exec")
+        || !Rc::ptr_eq(b.proto.as_ref()?, i.extra_protos.get("RegExp")?)
+        || !regexp_literal_exec_is_canonical(i)
+    {
+        return None;
+    }
+    let index = b.props.get("lastIndex")?;
+    if index.accessor() || !index.writable() {
+        return None;
+    }
+    let Value::Num(n) = index.value() else {
+        return None;
+    };
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        return None;
+    }
+    Some((
+        re.clone(),
+        if re.sticky || re.global {
+            n as usize
+        } else {
+            0
+        },
+    ))
+}
+
+/// String replacements without substitutions can copy the unmatched ranges
+/// directly. The matcher uses elements (code points in Unicode mode, UTF-16
+/// units otherwise), so advancing one element handles empty matches in both.
+fn replace_literal(
     i: &mut Interp,
-    this: Value,
-    a: &[Value],
-    discard_result: bool,
+    obj: &Gc,
+    re: &crate::regex::Regex,
+    first_unit: usize,
+    input: &crate::lstr::LStr,
+    replacement: &str,
 ) -> Result<Value, Value> {
+    let text = i.re_text(re.unicode, input);
+    let size = text.unit_index(text.len());
+    let mut pos = if first_unit > size {
+        text.len() + 1
+    } else {
+        text.elem_at_unit(first_unit)
+    };
+    let set_index = |n: usize| {
+        obj.borrow_mut()
+            .props
+            .get_mut("lastIndex")
+            .expect("checked data property")
+            .set_value(Value::Num(n as f64));
+    };
+    let append = |out: &mut String, start, end| {
+        if input.ascii_hint() {
+            out.push_str(&input[start..end]);
+        } else {
+            out.push_str(&text.slice(start, end));
+        }
+    };
+    let mut output = String::new();
+    let mut next = 0;
+    let mut matched = false;
+    loop {
+        ab(i.gc_check_amortized())?;
+        let Some(caps) = (pos <= text.len())
+            .then(|| re.exec_text_shared(&text, pos))
+            .flatten()
+        else {
+            if re.global || re.sticky {
+                set_index(0);
+            }
+            break;
+        };
+        let (start, end) = caps[0].unwrap();
+        update_regexp_legacy_statics(i, re, &caps, &text, input);
+        matched = true;
+        // Finish matching even on overflow. The observable state on a
+        // RangeError must reflect the entire match-collection phase.
+        if output.len() <= MAX_STR_LEN {
+            append(&mut output, next, start);
+            output.push_str(replacement);
+        }
+        next = end;
+        if !re.global {
+            if re.sticky {
+                set_index(text.unit_index(end));
+            }
+            break;
+        }
+        pos = end + usize::from(start == end);
+        set_index(if pos > text.len() {
+            size + 1
+        } else {
+            text.unit_index(pos)
+        });
+    }
+    if !matched {
+        return Ok(Value::Str(input.clone()));
+    }
+    if output.len() > MAX_STR_LEN {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
+    append(&mut output, next, text.len());
+    Ok(Value::from_string(
+        crate::jstr::canonicalize(&output).unwrap_or(output),
+    ))
+}
+
+pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
     require_regexp_this(i, &this, "[Symbol.replace]")?;
     let s = ab(i.to_string(&arg(a, 0)))?;
-    // All positions are UTF-16 unit offsets.
-    let sunits: Vec<u16> = crate::jstr::units(&s);
-    let size = sunits.len();
     let repl = arg(a, 1);
     let functional = repl.is_callable();
     let repl_str = if functional {
@@ -691,80 +801,16 @@ fn re_sym_replace_impl(
     if global {
         set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
     }
-    // When String#replace's result is dead, a direct ordinary RegExp can execute without
-    // materializing match arrays or the replacement string. All observable flag Gets and
-    // replacement coercion above have already happened. The live exec identity/prototype and
-    // internal flags are checked before entering the allocation-free matcher.
-    if discard_result && !functional {
+    if !functional && !repl_str.contains('$') {
         if let Value::Obj(obj) = &this {
-            let ptr = Rc::as_ptr(obj) as usize;
-            let re = i.regexps.get(&ptr).cloned();
-            let direct_exec = re.as_ref().is_some_and(|re| {
-                let b = obj.borrow();
-                let direct_proto = b
-                    .proto
-                    .as_ref()
-                    .zip(i.extra_protos.get("RegExp"))
-                    .is_some_and(|(a, b)| Rc::ptr_eq(a, b));
-                if !matches!(b.exotic, Exotic::None)
-                    || b.props.contains("exec")
-                    || !direct_proto
-                    || re.flags != flags.as_ref()
-                {
-                    return false;
-                }
-                drop(b);
-                i.extra_protos
-                    .get("RegExp")
-                    .and_then(|proto| {
-                        let p = proto.borrow();
-                        p.props
-                            .get("exec")
-                            .filter(|prop| !prop.accessor())
-                            .map(Property::value)
-                    })
-                    .is_some_and(|value| {
-                        let Value::Obj(exec) = value else {
-                            return false;
-                        };
-                        let canonical = matches!(
-                            exec.borrow().call,
-                            Callable::Native(nf)
-                                if nf as usize == regexp_exec as *const () as usize
-                        );
-                        canonical
-                    })
-            });
-            if direct_exec {
-                loop {
-                    let matched = regexp_exec_discard_fast(i, &this, &s)
-                        .expect("direct regexp discard guards")
-                        .map_err(|v| v)?;
-                    if !matched || !global {
-                        break;
-                    }
-                    let empty = i
-                        .regexp_last
-                        .as_ref()
-                        .and_then(|last| last.caps.first().copied().flatten())
-                        .is_some_and(|(start, end)| start == end);
-                    if empty {
-                        let li = match obj.borrow().props.get("lastIndex").map(Property::value) {
-                            Some(Value::Num(n)) => n as usize,
-                            _ => unreachable!("discard matcher guarded lastIndex"),
-                        };
-                        let next = advance_string_index(li, &s, unicode);
-                        obj.borrow_mut()
-                            .props
-                            .get_mut("lastIndex")
-                            .expect("discard matcher guarded lastIndex")
-                            .set_value(Value::Num(next as f64));
-                    }
-                }
-                return Ok(Value::Undefined);
+            if let Some((re, first)) = literal_replace_target(i, obj, &flags) {
+                return replace_literal(i, obj, &re, first, &s, &repl_str);
             }
         }
     }
+    // All positions in the general algorithm are UTF-16 unit offsets.
+    let sunits = crate::jstr::units(&s);
+    let size = sunits.len();
     // Collect every match (RegExpExec advances lastIndex; empty matches step forward manually).
     let mut results: Vec<Value> = Vec::new();
     loop {
