@@ -15,6 +15,11 @@ enum ResultKind {
     Field,
     Length,
     Element(u16),
+    Selected {
+        binding: usize,
+        key: IcState,
+        field: IcState,
+    },
 }
 
 struct Plan {
@@ -94,6 +99,25 @@ fn plan(source: &Source<'_>, pc: usize) -> Option<Plan> {
                 at += 1;
                 break ResultKind::Length;
             }
+            // return this.tag == Enum.Member ? this.a : this.b
+            // Only specialize the equal arm. The other arm may never
+            // have executed, so its cache need not be populated.
+            [Op::LoadName(..), Op::GetProp(..), Op::EqEq | Op::StrictEq, Op::JumpIfFalse(other), Op::GetPropLocal(owner, ..), Op::Jump(join), Op::GetPropLocal(..), ..]
+                if argument.is_none()
+                    && owner == this
+                    && *other as usize == at + 6
+                    && *join as usize == at + 7 =>
+            {
+                let binding = source.site(at).cache;
+                let key = source.site(at + 1).preferred?;
+                let field = source.site(at + 4).preferred?;
+                at += 7;
+                break ResultKind::Selected {
+                    binding,
+                    key,
+                    field,
+                };
+            }
             [Op::Jump(_), ..] if argument.is_none() => break ResultKind::Field,
             _ => return None,
         }
@@ -119,6 +143,7 @@ pub(super) fn emit(
     pcs: &[usize],
     pc: usize,
     element_stub: &mut Option<usize>,
+    object_probe: Option<usize>,
 ) {
     let Some(plan) = plan(source, pc) else {
         return;
@@ -147,6 +172,41 @@ pub(super) fn emit(
     }
     match plan.result {
         ResultKind::Field => super::clone_packed(a, layout.rc_strong_off as i32, miss),
+        ResultKind::Selected {
+            binding,
+            key,
+            field,
+        } => {
+            let Some(probe) = object_probe.filter(|_| binding != 0) else {
+                a.bind(miss);
+                return;
+            };
+            // Save the packed discriminator and its receiver across the
+            // borrowed binding probe. Neither is a new reference.
+            a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xca]); // xmm1 = rdx
+            a.bytes(&[0x66, 0x49, 0x0f, 0x6e, 0xd0]); // xmm2 = r8
+            a.bytes(&[0x49, 0xb8]);
+            a.bytes(&binding.to_le_bytes());
+            a.bytes(&[0x48, 0xb8]);
+            a.bytes(&probe.to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
+            a.jcc(0x84, miss);
+            a.bytes(&[0x49, 0x89, 0xc2]); // r10 = rax
+            if !super::emit_prop_word(a, layout, key, None, miss) {
+                a.bind(miss);
+                return;
+            }
+            // All packed non-numbers compare unordered, as does NaN.
+            a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2, 0x66, 0x0f, 0x2e, 0xc1]);
+            a.jcc(0x8a, miss);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xd2]); // r10 = xmm2
+            if !super::emit_prop_word(a, layout, field, None, miss) {
+                a.bind(miss);
+                return;
+            }
+            super::clone_packed(a, layout.rc_strong_off as i32, miss);
+        }
         ResultKind::Length => {
             super::predicates::unpack_object(a, miss);
             super::fast_paths::length_word(a, layout, miss);
@@ -170,4 +230,48 @@ pub(super) fn emit(
     }
     a.jmp(pcs[plan.exit]);
     a.bind(miss);
+}
+
+#[test]
+fn selected_field_observes_live_bindings_and_retries_before_side_effects() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(8);
+    let result = engine
+        .eval(
+            r#"
+        var mode = {on: 1};
+        function Pair() { this.tag = 1; this.a = 2; this.b = 3; }
+        Pair.prototype.read = function() {
+            return this.tag == mode.on ? this.a : this.b;
+        };
+        function read(pair) { return pair.read(); }
+        function warm(p) {
+            var sum = 0;
+            for (var i = 0; i < 1000; i++) sum += read(p);
+            return sum;
+        }
+        var p = new Pair(), results = [warm(p)];
+        mode = {on: 0};
+        results.push(read(p));
+        p.tag = -0;
+        results.push(read(p));
+        p.tag = "0";
+        results.push(read(p));
+        p.tag = mode.on = NaN;
+        results.push(read(p));
+        var calls = 0;
+        p.tag = 1;
+        Object.defineProperty(mode, "on", {get: function() { calls++; return 1; }});
+        Object.defineProperty(p, "a", {get: function() { calls++; return 4; }});
+        results.push(read(p), calls);
+        Pair.prototype.read = function() { return 5; };
+        results.push(read(p));
+        results.join("/")
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(ref v) if v == "2000/3/2/2/3/4/2/5"));
 }

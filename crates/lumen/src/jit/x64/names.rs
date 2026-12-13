@@ -5,7 +5,13 @@ use super::{emit_cloned_prop, prop_probe_offsets, Asm};
 use crate::{bytecode::NameIc, jit::JitCtx, value::JitLayout};
 use std::mem::offset_of;
 
-pub(super) fn emit(a: &mut Asm, layout: &JitLayout, write: bool) {
+pub(super) enum Probe {
+    Load,
+    Write,
+    BorrowObject,
+}
+
+pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
     let [_, exotic, plain, shape, _, entries, len, size, flags, value, strong] =
         prop_probe_offsets(layout).unwrap();
     let generation = layout.scope_gen as i32;
@@ -43,7 +49,15 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, write: bool) {
     a.bytes(&(layout.binding_init as i32).to_le_bytes());
     a.bytes(&[0]);
     a.jcc(0x84, slow);
-    if write {
+    if matches!(probe, Probe::BorrowObject) {
+        // Return the live Rc pointer without acquiring a stack owner. The
+        // caller cannot re-enter JS while using it. Preserve xmm1 and xmm2.
+        a.mem(&[0x80], 0xb9, layout.binding_value as i32);
+        a.bytes(&[8]);
+        a.jcc(0x85, slow);
+        a.mem(&[0x48, 0x8b], 0x81, (layout.binding_value + 8) as i32);
+        a.bytes(&[0xc3]);
+    } else if matches!(probe, Probe::Write) {
         // IC fills exclude imports. Recheck mutability and the live tag.
         a.bytes(&[0x80, 0xb9]);
         a.bytes(&(layout.binding_mutable as i32).to_le_bytes());
@@ -103,7 +117,11 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, write: bool) {
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]);
-    if write {
+    if matches!(probe, Probe::BorrowObject) {
+        super::load_packed(a, flags, value, slow);
+        super::predicates::unpack_object(a, slow);
+        a.bytes(&[0x4c, 0x89, 0xd0, 0xc3]); // rax = r10
+    } else if matches!(probe, Probe::Write) {
         use crate::value::{PROP_ACCESSOR, PROP_WRITABLE};
         a.bytes(&[0x0f, 0xb6, 0x90]);
         a.bytes(&flags.to_le_bytes());

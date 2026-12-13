@@ -1367,6 +1367,10 @@ impl Property {
     }
 
     #[inline]
+    pub(crate) fn packed_bits(&self) -> u64 {
+        self.packed.0
+    }
+    #[inline]
     pub(crate) fn value(&self) -> Value {
         self.packed.unpack()
     }
@@ -1435,14 +1439,14 @@ impl Property {
 
 pub(crate) mod gc_edges;
 mod props;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use props::{Literal, LiteralObject};
 pub use props::Props;
 pub(crate) use props::{
     bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr, MIRROR_ALL_I32,
     MIRROR_NO_HOLES, MIRROR_OK,
 };
 use props::{DenseBuffers, DenseStorage};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use props::{Literal, LiteralObject};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]

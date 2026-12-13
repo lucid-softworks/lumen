@@ -19,6 +19,9 @@ mod fast_paths;
 mod field_math;
 #[path = "jit/x64/getter.rs"]
 mod getter;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/graph/mod.rs"]
+pub(crate) mod graph;
 #[path = "jit/x64/names.rs"]
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
@@ -761,13 +764,15 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
     Some(result)
 }
 
+type ProbeAddresses = [usize; 7];
+
 // Each compiled chunk pins the executable probe allocation it calls. The thread-local
 // cache shares code across engines with the same measured layout; replacing the cache never
 // invalidates existing chunks. The probes embed no object, realm, cache or chunk pointers.
 pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
-    entries: [usize; 6],
+    entries: ProbeAddresses,
     layout_key: ([i32; 11], [u8; 3], [i32; 4]),
 }
 
@@ -776,7 +781,7 @@ thread_local! {
 }
 
 impl PropProbes {
-    fn addresses(&self) -> [usize; 6] {
+    fn addresses(&self) -> ProbeAddresses {
         self.entries.map(|off| self.mem as usize + off)
     }
     fn for_layout(layout: &crate::value::JitLayout) -> Option<Rc<Self>> {
@@ -803,11 +808,17 @@ impl PropProbes {
                 return Some(probes.clone());
             }
             let mut a = Asm::new();
-            let mut entries = [0; 6];
+            let mut entries = [0; 7];
             for (key, entry) in entries.iter_mut().enumerate() {
                 *entry = a.code.len();
                 if key >= 4 {
-                    names::emit(&mut a, layout, key == 5);
+                    let probe = match key {
+                        4 => names::Probe::Load,
+                        5 => names::Probe::Write,
+                        6 => names::Probe::BorrowObject,
+                        _ => unreachable!(),
+                    };
+                    names::emit(&mut a, layout, probe);
                     continue;
                 }
                 let recv = if key == 0 {
@@ -849,7 +860,7 @@ impl Drop for PropProbes {
 /// and live cache; a failed guard returns to the existing checked property helper.
 fn emit_live_prop_value(
     a: &mut Asm,
-    probes: Option<[usize; 6]>,
+    probes: Option<ProbeAddresses>,
     cache: usize,
     recv: PropRecv,
     slow: usize,
@@ -1293,7 +1304,7 @@ fn emit_code(
     chunk: &Source<'_>,
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
-    prop_probes: Option<[usize; 6]>,
+    prop_probes: Option<ProbeAddresses>,
 ) -> Image {
     let ops = chunk.jit_ops();
     let mut a = Asm::new();
@@ -1366,7 +1377,15 @@ fn emit_code(
             && matches!(op, Op::LoadThis | Op::LoadLocal(_))
             && matches!(ops.get(pc + 1), Some(Op::GetMethod(..)))
         {
-            getter::emit(&mut a, chunk, layout, &pcs, pc, &mut element_stub);
+            getter::emit(
+                &mut a,
+                chunk,
+                layout,
+                &pcs,
+                pc,
+                &mut element_stub,
+                prop_probes.map(|p| p[6]),
+            );
         }
         // A declined region leaves every original bytecode entry available.
         let region = match op {

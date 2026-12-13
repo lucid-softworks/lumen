@@ -2403,7 +2403,7 @@ impl Interp {
     /// validated an array receiver can use this without releasing and re-borrowing it merely to
     /// repeat the prototype identity check.
     #[inline]
-    fn array_prototypes_unshadowed(&self) -> bool {
+    pub(crate) fn array_prototypes_unshadowed(&self) -> bool {
         let epoch = crate::value::proto_epoch();
         if epoch == u32::MAX {
             return false; // permanently invalidated — never trust the cache
@@ -3034,7 +3034,8 @@ impl Interp {
                 let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
                 let cached = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
                 if st.mid_shape == epoch && epoch != u32::MAX && proto == cached {
-                    b.props.append_new(name.clone(), Property::plain(v.clone()), st.holder_shape);
+                    b.props
+                        .append_new(name.clone(), Property::plain(v.clone()), st.holder_shape);
                     return true;
                 }
             }
@@ -5547,6 +5548,22 @@ impl Interp {
             }
             return Err(e);
         }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if ic.env == Rc::as_ptr(&self.global_env) && !self.constructing {
+            // A successful graph entry only accepts scalar arguments. The receiver
+            // is the sole remaining owner to release on this committed path.
+            if let Some(code) = unsafe { &*ic.chunk }.graph_code.get() {
+                if let Some(value) =
+                    code.run(self, unsafe { std::slice::from_raw_parts(args, argc) })
+                {
+                    self.depth -= 1;
+                    unsafe {
+                        std::ptr::drop_in_place(this_slot.cast_mut());
+                    }
+                    return Ok(value);
+                }
+            }
+        }
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
         self.fn_frames.push(FnFrame {
@@ -5632,7 +5649,15 @@ impl Interp {
         }
         let global_env = self.global_env.clone();
         let plan = crate::bytecode::plan_inlines(chunk, func, &global_env, caller_env);
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let graph = (caller_env == Rc::as_ptr(&global_env))
+            .then(|| crate::jit::x64::graph::compile(self, chunk))
+            .flatten();
         if plan.is_empty() {
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if let Some(code) = graph {
+                let _ = chunk.graph_code.set(code);
+            }
             if std::env::var_os("LUMEN_TIER_LOG").is_some() {
                 let src = func.source.as_deref().unwrap_or("<no source>");
                 let head: String = src.chars().take(60).collect();
@@ -5651,6 +5676,10 @@ impl Interp {
                 );
             }
             chunk2.pin_inline_callees(self);
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            if let Some(code) = graph {
+                let _ = chunk2.graph_code.set(code);
+            }
             let _ = func.code2.set(Some(chunk2));
             crate::bytecode::CALL_IC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

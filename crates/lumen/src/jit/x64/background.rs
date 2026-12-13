@@ -143,7 +143,7 @@ struct Job {
     source: Snapshot,
     layout: JitLayout,
     ilayout: InterpLayout,
-    entries: Option<[usize; 6]>,
+    entries: Option<super::ProbeAddresses>,
     reply: mpsc::Sender<Image>,
 }
 

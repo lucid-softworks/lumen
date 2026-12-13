@@ -70,6 +70,21 @@ unsafe extern "C" fn invoke(
     if let Some(caller) = i.fn_frames.last_mut() {
         caller.inline = (*ctx.chunk).inline_location(pc);
     }
+    #[cfg(target_os = "linux")]
+    if ic.env == std::rc::Rc::as_ptr(&i.global_env) {
+        if let Some(code) = (*ic.chunk_raw).graph_code.get() {
+            if let Some(value) = code.run(i, std::slice::from_raw_parts(args, argc)) {
+                i.gc_tick = tick;
+                let result = callee.sub(usize::from(method));
+                ptr::drop_in_place(callee);
+                if method {
+                    ptr::drop_in_place(result);
+                }
+                result.write(value);
+                return result.add(1) as usize;
+            }
+        }
+    }
     let slots = i.frame_pool.0.pop().unwrap().as_ptr();
     i.depth += 1;
     i.gc_tick = tick;
