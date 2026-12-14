@@ -26,6 +26,10 @@ fn from_slot(a: &mut Asm, k: usize) {
 pub(super) fn activation(a: &mut Asm, c: &Chunk, fail: usize) {
     // Incoming ecx is the lexical parent. The word just below the
     // arguments belongs to the consumed callee and can hold our base.
+    if c.cap_inits.is_empty() {
+        a.bytes(&[0x89, 0x4a, 0xfc]); // mov [rdx-4], ecx
+        return;
+    }
     reserve(a, c.cap_inits.len() + 1, fail);
     field(a, 0);
     a.bytes(&[0x89, 0x42, 0xfc]);
@@ -148,16 +152,24 @@ pub(super) fn new_array(a: &mut Asm, arg: Option<usize>, fail: usize) {
 }
 pub(super) fn array_base(a: &mut Asm, allow_args: bool, fail: usize) {
     if allow_args {
-        let ordinary = a.label();
-        cmp(a, ARGUMENTS);
-        a.jcc(0x82, ordinary);
-        a.bytes(&[0x2d]);
-        a.bytes(&(ARGUMENTS - ARRAY).to_le_bytes());
-        a.bind(ordinary)
+        // Clear only the arguments bit. The subsequent range check
+        // still rejects every non-array tag and offset zero.
+        a.bytes(&[0x25]);
+        a.bytes(&(!(ARGUMENTS ^ ARRAY)).to_le_bytes());
     }
     a.bytes(&[0x2d]);
     a.bytes(&ARRAY.to_le_bytes());
     record(a, fail);
+}
+// The index is a known nonnegative integer. Guard the length before
+// using a displacement, then reject holes just as in the dynamic path.
+pub(super) fn fixed_read(a: &mut Asm, index: u8, fail: usize) {
+    array_base(a, true, fail);
+    a.bytes(&[0x83, 0x3c, 0xc7, index]); // cmp [rdi+rax*8], index
+    a.jcc(0x86, fail);
+    a.bytes(&[0x8b, 0x44, 0xc7, (index + 1) * 8]);
+    cmp(a, HOLE);
+    a.jcc(0x84, fail)
 }
 pub(super) fn element(a: &mut Asm, base: usize, index: usize, src: Option<usize>, fail: usize) {
     load(a, base);
