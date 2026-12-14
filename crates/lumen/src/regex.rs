@@ -557,55 +557,6 @@ pub struct ReText {
     ascii_src: Option<crate::lstr::LStr>,
 }
 
-/// Bounded per interpreter, independent of the number and length of prepared subjects.
-/// Weak references prevent address reuse without keeping programs or text buffers alive.
-#[derive(Default)]
-pub(crate) struct CaptureCache {
-    slots: Vec<Option<CaptureEntry>>,
-}
-
-struct CaptureEntry {
-    program: std::rc::Weak<()>,
-    text: std::rc::Weak<ReText>,
-    start: usize,
-    captures: Option<Captures>,
-}
-
-impl CaptureCache {
-    pub(crate) fn exec(&mut self, re: &Regex, text: &Rc<ReText>, start: usize) -> Option<Captures> {
-        // Only cache inline spans. Literal searches already bypass the backtracker.
-        if !re.global || re.ngroups >= INLINE_CAPTURES || re.literal_ascii.is_some() {
-            return re.exec_text_shared(text, start);
-        }
-        const SLOTS: usize = 512;
-        if self.slots.is_empty() {
-            self.slots.resize_with(SLOTS, || None);
-        }
-        let subject = Rc::as_ptr(text);
-        let program = Rc::as_ptr(&re.identity);
-        let hash = start ^ (subject as usize >> 4) ^ (program as usize >> 4);
-        let slot = &mut self.slots[hash % SLOTS];
-        // Manual lastIndex writes, sticky searches and zero-length matches all use
-        // the exact starting element, never an inferred continuation.
-        if let Some(entry) = slot {
-            if entry.start == start
-                && entry.text.as_ptr() == subject
-                && entry.program.as_ptr() == program
-            {
-                return entry.captures.clone();
-            }
-        }
-        let captures = re.exec_text_shared(text, start);
-        *slot = Some(CaptureEntry {
-            program: Rc::downgrade(&re.identity),
-            text: Rc::downgrade(text),
-            start,
-            captures: captures.clone(),
-        });
-        captures
-    }
-}
-
 struct FirstMatch {
     continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
@@ -1006,6 +957,11 @@ impl Regex {
         self.literal_ascii.as_ref().is_some_and(|literal| {
             literal.start && !literal.ignore_case && !input.as_bytes().starts_with(&literal.bytes)
         })
+    }
+
+    pub(crate) fn cacheable_global_search(&self) -> bool {
+        // Only cache inline spans. Literal searches already bypass the backtracker.
+        self.global && self.ngroups < INLINE_CAPTURES && self.literal_ascii.is_none()
     }
 
     /// Match a prepared subject and return shared capture spans.

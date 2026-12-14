@@ -11,6 +11,7 @@ use std::rc::Rc;
 // are reachable from each submodule via `use super::*`.
 mod array_iterator;
 mod atomics;
+pub(crate) mod capture_cache;
 pub(crate) mod collection_data;
 mod collections;
 use collections::brand::{coll_ptr, coll_ptr_kind};
@@ -2016,7 +2017,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
             }
             Ok(Value::Null)
         }
-        Some(caps) => {
+        Some((caps, template)) => {
             let (start, end) = caps[0].unwrap();
             if use_last {
                 set_throw(
@@ -2027,15 +2028,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 )?;
             }
             update_regexp_legacy_statics(i, &re, &caps, &text, &input);
-            let mut items = Vec::with_capacity(re.ngroups + 1);
-            items.push(Value::Str(text.capture_string(start, end)));
-            for g in 1..=re.ngroups {
-                items.push(match caps[g] {
-                    Some((a, b)) => Value::Str(text.capture_string(a, b)),
-                    None => Value::Undefined,
-                });
-            }
-            let result = i.make_array(items);
+            let result = match template {
+                Some(template) => Value::Obj(Object::new_with_parts(
+                    Some(i.array_proto.clone()),
+                    template.instantiate_array_literal(),
+                    Exotic::Array,
+                )),
+                None => i.make_array(capture_cache::items(&text, &caps).collect()),
+            };
             // `groups`: a null-prototype object of named captures, or undefined if there are none.
             let groups = if re.names.is_empty() {
                 Value::Undefined
