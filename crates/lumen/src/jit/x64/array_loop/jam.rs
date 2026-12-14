@@ -55,7 +55,12 @@ impl Nest {
         }
         let inner = Plan::build(src, back, jump - 2)?;
         let g = &inner.guards;
-        if matches!(g.bound, Bound::Length(_) | Bound::Countdown)
+        if g.reverse
+            || g.streams.iter().any(|st| st.index.offset.is_some())
+            || matches!(
+                g.bound,
+                Bound::Field(..) | Bound::Length(_) | Bound::Countdown
+            )
             || g.streams.len() > MAX_STREAMS
             || inner.code.len() > 40
             || inner.code.iter().any(|i| matches!(i, Inst::Bitwise(..)))

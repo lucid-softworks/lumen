@@ -150,6 +150,62 @@ impl Props {
         Ok(())
     }
 
+    /// Commit a validated, contiguous integer prefix into a fresh array.
+    /// No key index or preexisting dense storage may need updating.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn jit_init_integers(&mut self, words: &[i32]) -> bool {
+        self.jit_init_words(words, false)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn jit_init_sparse(&mut self, words: &[i32]) -> bool {
+        self.jit_init_words(words, true)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn jit_init_words(&mut self, words: &[i32], sparse: bool) -> bool {
+        if self.has_far.get()
+            || !self.elem_mode.get()
+            || self.entries.len() != 1
+            || self.elems.packed_is_some()
+            || self.elems.len() != 0
+            || self.elems.index.get().is_some()
+            || self.mirror_flags & MIRROR_OK == 0
+            || self.elems.mirror_len() != 0
+        {
+            return false;
+        }
+        self.note_structural();
+        self.entries.reserve_exact(words.len());
+        let buffers = self.elems.buffers_mut();
+        buffers.elems.reserve_exact(words.len());
+        buffers.mirror.reserve_exact(words.len());
+        // Keep the same interned decimal keys across repeated bulk
+        // initializations. Grow only to the largest observed scratch array.
+        thread_local! {static KEYS:std::cell::RefCell<Vec<std::rc::Rc<str>>>=const{std::cell::RefCell::new(Vec::new())};}
+        KEYS.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            for k in keys.len()..words.len() {
+                keys.push(index_key(k));
+            }
+            for (index, &word) in words.iter().enumerate() {
+                if sparse && word == i32::MIN {
+                    self.mirror_holes += 1;
+                    self.mirror_flags &= !MIRROR_NO_HOLES;
+                    buffers.elems.push(NO_SLOT);
+                    buffers.mirror.push(f64::from_bits(MIRROR_HOLE));
+                    continue;
+                }
+                let n = f64::from(word);
+                buffers.elems.push(self.entries.len() as u32);
+                buffers.mirror.push(n);
+                self.entries
+                    .push((keys[index].clone(), Property::plain(Value::Num(n))));
+            }
+        });
+        true
+    }
+
     /// Insert an absent canonical index directly into the classic dense map, including a bounded
     /// run of holes. The caller has already proved ordinary Array prototype semantics. This is
     /// the numeric-key counterpart of `insert`: it avoids parsing/comparing a decimal key we

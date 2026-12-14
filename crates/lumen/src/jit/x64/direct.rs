@@ -117,6 +117,25 @@ unsafe extern "C" fn invoke(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if method
+        && !ic.code.is_null()
+        && super::array_loop::nested::direct(
+            i,
+            ic,
+            &*callee.sub(1),
+            std::slice::from_raw_parts_mut(args, argc),
+        )
+    {
+        i.gc_tick = tick;
+        for k in 0..argc {
+            ptr::drop_in_place(args.add(k));
+        }
+        ptr::drop_in_place(callee);
+        ptr::drop_in_place(callee.sub(1));
+        callee.sub(1).write(Value::Undefined);
+        return callee as usize;
+    }
     let slots = i.frame_pool.0.pop().unwrap().as_ptr();
     i.depth += 1;
     i.gc_tick = tick;

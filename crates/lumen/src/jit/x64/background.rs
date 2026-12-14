@@ -11,6 +11,8 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub(super) struct Guard {
+    #[cfg(target_os = "linux")]
+    pub frame_slots: (usize, usize),
     pub expected: usize,
     pub env: usize,
     pub argc: u16,
@@ -89,6 +91,8 @@ impl Site {
             Op::InlineGuard(t, _) if !chunk.inline_closure_target(t) => {
                 let target = chunk.jit_inline_target(t);
                 site.guard = Some(Guard {
+                    #[cfg(target_os = "linux")]
+                    frame_slots: chunk.inline_slots(t),
                     expected: target.expected,
                     env: target.expected_env,
                     argc: target.argc,

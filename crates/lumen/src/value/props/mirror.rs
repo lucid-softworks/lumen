@@ -173,6 +173,16 @@ impl Props {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 impl Props {
+    /// The caller must guard every load from this table. Missing
+    /// elements have a nonnumeric NaN payload in the mirror.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn jit_lookup_range(&mut self, len: usize) -> Option<&[f64]> {
+        if self.mirror_flags & MIRROR_OK == 0 || len == 0 || len > self.elems.mirror_len() {
+            return None;
+        }
+        Some(&self.elems.buffers_mut().mirror[..len])
+    }
+
     /// Borrow a dense interval until the next call or structural mutation.
     /// The generated kernel must update both the mirror and the authoritative
     /// entry for each store. A declined guard may conservatively clear ALL_I32.

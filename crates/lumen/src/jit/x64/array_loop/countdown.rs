@@ -30,8 +30,11 @@ pub(super) fn emit(
     miss: usize,
 ) -> bool {
     if !matches!(g.bound, Bound::Countdown)
+        || g.reverse
         || g.streams.len() < 2
-        || g.streams.iter().any(|s| s.index.delta != 0)
+        || g.streams
+            .iter()
+            .any(|s| s.index.delta != 0 || s.index.offset.is_some())
         || g.increments
             .iter()
             .any(|&s| !g.streams.iter().any(|v| v.index.slot == s))

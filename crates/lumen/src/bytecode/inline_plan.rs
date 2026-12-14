@@ -32,7 +32,9 @@ pub(crate) fn plan_inlines(
     // Splicing ordinary calls over an active native region would discard
     // the guarded graph compiled for that site.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    if super::region::active(chunk) { return Default::default(); }
+    if super::region::active(chunk) {
+        return Default::default();
+    }
     // Bound the *whole* optimized body rather than stopping after one arbitrary nesting level.
     // OO hot loops tend to be call chains (dispatcher -> virtual method -> small scheduler
     // helper); a depth-one cap leaves the most valuable dispatch intact.  The shared source-op
@@ -40,12 +42,70 @@ pub(crate) fn plan_inlines(
     // conservative: an inline property op can expand to substantially more machine code than a
     // simple arithmetic op.
     const INLINE_SOURCE_OP_BUDGET: usize = 320;
+    let pipeline = loop_pipeline(chunk);
     let limit = std::env::var("LUMEN_INLINE_BUDGET")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(INLINE_SOURCE_OP_BUDGET);
+        .unwrap_or(if pipeline {
+            1024
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && chunk.ops.len() > INLINE_SOURCE_OP_BUDGET - 96
+            && chunk
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::SetElemLocal(_) | Op::SetElemLocalDrop(_)))
+            && chunk.loop_calls(usize::MAX).next().is_some()
+        {
+            (chunk.ops.len() + 96).min(512)
+        } else {
+            INLINE_SOURCE_OP_BUDGET
+        });
     let mut budget = limit.saturating_sub(chunk.ops.len());
     plan_inlines_at(chunk, caller, global_env, caller_env, 0, &mut budget)
+}
+
+// Keep a short method pipeline in one frame if multiple hot callees
+// contain indexed loops. This makes consecutive loops visible together
+// without duplicating the whole pipeline at each of its callers.
+fn loop_pipeline(chunk: &Chunk) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && chunk.ops.len() <= 48
+        && chunk
+            .call_caches
+            .iter()
+            .filter(|site| {
+                let ways = filled(site);
+                if ways.len() != 1 {
+                    return false;
+                }
+                let Some(obj) = chunk
+                    .call_pins
+                    .borrow()
+                    .get(&ways[0].1.callee)
+                    .and_then(|w| w.upgrade())
+                else {
+                    return false;
+                };
+                let Ok(b) = obj.try_borrow() else {
+                    return false;
+                };
+                let crate::value::Callable::User(user) = &b.call else {
+                    return false;
+                };
+                let Some(Some(c)) = user.func.code.get() else {
+                    return false;
+                };
+                c.ops
+                    .iter()
+                    .any(|op| matches!(op, Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)))
+                    && c.ops
+                        .iter()
+                        .enumerate()
+                        .any(|(pc, op)| matches!(op, Op::Jump(k) if (*k as usize)<pc))
+            })
+            .take(2)
+            .count()
+            >= 2
 }
 
 fn plan_inlines_at(
@@ -59,7 +119,11 @@ fn plan_inlines_at(
     let max_ops = std::env::var("LUMEN_INLINE_MAX_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(96);
+        .unwrap_or(if depth == 0 && loop_pipeline(chunk) {
+            192
+        } else {
+            96
+        });
     let mut planner = Planner {
         chunk,
         caller,
@@ -135,10 +199,22 @@ impl Planner<'_> {
             let callee_env = Rc::as_ptr(&user.env);
             let shared_closure = !caller_env.is_null() && callee_env == caller_env;
             let f = &user.func;
-            let callee_chunk = match eligible(f, caller, chunk, ic, max_ops) {
+            let callee_chunk = match eligible(
+                f,
+                caller,
+                chunk,
+                ic,
+                max_ops,
+                cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && shared_closure
+                    && global_closure,
+            ) {
                 Ok(chunk) => chunk,
                 Err(why) => skip!(log, idx, why),
             };
+            if loop_pipeline(callee_chunk) {
+                continue;
+            }
             let free_names = free_names(callee_chunk);
             let record = diagnostics::Record {
                 caller,
@@ -193,6 +269,7 @@ fn eligible<'a>(
     chunk: &Chunk,
     ic: &CallIc,
     max_ops: usize,
+    same_global: bool,
 ) -> Result<&'a Rc<Chunk>, &'static str> {
     if f.is_arrow || f.is_async || f.is_generator || f.is_strict != caller.is_strict {
         return Err("arrow/strictness");
@@ -217,18 +294,13 @@ fn eligible<'a>(
         return Err("callee size/shape");
     }
     // The splice runs under the caller's frame: no handler regions to relocate, no inner
-    // closures, no name writes. Free-name READS are allowed for global-closure callees —
+    // closures. Cached name writes require a guard proving the same global environment. Free-name READS are allowed for global-closure callees —
     // the compiler re-resolves them at the splice site and refuses shadowed ones.
     if callee_chunk.ops.iter().any(|op| {
         matches!(
             op,
-            Op::PushHandler(_)
-                | Op::MakeClosure(..)
-                | Op::StoreName(_)
-                | Op::StoreNameCached(..)
-                | Op::UpdateName(..)
-                | Op::UpdateNameCached(..)
-        )
+            Op::PushHandler(_) | Op::MakeClosure(..) | Op::StoreName(_) | Op::UpdateName(..)
+        ) || (!same_global && matches!(op, Op::StoreNameCached(..) | Op::UpdateNameCached(..)))
     }) {
         return Err("callee ops (handlers/closures/name writes)");
     }

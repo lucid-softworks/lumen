@@ -1362,6 +1362,8 @@ fn emit_code(
     let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
+    #[cfg(target_os = "linux")]
+    let mut loop_resume = pcs.clone();
     for (pc, op) in ops.iter().enumerate() {
         if let Op::Jump(head) = *op {
             if (head as usize) < pc {
@@ -1386,8 +1388,26 @@ fn emit_code(
             a.jmp(pcs[end]);
             a.bind(miss);
         }
+        #[cfg(target_os = "linux")]
+        if pc == 0 {
+            array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
+        }
         if let Some(jump) = back_edges[pc] {
-            array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+            let _emitted =
+                array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+            #[cfg(target_os = "linux")]
+            if _emitted
+                && matches!(
+                    array_guards.last().map(Box::as_ref),
+                    Some(array_loop::Guards::Nested(_))
+                )
+            {
+                // External branches still enter through the transaction guards.
+                // On a miss, backward jumps stay in the original loop.
+                let resume = a.label();
+                a.bind(resume);
+                loop_resume[pc] = resume;
+            }
         }
         if rc_ok
             && matches!(op, Op::LoadThis | Op::LoadLocal(_))
@@ -1818,6 +1838,9 @@ fn emit_code(
                     pc,
                     prop_probes.map(|p| p[5]),
                 ) {
+                    #[cfg(target_os = "linux")]
+                    a.jmp(loop_resume[*target as usize]);
+                    #[cfg(not(target_os = "linux"))]
                     a.jmp(pcs[*target as usize]);
                 }
             }
@@ -2164,6 +2187,21 @@ fn emit_code(
         direct::emit(&mut a, stub);
     }
     let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
+    #[cfg(target_os = "linux")]
+    let code = if let Some(array_loop::Guards::Nested(plan)) = array_guards
+        .first_mut()
+        .map(Box::as_mut)
+        .filter(|g| matches!(g,array_loop::Guards::Nested(p) if p.entry.is_some()))
+    {
+        let mut offsets = [numeric_offset.unwrap_or_default(), plan.entry.unwrap()];
+        let code = a.finish(&mut pc_offsets, &mut offsets);
+        numeric_offset = numeric_offset.map(|_| offsets[0]);
+        plan.entry = Some(offsets[1]);
+        code
+    } else {
+        a.finish(&mut pc_offsets, numeric_offset.as_mut_slice())
+    };
+    #[cfg(not(target_os = "linux"))]
     let code = a.finish(&mut pc_offsets, numeric_offset.as_mut_slice());
     Image {
         numeric_offset,
