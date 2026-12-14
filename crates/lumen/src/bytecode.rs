@@ -454,6 +454,8 @@ pub enum Op {
     /// [`Op::StoreName`] with a per-site generation-checked name cache.
     StoreNameCached(u32, u32),
     LoadThis,
+    /// The active named function expression, read from its physical call frame.
+    LoadCallee,
     /// Resolve lexical this at the read, preserving derived-constructor TDZ semantics.
     LoadLexicalThis,
     /// `obj.name`. First operand is the name index; second is the per-site inline-cache index into
@@ -694,8 +696,8 @@ pub struct Chunk {
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
     instance_capacity_hint: u8,
-    /// Field count learned from a structurally proven `initialize.apply(this, arguments)`
-    /// forwarder. Once set it is as stable as the immutable forwarding/initializer chunks.
+    /// Allocation hint from an initializer forwarder or a completed constructor
+    /// with conditional stores. Never used to infer the actual shape or field count.
     forwarded_capacity_hint: std::cell::Cell<u8>,
     /// Inner function templates for `MakeClosure`.
     funcs: Vec<Rc<Function>>,
@@ -933,10 +935,12 @@ struct CaptureScan {
     /// Declared-name scopes, innermost last, each tagged with the function-nesting depth it
     /// belongs to (0 = the function being compiled) and its push serial.
     scopes: Vec<(FastSet<String>, u32, u32)>,
-    /// The outer named function expression can omit its private self environment only if
-    /// no reference uses this spelling. Shadowed references conservatively keep the fallback.
+    /// Track uses of the private name separately from parameters and declarations
+    /// that shadow it. Only an uncaptured, unshadowed self binding gets a slot.
     self_name: Option<String>,
     self_referenced: bool,
+    self_shadowed: bool,
+    self_tail: bool,
     fn_depth: u32,
     /// Names resolving from depth > 0 to a depth-0 scope.
     captured: FastSet<String>,
@@ -1089,12 +1093,14 @@ fn hoisted_vars_stmt(s: &Stmt, top: bool, strict: bool, out: &mut FastSet<String
 }
 
 impl CaptureScan {
-    /// Analyze `func`, returning (captured names, inner-arrow-reads-this) or `None` to bail.
-    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>)> {
+    /// Collect captures, lexical this, block bindings and the need for a self slot.
+    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>, bool)> {
         let mut sc = CaptureScan {
             scopes: Vec::new(),
             self_name: func.is_fn_expr.then(|| func.name.clone()).flatten(),
             self_referenced: false,
+            self_shadowed: false,
+            self_tail: false,
             fn_depth: 0,
             captured: Default::default(),
             depth0_inner_decls: Default::default(),
@@ -1108,11 +1114,16 @@ impl CaptureScan {
             arrow_path: vec![func.is_arrow],
         };
         sc.fn_body(func)?;
-        if sc.self_referenced {
-            log_bail(
-                "fn",
-                "named function expression references its self binding",
-            );
+        // A read-only self binding can live in a local. Captures need a real
+        // environment, and defaults run before the normal body prologue.
+        if sc.self_referenced
+            && (sc.self_shadowed
+                || (func.is_strict && sc.self_tail)
+                || func.is_async
+                || func.is_arrow
+                || func.params.iter().any(|p| p.default.is_some())
+                || sc.captured.contains(func.name.as_ref()?))
+        {
             return None;
         }
         // A captured name declared by an inner depth-0 scope needs per-block freshness —
@@ -1143,7 +1154,7 @@ impl CaptureScan {
             sc.captured.remove(n);
         }
         homed.sort(); // deterministic cap_init order
-        Some((sc.captured, sc.env_this, homed))
+        Some((sc.captured, sc.env_this, homed, sc.self_referenced))
     }
 
     fn push_scope(&mut self, names: FastSet<String>) {
@@ -1195,15 +1206,17 @@ impl CaptureScan {
         if !func.is_arrow {
             names.insert("arguments".to_string());
         }
-        if func.is_fn_expr {
-            if let Some(n) = &func.name {
-                names.insert(n.clone());
-            }
-        }
         if !hoisted_vars(&func.body, true, func.is_strict, &mut names) {
             return None;
         }
         self.declare_lexicals(&func.body, &mut names);
+        if func.is_fn_expr {
+            if let Some(n) = &func.name {
+                if !names.insert(n.clone()) && self.fn_depth == 0 {
+                    self.self_shadowed = true;
+                }
+            }
+        }
         self.push_scope(names);
         // Parameter defaults evaluate in the function scope.
         for p in &func.params {
@@ -1396,6 +1409,20 @@ impl CaptureScan {
             Stmt::FuncDecl(f) => self.inner_fn(f),
             Stmt::Return(e) => {
                 if let Some(e) = e {
+                    // Strict tail calls rely on the interpreter trampoline.
+                    // Include every expression form that eval_return_expr
+                    // can descend into, even for an indirect call.
+                    if self.fn_depth == 0 && self.self_name.is_some() {
+                        self.self_tail |= matches!(
+                            e,
+                            Expr::Call { .. }
+                                | Expr::TaggedTemplate { .. }
+                                | Expr::Cond { .. }
+                                | Expr::Logical { .. }
+                                | Expr::Seq(_)
+                                | Expr::Paren(_)
+                        );
+                    }
                     self.expr(e)?;
                 }
                 Some(())
@@ -1922,7 +1949,7 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lets)) = CaptureScan::run(func) else {
+    let Some((captured, env_this, block_lets, bind_self)) = CaptureScan::run(func) else {
         if tier_logging() {
             let head: String = func
                 .source
@@ -2026,6 +2053,15 @@ fn compile_inner(
         }
     }
     c.n_params = func.params.len();
+    if bind_self {
+        // The same chunk can serve many different closures. Materialize the
+        // current callee once per call. Const writes cause a compiler bailout.
+        let name = func.name.as_deref()?;
+        let slot = c.fresh_slot(name);
+        c.scope_bind(name, slot, true);
+        c.emit(Op::LoadCallee);
+        c.emit(Op::StoreLocal(slot));
+    }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
     // order: parameter binding precedes var/function hoisting).
     for (slot, d, cap) in defaulted {
@@ -4876,6 +4912,7 @@ fn run_vm(
                 chunk.store_name_ic(i, env, n, c, v)?;
             }
             Op::LoadThis => stack.push(this_val.clone()),
+            Op::LoadCallee => stack.push(Value::Obj(i.fn_frames.last().unwrap().callee())),
             Op::LoadLexicalThis => stack.push(i.lexical_this(env)?),
             Op::GetProp(n, c) => {
                 let obj = pop!();
@@ -6513,6 +6550,7 @@ impl Chunk {
             | Op::LoadCap(_)
             | Op::LoadName(..)
             | Op::LoadThis
+            | Op::LoadCallee
             | Op::LoadLexicalThis
             | Op::MakeClosure(..) => (0, 1),
             Op::Dup => (1, 2),
@@ -8670,6 +8708,7 @@ unsafe fn jit_exec_inner(
             chunk.store_name_ic(i, env, n, c, v)?;
         }
         Op::LoadThis => push!(ctx.this_val.clone()),
+        Op::LoadCallee => push!(Value::Obj(i.fn_frames.last().unwrap().callee())),
         Op::LoadLexicalThis => push!(i.lexical_this(env)?),
         Op::GetProp(n, c) => {
             let obj = pop!();

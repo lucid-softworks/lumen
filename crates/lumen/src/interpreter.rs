@@ -6333,8 +6333,17 @@ impl Interp {
             }
         }
         self.depth -= 1;
-        if r.is_ok() && static_capacity == 0 {
-            self.observe_construct_capacity(o, &this);
+        if r.is_ok() {
+            if static_capacity == 0 {
+                self.observe_construct_capacity(o, &this);
+            } else if static_capacity > 2 {
+                // Conditional stores after the straight-line prefix can
+                // otherwise force every instance to grow its heap vector.
+                let observed = this.borrow().props.observed_instance_capacity();
+                if observed > static_capacity {
+                    chunk.note_forwarded_capacity(observed);
+                }
+            }
         }
         // A constructor explicitly returning an object overrides the instance.
         Some(r.map(|ret| match ret {

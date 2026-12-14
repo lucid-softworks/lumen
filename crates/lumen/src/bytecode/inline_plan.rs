@@ -282,6 +282,9 @@ fn eligible<'a>(
     let Some(Some(callee_chunk)) = f.code.get() else {
         return Err("callee not compiled");
     };
+    if matches!(callee_chunk.ops.first(), Some(Op::LoadCallee)) {
+        return Err("requires physical callee frame");
+    }
     if std::ptr::eq(&**callee_chunk, chunk) {
         return Err("self-recursion");
     }

@@ -31,6 +31,7 @@ impl Props {
 
     pub(super) fn make_index(&self) -> Box<crate::fasthash::FastMap<Rc<str>, usize>> {
         let mut index = Box::<crate::fasthash::FastMap<Rc<str>, usize>>::default();
+        index.reserve(self.entries.len() + 1);
         for (j, (k, _)) in self.entries.iter().enumerate() {
             index.insert(k.clone(), j);
         }
@@ -55,9 +56,19 @@ impl Props {
     /// *known* child shape: skips both the existence scan and the transition-table lookup that
     /// [`Props::insert`] pays. `new_shape` must be the memoized `shape_transition(shape, key)`
     /// result recorded when this (shape, key) pair was first inserted the slow way.
+    #[inline]
     pub(crate) fn append_new(&mut self, key: Rc<str>, prop: Property, new_shape: u32) {
         self.note_structural();
         let slot = self.entries.len();
+        // Creation ICs exclude digit-leading names. Small ordinary maps
+        // have no secondary index to maintain. Entries::push handles growth.
+        #[cfg(target_arch = "x86_64")]
+        if slot < INDEX_THRESHOLD && self.elems.0.is_none() {
+            debug_assert!(!key.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            self.entries.push((key, prop));
+            self.shape = new_shape;
+            return;
+        }
         if let Some(index) = self.elems.index_mut() {
             index.insert(key.clone(), slot);
         } else if self.should_build_index(&key) {

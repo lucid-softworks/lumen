@@ -390,6 +390,26 @@ pub(super) fn array_length(a: &mut Asm, layout: &JitLayout, recv: Option<PropRec
     if let Some(recv) = recv {
         emit_prop_receiver(a, recv, miss);
     } else {
+        // A chained read such as obj.text.length owns its receiver on the
+        // stack. ASCII byte length is the UTF-16 length. Let the helper
+        // handle the final owner, which can require deallocation.
+        use crate::lstr;
+        let object = a.label();
+        a.cmp_byte_r13(-16, 6);
+        a.jcc(0x85, object);
+        a.bytes(&[0x4d, 0x8b, 0x55, 0xf8]); // r10 = LStr
+        a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
+        a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+        a.jcc(0x84, miss);
+        a.bytes(&[0x49, 0x83, 0x3a, 1]); // strong > 1
+        a.jcc(0x86, miss);
+        a.mem(&[0x41, 0x8b], 0x82, lstr::LEN_OFF as i32);
+        a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0, rax
+        a.bytes(&[0x49, 0xff, 0x0a]); // release the stack owner
+        a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]);
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+        a.jmp(done);
+        a.bind(object);
         a.cmp_byte_r13(-16, 8);
         a.jcc(0x85, miss);
         a.bytes(&[0x4d, 0x8b, 0x55, 0xf8, 0x49, 0x83, 0xba]);
