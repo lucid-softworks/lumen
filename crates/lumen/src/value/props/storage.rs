@@ -72,6 +72,29 @@ impl Drop for InlinePacked {
     }
 }
 
+// A numeric map may create multiple arrays at once. Keep their initial
+// values in iteration order. Each array owns a distinct view and detaches
+// independently on its first write. No JS references are held by the data.
+#[derive(Clone)]
+pub(super) struct Column {
+    pub(super) data: Rc<Vec<f64>>,
+    pub(super) offset: usize,
+    pub(super) width: usize,
+    pub(super) properties: OnceCell<Vec<Property>>,
+}
+
+impl Column {
+    fn properties(&self) -> &Vec<Property> {
+        self.properties.get_or_init(|| {
+            self.data[self.offset..]
+                .iter()
+                .step_by(self.width)
+                .map(|&x| Property::plain(Value::Num(x)))
+                .collect()
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(in crate::value) struct DenseBuffers {
     pub(in crate::value) index: OnceCell<Box<crate::fasthash::FastMap<Rc<str>, usize>>>,
@@ -79,9 +102,17 @@ pub(in crate::value) struct DenseBuffers {
     pub(super) inline_packed: InlinePacked,
     pub(in crate::value) elems: Vec<u32>,
     pub(in crate::value) mirror: Vec<f64>,
+    pub(super) column: Option<Box<Column>>,
 }
 
 impl DenseBuffers {
+    fn detach_column(&mut self) {
+        if let Some(column) = self.column.take() {
+            column.properties();
+            self.packed = Some(Box::new(column.properties.into_inner().unwrap()));
+        }
+    }
+
     pub(in crate::value) const fn inline_len_offset() -> usize {
         std::mem::offset_of!(Self, inline_packed) + std::mem::offset_of!(InlinePacked, len)
     }
@@ -102,6 +133,7 @@ static EMPTY_DENSE_BUFFERS: EmptyDenseBuffers = EmptyDenseBuffers(DenseBuffers {
     inline_packed: InlinePacked::EMPTY,
     elems: Vec::new(),
     mirror: Vec::new(),
+    column: None,
 });
 
 #[derive(Default)]
@@ -142,6 +174,7 @@ impl DenseStorage {
     /// shared literal storage before writing, including on the first pop.
     pub(super) fn push_packed(&mut self, prop: Property) {
         let dense = self.buffers_mut();
+        dense.detach_column();
         if let Some(packed) = &mut dense.packed {
             packed.push(prop);
             return;
@@ -159,6 +192,7 @@ impl DenseStorage {
 
     pub(super) fn pop_packed(&mut self) -> Option<Property> {
         let dense = self.buffers_mut();
+        dense.detach_column();
         if let Some(packed) = &mut dense.packed {
             return packed.pop();
         }
@@ -173,6 +207,7 @@ impl DenseStorage {
     /// Detach shared literals before exposing the initialized prefix for writes.
     pub(super) fn packed_slice_mut(&mut self) -> Option<&mut [Property]> {
         let dense = self.0.as_mut().map(Rc::make_mut)?;
+        dense.detach_column();
         if let Some(packed) = &mut dense.packed {
             return Some(packed.as_mut_slice());
         }
@@ -191,6 +226,7 @@ impl DenseStorage {
 
     pub(in crate::value) fn packed_mut(&mut self) -> Option<&mut Vec<Property>> {
         let dense = self.0.as_mut().map(Rc::make_mut)?;
+        dense.detach_column();
         if dense.packed.is_none() && dense.inline_packed.len != 0 {
             dense.packed = Some(Box::new(dense.inline_packed.into_vec()));
         }
@@ -198,6 +234,9 @@ impl DenseStorage {
     }
     pub(in crate::value) fn packed_ref(&self) -> Option<&[Property]> {
         let dense = self.0.as_deref()?;
+        if let Some(column) = &dense.column {
+            return Some(column.properties());
+        }
         match dense.packed.as_deref() {
             Some(packed) => Some(packed),
             None if dense.inline_packed.len != 0 => Some(dense.inline_packed.as_slice()),
@@ -205,7 +244,7 @@ impl DenseStorage {
         }
     }
     pub(in crate::value) fn packed_is_some(&self) -> bool {
-        self.packed_ref().is_some()
+        self.column.is_some() || self.packed_ref().is_some()
     }
     pub(in crate::value) fn set_index(
         &mut self,
@@ -221,8 +260,10 @@ impl DenseStorage {
         if packed.is_some() {
             let dense = self.buffers_mut();
             dense.inline_packed = InlinePacked::default();
+            dense.column = None;
             dense.packed = packed;
         } else if let Some(d) = self.0.as_mut().map(Rc::make_mut) {
+            d.column = None;
             d.packed = None;
             d.inline_packed = InlinePacked::default();
         }

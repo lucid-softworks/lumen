@@ -3,6 +3,9 @@
 //! a precise side exit. Both keep loads and stores in source order.
 #[path = "array_loop/countdown.rs"]
 mod countdown;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/fill.rs"]
+mod fill;
 #[path = "array_loop/indexed.rs"]
 mod indexed;
 #[path = "array_loop/integer.rs"]
@@ -35,10 +38,17 @@ struct Index {
     slot: u16,
     delta: i32,
     offset: Option<(u16, bool)>,
+    scale: Option<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Local(u16),
+    Field(Option<u16>, u32),
 }
 
 struct Stream {
-    array: u16,
+    array: Base,
     index: Index,
     write: bool,
 }
@@ -55,6 +65,8 @@ pub(in crate::jit) enum Guards {
     Jam(jam::Nest),
     #[cfg(target_os = "linux")]
     Nested(nested::Plan),
+    #[cfg(target_os = "linux")]
+    Fill(fill::Fill),
 }
 
 pub(in crate::jit) struct Affine {
@@ -72,7 +84,7 @@ impl Affine {
     // The same induction variable plus offset denotes the same range.
     // Share the address and request the strongest permission needed by
     // any use. This alone never reorders a load relative to a store.
-    fn stream(&mut self, array: u16, index: Index, write: bool) -> usize {
+    fn stream(&mut self, array: Base, index: Index, write: bool) -> usize {
         if let Some(i) = self
             .streams
             .iter()
@@ -102,6 +114,7 @@ enum Inst {
 
 #[derive(Clone, Copy)]
 enum Operand {
+    Array(Base),
     Index(Index),
     Num(u8),
 }
@@ -124,7 +137,7 @@ impl Plan {
         if !body.iter().any(|op| {
             matches!(
                 op,
-                Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)
+                Op::GetElem | Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)
             )
         }) {
             return None;
@@ -189,12 +202,14 @@ impl Plan {
                         slot: s,
                         delta: 0,
                         offset: None,
+                        scale: None,
                     }));
                 }
                 Op::LoadLocal(s) if guards.increments.contains(&s) => {
                     stack.push(Operand::Index(Index {
                         slot: s,
                         offset: None,
+                        scale: None,
                         delta: i32::from(advanced.contains(&s)),
                     }));
                 }
@@ -207,6 +222,7 @@ impl Plan {
                         stack.push(Operand::Index(Index {
                             slot: s,
                             offset: None,
+                            scale: None,
                             delta: i32::from(matches!(kind, UpdKind::PreInc)),
                         }));
                     }
@@ -243,6 +259,31 @@ impl Plan {
                         _ => None,
                     };
                     code.push(Inst::Bitwise(lhs, *op, immediate));
+                    depth -= 1;
+                }
+                Op::Mul
+                    if matches!(stack.last(), Some(Operand::Index(_)))
+                        || matches!(stack.iter().rev().nth(1), Some(Operand::Index(_))) =>
+                {
+                    let (index, reg) = match (stack.pop()?, stack.pop()?) {
+                        (Operand::Index(i), Operand::Num(r))
+                        | (Operand::Num(r), Operand::Index(i)) => (i, r),
+                        _ => return None,
+                    };
+                    let Inst::Load(r, scale) = code.pop()? else {
+                        return None;
+                    };
+                    if r != reg
+                        || index.scale.is_some()
+                        || index.offset.is_some()
+                        || index.delta != 0
+                    {
+                        return None;
+                    }
+                    stack.push(Operand::Index(Index {
+                        scale: Some(scale),
+                        ..index
+                    }));
                     depth -= 1;
                 }
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -284,9 +325,21 @@ impl Plan {
                     }
                     depth -= 1;
                 }
-                Op::GetElemLocal(array) => {
+                Op::GetPropThis(key, _) => stack.push(Operand::Array(Base::Field(None, key))),
+                Op::GetPropLocal(s, key, _) => {
+                    stack.push(Operand::Array(Base::Field(Some(s), key)))
+                }
+                Op::GetElem | Op::GetElemLocal(_) => {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
+                    };
+                    let array = if let Op::GetElemLocal(s) = *op {
+                        Base::Local(s)
+                    } else {
+                        let Operand::Array(base) = stack.pop()? else {
+                            return None;
+                        };
+                        base
                     };
                     code.push(Inst::Read(depth, guards.stream(array, index, false)));
                     stack.push(Operand::Num(depth));
@@ -299,7 +352,10 @@ impl Plan {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
                     };
-                    code.push(Inst::Write(src, guards.stream(array, index, true)));
+                    code.push(Inst::Write(
+                        src,
+                        guards.stream(Base::Local(array), index, true),
+                    ));
                     if matches!(op, Op::SetElemLocal(_)) {
                         stack.push(Operand::Num(src));
                     } else {
@@ -325,11 +381,12 @@ impl Plan {
             }
             peak = peak.max(depth);
         }
-        if guards
-            .streams
-            .iter()
-            .any(|s| s.index.offset.is_some_and(|(k, _)| assigned.contains(&k)))
-        {
+        if guards.streams.iter().any(|s| {
+            s.index.offset.is_some_and(|(k, _)| assigned.contains(&k))
+                || s.index
+                    .scale
+                    .is_some_and(|k| assigned.contains(&k) || s.write)
+        }) {
             return None;
         }
         if let Bound::Local(s) | Bound::Field(Some(s), _) = guards.bound {
@@ -367,12 +424,35 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         #[cfg(not(windows))]
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
         #[cfg(target_os = "linux")]
-        Guards::Nested(_) => return 0,
+        Guards::Nested(_) | Guards::Fill(_) => return 0,
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
         Value::Num(n) => Some(n),
         _ => None,
+    };
+    let field = |slot: Option<u16>, key| {
+        let Value::Obj(o) = (if let Some(k) = slot {
+            &slots[k as usize]
+        } else {
+            &*ctx.this_raw
+        }) else {
+            return None;
+        };
+        let key = (*ctx.chunk).jit_name(key);
+        let b = o.try_borrow().ok()?;
+        if !b.ic_plain.get()
+            || !matches!(b.exotic, Exotic::None)
+            || !(*ctx.interp).ordinary_get_ptr(Rc::as_ptr(o) as usize)
+            || crate::value::canonical_index(key).is_some()
+        {
+            return None;
+        }
+        let p = b.props.get(key)?;
+        if p.accessor() {
+            return None;
+        }
+        Some(p.value())
     };
     let run = || -> Option<usize> {
         let limit = match g.bound {
@@ -390,27 +470,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 n
             }
             Bound::Field(slot, key) => {
-                let Value::Obj(o) = (if let Some(k) = slot {
-                    &slots[k as usize]
-                } else {
-                    &*ctx.this_raw
-                }) else {
-                    return None;
-                };
-                let key = (*ctx.chunk).jit_name(key);
-                let b = o.try_borrow().ok()?;
-                if !b.ic_plain.get()
-                    || !matches!(b.exotic, Exotic::None)
-                    || !(*ctx.interp).ordinary_get_ptr(Rc::as_ptr(o) as usize)
-                    || crate::value::canonical_index(key).is_some()
-                {
-                    return None;
-                }
-                let p = b.props.get(key)?;
-                if p.accessor() {
-                    return None;
-                }
-                let Value::Num(n) = p.value() else {
+                let Value::Num(n) = field(slot, key)? else {
                     return None;
                 };
                 n
@@ -453,14 +513,32 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
             }
         }
         for (i, stream) in g.streams.iter().enumerate() {
-            let Value::Obj(o) = &slots[stream.array as usize] else {
-                return None;
+            let owner;
+            let o = match stream.array {
+                Base::Local(s) => {
+                    let Value::Obj(o) = &slots[s as usize] else {
+                        return None;
+                    };
+                    o
+                }
+                Base::Field(slot, key) => {
+                    let Value::Obj(o) = field(slot, key)? else {
+                        return None;
+                    };
+                    owner = o;
+                    &owner
+                }
             };
             let mut start = if g.reverse {
                 0.0
             } else {
                 natural(number(stream.index.slot)?)? as f64
             };
+            let stride = match stream.index.scale {
+                Some(s) => natural(number(s)?)?,
+                None => 1,
+            };
+            start *= stride as f64;
             if let Some((k, sub)) = stream.index.offset {
                 let offset = number(k)?;
                 if offset != f64::from(offset as i32) {
@@ -473,9 +551,22 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
             if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
                 return None;
             }
-            let view = obj
-                .props
-                .jit_numeric_range(start, start + count, stream.write)?;
+            let end = start
+                .checked_add((count - 1).checked_mul(stride)?)?
+                .checked_add(1)?;
+            let view = if stream.write {
+                obj.props.jit_numeric_range(start, end, true)?
+            } else {
+                let (mut view, width) =
+                    obj.props
+                        .affine_read(start, end, stream.index.scale.is_some())?;
+                if stream.index.scale.is_some() {
+                    // Read-only streams have no slot table. Reuse its word for
+                    // the physical stride, including the storage layout.
+                    view[1] = stride.checked_mul(width)? as *mut u8;
+                }
+                view
+            };
             views.add(i).write(view);
         }
         #[cfg(test)]
@@ -602,6 +693,10 @@ pub(super) fn emit(
         return true;
     }
     let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
+        #[cfg(target_os = "linux")]
+        if fill::emit(a, source, pcs, head, jump, pins) {
+            return true;
+        }
         return indexed::emit(a, source, layout, pcs, head, jump, pins);
     };
     let shadow = if cfg!(windows) { 32 } else { 0 };
@@ -623,7 +718,7 @@ pub(super) fn emit(
     } // r9=iteration
 
     let finished = a.label();
-    if !guard.reverse {
+    if !guard.reverse && guard.streams.iter().all(|s| s.index.scale.is_none()) {
         integer::emit(a, guard, &code, peak, shadow, layout, finished);
     }
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
@@ -675,7 +770,13 @@ pub(super) fn emit(
             Inst::Read(dst, i) => {
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
                 a.bytes(&view(shadow, i, 0));
-                a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
+                if guard.streams[i].index.scale.is_some() {
+                    a.bytes(&[0x4c, 0x89, 0xca, 0x48, 0x0f, 0xaf, 0x94, 0x24]); // rdx=r9*stride
+                    a.bytes(&view(shadow, i, 1));
+                    a.bytes(&[0xf2, 0x0f, 0x10, 0x04 | dst << 3, 0xd0]);
+                } else {
+                    a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
+                }
             }
             Inst::Write(src, i) => {
                 canonicalize(a, src);
@@ -828,4 +929,51 @@ fn affine_reverse_and_dynamic_offsets() {
             false,
         )
         .unwrap();
+}
+
+#[test]
+fn scaled_fields_check_ranges_and_refresh_owners() {
+    use crate::{bytecode::Tier, Engine};
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    e.eval(
+        r#"
+        function gather(o,a,k) {
+            var t=0;
+            for(var j=0;j<a.length;j++) t+=o.data[j*k]*a[j];
+            return t;
+        }
+        var a=[],b=[],o={data:b};
+        for(var i=0;i<64;i++){a.push(1); b.push(i,i);}
+    "#,
+        false,
+    )
+    .unwrap();
+    TRIPS.set(0);
+    e.eval(
+        r#"
+        if(gather(o,a,2)!==2016 || gather(o,a,0)!==0)throw 1;
+    "#,
+        false,
+    )
+    .unwrap();
+    assert!(TRIPS.get() >= 128);
+    e.eval(
+        r#"
+        o.data=a;
+        if(gather(o,a,1)!==64 || !Number.isNaN(gather(o,a,2)))throw 2;
+        var count=0;
+        if(gather({get data(){count++;return a}},a,1)!==64||count!==64)throw 3;
+        count=0;
+        if(gather(o,a,{valueOf(){count++;return 1}})!==64||count!==64)throw 4;
+        if(!Number.isNaN(gather(o,a,.5))||!Number.isNaN(gather(o,a,4294967295))) throw 5;
+        delete a[16];
+        if(!Number.isNaN(gather(o,a,1)))throw 6;
+        Object.defineProperty(a,"16",{get(){throw 42}});
+        try{gather(o,a,1);throw 7}catch(x){if(x!==42)throw x}
+    "#,
+        false,
+    )
+    .unwrap();
 }

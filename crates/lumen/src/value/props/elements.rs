@@ -4,6 +4,81 @@ use super::{Props, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT};
 use crate::value::{index_key, Property, Value};
 
 impl Props {
+    // A loop may tier up after an ordinary prefix. Only convert consecutive
+    // default numeric properties, leaving the length descriptor in place.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn fill_prefix(&self, start: usize, len: usize) -> Option<Vec<f64>> {
+        if self.proto_flag.get()
+            || self.has_far.get()
+            || !self.elem_mode.get()
+            || self.elems.index.get().is_some()
+            || self.elems.packed_is_some()
+            || self.entries.len() != start + 1
+            || self.elems.len() != start
+            || !matches!(self.length_property()?.value(),Value::Num(n) if n==len as f64)
+            || self.len_slot.get() != 0
+        {
+            return None;
+        }
+        let mut data = Vec::with_capacity(start);
+        for n in 0..start {
+            let p = self.get_index(n as u32)?;
+            if p.accessor() || !p.writable() || !p.configurable() || !p.enumerable() {
+                return None;
+            }
+            let Value::Num(x) = p.value() else {
+                return None;
+            };
+            data.push(x);
+        }
+        Some(data)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn publish_fill(
+        &mut self,
+        data: std::rc::Rc<Vec<f64>>,
+        offset: usize,
+        width: usize,
+    ) {
+        while self.entries.len() > 1 {
+            self.entries.pop();
+        }
+        self.elems.clear_elems();
+        self.mirror_flags = 0;
+        self.mirror_holes = 0;
+        self.elems.buffers_mut().column = Some(Box::new(super::storage::Column {
+            data,
+            offset,
+            width,
+            properties: Default::default(),
+        }));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn affine_read(
+        &mut self,
+        start: usize,
+        end: usize,
+        scaled: bool,
+    ) -> Option<([*mut u8; 3], usize)> {
+        if let Some(c) = &self.elems.column {
+            if start >= end || end > c.data.len() / c.width || (!scaled && c.width != 1) {
+                return None;
+            }
+            let base = c.data.as_ptr().wrapping_add(c.offset + start * c.width);
+            return Some((
+                [
+                    base.cast_mut().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ],
+                c.width,
+            ));
+        }
+        Some((self.jit_numeric_range(start, end, false)?, 1))
+    }
+
     /// Publish a complete numeric fill, preserving the existing length descriptor.
     /// Caller checks extensibility, array identity and prototype semantics.
     pub(crate) fn fill_empty_numeric(&mut self, slots: &[usize], data: &[f64]) -> Option<()> {

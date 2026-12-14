@@ -7,6 +7,40 @@ pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Resu
     Ok(Value::Num(x.sqrt()))
 }
 
+// Keep the numeric implementation shared with guarded JIT calls.
+macro_rules! unary_intrinsics {
+    ($($name:ident => $op:ident),* $(,)?) => {
+        $(
+            fn $name(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, Value> {
+                Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.$op()))
+            }
+        )*
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        pub(crate) fn unary_intrinsic(native: usize) -> Option<extern "C" fn(f64) -> f64> {
+            $(
+                if native == $name as *const () as usize {
+                    extern "C" fn apply(x: f64) -> f64 {
+                        x.$op()
+                    }
+                    return Some(apply);
+                }
+            )*
+            None
+        }
+    }
+}
+unary_intrinsics!(
+    nf_math_abs => abs,
+    nf_math_ceil => ceil,
+    nf_math_trunc => trunc,
+    nf_math_cbrt => cbrt,
+    nf_math_exp => exp,
+    nf_math_sin => sin,
+    nf_math_cos => cos,
+    nf_math_tan => tan,
+);
+
 pub(super) fn install_math(it: &mut Interp) {
     let math = it.new_object();
     // The Math constants are { writable:false, enumerable:false, configurable:false }.
@@ -38,9 +72,9 @@ pub(super) fn install_math(it: &mut Interp) {
             });
         };
     }
-    unary!("abs", f64::abs);
+    it.def_method(&math, "abs", 1, nf_math_abs);
     it.def_method(&math, "floor", 1, nf_math_floor);
-    unary!("ceil", f64::ceil);
+    it.def_method(&math, "ceil", 1, nf_math_ceil);
     // Math.round ties toward +Inf and keeps a negative sign for [-0.5, 0). Computed from floor(x)
     // (not floor(x + 0.5), which wrongly rounds up e.g. 0.5 - ε/4 and some large odd integers).
     unary!("round", |x: f64| {
@@ -56,9 +90,9 @@ pub(super) fn install_math(it: &mut Interp) {
             }
         }
     });
-    unary!("trunc", f64::trunc);
+    it.def_method(&math, "trunc", 1, nf_math_trunc);
     it.def_method(&math, "sqrt", 1, nf_math_sqrt);
-    unary!("cbrt", f64::cbrt);
+    it.def_method(&math, "cbrt", 1, nf_math_cbrt);
     unary!("sign", |x: f64| if x.is_nan() || x == 0.0 {
         x
     } else {
@@ -189,10 +223,10 @@ pub(super) fn install_math(it: &mut Interp) {
     unary!("log", f64::ln);
     unary!("log2", f64::log2);
     unary!("log10", f64::log10);
-    unary!("exp", f64::exp);
-    unary!("sin", f64::sin);
-    unary!("cos", f64::cos);
-    unary!("tan", f64::tan);
+    it.def_method(&math, "exp", 1, nf_math_exp);
+    it.def_method(&math, "sin", 1, nf_math_sin);
+    it.def_method(&math, "cos", 1, nf_math_cos);
+    it.def_method(&math, "tan", 1, nf_math_tan);
     unary!("atan", f64::atan);
     unary!("asin", f64::asin);
     unary!("acos", f64::acos);
