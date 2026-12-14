@@ -27,20 +27,25 @@ impl Plan {
     fn parse(m: &Model, j: usize, c: &Chunk, pc: usize) -> Option<Self> {
         use Op::*;
         let ops = c.jit_ops();
-        let [LoadLocal(index), base, GetProp(len, _), Lt, JumpIfFalse(exit), body @ ..] =
-            &ops[pc..]
-        else {
+        let [LoadLocal(index), rest @ ..] = &ops[pc..] else {
             return None;
+        };
+        // The bytecode compiler can fold a local receiver into the property load.
+        let (source, len, rest) = match rest {
+            [GetPropLocal(s, len, _), Lt, tail @ ..] => (Source::Local(*s), len, tail),
+            [LoadLocal(s), GetProp(len, _), Lt, tail @ ..] => (Source::Local(*s), len, tail),
+            [GetPropLocal(s, k, _), GetProp(len, _), Lt, tail @ ..] => {
+                (Source::Field(*s, m.field(c.jit_name(*k))?), len, tail)
+            }
+            _ => return None,
         };
         if c.jit_name(*len) != "length" {
             return None;
         }
-        let source = match *base {
-            LoadLocal(s) => Source::Local(s),
-            GetPropLocal(s, k, _) => Source::Field(s, m.field(c.jit_name(k))?),
-            _ => return None,
+        let [JumpIfFalse(exit), tail @ ..] = rest else {
+            return None;
         };
-        let body = body.get(..(*exit as usize).checked_sub(pc + 5)?)?;
+        let body = ops.get(ops.len() - tail.len()..*exit as usize)?;
         let [LoadNameForCall(name, _), LoadLocal(acc), read @ .., CallWithThis(2, _), StoreLocal(dst), UpdateLocal(inc, UpdKind::IncDiscard), Jump(head)] =
             body
         else {

@@ -107,3 +107,135 @@ fn absent_properties_recheck_every_prototype_and_the_end_of_the_chain() {
         "#,
     );
 }
+
+const PRIVATE: &str = r#"
+    function mix(a,b) { return (a*17 ^ b) | 0 }
+    function scan(a) {
+        var h=0;
+        for(var i=0; i<a.length; i++) h=mix(h,a[i]);
+        return h;
+    }
+    function make(){return [1,2,3]}
+    function batch(n) {
+        var a=make(), b=make(), alias=a, total=0;
+        function add(i){ alias[i]=n+i; total+=alias[i]; }
+        for(var i=0;i<3;i++) add(i);
+        a.push(n);
+        if(a===b || alias!==a) throw 17;
+        return total+scan(b)+scan(alias)
+    }
+    function run(n) {
+        var x=0;
+        for(var i=0;i<100;i++) x+=batch(n+i);
+        return x;
+    }
+    var first=run(1);
+"#;
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn private_graph_enters_native_reduction() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_lumen"))
+        .args(["--tier=jit", "--tier-threshold=0"])
+        .env_remove("LUMEN_JIT_NO_GRAPH")
+        .env("LUMEN_JIT_GRAPH_LOG", "1")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(PRIVATE.as_bytes())
+        .unwrap();
+    let output = shell.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && log.contains("[private] reduction")
+            && log.contains("[private] result ")
+            && !log.contains("[private] result 100000000000004"),
+        "{log}"
+    );
+}
+
+#[test]
+fn private_array_aliasing_and_replaced_reducer() {
+    compare(&format!(
+        "{PRIVATE}{}",
+        r#"
+        var out=[first,run(-7),run(2147483647)],calls=0;
+        var orig=mix;
+        mix=function(h,x){calls++;return h-x};
+        out.push(run(2),calls);
+        mix=orig;
+        var push=Array.prototype.push;
+        Array.prototype.push=function(v){ calls++; return push.call(this,v+2) };
+        var after=run(4);
+        Array.prototype.push=push;
+        out.push(after,calls,run(5));
+        out.join(',')
+    "#
+    ));
+}
+
+#[test]
+fn private_edits_do_not_escape_on_fallback() {
+    compare(
+        r#"
+        var calls=0, output=[];
+        function Box(x){this.x=x}
+        Box.prototype.read=function(){return this.x}
+        function batch(n) {
+            var b=new Box(n),alias=b;
+            function bump(){b.x+=1}
+            for(var j=0;j<5;j++) bump();
+            if(n===121){ calls++; throw alias.x }
+            if(n===130) return alias;
+            if(n===135) return -n*0;
+            if(n===140) return n*9007199254740991;
+            return alias.read()
+        }
+        function go(n){return batch(n)}
+        for(var i=0;i<160;i++) {
+            try { var x=go(i);output.push(i===130?x.x:i===135?1/x:x) }
+            catch(e){output.push('throw'+e)}
+        }
+        Object.defineProperty(Box.prototype,'read',{get(){calls++;return function(){return this.x*2}}});
+        output.push(go(3));
+        Object.defineProperty(Box.prototype,'x',{set(v){calls++;throw v}});
+        try {go(7)} catch(e){output.push(e)}
+        output.push(calls);
+        output.join(',')
+    "#,
+    );
+}
+
+#[test]
+fn private_ascii_guards_and_closure_identity() {
+    compare(
+        r#"
+        function compute(n){
+            var x='id'+n, a=0;
+            function add(v){a+=v}
+            if(n===100) x+='😀';
+            for(var i=0;i<x.length;i++) add(x.charCodeAt(i));
+            if(n===101) return add;
+            return a
+        }
+        function run(n){return compute(n)}
+        var out=[],calls=0;
+        for(var i=0;i<100;i++) out.push(run(i));
+        out.push(run(100),run(101)===run(101));
+        String.prototype.charCodeAt=function(i){calls++;if(i===2)throw 'unit';return i};
+        try{run(7)}catch(e){out.push(e)}
+        out.push(calls);
+        out.join(',')
+    "#,
+    );
+}
