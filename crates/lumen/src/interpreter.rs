@@ -2470,19 +2470,29 @@ impl Interp {
     /// handled by routing to their wrapper prototype (and string index/length specially). The
     /// receiver defaults to `base`.
     pub fn get_member(&mut self, base: &Value, key: &str) -> Result<Value, Abrupt> {
-        // Own data reads on ordinary objects need neither a receiver clone nor the
-        // side-table/prototype walk. The same per-object guard protects property ICs.
+        // Follow short ordinary chains without allocating cache entries for transient
+        // names. Release all borrows before any getter or proxy can run with the receiver.
         if let Value::Obj(object) = base {
-            let object = object.borrow();
-            if object.ic_plain.get() && matches!(object.exotic, Exotic::None | Exotic::Array) {
-                if let Some(property) = object.props.get(key) {
-                    if !property.accessor() {
-                        return Ok(property.value());
-                    }
-                }
+            if let Some(value) = Self::plain_data_read(object, key, 3) {
+                return Ok(value);
             }
         }
         self.get_member_recv(base, key, base.clone())
+    }
+
+    fn plain_data_read(object: &Gc, key: &str, remaining: u8) -> Option<Value> {
+        let object = object.borrow();
+        if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None | Exotic::Array) {
+            return None;
+        }
+        if let Some(property) = object.props.get(key) {
+            return (!property.accessor()).then(|| property.value());
+        }
+        match &object.proto {
+            None => Some(Value::Undefined),
+            Some(proto) if remaining > 0 => Self::plain_data_read(proto, key, remaining - 1),
+            Some(_) => None,
+        }
     }
 
     /// Whether `o` may take the dense element fast paths: a plain object or array — not an
@@ -2664,35 +2674,9 @@ impl Interp {
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<Value, Abrupt> {
-        self.get_prop_ic_impl(base, name, cache, true)
-    }
-
-    /// [`Interp::get_prop_ic`] for a RUNTIME string key (computed reads — `o[k]`): the global
-    /// stub cache is keyed by name data pointer under the invariant that those pointers are
-    /// site-interned `Rc<str>`s alive for the chunk's lifetime. A transient key must neither
-    /// probe it (a freed key's recycled address false-hits another key's entry — with the
-    /// size-class allocator this happens on the very next iteration of an
-    /// `Object.entries` loop) nor fill it (the dangling pointer would later false-match a
-    /// fresh site name allocated at the same address).
-    pub(crate) fn get_prop_keyed(
-        &mut self,
-        base: &Value,
-        name: &str,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-    ) -> Result<Value, Abrupt> {
-        self.get_prop_ic_impl(base, name, cache, false)
-    }
-
-    fn get_prop_ic_impl(
-        &mut self,
-        base: &Value,
-        name: &str,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
-    ) -> Result<Value, Abrupt> {
         match base {
             Value::Obj(o) => {
-                if let Some(v) = self.try_ic_get(o, name, cache, stable_name) {
+                if let Some(v) = self.try_ic_get(o, name, cache) {
                     return Ok(v);
                 }
             }
@@ -2709,7 +2693,7 @@ impl Interp {
                     Value::Num(_) => self.number_proto.clone(),
                     _ => self.boolean_proto.clone(),
                 };
-                if let Some(v) = self.try_ic_get(&proto, name, cache, stable_name) {
+                if let Some(v) = self.try_ic_get(&proto, name, cache) {
                     return Ok(v);
                 }
             }
@@ -2743,7 +2727,6 @@ impl Interp {
         o: &Gc,
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
     ) -> Option<Value> {
         let head = Rc::as_ptr(o);
         // PROP_IC_WAYS ways per site (polymorphic receivers — subclass hierarchies rotating
@@ -2755,19 +2738,17 @@ impl Interp {
                 return Some(v);
             }
         }
-        if stable_name {
-            let shape = unsafe { (*head).borrow().props.shape() };
-            let e = self.stub_cache[stub_slot(shape, name)].get();
-            if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-                if let Some(v) = self.ic_shape_probe(head, name, e.st) {
-                    // Promote into the site (demoting the other ways): the next access hits
-                    // way-first.
-                    self.ic_insert(cache, e.st);
-                    return Some(v);
-                }
+        let shape = unsafe { (*head).borrow().props.shape() };
+        let e = self.stub_cache[stub_slot(shape, name)].get();
+        if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
+            if let Some(v) = self.ic_shape_probe(head, name, e.st) {
+                // Promote into the site (demoting the other ways): the next access hits
+                // way-first.
+                self.ic_insert(cache, e.st);
+                return Some(v);
             }
         }
-        self.ic_get_rederive(o, name, cache, stable_name)
+        self.ic_get_rederive(o, name, cache)
     }
 
     /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
@@ -2921,7 +2902,6 @@ impl Interp {
         o: &Gc,
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
         type ObjCell = std::cell::RefCell<Object>;
@@ -2990,14 +2970,11 @@ impl Interp {
                     };
                     self.ic_insert(cache, st);
                     // Mirror into the stub cache so OTHER shapes rotating through this
-                    // site don't evict this resolution for good — stable site names only
-                    // (see `get_prop_keyed`).
-                    if stable_name {
-                        self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                            name: name.as_ptr() as usize,
-                            st,
-                        });
-                    }
+                    // site don't evict this resolution for good.
+                    self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
+                        name: name.as_ptr() as usize,
+                        st,
+                    });
                     return Some(v);
                 }
                 if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
@@ -3024,12 +3001,10 @@ impl Interp {
                                 mid2_shape: absent_shapes[2],
                             };
                             self.ic_insert(cache, st);
-                            if stable_name {
-                                self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                                    name: name.as_ptr() as usize,
-                                    st,
-                                });
-                            }
+                            self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
+                                name: name.as_ptr() as usize,
+                                st,
+                            });
                             return Some(Value::Undefined);
                         }
                         return None;
@@ -5956,14 +5931,14 @@ impl Interp {
         // walks prototype links by borrowed raw pointer, validates every live shape/descriptor,
         // and clones only the final value. A miss re-derives the same side-effect-free ordinary
         // data-property proof; accessors/exotics still decline before anything is consumed.
-        let initializer = self.try_ic_get(this, initializer_name, initializer_cache, true)?;
+        let initializer = self.try_ic_get(this, initializer_name, initializer_cache)?;
         let Value::Obj(initializer_obj) = &initializer else {
             return None;
         };
         // Reuse the body's own `GetMethod("apply")` feedback too. Its shape guards prove there
         // is no own shadow, validate the live prototype link, and read the inherited slot by
         // index; an override/prototype swap/accessor/exotic still declines before arguments move.
-        let apply = self.try_ic_get(initializer_obj, "apply", apply_cache, true)?;
+        let apply = self.try_ic_get(initializer_obj, "apply", apply_cache)?;
         let Value::Obj(apply_obj) = &apply else {
             return None;
         };

@@ -116,6 +116,7 @@ pub(super) struct Snapshot {
     ops: Vec<Op>,
     sites: Vec<Site>,
     constants: Vec<Option<(u64, u64)>>,
+    closure_reads: Vec<(usize, super::closure_read::Read)>,
 }
 
 impl Source<'_> {
@@ -129,6 +130,16 @@ impl Source<'_> {
         match self {
             Self::Live(c) => Site::read(c, pc),
             Self::Owned(s) => s.sites[pc],
+        }
+    }
+    pub(super) fn closure_read(&self, pc: usize) -> Option<super::closure_read::Read> {
+        match self {
+            Self::Live(c) => super::closure_read::Read::capture(c, pc),
+            Self::Owned(s) => s
+                .closure_reads
+                .iter()
+                .find(|(at, _)| *at == pc)
+                .map(|(_, read)| *read),
         }
     }
     pub(super) fn constant(&self, k: u32) -> Option<(u64, u64)> {
@@ -225,6 +236,9 @@ pub(crate) fn poll_or_start(
         ops: ops.to_vec(),
         sites: (0..ops.len()).map(|pc| live.site(pc)).collect(),
         constants,
+        closure_reads: (0..ops.len())
+            .filter_map(|pc| live.closure_read(pc).map(|r| (pc, r)))
+            .collect(),
     };
     let (tx, rx) = mpsc::channel();
     let entries = probes.as_deref().map(PropProbes::addresses);

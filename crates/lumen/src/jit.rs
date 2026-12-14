@@ -518,6 +518,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::map_set as *const () as usize,
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
+        crate::bytecode::jit_get_elem as *const () as usize,
     ]
 }
 
@@ -687,7 +688,9 @@ pub const H_COLLECTION_LOOKUP: usize = 27;
 pub const H_COLLECTION_MAP_SET: usize = 28;
 pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
-pub const N_HELPERS: usize = 31;
+#[cfg(target_arch = "x86_64")]
+pub const H_GET_ELEM: usize = 31;
+pub const N_HELPERS: usize = 32;
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(

@@ -453,6 +453,9 @@ pub enum Op {
     /// Read a free name (resolved through the scope chain / global). Operands: name index,
     /// per-site [`NameIc`] index into `Chunk::name_caches`.
     LoadName(u32, u32),
+    /// Read in a guarded inline callee's environment. Name index, exact target,
+    /// hidden owner slot and whether to push a call receiver before the value.
+    LoadClosureName(u32, u32, u16, bool),
     StoreName(u32),
     /// [`Op::StoreName`] with a per-site generation-checked name cache.
     StoreNameCached(u32, u32),
@@ -2418,6 +2421,8 @@ pub struct InlineWay {
     pub expected_env: usize,
     /// Whether this is a shared non-global lexical environment.
     pub shared_lexical: bool,
+    /// Resolve this splice's free reads through the exact function object.
+    pub closure_reads: bool,
     /// The callee's OWN inline plan (depth-capped recursion): call sites inside the spliced
     /// body splice too, keyed by the callee-frame ordinal — its first-compile cache numbering,
     /// which the splice reproduces by walking the same AST in the same order.
@@ -4141,6 +4146,9 @@ impl Compiler {
                         self.expr(arg)?;
                         self.emit(Op::BitNot);
                     }
+                    "void" if matches!(&**arg, Expr::Num(_)) => {
+                        self.emit(Op::Undef);
+                    }
                     "void" => {
                         self.expr(arg)?;
                         self.emit(Op::Void);
@@ -4872,6 +4880,14 @@ fn run_vm(
                 );
                 stack.push(v);
             }
+            Op::LoadClosureName(n, _, slot, call) => {
+                let (value, receiver) =
+                    inline_closure::read_name(i, &slots[slot as usize], &chunk.names[n as usize])?;
+                if call {
+                    stack.push(receiver.unwrap_or(Value::Undefined));
+                }
+                stack.push(value);
+            }
             Op::LoadName(n, c) => {
                 let v = chunk.load_name_ic(i, env, n, c)?;
                 stack.push(v);
@@ -5045,17 +5061,7 @@ fn run_vm(
             Op::GetElem => {
                 let key = pop!();
                 let obj = pop!();
-                if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                    if let Some(v) = i.fast_get_elem(o, *n) {
-                        stack.push(v);
-                        continue;
-                    }
-                }
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                let v = i.get_member(&obj, &k)?;
+                let v = get_element(i, &obj, &key)?;
                 stack.push(v);
             }
             Op::SetElem => {
@@ -5100,18 +5106,8 @@ fn run_vm(
             }
             Op::GetElemLocal(s) => {
                 let key = pop!();
-                if let (Value::Obj(o), Value::Num(n)) = (&slots[s as usize], &key) {
-                    if let Some(v) = i.fast_get_elem(o, *n) {
-                        stack.push(v);
-                        continue;
-                    }
-                }
-                let obj = slots[s as usize].clone();
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                let v = i.get_member(&obj, &k)?;
+                let obj = &slots[s as usize];
+                let v = get_element(i, obj, &key)?;
                 stack.push(v);
             }
             Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => {
@@ -5224,25 +5220,9 @@ fn run_vm(
             Op::GetMethodElem => {
                 let key = pop!();
                 let obj = pop!();
-                let m = if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                    match i.fast_get_elem(o, *n) {
-                        Some(v) => v,
-                        None => {
-                            let k = i.to_property_key(&key)?;
-                            i.get_member(&obj, &k)?
-                        }
-                    }
-                } else {
-                    if matches!(obj, Value::Undefined | Value::Null) {
-                        return Err(
-                            i.throw("TypeError", "cannot read property of null or undefined")
-                        );
-                    }
-                    let k = i.to_property_key(&key)?;
-                    i.get_member(&obj, &k)?
-                };
+                let v = get_element(i, &obj, &key)?;
                 stack.push(obj);
-                stack.push(m);
+                stack.push(v);
             }
             Op::Add => bin_num(i, &mut *stack, "+", |a, b| a + b)?,
             Op::Sub => bin_num(i, &mut *stack, "-", |a, b| a - b)?,
@@ -6619,6 +6599,7 @@ impl Chunk {
             Op::JumpIfFalsePeek(_) | Op::JumpIfTruePeek(_) | Op::JumpIfNotNullishPeek(_) => (1, 1),
             Op::Call(argc, _) => (*argc as usize + 1, 1),
             Op::LoadNameForCall(..) => (0, 2),
+            Op::LoadClosureName(_, _, _, call) => (0, 1 + usize::from(*call)),
             Op::CallWithThis(argc, _) => (*argc as usize + 2, 1),
             Op::New(argc, _) => (*argc as usize + 1, 1),
             Op::MakeRegExp(..) => (0, 1),
@@ -6686,6 +6667,7 @@ pub(crate) unsafe extern "C" fn jit_exec(
             | Op::GetPropLocal(..)
             | Op::SetPropLocalDrop(..)
             | Op::GetElemLocal(_)
+            | Op::LoadClosureName(..)
             | Op::SetElemLocal(_)
             | Op::SetElemLocalDrop(_)
             | Op::ToPropKeyLocal(_)
@@ -8139,36 +8121,65 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     }
 }
 
-thread_local! {
-    /// Scratch site cells for COMPUTED string-key property reads (`o[k]` where `k` is a
-    /// string): `get_prop_ic` needs a site, and probes address all `PROP_IC_WAYS` CONSECUTIVE
-    /// cells relative to the one passed (`Interp::ic_way`), so the scratch must be a full
-    /// way-array. Computed sites have no cells of their own — the global stub cache (keyed by
-    /// receiver shape + key data pointer, both stable for the shared LStr instances that flow
-    /// through dispatch tables like astring's `this[node.type]`) carries the real caching;
-    /// these cells just absorb the fills.
-    static ELEM_IC: [std::cell::Cell<IcState>; PROP_IC_WAYS] =
-        const { [const { std::cell::Cell::new(IcState::EMPTY) }; PROP_IC_WAYS] };
+/// Computed keys have no fixed name to associate with a property IC. Borrow string
+/// keys directly, including indices, and leave observable coercions to ToPropertyKey.
+#[inline]
+fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt> {
+    if let (Value::Obj(o), Value::Num(n)) = (obj, key) {
+        if let Some(v) = i.fast_get_elem(o, *n) {
+            return Ok(v);
+        }
+    }
+    if matches!(obj, Value::Undefined | Value::Null) {
+        return Err(i.throw("TypeError", "cannot read property of null or undefined"));
+    }
+    if let Value::Str(name) = key {
+        return i.get_member(obj, name);
+    }
+    let name = i.to_property_key(key)?;
+    i.get_member(obj, &name)
 }
 
-/// Computed string-key read fast path: route through the property-IC machinery instead of the
-/// raw `get_member` chain walk. The way cells are CLEARED first — an `IcState` carries no
-/// name (a real site cell binds one implicitly), so a stale way entry filled for one key
-/// would answer a different key on the same shape. Resolution therefore comes from the
-/// name-keyed STUB cache (hit: shape-validated, no scan) or a rederive; the scratch ways
-/// only absorb the fills. Digit-leading keys keep the element paths.
-#[inline]
-fn get_elem_str_ic(
-    i: &mut crate::interpreter::Interp,
-    obj: &Value,
-    key: &crate::lstr::LStr,
-) -> Result<Value, Abrupt> {
-    ELEM_IC.with(|cells| {
-        for c in cells {
-            c.set(IcState::EMPTY);
+/// Computed reads that missed the numeric element probe. Consume the key and
+/// any stack receiver even on throw, leaving locals owned by the active frame.
+///
+/// # Safety
+/// Same stack contract as [`jit_exec`]. The x64 emitter uses wide locals.
+pub(crate) unsafe extern "C" fn jit_get_elem(
+    ctx: *mut crate::jit::JitCtx,
+    pc: u32,
+    mut sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let ctx = &mut *ctx;
+    jit_opstat(ctx, pc);
+    let i = &mut *ctx.interp;
+    sp = sp.sub(1);
+    let key = sp.read();
+    let result = match (&*ctx.chunk).ops[pc as usize] {
+        Op::GetElemLocal(slot) => {
+            debug_assert!(!ctx.slots_packed);
+            get_element(i, &*ctx.slots.add(slot as usize), &key)
         }
-        i.get_prop_keyed(obj, key, &cells[0])
-    })
+        Op::GetElem => {
+            sp = sp.sub(1);
+            let obj = sp.read();
+            get_element(i, &obj, &key)
+        }
+        _ => unreachable!("jit_get_elem emitted only for element reads"),
+    };
+    match result {
+        Ok(value) => {
+            sp.write(value);
+            crate::jit::SpFlag {
+                sp: sp.add(1),
+                flag: 0,
+            }
+        }
+        Err(error) => {
+            ctx.error = Some(error);
+            crate::jit::SpFlag { sp, flag: 1 }
+        }
+    }
 }
 
 /// Dedicated property-read entry (same contract as [`jit_exec`]): straight into
@@ -8778,6 +8789,14 @@ unsafe fn jit_exec_inner(
             );
             push!(v);
         }
+        Op::LoadClosureName(n, _, slot, call) => {
+            let (value, receiver) =
+                inline_closure::read_name(i, &slots[slot as usize], &chunk.names[n as usize])?;
+            if call {
+                push!(receiver.unwrap_or(Value::Undefined));
+            }
+            push!(value);
+        }
         Op::LoadName(n, c) => {
             let v = chunk.load_name_ic(i, env, n, c)?;
             push!(v);
@@ -8953,24 +8972,7 @@ unsafe fn jit_exec_inner(
         Op::GetElem => {
             let key = pop!();
             let obj = pop!();
-            if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                if let Some(v) = i.fast_get_elem(o, *n) {
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            if let (Value::Obj(_), Value::Str(s)) = (&obj, &key) {
-                if !s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                    let v = get_elem_str_ic(i, &obj, s)?;
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            if matches!(obj, Value::Undefined | Value::Null) {
-                return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-            }
-            let k = i.to_property_key(&key)?;
-            let v = i.get_member(&obj, &k)?;
+            let v = get_element(i, &obj, &key)?;
             push!(v);
         }
         Op::SetElem => {
@@ -9015,18 +9017,8 @@ unsafe fn jit_exec_inner(
         }
         Op::GetElemLocal(s) => {
             let key = pop!();
-            if let (Value::Obj(o), Value::Num(n)) = (&slots[s as usize], &key) {
-                if let Some(v) = i.fast_get_elem(o, *n) {
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            let obj = slots[s as usize].clone();
-            if matches!(obj, Value::Undefined | Value::Null) {
-                return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-            }
-            let k = i.to_property_key(&key)?;
-            let v = i.get_member(&obj, &k)?;
+            let obj = &slots[s as usize];
+            let v = get_element(i, obj, &key)?;
             push!(v);
         }
         Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => {
@@ -9119,30 +9111,9 @@ unsafe fn jit_exec_inner(
         Op::GetMethodElem => {
             let key = pop!();
             let obj = pop!();
-            let m = if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                match i.fast_get_elem(o, *n) {
-                    Some(v) => v,
-                    None => {
-                        let k = i.to_property_key(&key)?;
-                        i.get_member(&obj, &k)?
-                    }
-                }
-            } else if let (Value::Obj(_), Value::Str(s)) = (&obj, &key) {
-                if !s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                    get_elem_str_ic(i, &obj, s)?
-                } else {
-                    let k = i.to_property_key(&key)?;
-                    i.get_member(&obj, &k)?
-                }
-            } else {
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                i.get_member(&obj, &k)?
-            };
+            let v = get_element(i, &obj, &key)?;
             push!(obj);
-            push!(m);
+            push!(v);
         }
         Op::Add => jit_bin_num(i, sp, "+", |a, b| a + b)?,
         Op::Sub => jit_bin_num(i, sp, "-", |a, b| a - b)?,

@@ -1,4 +1,4 @@
-//! Shared-function guards for inlines that resolve names in the caller's lexical environment.
+//! Closure inlining with shared lexical guards or exact-callee free reads.
 use super::{Chunk, InlineTarget, InlineWay, Op};
 use crate::{
     ast::Function,
@@ -9,6 +9,26 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
+
+/// The identity guard retained the callee in a private local. Release its borrow
+/// before lookup, which may execute JS through a global getter or a with object.
+pub(super) fn read_name(
+    interp: &mut Interp,
+    owner: &Value,
+    name: &str,
+) -> Result<(Value, Option<Value>), crate::interpreter::Abrupt> {
+    let Value::Obj(object) = owner else {
+        unreachable!("missing inline owner")
+    };
+    let env = {
+        let object = object.borrow();
+        let Callable::User(user) = &object.call else {
+            unreachable!("not a user closure")
+        };
+        user.env.clone()
+    };
+    interp.get_var_with(name, &env)
+}
 
 pub(super) struct Guard {
     function: Weak<Function>,
@@ -194,6 +214,104 @@ mod tests {
             .and_then(Option::as_ref)
             .expect("optimized caller");
         assert!(chunk.has_inline_closures());
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn assert_read(engine: &Engine, call: bool) {
+        use crate::{bytecode::Op, value::Callable};
+        let drive = engine
+            .interp
+            .global
+            .borrow()
+            .props
+            .get("drive")
+            .unwrap()
+            .value();
+        let object = drive.as_obj().unwrap().borrow();
+        let Callable::User(user) = &object.call else {
+            panic!("user function")
+        };
+        let chunk = user
+            .func
+            .code2
+            .get()
+            .and_then(Option::as_ref)
+            .expect("optimized caller");
+
+        assert!(chunk
+            .jit_ops()
+            .iter()
+            .any(|op| matches!(op, Op::LoadClosureName(_, _, _, c) if *c == call)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn inserted_binding_shadows_the_original_inline_read() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        eval(
+            &mut engine,
+            r#"
+            function drive(fn,o) {return fn(o);}
+            function warm(read,plain,expected) {
+                for(var i=0;i<500;i++) if(drive(read,plain)!==expected) throw 'shadow';
+            }
+            function outer(value) {
+                function inner() {
+                    var read=function(o){return o.f(value);};
+                    var plain={f:function(x){return x;}};
+                    warm(read,plain,10);
+                    eval("var value=24");
+                    warm(read,plain,24);
+                }
+                inner();
+            }
+            outer(10); 'passed'
+        "#,
+        );
+        assert_read(&engine, false);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn inlined_free_reads_follow_the_callee_and_observe_getters() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        eval(
+            &mut engine,
+            r#"
+            function make(captured) {
+                function target(x) { 'use strict'; if(this!==undefined) throw 'receiver'; return x; }
+                return {wrap:function(o){return target(o.read(captured));},
+                        set:function(x){captured=x;}};
+            }
+            var one=make(10), two=make(20), plain={read:function(x){return x;}};
+            function drive(fn,o,captured) {return fn(o);}
+            function warm(){for(var i=0;i<500;i++) if(drive(one.wrap,plain,99)!==10) throw 'warm';}
+            warm(); 'passed'
+        "#,
+        );
+        assert_read(&engine, false);
+        assert_read(&engine, true);
+        for tier in [Tier::Jit, Tier::Bytecode] {
+            engine.set_tier(tier);
+            eval(
+                &mut engine,
+                r#"
+                one.set(10);
+                if(drive(two.wrap,plain,99)!==20) throw 'other closure';
+                var side={get read(){one.set(42n);return plain.read;}};
+                if(drive(one.wrap,side,99)!==42n) throw 'stale binding';
+                var caught=false;
+                try {drive(one.wrap,{get read(){throw 7;}},99);} catch(e){caught=e===7;}
+                one.set(plain);
+                if(!caught || drive(one.wrap,plain,99)!==plain) throw 'unwind';
+                'passed'
+            "#,
+            );
+        }
     }
 
     #[test]
