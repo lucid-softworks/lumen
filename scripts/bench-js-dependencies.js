@@ -4,6 +4,8 @@
 var trials = typeof rounds === "number" ? rounds : 20;
 // Prepend var rebuild=true; to change the model on every scenario.
 var rebuildEachTime = typeof rebuild !== "undefined" && rebuild;
+// Prepend var shortRuns=true; for one to four updates per scenario.
+var updateMask = typeof shortRuns !== "undefined" && shortRuns ? 3 : 15;
 
 // Reprice a workbook with a mix of wholesale and retail lines. Edits
 // change both prices and the mapping from a line to its quantity cell.
@@ -98,7 +100,7 @@ function check(label, run) {
       n = 32 + ((state >> 3) & 63);
       seed = 1 + ((state >> 8) & 7);
     }
-    result += run(n, (state >> 4) & 15, seed);
+    result += run(n, ((state >> 4) & updateMask) + (updateMask === 3 ? 1 : 0), seed);
   }
   console.log(label, result, Date.now() - t);
 }
