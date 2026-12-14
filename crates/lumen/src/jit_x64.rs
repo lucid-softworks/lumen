@@ -927,7 +927,8 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x45, 0x0f, 0xb6, 0x88]);
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
     a.bytes(&[0x41, 0x83, 0xf9, 3]);
-    a.jcc(0x87, miss);
+    let special = a.label();
+    a.jcc(0x87, special);
 
     let guard_object = |a: &mut Asm, cache_shape: u32, receiver: bool| {
         a.mem(&[0x4d, 0x8d], 0x9a, rcv); // r11 = Object
@@ -1014,6 +1015,43 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&entry_size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]); // rax+=r9
     emit_cloned_prop(a, accessor, value, strong, slow);
+    a.jmp(done);
+
+    // IC_ABSENT stores the number of ordinary objects in slot. Recheck
+    // every shape on the live chain, including the terminating null.
+    // An array or wrapper may supply properties outside its shape, even
+    // when this probe also accepts such receivers for positive lookups.
+    a.bind(special);
+    a.bytes(&[0x41, 0x81, 0xf9]);
+    a.bytes(&u32::from(crate::bytecode::IC_ABSENT).to_le_bytes());
+    a.jcc(0x85, miss);
+    a.mem(&[0x45, 0x8b], 0x88, IC_OFF_SLOT as i32); // r9d = levels
+    let last = a.label();
+    for (i, offset) in [
+        IC_OFF_RECV_SHAPE,
+        IC_OFF_MID_SHAPE,
+        IC_OFF_MID2_SHAPE,
+        IC_OFF_HOLDER_SHAPE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        guard_object(a, offset, false);
+        a.bytes(&[0x41, 0x83, 0xf9, i as u8 + 1]);
+        if i < 3 {
+            a.jcc(0x84, last);
+            follow_proto(a);
+        } else {
+            a.jcc(0x85, miss);
+        }
+    }
+    a.bind(last);
+    a.mem(&[0x49, 0x83], 0xbb, proto);
+    a.bytes(&[0]);
+    a.jcc(0x85, miss);
+    a.mov_pair_imm(0, 0); // undefined
+    a.store_pair_r13(0);
+    a.add_sp(16);
     a.jmp(done);
     a.bind(miss);
     a.bytes(&[0x49, 0x81, 0xc0]); // next cache way
