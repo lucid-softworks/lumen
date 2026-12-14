@@ -37,13 +37,27 @@ pub fn units(s: &str) -> Vec<u16> {
     if s.is_ascii() {
         return s.as_bytes().iter().map(|&b| b as u16).collect();
     }
+    wide_units(s)
+}
+
+/// Widen ASCII runs in bulk, decoding scalars at the boundaries. A regex
+/// subject can request u32 slots directly without staging a second vector.
+pub(crate) fn wide_units<T: From<u16> + Copy>(mut s: &str) -> Vec<T> {
     let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        match smuggled(c) {
-            Some(u) => out.push(u),
-            None => {
-                let mut buf = [0u16; 2];
-                out.extend_from_slice(c.encode_utf16(&mut buf));
+    while !s.is_empty() {
+        if s.len() >= 16 && s.as_bytes()[0].is_ascii() && s.as_bytes()[..16].is_ascii() {
+            out.extend(s.as_bytes()[..16].iter().map(|&b| T::from(b as u16)));
+            s = &s[16..];
+            continue;
+        }
+        let c = s.chars().next().unwrap();
+        s = &s[c.len_utf8()..];
+        if let Some(u) = smuggled(c) {
+            out.push(T::from(u));
+        } else {
+            let mut buf = [0u16; 2];
+            for &u in c.encode_utf16(&mut buf).iter() {
+                out.push(T::from(u));
             }
         }
     }
@@ -74,7 +88,9 @@ pub fn from_units(units: &[u16]) -> String {
         let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
         return String::from_utf8(bytes).unwrap();
     }
-    let mut out = String::with_capacity(units.len());
+    // Leave room for occasional multibyte characters without doubling
+    // and copying an almost complete, predominantly ASCII buffer.
+    let mut out = String::with_capacity(units.len() + units.len() / 8);
     append_units(&mut out, units);
     out
 }
@@ -83,7 +99,21 @@ pub fn from_units(units: &[u16]) -> String {
 /// either representation directly, including spans that split a pair.
 pub(crate) fn append_units<T: Copy + Into<u32>>(out: &mut String, units: &[T]) {
     let mut i = 0;
+    let mut next_probe = 0;
     while i < units.len() {
+        // A failed probe covers this whole block. Decode scalars through
+        // its end before trying again, even on densely non-ASCII input.
+        if i >= next_probe && units.len() - i >= 16 {
+            next_probe = i + 16;
+            let chunk: &[T; 16] = units[i..i + 16].try_into().unwrap();
+            let wide = chunk.map(Into::<u32>::into);
+            if wide.iter().fold(0, |bits, &u| bits | u) < 128 {
+                let bytes = wide.map(|u| u as u8);
+                out.push_str(std::str::from_utf8(&bytes).unwrap());
+                i += 16;
+                continue;
+            }
+        }
         let u: u32 = units[i].into();
         if (0xD800..0xDC00).contains(&u)
             && i + 1 < units.len()
@@ -340,6 +370,25 @@ mod tests {
             assert!(!super::needs_join_fixup(&high, right));
         }
         assert!(!super::needs_join_fixup(&low, &low));
+    }
+
+    #[test]
+    fn mixed_unit_blocks_preserve_surrogate_boundaries() {
+        for prefix in 0..=32 {
+            let mut units = vec![b'x' as u16; prefix];
+            units.extend([0xd801, 0x61, 0xde80, 0xd83d, 0xde80, 0x20ac, 0xdbff, 0xdfff]);
+            units.extend([0x7f; 33]);
+            let text = super::from_units(&units);
+            assert_eq!(super::units(&text), units);
+            let wide = super::wide_units::<u32>(&text);
+            assert!(wide
+                .iter()
+                .copied()
+                .eq(units.iter().copied().map(u32::from)));
+            let mut joined = String::new();
+            super::append_units(&mut joined, &wide);
+            assert_eq!(joined, text);
+        }
     }
 
     #[test]

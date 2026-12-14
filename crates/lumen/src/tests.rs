@@ -17712,3 +17712,82 @@ fn jit_completed_activations_keep_escaped_recursive_closures() {
         "501500/15/33/44"
     );
 }
+
+#[test]
+fn regexp_subject_eviction_preserves_live_views_and_modes() {
+    use crate::lstr::LStr;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let input = LStr::from("𝄞a");
+    let units = engine.interp.re_text(false, &input);
+    let points = engine.interp.re_text(true, &input);
+    assert_eq!(units.unit_index(1), 1);
+    assert_eq!(points.unit_index(1), 2);
+    let large = LStr::from("a".repeat(16 * 1024 * 1024 + 1).as_str());
+    let view = engine.interp.re_text(false, &large);
+    assert_eq!(engine.interp.re_texts.len(), 1);
+    assert!(Rc::ptr_eq(&view, &engine.interp.re_text(false, &large)));
+    let rebuilt = engine.interp.re_text(true, &input);
+    assert_eq!(engine.interp.re_texts.len(), 1);
+    assert!(!Rc::ptr_eq(&points, &rebuilt));
+    assert_eq!(points.unit_index(1), rebuilt.unit_index(1));
+}
+
+#[test]
+fn gc_weak_entries_require_independently_reachable_keys() {
+    for tier in [crate::bytecode::Tier::Interp, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let entries = |engine: &Engine| {
+            engine
+                .interp
+                .map_data
+                .values()
+                .filter(|data| data.is_weak())
+                .map(|data| data.len())
+                .sum::<usize>()
+        };
+        let before = entries(&engine);
+        let result = engine
+            .eval(
+                r#"
+            const first = new WeakMap(), second = new WeakMap(), set = new WeakSet();
+            let root = {};
+            function populate(key) {
+                const child = {};
+                first.set(key, child);
+                second.set(child, { key, n: 42 });
+                set.add(child);
+            }
+            populate(root);
+            for (let i = 0; i < 64; ++i) populate({});
+            'ok'
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(_)));
+        engine.interp.gc_collect();
+        assert_eq!(entries(&engine), before + 3);
+        let result = engine
+            .eval(
+                r#"
+            function verify() {
+                const child = first.get(root);
+                const value = second.get(child);
+                return set.has(child) && value.key === root && value.n === 42;
+            }
+            const valid = verify();
+            root = null;
+            valid
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "true"));
+        engine.interp.gc_collect();
+        assert_eq!(entries(&engine), before);
+    }
+}

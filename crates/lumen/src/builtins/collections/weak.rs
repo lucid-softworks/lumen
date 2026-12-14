@@ -1,6 +1,5 @@
 //! Weak collection brand checks and prototype methods.
-//! Weakness is not modeled yet: entries remain strongly stored. Brand and key checks here
-//! enforce the distinct WeakMap/WeakSet APIs without changing that storage limitation.
+//! The cycle collector traces object keys as ephemerons. Symbol keys remain conservative.
 
 use crate::builtins::collection_data::CollectionKind;
 use crate::builtins::{ab, arg, can_be_held_weakly, map_ptr, set_to_string_tag};

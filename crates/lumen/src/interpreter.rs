@@ -199,8 +199,8 @@ impl Drop for FramePool {
 pub(crate) enum StrUnits {
     /// Pure ASCII: unit `i` is byte `i` — index the `str` directly.
     Ascii,
-    /// The materialized code units.
-    Units(Rc<[u16]>),
+    /// Share the original allocation without copying it into a second buffer.
+    Units(Rc<Vec<u16>>),
 }
 
 /// Raw state of the last successful regex match, deferred for the legacy `RegExp.$1` statics.
@@ -1022,6 +1022,8 @@ pub struct Interp {
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
     /// The key owns the subject so long-string pointers remain valid until eviction.
     pub(crate) re_texts: crate::fasthash::FastMap<(RegexpSubject, bool), Rc<crate::regex::ReText>>,
+    /// Sum of source byte lengths, counting each cached Unicode mode separately.
+    re_text_source_bytes: usize,
     /// Shape-validated entry slots for the ten RegExp prototype dependencies checked by
     /// dead-result specializations. Values/accessors remain live-checked on every operation.
     pub(crate) regexp_dependency_cache: std::cell::Cell<RegexpDependencyCache>,
@@ -1649,6 +1651,7 @@ impl Interp {
             regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
             re_texts: Default::default(),
+            re_text_source_bytes: 0,
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
             regexp_last: None,
             regexp_split: Default::default(),
@@ -4432,7 +4435,7 @@ impl Interp {
 
     /// The fully materialized unit vector (for range/search operations): an ASCII entry is
     /// promoted in place, so the copy happens once per string, not per call.
-    pub(crate) fn units_full(&mut self, s: &crate::lstr::LStr) -> Rc<[u16]> {
+    pub(crate) fn units_full(&mut self, s: &crate::lstr::LStr) -> Rc<Vec<u16>> {
         if s.len() < 64 {
             return crate::jstr::units(s).into();
         }
@@ -4444,11 +4447,11 @@ impl Interp {
             if let StrUnits::Units(u) = &self.str_units[k].1 {
                 return u.clone();
             }
-            let u: Rc<[u16]> = crate::jstr::units(s).into();
+            let u: Rc<Vec<u16>> = crate::jstr::units(s).into();
             self.str_units[k].1 = StrUnits::Units(u.clone());
             return u;
         }
-        let u: Rc<[u16]> = crate::jstr::units(s).into();
+        let u: Rc<Vec<u16>> = crate::jstr::units(s).into();
         if self.str_units.len() >= 8 {
             self.str_units.remove(0);
         }
@@ -4516,11 +4519,17 @@ impl Interp {
             return t.clone();
         }
         let t = Rc::new(crate::regex::ReText::new_rc(unicode, s));
-        if self.re_texts.len() >= RE_TEXT_CACHE_CAPACITY {
-            // A bulk reset keeps the hot lookup one hash probe and strictly bounds retained
-            // subject memory. Long-lived streaming workloads rebuild at most once per epoch.
+        // A count alone allows a stream of long suffixes to pin gigabytes.
+        // Budget source bytes as well (decoded buffers are additional). Keep
+        // even an oversized subject by itself for repeated exec at lastIndex.
+        const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+        if self.re_texts.len() >= RE_TEXT_CACHE_CAPACITY
+            || self.re_text_source_bytes.saturating_add(s.len()) > MAX_SOURCE_BYTES
+        {
             self.re_texts.clear();
+            self.re_text_source_bytes = 0;
         }
+        self.re_text_source_bytes += s.len();
         self.re_texts.insert(key, t.clone());
         t
     }
@@ -4678,6 +4687,11 @@ impl Interp {
                 }
             }
         }
+        // A reachable WeakMap keeps a value alive only when the key is
+        // independently reachable. Queue unresolved edges by key so chains
+        // through other maps and scopes converge without repeated heap scans.
+        // Entries stay borrowed until marking ends; no JS runs during GC.
+        let mut pending: crate::fasthash::FastMap<usize, Vec<&Gc>> = Default::default();
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
@@ -4687,8 +4701,32 @@ impl Interp {
                     }
                 };
                 crate::value::gc_edges::visit(&o, &mut mark);
-                if let Some(data) = self.map_data.get(&(Rc::as_ptr(&o) as usize)) {
-                    data.visit_objects(mark);
+                let ptr = Rc::as_ptr(&o) as usize;
+                if !pending.is_empty() {
+                    if let Some(values) = pending.remove(&ptr) {
+                        for value in values {
+                            mark(value);
+                        }
+                    }
+                }
+                if let Some(data) = self.map_data.get(&ptr) {
+                    if data.is_weak() {
+                        for (key, value) in data.iter() {
+                            let Value::Obj(value) = value else { continue };
+                            if let Value::Obj(key) = key {
+                                if !key.borrow().gc_mark.get() {
+                                    pending
+                                        .entry(Rc::as_ptr(key) as usize)
+                                        .or_default()
+                                        .push(value);
+                                    continue;
+                                }
+                            }
+                            mark(value);
+                        }
+                    } else {
+                        data.visit_objects(mark);
+                    }
                 }
                 self.visit_scope_edges(&o, |e| {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
@@ -4736,7 +4774,11 @@ impl Interp {
 
         // `gc_internal` doubles as the O(1) raw-registry slot outside collection. Restore it
         // before the sweep clears any property/side-table edge that could drop an object.
+        drop(pending);
         crate::value::gc_restore_registry_slots();
+        for data in self.map_data.values_mut() {
+            data.sweep_weak_keys();
+        }
 
         // Sweep: clear unmarked (garbage) objects to break their cycles; once `live` drops, their
         // refcounts hit zero and they are freed. Also evict them from pointer-keyed side tables so a
@@ -6210,11 +6252,13 @@ impl Interp {
         caller_ctx: Option<*mut crate::jit::JitCtx>,
         site: Option<(&crate::bytecode::Chunk, u32)>,
     ) -> Option<Result<Value, Abrupt>> {
-        if !self.proxies.is_empty() {
-            return None;
-        }
         let Value::Obj(o) = callee else { return None };
         let key = Rc::as_ptr(o) as usize;
+        // Callable proxies carry a native placeholder, including after revocation.
+        // Reject the wrapper before classifying natives or consuming arguments.
+        if !self.proxies.is_empty() && self.proxies.contains_key(&key) {
+            return None;
+        }
         let epoch = crate::bytecode::CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
         let genv = Rc::as_ptr(&self.global_env) as usize;
         // A live site entry can only have been installed by `construct_ic_fill`, hence it is
@@ -6649,13 +6693,8 @@ impl Interp {
             &RefCell<crate::fasthash::FastMap<usize, std::rc::Weak<RefCell<crate::value::Object>>>>,
         )>,
     ) -> Option<Result<Value, Abrupt>> {
-        // Any exotic engine state (live proxies, multiple realms with possible cross-realm
-        // callees, legacy fn.caller hooks) takes the generic path. Realms: the callee is
-        // same-realm iff its scope chain roots in the active global env — walk a few hops by
-        // raw pointer (no Rc churn; the chain is kept alive by the callee's env handle).
-        if !self.proxies.is_empty() {
-            return None;
-        }
+        // Callable proxies (even revoked ones) have a native placeholder, never
+        // Callable::User. An unrelated proxy cannot change this callee's identity.
         let Value::Obj(o) = callee else { return None };
         let (func, env) = match &o.borrow().call {
             Callable::User(user) => (user.func.clone(), user.env.clone()),

@@ -2834,9 +2834,22 @@ fn make_sparse_array(i: &mut Interp, len: usize) -> Result<Value, Value> {
 }
 
 fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<Value, Value> {
+    match custom_array_species(i, original, len)? {
+        Some(result) => Ok(result),
+        None => make_sparse_array(i, len),
+    }
+}
+
+/// Run every observable species lookup and construction exactly once. None
+/// means ArrayCreate in the current realm, with no user-visible result yet.
+fn custom_array_species(
+    i: &mut Interp,
+    original: &Value,
+    len: usize,
+) -> Result<Option<Value>, Value> {
     // IsArray pierces proxies (a proxy over an array is an array).
     if !json_is_array(i, original)? {
-        return make_sparse_array(i, len);
+        return Ok(None);
     }
     let mut c = ab(i.get_member(original, "constructor"))?;
     // A constructor that is another realm's %Array% counts as the default (its @@species is
@@ -2851,7 +2864,7 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
                 )
             });
             if foreign_array {
-                return make_sparse_array(i, len);
+                return Ok(None);
             }
         }
     }
@@ -2864,18 +2877,18 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
         }
     }
     if matches!(c, Value::Undefined) {
-        return make_sparse_array(i, len);
+        return Ok(None);
     }
     let array_ctor = i.global.borrow().props.get("Array").map(|p| p.value());
     if let (Value::Obj(s), Some(Value::Obj(ac))) = (&c, &array_ctor) {
         if Rc::ptr_eq(s, ac) {
-            return make_sparse_array(i, len);
+            return Ok(None);
         }
     }
     if !is_constructor_value(&c) {
         return Err(i.make_error("TypeError", "Array @@species is not a constructor"));
     }
-    ab(i.construct(c, &[Value::Num(len as f64)]))
+    ab(i.construct(c, &[Value::Num(len as f64)])).map(Some)
 }
 
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
@@ -5035,6 +5048,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             set_throw(i, &ov, "length", Value::Num(0.0))?;
             return Ok(Value::Undefined);
         }
+        if matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize)
+        {
+            if let Some(first) = o.borrow_mut().props.shift_packed(len) {
+                return Ok(first);
+            }
+        }
         let first = ab(i.get_member(&ov, "0"))?;
         for k in 1..len {
             let from = k.to_string();
@@ -5087,7 +5106,21 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let result = array_species_create(i, &this, count)?;
+        let result = match custom_array_species(i, &this, count)? {
+            Some(result) => result,
+            None => {
+                // Argument coercion and species getters may have changed the
+                // source. Validate live slots only after those calls return.
+                let source = o.borrow();
+                if matches!(source.exotic, Exotic::Array) && source.ic_plain.get() {
+                    if let Some(values) = source.props.dense_range(start as usize, count) {
+                        return Ok(i.make_array(values));
+                    }
+                }
+                drop(source);
+                make_sparse_array(i, count)?
+            }
+        };
         let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;

@@ -328,6 +328,62 @@ impl Props {
         self.try_append_element(n, prop).is_ok()
     }
 
+    /// Own data slots need no prototype lookup or getter call. Preserve the
+    /// identity of referenced values but leave the backing store independent.
+    pub(crate) fn dense_range(&self, start: usize, count: usize) -> Option<Vec<Value>> {
+        if self.has_far.get() || !self.elem_mode.get() {
+            return None;
+        }
+        let end = start.checked_add(count)?;
+        if let Some(items) = self.elems.packed_ref() {
+            let items = items.get(start..end)?;
+            if items.iter().any(|p| p.is_hole() || p.accessor()) {
+                return None;
+            }
+            return Some(items.iter().map(Property::value).collect());
+        }
+        // Numeric-first arrays use a dense slot map instead of packed storage.
+        let slots = self.elems.elems.get(start..end)?;
+        slots
+            .iter()
+            .map(|&slot| {
+                let p = &self.entries.get(slot as usize)?.1;
+                (!p.accessor() && !p.is_hole()).then(|| p.value())
+            })
+            .collect()
+    }
+
+    /// Shift only a complete run of own, default data properties. Moving whole
+    /// descriptors is equivalent to setting their values only when their flags
+    /// agree. Check every slot before any write so fallback sees the original
+    /// array (including holes, inherited properties and partial-write errors).
+    pub(crate) fn shift_packed(&mut self, len: usize) -> Option<Value> {
+        if self.has_far.get() || !self.elem_mode.get() || len == 0 {
+            return None;
+        }
+        let length = self.length_property()?;
+        if length.accessor() || !length.writable() {
+            return None;
+        }
+        let items = self.elems.packed_ref()?;
+        if items.len() != len
+            || items.iter().any(|p| {
+                p.is_hole() || p.accessor() || !p.writable() || !p.enumerable() || !p.configurable()
+            })
+        {
+            return None;
+        }
+        self.note_structural();
+        self.elems.packed_slice_mut().unwrap().rotate_left(1);
+        let first = self.elems.pop_packed().unwrap();
+        let slot = self.slot_of("length").unwrap();
+        self.entry_at_mut(slot)
+            .unwrap()
+            .1
+            .set_value(Value::Num((len - 1) as f64));
+        Some(first.into_value())
+    }
+
     /// Dense tail pop: remove element `n` (the array's last) when it is also the last *entry*
     /// (the common stack discipline — elements are appended last) and the last dense slot, and
     /// no "far" canonical key exists. Everything is O(1) pops: no entry shift, no re-index, no
