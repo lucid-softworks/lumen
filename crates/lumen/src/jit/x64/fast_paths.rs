@@ -83,6 +83,37 @@ pub(super) fn math(
     a.bind(miss);
 }
 
+/// Two one-byte UTF-8 strings are also single ASCII code units. Both
+/// operands must have surviving owners. Equal pointers and final releases
+/// stay with the helper so the two decrements are independent.
+pub(super) fn compare_bytes(a: &mut Asm, setcc: u8, resume: usize) {
+    use crate::lstr::{DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x39, 0xd1]);
+    a.jcc(0x84, miss);
+    for base in [0xb9, 0xba] {
+        a.mem(&[0x83], base, LEN_OFF as i32);
+        a.bytes(&[1]);
+        a.jcc(0x85, miss);
+        a.mem(&[0x48, 0x83], base, 0);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    a.bytes(&[0x48, 0xff, 0x09, 0x48, 0xff, 0x0a]); // dec [rcx], dec [rdx]
+    a.mem(&[0x8a], 0x81, DATA_OFF as i32);
+    a.mem(&[0x3a], 0x82, DATA_OFF as i32); // cmp al,[rdx+data]
+    a.bytes(&[0x0f, setcc, 0xc0]);
+    a.commit_comparison();
+    a.jmp(resume);
+    a.bind(miss);
+}
+
 /// Replace a plain writable field. The stack transfers its owner to the
 /// packed entry only after all descriptor, value and lifetime guards pass.
 pub(super) fn store(

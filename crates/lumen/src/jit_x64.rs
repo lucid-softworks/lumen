@@ -266,6 +266,10 @@ impl Asm {
         } else if setcc == 0x95 {
             self.bytes(&[0x0f, 0x9a, 0xc2, 0x08, 0xd0]); // setp dl; or al,dl (NaN !=)
         }
+        self.commit_comparison();
+    }
+
+    fn commit_comparison(&mut self) {
         self.bytes(&[
             0x0f, 0xb6, 0xc0, // movzx eax,al
             0xc1, 0xe0, 0x08, // shl eax,8 (Bool payload)
@@ -2546,6 +2550,19 @@ fn emit_code(
     }
     for (slow, resume, helper, pc) in cold {
         a.bind(slow);
+        // Keep character comparisons off the hot numeric path.
+        if helper == H_EXEC {
+            let condition = match ops[pc as usize] {
+                Op::Lt => Some(0x92),
+                Op::Gt => Some(0x97),
+                Op::Le => Some(0x96),
+                Op::Ge => Some(0x93),
+                _ => None,
+            };
+            if let Some(setcc) = condition {
+                fast_paths::compare_bytes(&mut a, setcc, resume);
+            }
+        }
         a.helper_spflag(helper, pc, unwind);
         a.jmp(resume);
     }
