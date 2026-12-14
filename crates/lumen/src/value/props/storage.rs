@@ -138,6 +138,26 @@ impl DenseStorage {
             .get_mut()
             .map(Box::as_mut)
     }
+    /// Overwriting a live element needs no spare capacity or stable Vec header.
+    /// Detach shared literals before exposing the initialized prefix for writes.
+    pub(super) fn packed_slice_mut(&mut self) -> Option<&mut [Property]> {
+        let dense = self.0.as_mut().map(Rc::make_mut)?;
+        if let Some(packed) = &mut dense.packed {
+            return Some(packed.as_mut_slice());
+        }
+        let inline = &mut dense.inline_packed;
+        if inline.len == 0 {
+            return None;
+        }
+        // As in as_slice, len counts exactly the initialized owners.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(
+                inline.slots.as_mut_ptr().cast::<Property>(),
+                inline.len as usize,
+            )
+        })
+    }
+
     pub(in crate::value) fn packed_mut(&mut self) -> Option<&mut Vec<Property>> {
         let dense = self.0.as_mut().map(Rc::make_mut)?;
         if dense.packed.is_none() && dense.inline_packed.len != 0 {

@@ -8062,7 +8062,6 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     pc: u32,
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
-    let _wide_slots = unsafe { JitWideSlots::enter(ctx) };
     let ctx = &mut *ctx;
     jit_opstat(ctx, pc);
     let i = &mut *ctx.interp;
@@ -8094,18 +8093,19 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
         Op::SetPropThisDrop(n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let this = (*ctx.this_raw).clone();
-            i.set_prop_ic(
-                &this,
-                &chunk.names[n as usize],
-                v,
-                &chunk.caches[c as usize],
-            )
+            let this = &*ctx.this_raw;
+            i.set_prop_ic(this, &chunk.names[n as usize], v, &chunk.caches[c as usize])
         }
         Op::SetPropLocalDrop(s, n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let obj = (*ctx.slots.add(s as usize)).clone();
+            // Only the receiver is needed. Leave packed locals in place,
+            // including across a setter that re-enters JavaScript.
+            let obj = if ctx.slots_packed {
+                crate::value::PackedValue::clone_raw(ctx.slots.cast::<u64>().add(s as usize))
+            } else {
+                (*ctx.slots.add(s as usize)).clone()
+            };
             if matches!(obj, Value::Empty) {
                 return Err(i.throw(
                     "ReferenceError",

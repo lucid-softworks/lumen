@@ -31,3 +31,47 @@ fn chained_lengths_and_conditional_constructor_fields() {
         }
     }
 }
+
+#[test]
+fn conditional_initializer_rechecks_live_values_and_preserves_effect_order() {
+    let source = r#"
+        let log = '';
+        function Pair(config, value) {
+            this.first = value;
+            this.second = value;
+            if (config.extra !== null) this.last = config.extra;
+        }
+        function make(config, value) { return new Pair(config, value); }
+        const config = {extra:null}, value = {};
+        for (let i = 0; i < 500; i++) {
+            const pair = make(config, value);
+            if (pair.first !== value || pair.second !== value || 'last' in pair) throw 'warm';
+        }
+        config.extra = value;
+        if (make(config, value).last !== value) throw 'changed';
+        config.extra = null;
+        if ('last' in make(config, value)) throw 'stale';
+        const proxy = new Proxy(config, {get(o,k){ log += 'p'; return o[k]; }});
+        make(proxy, value);
+        Object.defineProperty(config, 'extra', {get(){ log += 'g'; return value; }});
+        if (make(config, value).last !== value) throw 'accessor';
+        Object.defineProperty(Pair.prototype, 'first', {set(v) {
+            if (v !== value) throw 'owner';
+            log += 's';
+        }});
+        make(config, value);
+        let caught = false;
+        try { make(null, value); } catch (err) { caught = err instanceof TypeError; }
+        if (!caught) throw 'missing exception';
+        log
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "pggsggs", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
