@@ -51,3 +51,45 @@ fn shared_calls_preserve_arguments_receivers_and_unwind_targets() {
         }
     }
 }
+
+#[test]
+fn alternating_stack_bounds_survive_nested_calls_and_throws() {
+    // The same call site sees both a small callee and one whose array
+    // literal needs most of a pooled frame. Recursion leaves different
+    // amounts of the caller's buffer available at the bottom.
+    let elements = vec!["token"; 195].join(",");
+    let source = format!(
+        r#"
+        function small(token) {{ return token; }}
+        function wide(token) {{
+            const a = [{elements}];
+            if (token.fail) throw a[194];
+            return a[0] === a[194] ? a[0] : null;
+        }}
+        function nest(n, fn, token) {{
+            if (!n) return fn(token);
+            const keep = token;
+            const result = nest(n-1, fn, token);
+            if (result !== keep) throw 'clobbered';
+            return result;
+        }}
+        for (let i=0; i<420; i++) {{
+            const token = {{fail:i%17===0}};
+            let result;
+            try {{ result = nest(i%19, token.fail || i%2 ? wide : small, token); }}
+            catch (e) {{ if (e!==token || !token.fail) throw 'unwind'; continue; }}
+            if (token.fail || result!==token) throw 'wrong result';
+        }}
+        'passed'
+        "#
+    );
+    for tier in [Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(&source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
