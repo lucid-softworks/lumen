@@ -205,7 +205,7 @@ pub(crate) fn poll_or_start(
     let Some(queue) = worker() else {
         return Some(super::compile(chunk, layout, ilayout));
     };
-    let Some((max_stack, probes)) = super::prepare(chunk, layout) else {
+    let Some((max_stack, probes)) = super::prepare(chunk, layout, ilayout) else {
         return Some(None);
     };
     let ops = chunk.jit_ops();

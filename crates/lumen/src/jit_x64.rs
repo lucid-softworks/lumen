@@ -9,6 +9,8 @@ pub(crate) mod background;
 use background::Source;
 #[path = "jit/x64/array_loop.rs"]
 pub(super) mod array_loop;
+#[path = "jit/x64/call_sites.rs"]
+mod call_sites;
 #[path = "jit/x64/direct.rs"]
 mod direct;
 #[path = "jit/x64/elements.rs"]
@@ -780,7 +782,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
     Some(result)
 }
 
-type ProbeAddresses = [usize; 7];
+const FIELD_PROBES: usize = 7;
+type ProbeAddresses = [usize; FIELD_PROBES + call_sites::COUNT];
 
 // Each compiled chunk pins the executable probe allocation it calls. The thread-local
 // cache shares code across engines with the same measured layout; replacing the cache never
@@ -789,7 +792,7 @@ pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
     entries: ProbeAddresses,
-    layout_key: ([i32; 11], [u8; 3], [i32; 4]),
+    layout_key: ([i32; 11], [u8; 3], [i32; 4], (usize, bool, usize, usize)),
 }
 
 thread_local! {
@@ -800,7 +803,10 @@ impl PropProbes {
     fn addresses(&self) -> ProbeAddresses {
         self.entries.map(|off| self.mem as usize + off)
     }
-    fn for_layout(layout: &crate::value::JitLayout) -> Option<Rc<Self>> {
+    fn for_layout(
+        layout: &crate::value::JitLayout,
+        ilayout: &crate::interpreter::InterpLayout,
+    ) -> Option<Rc<Self>> {
         let layout_key = (
             prop_probe_offsets(layout)?,
             [
@@ -814,6 +820,12 @@ impl PropProbes {
                 layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,
             ],
+            (
+                layout.gc_data_off,
+                ilayout.valid,
+                ilayout.depth,
+                ilayout.gc_tick,
+            ),
         );
         PROP_PROBES.with(|cache| {
             if let Some(probes) = cache
@@ -824,8 +836,8 @@ impl PropProbes {
                 return Some(probes.clone());
             }
             let mut a = Asm::new();
-            let mut entries = [0; 7];
-            for (key, entry) in entries.iter_mut().enumerate() {
+            let mut entries = [0; FIELD_PROBES + call_sites::COUNT];
+            for (key, entry) in entries[..FIELD_PROBES].iter_mut().enumerate() {
                 *entry = a.code.len();
                 if key >= 4 {
                     let probe = match key {
@@ -847,6 +859,7 @@ impl PropProbes {
                 };
                 emit_prop_probe(&mut a, layout, recv);
             }
+            call_sites::emit_shared(&mut a, layout, ilayout, &mut entries[FIELD_PROBES..])?;
             let code = a.finish(&mut [], &mut entries);
             let mem = unsafe { sys::alloc_exec(code.as_ptr(), code.len()) };
             if mem.is_null() {
@@ -1230,9 +1243,8 @@ fn emit_set_elem_local_number(
 fn emit_call_probe(
     a: &mut Asm,
     layout: &crate::value::JitLayout,
-    pc: usize,
+    site: Option<(usize, usize)>,
     argc: u16,
-    cache: usize,
     slow: usize,
 ) -> bool {
     use crate::bytecode::{CallIc, CALL_IC_EPOCH, CALL_IC_WAYS};
@@ -1247,8 +1259,7 @@ fn emit_call_probe(
     // jit_call_hit reserves the upper pc bits for the way. Dynamic inline frames keep the
     // existing checked entry, matching the ARM backend's eligibility restriction.
     if !layout.valid
-        || pc > u16::MAX as usize
-        || cache == 0
+        || site.is_some_and(|(pc, cache)| pc > u16::MAX as usize || cache == 0)
         || offsets.iter().any(|&offset| offset > i32::MAX as usize)
     {
         return false;
@@ -1261,8 +1272,10 @@ fn emit_call_probe(
     a.bytes(&(callee_slot + 8).to_le_bytes());
     a.bytes(&[0x49, 0x81, 0xc1]); // convert to Rc::as_ptr identity
     a.bytes(&data.to_le_bytes());
-    a.bytes(&[0x49, 0xb8]); // r8=first call-cache way (pinned by the owning Chunk)
-    a.bytes(&(cache as u64).to_le_bytes());
+    if let Some((_, cache)) = site {
+        a.bytes(&[0x49, 0xb8]); // r8=first way. Shared probes receive it in r8.
+        a.bytes(&(cache as u64).to_le_bytes());
+    }
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
     a.bytes(&[0x44, 0x8b, 0x10]); // r10d=live epoch (aligned atomic load on x64)
@@ -1290,8 +1303,13 @@ fn emit_call_probe(
     a.jcc(0x82, probe);
     a.jmp(slow);
     a.bind(hit);
-    a.bytes(&[0x41, 0x89, 0xca, 0x41, 0xc1, 0xe2, 0x10, 0x41, 0x81, 0xca]);
-    a.bytes(&(pc as u32).to_le_bytes());
+    a.bytes(&[0x41, 0x89, 0xca, 0x41, 0xc1, 0xe2, 0x10]);
+    if let Some((pc, _)) = site {
+        a.bytes(&[0x41, 0x81, 0xca]);
+        a.bytes(&(pc as u32).to_le_bytes());
+    } else {
+        a.bytes(&[0x44, 0x0b, 0x14, 0x24]); // or r10d,[rsp] (saved pc)
+    }
     true
 }
 
@@ -1300,7 +1318,7 @@ pub(super) fn compile(
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
 ) -> Option<JitCode> {
-    let (max_stack, probes) = prepare(chunk, layout)?;
+    let (max_stack, probes) = prepare(chunk, layout, ilayout)?;
     let image = emit_code(
         &Source::Live(chunk),
         layout,
@@ -1313,6 +1331,7 @@ pub(super) fn compile(
 fn prepare(
     chunk: &Chunk,
     layout: &crate::value::JitLayout,
+    ilayout: &crate::interpreter::InterpLayout,
 ) -> Option<(usize, Option<Rc<PropProbes>>)> {
     let ops = chunk.jit_ops();
     if ops.is_empty() || ops.len() > u32::MAX as usize || ops.iter().any(|o| matches!(o, Op::Await))
@@ -1331,7 +1350,9 @@ fn prepare(
         .any(|op| {
             matches!(
                 op,
-                Op::GetMethod(..)
+                Op::Call(..)
+                    | Op::CallWithThis(..)
+                    | Op::GetMethod(..)
                     | Op::GetProp(..)
                     | Op::GetPropThis(..)
                     | Op::GetPropLocal(..)
@@ -1341,7 +1362,7 @@ fn prepare(
                     | Op::LoadNameForCall(..)
             )
         })
-        .then(|| PropProbes::for_layout(layout))
+        .then(|| PropProbes::for_layout(layout, ilayout))
         .flatten();
     Some((max_stack, prop_probes))
 }
@@ -1989,59 +2010,30 @@ fn emit_code(
                 a.jmp(unwind);
             }
             Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
-                let slow = a.label();
-                let done = a.label();
-                if emit_call_probe(&mut a, layout, pc, *argc, chunk.site(pc).cache, slow) {
-                    if *argc <= 4 {
-                        numeric_call::dispatch(
-                            &mut a,
-                            *argc,
-                            matches!(op, Op::CallWithThis(..)),
-                            done,
-                        );
-                    }
-                    if *argc == 1 && rc_ok {
-                        fast_paths::sqrt(
-                            &mut a,
-                            rc_strong,
-                            matches!(op, Op::CallWithThis(..)),
-                            done,
-                        );
-                    }
-                    if matches!(op, Op::CallWithThis(..)) {
-                        if *argc == 1
-                            && rc_ok
-                            && ilayout.valid
-                            && i32::try_from(ilayout.depth).is_ok()
-                            && i32::try_from(ilayout.gc_tick).is_ok()
-                        {
-                            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
-                            fast_paths::code_unit(&mut a, stub, done);
-                        }
-                        fast_paths::builtin(
-                            &mut a,
-                            pc,
-                            *argc,
-                            matches!(ops.get(pc + 1), Some(Op::Pop)),
-                            done,
-                            unwind,
-                        );
-                    }
-                    let stub = *direct_stub.get_or_insert_with(|| a.label());
-                    direct::dispatch(
+                let method = matches!(op, Op::CallWithThis(..));
+                let discard = matches!(ops.get(pc + 1), Some(Op::Pop));
+                let cache = chunk.site(pc).cache;
+                if let Some(target) =
+                    call_sites::target(prop_probes, *argc, method, discard, pc, cache)
+                {
+                    call_sites::call(&mut a, target, cache, pc, unwind);
+                } else {
+                    let done = a.label();
+                    call_sites::body(
                         &mut a,
-                        stub,
+                        layout,
+                        ilayout,
+                        Some((pc, cache)),
                         *argc,
-                        matches!(op, Op::CallWithThis(..)),
+                        method,
+                        discard,
+                        &mut direct_stub,
+                        &mut code_unit_stub,
                         done,
                         unwind,
                     );
-                    a.helper_spflag_r10(H_CALL_HIT, unwind);
-                    a.jmp(done);
+                    a.bind(done);
                 }
-                a.bind(slow);
-                a.helper_spflag(H_CALL, pc as u32, unwind);
-                a.bind(done);
             }
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
