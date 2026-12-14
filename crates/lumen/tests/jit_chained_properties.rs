@@ -75,3 +75,50 @@ fn conditional_initializer_rechecks_live_values_and_preserves_effect_order() {
         }
     }
 }
+
+#[test]
+fn property_reads_preserve_owners_and_retry_before_evaluating_arguments() {
+    let source = r#"
+        function fields(o) { return [o.first, o.second, o.third, o.fourth]; }
+        function invoke(o, argument) { return o.method(argument()); }
+        function original(x) { return this.first === x; }
+        const proto = {method: original};
+        const o = Object.create(proto);
+        const symbol = Symbol('key'), child = {};
+        const values = [child, 'abc', symbol, undefined, false, true, null,
+                        -0, NaN, 3.25, 9007199254740993n];
+        o.first = child; o.second = 2; o.third = 'abc'; o.fourth = symbol;
+        function arg() { return child; }
+        for (let i = 0; i < 500; ++i) {
+            if (!invoke(o, arg) || fields(o)[3] !== symbol) throw 'warm';
+        }
+        for (const v of values) {
+            o.first = o.second = o.third = o.fourth = v;
+            const row = fields(o);
+            for (let i = 0; i < 4; ++i) if (!Object.is(row[i], v)) throw 'tag';
+        }
+        let log = '';
+        function next() { log += 'a'; return 42; }
+        proto.method = 1n;
+        try { invoke(o, next); } catch (err) { if (err instanceof TypeError) log += 't'; }
+        Object.defineProperty(proto, 'method', {get() {
+            log += 'g';
+            return function(x) { if (this === o && x === 42) log += 'm'; };
+        }});
+        invoke(o, next);
+        Object.defineProperty(o, 'second', {get() { log += 's'; return child; }});
+        if (fields(o)[1] !== child) throw 'stale';
+        log
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for threshold in [0, 8] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(threshold);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "atgams", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
+}

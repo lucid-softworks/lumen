@@ -1409,6 +1409,7 @@ fn emit_code(
     let mut cold = Vec::new();
     let mut retries = Vec::new();
     let mut direct_stub = None;
+    let mut decode_stub = None;
     let mut element_stub = None;
     let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
@@ -1610,28 +1611,21 @@ fn emit_code(
             }
             Op::LoadLocal(slot) => {
                 let slow = a.label();
-                let done = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
                 predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, slow);
-                a.load_byte_r15(off);
-                a.bytes(&[0x83, 0xf8, 0x01]); // Empty is a TDZ throw
-                a.jcc(0x84, slow);
-                if rc_ok {
-                    a.bytes(&[0x83, 0xf8, 0x05]); // compound BigInt clone stays checked
-                    a.jcc(0x84, slow);
-                    a.bytes(&[0x83, 0xf8, 0x06]);
-                    a.jcc(0x82, copy);
-                    a.load_pair_r15(off);
-                    a.inc_strong_rdx(rc_strong);
-                    a.jmp(done);
-                    a.bind(copy);
-                } else {
-                    a.bytes(&[0x83, 0xf8, 0x04]);
-                    a.jcc(0x87, slow);
-                }
                 a.load_pair_r15(off);
-                a.bind(done);
+                a.bytes(&[0x3c, 1]); // cmp al, Empty
+                a.jcc(0x84, slow);
+                a.bytes(&[0x3c, 5]); // BigInt needs the helper
+                if rc_ok {
+                    a.jcc(0x82, copy);
+                    a.jcc(0x84, slow);
+                    a.inc_strong_rdx(rc_strong);
+                } else {
+                    a.jcc(0x83, slow);
+                }
+                a.bind(copy);
                 a.store_pair_r13(0);
                 a.add_sp(16);
                 let exit = a.label();
@@ -2111,7 +2105,16 @@ fn emit_code(
                 // live ways on a snapshot miss before falling back to Rust.
                 if site.preferred.is_some() || site.own_pair.is_some() {
                     let retry = a.label();
-                    if emit_site_word(&mut a, layout, site, Some(recv), retry) {
+                    // Snapshot probes only accept ordinary objects. Route
+                    // primitive methods through the live prototype probe.
+                    let snapshot_recv = match recv {
+                        PropRecv::StackMethod { .. } => PropRecv::StackMethod {
+                            string_proto: None,
+                            array: false,
+                        },
+                        _ => recv,
+                    };
+                    if emit_site_word(&mut a, layout, site, Some(snapshot_recv), retry) {
                         let numeric = !matches!(op, Op::GetMethod(..))
                             && field_math::emit(
                                 &mut a,
@@ -2125,7 +2128,20 @@ fn emit_code(
                         if !numeric
                             && !predicates::consume_field(&mut a, chunk, layout, &pcs, pc, retry)
                         {
-                            clone_packed(&mut a, rc_strong, retry);
+                            if matches!(op, Op::GetMethod(..)) {
+                                // Callable values are objects. A non-object
+                                // still needs normal argument evaluation.
+                                predicates::unpack_object(&mut a, retry);
+                                a.bytes(&[0x4c, 0x89, 0xd2, 0xb8, 8, 0, 0, 0]);
+                                a.inc_strong_rdx(rc_strong);
+                                a.store_pair_r13(0);
+                                a.add_sp(16);
+                            } else {
+                                let stub = *decode_stub.get_or_insert_with(|| a.label());
+                                a.bytes(&[0xe8]);
+                                a.rel32(stub);
+                                a.jcc(0x82, retry); // carry means no owner was taken
+                            }
                         }
                         retries.push((retry, site.cache, recv, slow, done));
                         cold.push((slow, done, H_GET_PROP, pc as u32));
@@ -2241,6 +2257,16 @@ fn emit_code(
         a.bind(slow);
         a.helper_spflag(helper, pc, unwind);
         a.jmp(resume);
+    }
+    // Share the packed-value decoder across ordinary field reads in this
+    // chunk. This leaf touches no frame state on a miss and returns carry.
+    if let Some(stub) = decode_stub {
+        a.bind(stub);
+        let miss = a.label();
+        clone_packed(&mut a, rc_strong, miss);
+        a.bytes(&[0xf8, 0xc3]); // clc; ret
+        a.bind(miss);
+        a.bytes(&[0xf9, 0xc3]); // stc; ret
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
