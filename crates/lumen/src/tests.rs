@@ -15038,6 +15038,30 @@ fn dbg_slice_to_immutable() {
 }
 
 #[test]
+fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
+    use crate::interpreter::new_scope;
+    use crate::value::with_scope_registry;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let keep = new_scope(None);
+    let expired = new_scope(Some(keep.clone()));
+    drop(expired);
+    // One direct-call maintenance interval should suffice even without object GC.
+    for _ in 0..=crate::interpreter::GC_DIRECT_MAINT_MASK {
+        drop(new_scope(None));
+    }
+    assert!(engine.interp.gc_check().is_ok());
+    with_scope_registry(|registry| {
+        let entries = registry.borrow();
+        assert!(entries.iter().all(|entry| entry.strong_count() > 0));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&keep)));
+    });
+}
+
+#[test]
 fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
     let mut engine = Engine::new();
     engine.interp.gc_collect();

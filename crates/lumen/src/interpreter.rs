@@ -1243,8 +1243,9 @@ pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
-/// Scope-registry entry count that arms a registry prune.
-const SCOPE_GC_TRIGGER: usize = 65_536;
+/// Prune expired weak references in batches small enough for the allocator to
+/// reuse their scope headers. The threshold still grows with the live set.
+const SCOPE_GC_TRIGGER: usize = 2_048;
 
 /// Memory safety valves. lumen has no garbage collector and several built-ins iterate/allocate in
 /// proportion to a user-controlled `length`, so without these a single adversarial test (e.g.
