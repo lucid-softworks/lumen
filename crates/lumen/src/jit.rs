@@ -419,8 +419,8 @@ pub struct JitCtx {
     /// [40] `Rc::as_ptr` of the activation env — what the inline LoadName template compares
     /// against the per-site name cache (see `bytecode::NameIc`).
     pub env_raw: *const u8,
-    /// [48] Points at `this_val` below (set after construction): the inline LoadThis template
-    /// copies the 16-byte Value and bumps its refcount from machine code.
+    /// [48] Active receiver. Normally points at `this_val`; a direct x64 call
+    /// borrows its caller's receiver slot or a constant undefined value.
     pub this_raw: *const Value,
     /// [56] The current realm's global `Object` (through the Rc and RefCell): the LoadName
     /// templates' global-mode path validates the cached shape/slot against it.
@@ -22295,6 +22295,9 @@ pub fn run(
 /// math instead of `Vec` bookkeeping. Frames that need more fall back to the pooled-`Vec` path.
 pub(crate) const FRAME_BUF: usize = 256;
 
+/// Retain up to 256 KiB of lazily allocated frame storage per interpreter on x64.
+pub(crate) const FRAME_POOL_LIMIT: usize = 64;
+
 /// [`run`] for the JIT→JIT fast call: takes ownership of `argc` argument `Value`s at `args`
 /// (moved off the caller's operand stack — the caller must NOT drop them), seeding parameter
 /// slots by move instead of clone and dropping any surplus. Only for chunks with no activation
@@ -22418,6 +22421,8 @@ pub(crate) unsafe fn run_moved_shared(
     let old_code_base = caller.code_base;
     let old_pc_offsets = caller.pc_offsets;
     let old_this = std::mem::replace(&mut caller.this_val, this_val);
+    // A constructor can be entered inside a direct call with a borrowed receiver.
+    let old_this_raw = std::mem::replace(&mut caller.this_raw, &caller.this_val);
     let old_error = caller.error.take();
     let old_ret = std::mem::take(&mut caller.ret);
     let handlers_len = caller.handlers.len();
@@ -22480,7 +22485,7 @@ pub(crate) unsafe fn run_moved_shared(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
@@ -22516,6 +22521,7 @@ pub(crate) unsafe fn run_moved_shared(
     caller.handler_floor = old_handler_floor;
     caller.code_base = old_code_base;
     caller.pc_offsets = old_pc_offsets;
+    caller.this_raw = old_this_raw;
     let callee_this = std::mem::replace(&mut caller.this_val, old_this);
     drop(callee_this);
     caller.error = old_error;
@@ -22720,7 +22726,7 @@ unsafe fn run_moved_inner(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {

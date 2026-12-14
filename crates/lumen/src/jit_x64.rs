@@ -520,22 +520,15 @@ impl Asm {
     }
 }
 
-// The frame register points at the active JitCtx. Direct calls swap this_val
-// in place and restore it on return. Address it directly on each read, avoiding
-// a dependent load through this_raw while preserving primitive receivers.
-const THIS: u8 = {
-    let off = std::mem::offset_of!(super::JitCtx, this_val);
-    assert!(off + 8 <= i8::MAX as usize);
-    off as u8
-};
-
 // Load a receiver without changing any stack value or reference count.
 fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
     match recv {
         PropRecv::This => {
-            a.bytes(&[0x41, 0x80, 0x7c, 0x24, THIS, 8]); // cmp byte [r12+this], Obj
+            // rax=ctx.this_raw; receiver must be Value::Obj; r10=stored Rc pointer.
+            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30]);
+            a.bytes(&[0x80, 0x38, 0x08]);
             a.jcc(0x85, slow);
-            a.bytes(&[0x4d, 0x8b, 0x54, 0x24, THIS + 8]); // r10=stored Rc pointer
+            a.bytes(&[0x4c, 0x8b, 0x50, 0x08]);
         }
         PropRecv::Slot(slot) => {
             let off = i32::from(slot) * 16;
@@ -806,7 +799,7 @@ pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
     entries: ProbeAddresses,
-    layout_key: ([i32; 11], [u8; 3], [i32; 4], Option<[i32; 3]>, (usize, bool, usize, usize)),
+    layout_key: ([i32; 11], [u8; 3], [i32; 6], Option<[i32; 3]>, (usize, bool, usize, usize)),
 }
 
 thread_local! {
@@ -830,6 +823,8 @@ impl PropProbes {
             ],
             [
                 layout.scope_gen.try_into().ok()?,
+                layout.scope_parent.try_into().ok()?,
+                layout.parent_gen.try_into().ok()?,
                 layout.binding_init.try_into().ok()?,
                 layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,
@@ -1841,8 +1836,8 @@ fn emit_code(
                 let slow = a.label();
                 let copy = a.label();
                 let done = a.label();
-                a.bytes(&[0x49, 0x8b, 0x44, 0x24, THIS]); // rax=tag and inline payload
-                a.bytes(&[0x49, 0x8b, 0x54, 0x24, THIS + 8]); // rdx=payload
+                a.bytes(&[0x49, 0x8b, 0x4c, 0x24, 0x30]); // rcx=ctx.this_raw
+                a.bytes(&[0x48, 0x8b, 0x01, 0x48, 0x8b, 0x51, 8]);
                 a.bytes(&[0x3c, 5]);
                 a.jcc(0x84, slow);
                 a.jcc(0x82, copy);

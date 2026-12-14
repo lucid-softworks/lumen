@@ -7612,6 +7612,21 @@ fn string_lastindexof() {
     assert_eq!(run("'abab'.lastIndexOf('ab')"), "2");
 }
 #[test]
+fn lastindexof_bounds_match_starts_in_utf16_units() {
+    assert_eq!(run("'aaaa'.lastIndexOf('aa', 1.9)"), "1");
+    assert_eq!(run("'ababa'.lastIndexOf('aba', NaN)"), "2");
+    assert_eq!(run("'abc'.lastIndexOf('', -Infinity)"), "0");
+    assert_eq!(run("'abc'.lastIndexOf('é', Infinity)"), "-1");
+    assert_eq!(run("'😀😀'.lastIndexOf('😀', 1)"), "0");
+    assert_eq!(run(r"'😀😀'.lastIndexOf('\ude00', 2)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('', 1)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('😀😀')"), "-1");
+    assert_eq!(
+        run("var log=''; 'abc'.lastIndexOf({toString(){log+='s';return 'b'}}, {valueOf(){log+='p';return 1}}) + log"),
+        "1sp"
+    );
+}
+#[test]
 fn arraylike_huge_length() {
     assert_eq!(
         run("Array.prototype.indexOf.call({0:0,length:Infinity},0)"),
@@ -15391,6 +15406,127 @@ fn dbg_slice_to_immutable() {
 }
 
 #[test]
+fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
+    use crate::interpreter::new_scope;
+    use crate::value::with_scope_registry;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let keep = new_scope(None);
+    // Register a full maintenance interval before dropping the batch. A live
+    // scope above it prevents suffix reclamation from hiding holes from gc_check.
+    let expired: Vec<_> = (0..=crate::interpreter::GC_DIRECT_MAINT_MASK)
+        .map(|_| new_scope(None))
+        .collect();
+    let escaped = new_scope(Some(keep.clone()));
+    drop(expired);
+    assert!(engine.interp.gc_check().is_ok());
+    with_scope_registry(|registry| {
+        let entries = registry.borrow();
+        assert!(entries.iter().all(|entry| entry.strong_count() > 0));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&escaped)));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&keep)));
+    });
+}
+
+#[test]
+fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function make(n) {
+            const map = new Map(), set = new Set(), weak = new WeakMap();
+            const key = { n, map };
+            set.add(key).add(set);
+            map.set('gone', set);
+            map.delete('gone');
+            map.set(key, set);
+            map.set('weak', weak);
+            weak.set(key, { map, n });
+            return map;
+        }
+        let retained = make(42);
+        for (let i = 0; i < 10; ++i) make(i);
+        'ok'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.map_data.len(), initial + 33);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 3);
+    let result = engine
+        .eval(
+            r#"
+        function read(map) {
+            const key = map.keys().next().value;
+            const set = map.get(key), val = map.get('weak').get(key);
+            return [key.n, key.map === map, set.has(key), set.has(set), val.map === map, val.n].join();
+        }
+        let answer = read(retained);
+        retained = null;
+        answer
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42,true,true,true,true,42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
+fn gc_retains_collection_graphs_owned_only_by_live_iterators() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function build() {
+            const map = new Map(), weak = new WeakSet();
+            const key = { map, weak };
+            weak.add(key);
+            map.set(key, key);
+            return map.entries();
+        }
+        let cursor = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 2);
+    let result = engine
+        .eval(
+            r#"
+        function consume(entry) {
+            const [key, value] = entry;
+            return key === value && key.weak.has(key) && key.map.get(key) === key;
+        }
+        const valid = consume(cursor.next().value);
+        cursor = null;
+        valid
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
 fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
     let mut engine = Engine::new();
     let counts = |e: &Engine| {
@@ -17277,6 +17413,49 @@ fn jit_function_call_intrinsic_preserves_target_and_receiver_guards() {
         ),
         "true:700:true:4200:true:7:91:111:17:1"
     );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn jit_reuses_deep_frames_and_bounds_the_pool_after_unwind() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut engine = Engine::new();
+            engine.set_tier(crate::bytecode::Tier::Jit);
+            engine.set_tier_threshold(0);
+            engine
+                .eval(
+                    r#"
+                    function dive(n, value, fail) {
+                        if (n === 0) {
+                            if (fail) throw value;
+                            return value;
+                        }
+                        const saved = value;
+                        const out = dive(n - 1, value, fail);
+                        if (out !== saved) throw 'lost owner';
+                        return out;
+                    }
+                    function check(n, fail) {
+                        const value = {};
+                        try { return dive(n, value, fail) === value && !fail; }
+                        catch (e) { return fail && e === value; }
+                    }
+                    "#,
+                    false,
+                )
+                .unwrap();
+            for source in ["check(96, false)", "check(300, true)", "check(96, true)"] {
+                let result = engine.eval(source, false).unwrap();
+                assert!(matches!(result, Completion::Value(v) if v == "true"));
+                let retained = engine.interp.frame_pool.len();
+                assert_eq!(retained, crate::jit::FRAME_POOL_LIMIT);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

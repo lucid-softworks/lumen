@@ -8780,28 +8780,31 @@ fn install_string(it: &mut Interp) {
         let s = this_string(i, &this)?;
         let needle = ab(i.to_string(&arg(args, 0)))?;
         // Optional `position`: search for the last occurrence starting at or before it.
-        let chars = i.units_full(&s);
-        let nchars = i.units_full(&needle);
-        let limit = match arg(args, 1) {
-            Value::Undefined => chars.len(),
-            v => {
-                let p = ab(i.to_number(&v))?;
-                if p.is_nan() {
-                    chars.len()
+        let position = ab(i.to_number(&arg(args, 1)))?;
+        // Unlike indexOf, NaN (including an omitted position) means +Infinity.
+        let limit = if position.is_nan() {
+            usize::MAX
+        } else {
+            position as usize
+        };
+        // Position bounds the start of the match, so include the whole needle
+        // in the searchable prefix. ASCII byte offsets are UTF-16 offsets.
+        let found = match i.units_of(&s) {
+            crate::interpreter::StrUnits::Ascii => {
+                let end = limit.saturating_add(needle.len()).min(s.len());
+                s[..end].rfind(&*needle)
+            }
+            crate::interpreter::StrUnits::Units(chars) => {
+                let units = i.units_full(&needle);
+                if units.is_empty() {
+                    Some(limit.min(chars.len()))
                 } else {
-                    (p.max(0.0) as usize).min(chars.len())
+                    let end = limit.saturating_add(units.len()).min(chars.len());
+                    chars[..end].windows(units.len()).rposition(|w| w == &*units)
                 }
             }
         };
-        let mut found = -1.0;
-        let mut start = 0;
-        while start + nchars.len() <= chars.len() && start <= limit {
-            if chars[start..start + nchars.len()] == nchars[..] {
-                found = start as f64;
-            }
-            start += 1;
-        }
-        Ok(Value::Num(found))
+        Ok(Value::Num(found.map_or(-1.0, |n| n as f64)))
     });
     it.def_method(&sp, "toLocaleLowerCase", 0, |i, this, args| {
         let s = this_string(i, &this)?;

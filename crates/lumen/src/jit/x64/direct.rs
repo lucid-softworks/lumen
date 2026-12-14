@@ -9,7 +9,7 @@ use crate::{
     value::Value,
 };
 use std::{
-    mem::{offset_of, replace, take},
+    mem::{offset_of, replace},
     ptr,
 };
 
@@ -19,11 +19,9 @@ struct Saved {
     env: *const u8,
     parent: *const u8,
     chunk: *const Chunk,
-    this: Value,
+    this: *const Value,
     count: usize,
     floor: usize,
-    code: *const u8,
-    offsets: *const u32,
 }
 
 // The low bit of a nonzero result distinguishes an escaping exception.
@@ -73,74 +71,16 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         caller.inline = caller_frame;
     }
     #[cfg(target_os = "linux")]
-    if ic.env == std::rc::Rc::as_ptr(&i.global_env) {
-        if method {
-            if let Some(Some(trace)) = (*ic.chunk_raw).numeric_trace.get() {
-                if let Some(value) =
-                    trace.run(i, &*callee.sub(1), std::slice::from_raw_parts(args, argc))
-                {
-                    i.gc_tick = tick;
-                    for k in 0..argc {
-                        ptr::drop_in_place(args.add(k));
-                    }
-                    ptr::drop_in_place(callee);
-                    ptr::drop_in_place(callee.sub(1));
-                    callee.sub(1).write(value);
-                    return callee.sub(1).add(1) as usize;
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if ic.direct & crate::bytecode::CALL_IC_GRAPH_PROBE != 0 {
-        if let Some(code) = (*ic.chunk_raw)
-            .graph_code
-            .get()
-            .filter(|code| code.local_only || ic.env == std::rc::Rc::as_ptr(&i.global_env))
-        {
-            let receiver = if method {
-                &*callee.sub(1)
-            } else {
-                &Value::Undefined
-            };
-            if let Some(value) = code.run_call(i, receiver, std::slice::from_raw_parts(args, argc))
-            {
-                for k in 0..argc {
-                    ptr::drop_in_place(args.add(k));
-                }
-                i.gc_tick = tick;
-                let result = callee.sub(usize::from(method));
-                ptr::drop_in_place(callee);
-                if method {
-                    ptr::drop_in_place(result);
-                }
-                result.write(value);
-                return result.add(1) as usize;
-            }
-        }
-    }
-    // Rest parameters are excluded by jit_direct_flags. As in run_moved,
-    // extra arguments are evaluated but never occupy local slots.
-    let seed = argc.min(ic.n_params as usize);
-    #[cfg(target_os = "linux")]
-    if method
-        && ic.direct & crate::bytecode::CALL_IC_ARRAY_LOOP != 0
-        && super::array_loop::nested::direct(
-            i,
-            ic,
-            &*callee.sub(1),
-            std::slice::from_raw_parts_mut(args, seed),
-        )
+    if ic.direct & (crate::bytecode::CALL_IC_GRAPH_PROBE | crate::bytecode::CALL_IC_ARRAY_LOOP) != 0
+        || (method && ic.uses_this)
     {
-        i.gc_tick = tick;
-        for k in 0..argc {
-            ptr::drop_in_place(args.add(k));
+        // Entries filled before inline recompilation (bit 2 clear) may
+        // acquire a graph without changing the call cache epoch.
+        if let Some(result) = specialized(i, ic, callee, args, argc, method, tick) {
+            return result;
         }
-        ptr::drop_in_place(callee);
-        ptr::drop_in_place(callee.sub(1));
-        callee.sub(1).write(Value::Undefined);
-        return callee as usize;
     }
+    let seed = argc.min(ic.n_params as usize);
     if borrowed {
         enter::<METHOD, true>(raw, ic, args, argc, seed, count, tick)
     } else {
@@ -189,12 +129,18 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     for k in seed..count {
         slots.add(k).cast::<u8>().write(0);
     }
-    // Move the receiver as one Value. Joining the two sources before the
-    // swap can split the payload into overlapping, unaligned stack spills.
-    let caller_this = if method {
-        replace(&mut ctx.this_val, callee.sub(1).read())
+    // A method's receiver stays rooted below the callee and arguments.
+    // No nested frame can overwrite it before finish consumes that owner.
+    let receiver = if method {
+        callee.sub(1)
     } else {
-        take(&mut ctx.this_val)
+        ptr::null_mut()
+    };
+    const UNDEFINED: &Value = &Value::Undefined;
+    let this = if method {
+        receiver.cast_const()
+    } else {
+        UNDEFINED
     };
     let s = Saved {
         base: replace(&mut ctx.stack_base, slots.add(count)),
@@ -202,20 +148,22 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
         env: replace(&mut ctx.env_raw, ic.env.cast()),
         parent: replace(&mut ctx.env_parent_raw, ptr::null()),
         chunk: replace(&mut ctx.chunk, ic.chunk_raw),
-        this: caller_this,
+        this: replace(&mut ctx.this_raw, this),
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
-        code: replace(&mut ctx.code_base, ic.code_mem),
-        offsets: replace(&mut ctx.pc_offsets, ic.pc_offs_ptr),
     };
     let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
+    (*raw).this_raw = s.this;
+    // Release the receiver before a pending tail call can re-enter JS.
+    if method {
+        drop_frame_slots(receiver, 1, &*(*raw).interp);
+    }
     let ctx = &mut *raw;
     let i = &mut *ctx.interp;
     let threw = if borrowed && ok == 1 && ctx.final_sp == ctx.stack_base && i.pending_tail.is_none()
     {
         // Common return: no operand cleanup, buffer recycling or trampoline.
-        // Release the receiver when restoring the caller's this_val below.
         drop_frame_slots(slots, count, i);
         i.fn_frames.pop();
         i.depth -= 1;
@@ -233,21 +181,75 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     ctx.env_raw = s.env;
     ctx.env_parent_raw = s.parent;
     ctx.chunk = s.chunk;
-    // The caller and callee often own the same receiver. Use the
-    // non-final release path for both this and the callee object.
-    drop_frame_slots(&mut ctx.this_val, 1, &*ctx.interp);
-    ptr::addr_of_mut!(ctx.this_val).write(s.this);
     ctx.n_slots = s.count;
     ctx.handler_floor = s.floor;
-    ctx.code_base = s.code;
-    ctx.pc_offsets = s.offsets;
     drop_frame_slots(callee, 1, &*ctx.interp);
     let result = callee.sub(usize::from(method));
     if threw {
         return result as usize | 1;
     }
-    result.write(take(&mut ctx.ret));
+    // Move the return value straight into the vacated caller slot. The
+    // operand stack is disjoint from JitCtx and neither operation can unwind.
+    let ret = &raw mut ctx.ret;
+    ptr::copy_nonoverlapping(ret, result, 1);
+    ret.write(Value::Undefined);
     result.add(1) as usize
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+unsafe fn specialized(
+    i: &mut crate::interpreter::Interp,
+    ic: &CallIc,
+    callee: *mut Value,
+    args: *mut Value,
+    argc: usize,
+    method: bool,
+    tick: u32,
+) -> Option<usize> {
+    let global = ic.env == std::rc::Rc::as_ptr(&i.global_env);
+    let chunk = &*ic.chunk_raw;
+    let result = callee.sub(usize::from(method));
+    let receiver = if method { &*result } else { &Value::Undefined };
+    let inputs = std::slice::from_raw_parts(args, argc);
+    let mut value = None;
+    if global && method {
+        if let Some(Some(trace)) = chunk.numeric_trace.get() {
+            value = trace.run(i, receiver, inputs);
+        }
+    }
+    if value.is_none() && ic.direct & crate::bytecode::CALL_IC_GRAPH_PROBE != 0 {
+        if let Some(code) = chunk
+            .graph_code
+            .get()
+            .filter(|code| code.local_only || global)
+        {
+            value = code.run_call(i, receiver, inputs);
+        }
+    }
+    if value.is_none()
+        && method
+        && ic.direct & crate::bytecode::CALL_IC_ARRAY_LOOP != 0
+        && super::array_loop::nested::direct(
+            i,
+            ic,
+            receiver,
+            std::slice::from_raw_parts_mut(args, argc.min(ic.n_params as usize)),
+        )
+    {
+        value = Some(Value::Undefined);
+    }
+    let value = value?;
+    i.gc_tick = tick;
+    for k in 0..argc {
+        ptr::drop_in_place(args.add(k));
+    }
+    ptr::drop_in_place(callee);
+    if method {
+        ptr::drop_in_place(result);
+    }
+    result.write(value);
+    Some(result.add(1) as usize)
 }
 
 pub(super) fn dispatch(a: &mut Asm, stub: usize, argc: u16) {

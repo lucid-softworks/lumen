@@ -108,7 +108,11 @@ mod tests {
                 function get(n) { 'use strict'; if (this !== undefined) throw 'this'; return n; }
                 return function() {
                     eval('var y = 2');
-                    var read = function(){return get(x)};
+                    // Keep get beyond the immediate parent probe even after x is shadowed.
+                    var read = (function() {
+                        eval('var inner = 0');
+                        return function(){return get(x)};
+                    })();
                     for(let i=0;i<500;++i) if(read()!==1) throw 'outer';
                     eval('var x = 3');
                     return read;

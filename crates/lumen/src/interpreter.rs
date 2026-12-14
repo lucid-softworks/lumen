@@ -1349,8 +1349,9 @@ pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
-/// Scope-registry entry count that arms a registry prune.
-const SCOPE_GC_TRIGGER: usize = 65_536;
+/// Prune expired weak references in batches small enough for the allocator to
+/// reuse their scope headers. The threshold still grows with the live set.
+const SCOPE_GC_TRIGGER: usize = 2_048;
 
 /// Memory safety valves. lumen has no garbage collector and several built-ins iterate/allocate in
 /// proportion to a user-controlled `length`, so without these a single adversarial test (e.g.
@@ -4607,6 +4608,16 @@ impl Interp {
             }
         }
 
+        // Collection entries belong to the collection, even though their
+        // backing storage lives outside the object. Counting these owners as
+        // external roots would keep a cycle through a Map or Set alive forever.
+        for data in self.map_data.values() {
+            data.visit_objects(|object| {
+                let b = object.borrow();
+                b.gc_internal.set(b.gc_internal.get() + 1);
+            });
+        }
+
         // A pin is bookkeeping, not a real holder: count it like an internal reference so a
         // pinned-but-unreachable object is still collectable (the sweep evicts its entries).
         for o in self.gc_pins.values() {
@@ -4670,11 +4681,15 @@ impl Interp {
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
-                crate::value::gc_edges::visit(&o, |p| {
+                let mut mark = |p: &Gc| {
                     if !p.borrow().gc_mark.replace(true) {
                         stack.push(p.clone());
                     }
-                });
+                };
+                crate::value::gc_edges::visit(&o, &mut mark);
+                if let Some(data) = self.map_data.get(&(Rc::as_ptr(&o) as usize)) {
+                    data.visit_objects(mark);
+                }
                 self.visit_scope_edges(&o, |e| {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                         if !s_mark[k] {
@@ -6592,9 +6607,14 @@ impl Interp {
             max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
             chunk_raw: Rc::as_ptr(chunk),
             code_mem: code.mem_ptr(),
+            #[cfg(not(target_arch = "x86_64"))]
             pc_offs_ptr: code.pc_offsets_ptr(),
             native: 0,
             intrinsic: 0,
+            #[cfg(target_arch = "x86_64")]
+            binding_gen: 0,
+            #[cfg(target_arch = "x86_64")]
+            binding: std::ptr::null(),
         };
         self.construct_ics.insert(
             key,
@@ -6712,7 +6732,7 @@ impl Interp {
                 }
                 let (n_params, n_slots) = chunk.jit_frame();
                 if n_params <= u16::MAX as usize && n_slots <= u16::MAX as usize {
-                    cs.fill(crate::bytecode::CallIc {
+                    let entry = crate::bytecode::CallIc {
                         callee: key,
                         env: Rc::as_ptr(&env),
                         chunk: chunk as *const Rc<crate::bytecode::Chunk>,
@@ -6736,10 +6756,22 @@ impl Interp {
                         max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
                         chunk_raw: Rc::as_ptr(chunk),
                         code_mem: code.mem_ptr(),
+                        #[cfg(not(target_arch = "x86_64"))]
                         pc_offs_ptr: code.pc_offsets_ptr(),
                         native: 0,
                         intrinsic: 0,
-                    });
+                        #[cfg(target_arch = "x86_64")]
+                        binding_gen: 0,
+                        #[cfg(target_arch = "x86_64")]
+                        binding: std::ptr::null(),
+                    };
+                    #[cfg(target_arch = "x86_64")]
+                    let entry = {
+                        let mut entry = entry;
+                        entry.bind_reader(chunk, &env);
+                        entry
+                    };
+                    cs.fill(entry);
                 }
             }
         }

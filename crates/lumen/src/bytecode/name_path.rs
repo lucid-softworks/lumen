@@ -30,7 +30,7 @@ struct ExactPath {
     prefix: [Option<Rc<BindingLayout>>; 2],
     // Pin only the allocation whose identity we compare. While that scope
     // is live its parent links keep every other guard alive.
-    _first: Weak<RefCell<Scope>>,
+    first: Weak<RefCell<Scope>>,
     guards: Box<[ExactGuard]>,
     binding: *const Binding,
 }
@@ -321,7 +321,7 @@ impl NamePath {
                         return Some((
                             Self(PathKind::Exact(ExactPath {
                                 prefix,
-                                _first: first,
+                                first,
                                 guards,
                                 binding,
                             })),
@@ -426,6 +426,23 @@ impl Chunk {
         cache: u32,
     ) -> Option<Value> {
         let (path, value) = NamePath::build(interp, env, &self.names[name as usize])?;
+        // The child owns its parent through an immutable link. Pin its identity
+        // independently of NamePath so a seeded NameIc retains the same proof.
+        #[cfg(target_arch = "x86_64")]
+        if let PathKind::Exact(exact) = &path.0 {
+            // A layout prefix means the first exact guard is an ancestor,
+            // not the current activation required by this native probe.
+            if let ([None, None], [child, parent]) = (&exact.prefix, &*exact.guards) {
+                let index = cache as usize;
+                self.name_pins.borrow_mut()[index] = Some(exact.first.clone());
+                self.name_caches[index].set(super::NameIc {
+                    env: child.scope as usize | super::NameIc::EXACT_PARENT,
+                    binding: exact.binding as usize as u64,
+                    gen: parent.generation,
+                    act_gen: child.generation,
+                });
+            }
+        }
         *self.name_paths[cache as usize].borrow_mut() = Some(CachedPath::Outer(path));
         self.record_name_number(cache as usize, &value);
         Some(value)

@@ -216,6 +216,8 @@ pub struct NameIc {
     /// are ≥8-aligned): bit 0 = global-object mode; bit 1 = depth-1 mode, where the pointer
     /// is the current env's PARENT — the current env is this chunk's activation, whose fresh
     /// per-call pointer could never hit an exact compare (see `Chunk::name_ic_fill`).
+    /// On x64 bit 2 identifies an exact child and its immutable parent. Only
+    /// the native load probe consumes this tag. Other paths miss or use NamePath.
     pub env: usize,
     /// Scope mode: the resolved `&Binding` within that scope's map. Global mode: shape<<32|slot.
     /// `u64` (not `usize`) so the packing is well-defined on 32-bit targets (wasm).
@@ -229,6 +231,9 @@ pub struct NameIc {
 }
 
 impl NameIc {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const EXACT_PARENT: usize = 4;
+
     pub const EMPTY: NameIc = NameIc {
         env: 0,
         binding: 0,
@@ -322,7 +327,12 @@ pub struct CallIc {
     /// The callee machine code's entry address (`JitCode::mem`).
     pub code_mem: *const u8,
     /// The callee's pc→code-offset table data pointer (`JitCode::pc_offsets.as_ptr()`).
+    #[cfg(not(target_arch = "x86_64"))]
     pub pc_offs_ptr: *const u32,
+    // x64 resolves catch targets from the chunk on unwind, leaving this
+    // pointer slot available for a generation-guarded closure binding.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding: *const crate::interpreter::Binding,
     /// Native-callee entry: the builtin's fn pointer (0 = a user-function entry). A hit
     /// invokes it straight from the IC — no receiver borrow, no `Callable` dispatch, no
     /// re-probe. Identity/epoch/realm guards are exactly the user-entry ones; the callee
@@ -332,6 +342,8 @@ pub struct CallIc {
     /// Intrinsic id for a native entry the call template can inline entirely (0 = none;
     /// see `INTRINSIC_ASCII_CODE_UNIT`). Filled from the fn pointer at record time.
     pub intrinsic: u8,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding_gen: u32,
 }
 
 /// [`CallIc::direct`] bit 4: the callee needs an activation environment (captured locals or
@@ -341,10 +353,7 @@ pub struct CallIc {
 pub const CALL_IC_NEEDS_ENV: u8 = 16;
 
 /// The x64 callee has an additional entry that accepts numeric arguments in place.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "macos", target_os = "linux", target_os = "windows")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -368,7 +377,35 @@ pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
 
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
+
 impl CallIc {
+    /// Unlike the callee chunk's name site, each call-cache way identifies
+    /// one closure. Two closures sharing code can keep distinct live bindings.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn bind_reader(&mut self, chunk: &Chunk, env: &Env) {
+        self.binding = std::ptr::null();
+        if self.direct & CALL_IC_NUMERIC == 0 {
+            return;
+        }
+        let [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] = chunk.ops.as_slice() else {
+            return;
+        };
+        let Ok(scope) = env.try_borrow() else {
+            return;
+        };
+        if scope.with_obj.is_some() {
+            return;
+        }
+        if let Some(b) = scope.vars.get(&chunk.names[*n as usize]) {
+            if b.initialized && b.import_ref.is_none() {
+                self.binding = b;
+                self.binding_gen = scope.vars.generation();
+            }
+        }
+    }
+
     pub const EMPTY: CallIc = CallIc {
         callee: 0,
         env: std::ptr::null(),
@@ -385,9 +422,14 @@ impl CallIc {
         max_stack: 0,
         chunk_raw: std::ptr::null(),
         code_mem: std::ptr::null(),
+        #[cfg(not(target_arch = "x86_64"))]
         pc_offs_ptr: std::ptr::null(),
         native: 0,
         intrinsic: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding_gen: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding: std::ptr::null(),
     };
 }
 
@@ -7775,7 +7817,7 @@ pub(crate) unsafe fn finish_frame(
     if pooled {
         // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
         let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
-        if i.frame_pool.len() < 64 {
+        if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
             i.frame_pool.0.push(buf);
         } else {
             drop(Box::from_raw(std::slice::from_raw_parts_mut(
@@ -7784,12 +7826,14 @@ pub(crate) unsafe fn finish_frame(
             )));
         }
     }
-    // The callee's `this` binding lives in the shared ctx — drop it before the asm restores
-    // the caller's value over it (a plain overwrite would leak a refcounted `this` per call).
-    ctx.this_val = Value::Undefined;
+    // x64 direct calls borrow the receiver from the caller's operand stack.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ctx.this_val = Value::Undefined;
+    }
     // FnFrame pop (the asm pushed it; a materialized `extra` drops here).
-    if let Some(f) = i.fn_frames.pop() {
-        drop(f.extra);
+    if let Some(extra) = i.fn_frames.pop().and_then(|frame| frame.extra) {
+        drop(extra);
     }
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
@@ -8527,8 +8571,13 @@ unsafe fn jit_call_inner(
                                 max_stack: 0,
                                 chunk_raw: std::ptr::null(),
                                 code_mem: std::ptr::null(),
+                                #[cfg(not(target_arch = "x86_64"))]
                                 pc_offs_ptr: std::ptr::null(),
                                 native: nf as usize,
+                                #[cfg(target_arch = "x86_64")]
+                                binding_gen: 0,
+                                #[cfg(target_arch = "x86_64")]
+                                binding: std::ptr::null(),
                                 intrinsic: match nf as *const () as usize {
                                     p if p
                                         == crate::builtins::nf_char_code_at as *const ()
@@ -9003,7 +9052,7 @@ unsafe fn jit_exec_inner(
             let v = pop!();
             chunk.store_name_ic(i, env, n, c, v)?;
         }
-        Op::LoadThis => push!(ctx.this_val.clone()),
+        Op::LoadThis => push!((*ctx.this_raw).clone()),
         Op::LoadCallee => push!(Value::Obj(i.fn_frames.last().unwrap().callee())),
         Op::LoadLexicalThis => push!(i.lexical_this(env)?),
         Op::GetProp(n, c) => {
@@ -9807,6 +9856,18 @@ pub(crate) unsafe extern "C" fn jit_unwind(
                 unreachable!()
             };
             target.write(exc);
+            // Only a caught exception needs the code and landing-pad table.
+            // x64 direct calls already install the owning chunk in the context.
+            #[cfg(target_arch = "x86_64")]
+            let addr = {
+                let code = (*ctx.chunk)
+                    .jit
+                    .get()
+                    .and_then(Option::as_ref)
+                    .expect("active JIT code");
+                code.mem_ptr() as usize + *code.pc_offsets_ptr().add(catch_pc as usize) as usize
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             let addr = ctx.code_base as usize + *ctx.pc_offsets.add(catch_pc as usize) as usize;
             crate::jit::SpFlag {
                 sp: addr as *mut Value,

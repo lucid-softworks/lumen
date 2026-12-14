@@ -7,10 +7,11 @@ use std::rc::Rc;
 impl Props {
     /// Whether adding `key` should create the string-key hash index. Dense array elements already
     /// have O(1) lookup through `elems`, so counting them toward the generic-map threshold creates
-    /// a redundant hash table for every modest-sized array. Only named properties count toward
-    /// the threshold on arrays; once an index exists we continue maintaining all of its entries.
+    /// a redundant hash table for every modest-sized array. Sparse elements, however, may
+    /// have no dense storage at all, so lookup cannot lazily install an index there. Count
+    /// all entries once a map-only index has appeared to avoid quadratic sparse inserts.
     pub(super) fn should_build_index(&self, key: &str) -> bool {
-        if !self.elem_mode.get() {
+        if !self.elem_mode.get() || self.has_far.get() {
             return self.entries.len() + 1 > INDEX_THRESHOLD;
         }
         if canonical_index(key).is_some() {
@@ -268,6 +269,52 @@ impl Props {
             }
         }
         true
+    }
+}
+
+#[test]
+fn sparse_arrays_index_map_only_keys_without_allocating_dense_slots() {
+    let mut props = Props::new();
+    props.mark_array();
+    for n in 0..=INDEX_THRESHOLD {
+        props.insert(
+            (10000 + n).to_string(),
+            Property::plain(Value::Num(n as f64)),
+        );
+    }
+    assert_eq!(props.elems.len(), 0);
+    assert_eq!(props.elems.index.get().unwrap().len(), INDEX_THRESHOLD + 1);
+    assert!(props.remove("10000"));
+    assert_eq!(props.slot_of("10001"), Some(0));
+    props.remove_indices_from(10003);
+    assert!(props.contains("10002"));
+    assert!(!props.contains("10003"));
+
+    let mut dense = Props::new();
+    dense.mark_array();
+    for n in 0..=INDEX_THRESHOLD {
+        dense.insert(n.to_string(), Property::plain(Value::Num(n as f64)));
+    }
+    assert!(dense.elems.index.get().is_none());
+}
+
+#[test]
+fn named_slots_survive_index_creation_and_reinsertion() {
+    let mut props = Props::new();
+    for n in 0..INDEX_THRESHOLD {
+        props.insert(format!("field{n}"), Property::plain(Value::Num(n as f64)));
+    }
+    assert!(props.elems.index.get().is_none());
+    props.insert("field1", Property::plain(Value::Bool(true)));
+    assert_eq!(props.slot_of("field1"), Some(1));
+    props.insert("extra", Property::plain(Value::Null));
+    assert_eq!(props.elems.index.get().unwrap().len(), INDEX_THRESHOLD + 1);
+    assert!(props.remove("field1"));
+    assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
+    props.insert("field1", Property::plain(Value::Bool(false)));
+    assert_eq!(props.slot_of("field1"), Some(INDEX_THRESHOLD));
+    for n in 2..INDEX_THRESHOLD {
+        assert_eq!(props.slot_of(&format!("field{n}")), Some(n - 1));
     }
 }
 

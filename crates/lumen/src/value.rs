@@ -397,6 +397,9 @@ pub struct JitLayout {
     pub obj_ic_plain: usize,
     /// `Rc::as_ptr(env)` → the scope's `VarMap` generation counter (through the `RefCell`).
     pub scope_gen: usize,
+    /// From the child RefCell to its stored parent Rc, then to the parent generation.
+    pub scope_parent: usize,
+    pub parent_gen: usize,
     /// `value` within a `Binding` (the LoadName template's 16-byte copy source).
     pub binding_value: usize,
     /// `mutable` within a `Binding` (free-name update/store guard).
@@ -532,7 +535,8 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
 
     // Scope offsets for the inline LoadName template: Rc::as_ptr → RefCell<Scope> value →
     // Scope.vars → VarMap generation. The RefCell value offset is probed on a live scope.
-    let probe_env = crate::interpreter::new_scope(None);
+    let parent = crate::interpreter::new_scope(None);
+    let probe_env = crate::interpreter::new_scope(Some(parent.clone()));
     let scope_addr = {
         let b = probe_env.borrow();
         &*b as *const crate::interpreter::Scope as usize
@@ -541,6 +545,11 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let scope_gen = scope_refcell
         + offset_of!(crate::interpreter::Scope, vars)
         + crate::interpreter::VarMap::generation_offset();
+    let scope_parent = scope_refcell + offset_of!(crate::interpreter::Scope, parent);
+    let stored_parent = unsafe {
+        *(&probe_env.borrow().parent as *const Option<crate::interpreter::Env> as *const usize)
+    };
+    let parent_gen = Rc::as_ptr(&parent) as usize - stored_parent + scope_gen;
     let binding_value = offset_of!(crate::interpreter::Binding, value);
     let binding_mutable = offset_of!(crate::interpreter::Binding, mutable);
     let binding_init = offset_of!(crate::interpreter::Binding, initialized);
@@ -593,6 +602,8 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         exotic_array_tag,
         exotic_strwrap_tag,
         scope_gen,
+        scope_parent,
+        parent_gen,
         binding_value,
         binding_mutable,
         binding_init,
