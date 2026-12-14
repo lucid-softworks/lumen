@@ -1506,7 +1506,7 @@ pub(crate) fn canonical_index(k: &str) -> Option<u32> {
 
 /// Convenience: define a plain own data property by key/value.
 pub fn set_data(obj: &Gc, key: &str, value: Value) {
-    obj.borrow_mut().props.insert(key, Property::plain(value));
+    obj.borrow_mut().props.insert_data(key, value);
 }
 
 /// Convenience: define a non-enumerable builtin property by key/value.

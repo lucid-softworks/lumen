@@ -11899,6 +11899,216 @@ fn regexp_split_uses_species_and_captures() {
 }
 
 #[test]
+fn dense_string_join_preserves_observable_reads() {
+    assert_eq!(
+        run(r#"
+        let a = ["a", "b", "c"], events = [];
+        let first = a.join({toString() {
+            events.push("separator");
+            Object.defineProperty(a, 1, {get() {
+                events.push("getter");
+                a[2] = "changed";
+                return "B";
+            }});
+            return "/";
+        }});
+        let b = ["d", "e", "f"];
+        let second = b.join({toString() { b.length = 1; return "-"; }});
+        let c = ["p",, "r"];
+        Object.setPrototypeOf(c, {1: "inherited"});
+        [first, second, Array.prototype.join.call(c, ":"),
+         ["\ud83d", "\ude80"].join(""), events.join(",")].join("|")
+        "#),
+        "a/B/changed|d--|p:inherited:r|🚀|separator,getter"
+    );
+    assert_eq!(
+        run(r#"
+        let a = ["s", {toString() { a[2] = "late"; return "middle"; }}, "early"];
+        a.join(",")
+        "#),
+        "s,middle,late"
+    );
+}
+
+#[test]
+fn repeated_regexp_splits_keep_fresh_arrays_and_live_statics() {
+    assert_eq!(
+        run(r#"
+        let sep = /[,;]+/g, source = "é,,猫;🙂";
+        sep.lastIndex = 4;
+        let results = [];
+        for (let k = 0; k < 4; k++) {
+            /(x)/.exec("x");
+            let a = source.split(sep);
+            results.push([a.join("-"), RegExp.lastMatch, RegExp.rightContext, RegExp.$1].join(":"));
+            a[0] = "changed";
+            a.length = 1;
+        }
+        results.push(sep.lastIndex, source.split(sep, 1).join(""), "x;y".split(sep).join(""));
+        Object.defineProperty(sep, "flags", {get() { results.push("getter"); return "g"; }});
+        results.push(source.split(sep).length);
+        results.join("|")
+        "#),
+        "é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|4|é|xy|getter|3"
+    );
+    assert_eq!(
+        run(r#"
+        let empty = /(?:)/u, miss = /!/;
+        for (let n = 0; n < 4; n++) "🙂z".split(empty);
+        let result = [RegExp.leftContext, RegExp.rightContext];
+        for (let n = 0; n < 4; n++) {
+            /(q)/.exec("q");
+            "abc".split(miss);
+        }
+        result.push(RegExp.$1);
+        result.join("|")
+        "#),
+        "🙂|z|q"
+    );
+}
+
+#[test]
+fn regexp_repeat_keeps_ambiguous_counts_and_capture_rollback() {
+    assert_eq!(
+        run(r#"
+        [
+            /([a-z]+)x/.exec("abxx")[1],
+            /([a-z]+)X/i.exec("abcX")[1],
+            /([a-z]+?)b/.exec("aabb")[1],
+            /([a-z]+)!(\d{2})/.exec("oops?ok!23").slice(1).join(""),
+            /(?<=a([a-z]+))!/.exec("abc!")[1],
+            /(?:(a+)b|(a+)c)/.exec("aaac").slice(1).join(","),
+            /^([α-ωa-z]+)\d+/u.exec("zλx3")[1],
+            /^([a-z]{2})\1/.exec("abab")[1]
+        ].join("|")
+        "#),
+        "abx|abc|aa|ok23|bc|,aaa|zλx|ab"
+    );
+}
+
+#[test]
+fn regexp_subject_cache_keeps_unicode_modes_and_long_string_identities_separate() {
+    use crate::lstr::LStr;
+    use std::rc::Rc;
+
+    let mut i = crate::interpreter::Interp::new();
+    let short = "😀".repeat(16);
+    let a = LStr::from(short.as_str());
+    let b = LStr::from(short.as_str());
+    let units = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&units, &i.re_text(false, &b)));
+    assert_eq!(units.len(), 32);
+    assert_eq!(i.re_text(true, &b).len(), 16);
+    let long = short + "!";
+    let a = LStr::from(long.as_str());
+    let b = LStr::from(long.as_str());
+    let first = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&first, &i.re_text(false, &a)));
+    assert!(!Rc::ptr_eq(&first, &i.re_text(false, &b)));
+}
+
+#[test]
+fn string_replace_rechecks_symbol_dispatch_and_global_state() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, results = [];
+        function replace() { return "aba".replace(r, "x"); }
+        results.push(replace());
+        Object.defineProperty(r, Symbol.replace, {configurable: true, get() {
+            results.push("own");
+            return function(s, v) { return this === r ? s + v : "bad"; };
+        }});
+        results.push(replace());
+        delete r[Symbol.replace];
+        let original = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = (s, v) => v + s;
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {get() {
+            results.push("proto");
+            return original;
+        }, configurable: true});
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {value: original});
+        let sticky = /a/gy;
+        sticky.lastIndex = 2;
+        results.push("aaba".replace(sticky, "z"), sticky.lastIndex);
+        let empty = /(?:)/gu;
+        results.push("🙂a".replace(empty, "_"), empty.lastIndex);
+        results.join("|")
+        "#),
+        "xbx|own|abax|xaba|proto|xbx|zzba|0|_🙂_a_|0"
+    );
+    assert_eq!(
+        throws(r#"let r = /a/g; Object.freeze(r); "a".replace(r, "x")"#),
+        "TypeError"
+    );
+}
+
+#[test]
+fn regexp_literal_replace_observes_live_component_getters() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, seen = [];
+        r.lastIndex = {valueOf() { throw "global reset must skip coercion"; }};
+        let warm = "aba".replace(r, "x");
+        let replacement = {toString() {
+            Object.defineProperty(r, "global", {get() { seen.push("own"); return true; }});
+            return "y";
+        }};
+        let own = "aba".replace(r, replacement);
+        Object.defineProperty(RegExp.prototype, "sticky", {get() {
+            seen.push("prototype");
+            this.exec = () => null;
+            return false;
+        }});
+        let inherited = "aba".replace(/a/g, "z");
+        [warm, own, inherited, r.lastIndex, seen.join(",")].join("|")
+        "#),
+        "xbx|yby|aba|0|own,prototype"
+    );
+}
+
+#[test]
+fn regexp_optional_literal_branches_preserve_backtracking() {
+    assert_eq!(
+        run(r#"
+        let out = [
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("α:😀;z"),
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("β;z"),
+            /^(a+)(?:ab)?c$/.exec("aaabc"),
+            /^(a+)(?:x)?a$/.exec("aaa"),
+            /^(?:aX|Ay)$/i.test("ay"),
+            /^(?:aX|ay)$/.test("ay"),
+            /^(?:(a?)|b){0,3}c$/.exec("abc"),
+            /^(?:xy){0,3}?xz$/.test("xyxyxz"),
+            /(?<=(?:ab|cd))x/.test("cdx"),
+            /^(?:🚀a|🌍b)$/u.test("🌍b")
+        ];
+        out.join("|")
+        "#),
+        "α:😀;z,α,z|β;z,β,z|aaabc,aa|aaa,aa|true|true|abc,|true|true|true"
+    );
+}
+
+#[test]
+fn regexp_repeated_literal_substitutions_observe_program_and_statics() {
+    assert_eq!(
+        run(r#"
+        let r = /(\d+)/g, s = "é12🚀", out = [];
+        for (let replacement of ["x", "x", "", "", "中", "中"]) {
+            r.lastIndex = 9;
+            /(z)/.exec("z");
+            out.push(s.replace(r, replacement), RegExp.$1, r.lastIndex);
+        }
+        r.compile("(\\d)", "g");
+        out.push(s.replace(r, "中"), RegExp.$1, s.replace(r, "中"));
+        out.join("|")
+        "#),
+        "éx🚀|12|0|éx🚀|12|0|é🚀|12|0|é🚀|12|0|é中🚀|12|0|é中🚀|12|0|é中中🚀|2|é中中🚀"
+    );
+}
+
+#[test]
 fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
     assert_eq!(
         run(r#"

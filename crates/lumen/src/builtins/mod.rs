@@ -2288,7 +2288,13 @@ pub(crate) fn regexp_literal_replace_is_canonical(i: &Interp) -> bool {
                     )
             )
         });
-    if !string_replace || !regexp::literal_match_dependencies_canonical(i) {
+    string_replace && regexp_replace_method_is_canonical(i)
+}
+
+/// Only the RegExp side of the protocol matters once String.prototype.replace
+/// has been entered (including calls via a saved reference to that builtin).
+fn regexp_replace_method_is_canonical(i: &Interp) -> bool {
+    if !regexp::literal_match_dependencies_canonical(i) {
         return false;
     }
     let Some(key) = well_known_key(i, "replace") else {
@@ -2443,48 +2449,65 @@ pub(crate) fn string_replace_discard_fast(
 }
 
 pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
+    direct_replace_target(i, obj).map(|(re, _)| re)
+}
+
+/// Return the program and its initial UTF-16 offset for ordinary @@replace.
+fn direct_replace_target(i: &Interp, obj: &Gc) -> Option<(Rc<crate::regex::Regex>, usize)> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
-    let proto = i.extra_protos.get("RegExp")?.clone();
-    let replace_key = well_known_key(i, "replace")?;
-    {
+    let proto = i.extra_protos.get("RegExp")?;
+    let first = {
         let b = obj.borrow();
         if !matches!(b.exotic, Exotic::None)
-            || b.props.contains(&replace_key)
-            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, &proto))
-            || [
-                "exec",
-                "flags",
-                "hasIndices",
-                "global",
-                "ignoreCase",
-                "multiline",
-                "dotAll",
-                "unicode",
-                "unicodeSets",
-                "sticky",
-            ]
-            .iter()
-            .any(|name| b.props.contains(name))
+            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, proto))
         {
             return None;
         }
+        // A fresh RegExp has a single named property, lastIndex. Once we
+        // have found it, a second entry is necessary for any own override.
         let last = b.props.get("lastIndex")?;
+        if b.props.entry_at(1).is_some()
+            && (b.props.contains(&well_known_key(i, "replace")?)
+                || [
+                    "exec",
+                    "flags",
+                    "hasIndices",
+                    "global",
+                    "ignoreCase",
+                    "multiline",
+                    "dotAll",
+                    "unicode",
+                    "unicodeSets",
+                    "sticky",
+                ]
+                .iter()
+                .any(|name| b.props.contains(name)))
+        {
+            return None;
+        }
         if last.accessor() || !last.writable() {
             return None;
         }
         // RegExpBuiltinExec coerces lastIndex even when a non-sticky
         // match starts at zero. Only global replace resets it first.
-        if !re.global
-            && !matches!(
-                last.value(),
-                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
-            )
-        {
-            return None;
+        if re.global {
+            0
+        } else {
+            let Value::Num(n) = last.value() else {
+                return None;
+            };
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                return None;
+            }
+            if re.sticky {
+                n as usize
+            } else {
+                0
+            }
         }
-    }
-    Some(re)
+    };
+    Some((re, first))
 }
 
 pub(crate) use regexp::{direct_split_program, discard_split_matches, literal_split_dependencies};
@@ -4776,6 +4799,39 @@ fn install_array(it: &mut Interp) {
     install_array_rest(it, &ap);
 }
 
+/// Join dense own string elements directly. A hole, accessor or value
+/// requiring conversion must return to ordered Get/ToString. Until then no
+/// user code can observe these reads, so restarting at zero is safe.
+fn join_dense_strings(i: &Interp, o: &Gc, len: usize, sep: &str) -> Option<String> {
+    let array = o.borrow();
+    if !matches!(array.exotic, Exotic::Array) || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize) {
+        return None;
+    }
+    let mut out = String::new();
+    for k in 0..len {
+        let prop = array.props.get_index(k as u32)?;
+        if prop.accessor() {
+            return None;
+        }
+        let Value::Str(piece) = prop.value() else {
+            return None;
+        };
+        if out
+            .len()
+            .saturating_add(piece.len())
+            .saturating_add(sep.len())
+            > MAX_STR_LEN
+        {
+            return None;
+        }
+        if k != 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&piece);
+    }
+    Some(out)
+}
+
 pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     let ov = Value::Obj(o.clone());
@@ -4784,6 +4840,11 @@ pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Resu
         Value::Undefined => ",".to_string(),
         v => ab(i.to_string(&v))?.to_string(),
     };
+    if let Some(out) = join_dense_strings(i, &o, len, &sep) {
+        return Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ));
+    }
     let mut parts = Vec::with_capacity(len);
     for k in 0..len {
         let v = ab(i.get_member(&ov, &k.to_string()))?;
@@ -8480,6 +8541,28 @@ pub(crate) fn nf_string_replace(
             "TypeError",
             "String.prototype.replace called on null or undefined",
         ));
+    }
+    // Two primitive strings require no observable coercions. Check the live
+    // symbol method, flags and exec before committing to the matcher.
+    if let (Value::Str(input), [search @ Value::Obj(obj), Value::Str(replacement), ..]) =
+        (&this, args)
+    {
+        if !i.multi_realm()
+            && i.depth + 3 < crate::interpreter::MAX_EVAL_DEPTH
+            && !replacement.contains('$')
+        {
+            if let Some((re, first)) =
+                direct_replace_target(i, obj).filter(|_| regexp_replace_method_is_canonical(i))
+            {
+                // Preserve the skipped native call's allocation-limit check
+                // before the first observable lastIndex write.
+                ab(i.gc_check_amortized())?;
+                if re.global {
+                    set_throw(i, search, "lastIndex", Value::Num(0.0))?;
+                }
+                return regexp::replace_literal(i, obj, &re, first, input, replacement);
+            }
+        }
     }
     // An object search value with a @@replace method handles the operation.
     let search = arg(args, 0);

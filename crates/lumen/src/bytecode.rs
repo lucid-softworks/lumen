@@ -6901,8 +6901,9 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             .as_ref()
             .and_then(|entries| entries[site].as_ref())
             .filter(|hit| {
-                crate::lstr::LStr::ptr_eq(&hit.left, &left)
-                    && crate::lstr::LStr::ptr_eq(&hit.right, &right)
+                // Short strings from distinct allocations can still have
+                // identical contents. The combined comparison is bounded above.
+                hit.left == left && hit.right == right
             })
         {
             unsafe { base.write(Value::Str(hit.result.clone())) };
