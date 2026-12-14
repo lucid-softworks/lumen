@@ -1371,8 +1371,20 @@ fn emit_code(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    let output_head = trace::candidate(ops);
     let mut pc_offsets = Vec::with_capacity(ops.len());
     for (pc, op) in ops.iter().enumerate() {
+        // Enter only on fallthrough. Backedges and exits still target the original body.
+        #[cfg(target_os = "linux")]
+        if output_head == Some(pc) {
+            a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+            a.bytes(&(pc as u32).to_le_bytes());
+            a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+            a.bytes(&(trace::enter as *const () as usize).to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+            a.jcc(0x85, ret_ok);
+        }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
         #[cfg(target_os = "linux")]
