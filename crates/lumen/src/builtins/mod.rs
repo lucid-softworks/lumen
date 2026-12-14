@@ -11,6 +11,7 @@ use std::rc::Rc;
 // are reachable from each submodule via `use super::*`.
 mod array_iterator;
 mod atomics;
+pub(crate) mod capture_cache;
 pub(crate) mod collection_data;
 mod collections;
 use collections::brand::{coll_ptr, coll_ptr_kind};
@@ -2009,14 +2010,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match re.exec_text_discard_shared(&text, last) {
+    match i.regexp_captures.exec(&re, &text, last, true) {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
             }
             Ok(Value::Null)
         }
-        Some(caps) => {
+        Some((caps, template)) => {
             let (start, end) = caps[0].unwrap();
             if use_last {
                 set_throw(
@@ -2027,15 +2028,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 )?;
             }
             update_regexp_legacy_statics(i, &re, &caps, &text, &input);
-            let mut items = Vec::with_capacity(re.ngroups + 1);
-            items.push(Value::from_string(text.slice(start, end)));
-            for g in 1..=re.ngroups {
-                items.push(match caps[g] {
-                    Some((a, b)) => Value::from_string(text.slice(a, b)),
-                    None => Value::Undefined,
-                });
-            }
-            let result = i.make_array(items);
+            let result = match template {
+                Some(template) => Value::Obj(Object::new_with_parts(
+                    Some(i.array_proto.clone()),
+                    template.instantiate_array_literal(),
+                    Exotic::Array,
+                )),
+                None => i.make_array(capture_cache::items(&text, &caps).collect()),
+            };
             // `groups`: a null-prototype object of named captures, or undefined if there are none.
             let groups = if re.names.is_empty() {
                 Value::Undefined
@@ -2055,7 +2055,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                         .iter()
                         .filter(|(n, _)| n == name)
                         .find_map(|(_, idx)| caps.get(*idx).copied().flatten())
-                        .map(|(a, b)| Value::from_string(text.slice(a, b)))
+                        .map(|(a, b)| Value::Str(text.capture_string(a, b)))
                         .unwrap_or(Value::Undefined);
                     set_data(&g, name, v);
                 }
@@ -2106,9 +2106,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 None
             };
             if let Value::Obj(o) = &result {
-                set_data(o, "index", Value::Num(text.unit_index(start) as f64));
-                set_data(o, "input", Value::Str(input));
-                set_data(o, "groups", groups);
+                o.borrow_mut().props.init_regexp_result(
+                    &i.regexp_result_layout,
+                    [
+                        Value::Num(text.unit_index(start) as f64),
+                        Value::Str(input),
+                        groups,
+                    ],
+                );
                 if let Some(ind) = indices {
                     set_data(o, "indices", ind);
                 }
@@ -2500,7 +2505,7 @@ pub(crate) fn string_split_discard_fast(
 /// (including full left/right-context copies of the subject) only materialize when one of the
 /// accessors actually reads them (`flush_regexp_legacy`). A pending match for a *different*
 /// realm's constructor flushes first so its statics aren't lost.
-fn update_regexp_legacy_statics(
+pub(crate) fn update_regexp_legacy_statics(
     i: &mut Interp,
     re: &crate::regex::Regex,
     caps: &[Option<(usize, usize)>],
