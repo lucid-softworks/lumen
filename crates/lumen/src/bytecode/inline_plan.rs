@@ -119,10 +119,17 @@ fn plan_inlines_at(
     let max_ops = std::env::var("LUMEN_INLINE_MAX_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if depth == 0 && loop_pipeline(chunk) {
-            192
-        } else {
-            96
+        .unwrap_or_else(|| {
+            if depth == 0 && loop_pipeline(chunk) {
+                192
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && depth > 0 {
+                // Nested splices duplicate the callee in every enclosing caller.
+                // Keep the full budget for direct calls, but limit expansion down
+                // a call chain where x64 guards and fallback code accumulate.
+                48
+            } else {
+                96
+            }
         });
     let mut planner = Planner {
         chunk,

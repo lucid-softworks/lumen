@@ -10424,6 +10424,67 @@ fn string_replace_substitution() {
 }
 
 #[test]
+fn json_stringify_compact_data_tree() {
+    assert_eq!(
+        run(r#"
+            function Record() { this.x = -0; this.y = '雪\n"\\'; }
+            const child = new Record();
+            const obj = {skip: undefined, a: child, [Symbol()]: 2, b: child,
+                         list: [undefined, Symbol(), NaN, Infinity, true, null, '\ud800']};
+            Object.defineProperty(obj, 'hidden', {value: 3});
+            JSON.stringify(obj)
+        "#),
+        r#"{"a":{"x":0,"y":"雪\n\"\\"},"b":{"x":0,"y":"雪\n\"\\"},"list":[null,null,null,null,true,null,"\ud800"]}"#
+    );
+}
+
+#[test]
+fn json_stringify_compact_fallback_observes_reads_once() {
+    assert_eq!(
+        run(r#"
+            let calls = '';
+            const child = Object.create({get toJSON() {
+                calls += 'g';
+                return function(key) { calls += key; obj.last = 5; return 3; };
+            }});
+            const obj = {first: [1,2], child, get next() { calls += 'n'; return 4; }, last: 0};
+            JSON.stringify(obj) + calls
+        "#),
+        r#"{"first":[1,2],"child":3,"next":4,"last":5}gchildn"#
+    );
+    assert_eq!(
+        run(r#"
+            const a = [1,,3];
+            Object.setPrototypeOf(a, {1: 'inherited'});
+            JSON.stringify({a, b: {z: 0, 8: 'eight', 2: 'two'}, raw: JSON.rawJSON('1.20')})
+        "#),
+        r#"{"a":[1,"inherited",3],"b":{"2":"two","8":"eight","z":0},"raw":1.20}"#
+    );
+    assert_eq!(
+        run("const a = [{}]; a[0].self = a; try { JSON.stringify(a) } catch(e) { e.name }"),
+        "TypeError"
+    );
+}
+
+#[test]
+fn json_stringify_pretty_omissions() {
+    assert_eq!(
+        run(r#"JSON.stringify({
+            first: undefined, a: {hidden: undefined}, skip: 1,
+            b: [undefined, {}, []], last: function() {}
+        }, (k, v) => k === "skip" ? undefined : v, 2)"#),
+        r#"{
+  "a": {},
+  "b": [
+    null,
+    {},
+    []
+  ]
+}"#
+    );
+}
+
+#[test]
 fn json_stringify_replacer() {
     // Array replacer restricts (and orders) the keys.
     assert_eq!(
