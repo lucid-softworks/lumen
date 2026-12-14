@@ -43,7 +43,6 @@ unsafe extern "C" fn invoke(
     let callee = args.sub(1);
     if ic.direct & 9 != 9
         || (ic.direct & 4 == 0 && !(*ic.chunk_raw).inline_attempted.get())
-        || argc > ic.n_params as usize
         || (ic.direct & 2 != 0 && ctx.global_body.is_null())
         || (ic.uses_this && !ic.strict && (!method || !matches!(*callee.sub(1), Value::Obj(_))))
         || ctx.opstat_enabled
@@ -117,6 +116,9 @@ unsafe extern "C" fn invoke(
             }
         }
     }
+    // Rest parameters are excluded by jit_direct_flags. As in run_moved,
+    // extra arguments are evaluated but never occupy local slots.
+    let seed = argc.min(ic.n_params as usize);
     #[cfg(target_os = "linux")]
     if method
         && !ic.code.is_null()
@@ -124,7 +126,7 @@ unsafe extern "C" fn invoke(
             i,
             ic,
             &*callee.sub(1),
-            std::slice::from_raw_parts_mut(args, argc),
+            std::slice::from_raw_parts_mut(args, seed),
         )
     {
         i.gc_tick = tick;
@@ -147,13 +149,16 @@ unsafe extern "C" fn invoke(
         inline: ptr::null(),
     });
     let count = ic.n_slots as usize;
-    match argc {
+    match seed {
         0 => {}
         1 => ptr::copy_nonoverlapping(args, slots, 1),
         2 => ptr::copy_nonoverlapping(args, slots, 2),
-        _ => ptr::copy_nonoverlapping(args, slots, argc),
+        _ => ptr::copy_nonoverlapping(args, slots, seed),
     }
-    for k in argc..count {
+    for k in seed..argc {
+        ptr::drop_in_place(args.add(k));
+    }
+    for k in seed..count {
         slots.add(k).cast::<u8>().write(0);
     }
     // Move the receiver as one Value. Joining the two sources before the
@@ -199,15 +204,7 @@ unsafe extern "C" fn invoke(
     result.add(1) as usize
 }
 
-pub(super) fn dispatch(
-    a: &mut Asm,
-    stub: usize,
-    argc: u16,
-    method: bool,
-    done: usize,
-    unwind: usize,
-    checked: usize,
-) {
+pub(super) fn dispatch(a: &mut Asm, stub: usize, argc: u16, method: bool) {
     let miss = a.label();
     a.bytes(&[0x41, 0xf6, 0x80]);
     a.bytes(&(offset_of!(CallIc, direct) as i32).to_le_bytes());
@@ -215,23 +212,17 @@ pub(super) fn dispatch(
     a.jcc(0x84, miss);
     a.bytes(&[0xb9]);
     a.bytes(&(u32::from(argc) * 2 + u32::from(method)).to_le_bytes());
-    a.bytes(&[0xe8]);
-    a.rel32(stub);
-    // invoke can clobber r8. A decline goes straight to the hit helper
-    // using the saved r10, never through the native intrinsic probes.
-    a.bytes(&[0x48, 0x85, 0xc0]);
-    a.jcc(0x84, checked);
-    a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
-    a.jcc(0x85, unwind);
-    a.jmp(done);
+    a.jmp(stub);
     a.bind(miss);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize) {
+pub(super) fn emit(a: &mut Asm, stub: usize, checked: usize, done: usize, unwind: usize) {
     a.bind(stub);
-    // Pack kind and pc into one argument. The call site still needs r10
-    // if the fast call declines. Saving it also aligns the native stack.
-    a.bytes(&[0x41, 0x52, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1]);
+    // Tail-entered from every signature stub. Use its alignment slot to
+    // preserve the checked helper argument across the Rust call.
+    a.bytes(&[
+        0x4c, 0x89, 0x14, 0x24, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1,
+    ]);
     #[cfg(not(windows))]
     a.bytes(&[0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xc6, 0x4c, 0x89, 0xea]);
     #[cfg(windows)]
@@ -244,5 +235,13 @@ pub(super) fn emit(a: &mut Asm, stub: usize) {
     a.bytes(&[0xff, 0xd0]);
     #[cfg(windows)]
     a.bytes(&[0x48, 0x83, 0xc4, 32]);
-    a.bytes(&[0x41, 0x5a, 0xc3]);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    let committed = a.label();
+    a.jcc(0x85, committed);
+    a.bytes(&[0x4c, 0x8b, 0x14, 0x24]); // restore r10 only on decline
+    a.jmp(checked);
+    a.bind(committed);
+    a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
+    a.jcc(0x85, unwind);
+    a.jmp(done);
 }

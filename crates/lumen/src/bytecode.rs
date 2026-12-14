@@ -27,6 +27,8 @@ mod captured_objects;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod field_run;
 mod for_in;
 mod initializer;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

@@ -1192,7 +1192,7 @@ fn emit_call_stub(
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
     shape: CallShape,
-    direct_stub: usize,
+    [direct_stub, checked, done, unwind]: [usize; 4],
     code_unit_stub: &mut Option<usize>,
 ) {
     use crate::bytecode::{CallIc, CALL_IC_EPOCH, CALL_IC_WAYS};
@@ -1210,8 +1210,6 @@ fn emit_call_stub(
         discard,
     } = shape;
     let slow = a.label();
-    let done = a.label();
-    let unwind = a.label();
     // Align for helper calls. Both exits return through the site's call
     // instruction, including exceptions, so the native stack stays balanced.
     a.bytes(&[0x48, 0x83, 0xec, 8]); // sub rsp,8
@@ -1257,8 +1255,7 @@ fn emit_call_stub(
     if argc <= 4 {
         numeric_call::dispatch(a, argc, method, done);
     }
-    let checked = a.label();
-    direct::dispatch(a, direct_stub, argc, method, done, unwind, checked);
+    direct::dispatch(a, direct_stub, argc, method);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
         if argc == 1 {
             fast_paths::sqrt(a, strong, method, done);
@@ -1275,12 +1272,7 @@ fn emit_call_stub(
     if method {
         fast_paths::builtin(a, argc, discard, done, unwind);
     }
-    a.bind(checked);
-    a.helper_spflag_r10(H_CALL_HIT, unwind);
-    a.bind(done);
-    a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf8, 0xc3]); // add rsp,8; clc; ret
-    a.bind(unwind);
-    a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf9, 0xc3]); // add rsp,8; stc; ret
+    a.jmp(checked);
 }
 
 pub(super) fn compile(
@@ -1412,6 +1404,8 @@ fn emit_code(
     }
     let mut pc_offsets = Vec::with_capacity(ops.len());
     let mut switch_end = 0;
+    #[cfg(target_os = "linux")]
+    let mut field_run_end = 0;
     let mut string_call_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
@@ -1463,6 +1457,31 @@ fn emit_code(
                 &mut element_stub,
                 prop_probes.map(|p| p[6]),
             );
+        }
+        #[cfg(target_os = "linux")]
+        if pc >= field_run_end && matches!(op, Op::LoadLocal(_) | Op::Const(_) | Op::Undef) {
+            if let Some(end) = crate::bytecode::field_run::candidate(ops, pc) {
+                field_run_end = end;
+                let cache = chunk.site(pc + 1).cache;
+                if cache != 0 {
+                    let miss = a.label();
+                    // Keep overwrites on the existing machine-code store path.
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(&cache.to_le_bytes());
+                    a.mem(&[0x80], 0xb8, crate::bytecode::IC_OFF_DEPTH as i32);
+                    a.bytes(&[crate::bytecode::IC_CREATE]);
+                    a.jcc(0x85, miss);
+                    a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=pc
+                    a.bytes(&(pc as u32).to_le_bytes());
+                    a.bytes(&[0xba]);
+                    a.bytes(&(((end - pc) / 2) as u32).to_le_bytes());
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(&(crate::bytecode::field_run::enter as *const () as usize).to_le_bytes());
+                    a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+                    a.jcc(0x85, pcs[end]);
+                    a.bind(miss);
+                }
+            }
         }
         if pc >= string_call_end
             && matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_))
@@ -2206,19 +2225,20 @@ fn emit_code(
         elements::emit(&mut a, stub, layout);
     }
     if !calls.is_empty() {
-        let direct_stub = a.label();
+        // All signature stubs use the same stack alignment and return ABI.
+        let exits = [a.label(), a.label(), a.label(), a.label()];
         for (shape, stub) in calls {
             a.bind(stub);
-            emit_call_stub(
-                &mut a,
-                layout,
-                ilayout,
-                shape,
-                direct_stub,
-                &mut code_unit_stub,
-            );
+            emit_call_stub(&mut a, layout, ilayout, shape, exits, &mut code_unit_stub);
         }
-        direct::emit(&mut a, direct_stub);
+        let [direct_stub, checked, done, unwind] = exits;
+        direct::emit(&mut a, direct_stub, checked, done, unwind);
+        a.bind(checked);
+        a.helper_spflag_r10(H_CALL_HIT, unwind);
+        a.bind(done);
+        a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf8, 0xc3]); // add rsp,8; clc; ret
+        a.bind(unwind);
+        a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf9, 0xc3]); // add rsp,8; stc; ret
     }
     if let Some(stub) = code_unit_stub {
         fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);

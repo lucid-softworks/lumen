@@ -514,3 +514,78 @@ fn string_bounds_keep_branch_values_and_recheck_inlined_methods() {
         "#,
     );
 }
+
+#[test]
+fn direct_method_surplus_arguments_preserve_order_and_unwind() {
+    compare(
+        r#"
+        "use strict";
+        function one(x) {
+            let local;
+            if (x % 53 === 0) throw this.token;
+            if (local !== undefined) throw "surplus argument leaked";
+            return x + this.delta;
+        }
+        function rest(x, ...more) { return more[0].value + more[1] + this.delta; }
+        function variadic() { return arguments.length + arguments[1].value; }
+        function drive(o, x) {
+            let step = 0;
+            try {
+                return o.f(x, {value: ++step}, ++step, o, 7n, "extra") + step;
+            } catch (e) {
+                if (e !== o.token) throw e;
+                return step;
+            }
+        }
+        let o = {f:one, delta:3, token:{}}, sum = 0;
+        for (let i = 0; i < 6000; i++) {
+            if (i === 2300) o.f = rest;
+            if (i === 3200) o.f = variadic;
+            if (i === 4400) o.f = one;
+            sum += drive(o, i);
+        }
+        sum
+        "#,
+    );
+}
+
+#[test]
+fn consecutive_field_creations_validate_the_entire_run_before_commit() {
+    compare(
+        r#"
+        "use strict";
+        function init(o, x) {
+            o.a = x; o.b = "ready"; o.c = x; o.d = null;
+            if (x) return o.a === o.c;
+        }
+        function Item(x) {
+            this.a = x; this.b = 2; this.c = x;
+            if (x === 1) this.other = true;
+        }
+        let calls = "", sum = 0, proto = {}, token = {};
+        for (let i = 0; i < 2500; i++) {
+            let o = Object.create(proto);
+            sum += init(o, token) + new Item(i).b;
+        }
+        Object.defineProperty(proto, "c", {set(v) {
+            calls += Object.keys(this).join("") + (v === token);
+            throw "stop";
+        }});
+        Object.defineProperty(Item.prototype, "b", {set(v) {
+            calls += "B" + this.a + v;
+        }});
+        let p = Object.create(proto);
+        try { init(p, token); } catch (e) { calls += e; }
+        let q = new Item(9);
+        calls += Object.keys(p).join("") + Object.keys(q).join("");
+        let sealed = Object.preventExtensions({});
+        try { init(sealed, 4); } catch (e) { calls += e.name; }
+        let proxy = new Proxy({}, {set(o,k,v){ calls += k; o[k] = v; return true; }});
+        init(proxy, 3);
+        function early(o) { o.a = 1; o.b = uninitialized; let uninitialized = 2; }
+        let t = {};
+        try { early(t); } catch (e) { calls += e.name + t.a; }
+        sum + ":" + calls
+        "#,
+    );
+}

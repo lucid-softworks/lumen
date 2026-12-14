@@ -123,6 +123,7 @@ impl Chunk {
     pub(crate) fn has_inline_frames(&self) -> bool {
         self.inline_frames.is_some()
     }
+    #[inline(always)]
     pub(crate) fn inline_location(&self, pc: usize) -> *const InlineFrame {
         let Some(locations) = &self.inline_frames else {
             return std::ptr::null();
@@ -156,11 +157,16 @@ impl Chunk {
     }
     /// # Safety
     /// `ctx` owns initialized locals in the representation identified by `slots_packed`.
-    #[inline]
+    #[inline(always)]
     pub(crate) unsafe fn record_jit_inline_location(&self, ctx: &crate::jit::JitCtx, pc: usize) {
         let interp = unsafe { &mut *ctx.interp };
         if let Some(frame) = interp.fn_frames.last_mut() {
-            frame.record_inline(self.inline_location(pc), |slot| {
+            let location = self.inline_location(pc);
+            if !unsafe { location.as_ref() }.is_some_and(|state| state.dynamic) {
+                frame.inline = location;
+                return;
+            }
+            frame.record_inline(location, |slot| {
                 assert!((slot as usize) < ctx.n_slots);
                 if ctx.slots_packed {
                     unsafe {
