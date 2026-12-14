@@ -9007,14 +9007,37 @@ fn install_string(it: &mut Interp) {
         Ok(Value::Str(this_string(i, &this)?))
     });
     it.def_method(&sp, "concat", 1, |i, this, args| {
-        let mut s = this_string(i, &this)?.to_string();
+        let mut s = match this {
+            Value::Str(s) => s,
+            _ => this_string(i, &this)?,
+        };
         for a in args {
-            s = crate::jstr::concat(&s, &ab(i.to_string(a))?);
+            // Borrow primitive strings or format exact integers on the stack.
+            // Other arguments still undergo observable ToString in order.
+            let mut buf = [0; 11];
+            let converted;
+            let suffix = match a {
+                Value::Str(text) => Some(text.as_str()),
+                Value::Num(n) => crate::jstr::integer_digits(*n, &mut buf),
+                _ => None,
+            };
+            let suffix = match suffix {
+                Some(text) => text,
+                None => {
+                    converted = ab(i.to_string(a))?;
+                    converted.as_str()
+                }
+            };
+            if crate::jstr::needs_join_fixup(&s, suffix) {
+                s = crate::jstr::concat(&s, suffix).into();
+            } else if !s.append_in_place(suffix) {
+                s = s.concat_grown(suffix);
+            }
             if s.len() > MAX_STR_LEN {
                 return Err(i.make_error("RangeError", "Invalid string length"));
             }
         }
-        Ok(Value::from_string(s))
+        Ok(Value::Str(s))
     });
     it.def_method(&sp, "repeat", 1, |i, this, args| {
         let s = this_string(i, &this)?;

@@ -6967,37 +6967,13 @@ struct StringAdd {
     result: crate::lstr::LStr,
 }
 
-/// Format exact i32 operands without allocating an intermediate JS string.
-/// The round-trip guard also accepts -0, whose string representation is "0".
-fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
-    let integer = n as i32;
-    if integer as f64 != n {
-        return None;
-    }
-    let mut magnitude = integer.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    if integer < 0 {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    std::str::from_utf8(&buf[pos..]).ok()
-}
-
 /// Operate on the two live operands only after proving that no conversion
 /// can run JS or exceed the string limit. ASCII digits cannot join surrogates.
 fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
     let mut buf = [0; 11];
     match (&mut *left, &mut *right) {
         (Value::Str(s), Value::Num(n)) => {
-            let digits = integer_digits(*n, &mut buf)?;
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
             if s.len() + digits.len() > crate::interpreter::MAX_STR_LEN {
                 return None;
             }
@@ -7006,7 +6982,7 @@ fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
             }
         }
         (Value::Num(n), Value::Str(s)) => {
-            let digits = integer_digits(*n, &mut buf)?;
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
             if digits.len() + s.len() > crate::interpreter::MAX_STR_LEN {
                 return None;
             }
@@ -7016,6 +6992,52 @@ fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+/// An immediately following name store may own the only other handle to the
+/// left string. Revalidate the cached global resolution *after* the RHS, then
+/// temporarily release the slot's handle. Only an ordinary writable data
+/// property is eligible: no JS can intervene before the idempotent store.
+fn append_global_in_place(
+    i: &Interp,
+    chunk: &Chunk,
+    env_raw: *const u8,
+    pc: usize,
+    left: &mut crate::lstr::LStr,
+    right: &str,
+) -> bool {
+    let Some(&Op::StoreNameCached(_, c)) = chunk.ops.get(pc + 1) else {
+        return false;
+    };
+    let ic = chunk.name_caches[c as usize].get();
+    if env_raw != Rc::as_ptr(&i.global_env).cast()
+        || ic.env != (env_raw as usize | 1)
+        || i.global_env.borrow().vars.generation() != ic.gen
+        || left.len() + right.len() > crate::interpreter::MAX_STR_LEN
+        || crate::jstr::needs_join_fixup(left, right)
+    {
+        return false;
+    }
+    let mut global = i.global.borrow_mut();
+    if !global.ic_plain.get()
+        || !matches!(global.exotic, crate::value::Exotic::None)
+        || global.props.shape() != (ic.binding >> 32) as u32
+    {
+        return false;
+    }
+    let Some((_, p)) = global.props.entry_at_mut(ic.binding as u32 as usize) else {
+        return false;
+    };
+    if p.accessor()
+        || !p.writable()
+        || !matches!(p.value(), Value::Str(cur) if crate::lstr::LStr::ptr_eq(&cur, left))
+    {
+        return false;
+    }
+    drop(p.take_value());
+    let appended = left.append_in_place(right);
+    p.set_value(Value::Str(left.clone()));
+    appended
 }
 
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
@@ -7041,7 +7063,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
         return unsafe { jit_exec(ctx, pc, sp) };
     }
 
-    let Value::Str(left) = (unsafe { base.read() }) else {
+    let Value::Str(mut left) = (unsafe { base.read() }) else {
         unreachable!()
     };
     let Value::Str(right) = (unsafe { base.add(1).read() }) else {
@@ -7050,6 +7072,15 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
+    if left.strong_count() == 2
+        && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right)
+    {
+        unsafe { base.write(Value::Str(left)) };
+        return crate::jit::SpFlag {
+            sp: unsafe { base.add(1) },
+            flag: 0,
+        };
+    }
     let cacheable =
         left.strong_count() > 1 && right.strong_count() > 1 && left.len() + right.len() <= 128;
     let site = pc as usize % 4;
@@ -9886,6 +9917,136 @@ mod jit_string_add_tests {
         let mut engine = Engine::new();
         engine.set_tier(Tier::Jit);
         engine.eval(source, false).expect("test source parses")
+    }
+
+    #[test]
+    fn append_rechecks_the_destination_after_rhs_evaluation() {
+        let source = r#"
+            globalThis.text=""; var snapshot, events=[];
+            function extend(suffix) { text += suffix(); }
+            function chunk() { return "ñ"; }
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function(){text="replacement";return "!"});
+            if (text!==snapshot+"!") throw "lost left value";
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function() {
+                Object.defineProperty(globalThis, "text", {
+                    get(){return "different";},
+                    set(v){events.push(v);}
+                });
+                return "?";
+            });
+            if (events.length!==1 || events[0]!==snapshot+"?") throw "setter";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn append_preserves_unicode_and_optional_captures() {
+        let source = r#"
+            var audit = "", saved;
+            function record(re, input) {
+                var pair = re.exec(input);
+                if (!pair) return;
+                if (!saved) saved = pair;
+                audit += pair[1].concat("/", pair[2], ";");
+            }
+            var rules = [/^(\w+):(\d+)$/, /^(.)(.*)$/u, /^(x)(y)?$/];
+            for (var i = 0; i < 100; i++) {
+                record(rules[0], "id:" + i);
+                record(rules[1], "😄é");
+                record(rules[2], "x");
+                record(rules[0], "invalid");
+            }
+            if (saved.input !== "id:0" || saved[1] !== "id" || saved[2] !== "0") throw "captures";
+            if (!audit.endsWith("id/99;😄/é;x/undefined;")) throw "audit";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn global_append_reuses_unaliased_storage() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        engine
+            .eval("var text = ''; function append(s) { text += s; }", false)
+            .unwrap();
+        let mut previous = std::ptr::null();
+        let mut reused = 0;
+        for _ in 0..40 {
+            engine.eval("append('abcdefgh');", false).unwrap();
+            let global = engine.interp.global.borrow();
+            let crate::value::Value::Str(s) = global.props.get("text").unwrap().value() else {
+                panic!("expected a string");
+            };
+            if s.as_ptr() == previous {
+                reused += 1;
+            }
+            previous = s.as_ptr();
+        }
+        assert!(reused > 10, "only reused the buffer {reused} times");
+    }
+
+    #[test]
+    fn concat_converts_in_order_and_compares_utf16() {
+        let source = r#"
+            function combine(x, y) { return x.concat(y, -0, -2147483648, 2.5); }
+            for (let i = 0; i < 100; i++) {
+                let original = "abc" + i;
+                if (combine(original, i) !== original + i + "0-21474836482.5") throw i;
+                if (original !== "abc" + i) throw "alias";
+            }
+            let order = "";
+            let a = { toString() { order += "a"; return "a"; } };
+            let b = { toString() { order += "b"; throw 42; } };
+            try { String.prototype.concat.call(a, b, a); } catch (e) { if (e !== 42) throw e; }
+            if (order !== "ab") throw order;
+            let face = "".concat("\ud83d", "\ude00");
+            if (face !== "😀" || !(face < "\ue000") || !("az" < "b")) throw "order";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn global_append_rechecks_aliases_and_descriptors() {
+        let source = r#"
+            globalThis.text = ""; var saved = [], seen = [], calls = 0;
+            function append(x) { text += x; }
+            function check(b) { if (!b) throw Error("bad append"); }
+            for (var i=0;i<250;i++) {
+                if (i%25===0) saved.push(text);
+                append("abc");
+            }
+            for (var j=0;j<saved.length;j++) check(saved[j]==="abc".repeat(25*j));
+            append(text);
+            check(text==="abc".repeat(500));
+            append("\ud83d");
+            append("\udcbb");
+            check(text.slice(-2)==="💻" && text.length===1502);
+            var old=text;
+            append({toString(){text="replaced";return "!"}});
+            check(text===old+"!");
+            try {append({valueOf(){throw 17}});throw Error("expected throw")} catch(e){check(e===17)}
+            check(text===old+"!");
+            Object.defineProperty(globalThis,"text",{configurable:true,get(){calls++;return "x"},set(v){seen.push(v)}});
+            append("y");
+            check(calls===1 && seen.join("")==="xy");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"readonly",writable:false});
+            append("z");
+            check(text==="readonly");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"",writable:true});
+            for(var t=0;t<150;t++) append("b");
+            check(text==="b".repeat(150));
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
     }
 
     #[test]

@@ -6254,12 +6254,21 @@ impl Interp {
     }
 
     fn compare(&mut self, op: &str, l: Value, r: Value) -> Result<Value, Abrupt> {
-        let lp = self.to_primitive(&l, Hint::Number)?;
-        let rp = self.to_primitive(&r, Hint::Number)?;
+        // Primitive operands are already the result of ToPrimitive. Moving
+        // them avoids two refcount round trips in character comparisons.
+        let (lp, rp) = match (l, r) {
+            (l @ Value::Str(_), r @ Value::Str(_)) => (l, r),
+            (l, r) => (
+                self.to_primitive(&l, Hint::Number)?,
+                self.to_primitive(&r, Hint::Number)?,
+            ),
+        };
         if let (Value::Str(a), Value::Str(b)) = (&lp, &rp) {
-            // String relational comparison is per UTF-16 code unit (which differs from `str`
-            // byte order once supplementary-plane characters are involved).
-            let ord = crate::jstr::cmp_units(a, b);
+            let ord = if a.ascii_hint() && b.ascii_hint() {
+                a.as_str().cmp(b.as_str())
+            } else {
+                crate::jstr::cmp_units(a, b)
+            };
             let res = match op {
                 "<" => ord.is_lt(),
                 ">" => ord.is_gt(),
