@@ -1787,7 +1787,11 @@ impl Interp {
 
     /// Read element `idx` of a TypedArray as a Number (or undefined if out of range / detached).
     pub(crate) fn ta_read(&self, info: &TaInfo, idx: usize) -> Value {
-        if idx >= self.ta_len(info).unwrap_or(0) {
+        // Reuse the buffer lookup for the bounds check and the ordinary read.
+        let Some(buf) = self.array_buffers.get(&info.buffer) else {
+            return Value::Undefined;
+        };
+        if idx >= Self::view_length(info, buf.len()).unwrap_or(0) {
             return Value::Undefined;
         }
         let es = info.kind.elsize();
@@ -1810,10 +1814,7 @@ impl Interp {
             }
             return Value::Undefined;
         }
-        match self.array_buffers.get(&info.buffer) {
-            Some(buf) => decode(buf),
-            _ => Value::Undefined,
-        }
+        decode(buf)
     }
 
     /// The raw bytes of `nelems` elements starting at element `elem_start` (None when the view
@@ -1965,7 +1966,10 @@ impl Interp {
 
     /// Write Number `n` into element `idx` of a TypedArray (out-of-range writes are ignored).
     pub(crate) fn ta_write(&mut self, info: &TaInfo, idx: usize, n: f64) {
-        if idx >= self.ta_len(info).unwrap_or(0) {
+        let Some(buf) = self.array_buffers.get_mut(&info.buffer) else {
+            return;
+        };
+        if idx >= Self::view_length(info, buf.len()).unwrap_or(0) {
             return;
         }
         let es = info.kind.elsize();
@@ -1981,11 +1985,7 @@ impl Interp {
             }
             return;
         }
-        if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
-            if start + es <= buf.len() {
-                buf[start..start + es].copy_from_slice(&bytes[..len]);
-            }
-        }
+        buf[start..start + es].copy_from_slice(&bytes[..len]);
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2680,6 +2680,20 @@ impl Interp {
             return Err(v);
         }
         let n = n as u32;
+        // A Number stored into a numeric view has no observable coercion.
+        // Leave BigInt mismatches and immutable buffer errors to the generic path.
+        // ta_write rechecks live bounds and handles shared memory.
+        if !self.typed_arrays.is_empty() {
+            if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
+                if let Value::Num(number) = v {
+                    if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
+                        self.ta_write(&info, n as usize, number);
+                        return Ok(());
+                    }
+                }
+                return Err(v);
+            }
+        }
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
@@ -4291,7 +4305,10 @@ impl Interp {
     /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
     /// view recomputes its length from the buffer's current size.
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
-        let buflen = self.array_buffers.get(&info.buffer)?.len();
+        Self::view_length(info, self.array_buffers.get(&info.buffer)?.len())
+    }
+
+    fn view_length(info: &TaInfo, buflen: usize) -> Option<usize> {
         let es = info.kind.elsize();
         if info.track {
             if info.offset > buflen {

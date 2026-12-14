@@ -6098,11 +6098,7 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
     } else {
         (ab(i.to_number(&arg(args, 1)))? as i64).clamp(0, len - start)
     };
-    let items: Vec<Value> = if args.len() > 2 {
-        args[2..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let items = args.get(2..).unwrap_or_default();
     // A result length past 2^53-1 is a TypeError (before any mutation or species construction).
     if (len - delete_count + items.len() as i64) as u64 > 9007199254740991 {
         return Err(i.make_error("TypeError", "splice result is too long"));
@@ -6117,6 +6113,24 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
         }
     }
     ab(i.set_member(&removed, "length", Value::Num(delete_count as f64)))?;
+    // Species, getters and result setters can all mutate the receiver. Prove
+    // the current layout only after the last potentially observable call.
+    if i.ordinary_get_ptr(Rc::as_ptr(&o) as usize) && i.array_prototypes_unshadowed() {
+        let mut array = o.borrow_mut();
+        if matches!(array.exotic, Exotic::Array)
+            && array.extensible
+            && array
+                .proto
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
+            && array
+                .props
+                .splice_dense(len as usize, start as usize, delete_count as usize, items)
+                .is_some()
+        {
+            return Ok(removed);
+        }
+    }
     let item_count = items.len() as i64;
     // Shift the trailing elements (preserving holes) to open or close the gap.
     if item_count < delete_count {
@@ -9244,15 +9258,21 @@ fn install_string(it: &mut Interp) {
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     it.def_method(&ctor, "fromCharCode", 1, |i, _this, args| {
-        let mut units: Vec<u16> = Vec::with_capacity(args.len());
-        for a in args {
-            // Each argument is ToUint16'd (so -1 -> 0xFFFF, 0x10000 -> 0), not truncated.
-            let num = ab(i.to_number(a))?;
-            units.push(if num.is_finite() {
-                num.trunc().rem_euclid(65536.0) as u16
+        // The common single-unit case also shares charAt's ASCII storage.
+        let unit = |n: f64| {
+            if (0.0..65536.0).contains(&n) {
+                n as u16
             } else {
-                0
-            });
+                to_uint32(n) as u16
+            }
+        };
+        if let [arg] = args {
+            let n = ab(i.to_number(arg))?;
+            return Ok(Value::Str(crate::jstr::unit_lstr(unit(n))));
+        }
+        let mut units = Vec::with_capacity(args.len());
+        for a in args {
+            units.push(unit(ab(i.to_number(a))?));
         }
         // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
         // (see `jstr`), so the resulting string round-trips its exact unit sequence.

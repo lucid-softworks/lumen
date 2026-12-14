@@ -84,6 +84,64 @@ impl Props {
         Some(())
     }
 
+    /// Replace a range after species construction and copying the removed elements.
+    /// The caller proves ordinary extensible array and prototype semantics. Validate
+    /// affected descriptors before moving anything, so a miss can restart the shift.
+    pub(crate) fn splice_dense(
+        &mut self,
+        len: usize,
+        start: usize,
+        delete: usize,
+        items: &[Value],
+    ) -> Option<()> {
+        let new_len = len - delete + items.len();
+        if !self.elem_mode.get()
+            || self.proto_flag.get()
+            || self.has_far.get()
+            || new_len > crate::interpreter::MAX_ARRAY_OP_LEN
+            || self.len_slot.get() != 0
+            || !self.entries[0].1.writable()
+            || !matches!(self.entries[0].1.value(), Value::Num(n) if n == len as f64)
+        {
+            return None;
+        }
+        let plain = |p: &Property| {
+            !p.is_hole() && !p.accessor() && p.writable() && p.configurable() && p.enumerable()
+        };
+        if let Some(packed) = self.elems.packed_ref() {
+            if packed.len() != len || !packed[start..].iter().all(plain) {
+                return None;
+            }
+        } else {
+            // Convert sequential key/value entries once. The only remaining named
+            // slot is length, so neither its index nor the named shape changes.
+            if self.entries.len() != len + 1
+                || self.elems.len() != len
+                || !(0..len).all(|k| {
+                    self.elems.get(k) == Some(&((k + 1) as u32)) && plain(&self.entries[k + 1].1)
+                })
+            {
+                return None;
+            }
+            let mut packed = Vec::with_capacity(len.max(new_len));
+            while self.entries.len() > 1 {
+                packed.push(self.entries.pop().unwrap().1);
+            }
+            packed.reverse();
+            self.elems.clear();
+            self.elems.set_packed(Some(Box::new(packed)));
+            self.mirror_flags = 0;
+            self.mirror_holes = 0;
+        }
+        let packed = self.elems.packed_mut().unwrap();
+        packed.splice(
+            start..start + delete,
+            items.iter().cloned().map(Property::plain),
+        );
+        self.entries[0].1.set_value(Value::Num(new_len as f64));
+        Some(())
+    }
+
     /// Represent a very small holey array with keyless packed property slots. `Value::Empty`
     /// remains an absent property to every reflective operation, but a later indexed write can
     /// activate the already-allocated slot without allocating an index string or growing the
