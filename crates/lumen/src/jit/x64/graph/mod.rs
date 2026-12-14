@@ -139,6 +139,40 @@ impl Code {
             return None;
         }
         let mut arena = self.arena.try_borrow_mut().ok()?;
+        // Most persistent graphs are tied to one owner. Reject a different
+        // receiver or an unrepresentable argument before walking dependencies.
+        // Only private frame slots are touched before the remaining guards.
+        arena[OUT] = MISS;
+        arena[2] = 0; // No address metadata survives across invocations.
+        let frame = ((END - REF) as usize) / 4;
+        arena[frame] = UNDEF;
+        // Frame slot zero is this. Other slots are the arguments in order.
+        // Only the exact owner linked at compile time may use the root ID.
+        let owner_slot = self.records.as_ref().and_then(|p| p.owner_slot);
+        if let Some(slot) = owner_slot {
+            let input = if slot == 0 {
+                receiver
+            } else {
+                args.get(slot - 1)?
+            };
+            let Value::Obj(o) = input else { return None };
+            if self.guards[self.records.as_ref()?.owner].object.as_ptr() != Rc::as_ptr(o) {
+                return None;
+            }
+            arena[frame + slot] = FRESH;
+        }
+        for (idx, v) in args.iter().enumerate() {
+            if owner_slot == Some(idx + 1) {
+                continue;
+            }
+            if !matches!(
+                v,
+                Value::Undefined | Value::Num(_) | Value::Bool(_) | Value::Null
+            ) {
+                return None;
+            }
+            arena[frame + 1 + idx] = word(v)?;
+        }
         let env = i.global_env.borrow();
         if self
             .globals
@@ -193,37 +227,6 @@ impl Code {
             if p.accessor() || !p.writable() {
                 return None;
             }
-        }
-        arena[OUT] = MISS;
-        arena[2] = 0; // No address metadata survives across invocations.
-        let frame = ((END - REF) as usize) / 4;
-        arena[frame] = UNDEF;
-        // Frame slot zero is this. Other slots are the arguments in order.
-        // Only the exact owner linked at compile time may use the root ID.
-        let owner_slot = self.records.as_ref().and_then(|p| p.owner_slot);
-        if let Some(slot) = owner_slot {
-            let input = if slot == 0 {
-                receiver
-            } else {
-                args.get(slot - 1)?
-            };
-            let Value::Obj(o) = input else { return None };
-            if self.guards[self.records.as_ref()?.owner].object.as_ptr() != Rc::as_ptr(o) {
-                return None;
-            }
-            arena[frame + slot] = FRESH;
-        }
-        for (idx, v) in args.iter().enumerate() {
-            if owner_slot == Some(idx + 1) {
-                continue;
-            }
-            if !matches!(
-                v,
-                Value::Undefined | Value::Num(_) | Value::Bool(_) | Value::Null
-            ) {
-                return None;
-            }
-            arena[frame + 1 + idx] = word(v)?;
         }
         // SAFETY: the emitter uses a private bounded arena, and can call
         // only labels within its own code. The allocation lives with self.

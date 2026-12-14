@@ -1375,6 +1375,11 @@ impl Property {
     }
 
     #[inline]
+    pub(crate) fn holds_string(&self, input: &crate::lstr::LStr) -> bool {
+        self.packed.0 == (PACK_STR | input.as_ptr() as u64)
+    }
+
+    #[inline]
     pub(crate) fn is_string(&self) -> bool {
         self.packed.tag() == PACK_STR
     }

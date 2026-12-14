@@ -83,6 +83,7 @@ pub(crate) fn run(i: &Interp, f: &Function, env: &Env, args: &[Value]) -> Option
     let c = f.code.get()?.as_ref()?;
     if args.len() != c.jit_frame().0
         || args.len() > 8
+        || args.iter().any(|arg| immediate(arg).is_none())
         || c.uses_this()
         || i.depth as usize + DEPTH + 4 >= MAX_EVAL_DEPTH as usize
         || i.multi_realm()
