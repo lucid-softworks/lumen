@@ -101,3 +101,155 @@ fn accessors_and_readonly_outputs_bail_before_effects() {
     assert_eq!(eval(&mut e, "hits"), "0");
     assert_eq!(eval(&mut e, "box.compute(points,2);hits"), "2");
 }
+
+fn array_engine() -> Engine {
+    let mut e = Engine::new();
+    e.set_tier(crate::bytecode::Tier::Jit);
+    e.set_tier_threshold(1);
+    eval(
+        &mut e,
+        r#"
+        var op={scale:2, at:function(x,y){return (x-y)*this.scale}};
+        var fill,resize;
+        (function(){
+          var width=3;
+          resize=function(n){width=n};
+          fill=function(out,f,offset){
+            var k=0;
+            for(var y=0;y<2;y++){
+              for(var x=0;x<width;x++){
+                out[k++]=f.at(x,y)+offset;
+              }
+            }
+            return out;
+          };
+        })();
+        for(var j=0;j<50;j++)fill(new Array(6),op,j);
+    "#,
+    );
+    let Value::Obj(f) = get(&e, "fill") else {
+        panic!()
+    };
+    let b = f.borrow();
+    let Callable::User(u) = &b.call else { panic!() };
+    let chunk = u.func.code.get().unwrap().as_ref().unwrap();
+    assert!(chunk.output_traces.borrow().has_paths());
+    e
+}
+
+#[test]
+fn array_fill_reloads_captures_and_preserves_identity() {
+    let mut e = array_engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            "op.scale=-3;var a=new Array(6);(fill(a,op,1)===a)+':'+a.join()"
+        ),
+        "true:1,-2,-5,4,1,-2"
+    );
+    assert_eq!(
+        eval(&mut e, "resize(2);fill(new Array(4),op,0).join()"),
+        "0,-3,3,0"
+    );
+    assert_eq!(
+        eval(
+            &mut e,
+            "op.at=function(x,y){return x+y};fill(new Array(4),op,1).join()"
+        ),
+        "1,2,2,3"
+    );
+    assert_eq!(
+        eval(&mut e, "Object.keys(a).join()+':'+a.pop()+':'+a.length"),
+        "0,1,2,3,4,5:-2:5"
+    );
+}
+
+#[test]
+fn array_fill_replays_once_after_guards_fail() {
+    let mut e = array_engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var a=new Array(6),seen=0;
+        Object.defineProperty(a, '2', {set:function(v){seen++;throw v}});
+        try{fill(a,op,1)}catch(ex){seen+=ex}
+        seen+':'+a[0]+':'+a[1]+':'+(3 in a)
+    "#
+        ),
+        "6:1:3:false"
+    );
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var b=new Array(6), hits=0;
+        Object.defineProperty(Array.prototype,'4',{set:function(v){hits+=1+v},configurable:true});
+        fill(b,op,7);
+        delete Array.prototype[4];
+        hits+':'+(4 in b)+':'+b[5]
+    "#
+        ),
+        "8:false:9"
+    );
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var reads=0;
+        Object.defineProperty(op,'scale',{get:function(){return ++reads}});
+        fill(new Array(6),op,0).join()+':'+reads
+    "#
+        ),
+        "0,2,6,-4,0,6:6"
+    );
+}
+
+#[test]
+fn array_fill_falls_back_for_partial_or_nonextensible_destinations() {
+    let mut e = array_engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var a=new Array(6);
+        Object.defineProperty(a,'1',{value:71,writable:false});
+        fill(a,op,1).join()
+    "#
+        ),
+        "1,71,5,-1,1,3"
+    );
+    assert_eq!(
+        eval(
+            &mut e,
+            "fill(Object.preventExtensions(new Array(6)),op,1).join()"
+        ),
+        ",,,,,"
+    );
+    assert_eq!(
+        eval(&mut e, "fill(new Array(1),op,0).join()"),
+        "0,2,4,-2,0,2"
+    );
+}
+
+#[test]
+fn array_fill_observes_aliases_and_late_exceptions() {
+    let mut e = array_engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var dst=new Array(6), calls=0;
+        op.at=function(x,y){
+          ++calls;
+          if(y===1 && x===1)throw dst[3];
+          return x===0?y:dst[x-1]+2;
+        };
+        var thrown;
+        try { fill(dst,op,1) } catch (e) { thrown=e }
+        calls+':'+thrown+':'+dst.join()
+        "#
+        ),
+        "5:2:1,4,7,2,,"
+    );
+}

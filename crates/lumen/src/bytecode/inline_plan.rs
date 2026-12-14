@@ -285,6 +285,10 @@ fn eligible<'a>(
     if std::ptr::eq(&**callee_chunk, chunk) {
         return Err("self-recursion");
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if crate::jit::x64::trace::candidate(&callee_chunk.ops).is_some() {
+        return Err("preserve numeric array loop entry");
+    }
     if callee_chunk.ops.len() > max_ops
         || callee_chunk.n_slots > 32
         || !callee_chunk.jit_no_activation()
