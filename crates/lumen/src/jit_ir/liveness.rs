@@ -3,7 +3,12 @@
 use super::Cfg;
 use crate::bytecode::{Chunk, Op};
 
-pub(crate) struct LastUses(Vec<bool>);
+#[derive(Default)]
+pub(crate) struct LastUses {
+    last: Vec<bool>,
+    #[cfg(target_arch = "x86_64")]
+    initial: Vec<bool>,
+}
 
 impl LastUses {
     pub(crate) fn build(chunk: &Chunk, cfg: &Cfg) -> Self {
@@ -16,13 +21,24 @@ impl LastUses {
             || !cfg.handler_roots().is_empty()
             || std::env::var_os("LUMEN_JIT_NO_LAST_USES").is_some()
         {
-            return Self(Vec::new());
+            return Self::default();
         }
-        Self::analyze(chunk.jit_ops(), cfg)
+        let facts = Self::analyze(chunk.jit_ops(), cfg);
+        #[cfg(target_arch = "x86_64")]
+        let facts = Self {
+            initial: first_stores(chunk.jit_ops(), cfg, chunk.jit_frame().0),
+            ..facts
+        };
+        facts
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn initial_store(&self, pc: usize) -> bool {
+        self.initial.get(pc).copied().unwrap_or(false)
     }
 
     pub(crate) fn contains(&self, pc: usize) -> bool {
-        self.0.get(pc).copied().unwrap_or(false)
+        self.last.get(pc).copied().unwrap_or(false)
     }
 
     fn analyze(ops: &[Op], cfg: &Cfg) -> Self {
@@ -69,11 +85,43 @@ impl LastUses {
                         live = reads | (live & !writes);
                     }
                 }
-                return Self(last);
+                return Self {
+                    last,
+                    ..Self::default()
+                };
             }
         }
-        Self(Vec::new())
+        Self::default()
     }
+}
+
+// Non-parameter locals start as Undefined in unaliased frames. Before
+// the first backward target every path advances in bytecode order. The
+// union of all earlier accesses therefore overestimates every incoming
+// path, including skipped branches. Unknown operations touch all slots.
+#[cfg(target_arch = "x86_64")]
+fn first_stores(ops: &[Op], cfg: &Cfg, params: usize) -> Vec<bool> {
+    let mut untouched = u128::MAX.checked_shl(params as u32).unwrap_or(0);
+    let mut stores = Vec::new();
+    for (k, block) in cfg.blocks().iter().enumerate() {
+        if block.predecessors.iter().any(|pred| pred.0 as usize >= k) {
+            break;
+        }
+        for pc in block.start..block.end {
+            if let Op::StoreLocal(slot) = ops[pc] {
+                if untouched & bit(slot) != 0 {
+                    stores.resize(pc + 1, false);
+                    stores[pc] = true;
+                }
+            }
+            let (uses, defs) = effect(&ops[pc]);
+            untouched &= !(uses | defs);
+            if untouched == 0 {
+                return stores;
+            }
+        }
+    }
+    stores
 }
 
 fn bit(slot: u16) -> u128 {
@@ -196,17 +244,47 @@ fn stack_operator(op: &Op) -> bool {
 mod tests {
     use super::*;
 
-    fn last(ops: &[Op]) -> LastUses {
+    fn graph(ops: &[Op]) -> Cfg {
         // These fixtures only need exact depths for loads, stores, branches and returns.
-        let cfg = Cfg::build_with(ops, |pc| {
+        Cfg::build_with(ops, |pc| {
             Some(match ops[pc] {
                 Op::LoadLocal(_) | Op::Undef => (0, 1),
                 Op::StoreLocal(_) | Op::Pop | Op::JumpIfFalse(_) | Op::Return => (1, 0),
                 _ => (0, 0),
             })
         })
-        .unwrap();
-        LastUses::analyze(ops, &cfg)
+        .unwrap()
+    }
+
+    fn last(ops: &[Op]) -> LastUses {
+        LastUses::analyze(ops, &graph(ops))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn initial_stores_exclude_parameters_joins_and_backward_targets() {
+        use Op::*;
+        let ops = [
+            Undef,
+            StoreLocal(0),
+            Undef,
+            JumpIfFalse(6),
+            Undef,
+            StoreLocal(1),
+            Undef,
+            StoreLocal(1),
+            Undef,
+            StoreLocal(2),
+            Undef,
+            StoreLocal(3),
+            LoadLocal(0),
+            JumpIfFalse(15),
+            Jump(10),
+            ReturnUndef,
+        ];
+        let stores = first_stores(&ops, &graph(&ops), 1);
+        let marked: Vec<_> = (0..stores.len()).filter(|&pc| stores[pc]).collect();
+        assert_eq!(marked, [5, 9]);
     }
 
     #[test]

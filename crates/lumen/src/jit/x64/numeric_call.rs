@@ -243,7 +243,7 @@ pub(super) fn poll(a: &mut Asm, depth_off: i32, tick: i32, miss: usize) {
     a.jcc(0x84, miss);
 }
 
-// First-way own numeric field only. A cold or polymorphic miss lets the
+// Own numeric field only. A cold or polymorphic miss lets the
 // ordinary callee populate its cache. No accessor can run inside this entry.
 pub(super) fn field(
     a: &mut Asm,
@@ -273,12 +273,19 @@ pub(super) fn own_entry(
     if let Some(receiver) = receiver {
         a.mem(&[0x4d, 0x8b], 0x9d, receiver + 8);
     }
-    own_entry_tag(a, layout, offsets, cache, layout.exotic_none_tag, miss);
+    own_entry_tag::<{ crate::bytecode::PROP_IC_WAYS }>(
+        a,
+        layout,
+        offsets,
+        cache,
+        layout.exotic_none_tag,
+        miss,
+    );
 }
 
 // r11 is a borrowed receiver. Only callers that have already established
 // a primitive string receiver may request the String prototype tag.
-pub(super) fn own_entry_tag(
+pub(super) fn own_entry_tag<const WAYS: usize>(
     a: &mut Asm,
     layout: &JitLayout,
     offsets: [i32; 11],
@@ -290,29 +297,30 @@ pub(super) fn own_entry_tag(
     let [body, exotic, plain, shape, _, entries, len, size, flags, _, _] = offsets;
     a.bytes(&[0x49, 0xb9]); // r9=callee property cache
     a.bytes(&(cache as u64).to_le_bytes());
-    a.bytes(&[0x41, 0x80, 0xb9]);
-    a.bytes(&IC_OFF_DEPTH.to_le_bytes());
+    a.mem(&[0x4d, 0x8d], 0x9b, body); // r11 = object body
+    a.ordinary(3, plain, exotic, tag, miss);
+    // A Rust cache hit in a secondary way need not change the first way.
+    // Select the matching cell before using either its depth or its slot.
+    // Single-cell sites (instanceof) must never step to the next cell.
+    const STRIDE: usize = size_of::<std::cell::Cell<crate::bytecode::IcState>>();
+    const _: () = assert!(STRIDE <= i8::MAX as usize);
+    a.mem(&[0x41, 0x8b], 0x83, shape);
+    let found = a.label();
+    for way in 0..WAYS {
+        a.mem(&[0x41, 0x39], 0x81, IC_OFF_RECV_SHAPE as i32);
+        if way + 1 == WAYS {
+            a.jcc(0x85, miss);
+        } else {
+            a.jcc(0x84, found);
+            a.bytes(&[0x49, 0x83, 0xc1, STRIDE as u8]); // add r9, stride
+        }
+    }
+    a.bind(found);
+    a.mem(&[0x41, 0x80], 0xb9, IC_OFF_DEPTH as i32);
     a.bytes(&[0]);
     a.jcc(0x85, miss);
-    a.bytes(&[0x49, 0x81, 0xc3]);
-    a.bytes(&body.to_le_bytes());
-    a.bytes(&[0x41, 0x80, 0xbb]);
-    a.bytes(&exotic.to_le_bytes());
-    a.bytes(&[tag]);
-    a.jcc(0x85, miss);
-    a.bytes(&[0x41, 0x80, 0xbb]);
-    a.bytes(&plain.to_le_bytes());
-    a.bytes(&[0]);
-    a.jcc(0x84, miss);
-    a.bytes(&[0x41, 0x8b, 0x81]);
-    a.bytes(&IC_OFF_RECV_SHAPE.to_le_bytes());
-    a.bytes(&[0x41, 0x39, 0x83]);
-    a.bytes(&shape.to_le_bytes());
-    a.jcc(0x85, miss);
-    a.bytes(&[0x41, 0x8b, 0x81]);
-    a.bytes(&IC_OFF_SLOT.to_le_bytes());
-    a.bytes(&[0x49, 0x39, 0x83]);
-    a.bytes(&len.to_le_bytes());
+    a.mem(&[0x41, 0x8b], 0x81, IC_OFF_SLOT as i32);
+    a.mem(&[0x49, 0x39], 0x83, len);
     a.jcc(0x86, miss);
     a.bytes(&[0x48, 0x69, 0xc0]);
     a.bytes(&size.to_le_bytes());
