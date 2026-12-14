@@ -13,6 +13,7 @@ const MAX_REPEAT: usize = 1000;
 const STEP_LIMIT: u64 = 2_000_000;
 const INLINE_CAPTURES: usize = 4;
 
+#[derive(Clone)]
 pub(crate) enum Captures {
     Inline {
         len: u8,
@@ -556,6 +557,55 @@ pub struct ReText {
     ascii_src: Option<crate::lstr::LStr>,
 }
 
+/// Bounded per interpreter, independent of the number and length of prepared subjects.
+/// Weak references prevent address reuse without keeping programs or text buffers alive.
+#[derive(Default)]
+pub(crate) struct CaptureCache {
+    slots: Vec<Option<CaptureEntry>>,
+}
+
+struct CaptureEntry {
+    program: std::rc::Weak<()>,
+    text: std::rc::Weak<ReText>,
+    start: usize,
+    captures: Option<Captures>,
+}
+
+impl CaptureCache {
+    pub(crate) fn exec(&mut self, re: &Regex, text: &Rc<ReText>, start: usize) -> Option<Captures> {
+        // Only cache inline spans. Literal searches already bypass the backtracker.
+        if !re.global || re.ngroups >= INLINE_CAPTURES || re.literal_ascii.is_some() {
+            return re.exec_text_shared(text, start);
+        }
+        const SLOTS: usize = 512;
+        if self.slots.is_empty() {
+            self.slots.resize_with(SLOTS, || None);
+        }
+        let subject = Rc::as_ptr(text);
+        let program = Rc::as_ptr(&re.identity);
+        let hash = start ^ (subject as usize >> 4) ^ (program as usize >> 4);
+        let slot = &mut self.slots[hash % SLOTS];
+        // Manual lastIndex writes, sticky searches and zero-length matches all use
+        // the exact starting element, never an inferred continuation.
+        if let Some(entry) = slot {
+            if entry.start == start
+                && entry.text.as_ptr() == subject
+                && entry.program.as_ptr() == program
+            {
+                return entry.captures.clone();
+            }
+        }
+        let captures = re.exec_text_shared(text, start);
+        *slot = Some(CaptureEntry {
+            program: Rc::downgrade(&re.identity),
+            text: Rc::downgrade(text),
+            start,
+            captures: captures.clone(),
+        });
+        captures
+    }
+}
+
 struct FirstMatch {
     continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
@@ -659,6 +709,13 @@ impl ReText {
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.n_elems
+    }
+
+    pub(crate) fn capture_string(&self, a: usize, b: usize) -> crate::lstr::LStr {
+        match &self.ascii_src {
+            Some(src) => crate::lstr::LStr::from(&src[a..b]),
+            None => self.slice(a, b).into(),
+        }
     }
 
     /// The canonical string for elements `a..b` (surrogate halves recombine).
@@ -964,11 +1021,6 @@ impl Regex {
             }
             None => self.exec_impl(&text.elems[..], start),
         }
-    }
-
-    /// Match for a caller that only observes matcher side effects.
-    pub fn exec_text_discard_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
-        self.exec_text_shared(text, start)
     }
 
     /// Whole-match search for callers that do not need individual captures. Capture groups

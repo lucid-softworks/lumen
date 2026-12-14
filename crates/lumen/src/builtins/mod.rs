@@ -2009,7 +2009,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match re.exec_text_discard_shared(&text, last) {
+    match i.regexp_captures.exec(&re, &text, last) {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
@@ -2028,10 +2028,10 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
             }
             update_regexp_legacy_statics(i, &re, &caps, &text, &input);
             let mut items = Vec::with_capacity(re.ngroups + 1);
-            items.push(Value::from_string(text.slice(start, end)));
+            items.push(Value::Str(text.capture_string(start, end)));
             for g in 1..=re.ngroups {
                 items.push(match caps[g] {
-                    Some((a, b)) => Value::from_string(text.slice(a, b)),
+                    Some((a, b)) => Value::Str(text.capture_string(a, b)),
                     None => Value::Undefined,
                 });
             }
@@ -2055,7 +2055,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                         .iter()
                         .filter(|(n, _)| n == name)
                         .find_map(|(_, idx)| caps.get(*idx).copied().flatten())
-                        .map(|(a, b)| Value::from_string(text.slice(a, b)))
+                        .map(|(a, b)| Value::Str(text.capture_string(a, b)))
                         .unwrap_or(Value::Undefined);
                     set_data(&g, name, v);
                 }
@@ -2106,9 +2106,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 None
             };
             if let Value::Obj(o) = &result {
-                set_data(o, "index", Value::Num(text.unit_index(start) as f64));
-                set_data(o, "input", Value::Str(input));
-                set_data(o, "groups", groups);
+                o.borrow_mut().props.init_regexp_result(
+                    &i.regexp_result_layout,
+                    [
+                        Value::Num(text.unit_index(start) as f64),
+                        Value::Str(input),
+                        groups,
+                    ],
+                );
                 if let Some(ind) = indices {
                     set_data(o, "indices", ind);
                 }

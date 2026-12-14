@@ -913,6 +913,8 @@ pub struct Interp {
     /// pointer) — see [`StrUnits`]. Small LRU: the hot case is one big source string being
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
+    pub(crate) regexp_captures: crate::regex::CaptureCache,
+    pub(crate) regexp_result_layout: std::cell::OnceCell<(u32, [Rc<str>; 3])>,
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
     /// Prepared regex subjects keyed by string identity and Unicode mode. The retained `LStr`
     /// pins each pointer, making the integer key ABA-safe. This cache is deliberately larger
@@ -1536,6 +1538,8 @@ impl Interp {
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
+            regexp_captures: Default::default(),
+            regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
             re_texts: Default::default(),
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
