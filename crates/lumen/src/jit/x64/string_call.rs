@@ -168,7 +168,7 @@ pub(super) fn emit(
     // name only selects candidates. The live call cache proves identity.
     a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]);
     a.mem(&[0x4d, 0x8b], 0x9b, proto);
-    numeric_call::own_entry_tag(
+    numeric_call::own_entry_tag::<1>(
         a,
         layout,
         offsets,

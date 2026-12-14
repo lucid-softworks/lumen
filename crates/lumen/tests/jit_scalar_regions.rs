@@ -251,3 +251,57 @@ fn receiver_survives_nested_calls_reentry_and_non_object_calls() {
     "#,
     );
 }
+
+#[test]
+fn rotating_own_fields_recheck_descriptors_and_slot_positions() {
+    compare(
+        r#"
+        function step(o) { return o.p++; }
+        function read(o) { return o.p * 2 + 1; }
+        function code(o) { return o.text.charCodeAt(o.p); }
+        const a={p:0,text:"abc"}, b={x:9,p:1,text:"def"};
+        const c={text:"ghi",x:8,p:2}, d={x:7,y:6,text:"jkl",p:0};
+        const rows=[a,b,c,d];
+        let sum=0;
+        for (let i=0;i<1200;i++) {
+            const row=rows[i%4];
+            sum+=code(row)+read(row)+step(row);
+            row.p%=3;
+        }
+        let reads=0, writes=0, coercions=0;
+        Object.defineProperty(a,"p",{get(){reads++;return 2},set(n){writes+=n}});
+        Object.defineProperty(b,"p",{writable:false});
+        c.p={valueOf(){coercions++;return 1}};
+        delete d.p;
+        Object.setPrototypeOf(d,{p:7});
+        const result=[sum,code(a),read(a),step(a),step(b),b.p,step(c),c.p,step(d),d.p];
+        function strict(o) { "use strict"; return ++o.p; }
+        for(let j=0;j<200;j++) strict(rows[2+(j%2)]);
+        try { strict(b); } catch(e) { result.push(e.name); }
+        result.concat([reads,writes,coercions,a.text,b.x,c.x,d.x,d.y]).join("/")
+        "#,
+    );
+}
+
+#[test]
+fn borrowed_boolean_conditions_follow_live_tags_and_getters() {
+    compare(
+        r#"
+        function yes(o) { if (o.on) return 1; return 0; }
+        function no(o) { if (!o.on) return 2; return 0; }
+        const o={on:true};
+        let sum=0, calls=0;
+        for(let i=0;i<1000;i++) {
+            o.on=i%3===0;
+            sum+=yes(o)+no(o);
+        }
+        const result=[sum];
+        for (const v of [true,false,null,undefined,{},0,1,NaN,"","x"]) {
+            o.on=v;
+            result.push(yes(o),no(o));
+        }
+        Object.defineProperty(o,"on",{get(){return ++calls===1}});
+        result.concat([yes(o),no(o),calls]).join("/")
+        "#,
+    );
+}
