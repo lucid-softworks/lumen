@@ -3,7 +3,7 @@
 Lumen is a JavaScript **engine** written from scratch in Rust and a **runtime**
 that adds an event loop and host APIs. On Linux x86-64, the CLI defaults to
 the bytecode VM, `mimalloc`, and stackful fibers backed by `corosensei`.
-The standalone engine still defaults to the JIT and uses only the standard library.
+The standalone engine defaults to the JIT and builds with only the Rust standard library.
 
 ## The engine (`crates/lumen`)
 
@@ -192,6 +192,16 @@ The engine also ships a minimal standalone shell (the test262 host, no runtime/h
 ```sh
 cargo build --release -p lumen --bin lumen
 ./target/release/lumen file.js [more.js ...]
+```
+
+For allocation-heavy workloads on Linux x86-64, the standalone shell can
+use the runtime's `mimalloc` backend. This requires a C compiler. It can
+reduce the cost of recycling large object graphs during garbage collection,
+but small, short-lived workloads can run slower. The library leaves the
+choice of global allocator to its embedder.
+
+```sh
+cargo build --release -p lumen --bin lumen --features linux-x64-allocator
 ```
 
 For the standalone engine on Linux x86-64, `bash scripts/build-profiled-engine.sh`

@@ -15,7 +15,22 @@ use std::path::{Path, PathBuf};
 
 use lumen::{Completion, Engine};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-x64-allocator"
+))]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(not(any(
+    target_arch = "wasm32",
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "linux-x64-allocator"
+    )
+)))]
 #[global_allocator]
 static GLOBAL_ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc;
 

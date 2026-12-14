@@ -31,6 +31,8 @@ embed = []
 bench = []
 # Optional stack switching for short-lived Linux x86-64 tooling processes.
 fibers = ["dep:corosensei"]
+# Use the runtime CLI allocator in the standalone Linux x64 shell.
+linux-x64-allocator = ["dep:mimalloc"]
 
 [lints]
 workspace = true
@@ -64,3 +66,4 @@ required-features = ["bench"]
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 corosensei = { version = "0.3", optional = true }
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }
