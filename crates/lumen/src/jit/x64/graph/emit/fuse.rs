@@ -2,6 +2,14 @@
 //! materialized only when the result is live across a boundary.
 use super::*;
 use Op::*;
+// r10d/r11d hold the backing array and current index on a single-entry
+// counted loop. Generic graph operations use neither register. Calls and
+// nested indexed loops cancel the shortcut before the latch is emitted.
+pub(super) struct Induction {
+    latch: usize,
+    label: usize,
+    index: u16,
+}
 impl Emitter<'_> {
     pub(super) fn fuse(
         &mut self,
@@ -12,6 +20,26 @@ impl Emitter<'_> {
         pc: usize,
         pcs: &[usize],
     ) -> Option<Option<usize>> {
+        // StoreLocal and the indexed helpers leave their result in eax.
+        // Only forward along fallthrough inside the same basic block.
+        let forwarded = self.forwarded.take().filter(|&(at, _)| at == pc);
+        let load_first = |e: &mut Self, slot| {
+            if forwarded != Some((pc, slot)) {
+                e.load(local(slot));
+            }
+        };
+        if self.induction.as_ref().is_some_and(|l| l.latch == pc) {
+            let l = self.induction.take()?;
+            // The previous index was below a private array length, itself
+            // bounded by the arena. Preserve the final index on loop exit.
+            self.a.bytes(&[0x41, 0xff, 0xc3, 0x44, 0x89, 0xd9]);
+            self.a.mem(&[0x89], 0x8f, local(l.index));
+            self.a.bytes(&[0x41, 0xff, 0xcd]);
+            self.fail(0x84);
+            self.a.bytes(&[0x44, 0x89, 0xd0]);
+            self.a.jmp(l.label);
+            return Some(Some(2));
+        }
         if let Some(n) = self.compare_fields(c, ops, pc, pcs, sp) {
             return Some(Some(n));
         }
@@ -25,7 +53,7 @@ impl Emitter<'_> {
         {
             if let Some(JumpIfFalse(to)) = c.jit_ops().get(*t as usize) {
                 if *t as usize > pc + 4 && *to as usize > pc + 4 {
-                    self.load(local(*x));
+                    load_first(self, *x);
                     self.load_c(local(*y));
                     self.cmp(NULL);
                     self.fail(0x8c);
@@ -57,7 +85,7 @@ impl Emitter<'_> {
         }
         if count == 1 {
             match ops[0] {
-                LoadLocal(s) => self.load(local(s)),
+                LoadLocal(s) => load_first(self, s),
                 LoadThis => self.load(0),
                 GetPropThis(n, _) => {
                     self.load(0);
@@ -71,7 +99,7 @@ impl Emitter<'_> {
                     }
                 }
                 GetPropLocal(s, n, _) => {
-                    self.load(local(s));
+                    load_first(self, s);
                     self.get(c.jit_name(n))?
                 }
                 LoadName(n, _) => {
@@ -143,17 +171,24 @@ impl Emitter<'_> {
                             unreachable!()
                         };
                         let after = count + 2 + usize::from(arg.is_some());
-                        if let Some(JumpIfFalse(t)) = ops.get(after) {
+                        // A shared condition may itself be a block entry.
+                        // Branch directly on this edge only, leaving the
+                        // original condition available to other predecessors.
+                        let record = self
+                            .m
+                            .resolve(((self.m.array - REF) / STRIDE) as usize, key)
+                            != id(j);
+                        if let Some(JumpIfFalse(t)) = c.jit_ops().get(pc + after) {
                             if *t as usize > pc + after
                                 && pc + after + 1 < pcs.len()
-                                && self.predicate(f, pcs[*t as usize])?
+                                && self.predicate(f, pcs[*t as usize], record)?
                             {
                                 self.a.jmp(pcs[pc + after + 1]);
                                 self.a.bind(next);
                                 continue;
                             }
                         }
-                        if !self.leaf(f, arg)? {
+                        if !self.leaf(f, arg, record)? {
                             self.store(sp);
                             if let Some(offset) = arg {
                                 self.load(offset);
@@ -242,7 +277,10 @@ impl Emitter<'_> {
             }
             Some(StoreLocal(s)) => {
                 self.store(local(*s));
-                count += 1
+                count += 1;
+                if count < ops.len() {
+                    self.forwarded = Some((pc + count, *s));
+                }
             }
             Some(Pop) => count += 1,
             Some(Return) => {
@@ -303,8 +341,22 @@ impl Emitter<'_> {
         Some(())
     }
 
+    // Dispatch just checked the reference and the resolved method.
+    // When Array.prototype cannot select this target, both fresh and
+    // linked receivers have ordinary field offsets.
+    fn receiver_get(&mut self, key: &str, record: bool) -> Option<()> {
+        if record && self.m.field(key) && key != "length" {
+            self.heap(0x8b, 7, self.m.offset(key)?);
+            self.cmp(MISS);
+            self.fail(0x84);
+            Some(())
+        } else {
+            self.get(key)
+        }
+    }
+
     // Lower a numeric predicate used as a branch directly to flags.
-    fn predicate(&mut self, c: &Chunk, otherwise: usize) -> Option<bool> {
+    fn predicate(&mut self, c: &Chunk, otherwise: usize, record: bool) -> Option<bool> {
         let [GetPropThis(n, _), LoadName(g, _), GetProp(p, _), op @ (EqEq | NotEq), Return, ReturnUndef] =
             c.jit_ops()
         else {
@@ -313,7 +365,7 @@ impl Emitter<'_> {
         let Some(off) = self.m.global_field(c.jit_name(*g), c.jit_name(*p)) else {
             return Some(false);
         };
-        self.get(c.jit_name(*n))?;
+        self.receiver_get(c.jit_name(*n), record)?;
         self.cmp(INT);
         self.fail(0x8d);
         self.a.bytes(&[0x41, 0x8b, 0x8f]);
@@ -339,7 +391,7 @@ impl Emitter<'_> {
         )
     }
 
-    fn leaf(&mut self, c: &Chunk, arg: Option<i32>) -> Option<bool> {
+    fn leaf(&mut self, c: &Chunk, arg: Option<i32>, record: bool) -> Option<bool> {
         match c.jit_ops() {
             [ReturnUndef] => {
                 self.a.bytes(&[0xb8]);
@@ -352,15 +404,17 @@ impl Emitter<'_> {
                 self.a.bytes(&[0xb8]);
                 self.imm(v)
             }
-            [GetPropThis(n, _), Return, ReturnUndef] => self.get(c.jit_name(*n))?,
+            [GetPropThis(n, _), Return, ReturnUndef] => {
+                self.receiver_get(c.jit_name(*n), record)?
+            }
             [GetPropThis(n, _), GetProp(m, _), Return, ReturnUndef] => {
-                self.get(c.jit_name(*n))?;
+                self.receiver_get(c.jit_name(*n), record)?;
                 self.get(c.jit_name(*m))?
             }
             [GetPropThis(n, _), LoadLocal(0), GetElem, Return, ReturnUndef]
                 if arg.is_some() && c.jit_frame().0 == 1 =>
             {
-                self.get(c.jit_name(*n))?;
+                self.receiver_get(c.jit_name(*n), record)?;
                 self.array_check();
                 self.load_c(arg?);
                 self.a.bytes(&[0x41, 0x3b, 0x4c, 7, 4]);
@@ -374,7 +428,7 @@ impl Emitter<'_> {
                     && c.jit_frame().0 == 1
                     && self.array_method(c.jit_name(*k), true) =>
             {
-                self.get(c.jit_name(*n))?;
+                self.receiver_get(c.jit_name(*n), record)?;
                 self.push(arg?);
                 self.a.bytes(&[0xb8]);
                 self.imm(UNDEF);
@@ -382,7 +436,7 @@ impl Emitter<'_> {
             [GetPropThis(n, _), GetMethod(k, _), CallWithThis(0, _), Return, ReturnUndef]
                 if self.array_method(c.jit_name(*k), false) =>
             {
-                self.get(c.jit_name(*n))?;
+                self.receiver_get(c.jit_name(*n), record)?;
                 self.pop();
             }
             [GetPropThis(n, _), LoadName(g, _), GetProp(p, _), op @ (EqEq | NotEq), Return, ReturnUndef] =>
@@ -390,7 +444,7 @@ impl Emitter<'_> {
                 let Some(off) = self.m.global_field(c.jit_name(*g), c.jit_name(*p)) else {
                     return Some(false);
                 };
-                self.get(c.jit_name(*n))?;
+                self.receiver_get(c.jit_name(*n), record)?;
                 self.cmp(INT);
                 self.fail(0x8d);
                 self.a.bytes(&[0x41, 0x8b, 0x8f]);
@@ -493,12 +547,51 @@ impl Emitter<'_> {
         self.a.bytes(&[0x81, 0xf9]);
         self.imm(INT);
         self.fail(0x83);
+        self.induction = None;
+        let end = *t as usize;
+        if self.trace.is_none()
+            && self.probe.is_none()
+            && end >= pc + 13
+            && slot != *i
+            && matches!(c.jit_ops().get(end-2..end),Some([UpdateLocal(x,UpdKind::IncDiscard),Jump(to)]) if x==i && *to as usize==pc)
+            && c.jit_ops().iter().enumerate().all(|(at, op)| {
+                let body = (pc..end - 2).contains(&at);
+                match *op {
+                    Jump(to) | JumpIfFalse(to) | JumpIfFalsePeek(to) | JumpIfTruePeek(to) => {
+                        let to = to as usize;
+                        to <= pc || to >= end || (body && to < end - 1)
+                    }
+                    StoreLocal(x) | UpdateLocal(x, _) if body => x != slot && x != *i,
+                    SetProp(..) | SetPropDrop(..) | SetPropThisDrop(..) | SetPropLocalDrop(..)
+                    | UpdateProp(..)
+                        if body =>
+                    {
+                        false
+                    }
+                    _ => true,
+                }
+            })
+        {
+            let label = self.a.label();
+            self.a.bytes(&[0x41, 0x89, 0xc2, 0x41, 0x89, 0xcb]);
+            self.a.bind(label);
+            self.induction = Some(Induction {
+                latch: end - 2,
+                label,
+                index: *i,
+            });
+        }
+        // Array element writes and pushes can alias this array. Both
+        // the length and the data pointer must stay inside the loop.
         self.a.bytes(&[0x41, 0x3b, 0x4c, 7, 4]);
         self.a.jcc(0x83, pcs[*t as usize]);
         self.heap(0x8b, 7, 12);
         self.a.bytes(&[0x8d, 4, 0x88]);
         self.heap(0x8b, 7, 0);
         self.store(local(*dest));
+        if ops.len() > 11 {
+            self.forwarded = Some((pc + 11, *dest))
+        }
         Some(11)
     }
 }
@@ -557,6 +650,9 @@ impl Emitter<'_> {
             self.a.bytes(&[0x8d, 0x44, 0x88, 0xfc]);
             self.heap(0x8b, 7, 0);
             self.store(local(*dest));
+            if ops.len() > 10 {
+                self.forwarded = Some((pc + 10, *dest))
+            }
             return Some(10);
         }
         None

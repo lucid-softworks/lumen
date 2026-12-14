@@ -22,6 +22,8 @@ struct Emitter<'a> {
     log: bool,
     layout: Option<visit::Layout>,
     record_receiver: bool,
+    forwarded: Option<(usize, u16)>,
+    induction: Option<fuse::Induction>,
 }
 pub(super) fn generate(
     m: &Model,
@@ -72,6 +74,8 @@ pub(super) fn generate(
         log,
         layout: None,
         record_receiver: false,
+        forwarded: None,
+        induction: None,
         probe,
         trace,
     };
@@ -133,6 +137,8 @@ impl Emitter<'_> {
         self.imm(REF + off)
     }
     fn function(&mut self, c: &Chunk, num: usize) -> Option<()> {
+        self.forwarded = None;
+        self.induction = None;
         let cfg = Cfg::build(c).ok()?;
         if cfg.jit_stack_capacity() > 64 {
             return None;
@@ -184,8 +190,34 @@ impl Emitter<'_> {
             self.load(0);
             self.writable()
         }
+        // Slots assigned before their first read in the entry block
+        // need no undefined store. Nested frames start above all locals.
+        let mut assigned = 0u64;
+        let mut read = 0u64;
+        for op in ops {
+            match *op {
+                Op::StoreLocal(s) if s < 64 => assigned |= (1u64 << s) & !read,
+                Op::LoadLocal(s)
+                | Op::GetPropLocal(s, ..)
+                | Op::SetPropLocalDrop(s, ..)
+                | Op::GetElemLocal(s)
+                | Op::SetElemLocalDrop(s)
+                | Op::UpdateLocal(s, _)
+                    if s < 64 =>
+                {
+                    read |= 1u64 << s
+                }
+                Op::Jump(..)
+                | Op::JumpIfFalse(..)
+                | Op::JumpIfTruePeek(..)
+                | Op::JumpIfFalsePeek(..) => break,
+                _ => {}
+            }
+        }
         for k in params..slots {
-            self.literal(local(k as u16), UNDEF)
+            if self.m.persistent || assigned & (1u64 << k) == 0 {
+                self.literal(local(k as u16), UNDEF)
+            }
         }
         let mut block_end = vec![ops.len(); ops.len()];
         for op in ops {
