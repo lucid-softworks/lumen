@@ -27,27 +27,44 @@ const MAX_CLASS: usize = 1024;
 /// 16-byte class granularity (also the maximum supported alignment for cached blocks).
 const STEP: usize = 16;
 const NUM_CLASSES: usize = MAX_CLASS / STEP;
-/// Maximum cached storage for one size class. Keeping the bound in bytes rather than items is
-/// important: a 65,536-item limit allowed the 64 classes to retain just over 2 GiB per thread.
-/// This bounds the complete thread-local cache to 16 MiB while preserving a deeper free list for
-/// the small, hot allocation classes.
-const BYTES_PER_CLASS: usize = 256 * 1024;
-
-const fn class_caps() -> [usize; NUM_CLASSES] {
-    let mut caps = [0; NUM_CLASSES];
-    let mut class = 0;
-    while class < NUM_CLASSES {
-        caps[class] = BYTES_PER_CLASS / ((class + 1) * STEP);
-        class += 1;
-    }
-    caps
-}
-
-const CLASS_CAPS: [usize; NUM_CLASSES] = class_caps();
+/// A thread can keep at most 16 MiB. Reserve a small list per class so a burst of
+/// one size cannot evict all other sizes, and let active classes share the rest.
+/// A fixed equal split wastes most of the budget on object-heavy workloads.
+const RESERVED_PER_CLASS: usize = 64 * 1024;
+const SHARED_BYTES: usize = 16 * 1024 * 1024 - NUM_CLASSES * RESERVED_PER_CLASS;
 
 struct Cache {
     heads: [Cell<*mut u8>; NUM_CLASSES],
-    counts: [Cell<usize>; NUM_CLASSES],
+    bytes: [Cell<usize>; NUM_CLASSES],
+    shared: Cell<usize>,
+}
+
+impl Cache {
+    #[inline]
+    fn claim(&self, class: usize) -> bool {
+        let size = (class + 1) * STEP;
+        let bytes = self.bytes[class].get() + size;
+        // Charge the entire block that straddles the reserved limit to the pool.
+        if bytes > RESERVED_PER_CLASS {
+            let shared = self.shared.get() + size;
+            if shared > SHARED_BYTES {
+                return false;
+            }
+            self.shared.set(shared);
+        }
+        self.bytes[class].set(bytes);
+        true
+    }
+
+    #[inline]
+    fn release(&self, class: usize) {
+        let size = (class + 1) * STEP;
+        let bytes = self.bytes[class].get();
+        if bytes > RESERVED_PER_CLASS {
+            self.shared.set(self.shared.get() - size);
+        }
+        self.bytes[class].set(bytes - size);
+    }
 }
 
 impl Drop for Cache {
@@ -59,7 +76,8 @@ impl Drop for Cache {
 thread_local! {
     static CACHE: Cache = Cache {
         heads: [const { Cell::new(std::ptr::null_mut()) }; NUM_CLASSES],
-        counts: [const { Cell::new(0) }; NUM_CLASSES],
+        bytes: [const { Cell::new(0) }; NUM_CLASSES],
+        shared: Cell::new(0),
     };
 }
 
@@ -79,10 +97,11 @@ fn class_layout(class: usize) -> Layout {
 }
 
 fn drain(cache: &Cache) {
+    cache.shared.set(0);
     for (k, head) in cache.heads.iter().enumerate() {
         let layout = class_layout(k);
         let mut p = head.replace(std::ptr::null_mut());
-        cache.counts[k].set(0);
+        cache.bytes[k].set(0);
         while !p.is_null() {
             let next = unsafe { *(p as *mut *mut u8) };
             unsafe { System.dealloc(p, layout) };
@@ -122,9 +141,10 @@ impl ClassAlloc {
     /// system allocator immediately before the process address space is reclaimed.
     pub fn exit(code: i32) -> ! {
         let _ = CACHE.try_with(|cache| {
-            for (head, count) in cache.heads.iter().zip(&cache.counts) {
+            cache.shared.set(0);
+            for (head, bytes) in cache.heads.iter().zip(&cache.bytes) {
                 head.set(std::ptr::null_mut());
-                count.set(0);
+                bytes.set(0);
             }
         });
         std::process::exit(code);
@@ -139,7 +159,7 @@ unsafe impl GlobalAlloc for ClassAlloc {
                     let p = c.heads[class].get();
                     if !p.is_null() {
                         c.heads[class].set(unsafe { *(p as *mut *mut u8) });
-                        c.counts[class].set(c.counts[class].get() - 1);
+                        c.release(class);
                     }
                     p
                 })
@@ -156,10 +176,9 @@ unsafe impl GlobalAlloc for ClassAlloc {
         if let Some(class) = class_of(layout.size(), layout.align()) {
             let cached = CACHE
                 .try_with(|c| {
-                    if c.counts[class].get() < CLASS_CAPS[class] {
+                    if c.claim(class) {
                         unsafe { *(ptr as *mut *mut u8) = c.heads[class].get() };
                         c.heads[class].set(ptr);
-                        c.counts[class].set(c.counts[class].get() + 1);
                         true
                     } else {
                         false
@@ -201,6 +220,39 @@ unsafe impl GlobalAlloc for ClassAlloc {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn hot_classes_share_a_bounded_pool_without_starving_small_lists() {
+        std::thread::spawn(|| {
+            CACHE.with(|cache| {
+                // 48-byte blocks do not divide the reserved allowance evenly.
+                let hot = 2;
+                let size = (hot + 1) * STEP;
+                let reserved = RESERVED_PER_CLASS / size;
+                for _ in 0..reserved {
+                    assert!(cache.claim(hot));
+                }
+                assert_eq!(cache.shared.get(), 0);
+                for _ in 0..SHARED_BYTES / size {
+                    assert!(cache.claim(hot));
+                }
+                assert!(!cache.claim(hot));
+                assert_eq!(cache.shared.get(), SHARED_BYTES);
+                assert!(cache.claim(0));
+                cache.release(hot);
+                assert!(cache.claim(hot));
+                for _ in 0..SHARED_BYTES / size {
+                    cache.release(hot);
+                }
+                assert_eq!(cache.shared.get(), 0);
+                assert_eq!(cache.bytes[hot].get(), reserved * size);
+                drain(cache);
+                assert!(cache.bytes.iter().all(|bytes| bytes.get() == 0));
+            });
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn allocations_during_thread_teardown_fall_back_to_system() {

@@ -51,17 +51,24 @@ impl Default for FrameExtra {
 impl FnFrame {
     /// Snapshot only callee identity; the hidden local owns the function throughout
     /// the inline. Weak snapshots neither prolong reachability nor change frame ABI.
+    #[inline]
     pub(crate) fn record_inline(
         &mut self,
         state: *const InlineFrame,
-        mut local: impl FnMut(u16) -> Value,
+        local: impl FnMut(u16) -> Value,
     ) {
         self.inline = state;
         // The executing activation owns the immutable metadata chain.
-        let mut current = unsafe { state.as_ref() };
-        if !current.is_some_and(|inline| inline.dynamic) {
-            return;
+        if let Some(inline) = unsafe { state.as_ref() }.filter(|inline| inline.dynamic) {
+            self.record_dynamic_callees(inline, local);
         }
+    }
+
+    // Keep the snapshot walk and its allocation paths out of the prologue of
+    // every JIT helper. Static chains only need the pointer update above.
+    #[inline(never)]
+    fn record_dynamic_callees(&mut self, head: &InlineFrame, mut local: impl FnMut(u16) -> Value) {
+        let mut current = Some(head);
         while let Some(inline) = current {
             if let Some(slot) = inline.callee_slot {
                 let Value::Obj(callee) = local(slot) else {
