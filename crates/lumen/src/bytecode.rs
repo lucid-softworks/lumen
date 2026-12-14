@@ -253,7 +253,7 @@ impl IcState {
 /// `repr(C)` with this field order gives the JIT call template fixed byte offsets for its
 /// inline way-1 probe: callee@0, env@8, chunk@16, code@24, global_env@32, strict@40,
 /// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 104-byte stride inside
-/// [`CallSite::entries`].
+/// [`CallSite::entries`] (compile-asserted in jit.rs).
 #[repr(C)]
 pub struct CallIc {
     /// Stored `Rc` pointer of the callee function object; 0 = empty.
@@ -279,17 +279,15 @@ pub struct CallIc {
     /// (the asm sequence's tag-byte slot init suffices); bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
-    // Use the two x64 padding holes so a per-closure binding does not grow a call site.
-    #[cfg(target_arch = "x86_64")]
-    pub intrinsic: u8,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
     /// is never reassigned) — the inline-recompile trigger needs the AST.
     pub func: *const crate::ast::Function,
     /// [`CALL_IC_EPOCH`] at fill time; a mismatch forces a re-fill (so a fresh second-stage
     /// compile of the callee replaces the cached chunk/code pointers).
     pub epoch: u32,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) binding_gen: u32,
+    /// The pinned machine code's stack bound, in the padding before chunk_raw.
+    /// The direct entry's frame-fit guard caps this at FRAME_BUF.
+    pub max_stack: u32,
     /// `Rc::as_ptr` of the callee's chunk — what `ctx.chunk` holds (the direct-call sequence
     /// swaps it in without the RcBox-offset arithmetic a `*const Rc<Chunk>` deref would need).
     /// NULL for a NATIVE entry (see `native`) — every machine-code consumer that dereferences
@@ -298,7 +296,12 @@ pub struct CallIc {
     /// The callee machine code's entry address (`JitCode::mem`).
     pub code_mem: *const u8,
     /// The callee's pc→code-offset table data pointer (`JitCode::pc_offsets.as_ptr()`).
+    #[cfg(not(target_arch = "x86_64"))]
     pub pc_offs_ptr: *const u32,
+    // x64 resolves catch targets from the chunk on unwind, leaving this
+    // pointer slot available for a generation-guarded closure binding.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding: *const crate::interpreter::Binding,
     /// Native-callee entry: the builtin's fn pointer (0 = a user-function entry). A hit
     /// invokes it straight from the IC — no receiver borrow, no `Callable` dispatch, no
     /// re-probe. Identity/epoch/realm guards are exactly the user-entry ones; the callee
@@ -307,11 +310,9 @@ pub struct CallIc {
     pub native: usize,
     /// Intrinsic id for a native entry the call template can inline entirely (0 = none;
     /// see `INTRINSIC_ASCII_CODE_UNIT`). Filled from the fn pointer at record time.
-    #[cfg(not(target_arch = "x86_64"))]
     pub intrinsic: u8,
-    /// Valid only for this exact callee's environment at binding_gen.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) binding: *const crate::interpreter::Binding,
+    pub(crate) binding_gen: u32,
 }
 
 /// [`CallIc::direct`] bit 4: the callee needs an activation environment (captured locals or
@@ -324,9 +325,10 @@ pub const CALL_IC_NEEDS_ENV: u8 = 16;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
-/// A direct call may have a numeric trace, graph or nested array entry.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) const CALL_IC_SPECIALIZED: u8 = 64;
+pub(crate) const CALL_IC_ARRAY_LOOP: u8 = 64;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) const CALL_IC_GRAPH_PROBE: u8 = 128;
 
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
 /// in-bounds index case to a byte load (see `crate::lstr::ASCII_HINT`).
@@ -343,6 +345,9 @@ pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
+
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
 
 impl CallIc {
     /// Unlike the callee chunk's name site, each call-cache way identifies
@@ -383,8 +388,10 @@ impl CallIc {
         direct: 0,
         func: std::ptr::null(),
         epoch: 0,
+        max_stack: 0,
         chunk_raw: std::ptr::null(),
         code_mem: std::ptr::null(),
+        #[cfg(not(target_arch = "x86_64"))]
         pc_offs_ptr: std::ptr::null(),
         native: 0,
         intrinsic: 0,
@@ -504,6 +511,8 @@ pub enum Op {
     /// [`Op::StoreName`] with a per-site generation-checked name cache.
     StoreNameCached(u32, u32),
     LoadThis,
+    /// The active named function expression, read from its physical call frame.
+    LoadCallee,
     /// Resolve lexical this at the read, preserving derived-constructor TDZ semantics.
     LoadLexicalThis,
     /// `obj.name`. First operand is the name index; second is the per-site inline-cache index into
@@ -745,8 +754,8 @@ pub struct Chunk {
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
     instance_capacity_hint: u8,
-    /// Field count learned from a structurally proven `initialize.apply(this, arguments)`
-    /// forwarder. Once set it is as stable as the immutable forwarding/initializer chunks.
+    /// Allocation hint from an initializer forwarder or a completed constructor
+    /// with conditional stores. Never used to infer the actual shape or field count.
     forwarded_capacity_hint: std::cell::Cell<u8>,
     /// Inner function templates for `MakeClosure`.
     funcs: Vec<Rc<Function>>,
@@ -986,10 +995,12 @@ struct CaptureScan {
     /// Declared-name scopes, innermost last, each tagged with the function-nesting depth it
     /// belongs to (0 = the function being compiled) and its push serial.
     scopes: Vec<(FastSet<String>, u32, u32)>,
-    /// The outer named function expression can omit its private self environment only if
-    /// no reference uses this spelling. Shadowed references conservatively keep the fallback.
+    /// Track uses of the private name separately from parameters and declarations
+    /// that shadow it. Only an uncaptured, unshadowed self binding gets a slot.
     self_name: Option<String>,
     self_referenced: bool,
+    self_shadowed: bool,
+    self_tail: bool,
     fn_depth: u32,
     /// Names resolving from depth > 0 to a depth-0 scope.
     captured: FastSet<String>,
@@ -1142,12 +1153,14 @@ fn hoisted_vars_stmt(s: &Stmt, top: bool, strict: bool, out: &mut FastSet<String
 }
 
 impl CaptureScan {
-    /// Analyze `func`, returning (captured names, inner-arrow-reads-this) or `None` to bail.
-    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>)> {
+    /// Collect captures, lexical this, block bindings and the need for a self slot.
+    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>, bool)> {
         let mut sc = CaptureScan {
             scopes: Vec::new(),
             self_name: func.is_fn_expr.then(|| func.name.clone()).flatten(),
             self_referenced: false,
+            self_shadowed: false,
+            self_tail: false,
             fn_depth: 0,
             captured: Default::default(),
             depth0_inner_decls: Default::default(),
@@ -1161,11 +1174,16 @@ impl CaptureScan {
             arrow_path: vec![func.is_arrow],
         };
         sc.fn_body(func)?;
-        if sc.self_referenced {
-            log_bail(
-                "fn",
-                "named function expression references its self binding",
-            );
+        // A read-only self binding can live in a local. Captures need a real
+        // environment, and defaults run before the normal body prologue.
+        if sc.self_referenced
+            && (sc.self_shadowed
+                || (func.is_strict && sc.self_tail)
+                || func.is_async
+                || func.is_arrow
+                || func.params.iter().any(|p| p.default.is_some())
+                || sc.captured.contains(func.name.as_ref()?))
+        {
             return None;
         }
         // A captured name declared by an inner depth-0 scope needs per-block freshness —
@@ -1196,7 +1214,7 @@ impl CaptureScan {
             sc.captured.remove(n);
         }
         homed.sort(); // deterministic cap_init order
-        Some((sc.captured, sc.env_this, homed))
+        Some((sc.captured, sc.env_this, homed, sc.self_referenced))
     }
 
     fn push_scope(&mut self, names: FastSet<String>) {
@@ -1248,15 +1266,17 @@ impl CaptureScan {
         if !func.is_arrow {
             names.insert("arguments".to_string());
         }
-        if func.is_fn_expr {
-            if let Some(n) = &func.name {
-                names.insert(n.clone());
-            }
-        }
         if !hoisted_vars(&func.body, true, func.is_strict, &mut names) {
             return None;
         }
         self.declare_lexicals(&func.body, &mut names);
+        if func.is_fn_expr {
+            if let Some(n) = &func.name {
+                if !names.insert(n.clone()) && self.fn_depth == 0 {
+                    self.self_shadowed = true;
+                }
+            }
+        }
         self.push_scope(names);
         // Parameter defaults evaluate in the function scope.
         for p in &func.params {
@@ -1449,6 +1469,20 @@ impl CaptureScan {
             Stmt::FuncDecl(f) => self.inner_fn(f),
             Stmt::Return(e) => {
                 if let Some(e) = e {
+                    // Strict tail calls rely on the interpreter trampoline.
+                    // Include every expression form that eval_return_expr
+                    // can descend into, even for an indirect call.
+                    if self.fn_depth == 0 && self.self_name.is_some() {
+                        self.self_tail |= matches!(
+                            e,
+                            Expr::Call { .. }
+                                | Expr::TaggedTemplate { .. }
+                                | Expr::Cond { .. }
+                                | Expr::Logical { .. }
+                                | Expr::Seq(_)
+                                | Expr::Paren(_)
+                        );
+                    }
                     self.expr(e)?;
                 }
                 Some(())
@@ -1975,7 +2009,7 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lets)) = CaptureScan::run(func) else {
+    let Some((captured, env_this, block_lets, bind_self)) = CaptureScan::run(func) else {
         if tier_logging() {
             let head: String = func
                 .source
@@ -2079,6 +2113,15 @@ fn compile_inner(
         }
     }
     c.n_params = func.params.len();
+    if bind_self {
+        // The same chunk can serve many different closures. Materialize the
+        // current callee once per call. Const writes cause a compiler bailout.
+        let name = func.name.as_deref()?;
+        let slot = c.fresh_slot(name);
+        c.scope_bind(name, slot, true);
+        c.emit(Op::LoadCallee);
+        c.emit(Op::StoreLocal(slot));
+    }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
     // order: parameter binding precedes var/function hoisting).
     for (slot, d, cap) in defaulted {
@@ -4945,6 +4988,7 @@ fn run_vm(
                 chunk.store_name_ic(i, env, n, c, v)?;
             }
             Op::LoadThis => stack.push(this_val.clone()),
+            Op::LoadCallee => stack.push(Value::Obj(i.fn_frames.last().unwrap().callee())),
             Op::LoadLexicalThis => stack.push(i.lexical_this(env)?),
             Op::GetProp(n, c) => {
                 let obj = pop!();
@@ -6430,11 +6474,15 @@ impl Chunk {
             f |= CALL_IC_NUMERIC;
         }
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        if self.graph_code.get().is_some()
-            || (self.uses_this() && !matches!(self.numeric_trace.get(), Some(None)))
-            || code.has_array_guards()
         {
-            f |= CALL_IC_SPECIALIZED;
+            if code.has_array_guards() {
+                f |= CALL_IC_ARRAY_LOOP;
+            }
+            // The one-shot recompiler may still publish a graph on the
+            // original chunk without invalidating an existing call site.
+            if !self.inline_attempted.get() || self.graph_code.get().is_some() {
+                f |= CALL_IC_GRAPH_PROBE;
+            }
         }
         f
     }
@@ -6574,6 +6622,7 @@ impl Chunk {
             | Op::LoadCap(_)
             | Op::LoadName(..)
             | Op::LoadThis
+            | Op::LoadCallee
             | Op::LoadLexicalThis
             | Op::MakeClosure(..) => (0, 1),
             Op::Dup => (1, 2),
@@ -8098,6 +8147,38 @@ unsafe fn jit_new_inner(
     Ok(())
 }
 
+impl IcState {
+    /// The caller has proved an ordinary receiver with this entry's
+    /// pre-transition shape. Recheck the live prototype and descriptors
+    /// before moving the value. A miss leaves both operands untouched.
+    #[inline]
+    pub(crate) fn try_create(
+        self,
+        receiver: &mut crate::value::Object,
+        name: &Rc<str>,
+        value: &mut Value,
+    ) -> bool {
+        if self.depth != IC_CREATE || !receiver.extensible {
+            return false;
+        }
+        let epoch = crate::value::proto_epoch();
+        let proto = receiver
+            .proto
+            .as_ref()
+            .map_or(0, |p| Rc::as_ptr(p) as usize);
+        let cached = ((u64::from(self.mid2_shape) << 32) | u64::from(self.slot)) as usize;
+        if self.mid_shape != epoch || epoch == u32::MAX || proto != cached {
+            return false;
+        }
+        receiver.props.append_new(
+            name.clone(),
+            crate::value::Property::plain(std::mem::take(value)),
+            self.holder_shape,
+        );
+        true
+    }
+}
+
 /// Dedicated property-store entry (same contract as [`jit_exec`]): straight into
 /// [`crate::interpreter::Interp::set_prop_ic`] for the four store shapes, skipping the
 /// generic op decode — creation-heavy code (`node.value = x` on a shape that lacks the key)
@@ -8107,11 +8188,35 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     pc: u32,
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
-    let _wide_slots = unsafe { JitWideSlots::enter(ctx) };
     let ctx = &mut *ctx;
     jit_opstat(ctx, pc);
     let i = &mut *ctx.interp;
     let chunk = &*ctx.chunk;
+    // A cached creation cannot call JS or depend on strictness. Borrow
+    // the receiver directly, before setting up a possibly reentrant write.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) = chunk.ops[pc as usize] {
+        let st = chunk.caches[c as usize].get();
+        if st.depth == IC_CREATE && !ctx.slots_packed {
+            let receiver = match chunk.ops[pc as usize] {
+                Op::SetPropLocalDrop(slot, ..) => &*ctx.slots.add(slot as usize),
+                _ => &*ctx.this_raw,
+            };
+            if let Value::Obj(o) = receiver {
+                let mut b = o.borrow_mut();
+                if b.ic_plain.get()
+                    && matches!(b.exotic, crate::value::Exotic::None)
+                    && b.props.shape() == st.recv_shape
+                    && st.try_create(&mut b, &chunk.names[n as usize], &mut *sp.sub(1))
+                {
+                    return crate::jit::SpFlag {
+                        sp: sp.sub(1),
+                        flag: 0,
+                    };
+                }
+            }
+        }
+    }
     let saved_strict = write_strictness::enter(i, chunk, pc);
     let r: Result<(), Abrupt> = (|| match chunk.ops[pc as usize] {
         Op::SetProp(n, c) => {
@@ -8139,18 +8244,19 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
         Op::SetPropThisDrop(n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let this = (*ctx.this_raw).clone();
-            i.set_prop_ic(
-                &this,
-                &chunk.names[n as usize],
-                v,
-                &chunk.caches[c as usize],
-            )
+            let this = &*ctx.this_raw;
+            i.set_prop_ic(this, &chunk.names[n as usize], v, &chunk.caches[c as usize])
         }
         Op::SetPropLocalDrop(s, n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let obj = (*ctx.slots.add(s as usize)).clone();
+            // Only the receiver is needed. Leave packed locals in place,
+            // including across a setter that re-enters JavaScript.
+            let obj = if ctx.slots_packed {
+                crate::value::PackedValue::clone_raw(ctx.slots.cast::<u64>().add(s as usize))
+            } else {
+                (*ctx.slots.add(s as usize)).clone()
+            };
             if matches!(obj, Value::Empty) {
                 return Err(i.throw(
                     "ReferenceError",
@@ -8384,8 +8490,10 @@ unsafe fn jit_call_inner(
                                 direct: 0, // bit 0 clear: the direct sequence's first gate bails
                                 func: std::ptr::null(),
                                 epoch: CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+                                max_stack: 0,
                                 chunk_raw: std::ptr::null(),
                                 code_mem: std::ptr::null(),
+                                #[cfg(not(target_arch = "x86_64"))]
                                 pc_offs_ptr: std::ptr::null(),
                                 native: nf as usize,
                                 #[cfg(target_arch = "x86_64")]
@@ -8867,6 +8975,7 @@ unsafe fn jit_exec_inner(
             chunk.store_name_ic(i, env, n, c, v)?;
         }
         Op::LoadThis => push!((*ctx.this_raw).clone()),
+        Op::LoadCallee => push!(Value::Obj(i.fn_frames.last().unwrap().callee())),
         Op::LoadLexicalThis => push!(i.lexical_this(env)?),
         Op::GetProp(n, c) => {
             let obj = pop!();

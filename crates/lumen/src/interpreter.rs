@@ -3023,11 +3023,11 @@ impl Interp {
         &mut self,
         base: &Value,
         name: &Rc<str>,
-        v: Value,
+        mut v: Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<(), Abrupt> {
         if let Value::Obj(o) = base {
-            if self.try_ic_set(o, name, &v, cache) {
+            if self.try_ic_set(o, name, &mut v, cache) {
                 return Ok(());
             }
         }
@@ -3090,7 +3090,7 @@ impl Interp {
         &mut self,
         o: &Gc,
         name: &Rc<str>,
-        v: &Value,
+        v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
         let mut b = o.borrow_mut();
@@ -3108,17 +3108,8 @@ impl Interp {
             if st.recv_shape != b.props.shape() {
                 continue;
             }
-            // Check creation in the same pass, before the shared stub lookup.
-            // The epoch and pinned prototype revalidate the inherited descriptors.
-            if st.depth == crate::bytecode::IC_CREATE && b.extensible {
-                let epoch = crate::value::proto_epoch();
-                let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
-                let cached = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
-                if st.mid_shape == epoch && epoch != u32::MAX && proto == cached {
-                    b.props
-                        .append_new(name.clone(), Property::plain(v.clone()), st.holder_shape);
-                    return true;
-                }
+            if st.try_create(&mut b, name, v) {
+                return true;
             }
             if st.depth == 0 {
                 if let Some((_, p)) = b.props.entry_at(st.slot as usize) {
@@ -3127,7 +3118,7 @@ impl Interp {
                             .entry_at_mut(st.slot as usize)
                             .unwrap()
                             .1
-                            .set_value(v.clone());
+                            .set_value(std::mem::take(v));
                         return true;
                     }
                 }
@@ -3147,7 +3138,7 @@ impl Interp {
                             .entry_at_mut(e.st.slot as usize)
                             .unwrap()
                             .1
-                            .set_value(v.clone());
+                            .set_value(std::mem::take(v));
                         self.ic_insert(cache, e.st);
                         return true;
                     }
@@ -3161,7 +3152,11 @@ impl Interp {
                     return false; // setter, or non-writable (strict-throw) — slow path
                 }
                 let shape = b.props.shape();
-                b.props.entry_at_mut(slot).unwrap().1.set_value(v.clone());
+                b.props
+                    .entry_at_mut(slot)
+                    .unwrap()
+                    .1
+                    .set_value(std::mem::take(v));
                 let st = crate::bytecode::IcState {
                     depth: 0,
                     slot: slot as u32,
@@ -3193,7 +3188,7 @@ impl Interp {
         _o: &Gc,
         mut b: std::cell::RefMut<'_, crate::value::Object>,
         name: &Rc<str>,
-        v: &Value,
+        v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> bool {
         use crate::bytecode::{IcState, IC_CREATE};
@@ -3248,7 +3243,8 @@ impl Interp {
                 walk = next;
             }
         }
-        b.props.insert(name.clone(), Property::plain(v.clone()));
+        b.props
+            .insert(name.clone(), Property::plain(std::mem::take(v)));
         self.ic_insert(
             cache,
             IcState {
@@ -6233,7 +6229,8 @@ impl Interp {
             }
         };
         let chunk = unsafe { &*ic.chunk };
-        let initializer = chunk.jit_initializer_plan();
+        let initializer =
+            chunk.direct_initializer(self, unsafe { std::slice::from_raw_parts(args, argc) });
         // A whole-body plan knows the final field count even when a
         // conditional default ends the straight-line capacity scan early.
         let static_capacity =
@@ -6382,8 +6379,20 @@ impl Interp {
             }
         }
         self.depth -= 1;
-        if r.is_ok() && static_capacity == 0 {
-            self.observe_construct_capacity(o, &this);
+        if r.is_ok() {
+            if static_capacity == 0 {
+                self.observe_construct_capacity(o, &this);
+            } else if static_capacity > 2 {
+                // Conditional stores after the straight-line prefix can
+                // otherwise force every instance to grow its heap vector.
+                let observed = this.borrow().props.observed_instance_capacity();
+                if observed > static_capacity {
+                    // A constructor that grew beyond its unconditional prefix
+                    // often gets additional fields immediately after returning.
+                    // Round only learned heap capacities, bounded at 16 slots.
+                    chunk.note_forwarded_capacity(observed.next_power_of_two());
+                }
+            }
         }
         // A constructor explicitly returning an object overrides the instance.
         Some(r.map(|ret| match ret {
@@ -6488,8 +6497,10 @@ impl Interp {
             },
             func: Rc::as_ptr(&func),
             epoch,
+            max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
             chunk_raw: Rc::as_ptr(chunk),
             code_mem: code.mem_ptr(),
+            #[cfg(not(target_arch = "x86_64"))]
             pc_offs_ptr: code.pc_offsets_ptr(),
             native: 0,
             intrinsic: 0,
@@ -6635,8 +6646,10 @@ impl Interp {
                         func: Rc::as_ptr(&func),
                         epoch: crate::bytecode::CALL_IC_EPOCH
                             .load(std::sync::atomic::Ordering::Relaxed),
+                        max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
                         chunk_raw: Rc::as_ptr(chunk),
                         code_mem: code.mem_ptr(),
+                        #[cfg(not(target_arch = "x86_64"))]
                         pc_offs_ptr: code.pc_offsets_ptr(),
                         native: 0,
                         intrinsic: 0,

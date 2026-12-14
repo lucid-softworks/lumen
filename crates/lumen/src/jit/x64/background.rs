@@ -22,6 +22,7 @@ pub(super) struct Guard {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Site {
     pub cache: usize,
+    pub caller_frame: usize,
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
@@ -89,6 +90,9 @@ impl Site {
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
                 site.cache = chunk.jit_call_cache_ptr(c);
+                // The owning Chunk pins this immutable static chain. Dynamic
+                // inline frames are excluded by the match guard above.
+                site.caller_frame = chunk.inline_location(pc) as usize;
             }
             Op::InlineGuard(t, _) if !chunk.inline_closure_target(t) => {
                 let target = chunk.jit_inline_target(t);
@@ -157,6 +161,7 @@ impl Source<'_> {
 }
 
 struct Job {
+    last_uses: super::LastUses,
     source: Snapshot,
     layout: JitLayout,
     ilayout: InterpLayout,
@@ -175,6 +180,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
                     for job in rx {
                         let image = emit_code(
                             &Source::Owned(job.source),
+                            &job.last_uses,
                             &job.layout,
                             &job.ilayout,
                             job.entries,
@@ -218,7 +224,7 @@ pub(crate) fn poll_or_start(
     let Some(queue) = worker() else {
         return Some(super::compile(chunk, layout, ilayout));
     };
-    let Some((max_stack, probes)) = super::prepare(chunk, layout) else {
+    let Some((max_stack, probes, last_uses)) = super::prepare(chunk, layout, ilayout) else {
         return Some(None);
     };
     let ops = chunk.jit_ops();
@@ -243,15 +249,17 @@ pub(crate) fn poll_or_start(
     let (tx, rx) = mpsc::channel();
     let entries = probes.as_deref().map(PropProbes::addresses);
     let job = Job {
+        last_uses,
         source,
         layout: *layout,
         ilayout: *ilayout,
         entries,
         reply: tx,
     };
-    if queue.try_send(job).is_err() {
+    if let Err(err) = queue.try_send(job) {
+        let (mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) = err;
         return Some(install(
-            emit_code(&live, layout, ilayout, entries),
+            emit_code(&live, &job.last_uses, layout, ilayout, entries),
             max_stack,
             probes,
         ));

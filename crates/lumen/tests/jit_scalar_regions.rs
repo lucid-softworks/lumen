@@ -200,3 +200,141 @@ fn conditional_branches_borrow_locals_and_consume_temporary_strings_once() {
     "#,
     );
 }
+
+#[test]
+fn final_loads_keep_owners_across_branches_loops_and_exceptions() {
+    compare(
+        r#"
+        function choose(x, y, n) {
+            let first = x;
+            while (n-- > 0) { let next = x; x = y; y = next; }
+            return x === first ? [x, y] : [y, first, x];
+        }
+        function echo(x) { return x; }
+        function observe(x) { return [() => x, echo(x)]; }
+        function caught(x) { try { x.fail(x); } catch (_) { return x; } }
+        function tdz() { return value; let value; }
+        const a = {fail(){throw 1}}, b = {};
+        let results = [];
+        for (let i = 0; i < 200; i++) {
+            let pair = choose(a, b, i);
+            let obs = observe(a);
+            results.push(pair[0] === a, pair[pair.length-1] === b,
+                obs[0]() === obs[1], caught(a) === a,
+                echo(123456789012345678901234567890n), echo('s' + i));
+            try { tdz(); } catch (e) { results.push(e.name); }
+        }
+        results.join('/');
+    "#,
+    );
+}
+
+#[test]
+fn receiver_survives_nested_calls_reentry_and_non_object_calls() {
+    compare(
+        r#"
+        function read(other) {
+            'use strict';
+            const before = this;
+            const x = this.x;
+            const y = other.read ? other.read({}) : 'end';
+            return [this === before, x, y, this.x, typeof this].join(':');
+        }
+        let n = 0, a = {read, get x(){return ++n}}, b = {read, x:42};
+        let out = [];
+        for (let i = 0; i < 200; i++) out.push(a.read(b));
+        for (let value of ['hello', 7, true, 42n, Symbol('a'), null, undefined]) {
+            try { out.push(read.call(value,b)); } catch (e) { out.push(e.name); }
+        }
+        out.push(b.read(a));
+        out.join('/');
+    "#,
+    );
+}
+
+#[test]
+fn rotating_own_fields_recheck_descriptors_and_slot_positions() {
+    compare(
+        r#"
+        function step(o) { return o.p++; }
+        function read(o) { return o.p * 2 + 1; }
+        function code(o) { return o.text.charCodeAt(o.p); }
+        const a={p:0,text:"abc"}, b={x:9,p:1,text:"def"};
+        const c={text:"ghi",x:8,p:2}, d={x:7,y:6,text:"jkl",p:0};
+        const rows=[a,b,c,d];
+        let sum=0;
+        for (let i=0;i<1200;i++) {
+            const row=rows[i%4];
+            sum+=code(row)+read(row)+step(row);
+            row.p%=3;
+        }
+        let reads=0, writes=0, coercions=0;
+        Object.defineProperty(a,"p",{get(){reads++;return 2},set(n){writes+=n}});
+        Object.defineProperty(b,"p",{writable:false});
+        c.p={valueOf(){coercions++;return 1}};
+        delete d.p;
+        Object.setPrototypeOf(d,{p:7});
+        const result=[sum,code(a),read(a),step(a),step(b),b.p,step(c),c.p,step(d),d.p];
+        function strict(o) { "use strict"; return ++o.p; }
+        for(let j=0;j<200;j++) strict(rows[2+(j%2)]);
+        try { strict(b); } catch(e) { result.push(e.name); }
+        result.concat([reads,writes,coercions,a.text,b.x,c.x,d.x,d.y]).join("/")
+        "#,
+    );
+}
+
+#[test]
+fn borrowed_boolean_conditions_follow_live_tags_and_getters() {
+    compare(
+        r#"
+        function yes(o) { if (o.on) return 1; return 0; }
+        function no(o) { if (!o.on) return 2; return 0; }
+        const o={on:true};
+        let sum=0, calls=0;
+        for(let i=0;i<1000;i++) {
+            o.on=i%3===0;
+            sum+=yes(o)+no(o);
+        }
+        const result=[sum];
+        for (const v of [true,false,null,undefined,{},0,1,NaN,"","x"]) {
+            o.on=v;
+            result.push(yes(o),no(o));
+        }
+        Object.defineProperty(o,"on",{get(){return ++calls===1}});
+        result.concat([yes(o),no(o),calls]).join("/")
+        "#,
+    );
+}
+
+#[test]
+fn local_replacement_preserves_packed_tags_and_final_owners() {
+    compare(
+        r#"
+        function move(o, arg, take, n) {
+            var x, y;
+            if (take) x = o.field;
+            y = x;
+            x = arg;
+            for (var i=0; i<n; i++) {
+                var next = {saved:x};
+                x = next.saved;
+                arg = o.field;
+            }
+            return [y, x, arg, next];
+        }
+        const sym=Symbol("s"), obj={n:9}, o={field:0};
+        const values=[0, -0, NaN, Infinity, -Infinity, undefined, null,
+                      false, true, 33n, "xy", sym, obj];
+        const out=[];
+        for (let j=0; j<1000; j++) {
+            const v=values[j%values.length];
+            o.field=v;
+            const arg=values[(j+1)%values.length];
+            const a=move(o,arg,j%3,2);
+            if (!Object.is(a[0],j%3?v:undefined) || !Object.is(a[1],arg) ||
+                !Object.is(a[2],v) || !Object.is(a[3].saved,arg)) out.push(j);
+        }
+        out.join(",")
+        "#,
+    );
+}

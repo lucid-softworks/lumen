@@ -20,7 +20,11 @@ pub(super) fn rebind(
     ic.callee = key;
     ic.env = Rc::as_ptr(&user.env);
     ic.code_mem = code.mem_ptr();
-    ic.pc_offs_ptr = code.pc_offsets_ptr();
+    ic.max_stack = code.max_stack.try_into().unwrap_or(u32::MAX);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ic.pc_offs_ptr = code.pc_offsets_ptr();
+    }
     ic.direct = chunk.jit_direct_flags(code)
         | (((chunk.inline_attempted.get() || user.func.code2.get().is_some()) as u8) << 2);
     #[cfg(target_arch = "x86_64")]

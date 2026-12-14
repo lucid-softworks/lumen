@@ -8,6 +8,9 @@ use std::cell::Cell;
 
 pub(crate) struct InitializerPlan {
     fields: Vec<Field>,
+    // A trailing conditional can be skipped only after checking the live
+    // argument on each direct construction. Forwarders require an unconditional plan.
+    guard: Option<TailGuard>,
     positional: bool,
     shape: Cell<Option<CreationShape>>,
 }
@@ -17,6 +20,13 @@ struct CreationShape {
     epoch: u32,
     proto: usize,
     shape: u32,
+}
+
+struct TailGuard {
+    slot: u16,
+    cache: u32,
+    name: u32,
+    comparison: Option<(u32, bool)>,
 }
 
 struct Field {
@@ -74,7 +84,9 @@ impl InitializerPlan {
             // are needed. Missing and surplus arguments take the general path.
             let mut append = |field: &Field, arg: &mut Value| {
                 let value = unsafe { std::ptr::read(arg) };
-                object.props.append_proven_plain(field.name.clone(), Property::plain(value));
+                object
+                    .props
+                    .append_proven_plain(field.name.clone(), Property::plain(value));
             };
             // Unroll the inline storage cases so the compiler can keep
             // the field offsets and the argument positions constant.
@@ -130,6 +142,49 @@ impl Chunk {
         self.initializer_plan
             .get_or_init(|| self.parse_initializer_plan())
             .as_ref()
+            .filter(|plan| plan.guard.is_none())
+    }
+
+    pub(crate) fn direct_initializer(
+        &self,
+        interp: &Interp,
+        args: &[Value],
+    ) -> Option<&InitializerPlan> {
+        let plan = self
+            .initializer_plan
+            .get_or_init(|| self.parse_initializer_plan())
+            .as_ref()?;
+        if let Some(guard) = &plan.guard {
+            let Value::Obj(obj) = args.get(guard.slot as usize)? else {
+                return None;
+            };
+            // Probe only a previously observed own data property. Never run a
+            // getter before the prefix stores, including on a failed shape proof.
+            let state = self.caches[guard.cache as usize].get();
+            if state.depth != 0 {
+                return None;
+            }
+            let obj = obj.borrow();
+            if !obj.ic_plain.get()
+                || !matches!(obj.exotic, crate::value::Exotic::None)
+                || obj.props.shape() != state.recv_shape
+            {
+                return None;
+            }
+            let (key, prop) = obj.props.entry_at(state.slot as usize)?;
+            if prop.accessor() || key != &self.names[guard.name as usize] {
+                return None;
+            }
+            let value = prop.value();
+            let taken = match guard.comparison {
+                Some((k, equal)) => interp.strict_equals(&value, &self.consts[k as usize]) == equal,
+                None => interp.to_boolean(&value),
+            };
+            if taken {
+                return None;
+            }
+        }
+        Some(plan)
     }
 
     pub(crate) fn initializer_caches<'a>(
@@ -164,7 +219,32 @@ impl Chunk {
         }
 
         let mut fields = Vec::new();
+        let mut guard = None;
         while !matches!(&self.ops[pc..], [Op::ReturnUndef]) {
+            // Only a false test that jumps directly to the final return
+            // leaves the proven prefix as the whole executed body.
+            if let [Op::GetPropLocal(slot, name, cache), rest @ ..] = &self.ops[pc..] {
+                if *slot as usize >= self.n_params || defaults[*slot as usize].is_some() {
+                    return None;
+                }
+                let (end, comparison) = match rest {
+                    [Op::JumpIfFalse(end), ..] => (*end, None),
+                    [Op::Const(k), op @ (Op::StrictEq | Op::StrictNotEq), Op::JumpIfFalse(end), ..] => {
+                        (*end, Some((*k, matches!(op, Op::StrictEq))))
+                    }
+                    _ => return None,
+                };
+                if !matches!(self.ops.get(end as usize..), Some([Op::ReturnUndef])) {
+                    return None;
+                }
+                guard = Some(TailGuard {
+                    slot: *slot,
+                    name: *name,
+                    cache: *cache,
+                    comparison,
+                });
+                break;
+            }
             // Above the small-map limit stores must also build a key index.
             if fields.len() == crate::value::Props::PLAIN_FIELD_LIMIT {
                 return None;
@@ -219,6 +299,7 @@ impl Chunk {
         });
         Some(InitializerPlan {
             positional,
+            guard,
             fields,
             shape: Cell::new(None),
         })
@@ -237,6 +318,9 @@ fn plans_require_a_complete_body_and_preserve_argument_ownership() {
         super::compile(f).expect("expected compilable constructor")
     }
 
+    let guarded = compile("function Item(o,x){this.a=x;this.b=0;if(o.flag!==null)this.c=o.flag;}");
+    assert!(guarded.jit_initializer_plan().is_none());
+    assert!(guarded.parse_initializer_plan().unwrap().guard.is_some());
     let chunk = compile("function Item(x){this.a=x;this.b=null;this.c=x?x:1;}");
     let plan = chunk.jit_initializer_plan().unwrap();
     assert!(matches!(

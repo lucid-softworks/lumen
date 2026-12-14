@@ -92,7 +92,7 @@ impl Props {
     /// generic path.
     #[inline]
     pub(crate) fn set_index_value(&mut self, n: u32, v: Value) -> Result<(), Value> {
-        if let Some(packed) = self.elems.packed_mut() {
+        if let Some(packed) = self.elems.packed_slice_mut() {
             let Some(p) = packed.get_mut(n as usize) else {
                 return Err(v);
             };
@@ -210,4 +210,21 @@ impl Props {
             self.entries.as_mut_ptr().cast(),
         ])
     }
+}
+
+#[test]
+fn overwrite_keeps_small_arrays_inline_and_detaches_literals() {
+    let template = Props::packed_array_from_values([Value::Num(1.0), Value::Num(2.0)].into_iter());
+    let mut left = template.instantiate_array_literal();
+    let right = template.instantiate_array_literal();
+    assert!(left.set_index_value(1, Value::Num(9.0)).is_ok());
+    assert!(left.elems.packed.is_none());
+    assert!(matches!(
+        left.get_index(1).unwrap().value(),
+        Value::Num(9.0)
+    ));
+    assert!(matches!(
+        right.get_index(1).unwrap().value(),
+        Value::Num(2.0)
+    ));
 }

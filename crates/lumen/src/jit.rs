@@ -362,6 +362,10 @@ impl JitCode {
         !self._array_guards.is_empty()
     }
 
+    pub(crate) fn machine_code_len(&self) -> usize {
+        self.len
+    }
+
     /// The machine-code entry address (for CallIc fills — the direct-call sequence branches
     /// to it through the swapped ctx).
     pub(crate) fn mem_ptr(&self) -> *const u8 {
