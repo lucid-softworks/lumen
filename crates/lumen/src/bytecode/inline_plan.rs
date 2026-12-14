@@ -61,7 +61,15 @@ pub(crate) fn plan_inlines(
             INLINE_SOURCE_OP_BUDGET
         });
     let mut budget = limit.saturating_sub(chunk.ops.len());
-    plan_inlines_at(chunk, caller, global_env, caller_env, 0, &mut budget)
+    plan_inlines_at(
+        chunk,
+        caller,
+        global_env,
+        caller_env,
+        0,
+        &mut budget,
+        pipeline,
+    )
 }
 
 // Keep a short method pipeline in one frame if multiple hot callees
@@ -115,14 +123,28 @@ fn plan_inlines_at(
     caller_env: *const std::cell::RefCell<crate::interpreter::Scope>,
     depth: u32,
     budget: &mut usize,
+    pipeline: bool,
 ) -> crate::fasthash::FastMap<u32, InlinePlanEntry> {
     let max_ops = std::env::var("LUMEN_INLINE_MAX_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if depth == 0 && loop_pipeline(chunk) {
-            192
-        } else {
-            96
+        .unwrap_or_else(|| {
+            if depth == 0 && pipeline {
+                192
+            } else if depth == 1 && pipeline {
+                // Splicing an outer loop alone can strand its inner loop
+                // behind a call. Give each stage the direct-call allowance,
+                // including calls in its prologue and tail. All splices
+                // still share the pipeline's source-op budget.
+                96
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && depth > 0 {
+                // Nested splices duplicate the callee in every enclosing caller.
+                // Keep the full budget for direct calls, but limit expansion down
+                // a call chain where x64 guards and fallback code accumulate.
+                48
+            } else {
+                96
+            }
         });
     let mut planner = Planner {
         chunk,
@@ -132,6 +154,7 @@ fn plan_inlines_at(
         depth,
         budget,
         max_ops,
+        pipeline,
         log: std::env::var_os("LUMEN_TIER_LOG").is_some(),
         admission: std::env::var_os("LUMEN_INLINE_ADMISSION").is_some(),
     };
@@ -166,6 +189,7 @@ struct Planner<'a> {
     depth: u32,
     budget: &'a mut usize,
     max_ops: usize,
+    pipeline: bool,
     log: bool,
     admission: bool,
 }
@@ -230,7 +254,8 @@ impl Planner<'_> {
                 budget: *budget,
                 free_names: &free_names,
             };
-            if !free_names.is_empty() && !global_closure && !shared_closure {
+            let closure_reads = !free_names.is_empty() && !global_closure && !shared_closure;
+            if closure_reads && !closure_candidate(callee_chunk) {
                 diagnostics::rejected(self.admission, record);
                 skip!(log, idx, "free names in a non-global closure");
             }
@@ -240,8 +265,16 @@ impl Planner<'_> {
             }
             *budget -= inline_cost;
             let uses_this = callee_chunk.uses_this();
-            let nested = if depth < INLINE_MAX_DEPTH && *budget > 0 {
-                plan_inlines_at(callee_chunk, f, global_env, callee_env, depth + 1, budget)
+            let nested = if !closure_reads && depth < INLINE_MAX_DEPTH && *budget > 0 {
+                plan_inlines_at(
+                    callee_chunk,
+                    f,
+                    global_env,
+                    callee_env,
+                    depth + 1,
+                    budget,
+                    self.pipeline,
+                )
             } else {
                 Default::default()
             };
@@ -256,11 +289,46 @@ impl Planner<'_> {
                 free_names,
                 expected_env: expected_env(shared_closure, callee_env as usize),
                 shared_lexical: shared_closure && !global_closure,
+                closure_reads,
                 nested,
             });
         }
         ways
     }
+}
+
+// Keep cross-environment inlining to small straight-line wrappers. Only the
+// two read opcodes below can depend on a lexical environment. The compiler
+// checks the emitted body again before publishing the splice.
+fn closure_candidate(chunk: &Chunk) -> bool {
+    cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && chunk.ops.len() <= 24
+        && chunk.ops.iter().all(closure_op)
+}
+
+pub(super) fn closure_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::LoadName(..)
+            | Op::LoadNameForCall(..)
+            | Op::LoadLocal(_)
+            | Op::LoadThis
+            | Op::Const(_)
+            | Op::Undef
+            | Op::Pop
+            | Op::GetProp(..)
+            | Op::GetPropLocal(..)
+            | Op::GetPropThis(..)
+            | Op::GetMethod(..)
+            | Op::GetElem
+            | Op::GetElemLocal(_)
+            | Op::GetMethodElem
+            | Op::Call(..)
+            | Op::CallWithThis(..)
+            | Op::New(..)
+            | Op::Return
+            | Op::ReturnUndef
+    )
 }
 
 fn eligible<'a>(
@@ -285,6 +353,10 @@ fn eligible<'a>(
     if std::ptr::eq(&**callee_chunk, chunk) {
         return Err("self-recursion");
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if crate::jit::x64::trace::candidate(&callee_chunk.ops).is_some() {
+        return Err("preserve numeric array loop entry");
+    }
     if callee_chunk.ops.len() > max_ops
         || callee_chunk.n_slots > 32
         || !callee_chunk.jit_no_activation()
@@ -294,8 +366,9 @@ fn eligible<'a>(
         return Err("callee size/shape");
     }
     // The splice runs under the caller's frame: no handler regions to relocate, no inner
-    // closures. Cached name writes require a guard proving the same global environment. Free-name READS are allowed for global-closure callees —
-    // the compiler re-resolves them at the splice site and refuses shadowed ones.
+    // closures. Cached name writes require the same global environment. The
+    // planner separately checks whether free reads can use the caller's scope
+    // or must be resolved through the exact callee.
     if callee_chunk.ops.iter().any(|op| {
         matches!(
             op,

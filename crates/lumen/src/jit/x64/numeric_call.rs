@@ -75,7 +75,20 @@ pub(super) fn emit(
                 reads_this = true;
                 depth += 1;
             }
-            Op::Add | Op::Sub | Op::Mul | Op::Div if depth >= 2 => depth -= 1,
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+                if depth >= 2 =>
+            {
+                depth -= 1
+            }
             _ => return None,
         }
         if depth > 6 {
@@ -155,6 +168,12 @@ pub(super) fn emit(
                     miss,
                 );
                 depth += 1;
+            }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                depth -= 1;
+                a.bytes(&[0x89, 0xca]); // preserve the method flag across the shift count
+                a.checked_bitop(&op, depth - 1, depth, depth - 1, miss);
+                a.bytes(&[0x89, 0xd1]);
             }
             _ => {
                 depth -= 1;
@@ -290,6 +309,22 @@ pub(super) fn own_entry(
     receiver: Option<i32>,
     miss: usize,
 ) {
+    if let Some(receiver) = receiver {
+        a.mem(&[0x4d, 0x8b], 0x9d, receiver + 8);
+    }
+    own_entry_tag(a, layout, offsets, cache, layout.exotic_none_tag, miss);
+}
+
+// r11 is a borrowed receiver. Only callers that have already established
+// a primitive string receiver may request the String prototype tag.
+pub(super) fn own_entry_tag(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    tag: u8,
+    miss: usize,
+) {
     use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
     let [body, exotic, plain, shape, _, entries, len, size, flags, _, _] = offsets;
     a.bytes(&[0x49, 0xb9]); // r9=callee property cache
@@ -298,15 +333,11 @@ pub(super) fn own_entry(
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
     a.bytes(&[0]);
     a.jcc(0x85, miss);
-    if let Some(receiver) = receiver {
-        a.bytes(&[0x4d, 0x8b, 0x9d]);
-        a.bytes(&(receiver + 8).to_le_bytes());
-    }
     a.bytes(&[0x49, 0x81, 0xc3]);
     a.bytes(&body.to_le_bytes());
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&exotic.to_le_bytes());
-    a.bytes(&[layout.exotic_none_tag]);
+    a.bytes(&[tag]);
     a.jcc(0x85, miss);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());

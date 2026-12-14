@@ -845,9 +845,23 @@ fn compile(
                     .windows(2)
                     .any(|w| matches!(w,[LoadLocal(x),GetMethod(..)] if *x==k));
                 if !p.published.contains(&j) && !receiver && !ops.iter().any(|op|matches!(*op,LoadLocal(x)|UpdateLocal(x,_)|GetElemLocal(x)|SetElemLocalDrop(x)|SetElemLocal(x)|GetPropLocal(x,..)|SetPropLocalDrop(x,..)|ToPropKeyLocal(x) if x==k)){stack.pop()?;continue;}
-                let reference=receiver||ops.iter().any(|op| matches!(*op,
-                    GetElemLocal(x)|SetElemLocalDrop(x)|SetElemLocal(x)|GetPropLocal(x,..) if x==k
-                ));
+                // An inline parameter may just pass an array on to another
+                // call. Keep a private, single-assignment alias of a stable
+                // input as a path. Its consumer will require an array,
+                // a guarded field, or a checked integer. Mutable fields
+                // must still be sampled at the original assignment.
+                let forwarded = prefix
+                    && !p.published.contains(&j)
+                    && matches!(stack.last(), Some(Val::Path(id)) if matches!(p.inputs[*id], Input::Local(_) | Input::This))
+                    && !ops.iter().enumerate().any(|(i, op)| {
+                        i != pc && matches!(*op, StoreLocal(x) | UpdateLocal(x, _) if x == k)
+                    });
+                let reference = receiver
+                    || forwarded
+                    || ops.iter().any(|op| {
+                        matches!(*op, GetElemLocal(x) | SetElemLocalDrop(x)
+                            | SetElemLocal(x) | GetPropLocal(x, ..) if x == k)
+                    });
                 if reference {
                     let id = path(stack.pop()?)?;
                     if numeric[j] || defined[j] && p.locals[j].1 != Some(id) {
@@ -1002,10 +1016,17 @@ fn compile(
                         }
                     }
                     Mul => {
-                        // A negative operand could produce negative zero.
-                        rm(&mut a, &[0x8b], 11, x);
-                        rm(&mut a, &[0x0b], 11, y);
-                        a.jcc(0x88, fail);
+                        // A square cannot produce negative zero. No incoming
+                        // branch may bypass either load of the guarded local.
+                        let square = pc >= 2
+                            && !targets[pc]
+                            && !targets[pc - 1]
+                            && matches!(ops[pc-2..pc], [LoadLocal(a), LoadLocal(b)] if a == b);
+                        if !square {
+                            rm(&mut a, &[0x8b], 11, x);
+                            rm(&mut a, &[0x0b], 11, y);
+                            a.jcc(0x88, fail);
+                        }
                         rm(&mut a, &[0x0f, 0xaf], x, y);
                         a.jcc(0x80, fail)
                     }
@@ -1721,6 +1742,78 @@ fn pipeline_initializes_fields_and_extends_output() {
         Object.defineProperty(BufferRef.prototype,"count",{set:function(v){seen+=v}});
         enc.encode(input,new BufferRef([]),4);
         if(seen!==4) throw 3;
+    "#,
+            false,
+        )
+        .unwrap();
+}
+
+#[test]
+fn forwarded_inputs_and_signed_squares_restart_atomically() {
+    use crate::{bytecode::Tier, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(1);
+    engine
+        .eval(
+            r#"
+        function Stats() {}
+        Stats.prototype.energy = function(a, b, start, n) {
+            var sum=0, prev=0, bias=start >> 1;
+            for (var j=0; j<n; ++j) {
+                var k=start+j, v=a[k], delta=v-prev;
+                var square=delta*delta; b[k]=square+bias;
+                var component=b[k]-bias;
+                sum+=component;
+                prev=v;
+            }
+            return sum;
+        };
+        Stats.prototype.rows = function(a,b,t,n) {
+            for (var i=0; i<n; ++i) t[i]=this.energy(a,b,i*n,n);
+        };
+        Stats.prototype.offset = function(b,t,n) {
+            for (var i=0; i<n; ++i)
+                for (var j=0; j<n; ++j) b[i*n+j]+=t[i];
+        };
+        Stats.prototype.run = function(a,b,t,n) {
+            this.rows(a,b,t,n);
+            this.offset(b,t,n);
+        };
+        var s=new Stats(), a=new Array(4).fill(3), b=new Array(4).fill(0),
+            t=new Array(2).fill(0);
+        a[1]=1; a[3]=-2;
+        function warm(){for(var i=0;i<300;++i) s.run(a,b,t,2)} warm();
+    "#,
+            false,
+        )
+        .unwrap();
+    HITS.set(0);
+    engine
+        .eval(
+            r#"
+        s.run(a,b,t,2);
+        if(b.join()!=="22,17,44,60" || t.join()!=="13,34") throw 1;
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(HITS.get() > 0);
+    engine
+        .eval(
+            r#"
+        // Overflow in the final square must not replay earlier aliased stores.
+        a[3]=70000;
+        s.run(a,a,t,2);
+        if(a[0]!==22 || a[1]!==17 || t[1]!==9+69997*69997) throw 2;
+        var effects=0, marker={};
+        a[1]={valueOf:function(){ ++effects; return 1.5 }};
+        Object.defineProperty(a,3,{get:function(){++effects;throw marker}});
+        try { s.run(a,b,t,2); throw 3 } catch(e) { if(e!==marker) throw e }
+        if(effects!==2 || b[0]!==484 || b[1]!==420.25) throw 4;
+        s.energy=function(a,b,i,n){b[i]=n;return 7};
+        s.run(a,b,t,2);
+        if(t.join()!=="7,7" || b[0]!==9 || b[2]!==9 || effects!==2) throw 5;
     "#,
             false,
         )

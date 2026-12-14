@@ -26,7 +26,8 @@ impl Compiler {
             .iter()
             .filter(|w| {
                 (has_this || !w.uses_this)
-                    && (w.expected_env != 0
+                    && (w.closure_reads
+                        || w.expected_env != 0
                         || !w.free_names.iter().any(|name| {
                             self.lookup(name).is_some() || self.env_names.contains_key(&**name)
                         }))
@@ -72,12 +73,16 @@ impl Compiler {
         let f = &w.f;
         let t = self.inline_targets.len() as u32;
         let frame_start = self.slot_names.len();
-        let callee_slot = (w.shared_lexical && super::inline_closure::enabled()).then(|| {
+        let callee_slot = if w.closure_reads {
+            Some(self.fresh_slot("(inline closure)"))
+        } else if w.shared_lexical && super::inline_closure::enabled() {
             let slot = self.fresh_slot("(inline callee)");
             self.inline_frames
                 .closure(t, super::inline_closure::Guard::for_way(w, slot));
-            slot
-        });
+            Some(slot)
+        } else {
+            None
+        };
         self.inline_frames.slots.push((frame_start, frame_start));
         self.inline_targets.push(InlineTarget {
             expected: Rc::as_ptr(&w.obj) as usize,
@@ -121,7 +126,20 @@ impl Compiler {
             None
         };
 
+        let start = self.ops.len();
         let returns = self.emit_inline_body(w, &param_slots, this_slot)?;
+        if w.closure_reads {
+            let owner = callee_slot.ok_or(Bail)?;
+            for op in &mut self.ops[start..] {
+                *op = match *op {
+                    Op::LoadName(n, _) => Op::LoadClosureName(n, t, owner, false),
+                    Op::LoadNameForCall(n, _) => Op::LoadClosureName(n, t, owner, true),
+                    Op::Jump(_) => continue, // inlined return
+                    _ if super::inline_plan::closure_op(op) => continue,
+                    _ => return Err(Bail),
+                };
+            }
+        }
         self.inline_frames.slots[t as usize].1 = self.slot_names.len();
         if let Some(slot) = callee_slot {
             // Every successful return joins before releasing the hidden owner. Exceptions

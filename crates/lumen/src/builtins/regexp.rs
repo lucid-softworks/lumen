@@ -697,13 +697,13 @@ fn literal_replace_target(
 /// String replacements without substitutions can copy the unmatched ranges
 /// directly. The matcher uses elements (code points in Unicode mode, UTF-16
 /// units otherwise), so advancing one element handles empty matches in both.
-fn replace_literal(
+pub(super) fn replace_literal(
     i: &mut Interp,
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     first_unit: usize,
     input: &crate::lstr::LStr,
-    replacement: &str,
+    replacement: &crate::lstr::LStr,
 ) -> Result<Value, Value> {
     let text = i.re_text(re.unicode, input);
     let size = text.unit_index(text.len());
@@ -719,35 +719,48 @@ fn replace_literal(
             .expect("checked data property")
             .set_value(Value::Num(n as f64));
     };
-    let append = |out: &mut String, start, end| {
-        if input.ascii_hint() {
-            out.push_str(&input[start..end]);
-        } else {
-            out.push_str(&text.slice(start, end));
-        }
-    };
+    let reuse = re.global && first_unit == 0 && input.len() <= 64 && replacement.len() <= 64;
+    let mut cached = None;
     let mut output = String::new();
     let mut next = 0;
     let mut matched = false;
     loop {
-        ab(i.gc_check_amortized())?;
+        // A global literal replacement enters with lastIndex zero and
+        // terminates at zero. No JS runs between matches, so publish an
+        // intermediate offset only on an abrupt allocation-limit exit.
+        if let Err(error) = ab(i.gc_check_amortized()) {
+            if re.global && matched {
+                set_index(if pos > text.len() {
+                    size + 1
+                } else {
+                    text.unit_index(pos)
+                });
+            }
+            return Err(error);
+        }
         let Some((start, end)) = (pos <= text.len())
             .then(|| re.find_text_shared(&text, pos))
             .flatten()
         else {
-            if re.global || re.sticky {
+            if re.sticky && !re.global {
                 set_index(0);
             }
             break;
         };
         update_regexp_legacy_statics_lazy(i, re, (start, end), pos, &text, input);
-        matched = true;
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
-        if output.len() <= MAX_STR_LEN {
-            append(&mut output, next, start);
+        if reuse && !matched {
+            cached = re.single_substitution(&text, replacement, None);
+        }
+        if cached.is_none() && output.len() <= MAX_STR_LEN {
+            if !matched {
+                output.reserve(input.len().min(256));
+            }
+            text.append_slice(&mut output, next, start);
             output.push_str(replacement);
         }
+        matched = true;
         next = end;
         if !re.global {
             if re.sticky {
@@ -756,22 +769,22 @@ fn replace_literal(
             break;
         }
         pos = end + usize::from(start == end);
-        set_index(if pos > text.len() {
-            size + 1
-        } else {
-            text.unit_index(pos)
-        });
     }
     if !matched {
         return Ok(Value::Str(input.clone()));
     }
+    if let Some(result) = cached {
+        return Ok(Value::Str(result));
+    }
     if output.len() > MAX_STR_LEN {
         return Err(i.make_error("RangeError", "Invalid string length"));
     }
-    append(&mut output, next, text.len());
-    Ok(Value::from_string(
-        crate::jstr::canonicalize(&output).unwrap_or(output),
-    ))
+    text.append_slice(&mut output, next, text.len());
+    let result = crate::lstr::LStr::from(crate::jstr::canonicalize(&output).unwrap_or(output));
+    if reuse {
+        re.single_substitution(&text, replacement, Some(&result));
+    }
+    Ok(Value::Str(result))
 }
 
 pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
@@ -784,6 +797,21 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     } else {
         ab(i.to_string(&repl))?
     };
+    // Coercion above may have changed the receiver or its prototype. Only
+    // skip the flags getter and its eight property reads after checking both.
+    let literal = !functional && !repl_str.contains('$');
+    if literal && !i.multi_realm() && i.depth + 2 < crate::interpreter::MAX_EVAL_DEPTH {
+        if let Value::Obj(obj) = &this {
+            if let Some((re, first)) =
+                direct_replace_target(i, obj).filter(|_| literal_match_dependencies_canonical(i))
+            {
+                if re.global {
+                    set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
+                }
+                return replace_literal(i, obj, &re, first, &s, &repl_str);
+            }
+        }
+    }
     // Globalness/unicodeness come from the `flags` string (whose getter Gets each flag prop).
     let flags_v = ab(i.get_member(&this, "flags"))?;
     let flags = ab(i.to_string(&flags_v))?;
@@ -792,7 +820,7 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     if global {
         set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
     }
-    if !functional && !repl_str.contains('$') {
+    if literal {
         if let Value::Obj(obj) = &this {
             if let Some((re, first)) = literal_replace_target(i, obj, &flags) {
                 return replace_literal(i, obj, &re, first, &s, &repl_str);
@@ -1040,21 +1068,11 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
-    let ctor = i.extra_protos.get("%RegExpCtor%")?.clone();
-    // RegExp construction performs IsRegExp, which reads @@match even when
-    // the pattern has internal slots. Neither lookup may invoke a getter.
     let match_key = well_known_key(i, "match")?;
-    if obj.borrow().props.contains(&match_key)
-        || !proto
-            .borrow()
-            .props
-            .get(&match_key)
-            .is_some_and(|p| !p.accessor())
-    {
+    if obj.borrow().props.contains(&match_key) {
         return None;
     }
     let split_key = well_known_key(i, "split")?;
-    let species_key = well_known_key(i, "species")?;
 
     {
         let b = obj.borrow();
@@ -1079,6 +1097,19 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
             return None;
         }
     }
+    literal_split_dependencies(i)?;
+    Some(re)
+}
+
+pub(crate) fn literal_split_dependencies(i: &Interp) -> Option<()> {
+    let proto = i.extra_protos.get("RegExp")?;
+    let ctor = i.extra_protos.get("%RegExpCtor%")?;
+    let match_key = well_known_key(i, "match")?;
+    if proto.borrow().props.get(&match_key)?.accessor() {
+        return None;
+    }
+    let split_key = well_known_key(i, "split")?;
+    let species_key = well_known_key(i, "species")?;
     if !literal_match_dependencies_canonical(i) {
         return None;
     }
@@ -1144,7 +1175,7 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
         return None;
     }
 
-    Some(re)
+    Some(())
 }
 
 pub(crate) fn discard_split_matches(
@@ -1173,6 +1204,31 @@ fn split_matches(
         }
         return;
     }
+    // Only intrinsic, unlimited splits reach here. With no captures the
+    // pieces are disjoint primitive strings. Keep at most one small result,
+    // and only after seeing the same immutable subject and separator twice.
+    let mut repeated = false;
+    if re.ngroups == 0 && input.len() <= 64 * 1024 {
+        if let Some(out) = output.as_deref_mut() {
+            let cache = &mut i.regexp_split;
+            if cache.program.as_ptr() == Rc::as_ptr(re) && cache.text.as_ptr() == Rc::as_ptr(&text)
+            {
+                if !cache.pieces.is_empty() {
+                    out.extend_from_slice(&cache.pieces);
+                    if let Some((span, start)) = cache.last {
+                        update_regexp_legacy_statics_lazy(i, re, span, start, &text, input);
+                    }
+                    return;
+                }
+                repeated = true;
+            } else {
+                cache.pieces.clear();
+                cache.program = Rc::downgrade(re);
+                cache.text = Rc::downgrade(&text);
+            }
+        }
+    }
+    let mut last = None;
     let mut p = 0;
     let mut q = 0;
     while q < text.len() {
@@ -1192,7 +1248,7 @@ fn split_matches(
         if a == text.len() {
             break;
         }
-        update_regexp_legacy_statics_lazy(i, re, (a, e), q, &text, input);
+        last = Some(((a, e), q));
         if e == p {
             q = a + 1;
             continue;
@@ -1209,8 +1265,17 @@ fn split_matches(
         p = e;
         q = e;
     }
+    // No user code runs in the loop. Only the final successful match
+    // (including an ignored empty match) can be observed through RegExp.$&.
+    if let Some((span, start)) = last {
+        update_regexp_legacy_statics_lazy(i, re, span, start, &text, input);
+    }
     if let Some(out) = output {
         out.push(Value::from_string(text.slice(p, text.len())));
+        if repeated && out.len() <= 2048 {
+            i.regexp_split.pieces.extend_from_slice(out);
+            i.regexp_split.last = last;
+        }
     }
 }
 

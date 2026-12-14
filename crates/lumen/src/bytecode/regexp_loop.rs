@@ -1,5 +1,6 @@
-//! Counted loops of discarded RegExp calls. Resolve and validate the entire body
+//! Guarded RegExp loops. Resolve and validate the entire body
 //! before committing any effects. No property access in the committed loop can run JS.
+pub(crate) mod collect;
 use super::{Chunk, Env, Interp, Op, UpdKind, Value};
 use crate::builtins;
 use crate::lstr::LStr;
@@ -8,6 +9,9 @@ use crate::value::{Callable, Exotic, Gc};
 use std::rc::Rc;
 
 pub(crate) fn exit(ops: &[Op], pc: usize) -> Option<usize> {
+    if let Some(plan) = collect::parse(ops, pc) {
+        return Some(plan.end);
+    }
     let [Op::LoadLocal(index), Op::Const(_) | Op::LoadLocal(_), Op::Lt, Op::JumpIfFalse(end), ..] =
         ops.get(pc..)?
     else {
@@ -172,6 +176,52 @@ impl Pending<'_> {
 }
 
 impl Call {
+    // For a single independent search per iteration, fuse array preflight
+    // with validation of the cached spans. Each entry owns its immutable
+    // string and weakly pins its program, so neither address can be recycled.
+    // No match effects are published until every live element has passed.
+    fn cached_array(&self, i: &mut Interp, key: (usize, usize), count: usize) -> Option<()> {
+        let global = match &self.effect {
+            Effect::Search(global) => *global,
+            Effect::GlobalReplace(_) => true,
+            Effect::Stateful(_) | Effect::Split => return None,
+        };
+        let Subject::Array(a) = &self.subject else {
+            return None;
+        };
+        let entries = i.regexp_spans.sites.get(&key)?.get(..count)?;
+        let array = a.borrow();
+        let mut last = None;
+        for (k, entry) in entries.iter().enumerate() {
+            let hit = entry.as_ref()?;
+            let p = array.props.get_index(k as u32)?;
+            if p.accessor()
+                || !p.holds_string(&hit.input)
+                || hit.program.as_ptr() != Rc::as_ptr(&self.re)
+                || hit.global != global
+            {
+                return None;
+            }
+            if let Some((whole, start)) = hit.span {
+                last = Some((&hit.input, whole, start));
+            }
+        }
+        drop(array);
+        let last = last.map(|(s, whole, start)| (s.clone(), whole, start));
+        // A canonical global replace resets a writable data property.
+        // No other call or getter can observe intermediate resets here.
+        if let Effect::GlobalReplace(obj) = &self.effect {
+            obj.borrow_mut()
+                .props
+                .get_mut("lastIndex")?
+                .set_value(Value::Num(0.));
+        }
+        if let Some((input, whole, start)) = last {
+            Pending(Some((&self.re, &input, whole, start))).publish(i);
+        }
+        Some(())
+    }
+
     fn apply<'a>(
         &'a self,
         i: &mut Interp,
@@ -254,12 +304,8 @@ pub(super) fn run(
         return None;
     }
     let range = *start as usize..limit as usize;
-    let load = |name, cache| {
-        chunk
-            .name_ic_hit(i, env, cache)
-            .or_else(|| chunk.name_ic_fill(i, env, name, cache))
-    };
     let mut calls = Vec::new();
+    let key = (chunk as *const Chunk as usize, pc);
 
     let mut rest = &chunk.ops[pc + 4..*end as usize - 2];
     let mut guards = [false; 4];
@@ -308,6 +354,11 @@ pub(super) fn run(
         } else {
             return None;
         };
+        let load = |name, cache| {
+            chunk
+                .name_ic_hit(i, env, cache)
+                .or_else(|| chunk.name_ic_fill(i, env, name, cache))
+        };
         let subject = match subject {
             [Op::Const(c)] => {
                 let Value::Str(s) = &chunk.consts[*c as usize] else {
@@ -329,15 +380,6 @@ pub(super) fn run(
                     || !matches!(a.borrow().exotic, Exotic::Array)
                 {
                     return None;
-                }
-                {
-                    let array = a.borrow();
-                    for k in range.clone() {
-                        let p = array.props.get_index(k as u32)?;
-                        if p.accessor() || !p.is_string() {
-                            return None;
-                        }
-                    }
                 }
                 Subject::Array(a)
             }
@@ -386,19 +428,33 @@ pub(super) fn run(
             }
             _ => return None,
         };
-        calls.push(Call {
+        let call = Call {
             subject,
             re,
             effect,
-        });
+        };
+        if let Subject::Array(a) = &call.subject {
+            if calls.is_empty()
+                && rest.is_empty()
+                && call.cached_array(i, key, range.len()).is_some()
+            {
+                *slot = Value::Num(limit);
+                return Some(());
+            }
+            let array = a.borrow();
+            for k in range.clone() {
+                let p = array.props.get_index(k as u32)?;
+                if p.accessor() || !p.is_string() {
+                    return None;
+                }
+            }
+        }
+        calls.push(call);
     }
     // Every search runs in source order, even for aliases of the same RegExp.
     let mut cache = std::mem::take(&mut i.regexp_spans);
     let mut entries = cache
-        .entries(
-            (chunk as *const Chunk as usize, pc),
-            range.len().saturating_mul(calls.len()),
-        )
+        .entries(key, range.len().saturating_mul(calls.len()))
         .iter_mut();
     let mut pending = Pending::default();
     for k in range {

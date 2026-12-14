@@ -6,6 +6,17 @@ use super::{Asm, Op, Source};
 
 type Id = usize;
 
+// Only operand-free binary operations belong here. Use a compact index
+// so value numbering can compare nodes without comparing arbitrary Ops.
+const BITWISE: [Op; 6] = [
+    Op::BitAnd,
+    Op::BitOr,
+    Op::BitXor,
+    Op::Shl,
+    Op::Shr,
+    Op::UShr,
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Local(u16),
@@ -13,6 +24,7 @@ enum Node {
     Constant(u64),
     Field(Option<Id>, u32, usize),
     Binary(u8, Id, Id),
+    Bitwise(usize, Id, Id),
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +157,18 @@ impl Graph {
                     };
                     self.intern(Node::Binary(op, l, r))
                 }
+                Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                    let Value::Number(r) = stack.pop()? else {
+                        return None;
+                    };
+                    let Value::Number(l) = stack.pop()? else {
+                        return None;
+                    };
+                    let index = BITWISE
+                        .iter()
+                        .position(|b| std::mem::discriminant(b) == std::mem::discriminant(&op))?;
+                    self.intern(Node::Bitwise(index, l, r))
+                }
                 Op::Return | Op::Jump(_) if stack.len() == 1 => {
                     let Value::Number(result) = stack[0] else {
                         return None;
@@ -175,7 +199,7 @@ impl Graph {
         last[result] = Some(self.nodes.len());
         for (i, &node) in self.nodes.iter().enumerate().rev() {
             if last[i].is_some() {
-                if let Node::Binary(_, l, r) = node {
+                if let Node::Binary(_, l, r) | Node::Bitwise(_, l, r) = node {
                     last[l].get_or_insert(i);
                     last[r].get_or_insert(i);
                 }
@@ -186,7 +210,7 @@ impl Graph {
         for (i, &node) in self.nodes.iter().enumerate() {
             let Some(until) = last[i] else { continue };
             let reuse = match node {
-                Node::Binary(_, l, _) if last[l] == Some(i) => regs[l],
+                Node::Binary(_, l, _) | Node::Bitwise(_, l, _) if last[l] == Some(i) => regs[l],
                 _ => None,
             };
             let reg = reuse.or_else(|| end.iter().position(|&e| e <= i).map(|n| n as u8))?;
@@ -248,6 +272,15 @@ impl Graph {
                     super::numeric_call::field(a, layout, offsets, cache, stack, dst, slow);
                 }
                 Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
+                Node::Bitwise(index, l, r) => {
+                    a.checked_bitop(
+                        &BITWISE[index],
+                        regs[l].unwrap(),
+                        regs[r].unwrap(),
+                        dst,
+                        slow,
+                    );
+                }
                 Node::Binary(op, l, r) => {
                     let lhs = regs[l].unwrap();
                     if dst != lhs {
@@ -358,7 +391,7 @@ pub(super) fn function(
         if !g.objects.is_empty()
             || g.nodes
                 .iter()
-                .filter(|n| matches!(n, Node::Binary(..)))
+                .filter(|n| matches!(n, Node::Binary(..) | Node::Bitwise(..)))
                 .count()
                 >= 2
         {
@@ -464,6 +497,11 @@ impl LoopExpr {
             _ => return None,
         }
         let (result, exit) = graph.parse(source, at + 2, true)?;
+        // Loop expressions cannot yet resume a failed conversion inside
+        // an inlined call. Leave them to the guarded straight-line path.
+        if graph.nodes.iter().any(|n| matches!(n, Node::Bitwise(..))) {
+            return None;
+        }
         if exit != miss as usize + 1
             || !matches!(ops[exit-1], Op::CallWithThis(n, _) if n == guard.argc)
             || (method.is_none() && !graph.receivers.is_empty())
@@ -573,6 +611,7 @@ impl LoopExpr {
                     field += 1;
                 }
                 Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
+                Node::Bitwise(..) => unreachable!(),
                 Node::Binary(op, l, r) => {
                     if dst != reg(l) {
                         a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3 | reg(l)]);

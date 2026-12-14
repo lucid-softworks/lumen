@@ -2,6 +2,9 @@
 //! Record a path using private virtual objects. Reload numeric leaves and
 //! recheck every control decision before committing any writes.
 mod emit;
+mod output;
+use crate::interpreter::Scope;
+pub(crate) use output::{candidate, enter, Cache};
 mod record;
 use super::{sys, Chunk, Op, UpdKind};
 use crate::{
@@ -53,6 +56,7 @@ impl V {
     }
 }
 enum Source {
+    Captured(Rc<str>),
     This,
     Arg(usize),
     Field(usize, Rc<str>),
@@ -62,6 +66,8 @@ struct Read {
     expect: V,
 }
 struct Plan {
+    output: Option<usize>,
+    stores: Vec<usize>,
     reads: Vec<Read>,
     pins: Vec<(usize, Pin)>,
     // Properties written on freshly constructed objects must still be
@@ -127,6 +133,15 @@ fn allowed(i: &Interp) -> bool {
 }
 impl Code {
     pub(crate) fn run(&self, i: &Interp, this: &Value, args: &[Value]) -> Option<Value> {
+        self.execute(i, this, args, None)
+    }
+    fn execute(
+        &self,
+        i: &Interp,
+        this: &Value,
+        args: &[Value],
+        scope: Option<&RefCell<Scope>>,
+    ) -> Option<Value> {
         let p = &self.plan;
         if args.len() != p.argc || !allowed(i) {
             return None;
@@ -142,6 +157,7 @@ impl Code {
         }
         for r in &p.reads {
             let v = match &r.src {
+                Source::Captured(key) => output::captured(i, scope?, key)?,
                 Source::This => this.clone(),
                 Source::Arg(k) => args.get(*k)?.clone(),
                 Source::Field(j, key) => {
@@ -203,6 +219,18 @@ impl Code {
         let f: unsafe extern "C" fn(*mut f64) -> i32 = unsafe { std::mem::transmute(self.mem) };
         if unsafe { f(data.as_mut_ptr()) } == 0 {
             return None;
+        }
+        if p.output.is_some() {
+            let array = &objects[1];
+            if !i.array_append_unshadowed(array) {
+                return None;
+            }
+            let mut o = array.try_borrow_mut().ok()?;
+            if !matches!(o.exotic, Exotic::Array) || !o.extensible {
+                return None;
+            }
+            o.props.fill_empty_numeric(&p.stores, &data)?;
+            return Some(this.clone());
         }
         let result = self.result.scalar(&data)?;
         if let Some((key, v)) = &p.receiver_write {

@@ -208,12 +208,50 @@ pub(crate) enum StrUnits {
 pub(crate) struct RegexpLastMatch {
     pub ctor: Gc,
     pub input: crate::lstr::LStr,
-    pub text: Rc<crate::regex::ReText>,
+    pub text: Option<Rc<crate::regex::ReText>>,
     pub caps: Vec<Option<(usize, usize)>>,
     pub ngroups: usize,
     /// Dead-result regexp operations record only the whole match and defer capture extraction
     /// until a legacy `RegExp.$1`-style accessor actually observes it.
     pub lazy_captures: Option<(Rc<crate::regex::Regex>, usize)>,
+}
+
+/// A single repeated, capture-free RegExp split. The program and subject
+/// are weak keys so a large source or compiled expression is never pinned.
+#[derive(Default)]
+pub(crate) struct RegexpSplit {
+    pub program: std::rc::Weak<crate::regex::Regex>,
+    pub text: std::rc::Weak<crate::regex::ReText>,
+    pub pieces: Vec<Value>,
+    pub last: Option<((usize, usize), usize)>,
+}
+
+/// A split or capture can produce the same short subject in a fresh allocation.
+/// Compare those strings by value, but keep lookups constant-time on long inputs
+/// (for example, a global exec loop over an entire source file).
+pub(crate) struct RegexpSubject(crate::lstr::LStr);
+
+impl RegexpSubject {
+    const BY_VALUE_LIMIT: usize = 64;
+}
+
+impl PartialEq for RegexpSubject {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+            || (self.0.len() <= Self::BY_VALUE_LIMIT && self.0 == other.0)
+    }
+}
+
+impl Eq for RegexpSubject {}
+
+impl std::hash::Hash for RegexpSubject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.0.len() <= Self::BY_VALUE_LIMIT {
+            self.0.hash(state);
+        } else {
+            self.0.as_ptr().hash(state);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -913,13 +951,11 @@ pub struct Interp {
     /// pointer) — see [`StrUnits`]. Small LRU: the hot case is one big source string being
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
+    pub(crate) regexp_captures: crate::builtins::capture_cache::CaptureCache,
+    pub(crate) regexp_result_layout: std::cell::OnceCell<(u32, [Rc<str>; 3])>,
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
-    /// Prepared regex subjects keyed by string identity and Unicode mode. The retained `LStr`
-    /// pins each pointer, making the integer key ABA-safe. This cache is deliberately larger
-    /// than the tiny UTF-16 indexing LRU: web workloads commonly prepare thousands of immutable
-    /// strings once and run several regexp passes over the same working set.
-    pub(crate) re_texts:
-        crate::fasthash::FastMap<(usize, bool), (crate::lstr::LStr, Rc<crate::regex::ReText>)>,
+    /// The key owns the subject so long-string pointers remain valid until eviction.
+    pub(crate) re_texts: crate::fasthash::FastMap<(RegexpSubject, bool), Rc<crate::regex::ReText>>,
     /// Shape-validated entry slots for the ten RegExp prototype dependencies checked by
     /// dead-result specializations. Values/accessors remain live-checked on every operation.
     pub(crate) regexp_dependency_cache: std::cell::Cell<RegexpDependencyCache>,
@@ -927,6 +963,7 @@ pub struct Interp {
     /// the 14 strings materialize into the constructor's hidden props only when an accessor
     /// actually reads them (see `builtins::flush_regexp_legacy`), not on every match.
     pub(crate) regexp_last: Option<RegexpLastMatch>,
+    pub(crate) regexp_split: RegexpSplit,
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
@@ -1537,10 +1574,13 @@ impl Interp {
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
+            regexp_captures: Default::default(),
+            regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
             re_texts: Default::default(),
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
             regexp_last: None,
+            regexp_split: Default::default(),
             map_data: Default::default(),
             extra_protos: Default::default(),
             array_buffers: Default::default(),
@@ -2431,19 +2471,29 @@ impl Interp {
     /// handled by routing to their wrapper prototype (and string index/length specially). The
     /// receiver defaults to `base`.
     pub fn get_member(&mut self, base: &Value, key: &str) -> Result<Value, Abrupt> {
-        // Own data reads on ordinary objects need neither a receiver clone nor the
-        // side-table/prototype walk. The same per-object guard protects property ICs.
+        // Follow short ordinary chains without allocating cache entries for transient
+        // names. Release all borrows before any getter or proxy can run with the receiver.
         if let Value::Obj(object) = base {
-            let object = object.borrow();
-            if object.ic_plain.get() && matches!(object.exotic, Exotic::None | Exotic::Array) {
-                if let Some(property) = object.props.get(key) {
-                    if !property.accessor() {
-                        return Ok(property.value());
-                    }
-                }
+            if let Some(value) = Self::plain_data_read(object, key, 3) {
+                return Ok(value);
             }
         }
         self.get_member_recv(base, key, base.clone())
+    }
+
+    fn plain_data_read(object: &Gc, key: &str, remaining: u8) -> Option<Value> {
+        let object = object.borrow();
+        if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None | Exotic::Array) {
+            return None;
+        }
+        if let Some(property) = object.props.get(key) {
+            return (!property.accessor()).then(|| property.value());
+        }
+        match &object.proto {
+            None => Some(Value::Undefined),
+            Some(proto) if remaining > 0 => Self::plain_data_read(proto, key, remaining - 1),
+            Some(_) => None,
+        }
     }
 
     /// Whether `o` may take the dense element fast paths: a plain object or array — not an
@@ -2625,35 +2675,9 @@ impl Interp {
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<Value, Abrupt> {
-        self.get_prop_ic_impl(base, name, cache, true)
-    }
-
-    /// [`Interp::get_prop_ic`] for a RUNTIME string key (computed reads — `o[k]`): the global
-    /// stub cache is keyed by name data pointer under the invariant that those pointers are
-    /// site-interned `Rc<str>`s alive for the chunk's lifetime. A transient key must neither
-    /// probe it (a freed key's recycled address false-hits another key's entry — with the
-    /// size-class allocator this happens on the very next iteration of an
-    /// `Object.entries` loop) nor fill it (the dangling pointer would later false-match a
-    /// fresh site name allocated at the same address).
-    pub(crate) fn get_prop_keyed(
-        &mut self,
-        base: &Value,
-        name: &str,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-    ) -> Result<Value, Abrupt> {
-        self.get_prop_ic_impl(base, name, cache, false)
-    }
-
-    fn get_prop_ic_impl(
-        &mut self,
-        base: &Value,
-        name: &str,
-        cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
-    ) -> Result<Value, Abrupt> {
         match base {
             Value::Obj(o) => {
-                if let Some(v) = self.try_ic_get(o, name, cache, stable_name) {
+                if let Some(v) = self.try_ic_get(o, name, cache) {
                     return Ok(v);
                 }
             }
@@ -2670,7 +2694,7 @@ impl Interp {
                     Value::Num(_) => self.number_proto.clone(),
                     _ => self.boolean_proto.clone(),
                 };
-                if let Some(v) = self.try_ic_get(&proto, name, cache, stable_name) {
+                if let Some(v) = self.try_ic_get(&proto, name, cache) {
                     return Ok(v);
                 }
             }
@@ -2704,7 +2728,6 @@ impl Interp {
         o: &Gc,
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
     ) -> Option<Value> {
         let head = Rc::as_ptr(o);
         // PROP_IC_WAYS ways per site (polymorphic receivers — subclass hierarchies rotating
@@ -2716,19 +2739,17 @@ impl Interp {
                 return Some(v);
             }
         }
-        if stable_name {
-            let shape = unsafe { (*head).borrow().props.shape() };
-            let e = self.stub_cache[stub_slot(shape, name)].get();
-            if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-                if let Some(v) = self.ic_shape_probe(head, name, e.st) {
-                    // Promote into the site (demoting the other ways): the next access hits
-                    // way-first.
-                    self.ic_insert(cache, e.st);
-                    return Some(v);
-                }
+        let shape = unsafe { (*head).borrow().props.shape() };
+        let e = self.stub_cache[stub_slot(shape, name)].get();
+        if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
+            if let Some(v) = self.ic_shape_probe(head, name, e.st) {
+                // Promote into the site (demoting the other ways): the next access hits
+                // way-first.
+                self.ic_insert(cache, e.st);
+                return Some(v);
             }
         }
-        self.ic_get_rederive(o, name, cache, stable_name)
+        self.ic_get_rederive(o, name, cache)
     }
 
     /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
@@ -2882,7 +2903,6 @@ impl Interp {
         o: &Gc,
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
-        stable_name: bool,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
         type ObjCell = std::cell::RefCell<Object>;
@@ -2951,14 +2971,11 @@ impl Interp {
                     };
                     self.ic_insert(cache, st);
                     // Mirror into the stub cache so OTHER shapes rotating through this
-                    // site don't evict this resolution for good — stable site names only
-                    // (see `get_prop_keyed`).
-                    if stable_name {
-                        self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                            name: name.as_ptr() as usize,
-                            st,
-                        });
-                    }
+                    // site don't evict this resolution for good.
+                    self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
+                        name: name.as_ptr() as usize,
+                        st,
+                    });
                     return Some(v);
                 }
                 if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
@@ -2985,12 +3002,10 @@ impl Interp {
                                 mid2_shape: absent_shapes[2],
                             };
                             self.ic_insert(cache, st);
-                            if stable_name {
-                                self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                                    name: name.as_ptr() as usize,
-                                    st,
-                                });
-                            }
+                            self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
+                                name: name.as_ptr() as usize,
+                                st,
+                            });
                             return Some(Value::Undefined);
                         }
                         return None;
@@ -4386,18 +4401,15 @@ impl Interp {
         self.gc_pins.insert(Rc::as_ptr(o) as usize, o.clone());
     }
 
-    /// A regex-ready view of `s`, cached by string identity: repeated exec/replace/split over the
-    /// same subject (the common shape of both real code and the regexp benchmarks) skips the
-    /// O(len) element-vector rebuild. Strings are immutable, and each entry holds its `Rc` so the
-    /// pointer can't be reused by a new allocation while cached.
+    /// Reuse the prepared subject across exec, replace and split in the same Unicode mode.
     pub(crate) fn re_text(
         &mut self,
         unicode: bool,
         s: &crate::lstr::LStr,
     ) -> Rc<crate::regex::ReText> {
         const RE_TEXT_CACHE_CAPACITY: usize = 32_768;
-        let key = (s.as_ptr() as usize, unicode);
-        if let Some((_, t)) = self.re_texts.get(&key) {
+        let key = (RegexpSubject(s.clone()), unicode);
+        if let Some(t) = self.re_texts.get(&key) {
             return t.clone();
         }
         let t = Rc::new(crate::regex::ReText::new_rc(unicode, s));
@@ -4406,7 +4418,7 @@ impl Interp {
             // subject memory. Long-lived streaming workloads rebuild at most once per epoch.
             self.re_texts.clear();
         }
-        self.re_texts.insert(key, (s.clone(), t.clone()));
+        self.re_texts.insert(key, t.clone());
         t
     }
 
@@ -5372,6 +5384,11 @@ impl Interp {
         args: &[Value],
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
+        if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_text(self, closure, args) {
+                return Ok(result);
+            }
+        }
         let saved_strict = std::mem::replace(&mut self.strict, func.is_strict);
         let saved_tco = std::mem::replace(&mut self.tco_ok, func.is_strict && !is_construct);
         let saved_field_init = self.in_field_init_code;
@@ -5485,6 +5502,23 @@ impl Interp {
         // belongs to whichever closure instance filled the entry).
         let env = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(env_ptr) });
         let chunk = unsafe { &*ic.chunk };
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        // The live callee keeps the original Function alive on both IC paths.
+        // Try the original bytecode before creating an activation or moving args.
+        if !saved_ctor && !ic.func.is_null() && chunk.jit_runs.get() >= 3 {
+            let func = unsafe { &*ic.func };
+            if let Some(value) = crate::jit::x64::graph::private::run(self, func, &env, unsafe {
+                std::slice::from_raw_parts(args, argc)
+            }) {
+                self.fn_frames.pop();
+                self.constructing = saved_ctor;
+                self.new_target = saved_nt;
+                self.depth -= 1;
+                drop_args();
+                unsafe { std::ptr::drop_in_place(this_slot as *mut Value) };
+                return Ok(value);
+            }
+        }
         let code = unsafe { &*ic.code };
         let this_read = unsafe { this_slot.read() };
         let this_val = if !ic.uses_this {
@@ -5912,14 +5946,14 @@ impl Interp {
         // walks prototype links by borrowed raw pointer, validates every live shape/descriptor,
         // and clones only the final value. A miss re-derives the same side-effect-free ordinary
         // data-property proof; accessors/exotics still decline before anything is consumed.
-        let initializer = self.try_ic_get(this, initializer_name, initializer_cache, true)?;
+        let initializer = self.try_ic_get(this, initializer_name, initializer_cache)?;
         let Value::Obj(initializer_obj) = &initializer else {
             return None;
         };
         // Reuse the body's own `GetMethod("apply")` feedback too. Its shape guards prove there
         // is no own shadow, validate the live prototype link, and read the inherited slot by
         // index; an override/prototype swap/accessor/exotic still declines before arguments move.
-        let apply = self.try_ic_get(initializer_obj, "apply", apply_cache, true)?;
+        let apply = self.try_ic_get(initializer_obj, "apply", apply_cache)?;
         let Value::Obj(apply_obj) = &apply else {
             return None;
         };

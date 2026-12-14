@@ -289,14 +289,7 @@ pub(super) fn copy_field(
 
 // The call probe has already checked the live function identity. Keep the
 // existing Pop in place. The discard helpers leave Undefined in the result.
-pub(super) fn builtin(
-    a: &mut Asm,
-    pc: usize,
-    argc: u16,
-    discard: bool,
-    done: usize,
-    unwind: usize,
-) {
+pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind: usize) {
     use bytecode::*;
     let mut emit = |id: u8, guards: &[(i32, u8)]| {
         let miss = a.label();
@@ -308,8 +301,11 @@ pub(super) fn builtin(
             a.cmp_byte_r13(offset, tag);
             a.jcc(0x85, miss);
         }
-        let packed = pc as u32 | ((id as u32) << 16) | ((argc as u32) << 24);
-        a.helper_spflag(crate::jit::H_INTRINSIC, packed, unwind);
+        // Replace the cache way with the intrinsic id and argument count.
+        a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
+        a.bytes(&[0x41, 0x81, 0xca]); // or r10d, packed
+        a.bytes(&(((id as u32) << 16) | ((argc as u32) << 24)).to_le_bytes());
+        a.helper_spflag_r10(crate::jit::H_INTRINSIC, unwind);
         a.jmp(done);
         a.bind(miss);
     };
@@ -380,26 +376,49 @@ pub(super) fn update(
     true
 }
 
-/// A local owns its string throughout the read. Only a positive ASCII
-/// hint proves that the stored byte count is also the UTF-16 length.
-pub(super) fn local_string_length(a: &mut Asm, slot: u16, done: usize, slow: usize) {
+/// Only a positive ASCII hint proves byte length equals UTF-16 length.
+/// Local and this receivers are borrowed. A stack receiver is consumed,
+/// so leave the last reference to the ordinary drop path.
+pub(super) fn string_length(a: &mut Asm, recv: Option<PropRecv>, done: usize) {
     use crate::lstr;
-    let other = a.label();
-    let offset = i32::from(slot) * 16;
-    a.load_byte_r15(offset);
-    a.bytes(&[0x3c, 6]); // cmp al, Value::Str
-    a.jcc(0x85, other);
-    a.mem(&[0x49, 0x8b], 0x97, offset + 8); // rdx = LStr
-    a.mem(&[0xf7], 0x82, lstr::CAP_OFF as i32);
+    let miss = a.label();
+    match recv {
+        Some(PropRecv::Slot(slot)) => {
+            let off = i32::from(slot) * 16;
+            a.load_byte_r15(off);
+            a.bytes(&[0x83, 0xf8, 6]);
+            a.jcc(0x85, miss);
+            a.mem(&[0x4d, 0x8b], 0x8f, off + 8);
+        }
+        Some(PropRecv::This) => {
+            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30, 0x80, 0x38, 6]);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x4c, 0x8b, 0x48, 8]);
+        }
+        None => {
+            a.cmp_byte_r13(-16, 6);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x4d, 0x8b, 0x4d, 0xf8, 0x49, 0x83, 0x39, 1]);
+            a.jcc(0x86, miss);
+        }
+        _ => unreachable!(),
+    }
+    a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());
-    a.jcc(0x84, slow);
-    a.mem(&[0x8b], 0x82, lstr::LEN_OFF as i32); // zero-extend u32
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,rax
-    a.bytes(&[0x49, 0xc7, 0x45, 0, 4, 0, 0, 0]);
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
-    a.add_sp(16);
+    a.jcc(0x84, miss);
+    a.mem(&[0x41, 0x8b], 0x81, lstr::LEN_OFF as i32);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // xmm0 = double(zero-extended len)
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2]); // rdx = result bits
+    a.bytes(&[0xb8, 4, 0, 0, 0]);
+    if recv.is_none() {
+        a.bytes(&[0x49, 0xff, 0x09]);
+        a.store_pair_r13(-16);
+    } else {
+        a.store_pair_r13(0);
+        a.add_sp(16);
+    }
     a.jmp(done);
-    a.bind(other);
+    a.bind(miss);
 }
 
 /// Array shapes exclude index keys, so use the object's own length-slot

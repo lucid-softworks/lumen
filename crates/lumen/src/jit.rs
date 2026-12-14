@@ -455,6 +455,10 @@ pub struct JitCtx {
     /// Binding-array base owned by this activation, valid only while scope generation is zero.
     /// Shared-context callees have no captured locals and leave this field untouched.
     pub captured_base: *mut crate::interpreter::Binding,
+    /// One past the allocation backing the active operand stack. Direct x64
+    /// calls may reuse its unused suffix for locals and their operand stack.
+    #[cfg(target_arch = "x86_64")]
+    pub stack_limit: *mut Value,
 }
 
 impl JitCtx {
@@ -519,6 +523,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::map_set as *const () as usize,
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
+        crate::bytecode::jit_get_elem as *const () as usize,
     ]
 }
 
@@ -688,7 +693,9 @@ pub const H_COLLECTION_LOOKUP: usize = 27;
 pub const H_COLLECTION_MAP_SET: usize = 28;
 pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
-pub const N_HELPERS: usize = 31;
+#[cfg(target_arch = "x86_64")]
+pub const H_GET_ELEM: usize = 31;
+pub const N_HELPERS: usize = 32;
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -22204,7 +22211,12 @@ pub fn run(
     }
     drop(params);
     stack.clear();
-    stack.reserve(code.max_stack);
+    // Leave room for small direct calls in the reusable root stack.
+    stack.reserve(if cfg!(target_arch = "x86_64") {
+        code.max_stack.max(64)
+    } else {
+        code.max_stack
+    });
 
     let stack_base = stack.as_mut_ptr();
     let env_raw = Rc::as_ptr(&env) as *const u8;
@@ -22213,6 +22225,8 @@ pub fn run(
         helpers: i.jit_helpers.as_ptr(),
         stack_base,
         final_sp: stack_base,
+        #[cfg(target_arch = "x86_64")]
+        stack_limit: stack_base.wrapping_add(stack.capacity()),
         env_raw,
         this_raw: std::ptr::null(),
         global_body: jit_global_body(i, code),
@@ -22376,6 +22390,15 @@ pub(crate) unsafe fn run_moved_shared(
 
     // Save the caller activation. The handlers allocation is deliberately shared; the callee's
     // watermark makes an escaping throw stop before it can consume the caller's regions.
+    #[cfg(target_arch = "x86_64")]
+    let old_limit = std::mem::replace(
+        &mut caller.stack_limit,
+        if legacy.is_none() {
+            slots_ptr.wrapping_add(FRAME_BUF)
+        } else {
+            stack_base.wrapping_add(code.max_stack)
+        },
+    );
     let old_stack_base = caller.stack_base;
     let old_final_sp = caller.final_sp;
     let old_slots = caller.slots;
@@ -22473,6 +22496,10 @@ pub(crate) unsafe fn run_moved_shared(
     }
 
     caller.handlers.truncate(handlers_len);
+    #[cfg(target_arch = "x86_64")]
+    {
+        caller.stack_limit = old_limit;
+    }
     caller.stack_base = old_stack_base;
     caller.final_sp = old_final_sp;
     caller.slots = old_slots;
@@ -22629,6 +22656,12 @@ unsafe fn run_moved_inner(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots_ptr,
+        #[cfg(target_arch = "x86_64")]
+        stack_limit: if legacy.is_none() {
+            slots_ptr.wrapping_add(FRAME_BUF)
+        } else {
+            stack_base.wrapping_add(code.max_stack)
+        },
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,

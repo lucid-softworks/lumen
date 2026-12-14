@@ -1386,8 +1386,28 @@ impl Property {
     }
 
     #[inline]
+    pub(crate) fn holds_string(&self, input: &crate::lstr::LStr) -> bool {
+        self.packed.0 == (PACK_STR | input.as_ptr() as u64)
+    }
+
+    #[inline]
     pub(crate) fn is_string(&self) -> bool {
         self.packed.tag() == PACK_STR
+    }
+
+    /// Compare a data property without creating a temporary string owner.
+    #[inline]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn string_equals(&self, other: &crate::lstr::LStr) -> bool {
+        if !self.is_string() {
+            return false;
+        }
+        // The tag proves this is an LStr word. The borrowed property owns
+        // it throughout the comparison, so this view must never drop it.
+        let text = std::mem::ManuallyDrop::new(unsafe {
+            self.packed.read_word::<crate::lstr::LStr>()
+        });
+        *text == *other
     }
 
     #[inline]
@@ -1512,7 +1532,7 @@ pub(crate) fn canonical_index(k: &str) -> Option<u32> {
 
 /// Convenience: define a plain own data property by key/value.
 pub fn set_data(obj: &Gc, key: &str, value: Value) {
-    obj.borrow_mut().props.insert(key, Property::plain(value));
+    obj.borrow_mut().props.insert_data(key, value);
 }
 
 /// Convenience: define a non-enumerable builtin property by key/value.
