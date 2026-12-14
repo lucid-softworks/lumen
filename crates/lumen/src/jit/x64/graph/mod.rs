@@ -2,6 +2,7 @@
 //! records or a snapshot of a uniquely owned graph. Generated code cannot
 //! call back into JS. Unsupported operations discard the working copy
 //! before any fields or captured bindings are published.
+pub(crate) mod private;
 mod emit;
 mod link;
 mod records;
