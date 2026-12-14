@@ -161,19 +161,39 @@ pub(super) fn array_base(a: &mut Asm, allow_args: bool, fail: usize) {
     a.bytes(&ARRAY.to_le_bytes());
     record(a, fail);
 }
+fn read_base(a: &mut Asm, checked: bool, fail: usize) {
+    if checked {
+        // Both arrays and argument packs use the low bits for the offset.
+        a.bytes(&[0x25]);
+        a.bytes(&(CAP - 1).to_le_bytes());
+    } else {
+        array_base(a, true, fail);
+    }
+}
 // The index is a known nonnegative integer. Guard the length before
 // using a displacement, then reject holes just as in the dynamic path.
-pub(super) fn fixed_read(a: &mut Asm, index: u8, fail: usize) {
-    array_base(a, true, fail);
+pub(super) fn fixed_read(a: &mut Asm, index: u8, checked: bool, fail: usize) {
+    read_base(a, checked, fail);
     a.bytes(&[0x83, 0x3c, 0xc7, index]); // cmp [rdi+rax*8], index
     a.jcc(0x86, fail);
     a.bytes(&[0x8b, 0x44, 0xc7, (index + 1) * 8]);
     cmp(a, HOLE);
     a.jcc(0x84, fail)
 }
-pub(super) fn element(a: &mut Asm, base: usize, index: usize, src: Option<usize>, fail: usize) {
+pub(super) fn element(
+    a: &mut Asm,
+    base: usize,
+    index: usize,
+    src: Option<usize>,
+    checked: bool,
+    fail: usize,
+) {
     load(a, base);
-    array_base(a, src.is_none(), fail);
+    if src.is_none() {
+        read_base(a, checked, fail);
+    } else {
+        array_base(a, false, fail);
+    }
     from_slot(a, index);
     a.bytes(&[0x81, 0xe9]);
     a.bytes(&ZERO.to_le_bytes());

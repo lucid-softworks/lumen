@@ -215,9 +215,23 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                 break;
             }
         }
+        // Track only receiver kinds, never field values. A call can mutate
+        // the arena but cannot rebind a caller's uncaptured frame locals.
+        // Process even instructions consumed by a fusion (notably stores).
+        let mut records = 0u64;
+        let mut indexed = 0u64;
         let mut skip = 0;
         for (pc, op) in c.ops.iter().enumerate() {
             a.bind(pcs[pc]);
+            if target[pc] {
+                records = 0;
+                indexed = 0;
+            }
+            if let Op::StoreLocal(s) | Op::UpdateLocal(s, _) = *op {
+                let bit = 1u64.checked_shl(s as u32)?;
+                records &= !bit;
+                indexed &= !bit;
+            }
             if pc < skip {
                 continue;
             }
@@ -247,6 +261,17 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                             };
                             record(a, fail);
                             a.bytes(&[0x8b, 0x44, 0xc7, (4 * field) as u8]);
+                        }
+                        Op::StrictEq | Op::StrictNotEq if dst > c.n_slots => {
+                            if let Some(&Op::JumpIfFalse(t)) = c.ops.get(next + 1) {
+                                if !target[next + 1] && t as usize > next + 1 {
+                                    a.mem(&[0x3b], 0x82, ((dst - 1) * 4) as i32);
+                                    let eq = matches!(c.ops[next], Op::StrictEq);
+                                    a.jcc(if eq { 0x85 } else { 0x84 }, pcs[t as usize]);
+                                    return next + 2;
+                                }
+                            }
+                            break;
                         }
                         Op::StoreLocal(s) if (s as usize) < c.n_slots => {
                             save(a, s as usize);
@@ -279,7 +304,9 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         // must fit positive signed-byte immediates.
                         if v <= 14.0 && (v as u8 as f64).to_bits() == v.to_bits() {
                             load(&mut a, *s as usize);
-                            storage::fixed_read(&mut a, v as u8, fail);
+                            let bit = 1u64.checked_shl(*s as u32)?;
+                            storage::fixed_read(&mut a, v as u8, indexed & bit != 0, fail);
+                            indexed |= bit;
                             skip = finish(&mut a, pc + 2);
                             continue;
                         }
@@ -291,7 +318,16 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         && (*s as usize) < c.n_slots
                         && (*i as usize) < c.n_slots =>
                 {
-                    storage::element(&mut a, *s as usize, *i as usize, None, fail);
+                    let bit = 1u64.checked_shl(*s as u32)?;
+                    storage::element(
+                        &mut a,
+                        *s as usize,
+                        *i as usize,
+                        None,
+                        indexed & bit != 0,
+                        fail,
+                    );
+                    indexed |= bit;
                     skip = finish(&mut a, pc + 2);
                     continue;
                 }
@@ -365,6 +401,12 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         }
                         [Op::JumpIfFalse(t), ..] if clear(4) && *t as usize > pc + 3 => {
                             a.jcc(0x83, pcs[*t as usize]);
+                            let bit = 1u64.checked_shl(*s as u32)?;
+                            if Some(id) == g.constructor {
+                                records |= bit;
+                            } else {
+                                indexed |= bit;
+                            }
                             skip = pc + 4
                         }
                         _ => {
@@ -475,7 +517,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                 }
                 Op::LoadLocal(s) if (s as usize) < c.n_slots => {
                     load(&mut a, s as usize);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::StoreLocal(s) if (s as usize) < c.n_slots => {
                     load(&mut a, dst);
@@ -553,7 +595,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         return None;
                     }
                     let store = !matches!(op, Op::GetElem | Op::GetElemLocal(_));
-                    storage::element(&mut a, base, pos, store.then_some(pos + 1), fail);
+                    storage::element(&mut a, base, pos, store.then_some(pos + 1), false, fail);
                     if !matches!(op, Op::SetElemLocalDrop(_) | Op::SetElemDrop) {
                         skip = finish(&mut a, pc + 1)
                     }
@@ -637,7 +679,14 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         a.jmp(fail);
                         continue;
                     };
-                    record(&mut a, fail);
+                    let bit = match *op {
+                        Op::GetPropLocal(s, ..) => 1u64.checked_shl(s as u32)?,
+                        _ => 0,
+                    };
+                    if records & bit == 0 {
+                        record(&mut a, fail);
+                        records |= bit;
+                    }
                     a.bytes(&[0x8b, 0x44, 0xc7, (4 * field) as u8]);
                     skip = finish(&mut a, pc + 1);
                 }
