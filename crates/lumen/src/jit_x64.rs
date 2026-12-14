@@ -34,6 +34,8 @@ mod numeric_loop;
 mod predicates;
 #[path = "jit/x64/switch.rs"]
 mod switch;
+#[path = "jit/x64/string_call.rs"]
+mod string_call;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/trace/mod.rs"]
 pub(crate) mod trace;
@@ -1410,6 +1412,7 @@ fn emit_code(
     }
     let mut pc_offsets = Vec::with_capacity(ops.len());
     let mut switch_end = 0;
+    let mut string_call_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
@@ -1460,6 +1463,13 @@ fn emit_code(
                 &mut element_stub,
                 prop_probes.map(|p| p[6]),
             );
+        }
+        if pc >= string_call_end
+            && matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_))
+        {
+            if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
+                string_call_end = end;
+            }
         }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
