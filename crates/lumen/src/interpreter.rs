@@ -6372,7 +6372,10 @@ impl Interp {
                 // otherwise force every instance to grow its heap vector.
                 let observed = this.borrow().props.observed_instance_capacity();
                 if observed > static_capacity {
-                    chunk.note_forwarded_capacity(observed);
+                    // A constructor that grew beyond its unconditional prefix
+                    // often gets additional fields immediately after returning.
+                    // Round only learned heap capacities, bounded at 16 slots.
+                    chunk.note_forwarded_capacity(observed.next_power_of_two());
                 }
             }
         }

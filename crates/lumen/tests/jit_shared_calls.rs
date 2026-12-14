@@ -93,3 +93,53 @@ fn alternating_stack_bounds_survive_nested_calls_and_throws() {
         }
     }
 }
+
+#[test]
+fn warmed_method_sites_recheck_the_holder_and_restore_nested_callers() {
+    let source = r#"
+        function observe(n) {
+            if (observe.caller !== forward) throw "caller";
+            if (n === -1) throw this;
+            return this.x + n;
+        }
+        function forward(n) { return this.read(n); }
+        function invoke(o, n) { return o.forward(n); }
+        function other(n) { return this.x - n; }
+        const first = {read:observe, forward}, second = {read:other, forward};
+        const o = Object.create(first);
+        o.x = 21;
+        for (let j=0; j<1800; ++j) {
+            if (invoke(o, j) !== 21+j) throw "warm";
+        }
+        try { invoke(o,-1); throw "missing"; }
+        catch (e) { if (e !== o) throw e; }
+        Object.setPrototypeOf(o, second);
+        if (invoke(o,1) !== 20) throw "replacement";
+        let hits = 0;
+        Object.defineProperty(second, "read", {
+            get() { hits++; return observe; }, configurable:true
+        });
+        if (invoke(o,3)!==24 || hits!==1) throw "getter";
+        o.readOwn = other;
+        Object.defineProperty(o, "read", {value:other, configurable:true});
+        if (invoke(o,2)!==19 || hits!==1) throw "shadow";
+        delete o.read;
+        delete second.read;
+        try { invoke(o,0); throw "missing"; }
+        catch (e) { if (!(e instanceof TypeError)) throw e; }
+        Object.setPrototypeOf(o,first);
+        if (invoke(o,5)!==26) throw "restore";
+        "passed"
+    "#;
+    for tier in [Tier::Bytecode, Tier::Jit] {
+        for threshold in [0, 8] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(threshold);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
+}

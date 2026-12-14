@@ -930,6 +930,54 @@ fn emit_live_prop_value(
     true
 }
 
+#[cfg(target_os = "linux")]
+// First-way probes keep the common own-field and immediate-prototype
+// method cases straight-line. r10 and r8 stay intact for the full PIC.
+// Do not speculate about primitive receivers or accessor descriptors.
+fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: usize) {
+    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
+    let [body, exotic, plain, shape, proto, entries, len, size, flags, value, strong] =
+        prop_probe_offsets(layout).expect("validated property probe layout");
+    let retry = a.label();
+    a.mem(&[0x41, 0x80], 0xb8, IC_OFF_DEPTH as i32);
+    a.bytes(&[u8::from(method)]);
+    a.jcc(0x85, retry);
+    a.mem(&[0x4d, 0x8d], 0x9a, body);
+    let guard = |a: &mut Asm, offset: u32| {
+        a.ordinary(3, plain, exotic, layout.exotic_none_tag, retry);
+        a.mem(&[0x41, 0x8b], 0x80, offset as i32);
+        a.mem(&[0x41, 0x39], 0x83, shape);
+        a.jcc(0x85, retry);
+    };
+    guard(a, IC_OFF_RECV_SHAPE);
+    if method {
+        a.mem(&[0x4d, 0x8b], 0x9b, proto);
+        a.bytes(&[0x4d, 0x85, 0xdb]);
+        a.jcc(0x84, retry);
+        a.mem(&[0x4d, 0x8d], 0x9b, body);
+        guard(a, IC_OFF_HOLDER_SHAPE);
+    }
+    a.mem(&[0x45, 0x8b], 0x88, IC_OFF_SLOT as i32);
+    a.mem(&[0x4d, 0x39], 0x8b, len);
+    a.jcc(0x86, retry);
+    a.entries(layout, entries, 3, 0);
+    a.bytes(&[0x4d, 0x69, 0xc9]);
+    a.bytes(&size.to_le_bytes());
+    a.bytes(&[0x4c, 0x01, 0xc8]);
+    load_packed(a, flags, value, slow);
+    if method {
+        predicates::unpack_object(a, retry);
+        a.bytes(&[0x4c, 0x89, 0xd2, 0xb8, 8, 0, 0, 0]);
+        a.inc_strong_rdx(strong);
+        a.store_pair_r13(0);
+        a.add_sp(16);
+    } else {
+        clone_packed(a, strong, slow);
+    }
+    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(retry);
+}
+
 // r12-r15 retain the JIT frame registers. Only a successful probe advances r13;
 // rax, rcx, rdx and r8-r11 are scratch. No safepoint or unwind occurs inside this leaf.
 fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv) {
@@ -944,6 +992,13 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     let probe = a.label();
     let miss = a.label();
     let done = a.label();
+    #[cfg(target_os = "linux")]
+    first_way(
+        a,
+        layout,
+        matches!(recv, PropRecv::StackMethod { .. }),
+        slow,
+    );
     // Internal leaf ABI: r8=cache, r10=receiver; preserve its pointer in rdx across misses.
     // The decoder may overwrite rdx only after the final structural guard.
     a.bytes(&[0x4c, 0x89, 0xd2]); // rdx=r10
@@ -1286,7 +1341,9 @@ fn emit_call_stub(
     let slow = a.label();
     // Align for helper calls. Both exits return through the site's call
     // instruction, including exceptions, so the native stack stays balanced.
-    a.bytes(&[0x48, 0x83, 0xec, 8]); // sub rsp,8
+    // Save the static caller frame in the alignment slot. Intrinsics
+    // ignore it, and only a direct hit consumes it.
+    a.bytes(&[0x52]); // push rdx
     let [data, callee, epoch, realm, stride, genv] = offsets.map(|v| v as i32);
     let callee_slot = -(i32::from(argc) + 1) * 16;
     a.cmp_byte_r13(callee_slot, 8);
@@ -2128,6 +2185,13 @@ fn emit_code(
                         && matches!(argc, 1 | 2)
                         && matches!(ops.get(pc + 1), Some(Op::Pop)),
                 };
+                let frame = chunk.site(pc).caller_frame;
+                if frame == 0 {
+                    a.bytes(&[0x31, 0xd2]); // xor edx,edx
+                } else {
+                    a.bytes(&[0x48, 0xba]); // movabs rdx,frame
+                    a.bytes(&(frame as u64).to_le_bytes());
+                }
                 if let Some(target) = call_sites::target(prop_probes, shape) {
                     call_sites::call(&mut a, target, cache, pc, unwind);
                     continue;

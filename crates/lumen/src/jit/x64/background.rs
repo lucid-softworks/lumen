@@ -22,6 +22,7 @@ pub(super) struct Guard {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Site {
     pub cache: usize,
+    pub caller_frame: usize,
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
@@ -89,6 +90,9 @@ impl Site {
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
                 site.cache = chunk.jit_call_cache_ptr(c);
+                // The owning Chunk pins this immutable static chain. Dynamic
+                // inline frames are excluded by the match guard above.
+                site.caller_frame = chunk.inline_location(pc) as usize;
             }
             Op::InlineGuard(t, _) if !chunk.inline_closure_target(t) => {
                 let target = chunk.jit_inline_target(t);
