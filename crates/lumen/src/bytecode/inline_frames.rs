@@ -313,6 +313,36 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn nested_calls_keep_large_bodies_in_the_direct_caller() {
+        // A straight-line body between the nested and direct size limits.
+        let body = " + 1".repeat(28);
+        let engine = check(&format!(
+            r#"
+            function leaf(x) {{ return x{body}; }}
+            function middle(x) {{ return leaf(x); }}
+            function outer(x) {{ return middle(x); }}
+            function drive() {{
+                for (let i=0; i<500; ++i) if (middle(i)!==i+28) throw 'direct';
+                for (let i=0; i<500; ++i) if (outer(i)!==i+28) throw 'nested';
+            }}
+            drive();
+            'passed'
+            "#
+        ));
+        let global = engine.interp.global.borrow();
+        for name in ["middle", "outer"] {
+            let function = global.props.get(name).unwrap().value();
+            let object = function.as_obj().unwrap().borrow();
+            let Callable::User(user) = &object.call else {
+                panic!("expected user function")
+            };
+            let chunk = user.func.code2.get().and_then(Option::as_ref).unwrap();
+            assert_eq!(chunk.inline_targets.len(), 1, "{name}");
+        }
+    }
+
     #[test]
     fn nested_inlines_unwind_before_catches_and_preserve_error_stacks() {
         check(
