@@ -74,9 +74,9 @@ impl Math {
         }
     }
 }
-pub(super) fn generate(nodes: &[Node], roots: [Option<usize>; 3]) -> Option<Vec<u8>> {
+pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Option<Vec<u8>> {
     let mut live = vec![false; nodes.len()];
-    for out in roots.into_iter().flatten() {
+    for out in roots {
         live[out] = true;
     }
     for (j, n) in nodes.iter().enumerate().rev() {
