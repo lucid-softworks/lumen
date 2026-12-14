@@ -17078,7 +17078,7 @@ fn jit_reuses_deep_frames_and_bounds_the_pool_after_unwind() {
                 let result = engine.eval(source, false).unwrap();
                 assert!(matches!(result, Completion::Value(v) if v == "true"));
                 let retained = engine.interp.frame_pool.len();
-                assert!(retained > 64 && retained <= crate::jit::FRAME_POOL_LIMIT);
+                assert_eq!(retained, crate::jit::FRAME_POOL_LIMIT);
             }
         })
         .unwrap()
