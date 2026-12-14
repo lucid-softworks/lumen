@@ -11,6 +11,11 @@ use background::Source;
 pub(super) mod array_loop;
 #[path = "jit/x64/call_sites.rs"]
 mod call_sites;
+#[path = "jit/x64/closure_read.rs"]
+mod closure_read;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/search.rs"]
+mod search;
 #[path = "jit/x64/direct.rs"]
 mod direct;
 #[path = "jit/x64/elements.rs"]
@@ -34,6 +39,10 @@ mod ssa;
 mod numeric_loop;
 #[path = "jit/x64/predicates.rs"]
 mod predicates;
+#[path = "jit/x64/switch.rs"]
+mod switch;
+#[path = "jit/x64/string_call.rs"]
+mod string_call;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/trace/mod.rs"]
 pub(crate) mod trace;
@@ -1238,15 +1247,23 @@ fn emit_set_elem_local_number(
     true
 }
 
-/// Probe the live call-cache ways without consuming any operand. A hit leaves the packed
-/// pc/way argument in r10d. The following helper performs all observable call bookkeeping.
-fn emit_call_probe(
+/// Calls with the same operand layout share a dispatch sequence within a
+/// chunk. Only the cache address and bytecode pc vary between these sites.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CallShape {
+    argc: u16,
+    method: bool,
+    discard: bool,
+}
+
+fn emit_call_stub(
     a: &mut Asm,
     layout: &crate::value::JitLayout,
-    site: Option<(usize, usize)>,
-    argc: u16,
-    slow: usize,
-) -> bool {
+    ilayout: &crate::interpreter::InterpLayout,
+    shape: CallShape,
+    [plain, receiver, checked, done, unwind]: [usize; 5],
+    code_unit_stub: &mut Option<usize>,
+) {
     use crate::bytecode::{CallIc, CALL_IC_EPOCH, CALL_IC_WAYS};
     let offsets = [
         layout.gc_data_off,
@@ -1256,32 +1273,27 @@ fn emit_call_probe(
         std::mem::size_of::<std::cell::Cell<CallIc>>(),
         std::mem::offset_of!(super::JitCtx, genv),
     ];
-    // jit_call_hit reserves the upper pc bits for the way. Dynamic inline frames keep the
-    // existing checked entry, matching the ARM backend's eligibility restriction.
-    if !layout.valid
-        || site.is_some_and(|(pc, cache)| pc > u16::MAX as usize || cache == 0)
-        || offsets.iter().any(|&offset| offset > i32::MAX as usize)
-    {
-        return false;
-    }
+    let CallShape {
+        argc,
+        method,
+        discard,
+    } = shape;
+    let slow = a.label();
+    // Align for helper calls. Both exits return through the site's call
+    // instruction, including exceptions, so the native stack stays balanced.
+    a.bytes(&[0x48, 0x83, 0xec, 8]); // sub rsp,8
     let [data, callee, epoch, realm, stride, genv] = offsets.map(|v| v as i32);
     let callee_slot = -(i32::from(argc) + 1) * 16;
     a.cmp_byte_r13(callee_slot, 8);
     a.jcc(0x85, slow);
-    a.bytes(&[0x4d, 0x8b, 0x8d]); // r9=stored callee RcBox
-    a.bytes(&(callee_slot + 8).to_le_bytes());
+    a.mem(&[0x4d, 0x8b], 0x8d, callee_slot + 8); // r9=stored callee RcBox
     a.bytes(&[0x49, 0x81, 0xc1]); // convert to Rc::as_ptr identity
     a.bytes(&data.to_le_bytes());
-    if let Some((_, cache)) = site {
-        a.bytes(&[0x49, 0xb8]); // r8=first way. Shared probes receive it in r8.
-        a.bytes(&(cache as u64).to_le_bytes());
-    }
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
-    a.bytes(&[0x44, 0x8b, 0x10]); // r10d=live epoch (aligned atomic load on x64)
+    a.bytes(&[0x8b, 0x08]); // ecx=live epoch (aligned atomic load on x64)
     a.bytes(&[0x4d, 0x8b, 0x9c, 0x24]); // r11=ctx.genv
     a.bytes(&genv.to_le_bytes());
-    a.bytes(&[0x31, 0xc9]); // ecx=way index
     let probe = a.label();
     let next = a.label();
     let hit = a.label();
@@ -1289,7 +1301,7 @@ fn emit_call_probe(
     a.bytes(&[0x4d, 0x3b, 0x88]); // callee identity
     a.bytes(&callee.to_le_bytes());
     a.jcc(0x85, next);
-    a.bytes(&[0x45, 0x3b, 0x90]); // epoch
+    a.bytes(&[0x41, 0x3b, 0x88]); // epoch
     a.bytes(&epoch.to_le_bytes());
     a.jcc(0x85, next);
     a.bytes(&[0x4d, 0x3b, 0x98]); // realm
@@ -1298,19 +1310,38 @@ fn emit_call_probe(
     a.bind(next);
     a.bytes(&[0x49, 0x81, 0xc0]);
     a.bytes(&stride.to_le_bytes());
-    a.bytes(&[0xff, 0xc1, 0x81, 0xf9]);
-    a.bytes(&(CALL_IC_WAYS as u32).to_le_bytes());
+    // r10d starts with the pc. Count ways in the high half so a hit
+    // already has the packed argument expected by jit_call_hit.
+    a.bytes(&[0x41, 0x81, 0xc2, 0, 0, 1, 0]); // add r10d, 1<<16
+    a.bytes(&[0x41, 0x81, 0xfa]);
+    a.bytes(&((CALL_IC_WAYS as u32) << 16).to_le_bytes());
     a.jcc(0x82, probe);
-    a.jmp(slow);
+    a.bind(slow);
+    a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
+    a.helper_spflag_r10(H_CALL, unwind);
+    a.jmp(done);
     a.bind(hit);
-    a.bytes(&[0x41, 0x89, 0xca, 0x41, 0xc1, 0xe2, 0x10]);
-    if let Some((pc, _)) = site {
-        a.bytes(&[0x41, 0x81, 0xca]);
-        a.bytes(&(pc as u32).to_le_bytes());
-    } else {
-        a.bytes(&[0x44, 0x0b, 0x14, 0x24]); // or r10d,[rsp] (saved pc)
+    if argc <= 4 {
+        numeric_call::dispatch(a, argc, method, done);
     }
-    true
+    direct::dispatch(a, if method { receiver } else { plain }, argc);
+    if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
+        if argc == 1 {
+            fast_paths::sqrt(a, strong, method, done);
+            if method
+                && ilayout.valid
+                && i32::try_from(ilayout.depth).is_ok()
+                && i32::try_from(ilayout.gc_tick).is_ok()
+            {
+                let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+                fast_paths::code_unit(a, stub, done);
+            }
+        }
+    }
+    if method {
+        fast_paths::builtin(a, argc, discard, done, unwind);
+    }
+    a.jmp(checked);
 }
 
 pub(super) fn compile(
@@ -1429,8 +1460,8 @@ fn emit_code(
     // resumes at the same bytecode boundary as an inline successful op.
     let mut cold = Vec::new();
     let mut retries = Vec::new();
-    let mut direct_stub = [None; 2];
     let mut decode_stub = None;
+    let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
     let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
@@ -1447,6 +1478,10 @@ fn emit_code(
     #[cfg(target_os = "linux")]
     let output_head = trace::candidate(ops);
     let mut pc_offsets = Vec::with_capacity(ops.len());
+    let mut switch_end = 0;
+    #[cfg(target_os = "linux")]
+    let mut field_run_end = 0;
+    let mut string_call_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1478,6 +1513,12 @@ fn emit_code(
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
         if let Some(jump) = back_edges[pc] {
+            #[cfg(target_os = "linux")]
+            if search::emit(&mut a, chunk, pc) {
+                let resume = a.label();
+                a.bind(resume);
+                loop_resume[pc] = resume;
+            }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
             #[cfg(target_os = "linux")]
@@ -1507,6 +1548,38 @@ fn emit_code(
                 &mut element_stub,
                 prop_probes.map(|p| p[6]),
             );
+        }
+        #[cfg(target_os = "linux")]
+        if pc >= field_run_end && matches!(op, Op::LoadLocal(_) | Op::Const(_) | Op::Undef) {
+            if let Some(end) = crate::bytecode::field_run::candidate(ops, pc) {
+                field_run_end = end;
+                let cache = chunk.site(pc + 1).cache;
+                if cache != 0 {
+                    let miss = a.label();
+                    // Keep overwrites on the existing machine-code store path.
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(&cache.to_le_bytes());
+                    a.mem(&[0x80], 0xb8, crate::bytecode::IC_OFF_DEPTH as i32);
+                    a.bytes(&[crate::bytecode::IC_CREATE]);
+                    a.jcc(0x85, miss);
+                    a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=pc
+                    a.bytes(&(pc as u32).to_le_bytes());
+                    a.bytes(&[0xba]);
+                    a.bytes(&(((end - pc) / 2) as u32).to_le_bytes());
+                    a.bytes(&[0x48, 0xb8]);
+                    a.bytes(&(crate::bytecode::field_run::enter as *const () as usize).to_le_bytes());
+                    a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+                    a.jcc(0x85, pcs[end]);
+                    a.bind(miss);
+                }
+            }
+        }
+        if pc >= string_call_end
+            && matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_))
+        {
+            if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
+                string_call_end = end;
+            }
         }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
@@ -1556,6 +1629,17 @@ fn emit_code(
                 a.bytes(&[0x31, 0xc0, 0x31, 0xd2]); // zero both Value words
                 a.store_pair_r13(0);
                 a.add_sp(16);
+            }
+            Op::LoadClosureName(_, _, _, call) if rc_ok => {
+                if let Some(read) = chunk.closure_read(pc) {
+                    let slow = a.label();
+                    let done = a.label();
+                    read.emit(&mut a, layout, *call, slow);
+                    cold.push((slow, done, H_EXEC, pc as u32));
+                    a.bind(done);
+                } else {
+                    a.helper_spflag(H_EXEC, pc as u32, unwind);
+                }
             }
             Op::LoadName(..) | Op::LoadNameForCall(..) => {
                 let done = a.label();
@@ -1634,7 +1718,13 @@ fn emit_code(
                 let slow = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
-                predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, slow);
+                if pc >= switch_end {
+                    switch_end = switch::emit(&mut a, chunk, &pcs, pc, slow);
+                }
+                // A fused predicate miss can still use the ordinary inline load.
+                let load = a.label();
+                predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, load);
+                a.bind(load);
                 a.load_pair_r15(off);
                 a.bytes(&[0x3c, 1]); // cmp al, Empty
                 a.jcc(0x84, slow);
@@ -2010,30 +2100,37 @@ fn emit_code(
                 a.jmp(unwind);
             }
             Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
-                let method = matches!(op, Op::CallWithThis(..));
-                let discard = matches!(ops.get(pc + 1), Some(Op::Pop));
                 let cache = chunk.site(pc).cache;
-                if let Some(target) =
-                    call_sites::target(prop_probes, *argc, method, discard, pc, cache)
+                // Dynamic inline frames use the checked helper. The call IC
+                // reserves the upper half of the pc for the matched way.
+                if !layout.valid
+                    || pc > u16::MAX as usize
+                    || cache == 0
+                    || i32::try_from(layout.gc_data_off).is_err()
                 {
-                    call_sites::call(&mut a, target, cache, pc, unwind);
-                } else {
-                    let done = a.label();
-                    call_sites::body(
-                        &mut a,
-                        layout,
-                        ilayout,
-                        Some((pc, cache)),
-                        *argc,
-                        method,
-                        discard,
-                        &mut direct_stub,
-                        &mut code_unit_stub,
-                        done,
-                        unwind,
-                    );
-                    a.bind(done);
+                    a.helper_spflag(H_CALL, pc as u32, unwind);
+                    continue;
                 }
+                let method = matches!(op, Op::CallWithThis(..));
+                let shape = CallShape {
+                    argc: *argc,
+                    method,
+                    discard: method
+                        && matches!(argc, 1 | 2)
+                        && matches!(ops.get(pc + 1), Some(Op::Pop)),
+                };
+                if let Some(target) = call_sites::target(prop_probes, shape) {
+                    call_sites::call(&mut a, target, cache, pc, unwind);
+                    continue;
+                }
+                let stub = *calls.entry(shape).or_insert_with(|| a.label());
+                a.bytes(&[0x49, 0xb8]); // r8=first way, pinned by the owning Chunk
+                a.bytes(&(cache as u64).to_le_bytes());
+                a.bytes(&[0x41, 0xba]); // r10d=pc
+                a.bytes(&(pc as u32).to_le_bytes());
+                a.bytes(&[0xe8]);
+                a.rel32(stub);
+                a.jcc(0x82, unwind);
             }
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
@@ -2058,7 +2155,7 @@ fn emit_code(
                     elements::read(&mut a, stub, slot, rc_strong, slow, done);
                 }
                 a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
@@ -2263,10 +2360,10 @@ fn emit_code(
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
     }
+    call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {
         fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
     }
-    direct::emit(&mut a, direct_stub);
     let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
     #[cfg(target_os = "linux")]
     let code = if let Some(array_loop::Guards::Nested(plan)) = array_guards

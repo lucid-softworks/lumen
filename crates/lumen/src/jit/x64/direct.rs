@@ -3,7 +3,7 @@
 //! from one native frame. No IC borrow survives the call.
 use super::Asm;
 use crate::{
-    bytecode::{jit_direct_finish, CallIc, Chunk},
+    bytecode::{drop_frame_slots, finish_frame, CallIc, Chunk},
     interpreter::{FnFrame, GC_CALL_POLL_MASK, MAX_EVAL_DEPTH},
     jit::JitCtx,
     value::Value,
@@ -42,7 +42,6 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     let callee = args.sub(1);
     if ic.direct & 9 != 9
         || (ic.direct & 4 == 0 && !(*ic.chunk_raw).inline_attempted.get())
-        || argc > ic.n_params as usize
         || (ic.direct & 2 != 0 && ctx.global_body.is_null())
         || (ic.uses_this && !ic.strict && (!method || !matches!(*callee.sub(1), Value::Obj(_))))
         || ctx.opstat_enabled
@@ -53,12 +52,18 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         return 0;
     }
     let i = &mut *ctx.interp;
+    // The call operands live at the top of this allocation. The callee
+    // may overwrite its arguments and unused space above them, but must
+    // leave the receiver, callee and all lower caller operands untouched.
+    let count = ic.n_slots as usize;
+    let available = (ctx.stack_limit as usize - args as usize) / size_of::<Value>();
+    let borrowed = count + (*ic.code).max_stack <= available;
     let tick = i.gc_tick.wrapping_add(1);
     if i.depth >= MAX_EVAL_DEPTH
         || tick & GC_CALL_POLL_MASK == 0
         || i.constructing
         || !matches!(i.new_target, Value::Undefined)
-        || i.frame_pool.0.is_empty()
+        || (!borrowed && i.frame_pool.0.is_empty())
         || i.fn_frames.len() == i.fn_frames.capacity()
     {
         return 0;
@@ -116,6 +121,9 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
             }
         }
     }
+    // Rest parameters are excluded by jit_direct_flags. As in run_moved,
+    // extra arguments are evaluated but never occupy local slots.
+    let seed = argc.min(ic.n_params as usize);
     #[cfg(target_os = "linux")]
     if method
         && !ic.code.is_null()
@@ -123,7 +131,7 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
             i,
             ic,
             &*callee.sub(1),
-            std::slice::from_raw_parts_mut(args, argc),
+            std::slice::from_raw_parts_mut(args, seed),
         )
     {
         i.gc_tick = tick;
@@ -135,7 +143,15 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         callee.sub(1).write(Value::Undefined);
         return callee as usize;
     }
-    let slots = i.frame_pool.0.pop().unwrap().as_ptr();
+    let old_limit = ctx.stack_limit;
+    let slots = if borrowed {
+        args
+    } else {
+        let base = i.frame_pool.0.pop().unwrap().as_ptr();
+        ctx.stack_limit = base.add(crate::jit::FRAME_BUF);
+        ptr::copy_nonoverlapping(args, base, seed);
+        base
+    };
     i.depth += 1;
     i.gc_tick = tick;
     i.fn_frames.push(FnFrame {
@@ -145,20 +161,18 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         extra: None,
         inline: ptr::null(),
     });
-    let count = ic.n_slots as usize;
-    match argc {
-        0 => {}
-        1 => ptr::copy_nonoverlapping(args, slots, 1),
-        2 => ptr::copy_nonoverlapping(args, slots, 2),
-        _ => ptr::copy_nonoverlapping(args, slots, argc),
+    for k in seed..argc {
+        ptr::drop_in_place(args.add(k));
     }
-    for k in argc..count {
+    for k in seed..count {
         slots.add(k).cast::<u8>().write(0);
     }
-    let this = if method {
-        callee.sub(1).read()
+    // Move the receiver as one Value. Joining the two sources before the
+    // swap can split the payload into overlapping, unaligned stack spills.
+    let caller_this = if method {
+        replace(&mut ctx.this_val, callee.sub(1).read())
     } else {
-        Value::Undefined
+        take(&mut ctx.this_val)
     };
     let s = Saved {
         base: replace(&mut ctx.stack_base, slots.add(count)),
@@ -166,7 +180,7 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         env: replace(&mut ctx.env_raw, ic.env.cast()),
         parent: replace(&mut ctx.env_parent_raw, ptr::null()),
         chunk: replace(&mut ctx.chunk, ic.chunk_raw),
-        this: replace(&mut ctx.this_val, this),
+        this: caller_this,
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
         code: replace(&mut ctx.code_base, ic.code_mem),
@@ -174,8 +188,21 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     };
     let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
-    let threw = jit_direct_finish(raw, ok as u32 ^ 1, ptr::null_mut());
     let ctx = &mut *raw;
+    let i = &mut *ctx.interp;
+    let threw = if borrowed && ok == 1 && ctx.final_sp == ctx.stack_base && i.pending_tail.is_none()
+    {
+        // Common return: no operand cleanup, buffer recycling or trampoline.
+        // Release the receiver when restoring the caller's this_val below.
+        drop_frame_slots(slots, count, i);
+        i.fn_frames.pop();
+        i.depth -= 1;
+        false
+    } else {
+        finish_frame(raw, ok != 1, !borrowed)
+    };
+    let ctx = &mut *raw;
+    ctx.stack_limit = old_limit;
     ctx.handlers.truncate(ctx.handler_floor);
     ctx.stack_base = s.base;
     ctx.slots = s.slots;
@@ -189,47 +216,38 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     ctx.pc_offsets = s.offsets;
     ptr::drop_in_place(callee);
     let result = callee.sub(usize::from(method));
-    if threw != 0 {
+    if threw {
         return result as usize | 1;
     }
     result.write(take(&mut ctx.ret));
     result.add(1) as usize
 }
 
-pub(super) fn dispatch(a: &mut Asm, stub: usize, argc: u16, done: usize, unwind: usize) {
+pub(super) fn dispatch(a: &mut Asm, stub: usize, argc: u16) {
     let miss = a.label();
     a.bytes(&[0x41, 0xf6, 0x80]);
     a.bytes(&(offset_of!(CallIc, direct) as i32).to_le_bytes());
     a.bytes(&[8]);
     a.jcc(0x84, miss);
     a.bytes(&[0xb9]);
-    a.bytes(&(u32::from(argc)).to_le_bytes());
-    a.bytes(&[0xe8]);
-    a.rel32(stub);
-    a.bytes(&[0x48, 0x85, 0xc0]);
-    a.jcc(0x84, miss);
-    a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
-    a.jcc(0x85, unwind);
-    a.jmp(done);
+    a.bytes(&u32::from(argc).to_le_bytes());
+    a.jmp(stub);
     a.bind(miss);
 }
 
-// The bytecode already fixes the presence of a receiver. Keep the two
-// frame layouts separate all the way through argument setup and return.
-pub(super) fn emit(a: &mut Asm, stubs: [Option<usize>; 2]) {
-    if let Some(stub) = stubs[0] {
-        emit_kind::<false>(a, stub);
-    }
-    if let Some(stub) = stubs[1] {
-        emit_kind::<true>(a, stub);
-    }
-}
-
-fn emit_kind<const METHOD: bool>(a: &mut Asm, stub: usize) {
+pub(super) fn emit<const METHOD: bool>(
+    a: &mut Asm,
+    stub: usize,
+    checked: usize,
+    done: usize,
+    unwind: usize,
+) {
     a.bind(stub);
-    // Pack argc and pc into one argument. The call site still needs r10
-    // if the fast call declines. Saving it also aligns the native stack.
-    a.bytes(&[0x41, 0x52, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1]);
+    // Tail-entered from every signature stub. Use its alignment slot to
+    // preserve the checked helper argument across the Rust call.
+    a.bytes(&[
+        0x4c, 0x89, 0x14, 0x24, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1,
+    ]);
     #[cfg(not(windows))]
     a.bytes(&[0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xc6, 0x4c, 0x89, 0xea]);
     #[cfg(windows)]
@@ -242,5 +260,13 @@ fn emit_kind<const METHOD: bool>(a: &mut Asm, stub: usize) {
     a.bytes(&[0xff, 0xd0]);
     #[cfg(windows)]
     a.bytes(&[0x48, 0x83, 0xc4, 32]);
-    a.bytes(&[0x41, 0x5a, 0xc3]);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    let committed = a.label();
+    a.jcc(0x85, committed);
+    a.bytes(&[0x4c, 0x8b, 0x14, 0x24]); // restore r10 only on decline
+    a.jmp(checked);
+    a.bind(committed);
+    a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
+    a.jcc(0x85, unwind);
+    a.jmp(done);
 }

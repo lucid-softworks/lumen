@@ -68,13 +68,34 @@ pub(super) fn install_json(it: &mut Interp) {
             Value::Str(s) => s.chars().take(10).collect(),
             _ => String::new(),
         };
+        let mut out = String::new();
+        if opts.func.is_none()
+            && opts.keys.is_none()
+            && gap.is_empty()
+            && matches!(value, Value::Obj(_))
+        {
+            if write_json_data(i, &value, &mut out, &mut Vec::new()).is_some() {
+                return Ok(Value::from_string(out));
+            }
+            out.clear();
+        }
         // SerializeJSONProperty starts from a wrapper holder `{ "": value }`.
         let wrapper = i.new_object();
         set_data(&wrapper, "", value);
         let mut seen = Vec::new();
-        match json_str(i, &Value::Obj(wrapper), "", &opts, &gap, "", &mut seen)? {
-            Some(s) => Ok(Value::from_string(s)),
-            None => Ok(Value::Undefined),
+        if json_str(
+            i,
+            &Value::Obj(wrapper),
+            "",
+            &opts,
+            &gap,
+            "",
+            &mut seen,
+            &mut out,
+        )? {
+            Ok(Value::from_string(out))
+        } else {
+            Ok(Value::Undefined)
         }
     });
     it.def_method(&j, "parse", 2, |i, _t, args| {
@@ -137,8 +158,15 @@ pub(super) fn install_json(it: &mut Interp) {
     set_builtin(&it.global, "JSON", Value::Obj(j));
 }
 
-fn json_quote(s: &str) -> String {
-    let mut out = String::from("\"");
+fn write_json_quote(out: &mut String, s: &str) {
+    out.push('"');
+    if s.bytes()
+        .all(|b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
+    {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     let mut chars = s.chars().peekable();
     while let Some(mut c) = chars.next() {
         // A smuggled pair round-trips as its real character. If that character itself falls in
@@ -170,7 +198,100 @@ fn json_quote(s: &str) -> String {
         }
     }
     out.push('"');
-    out
+}
+
+/// Compact JSON for data trees. No user code may run here: if any read could
+/// be observable, discard the partial output and start SerializeJSONProperty
+/// from the root. In particular, never resume with a borrowed parent after a
+/// getter, proxy trap or toJSON call could have changed it.
+fn write_json_data(
+    i: &Interp,
+    value: &Value,
+    out: &mut String,
+    seen: &mut Vec<usize>,
+) -> Option<()> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Num(n) if !n.is_finite() => out.push_str("null"),
+        Value::Num(n) => out.push_str(&i.num_to_str(*n)),
+        Value::Str(s) => write_json_quote(out, s),
+        Value::Obj(o) => {
+            let obj = o.borrow();
+            let ptr = Rc::as_ptr(o) as usize;
+            if !matches!(obj.call, Callable::None)
+                || obj.props.contains("\0raw_json")
+                || seen.len() >= 128
+                || seen.contains(&ptr)
+            {
+                return None;
+            }
+            // Prove absence on the whole chain, including custom prototypes.
+            // Bound the walk independently of the data tree's depth.
+            let mut current = Some(o.clone());
+            for _ in 0..32 {
+                let Some(node) = current.take() else { break };
+                let b = node.borrow();
+                if !b.ic_plain.get()
+                    || !matches!(b.exotic, Exotic::None | Exotic::Array)
+                    || b.props.contains("toJSON")
+                {
+                    return None;
+                }
+                current = b.proto.clone();
+            }
+            if current.is_some() {
+                return None;
+            }
+            seen.push(ptr);
+            if matches!(obj.exotic, Exotic::Array) {
+                out.push('[');
+                for k in 0..i.array_length(o) {
+                    // A hole can read an inherited property.
+                    let prop = obj.props.get_index(k as u32)?;
+                    if prop.accessor() {
+                        return None;
+                    }
+                    if k != 0 {
+                        out.push(',');
+                    }
+                    match prop.value() {
+                        Value::Undefined | Value::Empty | Value::Sym(_) => out.push_str("null"),
+                        v => write_json_data(i, &v, out, seen)?,
+                    }
+                }
+                out.push(']');
+            } else {
+                out.push('{');
+                let mut first = true;
+                for (key, prop) in obj.props.iter() {
+                    if !prop.enumerable() || Interp::is_sym_key(key) || Interp::is_private_key(key)
+                    {
+                        continue;
+                    }
+                    // Indexed keys need numeric ordering, not insertion order.
+                    if prop.accessor() || canonical_index(key).is_some() {
+                        return None;
+                    }
+                    let v = prop.value();
+                    if matches!(v, Value::Undefined | Value::Empty | Value::Sym(_)) {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    write_json_quote(out, key);
+                    out.push(':');
+                    write_json_data(i, &v, out, seen)?;
+                }
+                out.push('}');
+            }
+            seen.pop();
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// JSON.stringify options: an optional function replacer and/or an array PropertyList of keys.
@@ -290,6 +411,7 @@ fn internalize_json_property(
     ))
 }
 
+/// Append a property value, returning false when the caller must omit it.
 fn json_str(
     i: &mut Interp,
     holder: &Value,
@@ -298,7 +420,8 @@ fn json_str(
     gap: &str,
     indent: &str,
     seen: &mut Vec<usize>,
-) -> Result<Option<String>, Value> {
+    out: &mut String,
+) -> Result<bool, Value> {
     // SerializeJSONProperty: fetch the value, then apply toJSON, then the function replacer.
     let mut value = ab(i.get_member(holder, key))?;
     if matches!(value, Value::Obj(_) | Value::BigInt(_)) {
@@ -321,7 +444,8 @@ fn json_str(
     // A JSON.rawJSON object serializes as its stored raw text, verbatim.
     if let Value::Obj(o) = &value {
         if let Some(Value::Str(raw)) = o.borrow().props.get("\u{0}raw_json").map(|p| p.value()) {
-            return Ok(Some(raw.to_string()));
+            out.push_str(&raw);
+            return Ok(true);
         }
     }
     // A primitive-wrapper object re-coerces through ToNumber/ToString (so an overridden
@@ -339,20 +463,18 @@ fn json_str(
         }
     }
     match &value {
-        Value::Undefined | Value::Empty | Value::Sym(_) => Ok(None),
-        Value::Null => Ok(Some("null".to_string())),
-        Value::Bool(b) => Ok(Some(if *b { "true" } else { "false" }.to_string())),
-        Value::Num(n) => Ok(Some(if n.is_finite() {
-            i.num_to_str(*n)
-        } else {
-            "null".to_string()
-        })),
-        // JSON.stringify of a BigInt throws (matches the spec).
-        Value::BigInt(_) => Err(i.make_error("TypeError", "Do not know how to serialize a BigInt")),
-        Value::Str(s) => Ok(Some(json_quote(s))),
+        Value::Undefined | Value::Empty | Value::Sym(_) => return Ok(false),
+        Value::BigInt(_) => {
+            return Err(i.make_error("TypeError", "Do not know how to serialize a BigInt"))
+        }
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Num(n) if !n.is_finite() => out.push_str("null"),
+        Value::Num(n) => out.push_str(&i.num_to_str(*n)),
+        Value::Str(s) => write_json_quote(out, s),
         Value::Obj(o) => {
             if !matches!(o.borrow().call, Callable::None) {
-                return Ok(None); // functions are omitted
+                return Ok(false); // functions are omitted
             }
             let ptr = Rc::as_ptr(o) as usize;
             if seen.contains(&ptr) {
@@ -363,20 +485,30 @@ fn json_str(
             // IsArray sees through proxies; key enumeration / length use proxy-aware operations.
             let is_array = json_is_array(i, &value)?;
             let is_proxy = proxy_pair(i, &value).is_some();
-            let result = if is_array {
+            if is_array {
                 let len = if is_proxy {
                     ab(i.to_length(o))?
                 } else {
                     i.array_length(o)
                 };
-                let mut items = Vec::with_capacity(len);
+                out.push('[');
                 for k in 0..len {
-                    items.push(
-                        json_str(i, &value, &k.to_string(), opts, gap, &new_indent, seen)?
-                            .unwrap_or_else(|| "null".to_string()),
-                    );
+                    if k != 0 {
+                        out.push(',');
+                    }
+                    if !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&new_indent);
+                    }
+                    if !json_str(i, &value, &k.to_string(), opts, gap, &new_indent, seen, out)? {
+                        out.push_str("null");
+                    }
                 }
-                join_json("[", "]", items, gap, &new_indent, indent)
+                if len != 0 && !gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(indent);
+                }
+                out.push(']');
             } else {
                 // An array replacer restricts the keys (in its order); else all enumerable keys.
                 let keys: Vec<String> = match &opts.keys {
@@ -390,39 +522,37 @@ fn json_str(
                         .collect(),
                     None => ordered_enum_keys(o).iter().map(|k| k.to_string()).collect(),
                 };
-                let mut parts = Vec::new();
+                out.push('{');
+                let start = out.len();
                 for k in &keys {
-                    if let Some(vs) = json_str(i, &value, k, opts, gap, &new_indent, seen)? {
-                        let colon = if gap.is_empty() { ":" } else { ": " };
-                        parts.push(format!("{}{colon}{vs}", json_quote(k)));
+                    // An omitted property takes its comma, indentation and key with it.
+                    let checkpoint = out.len();
+                    if checkpoint != start {
+                        out.push(',');
+                    }
+                    if !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&new_indent);
+                    }
+                    write_json_quote(out, k);
+                    out.push(':');
+                    if !gap.is_empty() {
+                        out.push(' ');
+                    }
+                    if !json_str(i, &value, k, opts, gap, &new_indent, seen, out)? {
+                        out.truncate(checkpoint);
                     }
                 }
-                join_json("{", "}", parts, gap, &new_indent, indent)
-            };
+                if out.len() != start && !gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(indent);
+                }
+                out.push('}');
+            }
             seen.pop();
-            Ok(Some(result))
         }
     }
-}
-
-fn join_json(
-    open: &str,
-    close: &str,
-    parts: Vec<String>,
-    gap: &str,
-    inner: &str,
-    outer: &str,
-) -> String {
-    if parts.is_empty() {
-        format!("{open}{close}")
-    } else if gap.is_empty() {
-        format!("{open}{}{close}", parts.join(","))
-    } else {
-        format!(
-            "{open}\n{inner}{}\n{outer}{close}",
-            parts.join(&format!(",\n{inner}"))
-        )
-    }
+    Ok(true)
 }
 
 fn json_skip_ws(chars: &[char], pos: &mut usize) {

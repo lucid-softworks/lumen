@@ -119,10 +119,17 @@ fn plan_inlines_at(
     let max_ops = std::env::var("LUMEN_INLINE_MAX_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if depth == 0 && loop_pipeline(chunk) {
-            192
-        } else {
-            96
+        .unwrap_or_else(|| {
+            if depth == 0 && loop_pipeline(chunk) {
+                192
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && depth > 0 {
+                // Nested splices duplicate the callee in every enclosing caller.
+                // Keep the full budget for direct calls, but limit expansion down
+                // a call chain where x64 guards and fallback code accumulate.
+                48
+            } else {
+                96
+            }
         });
     let mut planner = Planner {
         chunk,
@@ -246,7 +253,8 @@ impl Planner<'_> {
                 budget: *budget,
                 free_names: &free_names,
             };
-            if !free_names.is_empty() && !global_closure && !shared_closure {
+            let closure_reads = !free_names.is_empty() && !global_closure && !shared_closure;
+            if closure_reads && !closure_candidate(callee_chunk) {
                 diagnostics::rejected(self.admission, record);
                 skip!(log, idx, "free names in a non-global closure");
             }
@@ -256,7 +264,7 @@ impl Planner<'_> {
             }
             *budget -= inline_cost;
             let uses_this = callee_chunk.uses_this();
-            let nested = if depth < INLINE_MAX_DEPTH && *budget > 0 {
+            let nested = if !closure_reads && depth < INLINE_MAX_DEPTH && *budget > 0 {
                 plan_inlines_at(callee_chunk, f, global_env, callee_env, depth + 1, budget)
             } else {
                 Default::default()
@@ -272,11 +280,46 @@ impl Planner<'_> {
                 free_names,
                 expected_env: expected_env(shared_closure, callee_env as usize),
                 shared_lexical: shared_closure && !global_closure,
+                closure_reads,
                 nested,
             });
         }
         ways
     }
+}
+
+// Keep cross-environment inlining to small straight-line wrappers. Only the
+// two read opcodes below can depend on a lexical environment. The compiler
+// checks the emitted body again before publishing the splice.
+fn closure_candidate(chunk: &Chunk) -> bool {
+    cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && chunk.ops.len() <= 24
+        && chunk.ops.iter().all(closure_op)
+}
+
+pub(super) fn closure_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::LoadName(..)
+            | Op::LoadNameForCall(..)
+            | Op::LoadLocal(_)
+            | Op::LoadThis
+            | Op::Const(_)
+            | Op::Undef
+            | Op::Pop
+            | Op::GetProp(..)
+            | Op::GetPropLocal(..)
+            | Op::GetPropThis(..)
+            | Op::GetMethod(..)
+            | Op::GetElem
+            | Op::GetElemLocal(_)
+            | Op::GetMethodElem
+            | Op::Call(..)
+            | Op::CallWithThis(..)
+            | Op::New(..)
+            | Op::Return
+            | Op::ReturnUndef
+    )
 }
 
 fn eligible<'a>(
@@ -317,8 +360,9 @@ fn eligible<'a>(
         return Err("callee size/shape");
     }
     // The splice runs under the caller's frame: no handler regions to relocate, no inner
-    // closures. Cached name writes require a guard proving the same global environment. Free-name READS are allowed for global-closure callees —
-    // the compiler re-resolves them at the splice site and refuses shadowed ones.
+    // closures. Cached name writes require the same global environment. The
+    // planner separately checks whether free reads can use the caller's scope
+    // or must be resolved through the exact callee.
     if callee_chunk.ops.iter().any(|op| {
         matches!(
             op,

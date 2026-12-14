@@ -129,6 +129,15 @@ impl Props {
     pub(crate) const PLAIN_FIELD_LIMIT: usize = shapes::INDEX_THRESHOLD;
     pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
 
+    /// Existing objects can share the fresh-object append path only if
+    /// no structural notifications or secondary index updates are due.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn can_append_plain_run(&self, count: usize) -> bool {
+        !self.proto_flag.get()
+            && self.elems.0.is_none()
+            && self.entries.len() + count <= Self::PLAIN_FIELD_LIMIT
+    }
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }

@@ -289,14 +289,7 @@ pub(super) fn copy_field(
 
 // The call probe has already checked the live function identity. Keep the
 // existing Pop in place. The discard helpers leave Undefined in the result.
-pub(super) fn builtin(
-    a: &mut Asm,
-    pc: Option<usize>,
-    argc: u16,
-    discard: bool,
-    done: usize,
-    unwind: usize,
-) {
+pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind: usize) {
     use bytecode::*;
     let mut emit = |id: u8, guards: &[(i32, u8)]| {
         let miss = a.label();
@@ -308,15 +301,11 @@ pub(super) fn builtin(
             a.cmp_byte_r13(offset, tag);
             a.jcc(0x85, miss);
         }
-        let meta = ((id as u32) << 16) | ((argc as u32) << 24);
-        if let Some(pc) = pc {
-            a.helper_spflag(crate::jit::H_INTRINSIC, pc as u32 | meta, unwind);
-        } else {
-            a.bytes(&[0x44, 0x8b, 0x14, 0x24]); // r10d = saved pc
-            a.bytes(&[0x41, 0x81, 0xca]); // or r10d, metadata
-            a.bytes(&meta.to_le_bytes());
-            a.helper_spflag_r10(crate::jit::H_INTRINSIC, unwind);
-        }
+        // Replace the cache way with the intrinsic id and argument count.
+        a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
+        a.bytes(&[0x41, 0x81, 0xca]); // or r10d, packed
+        a.bytes(&(((id as u32) << 16) | ((argc as u32) << 24)).to_le_bytes());
+        a.helper_spflag_r10(crate::jit::H_INTRINSIC, unwind);
         a.jmp(done);
         a.bind(miss);
     };
