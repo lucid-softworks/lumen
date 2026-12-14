@@ -1,7 +1,7 @@
 //! Checked numeric element access for side-table-backed TypedArrays.
 
 use super::Interp;
-use crate::value::{Gc, Value};
+use crate::value::{Gc, TaInfo, Value};
 use std::rc::Rc;
 
 impl Interp {
@@ -10,20 +10,70 @@ impl Interp {
     /// Returning `Some(undefined)` for a non-index numeric key is intentional: canonical
     /// numeric keys that are not valid integer indices are handled by TypedArray's integer-
     /// indexed exotic object and must not fall through to ordinary properties or prototypes.
-    /// `ta_read` rechecks the live view length and backing buffer, so detached and resized views
-    /// retain their existing behavior.
+    #[inline]
     pub(super) fn fast_typed_array_get(&self, object: &Gc, key: f64) -> Option<Value> {
         let info = self
             .typed_arrays
             .get(&(Rc::as_ptr(object) as usize))
             .copied()?;
         let index = numeric_index(key).unwrap_or(usize::MAX);
-        Some(self.ta_read(&info, index))
+        if info.kind.is_bigint() || self.shared_buffers.contains_key(&info.buffer) {
+            return Some(self.ta_read(&info, index));
+        }
+        let value = self
+            .array_buffers
+            .get(&info.buffer)
+            .and_then(|buf| {
+                element_range(&info, index, buf.len()).map(|range| info.kind.read(&buf[range]))
+            })
+            .map_or(Value::Undefined, Value::Num);
+        Some(value)
+    }
+
+    /// Only Number-to-Number stores need no observable conversion. Immutable buffers, other values and
+    /// BigInt views must use IntegerIndexedElementSet even for invalid indices.
+    #[inline]
+    pub(super) fn fast_typed_array_set(&mut self, object: &Gc, key: f64, value: f64) -> bool {
+        let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(object) as usize)) else {
+            return false;
+        };
+        if info.kind.is_bigint() || self.immutable_buffers.contains(&info.buffer) {
+            return false;
+        }
+        let Some(index) = numeric_index(key) else {
+            return true;
+        };
+        if self.shared_buffers.contains_key(&info.buffer) {
+            let info = *info;
+            self.ta_write(&info, index, value);
+        } else if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
+            if let Some(range) = element_range(info, index, buf.len()) {
+                let mut bytes = [0; 8];
+                let len = info.kind.write_into(value, &mut bytes);
+                buf[range].copy_from_slice(&bytes[..len]);
+            }
+        }
+        true
     }
 }
 
+// Derive bounds from the same live buffer borrow used for the access. A fixed
+// view must fit in its entirety, even when only its first element is requested.
+#[inline]
+fn element_range(info: &TaInfo, index: usize, bytes: usize) -> Option<std::ops::Range<usize>> {
+    let width = info.kind.elsize();
+    let available = bytes.checked_sub(info.offset)? / width;
+    if index >= available || (!info.track && (info.len > available || index >= info.len)) {
+        return None;
+    }
+    let start = info.offset + index * width;
+    Some(start..start + width)
+}
+
+#[inline]
 fn numeric_index(key: f64) -> Option<usize> {
-    (key.is_finite() && key >= 0.0 && key.trunc() == key).then_some(key as usize)
+    let index = key as usize;
+    (index as f64 == key && index != usize::MAX).then_some(index)
 }
 
 #[cfg(test)]
@@ -101,6 +151,68 @@ mod tests {
                 engine.interp.fast_get_elem(fixed, 0.0),
                 Some(Value::Undefined)
             ));
+        }
+    }
+
+    #[test]
+    fn typed_stores_guard_receiver_conversion_and_live_bounds() {
+        let source = r#"
+            function put(a, i, v) { return a[i] = v; }
+            function get(a, i) { return a[i]; }
+            function check(ok) { if (!ok) throw Error("unexpected indexed access"); }
+            var b = new ArrayBuffer(8, {maxByteLength: 16});
+            var fixed = new Uint16Array(b, 2, 3), tracking = new Uint16Array(b, 2);
+            for (var i = 0; i < 100; ++i) put(fixed, i % 3, i);
+            check(put(fixed, -0, 65539) === 65539 && get(tracking, 0) === 3);
+            b.resize(4);
+            put(fixed, 0, 7);
+            check(get(fixed, 0) === undefined && get(tracking, 0) === 3);
+            var calls = 0;
+            var v = {valueOf() { ++calls; b.resize(12); return 9; }};
+            check(put(fixed, 2, v) === v && get(tracking, 2) === 9 && calls === 1);
+            put(tracking, 4, 42);
+            put(fixed, 4, 8);
+            check(get(tracking, 4) === 42);
+            for (var key of [-1, 0.5, NaN, Infinity, -Infinity, 2 ** 64, "-0"]) {
+                put(fixed, key, 5);
+                check(get(fixed, key) === undefined);
+            }
+            var big = new BigInt64Array(1), threw = 0;
+            try { put(big, 2, 1); } catch(e) { if (e instanceof TypeError) ++threw; }
+            check(threw === 1 && put(big, 0, 7n) === 7n && get(big, 0) === 7n);
+            var plain = {set 0(x) { calls += x; }};
+            put(plain, 0, 2);
+            var proxy = new Proxy(fixed, {set(t,k,x) { calls += x; return true; }});
+            put(proxy, 0, 3);
+            check(calls === 6 && get(fixed, 0) === 3);
+            $262.detachArrayBuffer(b);
+            put(tracking, 0, 9);
+            check(get(tracking, 0) === undefined);
+            try { put(tracking, 0, {valueOf() { throw 17; }}); } catch(e) { calls += e; }
+            check(calls === 23);
+            var ints = new Uint32Array(1);
+            put(ints, 0, 2 ** 63 + 2048);
+            check(get(ints, 0) === 2048);
+            put(ints, 0, -(2 ** 63) - 2048);
+            check(get(ints, 0) === 4294965248);
+            var frozen = new Uint8Array(new ArrayBuffer(4).transferToImmutable());
+            check(put(frozen, 0, 9) === 9 && get(frozen, 0) === 0);
+            function strictPut(a, i, v) { "use strict"; a[i] = v; }
+            try { strictPut(frozen, 0, 3); } catch(e) { if (e instanceof TypeError) ++threw; }
+            check(threw === 2 && get(frozen, 0) === 0);
+            var shared = new Uint8ClampedArray(new SharedArrayBuffer(2));
+            put(shared, 1, 3.5);
+            check(get(shared, 1) === 4);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
         }
     }
 }
