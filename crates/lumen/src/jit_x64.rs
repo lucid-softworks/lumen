@@ -1631,6 +1631,7 @@ fn emit_code(
     #[cfg(target_os = "linux")]
     let mut field_run_end = 0;
     let mut string_call_end = 0;
+    let mut indexed_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1670,6 +1671,18 @@ fn emit_code(
             }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+            if _emitted
+                && matches!(
+                    array_guards.last().map(Box::as_ref),
+                    Some(array_loop::Guards::Indexed(_))
+                )
+            {
+                // The indexed kernel guards every scalar at the header, including
+                // temporaries assigned before use. Its first iteration may run
+                // as ordinary bytecode to warm those slots. Moving a last read
+                // would clear the slot and defeat every subsequent entry.
+                indexed_end = jump;
+            }
             #[cfg(target_os = "linux")]
             if _emitted
                 && matches!(
@@ -1895,7 +1908,7 @@ fn emit_code(
                 a.load_pair_r15(off);
                 a.bytes(&[0x3c, 1]); // cmp al, Empty
                 a.jcc(0x84, slow);
-                if last_uses.contains(pc) {
+                if pc >= indexed_end && last_uses.contains(pc) {
                     // Move the complete Value, including BigInt, only after the TDZ check.
                     // No helper or safepoint can observe the transfer in progress.
                     a.mem(&[0x41, 0xc6], 0x87, off);
