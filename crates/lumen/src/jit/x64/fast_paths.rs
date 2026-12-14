@@ -481,21 +481,25 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bytes(&value.to_le_bytes());
 }
 
-/// charCodeAt and codePointAt agree for in-bounds ASCII characters. The
+/// charAt, charCodeAt and codePointAt share in-bounds ASCII indexing. The
 /// identity probe has selected a live CallIc. Keep r8 and r10 intact for
 /// the normal call if the receiver, index, ownership or poll checks fail.
 pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
     let other = a.label();
+    let probe = a.label();
     a.mem(
-        &[0x41, 0x80],
-        0xb8,
+        &[0x41, 0x0f, 0xb6],
+        0x80,
         std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32,
     );
-    a.bytes(&[bytecode::INTRINSIC_ASCII_CODE_UNIT]);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_ASCII_CODE_UNIT]);
+    a.jcc(0x84, probe);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_CHAR_AT]);
     a.jcc(0x85, other);
+    a.bind(probe);
     a.bytes(&[0xe8]);
     a.rel32(stub);
-    a.bytes(&[0x85, 0xc0]);
+    a.bytes(&[0x48, 0x85, 0xc0]);
     a.jcc(0x85, done);
     a.bind(other);
 }
@@ -536,8 +540,24 @@ pub(super) fn code_unit_stub(
     a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
     a.bytes(&[0x49, 0xff, 0x09]);
     a.mem(&[0x48, 0xff], 0x8a, strong);
-    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]); // xmm0 = code unit as double
     a.add_sp(-32);
+    let numeric = a.label();
+    a.mem(
+        &[0x41, 0x80],
+        0xb8,
+        std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32,
+    );
+    a.bytes(&[bytecode::INTRINSIC_CHAR_AT]);
+    a.jcc(0x85, numeric);
+    // ASCII_HINT bounds ecx to 0..128. Option<Box<[LStr; 128]>> is a
+    // single pointer, initialized by the layout probe. The receiver slot
+    // already has the string tag. Acquire its new owner before returning.
+    a.mem(&[0x49, 0x8b], 0x83, interp.ascii_units as i32); // rax = [r11+table]
+    a.bytes(&[0x48, 0x8b, 0x04, 0xc8]); // rax = [rax+rcx*8]
+    a.bytes(&[0x48, 0xff, 0x00]); // inc LStr strong count
+    a.bytes(&[0x49, 0x89, 0x45, 0xf8, 0xc3]); // [r13-8] = rax; non-null success
+    a.bind(numeric);
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]); // xmm0 = code unit as double
     a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]);
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);

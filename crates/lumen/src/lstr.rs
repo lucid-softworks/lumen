@@ -30,6 +30,7 @@ struct Header {
 }
 
 /// See the module docs. `repr(transparent)`-thin: one pointer.
+#[repr(transparent)]
 pub struct LStr {
     p: NonNull<Header>,
 }

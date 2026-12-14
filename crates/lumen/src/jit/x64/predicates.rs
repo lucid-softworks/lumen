@@ -4,6 +4,69 @@
 use super::{numeric_call, prop_probe_offsets, Asm, Op};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
+/// Share the less common type arms across all sites in a chunk. Calls use the
+/// generated frame registers directly. Comparisons return the Boolean in al
+/// with carry clear, or set carry to retry at the original bytecode location.
+#[derive(Default)]
+pub(super) struct Stubs {
+    truth: [Option<usize>; 2],
+    equality: [Option<usize>; 2],
+    instance: Option<usize>,
+}
+
+fn call(a: &mut Asm, entry: &mut Option<usize>) {
+    let label = *entry.get_or_insert_with(|| a.label());
+    a.bytes(&[0xe8]);
+    a.rel32(label);
+}
+
+impl Stubs {
+    pub(super) fn truthy(&mut self, a: &mut Asm, pop: bool) {
+        call(a, &mut self.truth[pop as usize]);
+    }
+
+    pub(super) fn compare(&mut self, a: &mut Asm, op: Op, cache: usize, slow: usize) {
+        if matches!(op, Op::InstanceOf(_)) {
+            a.bytes(&[0x49, 0xb9]); // r9 = this site's cache
+            a.bytes(&(cache as u64).to_le_bytes());
+            call(a, &mut self.instance);
+        } else {
+            let strict = matches!(op, Op::StrictEq | Op::StrictNotEq);
+            call(a, &mut self.equality[strict as usize]);
+        }
+        a.jcc(0x82, slow);
+        if matches!(op, Op::NotEq | Op::StrictNotEq) {
+            a.bytes(&[0x34, 1]);
+        }
+    }
+
+    pub(super) fn emit(self, a: &mut Asm, layout: &JitLayout, il: &InterpLayout) {
+        for (pop, entry) in self.truth.into_iter().enumerate() {
+            if let Some(entry) = entry {
+                a.bind(entry);
+                a.truthy(pop != 0, layout);
+                a.bytes(&[0xc3]);
+            }
+        }
+        let miss = a.label();
+        for (strict, entry) in self.equality.into_iter().enumerate() {
+            if let Some(entry) = entry {
+                a.bind(entry);
+                equality(a, layout, strict != 0, miss);
+                a.bytes(&[0xf8, 0xc3]); // clc; ret
+            }
+        }
+        if let Some(entry) = self.instance {
+            a.bind(entry);
+            if instance(a, layout, il, miss) {
+                a.bytes(&[0xf8, 0xc3]);
+            }
+        }
+        a.bind(miss);
+        a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+}
+
 // Both operands have strong counts in r8/r9. Check both decrements before either
 // commit. Two aliases need a third live reference.
 fn shared_pair(a: &mut Asm, strong: i32, slow: usize) {
@@ -47,9 +110,7 @@ pub(super) fn finish(a: &mut Asm, ops: &[Op], pcs: &[usize], pc: usize, done: us
     }
 }
 
-pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
-    let ne = matches!(op, Op::NotEq | Op::StrictNotEq);
-    let strict = matches!(op, Op::StrictEq | Op::StrictNotEq);
+fn equality(a: &mut Asm, layout: &JitLayout, strict: bool, slow: usize) {
     let have = a.label();
     let different = a.label();
     let both_objects = a.label();
@@ -149,21 +210,12 @@ pub(super) fn equality(a: &mut Asm, layout: &JitLayout, op: Op, slow: usize) {
         a.bytes(&[0x83, 0xf8, 2, 0x0f, 0x96, 0xc0]);
     }
     a.bind(have);
-    if ne {
-        a.bytes(&[0x34, 1]);
-    }
 }
 
 // Function.prototype[@@hasInstance] is non-writable and non-configurable.
 // The cached shape proves no own override. Read .prototype live, since its
 // value may change without a shape transition.
-pub(super) fn instance(
-    a: &mut Asm,
-    layout: &JitLayout,
-    il: &InterpLayout,
-    cache: usize,
-    slow: usize,
-) -> bool {
+fn instance(a: &mut Asm, layout: &JitLayout, il: &InterpLayout, slow: usize) -> bool {
     let Some(offsets) = prop_probe_offsets(layout) else {
         return false;
     };
@@ -178,7 +230,8 @@ pub(super) fn instance(
     a.jcc(0x85, slow);
     a.bytes(&[0x49, 0x8b, 0x44, 0x24, 32, 0x80, 0x38, 0]);
     a.jcc(0x84, slow);
-    numeric_call::own_entry(a, layout, offsets, cache, Some(-16), slow);
+    a.mem(&[0x4d, 0x8b], 0x9d, -8);
+    numeric_call::own_entry_tag_r9(a, layout, offsets, layout.exotic_none_tag, slow);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&(layout.obj_is_constructor as i32).to_le_bytes());
     a.bytes(&[0]);
@@ -718,7 +771,5 @@ fn borrowed_fields_retry_on_accessors_and_non_numeric_comparisons() {
             false,
         )
         .unwrap();
-    assert!(
-        matches!(result,Completion::Value(ref v) if v=="1000/2/1/4/3/-1"),
-    );
+    assert!(matches!(result,Completion::Value(ref v) if v=="1000/2/1/4/3/-1"),);
 }

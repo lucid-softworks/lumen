@@ -44,6 +44,7 @@ pub(crate) mod literal_factory;
 mod logical_assignment;
 mod name_path;
 pub(crate) use name_path::jit::load_cached as jit_load_cached_name;
+pub(crate) use name_path::jit::probe_outer as jit_probe_outer;
 #[cfg(test)]
 mod computed_objects;
 #[cfg(test)]
@@ -99,6 +100,8 @@ pub struct IcState {
     pub holder_shape: u32,
     pub slot: u32,
     pub depth: u8,
+    /// For a one-hop key-checked array on x64 these three fields instead encode
+    /// the short key length and bytes (see `with_array_key`).
     /// Bit 0: `mid_shape` was recorded (a `depth ≥ 2` fill whose depth-1 hop was a plain
     /// ordinary object); bit 1: `mid2_shape` too (depth 3). Flags are needed because shape id 0
     /// is a real shape (the empty object).
@@ -110,6 +113,34 @@ pub struct IcState {
     /// methods three hops from an instance; without this they'd re-walk every access). Recorded
     /// iff `mid_ok & 2`. The JIT templates handle depth ≤ 2 and route deeper hits to the helper.
     pub mid2_shape: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl IcState {
+    /// An immediate array prototype has no intermediate shapes. Use their
+    /// space for an exact key comparison, never a hash. Two overlapping
+    /// reads of the same width cover every byte without reading past the end.
+    pub(crate) fn with_array_key(mut self, name: &str) -> Self {
+        if self.depth == (IC_ARR_KEYCHK | 1) {
+            let bytes = name.as_bytes();
+            let len = bytes.len();
+            let (first, last) = match len {
+                2..=3 => (
+                    u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u32,
+                    u16::from_le_bytes(bytes[len - 2..].try_into().unwrap()) as u32,
+                ),
+                4..=8 => (
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()),
+                ),
+                _ => return self,
+            };
+            self.mid_ok = len as u8;
+            self.mid_shape = first;
+            self.mid2_shape = last;
+        }
+        self
+    }
 }
 
 /// Byte offsets into an [`IcState`] `Cell`, for the JIT inline templates.
@@ -142,7 +173,7 @@ pub const PROP_IC_WAYS: usize = 4;
 /// `depth < 0x80` (`IC_CREATE`/`IC_EMPTY` have the bit set but are filtered by range first).
 pub const IC_ARR_KEYCHK: u8 = 0x40;
 /// Deepest prototype hop the IC will record; hotter sites deeper than this stay on the slow path.
-pub const IC_MAX_DEPTH: u8 = 4;
+pub const IC_MAX_DEPTH: u8 = 8;
 /// `IcState::depth` marker for a property-*creation* cache (constructor `this.x = v` on a fresh
 /// shape): `recv_shape` is the shape BEFORE the insert and `mid_shape` holds the
 /// [`crate::value::proto_epoch`] at fill. A hit requires the same shape, the same receiver
@@ -724,7 +755,7 @@ pub struct Chunk {
     /// One [`NameIc`] slot per free-name op (`LoadName`/`LoadNameForCall`), persisting across
     /// calls like `caches`.
     name_caches: Vec<std::cell::Cell<NameIc>>,
-    name_paths: Vec<std::cell::RefCell<Option<name_path::NamePath>>>,
+    name_paths: Vec<std::cell::RefCell<Option<name_path::CachedPath>>>,
     iterator_entry_feedback: Option<Box<iterator_entry::Feedback>>,
     /// Weak handles pinning each name cache's scope allocation (parallel to `name_caches`), so
     /// the cached raw `env` pointer can never be recycled into a different scope while cached.
@@ -2056,7 +2087,20 @@ fn compile_inner(
             }
             HoistOp::VarForce(name) => {
                 if captured.contains(&name) {
-                    return None; // for-head reset of a captured param — stay in the oracle
+                    // A for-head var shares one activation binding across iterations.
+                    // Var hoists precede functions and body code, so an existing var
+                    // is still undefined. Keep parameter resets on the interpreter.
+                    if c.cap_inits
+                        .iter()
+                        .any(|init| matches!(init, CapInit::Param(_, n) if &**n == name))
+                    {
+                        return None;
+                    }
+                    if !c.env_has(&name) {
+                        c.cap_inits.push(CapInit::Var(Rc::from(name.as_str())));
+                        c.env_bind(&name, false);
+                    }
+                    continue;
                 }
                 let slot = match c.lookup(&name) {
                     Some((s, _)) => s,
@@ -2436,6 +2480,14 @@ enum Home {
     Env(bool),
 }
 
+#[derive(Default, PartialEq)]
+enum JumpTarget {
+    #[default]
+    Loop,
+    Switch,
+    Label,
+}
+
 #[derive(Default)]
 struct LoopCtx {
     breaks: Vec<usize>,
@@ -2452,9 +2504,8 @@ struct LoopCtx {
     /// Labels naming this loop (usually zero or one; `a: b: for(…)` stacks several). A labelled
     /// `break`/`continue` searches the loop stack for the ctx carrying its target label.
     labels: Vec<String>,
-    /// A `switch` context: an unlabelled `break` targets it, but `continue` skips past it to the
-    /// innermost enclosing loop.
-    is_switch: bool,
+    /// Only loops accept continue. A plain label only accepts named breaks.
+    target: JumpTarget,
 }
 
 /// Debug (`LUMEN_TIER_LOG=1`): report the AST construct a compile bail came from.
@@ -3221,6 +3272,7 @@ impl Compiler {
                 let jf = self.emit(Op::JumpIfFalse(0));
                 self.loops.push(LoopCtx {
                     labels,
+                    entry_try_depth: self.try_depth,
                     ..LoopCtx::default()
                 });
                 let r = self.stmt(body);
@@ -3244,6 +3296,7 @@ impl Compiler {
                 let start = self.ops.len();
                 self.loops.push(LoopCtx {
                     labels,
+                    entry_try_depth: self.try_depth,
                     ..LoopCtx::default()
                 });
                 let r = self.stmt(body);
@@ -3277,7 +3330,11 @@ impl Compiler {
                 r
             }
             Stmt::Break(None) => {
-                let idx = self.loops.len().checked_sub(1).ok_or(Bail)?;
+                let idx = self
+                    .loops
+                    .iter()
+                    .rposition(|c| c.target != JumpTarget::Label)
+                    .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, false)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].breaks.push(j);
@@ -3285,15 +3342,17 @@ impl Compiler {
             }
             Stmt::Continue(None) => {
                 // `continue` skips switch contexts: it targets the innermost enclosing *loop*.
-                let idx = self.loops.iter().rposition(|c| !c.is_switch).ok_or(Bail)?;
+                let idx = self
+                    .loops
+                    .iter()
+                    .rposition(|c| c.target == JumpTarget::Loop)
+                    .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, true)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].continues.push(j);
                 Ok(())
             }
-            // Labelled break/continue: jump to the loop on the stack that carries the target label.
-            // A `break` to a labelled *block* (not a loop) isn't modeled here — no ctx matches, so
-            // it bails to the interpreter.
+            // Named breaks may also leave non-loop statements.
             Stmt::Break(Some(name)) => {
                 let idx = self
                     .loops
@@ -3311,26 +3370,42 @@ impl Compiler {
                 let idx = self
                     .loops
                     .iter()
-                    .rposition(|c| !c.is_switch && c.labels.iter().any(|l| l == name))
+                    .rposition(|c| {
+                        c.target == JumpTarget::Loop && c.labels.iter().any(|l| l == name)
+                    })
                     .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, true)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].continues.push(j);
                 Ok(())
             }
-            // A label naming a loop or switch attaches to that context; stacked labels
-            // (`a: b: for`) accumulate through the recursion. A label on any other statement bails.
-            Stmt::Labeled { label, body } => match &**body {
-                Stmt::While { .. }
-                | Stmt::DoWhile { .. }
-                | Stmt::For { .. }
-                | Stmt::Switch { .. }
-                | Stmt::Labeled { .. } => {
-                    self.pending_labels.push(label.clone());
-                    self.stmt(body)
+            Stmt::Labeled { label, body } => {
+                self.pending_labels.push(label.clone());
+                match &**body {
+                    Stmt::While { .. }
+                    | Stmt::DoWhile { .. }
+                    | Stmt::For { .. }
+                    | Stmt::ForInOf { .. }
+                    | Stmt::Switch { .. }
+                    | Stmt::Labeled { .. } => self.stmt(body),
+                    Stmt::Block(_) | Stmt::If { .. } => {
+                        self.loops.push(LoopCtx {
+                            labels: std::mem::take(&mut self.pending_labels),
+                            target: JumpTarget::Label,
+                            entry_try_depth: self.try_depth,
+                            ..LoopCtx::default()
+                        });
+                        let result = self.stmt(body);
+                        let ctx = self.loops.pop().unwrap();
+                        result?;
+                        for jump in ctx.breaks {
+                            self.patch(jump);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Bail),
                 }
-                _ => Err(Bail),
-            },
+            }
             // `switch`: the discriminant lands in a hidden slot; case tests run in source order
             // (exactly the oracle's two-phase evaluation), then bodies are laid out contiguously
             // so fall-through is just falling through. Any lexical/class/function declaration
@@ -3657,19 +3732,22 @@ impl Compiler {
                     let Pattern::Ident(name) = pat else {
                         return Err(Bail);
                     };
-                    let (slot, _) = self.lookup(name).ok_or(Bail)?;
+                    let home = self.home(name).ok_or(Bail)?;
                     match initv {
-                        Some(e) => {
-                            self.expr(e)?;
-                            self.emit(Op::StoreLocal(slot));
-                        }
+                        Some(e) => self.named_expr(e, name)?,
+                        None if matches!(kind, DeclKind::Var) => continue,
                         None => {
-                            if !matches!(kind, DeclKind::Var) {
-                                self.emit(Op::Undef);
-                                self.emit(Op::StoreLocal(slot));
-                            }
+                            self.emit(Op::Undef);
                         }
                     }
+                    match home {
+                        Home::Slot(slot, _) => self.emit(Op::StoreLocal(slot)),
+                        Home::Env(false) if matches!(kind, DeclKind::Var) => {
+                            let n = self.name_idx(name);
+                            self.emit(Op::StoreCap(n))
+                        }
+                        Home::Env(_) => return Err(Bail),
+                    };
                 }
             }
             Some(ForInit::Expr(e)) => {
@@ -3687,6 +3765,7 @@ impl Compiler {
         };
         self.loops.push(LoopCtx {
             labels,
+            entry_try_depth: self.try_depth,
             ..LoopCtx::default()
         });
         let r = self.stmt(body);
@@ -5398,9 +5477,7 @@ fn run_vm(
                 stack.push(v);
             }
             Op::MakeRegExp(body, flags) => {
-                stack.push(
-                    i.make_regexp(&chunk.names[body as usize], &chunk.names[flags as usize])?,
-                );
+                stack.push(chunk.make_regexp_literal(i, *pc - 1, body, flags)?);
             }
             Op::MakeConstArray(t) => stack.push(chunk.const_array(i, t)),
             Op::MakeArray(n) => {
@@ -5978,15 +6055,13 @@ impl Chunk {
                 }
                 let v = bd.value.clone();
                 self.record_name_number(c as usize, &v);
-                self.name_caches[c as usize].set(NameIc {
-                    env: Rc::as_ptr(env) as usize,
-                    binding: bd as *const _ as usize as u64,
-                    gen: b.vars.generation(),
-                    act_gen: 0,
-                });
-                drop(b);
-                // Pin the scope allocation so the raw `env` compare stays ABA-safe.
-                self.name_pins.borrow_mut()[c as usize] = Some(Rc::downgrade(env));
+                let previous = self.name_caches[c as usize].get().env;
+                if previous != 0 && previous != Rc::as_ptr(env) as usize {
+                    if let Some(layout) = b.vars.template_layout() {
+                        self.cache_layout_slot(c, n, layout);
+                    }
+                }
+                self.cache_binding(c, env, bd, b.vars.generation());
                 return Some(v);
             }
             // Depth-1 fill, ONLY for a chunk that runs under an activation: `env` is then that
@@ -8134,6 +8209,9 @@ fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt
         return Err(i.throw("TypeError", "cannot read property of null or undefined"));
     }
     if let Value::Str(name) = key {
+        if matches!(obj, Value::Obj(_)) && !name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return i.get_prop_keyed(obj, name);
+        }
         return i.get_member(obj, name);
     }
     let name = i.to_property_key(key)?;

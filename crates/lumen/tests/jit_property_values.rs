@@ -110,3 +110,82 @@ fn computed_reads_preserve_live_keys_receivers_and_coercion_order() {
         }
     }
 }
+
+#[test]
+fn array_prototype_methods_recheck_keys_when_indexed_slots_move() {
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    let result = engine
+        .eval(
+            r#"
+        function check(name, similar) {
+            const call = Function("o", "return o." + name + "()");
+            const a=[], b=[];
+            function wrong(){throw 'wrong key'}
+            function right(){return this.token}
+            a[0]=1;
+            a[name]=right; a[similar]=wrong;
+            b[name]=right; b[similar]=wrong;
+            const x=Object.create(a), y=Object.create(b);
+            x.token=41; y.token=42;
+            for(let i=0;i<500;i++) if(call(x)!==41) throw 'warm';
+            if(call(y)!==42) throw 'different slots';
+            delete a[0];
+            if(call(x)!==41) throw 'shift';
+            let reads=0;
+            Object.defineProperty(a,name,{get(){reads++;return right}});
+            if(call(x)!==41 || reads!==1) throw 'getter';
+            Object.setPrototypeOf(x,b);
+            b[name]=function(){return 99};
+            if(call(x)!==99) throw 'new method';
+        }
+        for(const n of [1,2,3,4,5,6,7,8,9]) check('a'.repeat(n),'a'.repeat(n-1)+'b');
+        check('ééé','ééè');
+        'passed'
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v=="passed"));
+}
+
+#[test]
+fn inherited_reads_recheck_deep_shadowing_accessors_and_missing_keys() {
+    let source = r#"
+        function read(o) { return o.x; }
+        function missing(o) { return o.missing; }
+        function check(ok) { if (!ok) throw new Error('stale deep cache'); }
+        for (let depth = 4; depth <= 10; depth++) {
+            const root = Object.create(null), levels = [root];
+            root.x = 7;
+            for (let i = 0; i < depth; i++) levels.push(Object.create(levels[i]));
+            const leaf = levels[depth];
+            for (let i = 0; i < 200; ++i) check(read(leaf) === 7 && missing(leaf) === undefined);
+            root.x = leaf;
+            check(read(leaf) === leaf);
+            levels[2].x = 12;
+            check(read(leaf) === 12);
+            delete levels[2].x;
+            let gets = 0;
+            Object.defineProperty(root, 'x', {get(){ gets++; return this; }, configurable:true});
+            check(read(leaf) === leaf && gets === 1);
+            Object.setPrototypeOf(root, {missing:19});
+            check(missing(leaf) === 19);
+            Object.setPrototypeOf(levels[2], new Proxy({}, {
+                get(t,k,r) { return r === leaf && k === 'x' ? 37 : 0; }
+            }));
+            check(read(leaf) === 37);
+        }
+        'passed'
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

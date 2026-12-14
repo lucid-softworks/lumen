@@ -9,6 +9,7 @@ mod bindings;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
+mod deep_property;
 mod element_access;
 mod fresh_call;
 mod this_binding;
@@ -349,16 +350,19 @@ impl Binding {
 }
 
 /// Break cycles between a completed activation and its private closures.
+/// Return true if a later attempt could release additional owners.
 /// Each counted binding is the sole owner of its function, which in turn
 /// exclusively owns its callable. Thus each accounts for one distinct
 /// reference back to this environment. Any other reference (including
 /// a returned closure, a child scope, or a suspended call) keeps it live.
-pub(crate) fn release_local_closures(env: &Env) {
+fn release_local_closures(env: &Env, retry: bool) -> bool {
     let owners = Rc::strong_count(env);
     if owners == 1 {
-        return;
+        return false;
     }
-    let mut scope = env.borrow_mut();
+    let Ok(mut scope) = env.try_borrow_mut() else {
+        return false;
+    };
     let mut private = 0;
     for binding in scope.vars.values() {
         let Value::Obj(object) = &binding.value else {
@@ -374,15 +378,63 @@ pub(crate) fn release_local_closures(env: &Env) {
             if Rc::strong_count(user) == 1 && Rc::ptr_eq(&user.env, env) {
                 private += 1;
             }
+        } else if retry && matches!(object.call, Callable::None) {
+            // A private callback holder can own another back edge. Only
+            // follow one level of uniquely owned, already stored properties.
+            // Shared functions and containers remain for the cycle collector.
+            object.props.visit_local_objects(|child| {
+                if Rc::strong_count(child) != 1 {
+                    return;
+                }
+                let Ok(child) = child.try_borrow() else {
+                    return;
+                };
+                if let Callable::User(user) = &child.call {
+                    if Rc::strong_count(user) == 1 && Rc::ptr_eq(&user.env, env) {
+                        private += 1;
+                    }
+                }
+            });
         }
     }
     if private + 1 == owners {
         scope.vars.clear();
+        return false;
+    }
+    private != 0
+}
+
+impl Interp {
+    /// A returned object can temporarily keep some of the activation's
+    /// closures live. Retry once after other calls have released their results.
+    /// Weak candidates never keep values alive. Visit in return order.
+    pub(crate) fn finish_activation(&mut self, env: &Env) {
+        if !release_local_closures(env, false) {
+            return;
+        }
+        let pending = &mut self.gc_scratch.pending_activations;
+        if pending.len() >= 128 {
+            for weak in pending.drain(..) {
+                if let Some(scope) = weak.upgrade() {
+                    release_local_closures(&scope, true);
+                }
+            }
+        }
+        pending.push(Rc::downgrade(env));
     }
 }
 
 fn register_scope(e: &Env) {
-    crate::value::with_scope_registry(|r| r.borrow_mut().push(Rc::downgrade(e)));
+    crate::value::with_scope_registry(|r| {
+        let mut reg = r.borrow_mut();
+        // Activations usually die in stack order. Release their weak handles while
+        // the allocations are still hot, so subsequent calls can reuse the storage.
+        // Escaping closures can leave holes below a live entry; gc_check handles those.
+        while reg.last().is_some_and(|w| w.strong_count() == 0) {
+            reg.pop();
+        }
+        reg.push(Rc::downgrade(e));
+    });
 }
 
 /// Registered scope entries (live + not-yet-purged dead weaks) in the active heap.
@@ -746,6 +798,8 @@ fn stub_slot(shape: u32, name: &str) -> usize {
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // consumed incrementally as the asm thunk lands
 pub(crate) struct InterpLayout {
+    #[cfg(target_arch = "x86_64")]
+    pub ascii_units: usize,
     pub depth: usize,
     pub gc_tick: usize,
     pub gc_next: usize,
@@ -820,7 +874,14 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     let (Some(fnf), Some(fp)) = (fnf, fp) else {
         return InterpLayout::default(); // valid: false
     };
+    // Pin the buffers in the interpreter. Native code must not embed a pointer
+    // to the compiling thread's TLS, especially across coroutine handoffs.
+    #[cfg(target_arch = "x86_64")]
+    i.jit_ascii_units
+        .get_or_insert_with(|| Box::new(std::array::from_fn(|n| crate::jstr::unit_lstr(n as u16))));
     InterpLayout {
+        #[cfg(target_arch = "x86_64")]
+        ascii_units: off(&i.jit_ascii_units as *const _ as usize),
         depth: off(&i.depth as *const _ as usize),
         gc_tick: off(&i.gc_tick as *const _ as usize),
         gc_next: off(&i.gc_next as *const _ as usize),
@@ -859,6 +920,7 @@ struct ConstructIc {
 
 #[derive(Default)]
 struct GcScratch {
+    pending_activations: Vec<std::rc::Weak<RefCell<Scope>>>,
     live: Vec<Gc>,
     scopes: Vec<Env>,
     sidx: crate::fasthash::FastMap<usize, usize>,
@@ -877,6 +939,7 @@ impl GcScratch {
         self.s_mark.clear();
         self.stack.clear();
         self.sstack.clear();
+        self.pending_activations.clear();
     }
 }
 
@@ -938,6 +1001,9 @@ pub struct Interp {
     /// The JIT's helper function table, built once (a stable address the machine code indexes
     /// through x21) instead of re-materialized on every call.
     pub(crate) jit_helpers: [usize; crate::jit::N_HELPERS],
+    /// Non-null after the x64 layout probe. Each entry owns one immutable string.
+    #[cfg(target_arch = "x86_64")]
+    jit_ascii_units: Option<Box<[crate::lstr::LStr; 128]>>,
     /// Object-graph byte offsets the JIT's inline property-cache templates bake in (measured once;
     /// see [`crate::value::jit_layout`]). Lazily computed on first JIT compile.
     pub(crate) jit_layout: std::cell::OnceCell<crate::value::JitLayout>,
@@ -1080,6 +1146,9 @@ pub struct Interp {
     pub(crate) data_views: crate::fasthash::FastMap<usize, (usize, usize, usize, bool)>,
     /// Compiled regular expressions, keyed by the RegExp object's pointer.
     pub(crate) regexps: crate::fasthash::FastMap<usize, Rc<crate::regex::Regex>>,
+    /// The most recent literal wrapper. A weak handle prevents address reuse
+    /// without extending its lifetime across a collection.
+    pub(crate) last_regexp_literal: std::rc::Weak<RefCell<Object>>,
     /// Immutable matcher programs shared by RegExp instances with the same source and flags.
     /// A literal expression must still produce a fresh object (and therefore a fresh
     /// `lastIndex`) each time it is evaluated, but recompiling its parser/bytecode and first-set
@@ -1569,6 +1638,8 @@ impl Interp {
             global_env_pins: Vec::new(),
             cur_coro: 0,
             jit_helpers: crate::jit::helper_table(),
+            #[cfg(target_arch = "x86_64")]
+            jit_ascii_units: None,
             jit_layout: std::cell::OnceCell::new(),
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
@@ -1597,6 +1668,7 @@ impl Interp {
             shadow_realms: Default::default(),
             data_views: Default::default(),
             regexps: Default::default(),
+            last_regexp_literal: Default::default(),
             regexp_programs: Default::default(),
             proxies: Default::default(),
             new_target: Value::Undefined,
@@ -2702,6 +2774,33 @@ impl Interp {
         self.get_member(base, name)
     }
 
+    /// A runtime string has no fixed-name cache site. Never use its
+    /// transient address as a stub key. Walk ordinary objects directly,
+    /// dropping every borrow before a getter or proxy can run.
+    pub(crate) fn get_prop_keyed(&mut self, base: &Value, name: &str) -> Result<Value, Abrupt> {
+        if let Value::Obj(receiver) = base {
+            let mut current = Rc::as_ptr(receiver);
+            for _ in 0..=crate::bytecode::IC_MAX_DEPTH {
+                // SAFETY: receiver owns the live chain and this loop never invokes JS.
+                let object = unsafe { (*current).borrow() };
+                if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None) {
+                    break;
+                }
+                if let Some(p) = object.props.get(name) {
+                    if p.accessor() {
+                        break;
+                    }
+                    return Ok(p.value());
+                }
+                let Some(parent) = &object.proto else {
+                    return Ok(Value::Undefined);
+                };
+                current = Rc::as_ptr(parent);
+            }
+        }
+        self.get_member(base, name)
+    }
+
     /// Whether object pointer `ptr` (holding `b`) reads like an ordinary object for IC purposes.
     /// `Exotic::Array` is allowed: array *named* reads are ordinary (`length` is a real stored
     /// property); everything else exotic (string wrappers, arguments, …) and anything in a side
@@ -2728,22 +2827,18 @@ impl Interp {
         name: &str,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
-        let head = Rc::as_ptr(o);
-        // PROP_IC_WAYS ways per site (polymorphic receivers — subclass hierarchies rotating
-        // through one access site — miss fewer ways constantly): probe all, then the global
-        // stub cache (unbounded polymorphism), then re-derive into way 1 with the older ways
-        // demoted.
+        let shape = o.borrow().props.shape();
         for k in 0..crate::bytecode::PROP_IC_WAYS {
-            if let Some(v) = self.ic_shape_probe(head, name, self.ic_way(cache, k).get()) {
-                return Some(v);
+            let st = self.ic_way(cache, k).get();
+            if st.recv_shape == shape {
+                if let Some(v) = self.ic_shape_probe(o, name, st) {
+                    return Some(v);
+                }
             }
         }
-        let shape = unsafe { (*head).borrow().props.shape() };
         let e = self.stub_cache[stub_slot(shape, name)].get();
         if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-            if let Some(v) = self.ic_shape_probe(head, name, e.st) {
-                // Promote into the site (demoting the other ways): the next access hits
-                // way-first.
+            if let Some(v) = self.ic_shape_probe(o, name, e.st) {
                 self.ic_insert(cache, e.st);
                 return Some(v);
             }
@@ -2788,12 +2883,12 @@ impl Interp {
     #[inline(always)]
     fn ic_shape_probe(
         &self,
-        head: *const std::cell::RefCell<Object>,
+        receiver: &Gc,
         name: &str,
         st: crate::bytecode::IcState,
     ) -> Option<Value> {
         use crate::bytecode::{IC_ABSENT, IC_ARR_KEYCHK, IC_EMPTY};
-        let _ = IC_EMPTY;
+        let head = Rc::as_ptr(receiver);
         // Cached absence: re-walk the live chain, validating each level's shape (and the same
         // plainness/exotic gates a rederive would demand). All shapes matching proves the key
         // is still absent everywhere — the read is `undefined` with no entry scan at all.
@@ -2829,7 +2924,11 @@ impl Interp {
         // Key-checked entries (array holder — see `IC_ARR_KEYCHK`): decode the flag off the
         // depth. The `< 0x80` range check filters `IC_CREATE`/`IC_EMPTY`.
         if st.depth >= 0x80 {
-            return None;
+            return if st.depth == IC_EMPTY {
+                None
+            } else {
+                st.read_deep(receiver)
+            };
         }
         let keychk = st.depth & IC_ARR_KEYCHK != 0;
         let depth = st.depth & !IC_ARR_KEYCHK;
@@ -2918,27 +3017,40 @@ impl Interp {
         // a shape match couldn't prove an index-like name is still absent).
         let mut mid = None;
         let mut mid2 = None;
-        // Level shapes for an absent-property fill (see `IC_ABSENT`): valid only while every
-        // level so far is a plain `Exotic::None` object (exotics answer some names outside
-        // their entries — a wrapper's `length` — so absence-of-entry proves nothing there).
-        let mut absent_shapes: [u32; 4] = [0; 4];
-        let mut absent_ok = true;
+        // The site and the megamorphic stub must carry the same proof.
+        let publish = |st| {
+            self.ic_insert(cache, st);
+            self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
+                name: name.as_ptr() as usize,
+                st,
+            });
+        };
+        let mut shapes = [0; IC_MAX_DEPTH as usize + 1];
+        // Both missing keys and deep reads require an entirely ordinary chain.
+        let mut plain_chain = true;
         unsafe {
             for depth in 0..=IC_MAX_DEPTH {
                 let b = (*cur).borrow();
                 if !self.ic_plain_ptr(cur as usize, &b) {
                     return None;
                 }
-                if (depth as usize) < 4 {
-                    absent_shapes[depth as usize] = b.props.shape();
-                }
-                absent_ok = absent_ok && matches!(b.exotic, Exotic::None);
+                shapes[depth as usize] = b.props.shape();
+                plain_chain = plain_chain && matches!(b.exotic, Exotic::None);
                 if let Some(slot) = b.props.slot_of(name) {
                     let (_, p) = b.props.entry_at(slot).unwrap();
                     if p.accessor() {
                         return None; // getter — must run through [[Get]]
                     }
                     let v = p.value();
+                    if depth >= 4 {
+                        if plain_chain {
+                            if let Some(st) = IcState::deep(&shapes[..=depth as usize], Some(slot))
+                            {
+                                publish(st);
+                            }
+                        }
+                        return Some(v);
+                    }
                     // An Array HOLDER's slot can't be trusted by shape alone: element entries
                     // occupy slots without transitioning the shape, so two same-shape arrays
                     // map the name at DIFFERENT slots. Cache it as a key-checked entry
@@ -2968,13 +3080,9 @@ impl Interp {
                         mid_shape: mid_shape.unwrap_or(0),
                         mid2_shape: mid2_shape.unwrap_or(0),
                     };
-                    self.ic_insert(cache, st);
-                    // Mirror into the stub cache so OTHER shapes rotating through this
-                    // site don't evict this resolution for good.
-                    self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                        name: name.as_ptr() as usize,
-                        st,
-                    });
+                    #[cfg(target_arch = "x86_64")]
+                    let st = st.with_array_key(name);
+                    publish(st);
                     return Some(v);
                 }
                 if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
@@ -2986,28 +3094,27 @@ impl Interp {
                 match b.proto.as_ref() {
                     Some(p) => cur = Rc::as_ptr(p),
                     None => {
-                        // Chain ended: the property is absent. Cache that (the cheapest read
-                        // there is) when every level was a plain ordinary object and the
-                        // chain fits the four shape fields.
+                        if !plain_chain {
+                            return None;
+                        }
                         let levels = depth as usize + 1;
-                        if absent_ok && levels <= 4 {
-                            let st = IcState {
+                        let st = if levels <= 4 {
+                            Some(IcState {
                                 depth: crate::bytecode::IC_ABSENT,
                                 slot: levels as u32,
-                                recv_shape: absent_shapes[0],
-                                holder_shape: absent_shapes[3],
+                                recv_shape,
+                                holder_shape: shapes[3],
                                 mid_ok: 0,
-                                mid_shape: absent_shapes[1],
-                                mid2_shape: absent_shapes[2],
-                            };
-                            self.ic_insert(cache, st);
-                            self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                                name: name.as_ptr() as usize,
-                                st,
-                            });
-                            return Some(Value::Undefined);
+                                mid_shape: shapes[1],
+                                mid2_shape: shapes[2],
+                            })
+                        } else {
+                            IcState::deep(&shapes[..levels], None)
+                        };
+                        if let Some(st) = st {
+                            publish(st);
                         }
-                        return None;
+                        return Some(Value::Undefined);
                     }
                 }
             }
@@ -8428,6 +8535,72 @@ impl Default for Interp {
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn completed_activations_retry_private_callbacks_without_retaining_results() {
+        let mut engine = crate::Engine::new();
+        let parsed = crate::parser::parse_script("function callback() {}", false)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let Stmt::FuncDecl(func) = &parsed[0] else {
+            unreachable!()
+        };
+        let mut make = || {
+            let scope = new_var_scope(None);
+            let local = engine.interp.make_function(func.clone(), scope.clone());
+            let callback = engine.interp.make_function(func.clone(), scope.clone());
+            let holder = Object::new(None);
+            holder
+                .borrow_mut()
+                .props
+                .insert("read", Property::plain(callback));
+            for (name, value) in [("local", local), ("holder", Value::Obj(holder.clone()))] {
+                scope
+                    .borrow_mut()
+                    .vars
+                    .insert(name, Binding::data(value, true, true));
+            }
+            let weak = Rc::downgrade(&scope);
+            engine.interp.finish_activation(&scope);
+            (weak, holder)
+        };
+        let (dead, transient) = make();
+        let (live, escaped) = make();
+        drop(transient);
+        assert!(dead.upgrade().is_some());
+        for _ in 0..128 {
+            drop(make());
+        }
+        assert!(dead.upgrade().is_none());
+        let scope = live.upgrade().expect("escaped callback");
+        assert!(scope.borrow().vars.contains_key("local"));
+        drop(escaped);
+        drop(scope);
+        engine.interp.gc_collect();
+        assert!(live.upgrade().is_none());
+        assert!(engine.interp.gc_scratch.pending_activations.is_empty());
+    }
+
+    #[test]
+    fn scope_registration_reclaims_dead_suffix_and_preserves_escaping_scopes() {
+        let root = new_scope(None);
+        let initial = scope_registry_len();
+        let transient = new_scope(Some(root.clone()));
+        let escaped = new_scope(Some(root.clone()));
+        drop(transient);
+
+        for _ in 0..100 {
+            let parent = new_scope(Some(root.clone()));
+            let _child = new_scope(Some(parent));
+        }
+        let next = new_scope(Some(root.clone()));
+        // The dead entry before the escaping scope remains for the full sweep.
+        assert_eq!(scope_registry_len(), initial + 3);
+        let mut live = Vec::new();
+        scope_snapshot_into(&mut live);
+        for scope in [&root, &escaped, &next] {
+            assert_eq!(live.iter().filter(|e| Rc::ptr_eq(e, scope)).count(), 1);
+        }
+    }
 
     #[test]
     fn repeated_collection_reuses_scratch_without_changing_lifetimes() {

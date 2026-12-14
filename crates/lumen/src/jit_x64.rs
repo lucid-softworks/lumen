@@ -390,6 +390,9 @@ impl Asm {
         }
         self.jmp(done);
         self.bind(slow);
+        // The local stub has one additional return address. Restore ABI
+        // alignment before calling Rust on a final drop or unusual value.
+        self.bytes(&[0x48, 0x83, 0xec, 8]);
         self.call_helper_pair(
             H_COND,
             if pop {
@@ -398,6 +401,7 @@ impl Asm {
                 COND_PEEK_TRUTHY
             },
         );
+        self.bytes(&[0x48, 0x83, 0xc4, 8]);
         self.bytes(&[0x49, 0x89, 0xc5]); // r13=returned sp
         self.bind(done);
     }
@@ -798,7 +802,7 @@ pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
     entries: ProbeAddresses,
-    layout_key: ([i32; 11], [u8; 3], [i32; 4]),
+    layout_key: ([i32; 11], [u8; 3], [i32; 4], Option<[i32; 3]>),
 }
 
 thread_local! {
@@ -823,6 +827,7 @@ impl PropProbes {
                 layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,
             ],
+            array_key_offsets(layout),
         );
         PROP_PROBES.with(|cache| {
             if let Some(probes) = cache
@@ -912,6 +917,60 @@ fn emit_live_prop_value(
     true
 }
 
+fn array_key_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 3]> {
+    if !layout.key_probe_ok {
+        return None;
+    }
+    Some([
+        (layout.entry_key + layout.str_ptr_word).try_into().ok()?,
+        (layout.entry_key + layout.str_len_word).try_into().ok()?,
+        layout.str_data_off.try_into().ok()?,
+    ])
+}
+
+/// rax points at the bounds-checked entry, r8 at its cache. Recheck the
+/// complete key because indexed array entries can shift a named slot even
+/// when the shape matches. On failure leave all operand owners untouched.
+fn check_array_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
+    use crate::bytecode::{IC_OFF_MID2_SHAPE, IC_OFF_MID_OK, IC_OFF_MID_SHAPE};
+    let short = a.label();
+    let ok = a.label();
+    a.mem(&[0x45, 0x0f, 0xb6], 0x88, IC_OFF_MID_OK as i32); // r9d=key length
+    a.bytes(&[0x41, 0x83, 0xf9, 2]);
+    a.jcc(0x82, slow);
+    a.mem(&[0x4c, 0x39], 0x88, len); // cmp [rax+len],r9
+    a.jcc(0x85, slow);
+    a.mem(&[0x4c, 0x8b], 0x90, ptr); // r10=RcBox
+    a.bytes(&[0x41, 0x83, 0xf9, 4]);
+    a.jcc(0x82, short);
+    for width in [4, 2] {
+        if width == 2 {
+            a.bind(short);
+        }
+        let load: &[u8] = if width == 4 {
+            &[0x41, 0x8b]
+        } else {
+            &[0x41, 0x0f, 0xb7]
+        };
+        a.mem(load, 0x92, data); // edx=first word
+        a.mem(&[0x41, 0x3b], 0x90, IC_OFF_MID_SHAPE as i32);
+        a.jcc(0x85, slow);
+        a.bytes(if width == 4 {
+            &[0x43, 0x8b]
+        } else {
+            &[0x43, 0x0f, 0xb7]
+        });
+        a.bytes(&[0x94, 0x0a]); // edx=[r10+r9+data-width]
+        a.bytes(&(data - width).to_le_bytes());
+        a.mem(&[0x41, 0x3b], 0x90, IC_OFF_MID2_SHAPE as i32);
+        a.jcc(0x85, slow);
+        if width == 4 {
+            a.jmp(ok);
+        }
+    }
+    a.bind(ok);
+}
+
 // r12-r15 retain the JIT frame registers. Only a successful probe advances r13;
 // rax, rcx, rdx and r8-r11 are scratch. No safepoint or unwind occurs inside this leaf.
 fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv) {
@@ -935,6 +994,13 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x49, 0x89, 0xd2]); // restore r10=receiver
     a.bytes(&[0x45, 0x0f, 0xb6, 0x88]);
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
+    let keyed = array_key_offsets(layout)
+        .filter(|_| matches!(recv, PropRecv::StackMethod { array: true, .. }))
+        .map(|offsets| (a.label(), offsets));
+    if let Some((array, _)) = keyed {
+        a.bytes(&[0x41, 0x83, 0xf9, crate::bytecode::IC_ARR_KEYCHK | 1]);
+        a.jcc(0x84, array);
+    }
     a.bytes(&[0x41, 0x83, 0xf9, 3]);
     let special = a.label();
     a.jcc(0x87, special);
@@ -1013,16 +1079,21 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     guard_object(a, IC_OFF_HOLDER_SHAPE, false);
     a.bind(holder);
 
-    // A live bounds check makes slot*entry_size safe: a real Vec allocation covers that slot.
-    a.bytes(&[0x45, 0x8b, 0x88]); // r9d=slot (zero extended)
-    a.bytes(&IC_OFF_SLOT.to_le_bytes());
-    a.bytes(&[0x4d, 0x39, 0x8b]); // cmp [r11+entries_len],r9
-    a.bytes(&entries_len.to_le_bytes());
-    a.jcc(0x86, miss);
-    a.entries(layout, entries, 3, 0);
-    a.bytes(&[0x4d, 0x69, 0xc9]); // imul r9,r9,entry_size
-    a.bytes(&entry_size.to_le_bytes());
-    a.bytes(&[0x4c, 0x01, 0xc8]); // rax+=r9
+    let entry = |a: &mut Asm| {
+        // A live bounds check makes slot*entry_size safe: a real Vec allocation covers that slot.
+        a.bytes(&[0x45, 0x8b, 0x88]); // r9d=slot (zero extended)
+        a.bytes(&IC_OFF_SLOT.to_le_bytes());
+        a.bytes(&[0x4d, 0x39, 0x8b]); // cmp [r11+entries_len],r9
+        a.bytes(&entries_len.to_le_bytes());
+        a.jcc(0x86, miss);
+        a.entries(layout, entries, 3, 0);
+        a.bytes(&[0x4d, 0x69, 0xc9]); // imul r9,r9,entry_size
+        a.bytes(&entry_size.to_le_bytes());
+        a.bytes(&[0x4c, 0x01, 0xc8]); // rax+=r9
+    };
+    entry(a);
+    let decode = a.label();
+    a.bind(decode);
     emit_cloned_prop(a, accessor, value, strong, slow);
     a.jmp(done);
 
@@ -1062,6 +1133,19 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.store_pair_r13(0);
     a.add_sp(16);
     a.jmp(done);
+    if let Some((array, offsets)) = keyed {
+        a.bind(array);
+        guard_object(a, IC_OFF_RECV_SHAPE, true);
+        follow_proto(a);
+        a.mem(&[0x4d, 0x8d], 0x9a, rcv);
+        a.ordinary(3, plain, exotic, layout.exotic_array_tag, miss);
+        a.mem(&[0x41, 0x8b], 0x80, IC_OFF_HOLDER_SHAPE as i32);
+        a.mem(&[0x41, 0x39], 0x83, shape);
+        a.jcc(0x85, miss);
+        entry(a);
+        check_array_key(a, offsets, slow);
+        a.jmp(decode);
+    }
     a.bind(miss);
     a.bytes(&[0x49, 0x81, 0xc0]); // next cache way
     a.bytes(&(std::mem::size_of::<crate::bytecode::IcState>() as u32).to_le_bytes());
@@ -1447,6 +1531,7 @@ fn emit_code(
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
     let mut code_unit_stub = None;
+    let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
     #[cfg(target_os = "linux")]
@@ -1624,18 +1709,36 @@ fn emit_code(
                     a.helper_spflag(H_EXEC, pc as u32, unwind);
                 }
             }
-            Op::LoadName(..) | Op::LoadNameForCall(..) => {
-                let done = a.label();
-                if let Some(entries) = prop_probes {
-                    names::load(
-                        &mut a,
-                        chunk.site(pc).cache,
-                        entries[4],
-                        matches!(op, Op::LoadNameForCall(..)),
-                        done,
-                    );
+            Op::LoadCap(_) | Op::StoreCap(_) | Op::StoreCapInit(_) if rc_ok => {
+                if let Some(offset) = chunk.site(pc).capture {
+                    let slow = a.label();
+                    let done = a.label();
+                    names::capture(&mut a, layout, offset, *op, slow);
+                    cold.push((slow, done, H_EXEC, pc as u32));
+                    a.bind(done);
+                } else {
+                    a.helper_spflag(H_EXEC, pc as u32, unwind);
                 }
-                a.helper_spflag(super::H_LOAD_CACHED_NAME, pc as u32, unwind);
+            }
+            Op::LoadName(_, cache) | Op::LoadNameForCall(_, cache) => {
+                let done = a.label();
+                let for_call = matches!(op, Op::LoadNameForCall(..));
+                if let Some(entries) = prop_probes {
+                    names::load(&mut a, chunk.site(pc).cache, entries[4], for_call, done);
+                }
+                // Even cold sites can acquire a deep path after compilation.
+                // Encode the cache index directly and leave full dispatch out of line.
+                if *cache <= u32::MAX >> 1 {
+                    let slow = a.label();
+                    let packed = (*cache << 1) | u32::from(for_call);
+                    a.call_helper_ptr(super::H_PROBE_OUTER, packed);
+                    a.bytes(&[0x48, 0x85, 0xc0]); // test rax,rax
+                    a.jcc(0x84, slow);
+                    a.bytes(&[0x49, 0x89, 0xc5]); // r13 = new sp
+                    cold.push((slow, done, H_EXEC, pc as u32));
+                } else {
+                    a.helper_spflag(super::H_LOAD_CACHED_NAME, pc as u32, unwind);
+                }
                 a.bind(done);
             }
             Op::UpdateNameCached(..) | Op::StoreNameCached(..) => {
@@ -1881,7 +1984,7 @@ fn emit_code(
             Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq if rc_ok => {
                 let slow = a.label();
                 let done = a.label();
-                predicates::equality(&mut a, layout, *op, slow);
+                predicates.compare(&mut a, *op, 0, slow);
                 predicates::finish(&mut a, ops, &pcs, pc, done);
                 a.bind(slow);
                 let helper = if matches!(op, Op::StrictEq | Op::StrictNotEq) {
@@ -1895,16 +1998,15 @@ fn emit_code(
             Op::InstanceOf(_) => {
                 let slow = a.label();
                 let done = a.label();
-                if predicates::instance(&mut a, layout, ilayout, chunk.site(pc).cache, slow) {
-                    predicates::finish(&mut a, ops, &pcs, pc, done);
-                }
+                predicates.compare(&mut a, *op, chunk.site(pc).cache, slow);
+                predicates::finish(&mut a, ops, &pcs, pc, done);
                 a.bind(slow);
                 a.helper_spflag(super::H_INSTANCEOF, pc as u32, unwind);
                 a.bind(done);
             }
             Op::Not => {
                 if let [Op::JumpIfFalse(t), _, ..] = &ops[pc + 1..] {
-                    a.truthy(true, layout);
+                    predicates.truthy(&mut a, true);
                     a.bytes(&[0x85, 0xd2]);
                     a.jcc(0x85, pcs[*t as usize]);
                     a.jmp(pcs[pc + 2]);
@@ -1917,7 +2019,7 @@ fn emit_code(
                 a.bytes(&[0x41, 0x80, 0x75, 0xf1, 1]); // invert Boolean payload
                 a.jmp(done);
                 a.bind(slow);
-                a.truthy(true, layout);
+                predicates.truthy(&mut a, true);
                 a.bytes(&[0x83, 0xf2, 1, 0xc1, 0xe2, 8, 0x8d, 0x42, 3, 0x31, 0xd2]);
                 a.store_pair_r13(0);
                 a.add_sp(16);
@@ -2003,12 +2105,12 @@ fn emit_code(
                 }
             }
             Op::JumpIfFalse(target) => {
-                a.truthy(true, layout);
+                predicates.truthy(&mut a, true);
                 a.bytes(&[0x48, 0x85, 0xd2]);
                 a.jcc(0x84, pcs[*target as usize]);
             }
             Op::JumpIfFalsePeek(target) | Op::JumpIfTruePeek(target) => {
-                a.truthy(false, layout);
+                predicates.truthy(&mut a, false);
                 a.bytes(&[0x48, 0x85, 0xd2]);
                 a.jcc(
                     if matches!(op, Op::JumpIfFalsePeek(_)) {
@@ -2311,6 +2413,7 @@ fn emit_code(
         a.helper_spflag(helper, pc, unwind);
         a.jmp(resume);
     }
+    predicates.emit(&mut a, layout, ilayout);
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
     }
