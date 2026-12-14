@@ -347,13 +347,19 @@ impl Access {
             }
             let n = f64::from_bits(b.props.length_property()?.packed_bits());
             let len = super::super::natural(n)?.min(WIDTH);
-            let view = b.props.jit_numeric_range(0, len, write)?;
             if write {
                 data[LIMIT - 3 * ARRAYS + j] = WIDTH as i32;
             }
             let base = BASE + j * WIDTH;
             data[LIMIT - ARRAYS + j] = len as i32;
             data[LIMIT - 2 * ARRAYS + j] = base as i32;
+            // Empty outputs have no mirror to borrow. As with later growth,
+            // validate the prototype and descriptors before committing any
+            // writes. Reads still see length zero until the kernel stores.
+            if len == 0 && write {
+                continue;
+            }
+            let view = b.props.jit_numeric_range(0, len, write)?;
             let src = unsafe { std::slice::from_raw_parts(view[0].cast::<f64>(), len) };
             convert(src, &mut data[base..][..len])?;
             views[j] = (view, if write { len } else { 0 });
@@ -378,7 +384,7 @@ impl Access {
         }
         for (j, &(view, len)) in views[..p.arrays.len()].iter().enumerate() {
             publish(view, &data[BASE + j * WIDTH..][..len]);
-            if len != 0 && data[LIMIT - ARRAYS + j] as usize > len {
+            if p.arrays[j].1 && data[LIMIT - ARRAYS + j] as usize > len {
                 extend(
                     get(p.arrays[j].0).unwrap(),
                     len,
@@ -485,10 +491,12 @@ fn can_grow(i: &Interp, o: &Gc) -> bool {
 }
 fn extend(o: &Gc, old: usize, words: &[i32]) {
     let mut b = o.borrow_mut();
-    for (index, &word) in words.iter().enumerate().skip(old) {
-        let prop = crate::value::Property::plain(Value::Num(f64::from(word)));
-        if let Err(prop) = b.props.try_append_element(index as u32, prop) {
-            b.props.insert(crate::value::index_key(index), prop);
+    if old != 0 || !b.props.jit_init_integers(words) {
+        for (index, &word) in words.iter().enumerate().skip(old) {
+            let prop = crate::value::Property::plain(Value::Num(f64::from(word)));
+            if let Err(prop) = b.props.try_append_element(index as u32, prop) {
+                b.props.insert(crate::value::index_key(index), prop);
+            }
         }
     }
     b.props
@@ -961,21 +969,8 @@ fn attempt(
                 }
             }
             if let Some(o) = fresh[j] {
-                let mut b = o.borrow_mut();
                 let len = data[LIMIT - ARRAYS + j] as usize;
-                if !b.props.jit_init_integers(&data[BASE + j * WIDTH..][..len]) {
-                    for n in 0..len {
-                        let value = Value::Num(f64::from(data[BASE + j * WIDTH + n]));
-                        let prop = crate::value::Property::plain(value);
-                        if let Err(prop) = b.props.try_append_element(n as u32, prop) {
-                            b.props.insert(crate::value::index_key(n), prop);
-                        }
-                    }
-                }
-                b.props
-                    .get_mut("length")
-                    .unwrap()
-                    .set_value(Value::Num(len as f64));
+                extend(o, 0, &data[BASE + j * WIDTH..][..len]);
             }
             let (view, len) = views[j];
             publish(view, &data[BASE + j * WIDTH..][..len]);
