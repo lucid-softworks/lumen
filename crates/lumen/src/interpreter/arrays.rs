@@ -4,12 +4,13 @@ use crate::value::{Exotic, Object, Property, Props, Value};
 use std::sync::OnceLock;
 
 impl Interp {
-    pub fn make_array(&self, items: Vec<Value>) -> Value {
+    pub(crate) fn compact_builtin_arrays() -> bool {
         static COMPACT: OnceLock<bool> = OnceLock::new();
-        if (1..=32).contains(&items.len())
-            && *COMPACT
-                .get_or_init(|| std::env::var_os("LUMEN_NO_COMPACT_BUILTIN_ARRAYS").is_none())
-        {
+        *COMPACT.get_or_init(|| std::env::var_os("LUMEN_NO_COMPACT_BUILTIN_ARRAYS").is_none())
+    }
+
+    pub fn make_array(&self, items: Vec<Value>) -> Value {
+        if (1..=32).contains(&items.len()) && Self::compact_builtin_arrays() {
             let props = Props::packed_array_from_values(items.into_iter());
             let obj = Object::new_with_parts(Some(self.array_proto.clone()), props, Exotic::Array);
             #[cfg(test)]

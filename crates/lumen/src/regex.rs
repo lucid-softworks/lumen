@@ -13,6 +13,7 @@ const MAX_REPEAT: usize = 1000;
 const STEP_LIMIT: u64 = 2_000_000;
 const INLINE_CAPTURES: usize = 4;
 
+#[derive(Clone)]
 pub(crate) enum Captures {
     Inline {
         len: u8,
@@ -661,6 +662,13 @@ impl ReText {
         self.n_elems
     }
 
+    pub(crate) fn capture_string(&self, a: usize, b: usize) -> crate::lstr::LStr {
+        match &self.ascii_src {
+            Some(src) => crate::lstr::LStr::from(&src[a..b]),
+            None => self.slice(a, b).into(),
+        }
+    }
+
     /// The canonical string for elements `a..b` (surrogate halves recombine).
     pub fn slice(&self, a: usize, b: usize) -> String {
         // ASCII subject: element index == byte index — copy straight from the source.
@@ -951,6 +959,11 @@ impl Regex {
         })
     }
 
+    pub(crate) fn cacheable_global_search(&self) -> bool {
+        // Only cache inline spans. Literal searches already bypass the backtracker.
+        self.global && self.ngroups < INLINE_CAPTURES && self.literal_ascii.is_none()
+    }
+
     /// Match a prepared subject and return shared capture spans.
     pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
         match &text.ascii_src {
@@ -964,11 +977,6 @@ impl Regex {
             }
             None => self.exec_impl(&text.elems[..], start),
         }
-    }
-
-    /// Match for a caller that only observes matcher side effects.
-    pub fn exec_text_discard_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
-        self.exec_text_shared(text, start)
     }
 
     /// Whole-match search for callers that do not need individual captures. Capture groups

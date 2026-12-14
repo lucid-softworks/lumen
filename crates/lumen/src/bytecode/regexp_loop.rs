@@ -1,5 +1,6 @@
-//! Counted loops of discarded RegExp calls. Resolve and validate the entire body
+//! Guarded RegExp loops. Resolve and validate the entire body
 //! before committing any effects. No property access in the committed loop can run JS.
+pub(crate) mod collect;
 use super::{Chunk, Env, Interp, Op, UpdKind, Value};
 use crate::builtins;
 use crate::lstr::LStr;
@@ -8,6 +9,9 @@ use crate::value::{Callable, Exotic, Gc};
 use std::rc::Rc;
 
 pub(crate) fn exit(ops: &[Op], pc: usize) -> Option<usize> {
+    if let Some(plan) = collect::parse(ops, pc) {
+        return Some(plan.end);
+    }
     let [Op::LoadLocal(index), Op::Const(_) | Op::LoadLocal(_), Op::Lt, Op::JumpIfFalse(end), ..] =
         ops.get(pc..)?
     else {
