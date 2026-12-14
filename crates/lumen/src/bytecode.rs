@@ -321,6 +321,10 @@ pub const CALL_IC_NEEDS_ENV: u8 = 16;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
+/// A direct call may have a numeric trace, graph or nested array entry.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) const CALL_IC_SPECIALIZED: u8 = 64;
+
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
 /// in-bounds index case to a byte load (see `crate::lstr::ASCII_HINT`).
 pub const INTRINSIC_ASCII_CODE_UNIT: u8 = 1;
@@ -6431,6 +6435,13 @@ impl Chunk {
         ))]
         if code.numeric_entry != 0 {
             f |= CALL_IC_NUMERIC;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if self.graph_code.get().is_some()
+            || (self.uses_this() && !matches!(self.numeric_trace.get(), Some(None)))
+            || code.has_array_guards()
+        {
+            f |= CALL_IC_SPECIALIZED;
         }
         f
     }

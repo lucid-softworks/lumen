@@ -9,7 +9,7 @@ use crate::{
     value::Value,
 };
 use std::{
-    mem::{offset_of, replace, take},
+    mem::{offset_of, replace},
     ptr,
 };
 
@@ -69,70 +69,12 @@ unsafe extern "C" fn invoke(
         caller.inline = (*ctx.chunk).inline_location(pc);
     }
     #[cfg(target_os = "linux")]
-    if ic.env == std::rc::Rc::as_ptr(&i.global_env) {
-        if method {
-            if let Some(Some(trace)) = (*ic.chunk_raw).numeric_trace.get() {
-                if let Some(value) =
-                    trace.run(i, &*callee.sub(1), std::slice::from_raw_parts(args, argc))
-                {
-                    i.gc_tick = tick;
-                    for k in 0..argc {
-                        ptr::drop_in_place(args.add(k));
-                    }
-                    ptr::drop_in_place(callee);
-                    ptr::drop_in_place(callee.sub(1));
-                    callee.sub(1).write(value);
-                    return callee.sub(1).add(1) as usize;
-                }
-            }
+    if ic.direct & (4 | crate::bytecode::CALL_IC_SPECIALIZED) != 4 {
+        // Entries filled before inline recompilation (bit 2 clear) may
+        // acquire a graph without changing the call cache epoch.
+        if let Some(result) = specialized(i, ic, callee, args, argc, method, tick) {
+            return result;
         }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(code) = (*ic.chunk_raw)
-            .graph_code
-            .get()
-            .filter(|code| code.local_only || ic.env == std::rc::Rc::as_ptr(&i.global_env))
-        {
-            let receiver = if method {
-                &*callee.sub(1)
-            } else {
-                &Value::Undefined
-            };
-            if let Some(value) = code.run_call(i, receiver, std::slice::from_raw_parts(args, argc))
-            {
-                for k in 0..argc {
-                    ptr::drop_in_place(args.add(k));
-                }
-                i.gc_tick = tick;
-                let result = callee.sub(usize::from(method));
-                ptr::drop_in_place(callee);
-                if method {
-                    ptr::drop_in_place(result);
-                }
-                result.write(value);
-                return result.add(1) as usize;
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if method
-        && !ic.code.is_null()
-        && super::array_loop::nested::direct(
-            i,
-            ic,
-            &*callee.sub(1),
-            std::slice::from_raw_parts_mut(args, argc),
-        )
-    {
-        i.gc_tick = tick;
-        for k in 0..argc {
-            ptr::drop_in_place(args.add(k));
-        }
-        ptr::drop_in_place(callee);
-        ptr::drop_in_place(callee.sub(1));
-        callee.sub(1).write(Value::Undefined);
-        return callee as usize;
     }
     let slots = i.frame_pool.0.pop().unwrap().as_ptr();
     i.depth += 1;
@@ -200,8 +142,68 @@ unsafe extern "C" fn invoke(
     if threw != 0 {
         return result as usize | 1;
     }
-    result.write(take(&mut ctx.ret));
+    // Move the return value straight into the vacated caller slot. The
+    // operand stack is disjoint from JitCtx and neither operation can unwind.
+    let ret = &raw mut ctx.ret;
+    ptr::copy_nonoverlapping(ret, result, 1);
+    ret.write(Value::Undefined);
     result.add(1) as usize
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+unsafe fn specialized(
+    i: &mut crate::interpreter::Interp,
+    ic: &CallIc,
+    callee: *mut Value,
+    args: *mut Value,
+    argc: usize,
+    method: bool,
+    tick: u32,
+) -> Option<usize> {
+    let global = ic.env == std::rc::Rc::as_ptr(&i.global_env);
+    let chunk = &*ic.chunk_raw;
+    let result = callee.sub(usize::from(method));
+    let receiver = if method { &*result } else { &Value::Undefined };
+    let inputs = std::slice::from_raw_parts(args, argc);
+    let mut value = None;
+    if global && method {
+        if let Some(Some(trace)) = chunk.numeric_trace.get() {
+            value = trace.run(i, receiver, inputs);
+        }
+    }
+    if value.is_none() {
+        if let Some(code) = chunk
+            .graph_code
+            .get()
+            .filter(|code| code.local_only || global)
+        {
+            value = code.run_call(i, receiver, inputs);
+        }
+    }
+    if value.is_none()
+        && method
+        && !ic.code.is_null()
+        && super::array_loop::nested::direct(
+            i,
+            ic,
+            receiver,
+            std::slice::from_raw_parts_mut(args, argc),
+        )
+    {
+        value = Some(Value::Undefined);
+    }
+    let value = value?;
+    i.gc_tick = tick;
+    for k in 0..argc {
+        ptr::drop_in_place(args.add(k));
+    }
+    ptr::drop_in_place(callee);
+    if method {
+        ptr::drop_in_place(result);
+    }
+    result.write(value);
+    Some(result.add(1) as usize)
 }
 
 pub(super) fn dispatch(

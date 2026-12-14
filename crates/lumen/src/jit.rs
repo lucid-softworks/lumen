@@ -357,6 +357,11 @@ pub struct JitCode {
 }
 
 impl JitCode {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn has_array_guards(&self) -> bool {
+        !self._array_guards.is_empty()
+    }
+
     /// The machine-code entry address (for CallIc fills — the direct-call sequence branches
     /// to it through the swapped ctx).
     pub(crate) fn mem_ptr(&self) -> *const u8 {
