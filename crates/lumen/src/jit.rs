@@ -357,6 +357,11 @@ pub struct JitCode {
 }
 
 impl JitCode {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn has_array_guards(&self) -> bool {
+        !self._array_guards.is_empty()
+    }
+
     pub(crate) fn machine_code_len(&self) -> usize {
         self.len
     }

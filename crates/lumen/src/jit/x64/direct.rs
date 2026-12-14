@@ -57,7 +57,8 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     // leave the receiver, callee and all lower caller operands untouched.
     let count = ic.n_slots as usize;
     let available = (ctx.stack_limit as usize - args as usize) / size_of::<Value>();
-    let borrowed = count + (*ic.code).max_stack <= available;
+    debug_assert_eq!(ic.max_stack as usize, (*ic.code).max_stack);
+    let borrowed = count + ic.max_stack as usize <= available;
     let tick = i.gc_tick.wrapping_add(1);
     if i.depth >= MAX_EVAL_DEPTH
         || tick & GC_CALL_POLL_MASK == 0
@@ -94,7 +95,7 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         }
     }
     #[cfg(target_os = "linux")]
-    {
+    if ic.direct & crate::bytecode::CALL_IC_GRAPH_PROBE != 0 {
         if let Some(code) = (*ic.chunk_raw)
             .graph_code
             .get()
@@ -126,7 +127,7 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     let seed = argc.min(ic.n_params as usize);
     #[cfg(target_os = "linux")]
     if method
-        && !ic.code.is_null()
+        && ic.direct & crate::bytecode::CALL_IC_ARRAY_LOOP != 0
         && super::array_loop::nested::direct(
             i,
             ic,

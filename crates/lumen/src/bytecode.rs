@@ -247,7 +247,7 @@ impl IcState {
 #[derive(Clone, Copy)]
 /// `repr(C)` with this field order gives the JIT call template fixed byte offsets for its
 /// inline way-1 probe: callee@0, env@8, chunk@16, code@24, global_env@32, strict@40,
-/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 64-byte stride inside
+/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 104-byte stride inside
 /// [`CallSite::entries`] (compile-asserted in jit.rs).
 #[repr(C)]
 pub struct CallIc {
@@ -280,6 +280,9 @@ pub struct CallIc {
     /// [`CALL_IC_EPOCH`] at fill time; a mismatch forces a re-fill (so a fresh second-stage
     /// compile of the callee replaces the cached chunk/code pointers).
     pub epoch: u32,
+    /// The pinned machine code's stack bound, in the padding before chunk_raw.
+    /// The direct entry's frame-fit guard caps this at FRAME_BUF.
+    pub max_stack: u32,
     /// `Rc::as_ptr` of the callee's chunk — what `ctx.chunk` holds (the direct-call sequence
     /// swaps it in without the RcBox-offset arithmetic a `*const Rc<Chunk>` deref would need).
     /// NULL for a NATIVE entry (see `native`) — every machine-code consumer that dereferences
@@ -313,6 +316,11 @@ pub const CALL_IC_NEEDS_ENV: u8 = 16;
 ))]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) const CALL_IC_ARRAY_LOOP: u8 = 64;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) const CALL_IC_GRAPH_PROBE: u8 = 128;
+
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
 /// in-bounds index case to a byte load (see `crate::lstr::ASCII_HINT`).
 pub const INTRINSIC_ASCII_CODE_UNIT: u8 = 1;
@@ -343,6 +351,7 @@ impl CallIc {
         direct: 0,
         func: std::ptr::null(),
         epoch: 0,
+        max_stack: 0,
         chunk_raw: std::ptr::null(),
         code_mem: std::ptr::null(),
         pc_offs_ptr: std::ptr::null(),
@@ -6422,6 +6431,17 @@ impl Chunk {
         if code.numeric_entry != 0 {
             f |= CALL_IC_NUMERIC;
         }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            if code.has_array_guards() {
+                f |= CALL_IC_ARRAY_LOOP;
+            }
+            // The one-shot recompiler may still publish a graph on the
+            // original chunk without invalidating an existing call site.
+            if !self.inline_attempted.get() || self.graph_code.get().is_some() {
+                f |= CALL_IC_GRAPH_PROBE;
+            }
+        }
         f
     }
     pub(crate) fn jit_var_force_resets(&self) -> &[u16] {
@@ -8369,6 +8389,7 @@ unsafe fn jit_call_inner(
                                 direct: 0, // bit 0 clear: the direct sequence's first gate bails
                                 func: std::ptr::null(),
                                 epoch: CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+                                max_stack: 0,
                                 chunk_raw: std::ptr::null(),
                                 code_mem: std::ptr::null(),
                                 pc_offs_ptr: std::ptr::null(),

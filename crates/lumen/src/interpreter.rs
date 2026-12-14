@@ -6491,6 +6491,7 @@ impl Interp {
             },
             func: Rc::as_ptr(&func),
             epoch,
+            max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
             chunk_raw: Rc::as_ptr(chunk),
             code_mem: code.mem_ptr(),
             pc_offs_ptr: code.pc_offsets_ptr(),
@@ -6634,6 +6635,7 @@ impl Interp {
                         func: Rc::as_ptr(&func),
                         epoch: crate::bytecode::CALL_IC_EPOCH
                             .load(std::sync::atomic::Ordering::Relaxed),
+                        max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
                         chunk_raw: Rc::as_ptr(chunk),
                         code_mem: code.mem_ptr(),
                         pc_offs_ptr: code.pc_offsets_ptr(),
