@@ -19,11 +19,9 @@ struct Saved {
     env: *const u8,
     parent: *const u8,
     chunk: *const Chunk,
-    this: Value,
+    this: *const Value,
     count: usize,
     floor: usize,
-    code: *const u8,
-    offsets: *const u32,
 }
 
 // The low bit of a nonzero result distinguishes an escaping exception.
@@ -156,10 +154,18 @@ unsafe extern "C" fn invoke(
     for k in argc..count {
         slots.add(k).cast::<u8>().write(0);
     }
-    let this = if method {
-        callee.sub(1).read()
+    // A method's receiver stays rooted below the callee and arguments.
+    // No nested frame can overwrite it before finish consumes that owner.
+    let receiver = if method {
+        callee.sub(1)
     } else {
-        Value::Undefined
+        ptr::null_mut()
+    };
+    const UNDEFINED: &Value = &Value::Undefined;
+    let this = if method {
+        receiver.cast_const()
+    } else {
+        UNDEFINED
     };
     let s = Saved {
         base: replace(&mut ctx.stack_base, slots.add(count)),
@@ -167,15 +173,14 @@ unsafe extern "C" fn invoke(
         env: replace(&mut ctx.env_raw, ic.env.cast()),
         parent: replace(&mut ctx.env_parent_raw, ptr::null()),
         chunk: replace(&mut ctx.chunk, ic.chunk_raw),
-        this: replace(&mut ctx.this_val, this),
+        this: replace(&mut ctx.this_raw, this),
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
-        code: replace(&mut ctx.code_base, ic.code_mem),
-        offsets: replace(&mut ctx.pc_offsets, ic.pc_offs_ptr),
     };
     let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
-    let threw = jit_direct_finish(raw, ok as u32 ^ 1, ptr::null_mut());
+    (*raw).this_raw = s.this;
+    let threw = jit_direct_finish(raw, ok as u32 ^ 1, receiver);
     let ctx = &mut *raw;
     ctx.handlers.truncate(ctx.handler_floor);
     ctx.stack_base = s.base;
@@ -183,12 +188,14 @@ unsafe extern "C" fn invoke(
     ctx.env_raw = s.env;
     ctx.env_parent_raw = s.parent;
     ctx.chunk = s.chunk;
-    ctx.this_val = s.this;
     ctx.n_slots = s.count;
     ctx.handler_floor = s.floor;
-    ctx.code_base = s.code;
-    ctx.pc_offsets = s.offsets;
-    ptr::drop_in_place(callee);
+    // The identity probe proved an object. Release its stack owner even
+    // when the callee threw or removed the last other reference to itself.
+    let Value::Obj(owner) = &*callee else {
+        unreachable!("direct callee must be an object");
+    };
+    drop(ptr::read(owner));
     let result = callee.sub((kind & 1) as usize);
     if threw != 0 {
         return result as usize | 1;

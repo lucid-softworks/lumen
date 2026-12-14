@@ -66,7 +66,7 @@ pub(super) unsafe extern "C" fn run(
         interp: &*ctx.interp,
         chunk: &*ctx.chunk,
         env_raw: ctx.env_raw,
-        this_val: &ctx.this_val,
+        this_val: &*ctx.this_raw,
     };
     execute(
         &frame,

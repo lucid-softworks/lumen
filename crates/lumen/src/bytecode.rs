@@ -7562,11 +7562,12 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_match_discard(
 ///
 /// # Safety
 /// `ctx` must still hold the CALLEE's swapped frame fields (slots/stack_base/final_sp/n_slots),
-/// with `ctx.slots` being the pooled buffer base.
+/// with `ctx.slots` being the pooled buffer base. On x64, `_receiver` is null
+/// for plain calls or points to the owned receiver below the callee.
 pub(crate) unsafe extern "C" fn jit_direct_finish(
     ctx: *mut crate::jit::JitCtx,
     threw: u32,
-    _sp: *mut Value,
+    _receiver: *mut Value,
 ) -> u64 {
     let ctx = &mut *ctx;
     let caller_uses_packed_slots = ctx.slots_packed;
@@ -7611,12 +7612,18 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
             crate::jit::FRAME_BUF,
         )));
     }
-    // The callee's `this` binding lives in the shared ctx — drop it before the asm restores
-    // the caller's value over it (a plain overwrite would leak a refcounted `this` per call).
-    ctx.this_val = Value::Undefined;
+    // Release the receiver before the tail trampoline can re-enter JS.
+    #[cfg(target_arch = "x86_64")]
+    if !_receiver.is_null() && *_receiver.cast::<u8>() >= 5 {
+        std::ptr::drop_in_place(_receiver);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ctx.this_val = Value::Undefined;
+    }
     // FnFrame pop (the asm pushed it; a materialized `extra` drops here).
-    if let Some(f) = i.fn_frames.pop() {
-        drop(f.extra);
+    if let Some(extra) = i.fn_frames.pop().and_then(|frame| frame.extra) {
+        drop(extra);
     }
     let mut threw = threw != 0;
     // Proper-tail-call trampoline, exactly like the layered paths.
@@ -8709,7 +8716,7 @@ unsafe fn jit_exec_inner(
             let v = pop!();
             chunk.store_name_ic(i, env, n, c, v)?;
         }
-        Op::LoadThis => push!(ctx.this_val.clone()),
+        Op::LoadThis => push!((*ctx.this_raw).clone()),
         Op::LoadLexicalThis => push!(i.lexical_this(env)?),
         Op::GetProp(n, c) => {
             let obj = pop!();
@@ -9560,6 +9567,18 @@ pub(crate) unsafe extern "C" fn jit_unwind(
                 unreachable!()
             };
             target.write(exc);
+            // Only a caught exception needs the code and landing-pad table.
+            // x64 direct calls already install the owning chunk in the context.
+            #[cfg(target_arch = "x86_64")]
+            let addr = {
+                let code = (*ctx.chunk)
+                    .jit
+                    .get()
+                    .and_then(Option::as_ref)
+                    .expect("active JIT code");
+                code.mem_ptr() as usize + *code.pc_offsets_ptr().add(catch_pc as usize) as usize
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             let addr = ctx.code_base as usize + *ctx.pc_offsets.add(catch_pc as usize) as usize;
             crate::jit::SpFlag {
                 sp: addr as *mut Value,

@@ -393,7 +393,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 let Value::Obj(o) = (if let Some(k) = slot {
                     &slots[k as usize]
                 } else {
-                    &ctx.this_val
+                    &*ctx.this_raw
                 }) else {
                     return None;
                 };
