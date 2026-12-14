@@ -4492,6 +4492,16 @@ impl Interp {
             }
         }
 
+        // Collection entries belong to the collection, even though their
+        // backing storage lives outside the object. Counting these owners as
+        // external roots would keep a cycle through a Map or Set alive forever.
+        for data in self.map_data.values() {
+            data.visit_objects(|object| {
+                let b = object.borrow();
+                b.gc_internal.set(b.gc_internal.get() + 1);
+            });
+        }
+
         // A pin is bookkeeping, not a real holder: count it like an internal reference so a
         // pinned-but-unreachable object is still collectable (the sweep evicts its entries).
         for o in self.gc_pins.values() {
@@ -4555,11 +4565,15 @@ impl Interp {
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
-                crate::value::gc_edges::visit(&o, |p| {
+                let mut mark = |p: &Gc| {
                     if !p.borrow().gc_mark.replace(true) {
                         stack.push(p.clone());
                     }
-                });
+                };
+                crate::value::gc_edges::visit(&o, &mut mark);
+                if let Some(data) = self.map_data.get(&(Rc::as_ptr(&o) as usize)) {
+                    data.visit_objects(mark);
+                }
                 self.visit_scope_edges(&o, |e| {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                         if !s_mark[k] {

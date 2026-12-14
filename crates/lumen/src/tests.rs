@@ -15038,6 +15038,99 @@ fn dbg_slice_to_immutable() {
 }
 
 #[test]
+fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function make(n) {
+            const map = new Map(), set = new Set(), weak = new WeakMap();
+            const key = { n, map };
+            set.add(key).add(set);
+            map.set('gone', set);
+            map.delete('gone');
+            map.set(key, set);
+            map.set('weak', weak);
+            weak.set(key, { map, n });
+            return map;
+        }
+        let retained = make(42);
+        for (let i = 0; i < 10; ++i) make(i);
+        'ok'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.map_data.len(), initial + 33);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 3);
+    let result = engine
+        .eval(
+            r#"
+        function read(map) {
+            const key = map.keys().next().value;
+            const set = map.get(key), val = map.get('weak').get(key);
+            return [key.n, key.map === map, set.has(key), set.has(set), val.map === map, val.n].join();
+        }
+        let answer = read(retained);
+        retained = null;
+        answer
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42,true,true,true,true,42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
+fn gc_retains_collection_graphs_owned_only_by_live_iterators() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function build() {
+            const map = new Map(), weak = new WeakSet();
+            const key = { map, weak };
+            weak.add(key);
+            map.set(key, key);
+            return map.entries();
+        }
+        let cursor = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 2);
+    let result = engine
+        .eval(
+            r#"
+        function consume(entry) {
+            const [key, value] = entry;
+            return key === value && key.weak.has(key) && key.map.get(key) === key;
+        }
+        const valid = consume(cursor.next().value);
+        cursor = null;
+        valid
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
 fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
     let mut engine = Engine::new();
     let counts = |e: &Engine| {
