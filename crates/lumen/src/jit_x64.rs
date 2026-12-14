@@ -286,6 +286,19 @@ impl Asm {
         self.bytes(&(-24i32).to_le_bytes());
         self.add_sp(-16);
     }
+    /// Truncate both doubles before touching the destination. Invalid
+    /// conversions (including the ambiguous -2^63) resume ordinary JS.
+    /// Clobbers rax, rcx and r11. Keep r10 live for call fallback.
+    fn checked_bitop(&mut self, op: &Op, lhs: u8, rhs: u8, dst: u8, slow: usize) {
+        self.bytes(&[0x49, 0xbb]);
+        self.bytes(&i64::MIN.to_le_bytes());
+        for (reg, src) in [(0, lhs), (1, rhs)] {
+            self.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
+            self.bytes(&[0x4c, 0x39, 0xd8 | reg]);
+            self.jcc(0x84, slow);
+        }
+        self.bitop_result(op, dst);
+    }
     fn bitop_result(&mut self, op: &Op, dst: u8) {
         match op {
             Op::BitAnd => self.bytes(&[0x21, 0xc8]),
@@ -2052,8 +2065,9 @@ fn emit_code(
                 };
                 let slow = a.label();
                 let done = a.label();
-                if site.length {
+                if site.length && layout.valid {
                     fast_paths::array_length(&mut a, layout, Some(recv), done);
+                    fast_paths::string_length(&mut a, Some(recv), done);
                 }
                 // A site can become polymorphic after compilation. Consult its
                 // live ways on a snapshot miss before falling back to Rust.
@@ -2095,6 +2109,7 @@ fn emit_code(
                 if let Some(probes) = prop_probes {
                     if chunk.site(pc).length {
                         fast_paths::array_length(&mut a, layout, None, done);
+                        fast_paths::string_length(&mut a, None, done);
                     }
                     a.cmp_byte_r13(-16, 8);
                     a.jcc(0x85, slow);
