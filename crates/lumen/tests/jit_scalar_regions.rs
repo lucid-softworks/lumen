@@ -200,3 +200,54 @@ fn conditional_branches_borrow_locals_and_consume_temporary_strings_once() {
     "#,
     );
 }
+
+#[test]
+fn final_loads_keep_owners_across_branches_loops_and_exceptions() {
+    compare(
+        r#"
+        function choose(x, y, n) {
+            let first = x;
+            while (n-- > 0) { let next = x; x = y; y = next; }
+            return x === first ? [x, y] : [y, first, x];
+        }
+        function echo(x) { return x; }
+        function observe(x) { return [() => x, echo(x)]; }
+        function caught(x) { try { x.fail(x); } catch (_) { return x; } }
+        function tdz() { return value; let value; }
+        const a = {fail(){throw 1}}, b = {};
+        let results = [];
+        for (let i = 0; i < 200; i++) {
+            let pair = choose(a, b, i);
+            let obs = observe(a);
+            results.push(pair[0] === a, pair[pair.length-1] === b,
+                obs[0]() === obs[1], caught(a) === a,
+                echo(123456789012345678901234567890n), echo('s' + i));
+            try { tdz(); } catch (e) { results.push(e.name); }
+        }
+        results.join('/');
+    "#,
+    );
+}
+
+#[test]
+fn receiver_survives_nested_calls_reentry_and_non_object_calls() {
+    compare(
+        r#"
+        function read(other) {
+            'use strict';
+            const before = this;
+            const x = this.x;
+            const y = other.read ? other.read({}) : 'end';
+            return [this === before, x, y, this.x, typeof this].join(':');
+        }
+        let n = 0, a = {read, get x(){return ++n}}, b = {read, x:42};
+        let out = [];
+        for (let i = 0; i < 200; i++) out.push(a.read(b));
+        for (let value of ['hello', 7, true, 42n, Symbol('a'), null, undefined]) {
+            try { out.push(read.call(value,b)); } catch (e) { out.push(e.name); }
+        }
+        out.push(b.read(a));
+        out.join('/');
+    "#,
+    );
+}

@@ -6,6 +6,7 @@
 
 #[path = "jit/x64/background.rs"]
 pub(crate) mod background;
+use crate::jit_ir::liveness::LastUses;
 use background::Source;
 #[path = "jit/x64/array_loop.rs"]
 pub(super) mod array_loop;
@@ -517,15 +518,22 @@ impl Asm {
     }
 }
 
+// The frame register points at the active JitCtx. Direct calls swap this_val
+// in place and restore it on return. Address it directly on each read, avoiding
+// a dependent load through this_raw while preserving primitive receivers.
+const THIS: u8 = {
+    let off = std::mem::offset_of!(super::JitCtx, this_val);
+    assert!(off + 8 <= i8::MAX as usize);
+    off as u8
+};
+
 // Load a receiver without changing any stack value or reference count.
 fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
     match recv {
         PropRecv::This => {
-            // rax=ctx.this_raw; receiver must be Value::Obj; r10=stored Rc pointer.
-            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30]);
-            a.bytes(&[0x80, 0x38, 0x08]);
+            a.bytes(&[0x41, 0x80, 0x7c, 0x24, THIS, 8]); // cmp byte [r12+this], Obj
             a.jcc(0x85, slow);
-            a.bytes(&[0x4c, 0x8b, 0x50, 0x08]);
+            a.bytes(&[0x4d, 0x8b, 0x54, 0x24, THIS + 8]); // r10=stored Rc pointer
         }
         PropRecv::Slot(slot) => {
             let off = i32::from(slot) * 16;
@@ -1411,9 +1419,10 @@ pub(super) fn compile(
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
 ) -> Option<JitCode> {
-    let (max_stack, probes) = prepare(chunk, layout, ilayout)?;
+    let (max_stack, probes, last_uses) = prepare(chunk, layout, ilayout)?;
     let image = emit_code(
         &Source::Live(chunk),
+        &last_uses,
         layout,
         ilayout,
         probes.as_deref().map(PropProbes::addresses),
@@ -1425,13 +1434,14 @@ fn prepare(
     chunk: &Chunk,
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
-) -> Option<(usize, Option<Rc<PropProbes>>)> {
+) -> Option<(usize, Option<Rc<PropProbes>>, LastUses)> {
     let ops = chunk.jit_ops();
     if ops.is_empty() || ops.len() > u32::MAX as usize || ops.iter().any(|o| matches!(o, Op::Await))
     {
         return None;
     }
-    let max_stack = crate::jit_ir::Cfg::build(chunk).ok()?.jit_stack_capacity();
+    let cfg = crate::jit_ir::Cfg::build(chunk).ok()?;
+    let max_stack = cfg.jit_stack_capacity();
     if let Ok(pattern) = std::env::var("LUMEN_JIT_DUMP") {
         let names = chunk.jit_slot_names();
         if names.iter().any(|s| s.contains(&pattern)) {
@@ -1461,7 +1471,7 @@ fn prepare(
         })
         .then(|| PropProbes::for_layout(layout, ilayout))
         .flatten();
-    Some((max_stack, prop_probes))
+    Some((max_stack, prop_probes, LastUses::build(chunk, &cfg)))
 }
 
 struct Image {
@@ -1474,6 +1484,7 @@ struct Image {
 
 fn emit_code(
     chunk: &Source<'_>,
+    last_uses: &LastUses,
     layout: &crate::value::JitLayout,
     ilayout: &crate::interpreter::InterpLayout,
     prop_probes: Option<ProbeAddresses>,
@@ -1735,8 +1746,8 @@ fn emit_code(
                 let slow = a.label();
                 let copy = a.label();
                 let done = a.label();
-                a.bytes(&[0x49, 0x8b, 0x4c, 0x24, 0x30]); // rcx=ctx.this_raw
-                a.bytes(&[0x48, 0x8b, 0x01, 0x48, 0x8b, 0x51, 8]);
+                a.bytes(&[0x49, 0x8b, 0x44, 0x24, THIS]); // rax=tag and inline payload
+                a.bytes(&[0x49, 0x8b, 0x54, 0x24, THIS + 8]); // rdx=payload
                 a.bytes(&[0x3c, 5]);
                 a.jcc(0x84, slow);
                 a.jcc(0x82, copy);
@@ -1794,12 +1805,18 @@ fn emit_code(
                 a.load_pair_r15(off);
                 a.bytes(&[0x3c, 1]); // cmp al, Empty
                 a.jcc(0x84, slow);
-                a.bytes(&[0x3c, 5]); // BigInt needs the helper
-                if rc_ok {
+                if last_uses.contains(pc) {
+                    // Move the complete Value, including BigInt, only after the TDZ check.
+                    // No helper or safepoint can observe the transfer in progress.
+                    a.mem(&[0x41, 0xc6], 0x87, off);
+                    a.bytes(&[0]); // Undefined
+                } else if rc_ok {
+                    a.bytes(&[0x3c, 5]);
                     a.jcc(0x82, copy);
                     a.jcc(0x84, slow);
                     a.inc_strong_rdx(rc_strong);
                 } else {
+                    a.bytes(&[0x3c, 5]);
                     a.jcc(0x83, slow);
                 }
                 a.bind(copy);

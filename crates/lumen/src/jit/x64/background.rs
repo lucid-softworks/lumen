@@ -161,6 +161,7 @@ impl Source<'_> {
 }
 
 struct Job {
+    last_uses: super::LastUses,
     source: Snapshot,
     layout: JitLayout,
     ilayout: InterpLayout,
@@ -179,6 +180,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
                     for job in rx {
                         let image = emit_code(
                             &Source::Owned(job.source),
+                            &job.last_uses,
                             &job.layout,
                             &job.ilayout,
                             job.entries,
@@ -222,7 +224,7 @@ pub(crate) fn poll_or_start(
     let Some(queue) = worker() else {
         return Some(super::compile(chunk, layout, ilayout));
     };
-    let Some((max_stack, probes)) = super::prepare(chunk, layout, ilayout) else {
+    let Some((max_stack, probes, last_uses)) = super::prepare(chunk, layout, ilayout) else {
         return Some(None);
     };
     let ops = chunk.jit_ops();
@@ -247,15 +249,17 @@ pub(crate) fn poll_or_start(
     let (tx, rx) = mpsc::channel();
     let entries = probes.as_deref().map(PropProbes::addresses);
     let job = Job {
+        last_uses,
         source,
         layout: *layout,
         ilayout: *ilayout,
         entries,
         reply: tx,
     };
-    if queue.try_send(job).is_err() {
+    if let Err(err) = queue.try_send(job) {
+        let (mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) = err;
         return Some(install(
-            emit_code(&live, layout, ilayout, entries),
+            emit_code(&live, &job.last_uses, layout, ilayout, entries),
             max_stack,
             probes,
         ));
