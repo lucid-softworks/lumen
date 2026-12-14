@@ -8103,6 +8103,38 @@ unsafe fn jit_new_inner(
     Ok(())
 }
 
+impl IcState {
+    /// The caller has proved an ordinary receiver with this entry's
+    /// pre-transition shape. Recheck the live prototype and descriptors
+    /// before moving the value. A miss leaves both operands untouched.
+    #[inline]
+    pub(crate) fn try_create(
+        self,
+        receiver: &mut crate::value::Object,
+        name: &Rc<str>,
+        value: &mut Value,
+    ) -> bool {
+        if self.depth != IC_CREATE || !receiver.extensible {
+            return false;
+        }
+        let epoch = crate::value::proto_epoch();
+        let proto = receiver
+            .proto
+            .as_ref()
+            .map_or(0, |p| Rc::as_ptr(p) as usize);
+        let cached = ((u64::from(self.mid2_shape) << 32) | u64::from(self.slot)) as usize;
+        if self.mid_shape != epoch || epoch == u32::MAX || proto != cached {
+            return false;
+        }
+        receiver.props.append_new(
+            name.clone(),
+            crate::value::Property::plain(std::mem::take(value)),
+            self.holder_shape,
+        );
+        true
+    }
+}
+
 /// Dedicated property-store entry (same contract as [`jit_exec`]): straight into
 /// [`crate::interpreter::Interp::set_prop_ic`] for the four store shapes, skipping the
 /// generic op decode — creation-heavy code (`node.value = x` on a shape that lacks the key)
@@ -8116,6 +8148,31 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     jit_opstat(ctx, pc);
     let i = &mut *ctx.interp;
     let chunk = &*ctx.chunk;
+    // A cached creation cannot call JS or depend on strictness. Borrow
+    // the receiver directly, before setting up a possibly reentrant write.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) = chunk.ops[pc as usize] {
+        let st = chunk.caches[c as usize].get();
+        if st.depth == IC_CREATE && !ctx.slots_packed {
+            let receiver = match chunk.ops[pc as usize] {
+                Op::SetPropLocalDrop(slot, ..) => &*ctx.slots.add(slot as usize),
+                _ => &*ctx.this_raw,
+            };
+            if let Value::Obj(o) = receiver {
+                let mut b = o.borrow_mut();
+                if b.ic_plain.get()
+                    && matches!(b.exotic, crate::value::Exotic::None)
+                    && b.props.shape() == st.recv_shape
+                    && st.try_create(&mut b, &chunk.names[n as usize], &mut *sp.sub(1))
+                {
+                    return crate::jit::SpFlag {
+                        sp: sp.sub(1),
+                        flag: 0,
+                    };
+                }
+            }
+        }
+    }
     let saved_strict = write_strictness::enter(i, chunk, pc);
     let r: Result<(), Abrupt> = (|| match chunk.ops[pc as usize] {
         Op::SetProp(n, c) => {

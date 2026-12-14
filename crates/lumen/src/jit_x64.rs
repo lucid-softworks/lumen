@@ -791,7 +791,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
     Some(result)
 }
 
-const FIELD_PROBES: usize = 7;
+const STORE_PROBES: usize = 7;
+const FIELD_PROBES: usize = STORE_PROBES + 3;
 type ProbeAddresses = [usize; FIELD_PROBES + call_sites::COUNT];
 
 // Each compiled chunk pins the executable probe allocation it calls. The thread-local
@@ -848,6 +849,10 @@ impl PropProbes {
             let mut entries = [0; FIELD_PROBES + call_sites::COUNT];
             for (key, entry) in entries[..FIELD_PROBES].iter_mut().enumerate() {
                 *entry = a.code.len();
+                if key >= STORE_PROBES {
+                    fast_paths::emit_store(&mut a, layout, key - STORE_PROBES);
+                    continue;
+                }
                 if key >= 4 {
                     let probe = match key {
                         4 => names::Probe::Load,
@@ -1384,6 +1389,10 @@ fn prepare(
                 Op::Call(..)
                     | Op::CallWithThis(..)
                     | Op::GetMethod(..)
+                    | Op::SetPropThisDrop(..)
+                    | Op::SetPropLocalDrop(..)
+                    | Op::SetPropDrop(..)
+                    | Op::AppendProp(..)
                     | Op::GetProp(..)
                     | Op::GetPropThis(..)
                     | Op::GetPropLocal(..)
@@ -2298,7 +2307,14 @@ fn emit_code(
                 } else {
                     H_SET_PROP
                 };
-                if fast_paths::store(&mut a, layout, recv, chunk.site(pc).cache, slow) {
+                if fast_paths::store(
+                    &mut a,
+                    layout,
+                    recv,
+                    chunk.site(pc).cache,
+                    prop_probes,
+                    slow,
+                ) {
                     cold.push((slow, done, helper, pc as u32));
                 } else {
                     a.bind(slow);

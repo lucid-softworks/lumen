@@ -3107,20 +3107,8 @@ impl Interp {
             if st.recv_shape != b.props.shape() {
                 continue;
             }
-            // Check creation in the same pass, before the shared stub lookup.
-            // The epoch and pinned prototype revalidate the inherited descriptors.
-            if st.depth == crate::bytecode::IC_CREATE && b.extensible {
-                let epoch = crate::value::proto_epoch();
-                let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
-                let cached = (((st.mid2_shape as u64) << 32) | st.slot as u64) as usize;
-                if st.mid_shape == epoch && epoch != u32::MAX && proto == cached {
-                    b.props.append_new(
-                        name.clone(),
-                        Property::plain(std::mem::take(v)),
-                        st.holder_shape,
-                    );
-                    return true;
-                }
+            if st.try_create(&mut b, name, v) {
+                return true;
             }
             if st.depth == 0 {
                 if let Some((_, p)) = b.props.entry_at(st.slot as usize) {

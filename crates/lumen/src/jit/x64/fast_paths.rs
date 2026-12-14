@@ -46,22 +46,40 @@ pub(super) fn store(
     layout: &JitLayout,
     recv: PropRecv,
     cache: usize,
+    probes: Option<super::ProbeAddresses>,
     slow: usize,
 ) -> bool {
-    use bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS};
-    let Some([body, exotic, plain, shape, _, entries, len, size, flags, value, strong]) =
-        prop_probe_offsets(layout)
-    else {
-        return false;
-    };
+    let Some(probes) = probes else { return false };
     if cache == 0
         || layout.entry_accessor != layout.entry_writable
         || layout.entry_accessor != layout.entry_value + 8
     {
         return false;
     }
-    let append = matches!(recv, PropRecv::StackAppend);
-    let stack = matches!(recv, PropRecv::StackStore | PropRecv::StackAppend);
+    let kind = match recv {
+        PropRecv::StackStore => 1,
+        PropRecv::StackAppend => 2,
+        _ => 0,
+    };
+    emit_prop_receiver(a, recv, slow);
+    a.bytes(&[0x49, 0xb8]); // r8 = live property cache
+    a.bytes(&(cache as u64).to_le_bytes());
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(probes[super::STORE_PROBES + kind] as u64).to_le_bytes());
+    a.bytes(&[0xff, 0xd0]); // call rax
+    a.jcc(0x82, slow);
+    true
+}
+
+// Shared leaf ABI: r10 holds the receiver and r8 points to the live IC.
+// A miss returns carry with every owner and operand still in place.
+pub(super) fn emit_store(a: &mut Asm, layout: &JitLayout, kind: usize) {
+    use bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS};
+    let [body, exotic, plain, shape, _, entries, len, size, flags, value, strong] =
+        prop_probe_offsets(layout).expect("validated store layout");
+    let slow = a.label();
+    let append = kind == 2;
+    let stack = kind != 0;
     if append {
         // Only Number + Number is side-effect free. Keep the original
         // operands for string concatenation, coercions and failed stores.
@@ -70,7 +88,6 @@ pub(super) fn store(
         a.cmp_byte_r13(-16, 4);
         a.jcc(0x85, slow);
     }
-    emit_prop_receiver(a, recv, slow);
     if stack {
         // The receiver will be released after the field is replaced.
         a.bytes(&[0x49, 0x83, 0xba]);
@@ -81,21 +98,20 @@ pub(super) fn store(
     a.mem(&[0x4d, 0x8d], 0x9a, body);
     a.ordinary(3, plain, exotic, layout.exotic_none_tag, slow);
     a.mem(&[0x41, 0x8b], 0x83, shape);
-    a.bytes(&[0x49, 0xb8]);
-    a.bytes(&(cache as u64).to_le_bytes());
     a.bytes(&[0xb9]);
     a.bytes(&(PROP_IC_WAYS as u32).to_le_bytes());
     let probe = a.label();
     let next = a.label();
     let hit = a.label();
     a.bind(probe);
-    a.bytes(&[0x41, 0x80, 0xb8]);
-    a.bytes(&IC_OFF_DEPTH.to_le_bytes());
-    a.bytes(&[0]);
+    a.mem(&[0x41, 0x39], 0x80, IC_OFF_RECV_SHAPE as i32);
     a.jcc(0x85, next);
-    a.bytes(&[0x41, 0x39, 0x80]);
-    a.bytes(&IC_OFF_RECV_SHAPE.to_le_bytes());
+    // A matching creation entry needs the checked append in jit_set_prop.
+    // No other way can describe an own slot for that same pre-store shape.
+    a.mem(&[0x41, 0x80], 0xb8, IC_OFF_DEPTH as i32);
+    a.bytes(&[0]);
     a.jcc(0x84, hit);
+    a.jmp(slow);
     a.bind(next);
     a.bytes(&[0x49, 0x81, 0xc0]);
     a.bytes(&(std::mem::size_of::<bytecode::IcState>() as i32).to_le_bytes());
@@ -142,11 +158,13 @@ pub(super) fn store(
     } else {
         a.add_sp(-16);
     }
-    true
+    a.bytes(&[0xf8, 0xc3]); // clc; ret
+    a.bind(slow);
+    a.bytes(&[0xf9, 0xc3]); // stc; ret
 }
 
 fn pack_top(a: &mut Asm, slow: usize) {
-    use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
+    use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED};
     // rax is the destination entry, r8 holds the incoming packed word.
     let packed = a.label();
     let non_number = a.label();
@@ -159,6 +177,8 @@ fn pack_top(a: &mut Asm, slow: usize) {
     a.bind(non_number);
     for (tag, bits) in [
         (8, PACK_OBJ),
+        (6, PACK_STR),
+        (7, PACK_SYM),
         (2, PACK_NULL),
         (0, PACK_UNDEFINED),
         (3, PACK_BOOL),
@@ -166,7 +186,7 @@ fn pack_top(a: &mut Asm, slow: usize) {
         let next = a.label();
         a.cmp_byte_r13(-16, tag);
         a.jcc(0x85, next);
-        if tag == 8 {
+        if matches!(tag, 6..=8) {
             a.bytes(&[0x4c, 0x89, 0xc2, 0x48, 0xc1, 0xea, 48]);
             a.jcc(0x85, slow); // pointer must fit the packed payload
             a.bytes(&[0x48, 0xba]);
@@ -208,23 +228,29 @@ fn destination(
     true
 }
 
-// For a borrowed field, r9 is the incoming object to retain (or
+// For a borrowed field, r9 is the incoming owner to retain (or
 // zero for a scalar). No final releases or helper calls are allowed.
 fn replace(a: &mut Asm, value: i32, strong: i32, stack: bool, borrowed: bool, slow: usize) {
-    use crate::value::PACK_OBJ;
+    use crate::value::{PACK_BIGINT, PACK_OBJ, PACK_SYM};
     let store = a.label();
     a.bytes(&[0x48, 0x8b, 0x90]);
     a.bytes(&value.to_le_bytes());
     a.bytes(&[0x48, 0x89, 0xd1, 0x48, 0xc1, 0xe9, 48]); // old tag
     a.bytes(&[0x81, 0xf9]);
-    a.bytes(&0x7ffdu32.to_le_bytes());
+    a.bytes(&((PACK_BIGINT >> 48) as u32).to_le_bytes());
     a.jcc(0x82, store); // positive doubles and non-owning scalars
+    a.jcc(0x84, slow); // BigInt
+    let release = a.label();
     a.bytes(&[0x81, 0xf9]);
-    a.bytes(&0x7fffu32.to_le_bytes());
-    a.jcc(0x86, slow); // BigInt, string, symbol
+    a.bytes(&((PACK_SYM >> 48) as u32).to_le_bytes());
+    a.jcc(0x86, release); // string or symbol
     a.bytes(&[0x81, 0xf9]);
     a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x85, store); // negative double
+
+    // LStr and the Rc boxes for symbols and objects all start with
+    // the strong count. Final drops still need the type-specific helper.
+    a.bind(release);
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]);
     if stack {
         // The old value could own the receiver too. Leave self-references
@@ -265,12 +291,15 @@ pub(super) fn copy_field(
     a.bytes(&[0x81, 0xfa]);
     a.bytes(&((PACK_BIGINT >> 48) as u32).to_le_bytes());
     a.jcc(0x82, scalar);
+    a.jcc(0x84, miss); // BigInt
+    let owned = a.label();
     a.bytes(&[0x81, 0xfa]);
     a.bytes(&((PACK_SYM >> 48) as u32).to_le_bytes());
-    a.jcc(0x86, miss);
+    a.jcc(0x86, owned); // string or symbol
     a.bytes(&[0x81, 0xfa]);
     a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x85, scalar);
+    a.bind(owned);
     a.bytes(&[0x4d, 0x89, 0xc1, 0x49, 0xc1, 0xe1, 16, 0x49, 0xc1, 0xe9, 16]);
     a.bind(scalar);
     if !destination(a, layout, recv, st, miss) {

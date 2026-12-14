@@ -231,7 +231,27 @@ impl Planner<'_> {
                     .jit
                     .get()
                     .and_then(Option::as_ref)
-                    .is_some_and(|code| code.machine_code_len() > 2048)
+                    .is_some_and(|code| {
+                        // A shared write stub occupies only a call in the
+                        // caller image but still executes the full guarded
+                        // store. Count that work when deciding what to inline.
+                        // Approximate size of the former inline x64 sequence.
+                        const STORE_BYTES: usize = 320;
+                        let stores = callee_chunk
+                            .ops
+                            .iter()
+                            .filter(|op| {
+                                matches!(
+                                    op,
+                                    Op::SetPropThisDrop(..)
+                                        | Op::SetPropLocalDrop(..)
+                                        | Op::SetPropDrop(..)
+                                        | Op::AppendProp(..)
+                                )
+                            })
+                            .count();
+                        code.machine_code_len() + stores * STORE_BYTES > 2048
+                    })
                 && std::env::var_os("LUMEN_INLINE_MAX_OPS").is_none()
             {
                 skip!(log, idx, "native code size");
