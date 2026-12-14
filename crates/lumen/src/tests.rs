@@ -7612,6 +7612,21 @@ fn string_lastindexof() {
     assert_eq!(run("'abab'.lastIndexOf('ab')"), "2");
 }
 #[test]
+fn lastindexof_bounds_match_starts_in_utf16_units() {
+    assert_eq!(run("'aaaa'.lastIndexOf('aa', 1.9)"), "1");
+    assert_eq!(run("'ababa'.lastIndexOf('aba', NaN)"), "2");
+    assert_eq!(run("'abc'.lastIndexOf('', -Infinity)"), "0");
+    assert_eq!(run("'abc'.lastIndexOf('é', Infinity)"), "-1");
+    assert_eq!(run("'😀😀'.lastIndexOf('😀', 1)"), "0");
+    assert_eq!(run(r"'😀😀'.lastIndexOf('\ude00', 2)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('', 1)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('😀😀')"), "-1");
+    assert_eq!(
+        run("var log=''; 'abc'.lastIndexOf({toString(){log+='s';return 'b'}}, {valueOf(){log+='p';return 1}}) + log"),
+        "1sp"
+    );
+}
+#[test]
 fn arraylike_huge_length() {
     assert_eq!(
         run("Array.prototype.indexOf.call({0:0,length:Infinity},0)"),
