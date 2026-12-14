@@ -36,7 +36,9 @@ const STRING: u32 = 0x30000000;
 const FUNCTION: u32 = 0x40000000;
 const ZERO: u32 = 0x80000000;
 const CLOSURE: u32 = 0x50000000;
-const ARGUMENTS: u32 = 0x60000000;
+// Read-only argument packs share the array layout. The distinguishing
+// bit lies outside the arena offset and below every other tag.
+const ARGUMENTS: u32 = ARRAY | CAP;
 const PUSH: u32 = 0x62000000;
 const HOLE: u32 = 0x63000000;
 const FAIL: u32 = u32::MAX;
@@ -188,7 +190,8 @@ impl Graph {
         Some(k)
     }
     fn capture(&self, mut k: usize, name: &str) -> Option<(usize, usize)> {
-        for depth in 0..=96 {
+        let mut depth = 0;
+        for _ in 0..=96 {
             let c = self.functions[k].as_ref()?;
             for (slot, cap) in c.cap_inits.iter().enumerate() {
                 let key = match cap {
@@ -199,6 +202,8 @@ impl Graph {
                     return Some((depth, slot));
                 }
             }
+            // Functions without captured slots forward the parent directly.
+            depth += usize::from(!c.cap_inits.is_empty());
             k = self.parent[k]?;
         }
         None

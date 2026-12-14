@@ -228,9 +228,73 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
             let source = |pos: usize| (0..pc).rev().find(|&p| d[p] == Some(pos));
             let seq = &c.ops[pc..];
             let clear = |n: usize| !target[pc + 1..pc + n].iter().any(|x| *x);
+            // Keep an intermediate in eax while its sole consumer is
+            // in this block. A join always sees the canonical frame.
+            let finish = |a: &mut Asm, mut next: usize| {
+                while next < c.ops.len() && !target[next] {
+                    match c.ops[next] {
+                        Op::GetProp(n, _) => {
+                            let name = &c.names[n as usize];
+                            if g.whole && &**name == "length" {
+                                break;
+                            }
+                            let Some(field) = g
+                                .fields
+                                .as_ref()
+                                .and_then(|keys| keys.iter().position(|key| key == name))
+                            else {
+                                break;
+                            };
+                            record(a, fail);
+                            a.bytes(&[0x8b, 0x44, 0xc7, (4 * field) as u8]);
+                        }
+                        Op::StoreLocal(s) if (s as usize) < c.n_slots => {
+                            save(a, s as usize);
+                            return next + 1;
+                        }
+                        Op::Pop => return next + 1,
+                        Op::Return => {
+                            ret(a);
+                            return next + 1;
+                        }
+                        Op::JumpIfFalse(t) if t as usize > next => {
+                            truth(a, pcs[next + 1], pcs[t as usize]);
+                            return next + 1;
+                        }
+                        _ => break,
+                    }
+                    next += 1;
+                }
+                save(a, dst);
+                next
+            };
             // Fuse only a single-entry sequence. Preserve the fuel check on
             // every backwards edge, including a conditional loop latch.
             match seq {
+                [Op::Const(n), Op::GetElemLocal(s), ..]
+                    if g.whole && clear(2) && (*s as usize) < c.n_slots =>
+                {
+                    if let Value::Num(v) = c.consts[*n as usize] {
+                        // Both the unsigned index and byte displacement
+                        // must fit positive signed-byte immediates.
+                        if v <= 14.0 && (v as u8 as f64).to_bits() == v.to_bits() {
+                            load(&mut a, *s as usize);
+                            storage::fixed_read(&mut a, v as u8, fail);
+                            skip = finish(&mut a, pc + 2);
+                            continue;
+                        }
+                    }
+                }
+                [Op::LoadLocal(i), Op::GetElemLocal(s), ..]
+                    if g.whole
+                        && clear(2)
+                        && (*s as usize) < c.n_slots
+                        && (*i as usize) < c.n_slots =>
+                {
+                    storage::element(&mut a, *s as usize, *i as usize, None, fail);
+                    skip = finish(&mut a, pc + 2);
+                    continue;
+                }
                 [Op::Const(n), op @ (Op::Add | Op::Sub | Op::Ge | Op::Lt), rest @ ..]
                     if clear(2) && top > c.n_slots =>
                 {
@@ -444,16 +508,16 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     let store = matches!(op, Op::StoreCap(_));
                     storage::binding(&mut a, depth, slot, store.then_some(dst));
                     if !store {
-                        save(&mut a, dst)
+                        skip = finish(&mut a, pc + 1)
                     }
                 }
                 Op::MakeClosure(n, _) if g.whole => {
                     storage::closure(&mut a, g.nested[&(k, n)], fail);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::MakeArray(n) if g.whole => {
                     storage::literal(&mut a, dst, n as usize, ARRAY, fail);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::New(argc @ 0..=1, _) if g.whole => {
                     let Some(id) = g.array else {
@@ -466,7 +530,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         a.jcc(0x85, fail);
                     }
                     storage::new_array(&mut a, (argc == 1).then_some(dst + 1), fail);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::GetMethod(n, _) if g.whole && &*c.names[n as usize] == "push" => {
                     put(&mut a, dst + 1, PUSH)
@@ -491,7 +555,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     let store = !matches!(op, Op::GetElem | Op::GetElemLocal(_));
                     storage::element(&mut a, base, pos, store.then_some(pos + 1), fail);
                     if !matches!(op, Op::SetElemLocalDrop(_) | Op::SetElemDrop) {
-                        save(&mut a, dst)
+                        skip = finish(&mut a, pc + 1)
                     }
                 }
                 Op::SetPropLocalDrop(_, n, _) | Op::SetPropDrop(n, _) if g.whole => {
@@ -561,7 +625,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         storage::array_base(&mut a, true, fail);
                         a.bytes(&[0x8b, 0x04, 0xc7, 0x0d]);
                         a.bytes(&ZERO.to_le_bytes());
-                        save(&mut a, dst);
+                        skip = finish(&mut a, pc + 1);
                         continue;
                     }
                     let Some(field) = g
@@ -575,17 +639,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     };
                     record(&mut a, fail);
                     a.bytes(&[0x8b, 0x44, 0xc7, (4 * field) as u8]);
-                    match seq {
-                        [_, Op::StoreLocal(s), ..] if clear(2) && (*s as usize) < c.n_slots => {
-                            save(&mut a, *s as usize);
-                            skip = pc + 2
-                        }
-                        [_, Op::Return, ..] if clear(2) => {
-                            ret(&mut a);
-                            skip = pc + 2
-                        }
-                        _ => save(&mut a, dst),
-                    }
+                    skip = finish(&mut a, pc + 1);
                 }
                 Op::GetElemLocal(s) if (s as usize) < c.n_slots => {
                     load(&mut a, dst);
@@ -599,7 +653,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     a.bytes(&ARRAY.to_le_bytes());
                     record(&mut a, fail);
                     a.bytes(&[0x48, 0x8d, 0x04, 0xc7, 0x8b, 0x04, 0x88]);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::New(2, _) => {
                     if direct[pc] != g.constructor {
@@ -608,7 +662,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         a.jcc(0x85, fail);
                     }
                     allocate(&mut a, dst + 1, fail);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::InstanceOf(_) => {
                     let Some(Op::LoadName(n, _)) = pc.checked_sub(1).and_then(|p| c.ops.get(p))
@@ -633,7 +687,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     a.bytes(&[0xff, 0xc8]);
                     cmp(&mut a, CAP - 1);
                     boolean(&mut a, 0x92);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::UpdateLocal(s, kind @ (UpdKind::IncDiscard | UpdKind::DecDiscard))
                     if (s as usize) < c.n_slots =>
@@ -654,7 +708,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     a.bytes(&[0xf7, 0xd8]);
                     a.jcc(0x84, fail);
                     bounded(&mut a, fail);
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::Add | Op::Sub | Op::Ge | Op::Lt => {
                     load(&mut a, dst);
@@ -676,7 +730,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                             boolean(&mut a, if matches!(op, Op::Ge) { 0x9d } else { 0x9c })
                         }
                     }
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::StrictEq | Op::StrictNotEq => {
                     load(&mut a, dst);
@@ -703,11 +757,11 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                             0x95
                         },
                     );
-                    save(&mut a, dst)
+                    skip = finish(&mut a, pc + 1)
                 }
                 Op::Call(n, _) if g.whole => {
                     storage::invoke(&mut a, g, &labels, k, dst, n as usize, fail);
-                    save(&mut a, dst);
+                    skip = finish(&mut a, pc + 1);
                 }
                 Op::CallWithThis(n, _) => {
                     if n == 1
@@ -715,7 +769,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         && matches!(source(dst + 1).map(|p| c.ops[p]), Some(Op::GetMethod(..)))
                     {
                         storage::push(&mut a, dst, fail);
-                        save(&mut a, dst);
+                        skip = finish(&mut a, pc + 1);
                         continue;
                     }
                     let Some(Op::LoadNameForCall(name, _)) = source(dst).map(|p| &c.ops[p]) else {
@@ -724,7 +778,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                     };
                     if g.whole && g.capture(k, &c.names[*name as usize]).is_some() {
                         storage::invoke(&mut a, g, &labels, k, dst + 1, n as usize, fail);
-                        save(&mut a, dst);
+                        skip = finish(&mut a, pc + 1);
                         continue;
                     }
                     let id = index(*name)?;
@@ -748,7 +802,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                                 a.jcc(0x85, fail);
                             }
                             plan.emit(&mut a, dst + 2, fail);
-                            save(&mut a, dst);
+                            skip = finish(&mut a, pc + 1);
                             continue;
                         }
                         storage::literal(&mut a, dst + 2, n as usize, ARGUMENTS, fail);
@@ -768,17 +822,7 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
                         }
                         call(&mut a, labels[id], dst + 2);
                     }
-                    match seq {
-                        [_, Op::StoreLocal(s), ..] if clear(2) && (*s as usize) < c.n_slots => {
-                            save(&mut a, *s as usize);
-                            skip = pc + 2
-                        }
-                        [_, Op::Return, ..] if clear(2) => {
-                            ret(&mut a);
-                            skip = pc + 2
-                        }
-                        _ => save(&mut a, dst),
-                    }
+                    skip = finish(&mut a, pc + 1);
                 }
                 Op::Jump(t) => {
                     if t as usize <= pc {
