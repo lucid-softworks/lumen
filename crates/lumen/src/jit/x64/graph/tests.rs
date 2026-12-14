@@ -605,3 +605,278 @@ fn large_ring_swaps_preserve_live_inputs_and_rollback() {
     assert!(matches!(code.run(&e.interp, &args), Some(Value::Num(6.))));
     assert_eq!(eval(&mut e, "jobs.cursor.next.x"), "6");
 }
+
+#[test]
+fn arithmetic_visits_recheck_topology_tags_and_live_operands() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var policy={forward:1}, calls=0;
+        function Cell(x){this.x=x}
+        function Link(a,b,d){this.a=a;this.b=b;this.dir=d}
+        Link.prototype.apply=function(){
+            if(this.dir===policy.forward){this.b.x=this.a.x+this.b.x}
+            else{this.a.x=this.b.x/this.a.x}
+        };
+        function Sum(a,b){this.a=a;this.b=b}
+        Sum.prototype.apply=function(){this.a.x=this.a.x+this.b.x};
+        function Sheet(){this.rows=new Array()}
+        Sheet.prototype.run=function(){
+            for(var i=0;i<this.rows.length;i++){var row=this.rows[i];row.apply()}
+        };
+        function compute(n,mode){
+            var sheet=new Sheet(),a=new Cell(1),b=new Cell(2),c=new Cell(3);
+            var first=new Link(a,b,1),second=new Sum(c,b);
+            sheet.rows.push(first);sheet.rows.push(second);
+            for(var j=0;j<n;j++){
+                sheet.run();
+                if(j==1){
+                    if(mode==1)first.b=c;
+                    if(mode==2)sheet.rows[0]=second;
+                    if(mode==3)first.dir=0;
+                    if(mode==4)sheet.rows.push(new Sum(a,c));
+                    if(mode==5)first.a=null;
+                }
+            }
+            return a.x+b.x+c.x
+        }
+        for(var warm=0;warm<150;warm++)compute(5,0)
+    "#,
+    );
+    let run = |e: &Engine, n, mode| code.run(&e.interp, &[Value::Num(n), Value::Num(mode)]);
+    for (mode, expected) in [
+        [6., 15., 21., 66.],
+        [6., 15., 20., 45.],
+        [6., 15., 23., 63.],
+        [6., 15., 22., 39.],
+        [6., 15., 36., 10716.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (n, want) in [0., 2., 3., 8.].into_iter().zip(expected) {
+            assert!(matches!(run(&e,n,mode as f64),Some(Value::Num(v)) if v==want));
+        }
+    }
+    assert!(run(&e, 4., 5.).is_none());
+    assert_eq!(
+        eval(&mut e, "try{compute(4,5)}catch(e){e.name}"),
+        "TypeError"
+    );
+    eval(&mut e, "Sum.prototype.apply=function(){calls++;this.a.x=9}");
+    assert!(run(&e, 5., 0.).is_none());
+    assert_eq!(eval(&mut e, "compute(5,0);calls"), "5");
+}
+
+#[test]
+fn arithmetic_replay_deopts_before_publishing() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var result,old;
+        function Node(x){this.x=x}
+        function Divide(a,b,c){this.a=a;this.b=b;this.c=c}
+        Divide.prototype.step=function(){this.c.x=this.a.x/this.b.x};
+        function Batch(){this.tasks=new Array()}
+        Batch.prototype.run=function(){
+            for(var i=0;i<this.tasks.length;i++){var task=this.tasks[i];task.step()}
+        };
+        function compute(k){
+            result=new Node(0);
+            var a=new Node(24),b=new Node(2),batch=new Batch();
+            batch.tasks.push(new Divide(a,b,result));
+            for(var i=0;i<2;i++){batch.run();b.x=k}
+            return result.x
+        }
+        for(var warm=0;warm<150;warm++)compute(4);
+        old=result
+    "#,
+    );
+    for k in [0., 5., -2.] {
+        assert!(code.run(&e.interp, &[Value::Num(k)]).is_none());
+        assert_eq!(eval(&mut e, "old===result && result.x"), "6");
+    }
+    assert!(matches!(
+        code.run(&e.interp, &[Value::Num(6.)]),
+        Some(Value::Num(4.))
+    ));
+    assert_eq!(eval(&mut e, "old!==result && result.x"), "4");
+}
+
+#[test]
+fn copy_stream_rechecks_links_and_preserves_intermediate_stores() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var config={positive:1};
+        function Pin(x){this.x=x}
+        function Relay(a,b){this.a=a;this.b=b;this.dir=1}
+        Relay.prototype.source=function(){return this.dir==config.positive?this.a:this.b};
+        Relay.prototype.target=function(){return this.dir==config.positive?this.b:this.a};
+        Relay.prototype.send=function(){this.target().x=this.source().x};
+        function Network(){this.relays=new Array()}
+        Network.prototype.fire=function(){
+            for(var i=0;i<this.relays.length;i++){var r=this.relays[i];r.send()}
+        };
+        function compute(n,cut){
+            var net=new Network(),root=new Pin(0),prev=root,other=new Pin(23);
+            for(var i=0;i<n;i++){
+                var node=new Pin(i);
+                net.relays.push(new Relay(prev,node));
+                prev=node
+            }
+            net.relays.push(new Relay(prev,root));
+            for(var j=0;j<5;j++){
+                root.x=j+1;
+                net.fire();
+                if(j==1)net.relays[cut].a=other
+            }
+            return root.x+net.relays[0].b.x+prev.x
+        }
+        for(var warm=0;warm<150;warm++)compute(12,3)
+    "#,
+    );
+    for n in [1., 7., 8., 9., 15., 80.] {
+        let call = |cut| code.run(&e.interp, &[Value::Num(n), Value::Num(cut)]);
+        assert!(matches!(call(0.), Some(Value::Num(69.))));
+        assert!(matches!(call(n), Some(Value::Num(33.))));
+    }
+}
+
+#[test]
+fn shared_predicate_branch_observes_both_predecessors() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var options={off:0};
+        function Switch(x){this.x=x}
+        Switch.prototype.active=function(){return this.x!=options.off};
+        function compute(n){
+            var first=new Switch(1),second=new Switch(0),total=0;
+            for(var i=0;i<n;i++){
+                var s=first;
+                if(i&1)s=second;
+                if(s!=second && s.active())total++;
+            }
+            return total
+        }
+        for(var warm=0;warm<150;warm++)compute(5)
+    "#,
+    );
+    assert!(matches!(
+        code.run(&e.interp, &[Value::Num(19.)]),
+        Some(Value::Num(10.))
+    ));
+    eval(&mut e, "options.off=1");
+    assert!(matches!(
+        code.run(&e.interp, &[Value::Num(19.)]),
+        Some(Value::Num(0.))
+    ));
+    eval(&mut e, "options.off={valueOf:function(){throw 42}}");
+    assert!(code.run(&e.interp, &[Value::Num(19.)]).is_none());
+    assert_eq!(eval(&mut e, "try{compute(19)}catch(e){e}"), "42");
+}
+
+#[test]
+fn indexed_loop_keeps_live_length_data_and_final_index() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        function Queue(){this.data=new Array()}
+        Queue.prototype.size=function(){return this.data.length};
+        Queue.prototype.at=function(k){return this.data[k]};
+        Queue.prototype.add=function(value){this.data.push(value)};
+        function compute(n){
+            var q=new Queue(),alias=q,total=0;
+            q.add(1);
+            for(var i=0;i<q.size();i++){
+                var v=q.at(i);
+                if(v<n)alias.add(v+1);
+                total=total+v
+            }
+            return total+i
+        }
+        for(var warm=0;warm<150;warm++)compute(9)
+    "#,
+    );
+    for n in [1, 2, 3, 7, 64, 127] {
+        let want = (n * (n + 1) / 2 + n) as f64;
+        assert!(
+            matches!(code.run(&e.interp,&[Value::Num(n as f64)]),Some(Value::Num(v)) if v==want)
+        );
+    }
+    eval(
+        &mut e,
+        "Queue.prototype.at=function(k){return this.data[k]+1}",
+    );
+    assert!(code.run(&e.interp, &[Value::Num(7.)]).is_none());
+    assert_eq!(eval(&mut e, "compute(7)"), "24");
+}
+
+#[test]
+fn indexed_loop_invalidates_across_calls_and_local_reassignment() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        function Jobs(){this.tasks=new Array()}
+        Jobs.prototype.count=function(){return this.tasks.length};
+        Jobs.prototype.read=function(i){return this.tasks[i]};
+        Jobs.prototype.replace=function(other){this.tasks=other.tasks};
+        function compute(mode){
+            var q=new Jobs(),other=new Jobs(),total=0;
+            q.tasks.push(1);q.tasks.push(2);
+            other.tasks.push(3);other.tasks.push(4);other.tasks.push(5);
+            for(var i=0;i<q.count();i++){
+                var task=q.read(i);
+                total=total+task;
+                if(mode==1)q.replace(other);
+                if(mode==2)q=other
+            }
+            return total
+        }
+        for(var warm=0;warm<150;warm++)compute(warm%3)
+    "#,
+    );
+    for (mode, want) in [(0., 3.), (1., 10.), (2., 10.)] {
+        assert!(matches!(code.run(&e.interp,&[Value::Num(mode)]),Some(Value::Num(v)) if v==want));
+    }
+}
+
+#[test]
+fn formula_scratch_is_bounded_and_reset_after_overflow() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        function Amount(n){this.n=n}
+        function Charge(sum,rate){this.sum=sum;this.rate=rate}
+        Charge.prototype.bill=function(){this.sum.n=this.sum.n+this.rate.n};
+        function Ledger(){this.lines=new Array()}
+        Ledger.prototype.billAll=function(){
+            for(var i=0;i<this.lines.length;i++){var row=this.lines[i];row.bill()}
+        };
+        function compute(n){
+            var sum=new Amount(0),rate=new Amount(1),book=new Ledger();
+            var charge=new Charge(sum,rate);
+            for(var i=0;i<n;i++)book.lines.push(charge);
+            book.billAll();
+            rate.n=2;
+            book.billAll();
+            return sum.n
+        }
+        for(var warm=0;warm<150;warm++)compute(8)
+    "#,
+    );
+    let run = |n| code.run(&e.interp, &[Value::Num(n)]);
+    // Two inputs, one destination and the program tag use 16 bytes.
+    assert!(matches!(run(2048.), Some(Value::Num(6144.))));
+    assert!(run(2049.).is_none());
+    assert!(matches!(run(0.), Some(Value::Num(0.))));
+    assert!(matches!(run(3.), Some(Value::Num(9.))));
+}

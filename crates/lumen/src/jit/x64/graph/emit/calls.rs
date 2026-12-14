@@ -224,6 +224,8 @@ impl Emitter<'_> {
         for s in argc..f.jit_frame().0 {
             self.literal(target + local(s as u16), UNDEF)
         }
+        // A nested call may clobber r10/r11 or replace the backing field.
+        self.induction = None;
         self.a.bytes(&[0x41, 0xff, 0xcc]);
         self.fail(0x84);
         self.a.mem(&[0x48, 0x8d], 0xbf, target);
