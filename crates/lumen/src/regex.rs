@@ -585,7 +585,7 @@ fn elem_of_cp(cp: u32) -> char {
 pub struct ReText {
     // Cache the first search and its immediate continuation per immutable subject. A weak
     // token prevents address reuse without retaining the compiled program.
-    // Only the span is cached. lastIndex, legacy statics and any observable
+    // Only immutable data is cached. lastIndex, legacy statics and any observable
     // method lookups remain the responsibility of the caller on each use.
     first_match: std::cell::RefCell<Option<FirstMatch>>,
     /// Wide elements — EMPTY for an ASCII subject, which matches over `ascii_src`'s bytes
@@ -598,9 +598,26 @@ pub struct ReText {
     /// The source string when it is pure ASCII (element index == byte index): matching runs
     /// over its bytes and `slice` copies straight out of it.
     ascii_src: Option<crate::lstr::LStr>,
+    wide_src: Option<Box<ShortUtf16>>,
+}
+
+// For short mixed text, retain byte boundaries alongside the matching units.
+// A boundary inside a surrogate pair deliberately points into the UTF-8
+// sequence, so str::get rejects it and we fall back to encoding the units.
+struct ShortUtf16 {
+    src: crate::lstr::LStr,
+    offsets: [u8; 65],
+}
+
+impl ShortUtf16 {
+    fn slice(&self, a: usize, b: usize) -> Option<&str> {
+        self.src
+            .get(self.offsets[a] as usize..self.offsets[b] as usize)
+    }
 }
 
 struct FirstMatch {
+    replacement: Option<(crate::lstr::LStr, crate::lstr::LStr)>,
     continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
     span: Option<(usize, usize)>,
@@ -616,6 +633,7 @@ impl ReText {
         if s.ascii_hint() {
             return ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -633,6 +651,7 @@ impl ReText {
         if s.is_ascii() {
             return ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -646,6 +665,7 @@ impl ReText {
                 // BMP-only: one unit per element.
                 return ReText {
                     first_match: Default::default(),
+                    wide_src: None,
                     n_elems: cps.len(),
                     elems: cps,
                     unit_of: None,
@@ -662,6 +682,7 @@ impl ReText {
             unit_of.push(u);
             ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 n_elems: cps.len(),
                 elems: cps,
                 unit_of: Some(unit_of),
@@ -669,9 +690,36 @@ impl ReText {
                 ascii_src: None,
             }
         } else {
+            // Smuggled surrogate pairs can require canonicalization, so
+            // leave strings containing their lead byte on the general path.
+            if s.len() <= 64 && !s.as_bytes().contains(&0xf4) {
+                let mut offsets = [0; 65];
+                let mut elems = Vec::with_capacity(s.len());
+                for (byte, c) in s.char_indices() {
+                    offsets[elems.len()] = byte as u8;
+                    if c.len_utf16() == 2 {
+                        offsets[elems.len() + 1] = byte as u8 + 1;
+                    }
+                    elems.extend(c.encode_utf16(&mut [0; 2]).iter().map(|&u| u as u32));
+                }
+                offsets[elems.len()] = s.len() as u8;
+                return ReText {
+                    first_match: Default::default(),
+                    n_elems: elems.len(),
+                    elems,
+                    unit_of: None,
+                    unicode,
+                    ascii_src: None,
+                    wide_src: Some(Box::new(ShortUtf16 {
+                        src: src.unwrap_or_else(|| s.into()),
+                        offsets,
+                    })),
+                };
+            }
             let units = crate::jstr::units(s);
             ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 n_elems: units.len(),
                 elems: units.iter().map(|&u| u as u32).collect(),
                 unit_of: None,
@@ -711,6 +759,9 @@ impl ReText {
         if let Some(src) = &self.ascii_src {
             return src[a..b].to_string();
         }
+        if let Some(piece) = self.wide_src.as_ref().and_then(|src| src.slice(a, b)) {
+            return piece.to_owned();
+        }
         let elems = &self.elems[a..b];
         // ASCII fast path: elements are the bytes.
         if elems.iter().all(|&e| e < 0x80) {
@@ -730,6 +781,8 @@ impl ReText {
     pub(crate) fn append_slice(&self, out: &mut String, a: usize, b: usize) {
         if let Some(src) = &self.ascii_src {
             out.push_str(&src[a..b]);
+        } else if let Some(piece) = self.wide_src.as_ref().and_then(|src| src.slice(a, b)) {
+            out.push_str(piece);
         } else if self.unicode {
             out.push_str(&self.slice(a, b));
         } else {
@@ -1027,6 +1080,30 @@ impl Regex {
         self.exec_text_shared(text, start)
     }
 
+    /// A complete global search from zero with exactly one match has a
+    /// stable literal substitution. Keep at most one short pair alongside
+    /// its span. The caller still runs both searches and updates statics.
+    pub(crate) fn single_substitution(
+        &self,
+        text: &ReText,
+        replacement: &crate::lstr::LStr,
+        output: Option<&crate::lstr::LStr>,
+    ) -> Option<crate::lstr::LStr> {
+        let mut entry = text.first_match.borrow_mut();
+        let hit = entry.as_mut()?;
+        if hit.program.as_ptr() != Rc::as_ptr(&self.identity) || hit.continuation != Some(None) {
+            return None;
+        }
+        if let Some(result) = output {
+            if result.len() <= 64 {
+                hit.replacement = Some((replacement.clone(), result.clone()));
+            }
+            return None;
+        }
+        let (key, result) = hit.replacement.as_ref()?;
+        (key == replacement).then(|| result.clone())
+    }
+
     /// Whole-match search for callers that do not need individual captures. Capture groups
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
     pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
@@ -1056,6 +1133,7 @@ impl Regex {
         }
         let span = search();
         text.first_match.replace(Some(FirstMatch {
+            replacement: None,
             continuation: None,
             program: Rc::downgrade(&self.identity),
             span,
@@ -3724,6 +3802,25 @@ mod internal_engine_diagnostics {
         for (s, expected) in [("KZz", true), ("KZZ", false)] {
             let text = super::ReText::new_rc(true, &s.into());
             assert_eq!(re.exec_text_shared(&text, 0).is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn regexp_mixed_subject_byte_boundaries_preserve_surrogate_halves() {
+        for len in [0, 54, 55, 56] {
+            let s = format!("{}é中🚀", "x".repeat(len));
+            let units = crate::jstr::units(&s);
+            let text = super::ReText::new_rc(false, &s.as_str().into());
+            assert_eq!(text.wide_src.is_some(), s.len() <= 64);
+            for a in 0..=units.len() {
+                for b in a..=units.len() {
+                    let expected = crate::jstr::from_units(&units[a..b]);
+                    assert_eq!(text.slice(a, b), expected);
+                    let mut buf = String::new();
+                    text.append_slice(&mut buf, a, b);
+                    assert_eq!(buf, expected);
+                }
+            }
         }
     }
 

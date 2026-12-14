@@ -12069,6 +12069,24 @@ fn regexp_literal_replace_observes_live_component_getters() {
 }
 
 #[test]
+fn regexp_repeated_literal_substitutions_observe_program_and_statics() {
+    assert_eq!(
+        run(r#"
+        let r = /(\d+)/g, s = "é12🚀", out = [];
+        for (let replacement of ["x", "x", "", "", "中", "中"]) {
+            r.lastIndex = 9;
+            /(z)/.exec("z");
+            out.push(s.replace(r, replacement), RegExp.$1, r.lastIndex);
+        }
+        r.compile("(\\d)", "g");
+        out.push(s.replace(r, "中"), RegExp.$1, s.replace(r, "中"));
+        out.join("|")
+        "#),
+        "éx🚀|12|0|éx🚀|12|0|é🚀|12|0|é🚀|12|0|é中🚀|12|0|é中🚀|12|0|é中中🚀|2|é中中🚀"
+    );
+}
+
+#[test]
 fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
     assert_eq!(
         run(r#"

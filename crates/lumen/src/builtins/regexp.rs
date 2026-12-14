@@ -703,7 +703,7 @@ pub(super) fn replace_literal(
     re: &Rc<crate::regex::Regex>,
     first_unit: usize,
     input: &crate::lstr::LStr,
-    replacement: &str,
+    replacement: &crate::lstr::LStr,
 ) -> Result<Value, Value> {
     let text = i.re_text(re.unicode, input);
     let size = text.unit_index(text.len());
@@ -719,6 +719,8 @@ pub(super) fn replace_literal(
             .expect("checked data property")
             .set_value(Value::Num(n as f64));
     };
+    let reuse = re.global && first_unit == 0 && input.len() <= 64 && replacement.len() <= 64;
+    let mut cached = None;
     let mut output = String::new();
     let mut next = 0;
     let mut matched = false;
@@ -748,7 +750,10 @@ pub(super) fn replace_literal(
         update_regexp_legacy_statics_lazy(i, re, (start, end), pos, &text, input);
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
-        if output.len() <= MAX_STR_LEN {
+        if reuse && !matched {
+            cached = re.single_substitution(&text, replacement, None);
+        }
+        if cached.is_none() && output.len() <= MAX_STR_LEN {
             if !matched {
                 output.reserve(input.len().min(256));
             }
@@ -768,13 +773,18 @@ pub(super) fn replace_literal(
     if !matched {
         return Ok(Value::Str(input.clone()));
     }
+    if let Some(result) = cached {
+        return Ok(Value::Str(result));
+    }
     if output.len() > MAX_STR_LEN {
         return Err(i.make_error("RangeError", "Invalid string length"));
     }
     text.append_slice(&mut output, next, text.len());
-    Ok(Value::from_string(
-        crate::jstr::canonicalize(&output).unwrap_or(output),
-    ))
+    let result = crate::lstr::LStr::from(crate::jstr::canonicalize(&output).unwrap_or(output));
+    if reuse {
+        re.single_substitution(&text, replacement, Some(&result));
+    }
+    Ok(Value::Str(result))
 }
 
 pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
