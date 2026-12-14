@@ -240,8 +240,12 @@ impl Planner<'_> {
             // bytes than simple bytecodes. Outside loops, prefer reusing a
             // sizeable compiled body over copying it into each caller. Preserve
             // simple arithmetic, small wrappers, loop fusion and explicit overrides.
+            // Pipeline stages often run before their wrapper gets hot. Keep
+            // them and their helpers eligible under the shared pipeline budget
+            // even when their standalone machine code is already available.
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
                 && !in_loop
+                && !self.pipeline
                 && callee_chunk.ops.len() > 12
                 && (!callee_chunk.caches.is_empty() || !callee_chunk.call_caches.is_empty())
                 && callee_chunk

@@ -7,7 +7,8 @@ import { join } from "node:path";
 
 const [before, after, library] = process.argv.slice(2);
 if (!before || !after) throw Error("Supply baseline and candidate Lumen binaries");
-const source = readFileSync(new URL("bench-js-pipelines.js", import.meta.url), "utf8");
+const source = ["bench-js-pipelines.js", "bench-js-stages.js"]
+  .map(file => readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
 const dir = mkdtempSync(join(tmpdir(), "lumen-pipelines-"));
 const path = join(dir, "run.js");
 

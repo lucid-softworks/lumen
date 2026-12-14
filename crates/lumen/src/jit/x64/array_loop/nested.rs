@@ -1830,3 +1830,70 @@ fn forwarded_inputs_and_signed_squares_restart_atomically() {
         )
         .unwrap();
 }
+
+#[test]
+fn already_compiled_stages_still_fuse_and_recheck_methods() {
+    use crate::{bytecode::Tier, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+        function Block() { this.mask = 255; this.shift = 2; }
+        Block.prototype.unpack = function(a,b,n) {
+            for (var j=0; j<n; ++j) for (var i=0; i<n; ++i)
+                b[j*n+i] = ((a[j*n+i] >> this.shift) & this.mask) + (a[j*n+i] & 3);
+        };
+        Block.prototype.mix = function(a,b,n) {
+            for (var j=0; j<n; ++j) for (var i=0; i<n; ++i)
+                a[j*n+i] = ((b[j*n+i] << this.shift) ^ a[j*n+i]) & this.mask;
+        };
+        Block.prototype.run = function(a,b,n) {
+            this.unpack(a,b,n);
+            this.mix(a,b,n);
+        };
+        var block=new Block(), a=new Array(9).fill(0), b=new Array(9).fill(0);
+        for (var i=0; i<100; ++i) {
+            block.unpack(a,b,3);
+            block.mix(a,b,3);
+        }
+        function repeat(){ for (var i=0; i<400; ++i) block.run(a,b,3); }
+        repeat();
+    "#,
+            false,
+        )
+        .unwrap();
+    HITS.set(0);
+    engine
+        .eval(
+            "a[1]=7; block.run(a,b,3); if(a[1]!==23 || b[1]!==4) throw 1",
+            false,
+        )
+        .unwrap();
+    // One combined region, instead of two independent loop entries.
+    assert_eq!(HITS.get(), 1);
+    engine
+        .eval(
+            r#"
+        var calls=0, token={}, fresh=[];
+        block.run(a,fresh,3);
+        if (fresh.length!==9 || fresh[1]!==8 || a[1]!==55) throw 5;
+        var proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,1,{set:function(v){++calls; throw token;}});
+        var guarded=Object.setPrototypeOf([],proto);
+        try { block.run(a,guarded,3); throw 6 } catch(e) { if(e!==token) throw e; }
+        if (calls!==1 || guarded.length!==1 || a[1]!==55) throw 7;
+        a[1]=23; calls=0;
+        Object.defineProperty(block,"mix",{get:function(){
+            ++calls;
+            if (b[1]!==8) throw 2;
+            throw token;
+        }});
+        try { block.run(a,b,3); throw 3 } catch(e) { if(e!==token) throw e; }
+        if (calls!==1 || a[1]!==23) throw 4;
+    "#,
+            false,
+        )
+        .unwrap();
+}
