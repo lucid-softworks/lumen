@@ -162,7 +162,7 @@ fn plan_inlines_at(
     // Spend the shared budget on repeated calls before straight-line setup.
     let sites = chunk.call_caches.iter().enumerate();
     let mut repeated = Vec::new();
-    if cfg!(target_arch = "x86_64") && chunk.call_caches.len() > 1 {
+    if cfg!(target_arch = "x86_64") && !chunk.call_caches.is_empty() {
         for c in chunk.loop_calls(usize::MAX) {
             repeated.resize(chunk.call_caches.len(), false);
             repeated[c as usize] = true;
@@ -174,7 +174,7 @@ fn plan_inlines_at(
         .filter(|(idx, _)| in_loop(*idx))
         .chain(sites.filter(|(idx, _)| !in_loop(*idx)))
     {
-        let ways = planner.ways(idx, site);
+        let ways = planner.ways(idx, site, in_loop(idx));
         if !ways.is_empty() {
             plan.insert(idx as u32, InlinePlanEntry { ways });
         }
@@ -194,7 +194,7 @@ struct Planner<'a> {
     admission: bool,
 }
 impl Planner<'_> {
-    fn ways(&mut self, idx: usize, site: &super::CallSite) -> Vec<InlineWay> {
+    fn ways(&mut self, idx: usize, site: &super::CallSite, in_loop: bool) -> Vec<InlineWay> {
         let (chunk, caller, global_env, caller_env, depth, max_ops) = (
             self.chunk,
             self.caller,
@@ -236,6 +236,43 @@ impl Planner<'_> {
                 Ok(chunk) => chunk,
                 Err(why) => skip!(log, idx, why),
             };
+            // Call probes and guarded property operations expand to many more
+            // bytes than simple bytecodes. Outside loops, prefer reusing a
+            // sizeable compiled body over copying it into each caller. Preserve
+            // simple arithmetic, small wrappers, loop fusion and explicit overrides.
+            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                && !in_loop
+                && callee_chunk.ops.len() > 12
+                && (!callee_chunk.caches.is_empty() || !callee_chunk.call_caches.is_empty())
+                && callee_chunk
+                    .jit
+                    .get()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|code| {
+                        // A shared write stub occupies only a call in the
+                        // caller image but still executes the full guarded
+                        // store. Count that work when deciding what to inline.
+                        // Approximate size of the former inline x64 sequence.
+                        const STORE_BYTES: usize = 320;
+                        let stores = callee_chunk
+                            .ops
+                            .iter()
+                            .filter(|op| {
+                                matches!(
+                                    op,
+                                    Op::SetPropThisDrop(..)
+                                        | Op::SetPropLocalDrop(..)
+                                        | Op::SetPropDrop(..)
+                                        | Op::AppendProp(..)
+                                )
+                            })
+                            .count();
+                        code.machine_code_len() + stores * STORE_BYTES > 2048
+                    })
+                && std::env::var_os("LUMEN_INLINE_MAX_OPS").is_none()
+            {
+                skip!(log, idx, "native code size");
+            }
             if loop_pipeline(callee_chunk) {
                 continue;
             }
@@ -350,6 +387,9 @@ fn eligible<'a>(
     let Some(Some(callee_chunk)) = f.code.get() else {
         return Err("callee not compiled");
     };
+    if matches!(callee_chunk.ops.first(), Some(Op::LoadCallee)) {
+        return Err("requires physical callee frame");
+    }
     if std::ptr::eq(&**callee_chunk, chunk) {
         return Err("self-recursion");
     }

@@ -231,7 +231,7 @@ fn instance(a: &mut Asm, layout: &JitLayout, il: &InterpLayout, slow: usize) -> 
     a.bytes(&[0x49, 0x8b, 0x44, 0x24, 32, 0x80, 0x38, 0]);
     a.jcc(0x84, slow);
     a.mem(&[0x4d, 0x8b], 0x9d, -8);
-    numeric_call::own_entry_tag_r9(a, layout, offsets, layout.exotic_none_tag, slow);
+    numeric_call::own_entry_tag_r9::<1>(a, layout, offsets, layout.exotic_none_tag, slow);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&(layout.obj_is_constructor as i32).to_le_bytes());
     a.bytes(&[0]);
@@ -507,7 +507,7 @@ pub(super) fn consume_field(
     pc: usize,
     retry: usize,
 ) -> bool {
-    use crate::value::{PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
+    use crate::value::{PACK_BOOL, PACK_NULL, PACK_OBJ, PACK_UNDEFINED};
     let ops = source.jit_ops();
     if matches!(ops[pc], Op::GetMethod(..)) {
         if !guard_method(a, source, layout, pc, false, retry) {
@@ -567,7 +567,17 @@ pub(super) fn consume_field(
         a.bytes(&[0x3d]);
         a.bytes(&((PACK_UNDEFINED >> 48) as u32).to_le_bytes());
         a.jcc(0x84, no);
-        unpack_object(a, retry);
+        // A boolean data field carries its truth value in the low bit.
+        // Both paths consume the condition without creating a stack owner.
+        let object = a.label();
+        a.bytes(&[0x3d]);
+        a.bytes(&((PACK_BOOL >> 48) as u32).to_le_bytes());
+        a.jcc(0x85, object);
+        a.bytes(&[0xf6, 0xc2, 1]); // test dl,1
+        a.jcc(0x84, no);
+        a.jmp(yes);
+        a.bind(object);
+        unpack_object_tag(a, retry);
         // HTMLDDA objects are falsy and never ic_plain.
         a.mem(
             &[0x41, 0x80],
@@ -681,7 +691,13 @@ pub(super) fn consume_field(
 /// Unpack a borrowed object field into r10 without creating a temporary
 /// owner. The original frame retains the root until all guards succeed.
 pub(super) fn unpack_object(a: &mut Asm, retry: usize) {
-    a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48, 0x3d]);
+    a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48]);
+    unpack_object_tag(a, retry);
+}
+
+// eax already contains the packed tag, rdx still holds the original word.
+fn unpack_object_tag(a: &mut Asm, retry: usize) {
+    a.bytes(&[0x3d]);
     a.bytes(&((crate::value::PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x85, retry);
     a.bytes(&[0x49, 0x89, 0xd2, 0x49, 0xc1, 0xe2, 16, 0x49, 0xc1, 0xea, 16]);

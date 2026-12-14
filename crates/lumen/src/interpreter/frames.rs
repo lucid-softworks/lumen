@@ -51,7 +51,7 @@ impl Default for FrameExtra {
 impl FnFrame {
     /// Snapshot only callee identity; the hidden local owns the function throughout
     /// the inline. Weak snapshots neither prolong reachability nor change frame ABI.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn record_inline(
         &mut self,
         state: *const InlineFrame,
@@ -64,11 +64,11 @@ impl FnFrame {
         }
     }
 
-    // Static locations need only the pointer store. Keep slot materialization
-    // and the search through weak pins out of the common helper prologue.
+    // Keep the snapshot walk and its allocation paths out of the prologue of
+    // every JIT helper. Static chains only need the pointer update above.
     #[inline(never)]
-    fn record_dynamic_callees(&mut self, first: &InlineFrame, mut local: impl FnMut(u16) -> Value) {
-        let mut current = Some(first);
+    fn record_dynamic_callees(&mut self, head: &InlineFrame, mut local: impl FnMut(u16) -> Value) {
+        let mut current = Some(head);
         while let Some(inline) = current {
             if let Some(slot) = inline.callee_slot {
                 let Value::Obj(callee) = local(slot) else {
