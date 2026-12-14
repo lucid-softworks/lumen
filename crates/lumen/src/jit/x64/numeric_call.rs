@@ -61,6 +61,7 @@ pub(super) fn emit(
     let mut numbers = 0u8;
     for &op in body {
         match op {
+            Op::LoadName(..) if argc == 0 && body.len() == 1 => depth += 1,
             Op::LoadLocal(s) if (s as usize) < argc => {
                 numbers |= 1 << s;
                 depth += 1;
@@ -112,6 +113,25 @@ pub(super) fn emit(
     depth = 0;
     for &op in body {
         match op {
+            Op::LoadName(..) => {
+                // The identity-checked callee keeps this exact environment alive.
+                // Test its generation before dereferencing the cached binding.
+                a.mem(&[0x49, 0x8b], 0x90, offset_of!(CallIc, binding) as i32);
+                a.bytes(&[0x48, 0x85, 0xd2]);
+                a.jcc(0x84, miss);
+                a.mem(&[0x49, 0x8b], 0x80, offset_of!(CallIc, env) as i32);
+                a.mem(&[0x8b], 0x80, layout.scope_gen as i32);
+                a.mem(&[0x41, 0x3b], 0x80, offset_of!(CallIc, binding_gen) as i32);
+                a.jcc(0x85, miss);
+                a.mem(&[0x80], 0xba, layout.binding_init as i32);
+                a.bytes(&[0]);
+                a.jcc(0x84, miss);
+                a.mem(&[0x80], 0xba, layout.binding_value as i32);
+                a.bytes(&[4]);
+                a.jcc(0x85, miss);
+                a.mem(&[0xf2, 0x0f, 0x10], 0x82, (layout.binding_value + 8) as i32);
+                depth += 1;
+            }
             Op::LoadLocal(s) => {
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x85 | depth << 3]);
                 a.bytes(&(callee + 24 + 16 * i32::from(s)).to_le_bytes());

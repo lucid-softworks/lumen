@@ -229,3 +229,80 @@ fn constructor_fields_respect_default_order_and_observable_stores() {
     "#,
     );
 }
+
+#[test]
+fn zero_slot_readers_keep_live_bindings_and_observable_misses() {
+    compare(
+        r#"
+        function make(value) {
+            return {read: function(){return value;}, write: x => value = x};
+        }
+        function call(f) { return f(); }
+        function method(o) { return o.read(); }
+        const a=make(1), b=make('b'), out=[];
+        function globalRead() { return dynamicValue; }
+        globalThis.dynamicValue = 2;
+        for (let i=0; i<400; i++) {
+            a.write(i);
+            if(method(a)!==i || call(b.read)!=='b' || call(globalRead)!==2) throw 'stale';
+        }
+        for(const x of [a, a.read, b, null, undefined, 'new', 1n, Symbol()]) {
+            a.write(x);
+            out.push(method(a)===x, call(a.read)===x);
+        }
+        let hits=0;
+        Object.defineProperty(globalThis,'dynamicValue',{
+            configurable:true,
+            get:function getter(){ hits++; return getter.caller===globalRead; }
+        });
+        out.push(call(globalRead),hits);
+        delete globalThis.dynamicValue;
+        try {call(globalRead);} catch(e) {out.push(e.name);}
+        function tdz() {return later;}
+        try {call(tdz);} catch(e) {out.push(e.name);}
+        let later=71;
+        out.push(call(tdz));
+        out.join('|')
+    "#,
+    );
+}
+
+#[test]
+fn outer_name_reads_follow_shadowing_reallocation_and_receiver_changes() {
+    compare(
+        r#"
+        const make = Function(`
+            var value = 1, fn = function(){'use strict'; return this === undefined;};
+            function inner() {
+                eval("var local=3");
+                return [
+                    function read(n) { return [value, fn(), n]; },
+                    function set(x) { value=x; }
+                ];
+            }
+            return inner();
+        `);
+        const a=make(), b=make(), out=[];
+        for(let i=0;i<600;i++) {
+            a[1](i);
+            const x=a[0](7), y=b[0](9);
+            if(x[0]!==i || !x[1] || x[2]!==7 || y[0]!==1 || !y[1]) throw 'stale';
+        }
+        for(const x of [a, 'owned', 1n, null, Symbol('key'), false, undefined]) {
+            b[1](x);
+            out.push(b[0](1)[0]===x);
+        }
+        const change=Function(`
+            var outer=11;
+            return function() {
+                function read() {return outer;}
+                for(let i=0; i<400; i++) if(read()!==11) throw 'before';
+                eval("var outer=37");
+                return read();
+            }
+        `)();
+        out.push(change());
+        out.join('|')
+    "#,
+    );
+}

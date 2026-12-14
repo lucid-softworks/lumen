@@ -776,7 +776,7 @@ pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
     entries: ProbeAddresses,
-    layout_key: ([i32; 11], [u8; 3], [i32; 4]),
+    layout_key: ([i32; 11], [u8; 3], [i32; 6]),
 }
 
 thread_local! {
@@ -797,6 +797,8 @@ impl PropProbes {
             ],
             [
                 layout.scope_gen.try_into().ok()?,
+                layout.scope_parent.try_into().ok()?,
+                layout.parent_gen.try_into().ok()?,
                 layout.binding_init.try_into().ok()?,
                 layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,

@@ -182,6 +182,8 @@ pub struct NameIc {
     /// are ≥8-aligned): bit 0 = global-object mode; bit 1 = depth-1 mode, where the pointer
     /// is the current env's PARENT — the current env is this chunk's activation, whose fresh
     /// per-call pointer could never hit an exact compare (see `Chunk::name_ic_fill`).
+    /// On x64 bit 2 identifies an exact child and its immutable parent. Only
+    /// the native load probe consumes this tag. Other paths miss or use NamePath.
     pub env: usize,
     /// Scope mode: the resolved `&Binding` within that scope's map. Global mode: shape<<32|slot.
     /// `u64` (not `usize`) so the packing is well-defined on 32-bit targets (wasm).
@@ -195,6 +197,9 @@ pub struct NameIc {
 }
 
 impl NameIc {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const EXACT_PARENT: usize = 4;
+
     pub const EMPTY: NameIc = NameIc {
         env: 0,
         binding: 0,
@@ -244,8 +249,8 @@ impl IcState {
 #[derive(Clone, Copy)]
 /// `repr(C)` with this field order gives the JIT call template fixed byte offsets for its
 /// inline way-1 probe: callee@0, env@8, chunk@16, code@24, global_env@32, strict@40,
-/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 64-byte stride inside
-/// [`CallSite::entries`] (compile-asserted in jit.rs).
+/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 104-byte stride inside
+/// [`CallSite::entries`].
 #[repr(C)]
 pub struct CallIc {
     /// Stored `Rc` pointer of the callee function object; 0 = empty.
@@ -271,12 +276,17 @@ pub struct CallIc {
     /// (the asm sequence's tag-byte slot init suffices); bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
+    // Use the two x64 padding holes so a per-closure binding does not grow a call site.
+    #[cfg(target_arch = "x86_64")]
+    pub intrinsic: u8,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
     /// is never reassigned) — the inline-recompile trigger needs the AST.
     pub func: *const crate::ast::Function,
     /// [`CALL_IC_EPOCH`] at fill time; a mismatch forces a re-fill (so a fresh second-stage
     /// compile of the callee replaces the cached chunk/code pointers).
     pub epoch: u32,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding_gen: u32,
     /// `Rc::as_ptr` of the callee's chunk — what `ctx.chunk` holds (the direct-call sequence
     /// swaps it in without the RcBox-offset arithmetic a `*const Rc<Chunk>` deref would need).
     /// NULL for a NATIVE entry (see `native`) — every machine-code consumer that dereferences
@@ -294,7 +304,11 @@ pub struct CallIc {
     pub native: usize,
     /// Intrinsic id for a native entry the call template can inline entirely (0 = none;
     /// see `INTRINSIC_ASCII_CODE_UNIT`). Filled from the fn pointer at record time.
+    #[cfg(not(target_arch = "x86_64"))]
     pub intrinsic: u8,
+    /// Valid only for this exact callee's environment at binding_gen.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding: *const crate::interpreter::Binding,
 }
 
 /// [`CallIc::direct`] bit 4: the callee needs an activation environment (captured locals or
@@ -304,10 +318,7 @@ pub struct CallIc {
 pub const CALL_IC_NEEDS_ENV: u8 = 16;
 
 /// The x64 callee has an additional entry that accepts numeric arguments in place.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "macos", target_os = "linux", target_os = "windows")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
@@ -327,6 +338,31 @@ pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
 
 impl CallIc {
+    /// Unlike the callee chunk's name site, each call-cache way identifies
+    /// one closure. Two closures sharing code can keep distinct live bindings.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn bind_reader(&mut self, chunk: &Chunk, env: &Env) {
+        self.binding = std::ptr::null();
+        if self.direct & CALL_IC_NUMERIC == 0 {
+            return;
+        }
+        let [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] = chunk.ops.as_slice() else {
+            return;
+        };
+        let Ok(scope) = env.try_borrow() else {
+            return;
+        };
+        if scope.with_obj.is_some() {
+            return;
+        }
+        if let Some(b) = scope.vars.get(&chunk.names[*n as usize]) {
+            if b.initialized && b.import_ref.is_none() {
+                self.binding = b;
+                self.binding_gen = scope.vars.generation();
+            }
+        }
+    }
+
     pub const EMPTY: CallIc = CallIc {
         callee: 0,
         env: std::ptr::null(),
@@ -345,6 +381,10 @@ impl CallIc {
         pc_offs_ptr: std::ptr::null(),
         native: 0,
         intrinsic: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding_gen: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding: std::ptr::null(),
     };
 }
 
@@ -8199,6 +8239,10 @@ unsafe fn jit_call_inner(
                                 code_mem: std::ptr::null(),
                                 pc_offs_ptr: std::ptr::null(),
                                 native: nf as usize,
+                                #[cfg(target_arch = "x86_64")]
+                                binding_gen: 0,
+                                #[cfg(target_arch = "x86_64")]
+                                binding: std::ptr::null(),
                                 intrinsic: match nf as *const () as usize {
                                     p if p
                                         == crate::builtins::nf_char_code_at as *const ()

@@ -6444,6 +6444,10 @@ impl Interp {
             pc_offs_ptr: code.pc_offsets_ptr(),
             native: 0,
             intrinsic: 0,
+            #[cfg(target_arch = "x86_64")]
+            binding_gen: 0,
+            #[cfg(target_arch = "x86_64")]
+            binding: std::ptr::null(),
         };
         self.construct_ics.insert(
             key,
@@ -6561,7 +6565,7 @@ impl Interp {
                 }
                 let (n_params, n_slots) = chunk.jit_frame();
                 if n_params <= u16::MAX as usize && n_slots <= u16::MAX as usize {
-                    cs.fill(crate::bytecode::CallIc {
+                    let entry = crate::bytecode::CallIc {
                         callee: key,
                         env: Rc::as_ptr(&env),
                         chunk: chunk as *const Rc<crate::bytecode::Chunk>,
@@ -6587,7 +6591,18 @@ impl Interp {
                         pc_offs_ptr: code.pc_offsets_ptr(),
                         native: 0,
                         intrinsic: 0,
-                    });
+                        #[cfg(target_arch = "x86_64")]
+                        binding_gen: 0,
+                        #[cfg(target_arch = "x86_64")]
+                        binding: std::ptr::null(),
+                    };
+                    #[cfg(target_arch = "x86_64")]
+                    let entry = {
+                        let mut entry = entry;
+                        entry.bind_reader(chunk, &env);
+                        entry
+                    };
+                    cs.fill(entry);
                 }
             }
         }

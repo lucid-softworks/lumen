@@ -266,6 +266,21 @@ impl Chunk {
         cache: u32,
     ) -> Option<Value> {
         let (path, value) = NamePath::build(interp, env, &self.names[name as usize])?;
+        // The child owns its parent through an immutable link. Pin its identity
+        // independently of NamePath so a seeded NameIc retains the same proof.
+        #[cfg(target_arch = "x86_64")]
+        if let PathKind::Exact(exact) = &path.0 {
+            if let [child, parent] = &*exact.guards {
+                let index = cache as usize;
+                self.name_pins.borrow_mut()[index] = Some(child.scope.clone());
+                self.name_caches[index].set(super::NameIc {
+                    env: child.scope.as_ptr() as usize | super::NameIc::EXACT_PARENT,
+                    binding: exact.binding as usize as u64,
+                    gen: parent.generation,
+                    act_gen: child.generation,
+                });
+            }
+        }
         *self.name_paths[cache as usize].borrow_mut() = Some(path);
         self.record_name_number(cache as usize, &value);
         Some(value)
