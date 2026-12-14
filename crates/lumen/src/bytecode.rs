@@ -52,6 +52,7 @@ pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
+mod text;
 mod this_binding;
 mod write_strictness;
 
@@ -671,6 +672,7 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -2183,6 +2185,7 @@ fn compile_inner(
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
     Some(Rc::new(Chunk {
+        text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
         consts: c.consts,
@@ -6818,6 +6821,57 @@ struct StringAdd {
     result: crate::lstr::LStr,
 }
 
+/// Format exact i32 operands without allocating an intermediate JS string.
+/// The round-trip guard also accepts -0, whose string representation is "0".
+fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
+    let integer = n as i32;
+    if integer as f64 != n {
+        return None;
+    }
+    let mut magnitude = integer.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if integer < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).ok()
+}
+
+/// Operate on the two live operands only after proving that no conversion
+/// can run JS or exceed the string limit. ASCII digits cannot join surrogates.
+fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
+    let mut buf = [0; 11];
+    match (&mut *left, &mut *right) {
+        (Value::Str(s), Value::Num(n)) => {
+            let digits = integer_digits(*n, &mut buf)?;
+            if s.len() + digits.len() > crate::interpreter::MAX_STR_LEN {
+                return None;
+            }
+            if !s.append_in_place(digits) {
+                *s = s.concat_grown(digits);
+            }
+        }
+        (Value::Num(n), Value::Str(s)) => {
+            let digits = integer_digits(*n, &mut buf)?;
+            if digits.len() + s.len() > crate::interpreter::MAX_STR_LEN {
+                return None;
+            }
+            *left = Value::Str(crate::lstr::LStr::concat2(digits, s));
+            *right = Value::Undefined;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
 /// the stack lets a temporary concatenation grow in place; otherwise the replacement reserves
 /// spare capacity so a following concatenation can do so. This is the ordinary string-add
@@ -6832,6 +6886,12 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     if !matches!(unsafe { &*base }, Value::Str(_))
         || !matches!(unsafe { &*base.add(1) }, Value::Str(_))
     {
+        if unsafe { add_integer_string(&mut *base, &mut *base.add(1)) }.is_some() {
+            return crate::jit::SpFlag {
+                sp: unsafe { base.add(1) },
+                flag: 0,
+            };
+        }
         return unsafe { jit_exec(ctx, pc, sp) };
     }
 
@@ -7236,6 +7296,19 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     let Op::LoadLocal(local) = chunk.ops[head as usize] else {
         return 0;
     };
+    if let Some(plan) = regexp_loop::collect::parse(&chunk.ops, head as usize) {
+        // JitWideSlots has expanded the full live frame for this helper.
+        let slots = unsafe { std::slice::from_raw_parts_mut(ctx.slots, ctx.n_slots) };
+        return plan
+            .run(
+                unsafe { &mut *ctx.interp },
+                chunk,
+                &env,
+                head as usize,
+                slots,
+            )
+            .is_some() as u64;
+    }
     let bound = match chunk.ops[head as usize + 1] {
         Op::Const(c) => &chunk.consts[c as usize],
         Op::LoadLocal(j) => unsafe { &*ctx.slots.add(j as usize) },

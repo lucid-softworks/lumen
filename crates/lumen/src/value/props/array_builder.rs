@@ -61,6 +61,26 @@ impl Props {
         Self::from_packed(len, DenseStorage(self.elems.0.clone()))
     }
 
+    /// A fresh match array has only length in its named map. Replay the same
+    /// transitions as insert once, then share only the keys and final shape.
+    pub(crate) fn init_regexp_result(
+        &mut self,
+        layout: &std::cell::OnceCell<(u32, [std::rc::Rc<str>; 3])>,
+        values: [Value; 3],
+    ) {
+        debug_assert_eq!(self.entries.len(), 1);
+        debug_assert_eq!(&*self.entries[0].0, "length");
+        let (shape, keys) = layout.get_or_init(|| {
+            let keys = ["index", "input", "groups"].map(std::rc::Rc::from);
+            let shape = keys.iter().fold(self.shape, shape_transition);
+            (shape, keys)
+        });
+        for (key, value) in keys.iter().zip(values) {
+            self.entries.push((key.clone(), Property::plain(value)));
+        }
+        self.shape = *shape;
+    }
+
     fn from_packed(len: usize, elems: DenseStorage) -> Props {
         let length_key = fn_key(0);
         let shape = ARRAY_LENGTH_SHAPE.with(|cached| {

@@ -208,7 +208,7 @@ pub(crate) enum StrUnits {
 pub(crate) struct RegexpLastMatch {
     pub ctor: Gc,
     pub input: crate::lstr::LStr,
-    pub text: Rc<crate::regex::ReText>,
+    pub text: Option<Rc<crate::regex::ReText>>,
     pub caps: Vec<Option<(usize, usize)>>,
     pub ngroups: usize,
     /// Dead-result regexp operations record only the whole match and defer capture extraction
@@ -913,6 +913,8 @@ pub struct Interp {
     /// pointer) — see [`StrUnits`]. Small LRU: the hot case is one big source string being
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
+    pub(crate) regexp_captures: crate::builtins::capture_cache::CaptureCache,
+    pub(crate) regexp_result_layout: std::cell::OnceCell<(u32, [Rc<str>; 3])>,
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
     /// Prepared regex subjects keyed by string identity and Unicode mode. The retained `LStr`
     /// pins each pointer, making the integer key ABA-safe. This cache is deliberately larger
@@ -1536,6 +1538,8 @@ impl Interp {
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
+            regexp_captures: Default::default(),
+            regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
             re_texts: Default::default(),
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
@@ -5357,6 +5361,11 @@ impl Interp {
         args: &[Value],
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
+        if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_text(self, closure, args) {
+                return Ok(result);
+            }
+        }
         let saved_strict = std::mem::replace(&mut self.strict, func.is_strict);
         let saved_tco = std::mem::replace(&mut self.tco_ok, func.is_strict && !is_construct);
         let saved_field_init = self.in_field_init_code;

@@ -1040,21 +1040,11 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
-    let ctor = i.extra_protos.get("%RegExpCtor%")?.clone();
-    // RegExp construction performs IsRegExp, which reads @@match even when
-    // the pattern has internal slots. Neither lookup may invoke a getter.
     let match_key = well_known_key(i, "match")?;
-    if obj.borrow().props.contains(&match_key)
-        || !proto
-            .borrow()
-            .props
-            .get(&match_key)
-            .is_some_and(|p| !p.accessor())
-    {
+    if obj.borrow().props.contains(&match_key) {
         return None;
     }
     let split_key = well_known_key(i, "split")?;
-    let species_key = well_known_key(i, "species")?;
 
     {
         let b = obj.borrow();
@@ -1079,6 +1069,19 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
             return None;
         }
     }
+    literal_split_dependencies(i)?;
+    Some(re)
+}
+
+pub(crate) fn literal_split_dependencies(i: &Interp) -> Option<()> {
+    let proto = i.extra_protos.get("RegExp")?;
+    let ctor = i.extra_protos.get("%RegExpCtor%")?;
+    let match_key = well_known_key(i, "match")?;
+    if proto.borrow().props.get(&match_key)?.accessor() {
+        return None;
+    }
+    let split_key = well_known_key(i, "split")?;
+    let species_key = well_known_key(i, "species")?;
     if !literal_match_dependencies_canonical(i) {
         return None;
     }
@@ -1144,7 +1147,7 @@ pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::reg
         return None;
     }
 
-    Some(re)
+    Some(())
 }
 
 pub(crate) fn discard_split_matches(
