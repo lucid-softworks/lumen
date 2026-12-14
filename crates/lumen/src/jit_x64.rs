@@ -1174,16 +1174,23 @@ fn emit_set_elem_local_number(
     true
 }
 
-/// Probe the live call-cache ways without consuming any operand. A hit leaves the packed
-/// pc/way argument in r10d. The following helper performs all observable call bookkeeping.
-fn emit_call_probe(
+/// Calls with the same operand layout share a dispatch sequence within a
+/// chunk. Only the cache address and bytecode pc vary between these sites.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CallShape {
+    argc: u16,
+    method: bool,
+    discard: bool,
+}
+
+fn emit_call_stub(
     a: &mut Asm,
     layout: &crate::value::JitLayout,
-    pc: usize,
-    argc: u16,
-    cache: usize,
-    slow: usize,
-) -> bool {
+    ilayout: &crate::interpreter::InterpLayout,
+    shape: CallShape,
+    direct_stub: usize,
+    code_unit_stub: &mut Option<usize>,
+) {
     use crate::bytecode::{CallIc, CALL_IC_EPOCH, CALL_IC_WAYS};
     let offsets = [
         layout.gc_data_off,
@@ -1193,31 +1200,29 @@ fn emit_call_probe(
         std::mem::size_of::<std::cell::Cell<CallIc>>(),
         std::mem::offset_of!(super::JitCtx, genv),
     ];
-    // jit_call_hit reserves the upper pc bits for the way. Dynamic inline frames keep the
-    // existing checked entry, matching the ARM backend's eligibility restriction.
-    if !layout.valid
-        || pc > u16::MAX as usize
-        || cache == 0
-        || offsets.iter().any(|&offset| offset > i32::MAX as usize)
-    {
-        return false;
-    }
+    let CallShape {
+        argc,
+        method,
+        discard,
+    } = shape;
+    let slow = a.label();
+    let done = a.label();
+    let unwind = a.label();
+    // Align for helper calls. Both exits return through the site's call
+    // instruction, including exceptions, so the native stack stays balanced.
+    a.bytes(&[0x48, 0x83, 0xec, 8]); // sub rsp,8
     let [data, callee, epoch, realm, stride, genv] = offsets.map(|v| v as i32);
     let callee_slot = -(i32::from(argc) + 1) * 16;
     a.cmp_byte_r13(callee_slot, 8);
     a.jcc(0x85, slow);
-    a.bytes(&[0x4d, 0x8b, 0x8d]); // r9=stored callee RcBox
-    a.bytes(&(callee_slot + 8).to_le_bytes());
+    a.mem(&[0x4d, 0x8b], 0x8d, callee_slot + 8); // r9=stored callee RcBox
     a.bytes(&[0x49, 0x81, 0xc1]); // convert to Rc::as_ptr identity
     a.bytes(&data.to_le_bytes());
-    a.bytes(&[0x49, 0xb8]); // r8=first call-cache way (pinned by the owning Chunk)
-    a.bytes(&(cache as u64).to_le_bytes());
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
-    a.bytes(&[0x44, 0x8b, 0x10]); // r10d=live epoch (aligned atomic load on x64)
+    a.bytes(&[0x8b, 0x08]); // ecx=live epoch (aligned atomic load on x64)
     a.bytes(&[0x4d, 0x8b, 0x9c, 0x24]); // r11=ctx.genv
     a.bytes(&genv.to_le_bytes());
-    a.bytes(&[0x31, 0xc9]); // ecx=way index
     let probe = a.label();
     let next = a.label();
     let hit = a.label();
@@ -1225,7 +1230,7 @@ fn emit_call_probe(
     a.bytes(&[0x4d, 0x3b, 0x88]); // callee identity
     a.bytes(&callee.to_le_bytes());
     a.jcc(0x85, next);
-    a.bytes(&[0x45, 0x3b, 0x90]); // epoch
+    a.bytes(&[0x41, 0x3b, 0x88]); // epoch
     a.bytes(&epoch.to_le_bytes());
     a.jcc(0x85, next);
     a.bytes(&[0x4d, 0x3b, 0x98]); // realm
@@ -1234,14 +1239,44 @@ fn emit_call_probe(
     a.bind(next);
     a.bytes(&[0x49, 0x81, 0xc0]);
     a.bytes(&stride.to_le_bytes());
-    a.bytes(&[0xff, 0xc1, 0x81, 0xf9]);
-    a.bytes(&(CALL_IC_WAYS as u32).to_le_bytes());
+    // r10d starts with the pc. Count ways in the high half so a hit
+    // already has the packed argument expected by jit_call_hit.
+    a.bytes(&[0x41, 0x81, 0xc2, 0, 0, 1, 0]); // add r10d, 1<<16
+    a.bytes(&[0x41, 0x81, 0xfa]);
+    a.bytes(&((CALL_IC_WAYS as u32) << 16).to_le_bytes());
     a.jcc(0x82, probe);
-    a.jmp(slow);
+    a.bind(slow);
+    a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
+    a.helper_spflag_r10(H_CALL, unwind);
+    a.jmp(done);
     a.bind(hit);
-    a.bytes(&[0x41, 0x89, 0xca, 0x41, 0xc1, 0xe2, 0x10, 0x41, 0x81, 0xca]);
-    a.bytes(&(pc as u32).to_le_bytes());
-    true
+    if argc <= 4 {
+        numeric_call::dispatch(a, argc, method, done);
+    }
+    let checked = a.label();
+    direct::dispatch(a, direct_stub, argc, method, done, unwind, checked);
+    if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
+        if argc == 1 {
+            fast_paths::sqrt(a, strong, method, done);
+            if method
+                && ilayout.valid
+                && i32::try_from(ilayout.depth).is_ok()
+                && i32::try_from(ilayout.gc_tick).is_ok()
+            {
+                let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+                fast_paths::code_unit(a, stub, done);
+            }
+        }
+    }
+    if method {
+        fast_paths::builtin(a, argc, discard, done, unwind);
+    }
+    a.bind(checked);
+    a.helper_spflag_r10(H_CALL_HIT, unwind);
+    a.bind(done);
+    a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf8, 0xc3]); // add rsp,8; clc; ret
+    a.bind(unwind);
+    a.bytes(&[0x48, 0x83, 0xc4, 8, 0xf9, 0xc3]); // add rsp,8; stc; ret
 }
 
 pub(super) fn compile(
@@ -1357,7 +1392,7 @@ fn emit_code(
     // resumes at the same bytecode boundary as an inline successful op.
     let mut cold = Vec::new();
     let mut retries = Vec::new();
-    let mut direct_stub = None;
+    let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
     let mut code_unit_stub = None;
     let mut array_guards = Vec::new();
@@ -1932,64 +1967,33 @@ fn emit_code(
                 a.jmp(unwind);
             }
             Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
-                let slow = a.label();
-                let done = a.label();
-                if emit_call_probe(&mut a, layout, pc, *argc, chunk.site(pc).cache, slow) {
-                    if *argc <= 4 {
-                        numeric_call::dispatch(
-                            &mut a,
-                            *argc,
-                            matches!(op, Op::CallWithThis(..)),
-                            done,
-                        );
-                    }
-                    // User functions have no native intrinsic. Try the direct
-                    // entry first so they skip the native receiver checks.
-                    let checked = a.label();
-                    let stub = *direct_stub.get_or_insert_with(|| a.label());
-                    direct::dispatch(
-                        &mut a,
-                        stub,
-                        *argc,
-                        matches!(op, Op::CallWithThis(..)),
-                        done,
-                        unwind,
-                        checked,
-                    );
-                    if *argc == 1 && rc_ok {
-                        fast_paths::sqrt(
-                            &mut a,
-                            rc_strong,
-                            matches!(op, Op::CallWithThis(..)),
-                            done,
-                        );
-                    }
-                    if matches!(op, Op::CallWithThis(..)) {
-                        if *argc == 1
-                            && rc_ok
-                            && ilayout.valid
-                            && i32::try_from(ilayout.depth).is_ok()
-                            && i32::try_from(ilayout.gc_tick).is_ok()
-                        {
-                            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
-                            fast_paths::code_unit(&mut a, stub, done);
-                        }
-                        fast_paths::builtin(
-                            &mut a,
-                            pc,
-                            *argc,
-                            matches!(ops.get(pc + 1), Some(Op::Pop)),
-                            done,
-                            unwind,
-                        );
-                    }
-                    a.bind(checked);
-                    a.helper_spflag_r10(H_CALL_HIT, unwind);
-                    a.jmp(done);
+                let cache = chunk.site(pc).cache;
+                // Dynamic inline frames use the checked helper. The call IC
+                // reserves the upper half of the pc for the matched way.
+                if !layout.valid
+                    || pc > u16::MAX as usize
+                    || cache == 0
+                    || i32::try_from(layout.gc_data_off).is_err()
+                {
+                    a.helper_spflag(H_CALL, pc as u32, unwind);
+                    continue;
                 }
-                a.bind(slow);
-                a.helper_spflag(H_CALL, pc as u32, unwind);
-                a.bind(done);
+                let method = matches!(op, Op::CallWithThis(..));
+                let shape = CallShape {
+                    argc: *argc,
+                    method,
+                    discard: method
+                        && matches!(argc, 1 | 2)
+                        && matches!(ops.get(pc + 1), Some(Op::Pop)),
+                };
+                let stub = *calls.entry(shape).or_insert_with(|| a.label());
+                a.bytes(&[0x49, 0xb8]); // r8=first way, pinned by the owning Chunk
+                a.bytes(&(cache as u64).to_le_bytes());
+                a.bytes(&[0x41, 0xba]); // r10d=pc
+                a.bytes(&(pc as u32).to_le_bytes());
+                a.bytes(&[0xe8]);
+                a.rel32(stub);
+                a.jcc(0x82, unwind);
             }
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
@@ -2185,11 +2189,23 @@ fn emit_code(
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);
     }
+    if !calls.is_empty() {
+        let direct_stub = a.label();
+        for (shape, stub) in calls {
+            a.bind(stub);
+            emit_call_stub(
+                &mut a,
+                layout,
+                ilayout,
+                shape,
+                direct_stub,
+                &mut code_unit_stub,
+            );
+        }
+        direct::emit(&mut a, direct_stub);
+    }
     if let Some(stub) = code_unit_stub {
         fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
-    }
-    if let Some(stub) = direct_stub {
-        direct::emit(&mut a, stub);
     }
     let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
     #[cfg(target_os = "linux")]
