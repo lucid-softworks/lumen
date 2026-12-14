@@ -1,7 +1,9 @@
-//! A second, internal entry for small arithmetic functions. Arguments stay in
+//! A second, internal entry for small numeric functions. Arguments stay in
 //! the caller's operand stack. Only expressions with no calls, writes, coercions
 //! or observable frame inspection can finish here. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
+#[path = "numeric_call/classify.rs"]
+mod classify;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
@@ -36,22 +38,24 @@ pub(super) fn emit(
     };
     let (argc, _) = chunk.jit_frame();
     let ops = chunk.jit_ops();
-    if ops.len() > 20
-        || argc > 4
+    if argc > 4
         || !ilayout.valid
         || !chunk.jit_no_activation()
         || !chunk.jit_var_force_resets().is_empty()
     {
         return None;
     }
-    let [body @ .., Op::Return, Op::ReturnUndef] = ops else {
-        return None;
+    let table = (argc != 0).then(|| classify::table(chunk)).flatten();
+    let body = match ops {
+        _ if table.is_some() => &ops[..0],
+        [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
+        _ => return None,
     };
     let offsets = prop_probe_offsets(layout)?;
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = 0u8;
+    let mut depth = u8::from(table.is_some());
     let mut reads_this = false;
     let mut objects = 0u8;
     let mut numbers = 0u8;
@@ -100,6 +104,11 @@ pub(super) fn emit(
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
     }
+    let table_label = table.as_ref().map(|_| {
+        let label = a.label();
+        classify::lookup(a, argument(0), label, miss);
+        label
+    });
     depth = 0;
     for &op in body {
         match op {
@@ -198,12 +207,22 @@ pub(super) fn emit(
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
     a.add_sp(-16 * (argc as i8));
-    a.bytes(&[
-        0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0, 0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8,
-    ]);
+    if table.is_some() {
+        // Value::Bool has its payload at byte one of the first word.
+        a.bytes(&[0x41, 0xc1, 0xe1, 8, 0x41, 0x83, 0xc9, 3]);
+        a.bytes(&[0x4d, 0x89, 0x4d, 0xf0, 0x49, 0xc7, 0x45, 0xf8, 0, 0, 0, 0]);
+    } else {
+        a.bytes(&[
+            0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0, 0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8,
+        ]);
+    }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+    if let Some((label, bytes)) = table_label.zip(table) {
+        a.bind(label);
+        a.bytes(&bytes);
+    }
     Some(start)
 }
 

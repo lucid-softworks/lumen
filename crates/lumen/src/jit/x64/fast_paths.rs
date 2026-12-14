@@ -380,6 +380,28 @@ pub(super) fn update(
     true
 }
 
+/// A local owns its string throughout the read. Only a positive ASCII
+/// hint proves that the stored byte count is also the UTF-16 length.
+pub(super) fn local_string_length(a: &mut Asm, slot: u16, done: usize, slow: usize) {
+    use crate::lstr;
+    let other = a.label();
+    let offset = i32::from(slot) * 16;
+    a.load_byte_r15(offset);
+    a.bytes(&[0x3c, 6]); // cmp al, Value::Str
+    a.jcc(0x85, other);
+    a.mem(&[0x49, 0x8b], 0x97, offset + 8); // rdx = LStr
+    a.mem(&[0xf7], 0x82, lstr::CAP_OFF as i32);
+    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, slow);
+    a.mem(&[0x8b], 0x82, lstr::LEN_OFF as i32); // zero-extend u32
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,rax
+    a.bytes(&[0x49, 0xc7, 0x45, 0, 4, 0, 0, 0]);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
+    a.add_sp(16);
+    a.jmp(done);
+    a.bind(other);
+}
+
 /// Array shapes exclude index keys, so use the object's own length-slot
 /// memo. A missing memo takes the ordinary path, which may repopulate it.
 pub(super) fn array_length(a: &mut Asm, layout: &JitLayout, recv: Option<PropRecv>, done: usize) {

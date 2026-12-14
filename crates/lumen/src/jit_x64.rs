@@ -2041,6 +2041,11 @@ fn emit_code(
                 let slow = a.label();
                 let done = a.label();
                 if site.length {
+                    if let PropRecv::Slot(slot) = recv {
+                        if rc_ok {
+                            fast_paths::local_string_length(&mut a, slot, done, slow);
+                        }
+                    }
                     fast_paths::array_length(&mut a, layout, Some(recv), done);
                 }
                 // A site can become polymorphic after compilation. Consult its
