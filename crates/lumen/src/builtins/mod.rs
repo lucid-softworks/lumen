@@ -2010,7 +2010,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match i.regexp_captures.exec(&re, &text, last) {
+    match i.regexp_captures.exec(&re, &text, last, true) {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
@@ -2505,7 +2505,7 @@ pub(crate) fn string_split_discard_fast(
 /// (including full left/right-context copies of the subject) only materialize when one of the
 /// accessors actually reads them (`flush_regexp_legacy`). A pending match for a *different*
 /// realm's constructor flushes first so its statics aren't lost.
-fn update_regexp_legacy_statics(
+pub(crate) fn update_regexp_legacy_statics(
     i: &mut Interp,
     re: &crate::regex::Regex,
     caps: &[Option<(usize, usize)>],

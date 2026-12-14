@@ -118,3 +118,96 @@ fn integer_string_addition_preserves_aliases_and_coercion() {
         "#,
     );
 }
+
+#[test]
+fn projected_matches_publish_last_success_and_preserve_array_semantics() {
+    check(
+        r#"
+        function collect(re, text, out, prefix) {
+            var m;
+            while ((m = re.exec(text)) !== null) {
+                out.push(prefix + m[2] + "/" + m.index + "/" + m[1]);
+            }
+            assert(m === null && Object.is(re.lastIndex, 0));
+        }
+        const re = /([a-z]+)=(\d+)/dgu;
+        for (let n=0; n<30; n++) {
+            const out = [];
+            collect(re, "🌍x=12 y=9", out, "@");
+            collect(re, "z=5", out, "*");
+            re.lastIndex = -0;
+            collect(re, "none", out, "");
+            assert(RegExp.$1 === "z" && RegExp.$2 === "5" && RegExp.input === "z=5");
+            assert(out.join() === "@12/2/x,@9/7/y,*5/0/z");
+            assert(Object.keys(out).join() === "0,1,2");
+            const p = Object.getOwnPropertyDescriptor(out, 1);
+            assert(p.enumerable && p.writable && p.configurable);
+            out[1] = 42;
+            assert(out.pop() === "*5/0/z" && out[1] === 42);
+        }
+        const partial = [];
+        re.lastIndex = 4;
+        collect(re, "a=6 b=7", partial, "!");
+        assert(partial.join() === "!7/4/b");
+        "#,
+    );
+}
+
+#[test]
+fn projected_matches_decline_without_replaying_effects() {
+    check(
+        r#"
+        function collect(re, text, out) {
+            var m;
+            while ((m = re.exec(text)) !== null) out.push(m[1] + "-" + m[2]);
+            return out;
+        }
+        const re = /(a)(b)?/g;
+        for (let j=0;j<30;j++) assert(collect(re,"ab a",[]).join() === "a-b,a-undefined");
+        const log = [];
+        const target = {push(x) {log.push(x, re.lastIndex);}};
+        collect(re,"ab a",target);
+        assert(log.join() === "a-b,2,a-undefined,4");
+        let calls = 0;
+        re.exec = function() { return ++calls === 1 ? ["", "one","two"] : null; };
+        assert(collect(re,"ab",[]).join() === "one-two" && calls === 2);
+        delete re.exec;
+        const frozen = Object.freeze([]);
+        let threw = false;
+        try { collect(re, "ab a", frozen); } catch (e) { threw = e instanceof TypeError; }
+        assert(threw && re.lastIndex === 2 && RegExp.$2 === "b");
+        "#,
+    );
+}
+
+#[test]
+fn projected_matches_respect_indexed_getters_and_prototype_changes() {
+    check(
+        r#"
+        const subjects = ["11 22"];
+        function collect(n) {
+            var r = /(\d+)/g, out = [], m;
+            while ((m = r.exec(subjects[n]))) out.push(m[1]);
+            return out;
+        }
+        for (let n=0; n<30; n++) assert(collect(0).join() === "11,22");
+        let reads = 0;
+        Object.defineProperty(subjects, 0, {configurable:true, get() {
+            reads++;
+            return reads === 1 ? "33" : "44 55";
+        }});
+        assert(collect(0).join() === "33,55" && reads === 3);
+        Object.defineProperty(subjects, 0, {value:"66 77"});
+        const push = Array.prototype.push;
+        let count = 0;
+        Array.prototype.push = function (v) { count++; return push.call(this, "p" + v); };
+        assert(collect(0).join() === "p66,p77" && count === 2);
+        Array.prototype.push = push;
+        let intercepted;
+        Object.defineProperty(Array.prototype, 0, {configurable:true, set(x) {intercepted=x;}});
+        const result = collect(0);
+        delete Array.prototype[0];
+        assert(intercepted === "66" && result.length === 2 && !(0 in result) && result[1] === "77");
+        "#,
+    );
+}

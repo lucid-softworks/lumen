@@ -7251,6 +7251,19 @@ pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     let Op::LoadLocal(local) = chunk.ops[head as usize] else {
         return 0;
     };
+    if let Some(plan) = regexp_loop::collect::parse(&chunk.ops, head as usize) {
+        // JitWideSlots has expanded the full live frame for this helper.
+        let slots = unsafe { std::slice::from_raw_parts_mut(ctx.slots, ctx.n_slots) };
+        return plan
+            .run(
+                unsafe { &mut *ctx.interp },
+                chunk,
+                &env,
+                head as usize,
+                slots,
+            )
+            .is_some() as u64;
+    }
     let bound = match chunk.ops[head as usize + 1] {
         Op::Const(c) => &chunk.consts[c as usize],
         Op::LoadLocal(j) => unsafe { &*ctx.slots.add(j as usize) },

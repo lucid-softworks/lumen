@@ -24,6 +24,38 @@ impl Props {
         }
     }
 
+    /// Commit a batch of plain elements to an empty or packed ordinary array.
+    /// The caller proves extensibility and absence of inherited indexed setters.
+    /// A decline must leave the array untouched.
+    pub(crate) fn extend_packed_array(&mut self, values: Vec<Value>) -> Option<()> {
+        if !self.elem_mode.get()
+            || self.proto_flag.get()
+            || self.has_far.get()
+            || self.entries.len() != 1
+            || self.elems.len() != 0
+            || self.elems.index.get().is_some()
+        {
+            return None;
+        }
+        let length = self.length_property()?;
+        let len = self.elems.packed_ref().map_or(0, |p| p.len());
+        if length.accessor()
+            || !length.writable()
+            || !matches!(length.value(), Value::Num(n) if n == len as f64)
+            || len + values.len() > crate::interpreter::MAX_ARRAY_OP_LEN
+        {
+            return None;
+        }
+        self.note_structural();
+        if !self.elems.packed_is_some() {
+            self.reserve_dense_exact(values.len(), false);
+        }
+        let packed = self.elems.packed_mut().unwrap();
+        packed.extend(values.into_iter().map(Property::plain));
+        self.entries[0].1.set_value(Value::Num(packed.len() as f64));
+        Some(())
+    }
+
     /// Represent a very small holey array with keyless packed property slots. `Value::Empty`
     /// remains an absent property to every reflective operation, but a later indexed write can
     /// activate the already-allocated slot without allocating an index string or growing the

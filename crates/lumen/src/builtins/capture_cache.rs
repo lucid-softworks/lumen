@@ -36,11 +36,12 @@ pub(super) fn items<'a>(
 }
 
 impl CaptureCache {
-    pub(super) fn exec(
+    pub(crate) fn exec(
         &mut self,
         re: &Rc<Regex>,
         text: &Rc<ReText>,
         start: usize,
+        materialize: bool,
     ) -> Option<(Captures, Option<Rc<Props>>)> {
         if !re.cacheable_global_search() {
             return re.exec_text_shared(text, start).map(|caps| (caps, None));
@@ -66,6 +67,9 @@ impl CaptureCache {
             let caps = entry.captures.as_ref()?;
             // Only repeated searches merit a template. Bound the retained text,
             // including potentially overlapping captures inside lookarounds.
+            if !materialize {
+                return Some((caps.clone(), None));
+            }
             if entry.template.is_none()
                 && Interp::compact_builtin_arrays()
                 && caps.len() <= Props::INLINE_CAPACITY
