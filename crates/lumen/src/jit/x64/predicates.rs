@@ -381,8 +381,14 @@ pub(super) fn local_branch(
         (_, Some((4, _))) => None,
         _ => return,
     };
-    for off in [Some(lhs), other].into_iter().flatten() {
-        a.mem(&[0x41, 0x80], 0xbf, off);
+    let non_number = other
+        .filter(|_| equality && layout.rc_strong_off == 0)
+        .map(|rhs| (a.label(), rhs));
+    a.mem(&[0x41, 0x80], 0xbf, lhs);
+    a.bytes(&[4]);
+    a.jcc(0x85, non_number.map_or(slow, |(label, _)| label));
+    if let Some(rhs) = other {
+        a.mem(&[0x41, 0x80], 0xbf, rhs);
         a.bytes(&[4]);
         a.jcc(0x85, slow);
     }
@@ -408,6 +414,32 @@ pub(super) fn local_branch(
         equal,
     );
     a.jmp(different);
+
+    if let Some((label, rhs)) = non_number {
+        // Both equality modes compare two objects by identity and two strings
+        // by content. Borrow the locals and leave mixed tags, TDZ, and distinct
+        // equal-length string buffers to the ordinary load and comparison.
+        a.bind(label);
+        a.load_byte_r15(lhs);
+        a.mem(&[0x41, 0x38], 0x87, rhs); // cmp [r15+rhs], al
+        a.jcc(0x85, slow);
+        let compare = a.label();
+        a.bytes(&[0x3c, 6]); // string
+        a.jcc(0x84, compare);
+        a.bytes(&[0x3c, 8]); // object
+        a.jcc(0x85, slow);
+        a.bind(compare);
+        a.mem(&[0x49, 0x8b], 0x8f, lhs + 8); // rcx = lhs payload
+        a.mem(&[0x49, 0x8b], 0x97, rhs + 8); // rdx = rhs payload
+        a.bytes(&[0x48, 0x39, 0xd1]);
+        a.jcc(0x84, equal);
+        a.bytes(&[0x3c, 8]);
+        a.jcc(0x84, different);
+        let len = crate::lstr::LEN_OFF as u8;
+        a.bytes(&[0x8b, 0x49, len, 0x3b, 0x4a, len]);
+        a.jcc(0x85, different);
+        a.jmp(slow);
+    }
 }
 
 /// RDX contains a borrowed packed property. Follow own data properties in

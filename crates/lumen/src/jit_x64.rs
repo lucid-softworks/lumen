@@ -9,6 +9,11 @@ pub(crate) mod background;
 use background::Source;
 #[path = "jit/x64/array_loop.rs"]
 pub(super) mod array_loop;
+#[path = "jit/x64/closure_read.rs"]
+mod closure_read;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/search.rs"]
+mod search;
 #[path = "jit/x64/direct.rs"]
 mod direct;
 #[path = "jit/x64/elements.rs"]
@@ -1456,6 +1461,12 @@ fn emit_code(
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
         if let Some(jump) = back_edges[pc] {
+            #[cfg(target_os = "linux")]
+            if search::emit(&mut a, chunk, pc) {
+                let resume = a.label();
+                a.bind(resume);
+                loop_resume[pc] = resume;
+            }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
             #[cfg(target_os = "linux")]
@@ -1535,6 +1546,17 @@ fn emit_code(
                 a.store_pair_r13(0);
                 a.add_sp(16);
             }
+            Op::LoadClosureName(_, _, _, call) if rc_ok => {
+                if let Some(read) = chunk.closure_read(pc) {
+                    let slow = a.label();
+                    let done = a.label();
+                    read.emit(&mut a, layout, *call, slow);
+                    cold.push((slow, done, H_EXEC, pc as u32));
+                    a.bind(done);
+                } else {
+                    a.helper_spflag(H_EXEC, pc as u32, unwind);
+                }
+            }
             Op::LoadName(..) | Op::LoadNameForCall(..) => {
                 let done = a.label();
                 if let Some(entries) = prop_probes {
@@ -1613,7 +1635,10 @@ fn emit_code(
                 let done = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
-                predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, slow);
+                // A fused predicate miss can still use the ordinary inline load.
+                let load = a.label();
+                predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, load);
+                a.bind(load);
                 a.load_byte_r15(off);
                 a.bytes(&[0x83, 0xf8, 0x01]); // Empty is a TDZ throw
                 a.jcc(0x84, slow);
@@ -2072,7 +2097,7 @@ fn emit_code(
                     elements::read(&mut a, stub, slot, rc_strong, slow, done);
                 }
                 a.bind(slow);
-                a.helper_spflag(H_EXEC, pc as u32, unwind);
+                a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),

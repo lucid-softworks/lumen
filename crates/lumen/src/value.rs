@@ -1384,6 +1384,21 @@ impl Property {
         self.packed.tag() == PACK_STR
     }
 
+    /// Compare a data property without creating a temporary string owner.
+    #[inline]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn string_equals(&self, other: &crate::lstr::LStr) -> bool {
+        if !self.is_string() {
+            return false;
+        }
+        // The tag proves this is an LStr word. The borrowed property owns
+        // it throughout the comparison, so this view must never drop it.
+        let text = std::mem::ManuallyDrop::new(unsafe {
+            self.packed.read_word::<crate::lstr::LStr>()
+        });
+        *text == *other
+    }
+
     #[inline]
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) fn object_identity(&self) -> Option<usize> {
