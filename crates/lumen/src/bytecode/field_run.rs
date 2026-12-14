@@ -66,8 +66,18 @@ pub(crate) unsafe extern "C" fn enter(raw: *mut crate::jit::JitCtx, pc: u32, n: 
         let start = cache as usize;
         let Some(next) = chunk.caches[start..start + super::PROP_IC_WAYS]
             .iter()
-            .find_map(|way| {
-                let st = way.get();
+            .map(|way| way.get())
+            .chain(
+                std::iter::once_with(|| {
+                    unsafe { &*ctx.interp }.creation_candidate(
+                        shape,
+                        &chunk.names[name as usize],
+                        proto,
+                    )
+                })
+                .flatten(),
+            )
+            .find_map(|st| {
                 (st.depth == IC_CREATE
                     && st.recv_shape == shape
                     && st.mid_shape == epoch

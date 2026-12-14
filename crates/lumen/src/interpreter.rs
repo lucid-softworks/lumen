@@ -979,6 +979,9 @@ pub struct Interp {
     /// shape probe as the per-site ways, so stale entries are misses, never wrong hits — the
     /// table needs no invalidation.
     pub(crate) stub_cache: Vec<std::cell::Cell<StubEntry>>,
+    // Overflow for shared initialization sites with many distinct prototypes.
+    // Own the name so recycled chunk addresses cannot alias a different key.
+    creation_cache: Vec<Option<(Rc<str>, crate::bytecode::IcState)>>,
     /// Freelist of fixed-size raw frame buffers ([`crate::jit::FRAME_BUF`] `Value`s each) for the
     /// JIT fast call's slots + operand stack — a pop and pointer math per call instead of `Vec`
     /// bookkeeping. Buffers hold no live values while pooled.
@@ -1636,6 +1639,7 @@ impl Interp {
             stub_cache: vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_SIZE],
             frame_pool: FramePool(Vec::new()),
             creation_pins: Default::default(),
+            creation_cache: Vec::new(),
             global_env_pins: Vec::new(),
             cur_coro: 0,
             jit_helpers: crate::jit::helper_table(),
@@ -3193,6 +3197,27 @@ impl Interp {
         Ok(())
     }
 
+    #[inline]
+    fn creation_slot(shape: u32, name: &str, proto: usize) -> usize {
+        (stub_slot(shape, name) ^ (proto >> 4) ^ (proto >> 12)) & (STUB_CACHE_SIZE - 1)
+    }
+
+    /// Only a candidate. The consumer must still validate prototype identity
+    /// and epoch exactly as for a site-local creation entry.
+    #[inline]
+    pub(crate) fn creation_candidate(
+        &self,
+        shape: u32,
+        name: &Rc<str>,
+        proto: usize,
+    ) -> Option<crate::bytecode::IcState> {
+        let (key, state) = self
+            .creation_cache
+            .get(Self::creation_slot(shape, name, proto))?
+            .as_ref()?;
+        (state.recv_shape == shape && Rc::ptr_eq(key, name)).then_some(*state)
+    }
+
     fn try_ic_set(
         &mut self,
         o: &Gc,
@@ -3228,6 +3253,14 @@ impl Interp {
                             .set_value(std::mem::take(v));
                         return true;
                     }
+                }
+            }
+        }
+        if !self.creation_cache.is_empty() && cache.get().depth == crate::bytecode::IC_CREATE {
+            let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
+            if let Some(st) = self.creation_candidate(b.props.shape(), name, proto) {
+                if st.try_create(&mut b, name, v) {
+                    return true;
                 }
             }
         }
@@ -3352,6 +3385,16 @@ impl Interp {
         }
         b.props
             .insert(name.clone(), Property::plain(std::mem::take(v)));
+        // Save the displaced proof, leaving monomorphic sites allocation-free.
+        let old = self.ic_way(cache, crate::bytecode::PROP_IC_WAYS - 1).get();
+        if old.depth == IC_CREATE && old.mid_shape == epoch {
+            let proto = ((u64::from(old.mid2_shape) << 32) | u64::from(old.slot)) as usize;
+            let slot = Self::creation_slot(old.recv_shape, name, proto);
+            if self.creation_cache.is_empty() {
+                self.creation_cache.resize(STUB_CACHE_SIZE, None);
+            }
+            self.creation_cache[slot] = Some((name.clone(), old));
+        }
         self.ic_insert(
             cache,
             IcState {
