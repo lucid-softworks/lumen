@@ -222,10 +222,11 @@ impl Planner<'_> {
             // Call probes and guarded property operations expand to many more
             // bytes than simple bytecodes. Outside loops, prefer reusing a
             // sizeable compiled body over copying it into each caller. Preserve
-            // small wrappers, loop fusion opportunities and explicit overrides.
+            // simple arithmetic, small wrappers, loop fusion and explicit overrides.
             if cfg!(all(target_os = "linux", target_arch = "x86_64"))
                 && !in_loop
                 && callee_chunk.ops.len() > 12
+                && (!callee_chunk.caches.is_empty() || !callee_chunk.call_caches.is_empty())
                 && callee_chunk
                     .jit
                     .get()
