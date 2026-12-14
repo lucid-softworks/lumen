@@ -286,6 +286,19 @@ impl Asm {
         self.bytes(&(-24i32).to_le_bytes());
         self.add_sp(-16);
     }
+    /// Truncate both doubles before touching the destination. Invalid
+    /// conversions (including the ambiguous -2^63) resume ordinary JS.
+    /// Clobbers rax, rcx and r11. Keep r10 live for call fallback.
+    fn checked_bitop(&mut self, op: &Op, lhs: u8, rhs: u8, dst: u8, slow: usize) {
+        self.bytes(&[0x49, 0xbb]);
+        self.bytes(&i64::MIN.to_le_bytes());
+        for (reg, src) in [(0, lhs), (1, rhs)] {
+            self.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
+            self.bytes(&[0x4c, 0x39, 0xd8 | reg]);
+            self.jcc(0x84, slow);
+        }
+        self.bitop_result(op, dst);
+    }
     fn bitop_result(&mut self, op: &Op, dst: u8) {
         match op {
             Op::BitAnd => self.bytes(&[0x21, 0xc8]),
@@ -914,7 +927,8 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x45, 0x0f, 0xb6, 0x88]);
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
     a.bytes(&[0x41, 0x83, 0xf9, 3]);
-    a.jcc(0x87, miss);
+    let special = a.label();
+    a.jcc(0x87, special);
 
     let guard_object = |a: &mut Asm, cache_shape: u32, receiver: bool| {
         a.mem(&[0x4d, 0x8d], 0x9a, rcv); // r11 = Object
@@ -1001,6 +1015,43 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&entry_size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]); // rax+=r9
     emit_cloned_prop(a, accessor, value, strong, slow);
+    a.jmp(done);
+
+    // IC_ABSENT stores the number of ordinary objects in slot. Recheck
+    // every shape on the live chain, including the terminating null.
+    // An array or wrapper may supply properties outside its shape, even
+    // when this probe also accepts such receivers for positive lookups.
+    a.bind(special);
+    a.bytes(&[0x41, 0x81, 0xf9]);
+    a.bytes(&u32::from(crate::bytecode::IC_ABSENT).to_le_bytes());
+    a.jcc(0x85, miss);
+    a.mem(&[0x45, 0x8b], 0x88, IC_OFF_SLOT as i32); // r9d = levels
+    let last = a.label();
+    for (i, offset) in [
+        IC_OFF_RECV_SHAPE,
+        IC_OFF_MID_SHAPE,
+        IC_OFF_MID2_SHAPE,
+        IC_OFF_HOLDER_SHAPE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        guard_object(a, offset, false);
+        a.bytes(&[0x41, 0x83, 0xf9, i as u8 + 1]);
+        if i < 3 {
+            a.jcc(0x84, last);
+            follow_proto(a);
+        } else {
+            a.jcc(0x85, miss);
+        }
+    }
+    a.bind(last);
+    a.mem(&[0x49, 0x83], 0xbb, proto);
+    a.bytes(&[0]);
+    a.jcc(0x85, miss);
+    a.mov_pair_imm(0, 0); // undefined
+    a.store_pair_r13(0);
+    a.add_sp(16);
     a.jmp(done);
     a.bind(miss);
     a.bytes(&[0x49, 0x81, 0xc0]); // next cache way
@@ -2052,8 +2103,9 @@ fn emit_code(
                 };
                 let slow = a.label();
                 let done = a.label();
-                if site.length {
+                if site.length && layout.valid {
                     fast_paths::array_length(&mut a, layout, Some(recv), done);
+                    fast_paths::string_length(&mut a, Some(recv), done);
                 }
                 // A site can become polymorphic after compilation. Consult its
                 // live ways on a snapshot miss before falling back to Rust.
@@ -2095,6 +2147,7 @@ fn emit_code(
                 if let Some(probes) = prop_probes {
                     if chunk.site(pc).length {
                         fast_paths::array_length(&mut a, layout, None, done);
+                        fast_paths::string_length(&mut a, None, done);
                     }
                     a.cmp_byte_r13(-16, 8);
                     a.jcc(0x85, slow);

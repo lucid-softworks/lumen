@@ -70,7 +70,20 @@ pub(super) fn emit(
                 reads_this = true;
                 depth += 1;
             }
-            Op::Add | Op::Sub | Op::Mul | Op::Div if depth >= 2 => depth -= 1,
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+                if depth >= 2 =>
+            {
+                depth -= 1
+            }
             _ => return None,
         }
         if depth > 6 {
@@ -126,6 +139,12 @@ pub(super) fn emit(
                     miss,
                 );
                 depth += 1;
+            }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                depth -= 1;
+                a.bytes(&[0x89, 0xca]); // preserve the method flag across the shift count
+                a.checked_bitop(&op, depth - 1, depth, depth - 1, miss);
+                a.bytes(&[0x89, 0xd1]);
             }
             _ => {
                 depth -= 1;

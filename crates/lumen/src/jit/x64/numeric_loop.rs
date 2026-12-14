@@ -435,16 +435,8 @@ pub(super) fn emit(
                 } else {
                     bailouts.push((slow, pc, depth));
                 }
-                a.bytes(&[0x49, 0xba]);
-                a.bytes(&i64::MIN.to_le_bytes());
-                for rhs in 0..=1 {
-                    // cvttsd2si rax/rcx,xmm. Invalid conversions return i64::MIN.
-                    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | rhs << 3 | (depth - 2 + rhs)]);
-                    a.bytes(&[0x4c, 0x39, 0xd0 | rhs]);
-                    a.jcc(0x84, slow);
-                }
                 depth -= 1;
-                a.bitop_result(&op, depth - 1);
+                a.checked_bitop(&op, depth - 1, depth, depth - 1, slow);
             }
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 // Compare as > or >= so unordered always takes the false edge.

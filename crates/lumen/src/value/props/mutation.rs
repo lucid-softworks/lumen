@@ -100,6 +100,26 @@ impl Props {
         self.shape = shape;
     }
 
+    /// Install an ordinary builtin data property. Small maps with no hash
+    /// index need no side-table updates for a non-index, non-memoized name.
+    pub(crate) fn insert_data(&mut self, name: &str, value: Value) {
+        if self.entries.len() < INDEX_THRESHOLD
+            && self.elems.index.get().is_none()
+            && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && !matches!(name, "length" | "prototype")
+            && name.len() <= 64
+            && !self.entries.iter().any(|(key, _)| &**key == name)
+        {
+            let (key, shape) = super::shapes::named_transition(self.shape, name);
+            self.note_structural();
+            self.reserve_entry();
+            self.entries.push((key, Property::plain(value)));
+            self.shape = shape;
+        } else {
+            self.insert(name, Property::plain(value));
+        }
+    }
+
     pub(crate) fn insert(&mut self, key: impl AsRef<str> + Into<Rc<str>>, prop: Property) {
         // Updates retain the entry's existing key. Delay owning a borrowed name until a new
         // entry actually needs it (iterator state and array metadata are updated frequently).
@@ -248,5 +268,44 @@ impl Props {
             }
         }
         true
+    }
+}
+
+#[test]
+fn borrowed_data_names_match_generic_insertion() {
+    for array in [false, true] {
+        for _ in 0..3 {
+            let mut cached = Props::new();
+            let mut generic = Props::new();
+            if array {
+                cached.mark_array();
+                generic.mark_array();
+            }
+            let names = [
+                "alpha",
+                "beta",
+                "alpha",
+                "3",
+                "length",
+                "prototype",
+                "00",
+                "constructor",
+                "x",
+                "y",
+                "z",
+                "longer",
+                "beta",
+            ];
+            for (idx, name) in names.into_iter().enumerate() {
+                cached.insert_data(name, Value::Num(idx as f64));
+                generic.insert(name, Property::plain(Value::Num(idx as f64)));
+                assert_eq!(cached.shape(), generic.shape());
+                assert_eq!(cached.slot_of(name), generic.slot_of(name));
+                assert!(
+                    matches!(cached.get(name).unwrap().value(), Value::Num(n) if n == idx as f64)
+                );
+            }
+            assert_eq!(cached.entries.len(), generic.entries.len());
+        }
     }
 }

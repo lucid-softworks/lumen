@@ -1375,6 +1375,11 @@ impl Property {
     }
 
     #[inline]
+    pub(crate) fn holds_string(&self, input: &crate::lstr::LStr) -> bool {
+        self.packed.0 == (PACK_STR | input.as_ptr() as u64)
+    }
+
+    #[inline]
     pub(crate) fn is_string(&self) -> bool {
         self.packed.tag() == PACK_STR
     }
@@ -1501,7 +1506,7 @@ pub(crate) fn canonical_index(k: &str) -> Option<u32> {
 
 /// Convenience: define a plain own data property by key/value.
 pub fn set_data(obj: &Gc, key: &str, value: Value) {
-    obj.borrow_mut().props.insert(key, Property::plain(value));
+    obj.borrow_mut().props.insert_data(key, value);
 }
 
 /// Convenience: define a non-enumerable builtin property by key/value.
