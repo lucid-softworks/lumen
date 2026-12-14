@@ -61,7 +61,15 @@ pub(crate) fn plan_inlines(
             INLINE_SOURCE_OP_BUDGET
         });
     let mut budget = limit.saturating_sub(chunk.ops.len());
-    plan_inlines_at(chunk, caller, global_env, caller_env, 0, &mut budget)
+    plan_inlines_at(
+        chunk,
+        caller,
+        global_env,
+        caller_env,
+        0,
+        &mut budget,
+        pipeline,
+    )
 }
 
 // Keep a short method pipeline in one frame if multiple hot callees
@@ -115,13 +123,20 @@ fn plan_inlines_at(
     caller_env: *const std::cell::RefCell<crate::interpreter::Scope>,
     depth: u32,
     budget: &mut usize,
+    pipeline: bool,
 ) -> crate::fasthash::FastMap<u32, InlinePlanEntry> {
     let max_ops = std::env::var("LUMEN_INLINE_MAX_OPS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
-            if depth == 0 && loop_pipeline(chunk) {
+            if depth == 0 && pipeline {
                 192
+            } else if depth == 1 && pipeline {
+                // Splicing an outer loop alone can strand its inner loop
+                // behind a call. Give each stage the direct-call allowance,
+                // including calls in its prologue and tail. All splices
+                // still share the pipeline's source-op budget.
+                96
             } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && depth > 0 {
                 // Nested splices duplicate the callee in every enclosing caller.
                 // Keep the full budget for direct calls, but limit expansion down
@@ -139,6 +154,7 @@ fn plan_inlines_at(
         depth,
         budget,
         max_ops,
+        pipeline,
         log: std::env::var_os("LUMEN_TIER_LOG").is_some(),
         admission: std::env::var_os("LUMEN_INLINE_ADMISSION").is_some(),
     };
@@ -173,6 +189,7 @@ struct Planner<'a> {
     depth: u32,
     budget: &'a mut usize,
     max_ops: usize,
+    pipeline: bool,
     log: bool,
     admission: bool,
 }
@@ -249,7 +266,15 @@ impl Planner<'_> {
             *budget -= inline_cost;
             let uses_this = callee_chunk.uses_this();
             let nested = if !closure_reads && depth < INLINE_MAX_DEPTH && *budget > 0 {
-                plan_inlines_at(callee_chunk, f, global_env, callee_env, depth + 1, budget)
+                plan_inlines_at(
+                    callee_chunk,
+                    f,
+                    global_env,
+                    callee_env,
+                    depth + 1,
+                    budget,
+                    self.pipeline,
+                )
             } else {
                 Default::default()
             };
