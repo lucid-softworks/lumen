@@ -33,6 +33,42 @@ fn pointer(a: &mut Asm, offset: i32, tag: u64, miss: usize) {
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]);
 }
 
+// When a bounds check leads into an inlined method, a loop often
+// reuses exactly the receiver already owned by its private frame slot.
+// Verify the current method and slot before eliding the clone and store.
+fn inline_entry(a: &mut Asm, source: &Source<'_>, layout: &JitLayout, pcs: &[usize], at: usize) {
+    let [recv, Op::GetMethod(..), Op::InlineGuard(..), Op::Pop, Op::StoreLocal(dst), _, ..] =
+        &source.jit_ops()[at..]
+    else {
+        return;
+    };
+    let recv = match recv {
+        Op::LoadThis => PropRecv::This,
+        Op::LoadLocal(s) => PropRecv::Slot(*s),
+        _ => return,
+    };
+    let Some(target) = source.site(at + 2).guard.filter(|g| g.argc == 0) else {
+        return;
+    };
+    let Some(method) = source.site(at + 1).preferred else {
+        return;
+    };
+    // A miss here resumes after the proven comparison.
+    let miss = pcs[at];
+    emit_prop_receiver(a, recv, miss);
+    let off = 16 * i32::from(*dst);
+    a.mem(&[0x41, 0x80], 0xbf, off);
+    a.bytes(&[8]);
+    a.jcc(0x85, miss);
+    a.mem(&[0x4d, 0x3b], 0x97, off + 8); // cmp r10, [r15 + off + 8]
+    a.jcc(0x85, miss);
+    if super::emit_prop_word(a, layout, method, None, miss)
+        && super::predicates::target(a, layout, target, true, miss)
+    {
+        a.jmp(pcs[at + 5]);
+    }
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
@@ -42,19 +78,45 @@ pub(super) fn emit(
     pc: usize,
 ) -> Option<usize> {
     let ops = source.jit_ops();
-    let at = match &ops[pc..] {
+    // If the call is inside another inlined frame, the bounds check can
+    // still use the same guarded inputs and continue at the inlined body.
+    let (index, text, call_at, below) = match &ops[pc..] {
         [index, text, Op::GetProp(..), Op::Lt, Op::JumpIfFalse(_), recv, Op::GetMethod(..), arg, Op::CallWithThis(1, _), _, ..]
-            if same(*text, *recv) && same(*index, *arg) && source.site(pc + 2).length =>
+            if same(*text, *recv)
+                && same(*index, *arg)
+                && source.site(pc + 2).length
+                && source.site(pc + 6).code_unit =>
         {
-            pc + 5
+            (pc, pc + 1, Some(pc + 5), pc + 5)
         }
-        [_, Op::GetMethod(..), _, Op::CallWithThis(1, _), _, ..] => pc,
+        [_, _, Op::GetProp(..), Op::Lt, Op::JumpIfFalse(_), _, ..]
+            if source.site(pc + 2).length =>
+        {
+            (pc, pc + 1, None, pc + 5)
+        }
+        [_, _, Op::GetProp(..), Op::Lt, Op::JumpIfFalsePeek(_), Op::Pop, _, ..]
+            if source.site(pc + 2).length =>
+        {
+            (pc, pc + 1, None, pc + 6)
+        }
+        [_, _, Op::GetProp(..), Op::Ge, Op::JumpIfFalse(t), _, ..]
+            if source.site(pc + 2).length =>
+        {
+            (pc, pc + 1, None, *t as usize)
+        }
+        [_, Op::GetMethod(..), _, Op::CallWithThis(1, _), _, ..]
+            if source.site(pc + 1).code_unit =>
+        {
+            (pc + 2, pc, Some(pc), pc)
+        }
         _ => return None,
     };
-    let (text_slot, _) = field(ops[at])?;
-    let method = source.site(at + 1);
-    let call = source.site(at + 3).cache;
-    if !interp.valid || !method.code_unit || call == 0 {
+    let (text_slot, _) = field(ops[text])?;
+    let arg = ops[index];
+    if !matches!(arg, Op::LoadLocal(_)) && field(arg).is_none() {
+        return None;
+    }
+    if !interp.valid || call_at.is_some_and(|at| source.site(at + 3).cache == 0) {
         return None;
     }
     let offsets = prop_probe_offsets(layout)?;
@@ -62,9 +124,6 @@ pub(super) fn emit(
     let depth = i32::try_from(interp.depth).ok()?;
     let tick = i32::try_from(interp.gc_tick).ok()?;
     let data = i32::try_from(layout.gc_data_off).ok()?;
-    let arg = ops[at + 2];
-    let index = if at == pc { at + 2 } else { pc };
-    let text = if at == pc { at } else { pc + 1 };
     let miss = a.label();
     let entry = |a: &mut Asm, slot: Option<u16>, i| {
         emit_prop_receiver(a, slot.map_or(PropRecv::This, PropRecv::Slot), miss);
@@ -97,6 +156,14 @@ pub(super) fn emit(
     a.bytes(&[0x48, 0x39, 0xc1]);
     a.jcc(0x83, miss);
 
+    let Some(at) = call_at else {
+        inline_entry(a, source, layout, pcs, below);
+        a.jmp(pcs[below]);
+        a.bind(miss);
+        return Some(pc + 5);
+    };
+    let method = source.site(at + 1);
+    let call = source.site(at + 3).cache;
     // Look up the actual method on this realm's String prototype. Its
     // name only selects candidates. The live call cache proves identity.
     a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]);
