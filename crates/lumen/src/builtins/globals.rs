@@ -10,6 +10,23 @@ pub(super) fn install_globals(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     global_fn(it, "parseInt", 2, |i, _t, a| {
+        // Decimal Number::toString uses fixed notation in [1e-6, 1e21).
+        // Above the safe integer range the number is already integral,
+        // and its decimal representation round-trips to the same double.
+        // -0 stringifies as "0", but a negative fraction parses to -0.
+        if let [Value::Num(x), rest @ ..] = a {
+            if matches!(
+                rest.first(),
+                None | Some(Value::Undefined | Value::Num(0.0 | 10.0))
+            ) {
+                if *x == 0.0 {
+                    return Ok(Value::Num(0.0));
+                }
+                if (1e-6..1e21).contains(&x.abs()) {
+                    return Ok(Value::Num(x.trunc()));
+                }
+            }
+        }
         let s = ab(i.to_string(&arg(a, 0)))?;
         // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
         let radix = match arg(a, 1) {
@@ -172,6 +189,14 @@ fn parse_int(s: &str, mut radix: u32) -> f64 {
     }
     if !(2..=36).contains(&radix) {
         return f64::NAN;
+    }
+    // A decimal prefix with more than 15 digits can exceed the exact
+    // integer range. Round once, not at each multiply and add. The prefix
+    // is ASCII, so the byte count always ends on a UTF-8 boundary.
+    if radix == 10 && body.len() > 15 {
+        let end = body.bytes().take_while(u8::is_ascii_digit).count();
+        let value = body[..end].parse::<f64>().unwrap_or(f64::NAN);
+        return if neg { -value } else { value };
     }
     let mut acc = 0.0;
     let mut any = false;

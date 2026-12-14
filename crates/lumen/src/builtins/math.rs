@@ -33,7 +33,10 @@ pub(super) fn install_math(it: &mut Interp) {
     macro_rules! unary {
         ($name:expr, $f:expr) => {
             it.def_method(&math, $name, 1, |i, _t, a| {
-                let x = ab(i.to_number(&arg(a, 0)))?;
+                let x = match a.first() {
+                    Some(Value::Num(x)) => *x,
+                    _ => ab(i.to_number(&arg(a, 0)))?,
+                };
                 Ok(Value::Num($f(x)))
             });
         };
