@@ -37,25 +37,38 @@ function sitemap(routes) {
 }
 
 function measure(name, fn, input) {
-  var checksum = 0, elapsed = 0;
-  for (var edit = 0; edit < 8; edit++) {
+  var checksum = 0, start = Date.now();
+  for (var edit = 0; edit < 32; edit++) {
     if (typeof input === "string") input += " new_" + edit + ".*-";
     else input[edit] = edit % 2 ? "/x/" + edit + "/😀?" : "[info] shard-2: " + edit;
-    var start = Date.now();
     for (var pass = 0; pass < 24; pass++) {
       /reset(.)/.exec("reset!");
       var result = fn(input);
       var state = RegExp.lastMatch + ":" + RegExp.$1;
       checksum = (checksum * 17 + state.length + (typeof result === "string" ? result.length : result)) | 0;
     }
-    elapsed += Date.now() - start;
     var text = result + "|" + state;
     for (var j = 0; j < text.length; j++) checksum = (checksum * 33 ^ text.charCodeAt(j));
   }
-  console.log(name + " " + checksum + " " + elapsed + "ms");
+  console.log(name + " " + checksum + " " + (Date.now() - start) + "ms");
 }
-measure("events", totals, log);
-measure("lexer", identifiers, source);
-measure("routes", sitemap, paths);
-if (typeof module !== "undefined" && typeof module.exports === "function")
-  measure("escape-string-regexp", module.exports, source);
+// Prepend "var stream = true;" for the changing-every-call control.
+function runStream() {
+  var start = Date.now(), check = 0;
+  for (var n = 0; n < 200; n++) {
+    log[n % 90] = "[err] shard-" + (n % 11) + ": " + (n * 31);
+    paths[n % 90] = "/site/" + n + "/shop/" + n + "?x=1";
+    check += totals(log) + sitemap(paths).length + identifiers(source + n).length;
+  }
+  console.log("stream " + check + " " + (Date.now() - start));
+}
+
+if (typeof stream !== "undefined" && stream === true) {
+  runStream();
+} else {
+  measure("events", totals, log);
+  measure("lexer", identifiers, source);
+  measure("routes", sitemap, paths);
+  if (typeof module !== "undefined" && typeof module.exports === "function")
+    measure("escape-string-regexp", module.exports, source);
+}
