@@ -27,6 +27,7 @@ pub(super) struct Site {
     pub guard: Option<Guard>,
     pub array: bool,
     pub string: bool,
+    pub code_unit: bool,
     pub length: bool,
     pub typeof_tag: Option<u8>,
 }
@@ -67,6 +68,7 @@ impl Site {
                 if let Op::GetMethod(n, _) = chunk.jit_ops()[pc] {
                     let name = chunk.jit_name(n);
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                    site.code_unit = matches!(name, "charCodeAt" | "codePointAt");
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
