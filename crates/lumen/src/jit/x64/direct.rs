@@ -156,10 +156,12 @@ unsafe extern "C" fn invoke(
     for k in argc..count {
         slots.add(k).cast::<u8>().write(0);
     }
-    let this = if method {
-        callee.sub(1).read()
+    // Move the receiver as one Value. Joining the two sources before the
+    // swap can split the payload into overlapping, unaligned stack spills.
+    let caller_this = if method {
+        replace(&mut ctx.this_val, callee.sub(1).read())
     } else {
-        Value::Undefined
+        take(&mut ctx.this_val)
     };
     let s = Saved {
         base: replace(&mut ctx.stack_base, slots.add(count)),
@@ -167,7 +169,7 @@ unsafe extern "C" fn invoke(
         env: replace(&mut ctx.env_raw, ic.env.cast()),
         parent: replace(&mut ctx.env_parent_raw, ptr::null()),
         chunk: replace(&mut ctx.chunk, ic.chunk_raw),
-        this: replace(&mut ctx.this_val, this),
+        this: caller_this,
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
         code: replace(&mut ctx.code_base, ic.code_mem),
@@ -204,6 +206,7 @@ pub(super) fn dispatch(
     method: bool,
     done: usize,
     unwind: usize,
+    checked: usize,
 ) {
     let miss = a.label();
     a.bytes(&[0x41, 0xf6, 0x80]);
@@ -214,8 +217,10 @@ pub(super) fn dispatch(
     a.bytes(&(u32::from(argc) * 2 + u32::from(method)).to_le_bytes());
     a.bytes(&[0xe8]);
     a.rel32(stub);
+    // invoke can clobber r8. A decline goes straight to the hit helper
+    // using the saved r10, never through the native intrinsic probes.
     a.bytes(&[0x48, 0x85, 0xc0]);
-    a.jcc(0x84, miss);
+    a.jcc(0x84, checked);
     a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
     a.jcc(0x85, unwind);
     a.jmp(done);

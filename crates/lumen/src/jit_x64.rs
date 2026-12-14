@@ -1943,6 +1943,19 @@ fn emit_code(
                             done,
                         );
                     }
+                    // User functions have no native intrinsic. Try the direct
+                    // entry first so they skip the native receiver checks.
+                    let checked = a.label();
+                    let stub = *direct_stub.get_or_insert_with(|| a.label());
+                    direct::dispatch(
+                        &mut a,
+                        stub,
+                        *argc,
+                        matches!(op, Op::CallWithThis(..)),
+                        done,
+                        unwind,
+                        checked,
+                    );
                     if *argc == 1 && rc_ok {
                         fast_paths::sqrt(
                             &mut a,
@@ -1970,15 +1983,7 @@ fn emit_code(
                             unwind,
                         );
                     }
-                    let stub = *direct_stub.get_or_insert_with(|| a.label());
-                    direct::dispatch(
-                        &mut a,
-                        stub,
-                        *argc,
-                        matches!(op, Op::CallWithThis(..)),
-                        done,
-                        unwind,
-                    );
+                    a.bind(checked);
                     a.helper_spflag_r10(H_CALL_HIT, unwind);
                     a.jmp(done);
                 }

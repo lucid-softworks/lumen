@@ -47,4 +47,24 @@ for (let i = 0; i < 100; i++) {
 }
 function many(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19) { return a0 + a19; }
 for (let i = 0; i < 80; i++) check(many(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20) === 21, 'large argument stack offset');
+// Alternate intrinsic, direct method and excess-argument fallback at the
+// same call site. A nested bare call must restore the outer receiver even
+// when the callee throws.
+function bare(value) {
+    'use strict';
+    if (this !== undefined) throw 'unexpected receiver';
+    if (value < 0) throw marker;
+    return value;
+}
+function nested(value) {
+    'use strict';
+    try { return bare(value) + this.base; }
+    catch (e) { if (e !== marker) throw e; return this.base; }
+}
+function noParams() { return this.base; }
+const mixed = [{run: Math.sqrt}, {base: 4, run: nested}, {base: 7, run: noParams}];
+for (let i = 0; i < 300; i++) {
+    check(method(mixed[i % 3], 9) === [3, 13, 7][i % 3], 'mixed call-site dispatch');
+    check(method(mixed[1], -1) === 4, 'receiver restored on throw');
+}
 'passed';
