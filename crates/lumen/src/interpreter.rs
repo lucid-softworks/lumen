@@ -8539,9 +8539,11 @@ mod gc_tests {
     #[test]
     fn completed_activations_retry_private_callbacks_without_retaining_results() {
         let mut engine = crate::Engine::new();
-        let parsed = crate::parser::parse_script("function callback() {}", false)
+        // Arrows have no prototype.constructor back edge. Ordinary functions
+        // may acquire that extra owner eagerly, depending on the target.
+        let parsed = crate::parser::parse_script("() => {}", false)
             .unwrap_or_else(|e| panic!("{}", e.message));
-        let Stmt::FuncDecl(func) = &parsed[0] else {
+        let Stmt::Expr(Expr::Func(func)) = &parsed[0] else {
             unreachable!()
         };
         let mut make = || {
