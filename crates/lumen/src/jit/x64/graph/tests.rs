@@ -880,3 +880,108 @@ fn formula_scratch_is_bounded_and_reset_after_overflow() {
     assert!(matches!(run(0.), Some(Value::Num(0.))));
     assert!(matches!(run(3.), Some(Value::Num(9.))));
 }
+
+#[test]
+fn private_setup_copies_cycles_but_keeps_scenario_arguments_live() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        var settings={weight:2}, published, previous;
+        function Result(){this.sum=0}
+        function Item(v){this.v=v;this.next=null}
+        Item.prototype.read=function(){return this.v};
+        function compute(n,edits){
+            published=new Result();
+            var head=new Item(1),tail=head;
+            for(var i=0;i<n;i++){
+                tail.next=new Item(settings.weight);
+                tail=tail.next;
+                tail.next=head;
+            }
+            for(var j=0;j<edits;j++){
+                published.sum=published.sum+head.read();
+                head.v=head.v+10;
+                head=head.next;
+            }
+            return published.sum
+        }
+        for(var warm=0;warm<150;warm++)compute(2,4);
+    "#,
+    );
+    let run = |e: &Engine, n, t| code.run(&e.interp, &[Value::Num(n), Value::Num(t)]);
+    let check =
+        |e: &Engine, n, t, want| assert!(matches!(run(e,n,t),Some(Value::Num(v)) if v==want));
+    check(&e, 2., 4., 16.);
+    check(&e, 2., 2., 3.);
+    assert!(code.setup.as_ref().unwrap().borrow().captured());
+    eval(&mut e, "previous=published");
+    check(&e, 2., 5., 28.);
+    assert_eq!(eval(&mut e, "previous!==published && previous.sum"), "3");
+    check(&e, 2., 0., 0.);
+    check(&e, 1., 3., 14.);
+    assert!(!code.setup.as_ref().unwrap().borrow().captured());
+    check(&e, 1., 4., 26.);
+    eval(&mut e, "settings.weight=7");
+    check(&e, 1., 4., 36.);
+    check(&e, 1., 2., 8.);
+    eval(&mut e, "previous=published");
+    assert!(run(&e, 1., 1100000.).is_none());
+    assert_eq!(eval(&mut e, "previous===published && published.sum"), "8");
+    check(&e, 1., 3., 19.);
+    eval(
+        &mut e,
+        "var hits=0; Item.prototype.read=function(){hits++;throw this.v}",
+    );
+    assert!(run(&e, 1., 2.).is_none());
+    assert_eq!(eval(&mut e, "try{compute(1,2)}catch(x){x+'/'+hits}"), "1/1");
+}
+
+#[test]
+fn private_setup_guards_construction_and_replays_only_private_work() {
+    let mut e = Engine::new();
+    let code = build(
+        &mut e,
+        r#"
+        function Line(q){this.q=q}
+        function compute(n, factor){
+            var a=new Array();
+            for(var i=0;i<n;i++)a.push(new Line(i));
+            var sum=0;
+            for(var j=0;j<n;j++)sum=sum+a[j].q*factor;
+            return sum
+        }
+        for(var warm=0;warm<150;warm++)compute(12,3)
+    "#,
+    );
+    let run = |e: &Engine, n, f| code.run(&e.interp, &[Value::Num(n), Value::Num(f)]);
+    for (n, f, want) in [
+        (12., 3., 198.),
+        (12., 0., 0.),
+        (12., 2., 132.),
+        (50., 1., 1225.),
+        (50., 2., 2450.),
+    ] {
+        assert!(matches!(run(&e,n,f),Some(Value::Num(v)) if v==want));
+    }
+    assert!(code.setup.as_ref().unwrap().borrow().captured());
+    // A large setup fits the arena but exceeds the template limit.
+    // Exercise cold execution, suspension, then disabled capture.
+    for _ in 0..3 {
+        assert!(matches!(run(&e, 10000., 1.), Some(Value::Num(49995000.))));
+        assert!(!code.setup.as_ref().unwrap().borrow().captured());
+    }
+    for _ in 0..2 {
+        assert!(matches!(run(&e, 50., 2.), Some(Value::Num(2450.))));
+    }
+    assert!(code.setup.as_ref().unwrap().borrow().captured());
+    eval(
+        &mut e,
+        "var writes=0;Object.defineProperty(Line.prototype,'q',{set:function(x){writes++;throw x}})",
+    );
+    assert!(run(&e, 50., 2.).is_none());
+    assert_eq!(
+        eval(&mut e, "try{compute(50,2)}catch(x){x+'/'+writes}"),
+        "0/1"
+    );
+}

@@ -368,7 +368,7 @@ pub(in super::super) fn plan(m: &Model, root: &Chunk, log: bool) -> Option<Plan>
         }
         // Capture a private snapshot at the loop header. This probe can only
         // execute the same bounded graph instructions as a regular entry.
-        let bytes = super::generate(m, root, false, Some((j, head)), None)?;
+        let bytes = super::generate(m, root, false, Some((j, head)), None, None)?;
         let mut data = m.arena.clone();
         data[2] = 0;
         data[3] = MISS;

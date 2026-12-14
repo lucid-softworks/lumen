@@ -15,6 +15,7 @@ mod visit;
 struct Emitter<'a> {
     m: &'a Model,
     probe: Option<(usize, usize)>,
+    boundary: Option<usize>,
     trace: Option<&'a trace::Plan>,
     a: Asm,
     labels: Vec<usize>,
@@ -31,6 +32,7 @@ pub(super) fn generate(
     log: bool,
     probe: Option<(usize, usize)>,
     trace: Option<&trace::Plan>,
+    boundary: Option<usize>,
 ) -> Option<Vec<u8>> {
     let mut a = Asm::new();
     let labels = (0..m.bodies.len()).map(|_| a.label()).collect();
@@ -77,6 +79,7 @@ pub(super) fn generate(
         forwarded: None,
         induction: None,
         probe,
+        boundary,
         trace,
     };
     if !m.persistent {
@@ -148,6 +151,21 @@ impl Emitter<'_> {
         let pcs: Vec<_> = ops.iter().map(|_| self.a.label()).collect();
         self.miss = self.a.label();
         let propagate = self.a.label();
+        let resume = if let Some(end) = self.boundary.filter(|_| num == 0) {
+            let normal = self.a.label();
+            let resume = self.a.label();
+            self.a.bytes(&[0x41, 0x8b, 0x87]);
+            self.imm(setup::CONTROL);
+            self.cmp(FRESH);
+            self.a.jcc(0x8c, normal);
+            self.a.bytes(&[0x41, 0x89, 0xc6, 0x45, 0x8b, 0xaf]);
+            self.imm(setup::CONTROL + 4);
+            self.a.jmp(resume);
+            self.a.bind(normal);
+            Some((end, resume))
+        } else {
+            None
+        };
         if let Some((test, a, b)) = (!self.m.persistent)
             .then(|| visit::Formula::branch(self.m, c))
             .flatten()
@@ -237,6 +255,22 @@ impl Emitter<'_> {
         let mut skip = 0;
         for (pc, &op) in ops.iter().enumerate() {
             self.a.bind(pcs[pc]);
+            if let Some((_, label)) = resume.filter(|&(end, _)| end == pc) {
+                // Return in carry, just like a side exit, but with the
+                // cursor and remaining budget saved for Rust to resume.
+                self.a.bytes(&[0x41, 0x83, 0xbf]);
+                self.imm(setup::CONTROL);
+                self.a.bytes(&[1]);
+                self.a.jcc(0x85, label);
+                self.a.bytes(&[0x45, 0x89, 0xb7]);
+                self.imm(setup::CONTROL);
+                self.a.bytes(&[0x45, 0x89, 0xaf]);
+                self.imm(setup::CONTROL + 4);
+                self.a.bytes(&[0xf9, 0xc3]);
+                self.a.bind(label);
+                self.forwarded = None;
+                self.induction = None;
+            }
             if self.probe == Some((num, pc)) {
                 self.load(0);
                 self.global(0x89, 4);

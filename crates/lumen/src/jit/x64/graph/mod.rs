@@ -2,10 +2,11 @@
 //! records or a snapshot of a uniquely owned graph. Generated code cannot
 //! call back into JS. Unsupported operations discard the working copy
 //! before any fields or captured bindings are published.
-pub(crate) mod private;
 mod emit;
 mod link;
+pub(crate) mod private;
 mod records;
+mod setup;
 
 use super::{sys, Asm, Chunk, Op, UpdKind};
 use crate::{
@@ -105,6 +106,7 @@ enum Input {
 }
 pub(crate) struct Code {
     records: Option<records::Plan>,
+    setup: Option<RefCell<setup::Setup>>,
     pub(crate) local_only: bool,
     mem: *mut u8,
     len: usize,
@@ -234,7 +236,11 @@ impl Code {
         if let Some(plan) = &self.records {
             return plan.run(i, self, &mut arena, entry);
         }
-        let result = unsafe { entry(arena.as_mut_ptr()) };
+        let result = if let Some(setup) = &self.setup {
+            setup.borrow_mut().run(&mut arena, entry)
+        } else {
+            unsafe { entry(arena.as_mut_ptr()) }
+        };
         if self.log && !self.reported.replace(true) {
             eprintln!(
                 "[graph] native return {result:x} output {:x} pc {}",
@@ -380,8 +386,14 @@ pub(crate) fn compile_call(
     } else {
         emit::trace::plan(&model, c, log)
     };
-    let bytes = emit::generate(&model, c, log, None, trace.as_ref())
-        .or_else(|| emit::generate(&model, c, log, None, None))?;
+    let boundary = if !persistent && trace.is_none() {
+        setup::boundary(c)
+    } else {
+        None
+    };
+    let setup = boundary.map(|end| RefCell::new(setup::Setup::new(&mut model, c, end)));
+    let bytes = emit::generate(&model, c, log, None, trace.as_ref(), boundary)
+        .or_else(|| emit::generate(&model, c, log, None, None, boundary))?;
     if log {
         eprintln!("[graph] compiled {} bytes", bytes.len());
     }
@@ -392,6 +404,7 @@ pub(crate) fn compile_call(
     Some(Box::new(Code {
         local_only: persistent && local_inputs(c),
         records,
+        setup,
         mem,
         len: bytes.len(),
         guards: model.guards,
