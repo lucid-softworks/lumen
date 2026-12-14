@@ -378,7 +378,6 @@ pub(super) fn function(
     if argc > 8
         || pcs.len() > 64
         || !chunk.jit_no_activation()
-        || !chunk.jit_var_force_resets().is_empty()
     {
         return;
     }

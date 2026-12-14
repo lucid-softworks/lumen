@@ -8318,6 +8318,36 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles("function f(x){ a: if (x) break a; }"));
     assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
 }
+#[test]
+fn loop_var_hoisting_preserves_existing_bindings() {
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for src in [
+            "function f(a){ for(var a; false;); return a } f(42) === 42",
+            "function f(a){ 'use strict'; for(var a=a+1; false;); return a } f(41) === 42",
+            "function f(a){ for(var a in {}); return a } f(42) === 42",
+            "function f(a){ for(var [a] of []); return a } f(42) === 42",
+            "function f(a=42){ for(var a; false;); return () => a } f()() === 42",
+            "function f(a){ var get=()=>a, before=get(); for(var a of [2,3]); return before+get() } f(39) === 42",
+            "function f(a){ for(var a=a+1; false;); return arguments[0] } f(41) === 42",
+            "function f(a){ eval('for(var a; false;);'); return a } f(42) === 42",
+            "function f(a){ try { for(var a=a.fail(); false;); } catch(e){ return a===e } }
+             f({ fail(){ throw this } })",
+            "function f(a){ for(var a; false;); return a } function call(x){ return f(x) }
+             for(var i=0; i<300; ++i) if(call(i)!==i) throw i;
+             var obj={}; call(obj)===obj && call('x')==='x' && call()===undefined",
+        ] {
+            let mut engine = Engine::new();
+            engine.interp.tier = tier;
+            engine.interp.tier_threshold = 0;
+            match engine.eval(src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}: {src}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {src}: {name}: {message}"),
+            }
+        }
+    }
+}
+
 
 #[test]
 fn bytecode_labelled_loops_match_interp() {

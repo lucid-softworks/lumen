@@ -197,7 +197,7 @@ impl Chunk {
     }
 
     fn parse_initializer_plan(&self) -> Option<InitializerPlan> {
-        if !self.var_force_resets.is_empty() || self.needs_env() || self.n_params > 128 {
+        if self.needs_env() || self.n_params > 128 {
             return None;
         }
         let mut pc = 0;

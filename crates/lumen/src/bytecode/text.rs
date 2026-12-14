@@ -571,9 +571,6 @@ impl Chunk {
         for (slot, v) in slots[..self.n_params].iter_mut().zip(args) {
             *slot = f.import(i, v.clone())?;
         }
-        for &s in &self.var_force_resets {
-            slots[s as usize] = V::UNDEF;
-        }
         for (slot, v) in slots[self.n_slots..].iter_mut().zip(&self.consts) {
             *slot = f.import(i, v.clone())?;
         }

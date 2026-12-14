@@ -157,7 +157,6 @@ fn eligible(c: &Chunk) -> bool {
     c.rest_slot.is_none()
         && !c.env_this
         && c.inline_frames.is_none()
-        && c.var_force_resets.is_empty()
         && c.ops.len() <= 512
         && c.n_slots <= 64
         && c.cap_inits.len() <= 64

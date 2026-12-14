@@ -306,8 +306,8 @@ pub struct CallIc {
     /// `Chunk::jit_frame()` at fill time: the callee frame shape without touching the chunk.
     pub n_params: u16,
     pub n_slots: u16,
-    /// Direct-call gates computed at fill: bit 0 = the chunk has NO `jit_var_force_resets`
-    /// (the asm sequence's tag-byte slot init suffices); bit 1 = the chunk needs the realm's
+    /// Direct-call gates computed at fill: bit 0 = no rest parameter to materialize;
+    /// bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
@@ -777,9 +777,6 @@ pub struct Chunk {
     /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
     /// covering common variadic helpers.
     arguments_slot: Option<u16>,
-    /// Slots reset to undefined after parameter seeding (the tree-walker's `for`-head var
-    /// hoisting overwrites same-named params; replicated bug-for-bug — it is the oracle).
-    var_force_resets: Vec<u16>,
     uses_this: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
@@ -2172,38 +2169,6 @@ fn compile_inner(
                     c.scope_bind(&name, slot, false);
                 }
             }
-            HoistOp::VarForce(name) => {
-                if captured.contains(&name) {
-                    // A for-head var shares one activation binding across iterations.
-                    // Var hoists precede functions and body code, so an existing var
-                    // is still undefined. Keep parameter resets on the interpreter.
-                    if c.cap_inits
-                        .iter()
-                        .any(|init| matches!(init, CapInit::Param(_, n) if &**n == name))
-                    {
-                        return None;
-                    }
-                    if !c.env_has(&name) {
-                        c.cap_inits.push(CapInit::Var(Rc::from(name.as_str())));
-                        c.env_bind(&name, false);
-                    }
-                    continue;
-                }
-                let slot = match c.lookup(&name) {
-                    Some((s, _)) => s,
-                    None => {
-                        let s = c.fresh_slot(&name);
-                        c.scope_bind(&name, s, false);
-                        s
-                    }
-                };
-                if (slot as usize) < func.params.len() {
-                    if func.params[slot as usize].default.is_some() {
-                        return None; // reset would clobber the default (oracle order differs)
-                    }
-                    c.var_force_resets.push(slot);
-                }
-            }
             HoistOp::Fn(name, f) => {
                 let fidx = c.funcs.len() as u16;
                 c.funcs.push(f.clone());
@@ -2299,7 +2264,6 @@ fn compile_inner(
         n_params: c.n_params,
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
-        var_force_resets: c.var_force_resets,
         uses_this: c.uses_this,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
@@ -2476,7 +2440,6 @@ struct Compiler {
     n_params: usize,
     rest_slot: Option<u16>,
     arguments_slot: Option<u16>,
-    var_force_resets: Vec<u16>,
     loops: Vec<LoopCtx>,
     /// Labels collected from an enclosing `Stmt::Labeled` chain, waiting to be attached to the next
     /// loop's `LoopCtx` (drained when that loop pushes its context).
@@ -4816,9 +4779,6 @@ pub fn run(
     if let Some(s) = chunk.arguments_slot {
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
-    for &s in &chunk.var_force_resets {
-        slots[s as usize] = Value::Undefined;
-    }
     drop(params);
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
@@ -5705,9 +5665,6 @@ impl VmCoro {
         for (k, a) in args.iter().take(chunk.n_params).enumerate() {
             slots[k] = a.clone();
         }
-        for &s in &chunk.var_force_resets {
-            slots[s as usize] = Value::Undefined;
-        }
         drop(params);
         VmCoro {
             chunk,
@@ -6516,10 +6473,7 @@ impl Chunk {
         if self.rest_slot.is_some() {
             return 0;
         }
-        let mut f = 0u8;
-        if self.jit_var_force_resets().is_empty() {
-            f |= 1;
-        }
+        let mut f = 1u8;
         #[cfg(all(
             any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "macos", target_os = "linux", target_os = "windows")
@@ -6561,9 +6515,6 @@ impl Chunk {
         }
         f
     }
-    pub(crate) fn jit_var_force_resets(&self) -> &[u16] {
-        &self.var_force_resets
-    }
     /// Whether const `k` is a trivially-copyable value the JIT may materialize inline.
     pub(crate) fn jit_const_copyable(&self, k: u32) -> bool {
         matches!(
@@ -6596,8 +6547,7 @@ impl Chunk {
     pub(crate) fn private_inputs(&self) -> Option<(&[CapInit], &[Rc<Function>])> {
         (!self.env_this
             && self.arguments_slot.is_none()
-            && self.rest_slot.is_none()
-            && self.var_force_resets.is_empty())
+            && self.rest_slot.is_none())
         .then_some((&self.cap_inits, &self.funcs))
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -8812,7 +8762,7 @@ unsafe fn jit_callstat(
             break 'r "emit: argc > 64";
         }
         if ic.direct & 1 == 0 {
-            break 'r "gate: var force resets";
+            break 'r "gate: rest parameter";
         }
         if ic.direct & 8 == 0 {
             break 'r "gate: frame > FRAME_BUF";
