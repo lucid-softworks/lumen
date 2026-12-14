@@ -106,7 +106,12 @@ pub(super) fn shape_fresh() -> u32 {
 /// Entry count up to which a `Props` runs without a hash index (linear-scan lookups, no hash
 /// allocation or rehash on insert). Most objects — instance fields, cons cells, literals — stay
 /// under it for their whole life.
-pub(super) const INDEX_THRESHOLD: usize = 8;
+pub(super) const INDEX_THRESHOLD: usize = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+{
+    16
+} else {
+    8
+};
 
 thread_local! {
     /// Interned key strings for small array indices — every dense array element key "0".."63"

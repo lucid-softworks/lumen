@@ -126,7 +126,8 @@ impl Props {
         self.iter().take(4).map(|(k, _)| &**k).collect()
     }
 
-    pub(crate) const PLAIN_FIELD_LIMIT: usize = shapes::INDEX_THRESHOLD;
+    // Bound constructor specialization independently of the hash index cutoff.
+    pub(crate) const PLAIN_FIELD_LIMIT: usize = 8;
     pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
 
     pub(crate) fn new() -> Props {

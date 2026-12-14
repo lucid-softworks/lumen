@@ -266,3 +266,23 @@ fn sparse_arrays_index_map_only_keys_without_allocating_dense_slots() {
     }
     assert!(dense.elems.index.get().is_none());
 }
+
+#[test]
+fn named_slots_survive_index_creation_and_reinsertion() {
+    let mut props = Props::new();
+    for n in 0..INDEX_THRESHOLD {
+        props.insert(format!("field{n}"), Property::plain(Value::Num(n as f64)));
+    }
+    assert!(props.elems.index.get().is_none());
+    props.insert("field1", Property::plain(Value::Bool(true)));
+    assert_eq!(props.slot_of("field1"), Some(1));
+    props.insert("extra", Property::plain(Value::Null));
+    assert_eq!(props.elems.index.get().unwrap().len(), INDEX_THRESHOLD + 1);
+    assert!(props.remove("field1"));
+    assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
+    props.insert("field1", Property::plain(Value::Bool(false)));
+    assert_eq!(props.slot_of("field1"), Some(INDEX_THRESHOLD));
+    for n in 2..INDEX_THRESHOLD {
+        assert_eq!(props.slot_of(&format!("field{n}")), Some(n - 1));
+    }
+}
