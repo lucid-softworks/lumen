@@ -735,6 +735,39 @@ pub(super) fn emit(
             load(a, home(s).unwrap(), s);
         }
     }
+    // Convert scaled read-only streams to pointer recurrences. On SysV
+    // the arithmetic templates leave these caller-saved GPRs free. The
+    // bitwise templates need scratch registers and can exit the integer
+    // path partway through the loop, so keep their original addressing.
+    let mut cursors = Vec::new();
+    if !cfg!(windows)
+        && !guard.reverse
+        && guard
+            .streams
+            .iter()
+            .filter(|s| s.index.scale.is_some())
+            .count()
+            <= 3
+        && !code
+            .iter()
+            .any(|op| matches!(op, Inst::Bitwise(..) | Inst::Write(..)))
+    {
+        let mut regs = [7u8, 6, 1, 2, 10, 11].into_iter();
+        for (i, stream) in guard.streams.iter().enumerate() {
+            if stream.index.scale.is_none() {
+                continue;
+            }
+            let (Some(base), Some(stride)) = (regs.next(), regs.next()) else {
+                break;
+            };
+            for (word, reg) in [base, stride].into_iter().enumerate() {
+                a.bytes(&[0x48 | (reg >> 3) << 2, 0x8b, 0x84 | (reg & 7) << 3, 0x24]);
+                a.bytes(&view(shadow, i, word));
+            }
+            a.bytes(&[0x48 | (stride >> 3), 0xc1, 0xe0 | (stride & 7), 3]); // elements to bytes
+            cursors.push((i, base, stride));
+        }
+    }
     a.bind(repeat);
     if guard.reverse {
         a.bytes(&[0x49, 0xff, 0xc9]);
@@ -768,6 +801,16 @@ pub(super) fn emit(
             }
             Inst::Binary(dst, op) => a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | (dst + 1)]),
             Inst::Read(dst, i) => {
+                if let Some(&(_, base, _)) = cursors.iter().find(|c| c.0 == i) {
+                    a.bytes(&[
+                        0xf2,
+                        0x40 | (base >> 3),
+                        0x0f,
+                        0x10,
+                        (dst << 3) | (base & 7),
+                    ]);
+                    continue;
+                }
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
                 a.bytes(&view(shadow, i, 0));
                 if guard.streams[i].index.scale.is_some() {
@@ -783,6 +826,13 @@ pub(super) fn emit(
                 write(a, layout, shadow, i);
             }
         }
+    }
+    for (_, base, stride) in cursors {
+        a.bytes(&[
+            0x48 | ((stride >> 3) << 2) | (base >> 3),
+            0x01,
+            0xc0 | ((stride & 7) << 3) | (base & 7),
+        ]);
     }
     if guard.reverse {
         a.bytes(&[0x4d, 0x85, 0xc9]);
@@ -976,4 +1026,41 @@ fn scaled_fields_check_ranges_and_refresh_owners() {
         false,
     )
     .unwrap();
+}
+
+#[test]
+fn distinct_strides_share_no_cursor_state() {
+    use crate::{bytecode::Tier, Engine};
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    e.eval(
+        r#"
+        function three(a,b,c,x,y,z,n) {
+            var sum=0;
+            for(var j=0;j<n;j++)
+                sum+=a[x*j]+b[y*j]+c[z*j]+a[x*j];
+            return sum;
+        }
+        function four(a,x,y,z,w,n) {
+            var sum=0;
+            for(var j=0;j<n;j++)
+                sum+=a[x*j]+a[y*j]+a[z*j]+a[w*j];
+            return sum;
+        }
+        var a=[];for(var i=0;i<256;i++)a.push(i);
+    "#,
+        false,
+    )
+    .unwrap();
+    TRIPS.set(0);
+    e.eval(
+        r#"
+        if(three(a,a,a,2,1,3,64)!==2016*8)throw 1;
+        if(four(a,2,1,3,4,64)!==2016*10)throw 2;
+    "#,
+        false,
+    )
+    .unwrap();
+    assert!(TRIPS.get() >= 128);
 }
