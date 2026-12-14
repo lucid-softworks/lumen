@@ -589,3 +589,92 @@ fn consecutive_field_creations_validate_the_entire_run_before_commit() {
         "#,
     );
 }
+
+#[test]
+fn nested_frame_storage_preserves_live_operands_and_exception_boundaries() {
+    // The debug interpreter uses native recursion for the reference run.
+    let script = r#"
+        function descend(n, token, alias) {
+            var a = token, b = alias, c = this, d = n + 2;
+            if (n === 0) {
+                if (token.fail) throw token;
+                return token.value;
+            }
+            return d + this.go(n-1, a, b, c, "unused") + (a === b && c === this);
+        }
+        function branch(o, token, n) {
+            try {
+                return token.value + o.go(n, token, token) + o.bias;
+            } catch (err) {
+                if (err !== token) throw err;
+                return token.value + o.bias;
+            }
+        }
+        function drive(o) {
+            var total = 0;
+            for (var i=0; i<500; i++) {
+                var x = {value:i, fail:i%7===0};
+                total += branch(o, x, i%5===0 ? 60 : 3);
+            }
+            return total;
+        }
+        drive({go:descend, bias:7})
+        "#;
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || compare(script))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn shared_constructor_and_recursive_methods_restore_the_callers_frame() {
+    compare(
+        r#"
+        function Box(x, next) {
+            this.x = x;
+            this.inner = next ? new Box(x+1, false) : null;
+        }
+        function pick(x) {
+            if (x < 0) throw this;
+            return this.bias + x;
+        }
+        function add(a,b,c) { return a.x + b + c.x; }
+        function walk(o, n) {
+            var sum = 0;
+            for (var i=0; i<n; i++) {
+                try {
+                    sum += add(new Box(i,false), o.pick(i%31-1), new Box(i,true).inner);
+                } catch (e) {
+                    if (e !== o) throw e;
+                    sum += o.pick(1);
+                }
+            }
+            return sum;
+        }
+        walk({pick:pick, bias:9}, 3000)
+        "#,
+    );
+}
+
+#[test]
+fn direct_frames_expose_the_caller_on_normal_and_throwing_paths() {
+    compare(
+        r#"
+        function observe(k) {
+            var caller = observe.caller;
+            if (k % 61 === 0) throw caller;
+            return caller === inner ? k : -1;
+        }
+        function inner(k) { return this.n + observe(k); }
+        function outer(o, k) {
+            try { return o.inner(k) + k; }
+            catch (e) { if (e !== inner) throw e; return -3; }
+        }
+        var total = 0, o = {n:12, inner:inner};
+        for (var k=0; k<5000; k++) total += outer(o, k);
+        total
+        "#,
+    );
+}

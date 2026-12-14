@@ -7530,6 +7530,16 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     threw: u32,
     _sp: *mut Value,
 ) -> u64 {
+    finish_frame(ctx, threw != 0, true) as u64
+}
+
+/// Non-pooled frames borrow storage from the caller. Drop their live values
+/// on all exits but never publish an interior pointer to the frame pool.
+pub(crate) unsafe fn finish_frame(
+    ctx: *mut crate::jit::JitCtx,
+    mut threw: bool,
+    pooled: bool,
+) -> bool {
     let ctx = &mut *ctx;
     let caller_uses_packed_slots = ctx.slots_packed;
     // Expand the packed callee once for the existing destructor loop. Assembly restores the
@@ -7543,35 +7553,18 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
         std::ptr::drop_in_place(p);
         p = p.add(1);
     }
-    // Slot drops with the shared-reference fast path (mirrors run_moved's exit loop).
-    let rc_dec_ok = i
-        .jit_layout
-        .get()
-        .is_some_and(|l| l.valid && l.rc_strong_off == 0);
-    for k in 0..ctx.n_slots {
-        let p = ctx.slots.add(k);
-        let tag = *(p as *const u8);
-        if tag < 5 {
-            continue;
+    drop_frame_slots(ctx.slots, ctx.n_slots, i);
+    if pooled {
+        // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
+        let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
+        if i.frame_pool.len() < 64 {
+            i.frame_pool.0.push(buf);
+        } else {
+            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                ctx.slots as *mut std::mem::MaybeUninit<Value>,
+                crate::jit::FRAME_BUF,
+            )));
         }
-        if rc_dec_ok && tag >= 6 {
-            let strong = *(p as *const usize).add(1) as *mut usize;
-            if *strong > 1 {
-                *strong -= 1;
-                continue;
-            }
-        }
-        std::ptr::drop_in_place(p);
-    }
-    // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
-    let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
-    if i.frame_pool.len() < 64 {
-        i.frame_pool.0.push(buf);
-    } else {
-        drop(Box::from_raw(std::slice::from_raw_parts_mut(
-            ctx.slots as *mut std::mem::MaybeUninit<Value>,
-            crate::jit::FRAME_BUF,
-        )));
     }
     // The callee's `this` binding lives in the shared ctx — drop it before the asm restores
     // the caller's value over it (a plain overwrite would leak a refcounted `this` per call).
@@ -7580,7 +7573,6 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     if let Some(f) = i.fn_frames.pop() {
         drop(f.extra);
     }
-    let mut threw = threw != 0;
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
         loop {
@@ -7603,7 +7595,35 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     }
     i.depth -= 1;
     ctx.slots_packed = caller_uses_packed_slots;
-    threw as u64
+    threw
+}
+
+#[inline(always)]
+pub(crate) unsafe fn drop_frame_slots(
+    slots: *mut Value,
+    count: usize,
+    i: &crate::interpreter::Interp,
+) {
+    // Slot drops with the shared-reference fast path (mirrors run_moved's exit loop).
+    let rc_dec_ok = i
+        .jit_layout
+        .get()
+        .is_some_and(|l| l.valid && l.rc_strong_off == 0);
+    for k in 0..count {
+        let p = slots.add(k);
+        let tag = *(p as *const u8);
+        if tag < 5 {
+            continue;
+        }
+        if rc_dec_ok && tag >= 6 {
+            let strong = *(p as *const usize).add(1) as *mut usize;
+            if *strong > 1 {
+                *strong -= 1;
+                continue;
+            }
+        }
+        std::ptr::drop_in_place(p);
+    }
 }
 
 /// The call template's inline-probe HIT entry: the emitted code already validated one way

@@ -3,7 +3,7 @@
 //! from one native frame. No IC borrow survives the call.
 use super::Asm;
 use crate::{
-    bytecode::{jit_direct_finish, CallIc, Chunk},
+    bytecode::{drop_frame_slots, finish_frame, CallIc, Chunk},
     interpreter::{FnFrame, GC_CALL_POLL_MASK, MAX_EVAL_DEPTH},
     jit::JitCtx,
     value::Value,
@@ -53,12 +53,18 @@ unsafe extern "C" fn invoke(
         return 0;
     }
     let i = &mut *ctx.interp;
+    // The call operands live at the top of this allocation. The callee
+    // may overwrite its arguments and unused space above them, but must
+    // leave the receiver, callee and all lower caller operands untouched.
+    let count = ic.n_slots as usize;
+    let available = (ctx.stack_limit as usize - args as usize) / size_of::<Value>();
+    let borrowed = count + (*ic.code).max_stack <= available;
     let tick = i.gc_tick.wrapping_add(1);
     if i.depth >= MAX_EVAL_DEPTH
         || tick & GC_CALL_POLL_MASK == 0
         || i.constructing
         || !matches!(i.new_target, Value::Undefined)
-        || i.frame_pool.0.is_empty()
+        || (!borrowed && i.frame_pool.0.is_empty())
         || i.fn_frames.len() == i.fn_frames.capacity()
     {
         return 0;
@@ -138,7 +144,15 @@ unsafe extern "C" fn invoke(
         callee.sub(1).write(Value::Undefined);
         return callee as usize;
     }
-    let slots = i.frame_pool.0.pop().unwrap().as_ptr();
+    let old_limit = ctx.stack_limit;
+    let slots = if borrowed {
+        args
+    } else {
+        let base = i.frame_pool.0.pop().unwrap().as_ptr();
+        ctx.stack_limit = base.add(crate::jit::FRAME_BUF);
+        ptr::copy_nonoverlapping(args, base, seed);
+        base
+    };
     i.depth += 1;
     i.gc_tick = tick;
     i.fn_frames.push(FnFrame {
@@ -148,13 +162,6 @@ unsafe extern "C" fn invoke(
         extra: None,
         inline: ptr::null(),
     });
-    let count = ic.n_slots as usize;
-    match seed {
-        0 => {}
-        1 => ptr::copy_nonoverlapping(args, slots, 1),
-        2 => ptr::copy_nonoverlapping(args, slots, 2),
-        _ => ptr::copy_nonoverlapping(args, slots, seed),
-    }
     for k in seed..argc {
         ptr::drop_in_place(args.add(k));
     }
@@ -182,8 +189,21 @@ unsafe extern "C" fn invoke(
     };
     let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
-    let threw = jit_direct_finish(raw, ok as u32 ^ 1, ptr::null_mut());
     let ctx = &mut *raw;
+    let i = &mut *ctx.interp;
+    let threw = if borrowed && ok == 1 && ctx.final_sp == ctx.stack_base && i.pending_tail.is_none()
+    {
+        // Common return: no operand cleanup, buffer recycling or trampoline.
+        // Release the receiver when restoring the caller's this_val below.
+        drop_frame_slots(slots, count, i);
+        i.fn_frames.pop();
+        i.depth -= 1;
+        false
+    } else {
+        finish_frame(raw, ok != 1, !borrowed)
+    };
+    let ctx = &mut *raw;
+    ctx.stack_limit = old_limit;
     ctx.handlers.truncate(ctx.handler_floor);
     ctx.stack_base = s.base;
     ctx.slots = s.slots;
@@ -197,7 +217,7 @@ unsafe extern "C" fn invoke(
     ctx.pc_offsets = s.offsets;
     ptr::drop_in_place(callee);
     let result = callee.sub((kind & 1) as usize);
-    if threw != 0 {
+    if threw {
         return result as usize | 1;
     }
     result.write(take(&mut ctx.ret));
