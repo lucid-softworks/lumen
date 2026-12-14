@@ -11,7 +11,7 @@ impl Interp {
     /// numeric keys that are not valid integer indices are handled by TypedArray's integer-
     /// indexed exotic object and must not fall through to ordinary properties or prototypes.
     #[inline]
-    pub(super) fn fast_typed_array_get(&self, object: &Gc, key: f64) -> Option<Value> {
+    pub(crate) fn fast_typed_array_get(&self, object: &Gc, key: f64) -> Option<Value> {
         let info = self
             .typed_arrays
             .get(&(Rc::as_ptr(object) as usize))
@@ -33,7 +33,7 @@ impl Interp {
     /// Only Number-to-Number stores need no observable conversion. Immutable buffers, other values and
     /// BigInt views must use IntegerIndexedElementSet even for invalid indices.
     #[inline]
-    pub(super) fn fast_typed_array_set(&mut self, object: &Gc, key: f64, value: f64) -> bool {
+    pub(crate) fn fast_typed_array_set(&mut self, object: &Gc, key: f64, value: f64) -> bool {
         let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(object) as usize)) else {
             return false;
         };
@@ -203,6 +203,39 @@ mod tests {
             var shared = new Uint8ClampedArray(new SharedArrayBuffer(2));
             put(shared, 1, 3.5);
             check(get(shared, 1) === 4);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
+
+    #[test]
+    fn typed_stack_receivers_survive_rebinding_and_guard_misses() {
+        let source = r#"
+            var view = new Int8Array(2);
+            function store(x) { view[0] = x; return view[1] = x; }
+            function load() { return view[0] + view[1]; }
+            function check(ok) { if (!ok) throw Error("stack receiver"); }
+            for (var n = 0; n < 100; ++n) {
+                check(store(256 + n) === 256 + n && load() === 2 * n);
+            }
+            var old = view, calls = 0;
+            var value = { valueOf() { ++calls; view = [7, 8]; return 12; } };
+            check(store(value) === value && old[0] === 12 && old[1] === 99);
+            check(calls === 1 && view[1] === value);
+            view = {0: 13, get 1() { ++calls; return 4; }};
+            check(load() === 17 && calls === 2);
+            view = new Proxy(old, {set() { throw 27; }});
+            try { store(6); } catch (e) { calls += e; }
+            view = old;
+            check(calls === 29 && store(-0) === 0 && load() === 0);
             true
         "#;
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

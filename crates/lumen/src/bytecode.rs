@@ -8045,6 +8045,27 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
     jit_opstat(ctx, pc);
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
+    // A numeric TypedArray store cannot invoke JS or depend on strictness.
+    // Probe borrowed operands first. On a miss the full stack is still owned
+    // by the caller and ordinary conversion and exception handling apply.
+    if !i.typed_arrays.is_empty() && matches!(chunk.ops[pc as usize], Op::SetElemDrop | Op::SetElem)
+    {
+        if let (Value::Obj(obj), Value::Num(key), Value::Num(value)) =
+            (&*sp.sub(3), &*sp.sub(2), &*sp.sub(1))
+        {
+            let value = *value;
+            if !obj.borrow().ic_plain.get() && i.fast_typed_array_set(obj, *key, value) {
+                sp = sp.sub(3);
+                // Both Number operands are trivially droppable.
+                drop(sp.read());
+                if matches!(chunk.ops[pc as usize], Op::SetElem) {
+                    sp.write(Value::Num(value));
+                    sp = sp.add(1);
+                }
+                return crate::jit::SpFlag { sp, flag: 0 };
+            }
+        }
+    }
     let saved_strict = write_strictness::enter(i, chunk, pc);
     let result: Result<(), Abrupt> = (|| match chunk.ops[pc as usize] {
         Op::SetElem | Op::SetElemDrop => {
@@ -8390,6 +8411,23 @@ pub(crate) unsafe extern "C" fn jit_get_elem(
     let ctx = &mut *ctx;
     jit_opstat(ctx, pc);
     let i = &mut *ctx.interp;
+    // Stack receivers have already missed the generated dense-array probe.
+    // Keep both operands intact until the side table confirms a TypedArray.
+    if !i.typed_arrays.is_empty() && matches!((&*ctx.chunk).ops[pc as usize], Op::GetElem) {
+        if let (Value::Obj(obj), Value::Num(key)) = (&*sp.sub(2), &*sp.sub(1)) {
+            if !obj.borrow().ic_plain.get() {
+                if let Some(value) = i.fast_typed_array_get(obj, *key) {
+                    sp = sp.sub(2);
+                    // The numeric key needs no drop. Replace the owned receiver.
+                    *sp = value;
+                    return crate::jit::SpFlag {
+                        sp: sp.add(1),
+                        flag: 0,
+                    };
+                }
+            }
+        }
+    }
     sp = sp.sub(1);
     let key = sp.read();
     let result = match (&*ctx.chunk).ops[pc as usize] {
