@@ -131,6 +131,30 @@ mod tests {
     use crate::{Completion, Engine};
 
     #[test]
+    fn captured_loop_and_labelled_exits_reach_bytecode() {
+        use crate::ast::Stmt;
+        use crate::bytecode::{compile, Op};
+        let script = crate::parser::parse_script(
+            "function run() { const read = () => i; outer: { for (var i = 1; i < 4; i++) {
+                 stop: if (read() === 2) break outer;
+                 break;
+             } } return read(); }
+             function reset(i) { for (var i; false;) {} return () => i; }",
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        let [Stmt::FuncDecl(run), Stmt::FuncDecl(reset)] = script.as_slice() else {
+            panic!("expected two functions");
+        };
+        let chunk = compile(run).expect("captured loop counter should compile");
+        assert!(chunk
+            .jit_ops()
+            .iter()
+            .any(|op| matches!(op, Op::StoreCap(_))));
+        assert!(compile(reset).is_none(), "captured parameter reset");
+    }
+
+    #[test]
     fn captured_access_survives_structural_change_during_a_native_callback() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = Engine::new();

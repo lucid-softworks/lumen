@@ -32,6 +32,20 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     }
 }
 
+impl super::Props {
+    /// Bounded, non-materializing scan of named properties. Each visited
+    /// edge is owned by exactly one property, just as in the full GC walk.
+    pub(crate) fn visit_local_objects(&self, mut edge: impl FnMut(&Gc)) {
+        #[cfg(target_arch = "x86_64")]
+        if !self.has_eager_entries() {
+            return;
+        }
+        for (_, property) in self.iter().take(16) {
+            property.visit_edges(&mut edge);
+        }
+    }
+}
+
 impl Property {
     pub(super) fn is_empty(&self) -> bool {
         self.packed.tag() == PACK_EMPTY

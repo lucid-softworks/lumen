@@ -921,8 +921,16 @@ impl Interp {
                     for (pat, e) in decls {
                         let v = match e {
                             Some(e) => self.eval(e, loop_env)?,
+                            // A for-head var is already hoisted. Without an
+                            // initializer it must preserve any intervening write.
+                            None if matches!(kind, DeclKind::Var) => continue,
                             None => Value::Undefined,
                         };
+                        if let (Pattern::Ident(name), Some(expr)) = (pat, e) {
+                            if is_anonymous_fn(expr) {
+                                self.set_fn_name(&v, name);
+                            }
+                        }
                         // A `using`/`await using` init captures its dispose method now.
                         if is_using {
                             self.add_disposable(&v, is_async)?;
@@ -3503,7 +3511,45 @@ impl Interp {
         re: Rc<crate::regex::Regex>,
     ) -> Result<Value, Abrupt> {
         let proto = self.regexp_alloc_proto()?;
-        Ok(self.make_regexp_object(re, proto))
+        if let Some(wrapper) = self.reuse_regexp_literal(&re, proto.as_ref()) {
+            return Ok(Value::Obj(wrapper));
+        }
+        let wrapper = self.make_regexp_object(re, proto);
+        self.last_regexp_literal = Rc::downgrade(&wrapper);
+        Ok(Value::Obj(wrapper))
+    }
+
+    /// A temporary literal normally dies after its first use, but the matcher
+    /// side table pins its storage until a full collection. Only recycle that
+    /// storage if the pin is the sole owner and no other weak observer exists.
+    fn reuse_regexp_literal(
+        &mut self,
+        re: &Rc<crate::regex::Regex>,
+        proto: Option<&Gc>,
+    ) -> Option<Gc> {
+        if self.last_regexp_literal.strong_count() != 1
+            || self.last_regexp_literal.weak_count() != 1
+        {
+            return None;
+        }
+        let ptr = self.last_regexp_literal.as_ptr() as usize;
+        let pin = self.gc_pins.get(&ptr)?;
+        let matcher = self.regexps.get_mut(&ptr)?;
+        let mut object = pin.try_borrow_mut().ok()?;
+        if !object.extensible
+            || !object.ic_plain.get()
+            || !matches!(object.exotic, Exotic::None)
+            || !Rc::ptr_eq(object.proto.as_ref()?, proto?)
+        {
+            return None;
+        }
+        let index = object.props.sole_property_mut("lastIndex")?;
+        if index.accessor() || !index.writable() || index.enumerable() || index.configurable() {
+            return None;
+        }
+        index.set_value(Value::Num(0.0));
+        *matcher = re.clone();
+        Some(pin.clone())
     }
 
     /// GetPrototypeFromConstructor for RegExpAlloc: `new` with a subclass/cross-realm newTarget
@@ -3531,14 +3577,14 @@ impl Interp {
         proto: Option<crate::value::Gc>,
     ) -> Result<Value, Abrupt> {
         let re = self.compiled_regexp(source, flags)?;
-        Ok(self.make_regexp_object(re, proto))
+        Ok(Value::Obj(self.make_regexp_object(re, proto)))
     }
 
     fn make_regexp_object(
         &mut self,
         re: Rc<crate::regex::Regex>,
         proto: Option<crate::value::Gc>,
-    ) -> Value {
+    ) -> Gc {
         let obj = Object::new(proto);
         let ptr = Rc::as_ptr(&obj) as usize;
         // source/flags/global/... are accessor getters on RegExp.prototype (computed from the
@@ -3549,7 +3595,7 @@ impl Interp {
         );
         self.gc_pin(&obj);
         self.regexps.insert(ptr, re);
-        Value::Obj(obj)
+        obj
     }
 
     /// Return the immutable matcher shared by every RegExp with this source/flag pair. Observable

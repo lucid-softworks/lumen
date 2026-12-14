@@ -151,6 +151,11 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
 pub(super) fn load(a: &mut Asm, cache: usize, probe: usize, for_call: bool, done: usize) {
     a.bytes(&[0x49, 0xb8]);
     a.bytes(&(cache as u64).to_le_bytes());
+    // An empty NameIc cannot hit the shallow or global probe. Deep lexical
+    // sites can keep env == 0 even when their separate path is already hot.
+    let outer = a.label();
+    a.bytes(&[0x49, 0x83, 0x38, 0]); // cmp qword ptr [r8],0
+    a.jcc(0x84, outer);
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(probe as u64).to_le_bytes());
     a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
@@ -169,6 +174,7 @@ pub(super) fn load(a: &mut Asm, cache: usize, probe: usize, for_call: bool, done
     } else {
         a.jcc(0x85, done);
     }
+    a.bind(outer);
 }
 
 // No calls between the probe and commit. Both wide and packed numeric
@@ -232,4 +238,54 @@ pub(super) fn write(
         a.add_sp(-16);
     }
     a.jmp(done);
+}
+
+/// The frame owns the activation and validates its layout on entry. Structural
+/// edits permanently bump its generation, invalidating the saved binding base.
+pub(super) fn capture(a: &mut Asm, layout: &JitLayout, offset: i32, op: super::Op, slow: usize) {
+    use super::Op;
+    let value = offset + layout.binding_value as i32;
+    let init = offset + layout.binding_init as i32;
+    let strong = layout.rc_strong_off as i32;
+    let commit = a.label();
+    // rax = RefCell<Scope>. Do not bypass an outstanding Rust borrow.
+    a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x28]);
+    a.bytes(&[0x48, 0x83, 0x38, 0]);
+    a.jcc(0x85, slow);
+    a.mem(&[0x83], 0xb8, layout.scope_gen as i32);
+    a.bytes(&[0]);
+    a.jcc(0x85, slow);
+    // rcx = captured_base, null when entry could not prove the layout.
+    a.bytes(&[0x49, 0x8b, 0x8c, 0x24]);
+    a.bytes(&(offset_of!(JitCtx, captured_base) as i32).to_le_bytes());
+    a.bytes(&[0x48, 0x85, 0xc9]);
+    a.jcc(0x84, slow);
+    if !matches!(op, Op::StoreCapInit(_)) {
+        a.mem(&[0x80], 0xb9, init);
+        a.bytes(&[0]);
+        a.jcc(0x84, slow);
+    }
+    a.mem(&[0x48, 0x8b], 0x81, value);
+    a.mem(&[0x48, 0x8b], 0x91, value + 8);
+    a.bytes(&[0x3c, 5]); // BigInt needs the checked clone/drop path.
+    a.jcc(0x84, slow);
+    a.jcc(0x82, commit);
+    if matches!(op, Op::LoadCap(_)) {
+        a.inc_strong_rdx(strong);
+        a.bind(commit);
+        a.store_pair_r13(0);
+        a.add_sp(16);
+    } else {
+        // All guards precede the transfer. A last owner needs a real destructor.
+        a.guard_dec_strong_rdx(strong, slow);
+        a.bind(commit);
+        a.load_pair_r13(-16);
+        a.mem(&[0x48, 0x89], 0x81, value);
+        a.mem(&[0x48, 0x89], 0x91, value + 8);
+        if matches!(op, Op::StoreCapInit(_)) {
+            a.mem(&[0xc6], 0x81, init);
+            a.bytes(&[1]);
+        }
+        a.add_sp(-16);
+    }
 }

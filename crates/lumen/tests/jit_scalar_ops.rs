@@ -104,3 +104,48 @@ fn local_comparison_branches_keep_string_contents_and_coercions() {
         );
     }
 }
+
+#[test]
+fn repeated_predicates_keep_their_own_caches_and_fallback_locations() {
+    let source = r#"
+        function A() {}
+        function B() {}
+        function probe(x,y) {
+            let mask=0;
+            if (x instanceof A) mask+=1;
+            if (!(x instanceof B)) mask+=2;
+            if (x == y) mask+=4;
+            if (x !== y) mask+=8;
+            if (x && !y) mask+=16;
+            if (x || y) mask+=32;
+            return [mask,x===y,x!=y,x instanceof B].join(',');
+        }
+        const a=new A(), b=new B(), out=[];
+        for(let i=0;i<300;i++) {
+            probe(a,a); probe(b,a); probe(null,undefined);
+        }
+        for(const x of [a,b,'',false,NaN,1n,undefined,'abc']) {
+            for(const y of [a,b,null,'abc',0,1]) out.push(probe(x,y));
+        }
+        B.prototype=A.prototype;
+        out.push(probe(b,b),probe(a,b));
+        let calls=0;
+        Object.defineProperty(B,Symbol.hasInstance,{value(x){calls++;return x===b;}});
+        out.push(probe(a,b),probe(b,a),calls);
+        try { probe({valueOf(){throw 'coercion'}},1); } catch(e) { out.push(e); }
+        out.join('|')
+    "#;
+    let mut expected = None;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => match &expected {
+                None => expected = Some(v),
+                Some(expected) => assert_eq!(&v, expected, "{tier:?}"),
+            },
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

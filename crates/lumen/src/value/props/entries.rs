@@ -173,6 +173,10 @@ impl Pending {
 }
 
 impl Props {
+    pub(in crate::value) fn has_eager_entries(&self) -> bool {
+        matches!(self.entries.storage, Storage::Inline(_) | Storage::Heap(_))
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn defer_graph(&mut self, keys: Vec<Rc<str>>, graph: Box<dyn RecordGraph>) {
         self.entries = Entries {
