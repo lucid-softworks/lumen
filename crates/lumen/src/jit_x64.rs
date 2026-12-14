@@ -32,6 +32,8 @@ mod ssa;
 mod numeric_loop;
 #[path = "jit/x64/predicates.rs"]
 mod predicates;
+#[path = "jit/x64/switch.rs"]
+mod switch;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/trace/mod.rs"]
 pub(crate) mod trace;
@@ -1407,6 +1409,7 @@ fn emit_code(
         }
     }
     let mut pc_offsets = Vec::with_capacity(ops.len());
+    let mut switch_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
@@ -1585,6 +1588,9 @@ fn emit_code(
                 let done = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
+                if pc >= switch_end {
+                    switch_end = switch::emit(&mut a, chunk, &pcs, pc, slow);
+                }
                 predicates::local_branch(&mut a, chunk, layout, &pcs, pc, off, slow);
                 a.load_byte_r15(off);
                 a.bytes(&[0x83, 0xf8, 0x01]); // Empty is a TDZ throw

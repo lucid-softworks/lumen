@@ -382,3 +382,40 @@ fn regexp_spans_preserve_unicode_empty_matches_and_stateful_aliases() {
         "#,
     );
 }
+
+#[test]
+fn integer_case_runs_preserve_order_and_resume_dynamic_tests() {
+    compare(
+        r#"
+        let calls = 0;
+        function dynamic() { calls++; return "9"; }
+        function pick(x) {
+            switch (x) {
+                case 9: return 10;
+                case 4: case 3: case 5: return 11;
+                case 0: return 12;
+                case 9: return 13;
+                default: return 14;
+                case 2147483647: return 15;
+                case 2: return 16;
+                case 77: return 17;
+                case 91: return 18;
+                case 100: return 19;
+                case dynamic(): return 20;
+                case 1.5: return 21;
+                case 2147483648: return 22;
+                case 101: case 102: case 103: return 23;
+            }
+        }
+        let values = [0, -0, 1, 2, 3, 4, 5, 6, 9, 77, 91, 100, 101, 102, 103,
+                      2147483647, 2147483648, -2147483648, 4294967296, 1.5,
+                      NaN, Infinity, -Infinity, 9n, "9", Symbol(), null, true,
+                      {valueOf(){throw "unexpected coercion"}}];
+        let out = "";
+        for (let j=0; j<80; j++) {
+            for (let i=0; i<values.length; i++) out += pick(values[i]);
+        }
+        out + ":" + calls
+        "#,
+    );
+}
