@@ -5,19 +5,15 @@
 //! per JS object, an `RcBox<RefCell<Scope>>` per activation, `Props` entry vectors, `LStr`
 //! buffers). On macOS in particular, `malloc`/`free` pairs dominate parser-shaped profiles.
 //!
-//! This allocator sits in front of [`std::alloc::System`]: small blocks (≤ [`MAX_CLASS`] bytes,
-//! alignment ≤ 16) are rounded up to a 16-byte size class and served from a per-thread
-//! INTRUSIVE free list — a freed block's first word points at the next free block, so the
-//! allocator itself never allocates (re-entrancy is what a `Vec`-backed cache dies on).
-//! Every cacheable request is allocated from the system with its CLASS layout, never the
-//! caller's exact layout, so a block can migrate between call sites of the same class and the
-//! system layout contract still holds. Large or over-aligned requests pass straight through.
+//! Cache requests up to 1024 bytes with alignment at most 16. Freed blocks carry
+//! their own free-list links, so the cache never allocates metadata recursively.
+//! Each size class has one backing layout for both allocation and deallocation.
+//! Larger and over-aligned requests go directly to the system allocator.
 //!
-//! Threads (coroutine parking) are handled by construction: each thread caches its own frees,
-//! and a block freed on a different thread than it was allocated on simply joins that thread's
-//! cache — the backing system allocation is thread-agnostic. Thread teardown drains the lists
-//! back to the system (`Drop`); allocation during teardown falls through to the system
-//! (`try_with`).
+//! On Linux x64, medium classes subdivide aligned pages into slots. The cache
+//! holds whole empty pages and one open batch per class. A block can be freed
+//! on another thread, including after its original thread has exited. Teardown
+//! returns open slots to their pages and releases cached blocks to the system.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -33,7 +29,31 @@ const NUM_CLASSES: usize = MAX_CLASS / STEP;
 const RESERVED_PER_CLASS: usize = 64 * 1024;
 const SHARED_BYTES: usize = 16 * 1024 * 1024 - NUM_CLASSES * RESERVED_PER_CLASS;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod pages;
+
+#[inline]
+fn cached_size(class: usize) -> usize {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if pages::enabled(class) {
+        return pages::LAYOUT.align();
+    }
+    (class + 1) * STEP
+}
+
+#[inline]
+fn reservation(_class: usize) -> usize {
+    // Include the open batch in the same per-thread allowance.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if pages::enabled(_class) {
+        return RESERVED_PER_CLASS - pages::LAYOUT.align();
+    }
+    RESERVED_PER_CLASS
+}
+
 struct Cache {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    batches: [Cell<pages::Batch>; NUM_CLASSES],
     heads: [Cell<*mut u8>; NUM_CLASSES],
     bytes: [Cell<usize>; NUM_CLASSES],
     shared: Cell<usize>,
@@ -42,10 +62,10 @@ struct Cache {
 impl Cache {
     #[inline]
     fn claim(&self, class: usize) -> bool {
-        let size = (class + 1) * STEP;
+        let size = cached_size(class);
         let bytes = self.bytes[class].get() + size;
         // Charge the entire block that straddles the reserved limit to the pool.
-        if bytes > RESERVED_PER_CLASS {
+        if bytes > reservation(class) {
             let shared = self.shared.get() + size;
             if shared > SHARED_BYTES {
                 return false;
@@ -58,9 +78,9 @@ impl Cache {
 
     #[inline]
     fn release(&self, class: usize) {
-        let size = (class + 1) * STEP;
+        let size = cached_size(class);
         let bytes = self.bytes[class].get();
-        if bytes > RESERVED_PER_CLASS {
+        if bytes > reservation(class) {
             self.shared.set(self.shared.get() - size);
         }
         self.bytes[class].set(bytes - size);
@@ -75,6 +95,8 @@ impl Drop for Cache {
 
 thread_local! {
     static CACHE: Cache = Cache {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        batches: std::array::from_fn(|_| Cell::default()),
         heads: [const { Cell::new(std::ptr::null_mut()) }; NUM_CLASSES],
         bytes: [const { Cell::new(0) }; NUM_CLASSES],
         shared: Cell::new(0),
@@ -92,11 +114,19 @@ fn class_of(size: usize, align: usize) -> Option<usize> {
 
 #[inline]
 fn class_layout(class: usize) -> Layout {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if pages::enabled(class) {
+        return pages::LAYOUT;
+    }
     // Size is a non-zero multiple of STEP with STEP alignment: always valid.
     unsafe { Layout::from_size_align_unchecked((class + 1) * STEP, STEP) }
 }
 
 fn drain(cache: &Cache) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    for (class, batch) in cache.batches.iter().enumerate() {
+        unsafe { batch.take().flush(class) };
+    }
     cache.shared.set(0);
     for (k, head) in cache.heads.iter().enumerate() {
         let layout = class_layout(k);
@@ -151,43 +181,61 @@ impl ClassAlloc {
     }
 }
 
+#[inline]
+unsafe fn take_block(class: usize) -> *mut u8 {
+    let cached = CACHE
+        .try_with(|c| {
+            let p = c.heads[class].get();
+            if !p.is_null() {
+                c.heads[class].set(unsafe { *(p as *mut *mut u8) });
+                c.release(class);
+            }
+            p
+        })
+        .unwrap_or(std::ptr::null_mut());
+    if !cached.is_null() {
+        return cached;
+    }
+    System.alloc(class_layout(class))
+}
+
+#[inline]
+unsafe fn put_block(ptr: *mut u8, class: usize) {
+    let cached = CACHE
+        .try_with(|c| {
+            if c.claim(class) {
+                unsafe { *(ptr as *mut *mut u8) = c.heads[class].get() };
+                c.heads[class].set(ptr);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !cached {
+        System.dealloc(ptr, class_layout(class));
+    }
+}
+
 unsafe impl GlobalAlloc for ClassAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if let Some(class) = class_of(layout.size(), layout.align()) {
-            let cached = CACHE
-                .try_with(|c| {
-                    let p = c.heads[class].get();
-                    if !p.is_null() {
-                        c.heads[class].set(unsafe { *(p as *mut *mut u8) });
-                        c.release(class);
-                    }
-                    p
-                })
-                .unwrap_or(std::ptr::null_mut());
-            if !cached.is_null() {
-                return cached;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if pages::enabled(class) {
+                return pages::alloc(class);
             }
-            return System.alloc(class_layout(class));
+            return take_block(class);
         }
         System.alloc(layout)
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if let Some(class) = class_of(layout.size(), layout.align()) {
-            let cached = CACHE
-                .try_with(|c| {
-                    if c.claim(class) {
-                        unsafe { *(ptr as *mut *mut u8) = c.heads[class].get() };
-                        c.heads[class].set(ptr);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if !cached {
-                System.dealloc(ptr, class_layout(class));
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if pages::enabled(class) {
+                return pages::dealloc(ptr, class);
             }
+            put_block(ptr, class);
             return;
         }
         System.dealloc(ptr, layout)
@@ -255,17 +303,19 @@ mod tests {
     }
 
     #[test]
-    fn allocations_during_thread_teardown_fall_back_to_system() {
+    fn allocations_during_thread_teardown_work_without_a_cache() {
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         struct AllocatesOnDrop;
         impl Drop for AllocatesOnDrop {
             fn drop(&mut self) {
-                let layout = Layout::from_size_align(33, 8).unwrap();
-                unsafe {
-                    let p = ClassAlloc.alloc(layout);
-                    assert!(!p.is_null());
-                    p.write_bytes(0xab, layout.size());
-                    ClassAlloc.dealloc(p, layout);
+                for (size, align) in [(33, 8), (192, 16), (512, 8)] {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    unsafe {
+                        let p = ClassAlloc.alloc(layout);
+                        assert!(!p.is_null());
+                        p.write_bytes(0xab, layout.size());
+                        ClassAlloc.dealloc(p, layout);
+                    }
                 }
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
