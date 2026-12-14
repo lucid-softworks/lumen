@@ -281,3 +281,108 @@ fn fixed_reads_guard_holes_bounds_and_argument_packs() {
     );
     assert_eq!(hits(&e, "lookupTrial"), n);
 }
+
+#[test]
+fn local_receiver_checks_expire_on_fused_stores_and_joins() {
+    let mut e = engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var visits=0;
+        function Entry(a,b){this.a=a;this.b=b}
+        function build(f){return f()}
+        function replace(a){a[1]=a[0]+2;return a}
+        function inspect(x,i,mode){
+            ++visits;
+            var row=x.a;
+            var first=row[0];
+            replace(row);
+            if(first!==row[0])return -1;
+            var second=row[i];
+            if(mode===1)row=x.b;
+            if(mode===2)x=row[2];
+            return first+second+row[1]+x.a[0]
+        }
+        function probe(mode,i){
+            var make=build(function(){return function(a){return new Entry(a,null)}});
+            return inspect(make([3,mode,null]),i,mode)
+        }
+        for(var j=0;j<60;j++)probe(0,1);
+        probe(0,0)
+        "#
+        ),
+        "14"
+    );
+    let n = hits(&e, "probe");
+    assert!(n > 40, "{n}");
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var caught=0;
+        for(var mode of [1,2])try{probe(mode,1)}catch(e){if(e instanceof TypeError)++caught}
+        var keyCalls=0;
+        var result=probe(0,{toString:function(){++keyCalls;return "1"}});
+        [visits,caught,keyCalls,result,probe(0,9)].join("/")
+        "#
+        ),
+        "64/2/1/16/NaN"
+    );
+    assert_eq!(hits(&e, "probe"), n);
+}
+
+#[test]
+fn receiver_workloads_execute_natively() {
+    let mut e = engine();
+    eval(&mut e, "var rounds = 80;");
+    eval(
+        &mut e,
+        include_str!("../../../../../scripts/bench-region-receivers.js"),
+    );
+    for name in ["formula", "clipping", "viewport", "routes", "signal"] {
+        let n = hits(&e, name);
+        assert!(n > 60, "expected native calls for {name}, got {n}");
+    }
+}
+
+#[test]
+fn fused_local_replacement_requires_a_fresh_guard() {
+    let mut e = engine();
+    assert_eq!(
+        eval(
+            &mut e,
+            r#"
+        var writes=0;
+        function Row(a,b){this.a=a;this.b=b}
+        function apply(f){return f()}
+        function read(row){
+            ++writes;
+            var values=row.a;
+            var first=values[0];
+            values=row.b;
+            return first+values[0]
+        }
+        function query(n){
+            var make=apply(function(){return function(x){return [x]}});
+            var other=null;
+            if(n>=0)other=make(n);
+            return read(new Row(make(3),other))
+        }
+        for(var j=0;j<60;j++)query(j);
+        query(4)
+        "#
+        ),
+        "7"
+    );
+    let n = hits(&e, "query");
+    assert!(n > 40, "{n}");
+    assert_eq!(
+        eval(
+            &mut e,
+            "try{query(-1)}catch(e){if(e instanceof TypeError)writes}"
+        ),
+        "62"
+    );
+    assert_eq!(hits(&e, "query"), n);
+}
