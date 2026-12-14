@@ -4780,6 +4780,39 @@ fn install_array(it: &mut Interp) {
     install_array_rest(it, &ap);
 }
 
+/// Join dense own string elements directly. A hole, accessor or value
+/// requiring conversion must return to ordered Get/ToString. Until then no
+/// user code can observe these reads, so restarting at zero is safe.
+fn join_dense_strings(i: &Interp, o: &Gc, len: usize, sep: &str) -> Option<String> {
+    let array = o.borrow();
+    if !matches!(array.exotic, Exotic::Array) || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize) {
+        return None;
+    }
+    let mut out = String::new();
+    for k in 0..len {
+        let prop = array.props.get_index(k as u32)?;
+        if prop.accessor() {
+            return None;
+        }
+        let Value::Str(piece) = prop.value() else {
+            return None;
+        };
+        if out
+            .len()
+            .saturating_add(piece.len())
+            .saturating_add(sep.len())
+            > MAX_STR_LEN
+        {
+            return None;
+        }
+        if k != 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&piece);
+    }
+    Some(out)
+}
+
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     // Dense fast path: a plain array whose `length` is a writable own data property and
@@ -5102,6 +5135,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             Value::Undefined => ",".to_string(),
             v => ab(i.to_string(&v))?.to_string(),
         };
+        if let Some(out) = join_dense_strings(i, &o, len, &sep) {
+            return Ok(Value::from_string(
+                crate::jstr::canonicalize(&out).unwrap_or(out),
+            ));
+        }
         let mut parts = Vec::with_capacity(len);
         for k in 0..len {
             let v = ab(i.get_member(&ov, &k.to_string()))?;

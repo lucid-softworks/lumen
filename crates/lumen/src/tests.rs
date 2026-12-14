@@ -11899,6 +11899,38 @@ fn regexp_split_uses_species_and_captures() {
 }
 
 #[test]
+fn dense_string_join_preserves_observable_reads() {
+    assert_eq!(
+        run(r#"
+        let a = ["a", "b", "c"], events = [];
+        let first = a.join({toString() {
+            events.push("separator");
+            Object.defineProperty(a, 1, {get() {
+                events.push("getter");
+                a[2] = "changed";
+                return "B";
+            }});
+            return "/";
+        }});
+        let b = ["d", "e", "f"];
+        let second = b.join({toString() { b.length = 1; return "-"; }});
+        let c = ["p",, "r"];
+        Object.setPrototypeOf(c, {1: "inherited"});
+        [first, second, Array.prototype.join.call(c, ":"),
+         ["\ud83d", "\ude80"].join(""), events.join(",")].join("|")
+        "#),
+        "a/B/changed|d--|p:inherited:r|🚀|separator,getter"
+    );
+    assert_eq!(
+        run(r#"
+        let a = ["s", {toString() { a[2] = "late"; return "middle"; }}, "early"];
+        a.join(",")
+        "#),
+        "s,middle,late"
+    );
+}
+
+#[test]
 fn repeated_regexp_splits_keep_fresh_arrays_and_live_statics() {
     assert_eq!(
         run(r#"

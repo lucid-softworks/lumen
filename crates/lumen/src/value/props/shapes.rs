@@ -98,6 +98,37 @@ pub(super) fn shape_transition(parent: u32, key: &Rc<str>) -> u32 {
     })
 }
 
+/// Builtins often define the same sequences of borrowed names on fresh
+/// objects. Retain the key and its transition together, so a hit needs
+/// neither a new Rc<str> allocation nor a second hash-table lookup.
+pub(super) fn named_transition(parent: u32, name: &str) -> (Rc<str>, u32) {
+    struct Edge {
+        parent: u32,
+        key: Rc<str>,
+        child: u32,
+    }
+    thread_local! {
+        static RECENT: RefCell<[Option<Edge>; 64]> = const { RefCell::new([const { None }; 64]) };
+    }
+    RECENT.with(|recent| {
+        let mut recent = recent.borrow_mut();
+        let slot = &mut recent[parent as usize % 64];
+        if let Some(edge) = slot {
+            if edge.parent == parent && &*edge.key == name {
+                return (edge.key.clone(), edge.child);
+            }
+        }
+        let key = Rc::from(name);
+        let child = shape_transition(parent, &key);
+        *slot = Some(Edge {
+            parent,
+            key: key.clone(),
+            child,
+        });
+        (key, child)
+    })
+}
+
 /// A fresh unique shape id (a structural removal / deopt — no cache should still match).
 pub(super) fn shape_fresh() -> u32 {
     SHAPES.with(|t| t.borrow_mut().fresh())
