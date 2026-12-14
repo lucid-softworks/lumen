@@ -56,7 +56,7 @@ pub(super) fn emit_shared(
         return Some(());
     }
     i32::try_from(layout.gc_data_off).ok()?;
-    let mut direct_stub = None;
+    let mut direct_stub = [None; 2];
     let mut code_unit_stub = None;
     let done = a.label();
     let unwind = a.label();
@@ -90,9 +90,7 @@ pub(super) fn emit_shared(
     a.bytes(&[0xb8, 1, 0, 0, 0, 0x41, 0x5a, 0xc3]); // return 1
     a.bind(done);
     a.bytes(&[0x31, 0xc0, 0x41, 0x5a, 0xc3]); // return 0
-    if let Some(stub) = direct_stub {
-        direct::emit(a, stub);
-    }
+    direct::emit(a, direct_stub);
     if let Some(stub) = code_unit_stub {
         fast_paths::code_unit_stub(a, stub, layout.rc_strong_off as i32, interp);
     }
@@ -109,7 +107,7 @@ pub(super) fn body(
     argc: u16,
     method: bool,
     discard: bool,
-    direct_stub: &mut Option<usize>,
+    direct_stub: &mut [Option<usize>; 2],
     code_unit_stub: &mut Option<usize>,
     done: usize,
     unwind: usize,
@@ -145,8 +143,8 @@ pub(super) fn body(
             fast_paths::builtin(a, site.map(|(pc, _)| pc), argc, discard, done, unwind);
         }
         a.bind(ordinary);
-        let stub = *direct_stub.get_or_insert_with(|| a.label());
-        direct::dispatch(a, stub, argc, method, done, unwind);
+        let stub = *direct_stub[usize::from(method)].get_or_insert_with(|| a.label());
+        direct::dispatch(a, stub, argc, done, unwind);
         a.helper_spflag_r10(H_CALL_HIT, unwind);
         a.jmp(done);
     }

@@ -1429,7 +1429,7 @@ fn emit_code(
     // resumes at the same bytecode boundary as an inline successful op.
     let mut cold = Vec::new();
     let mut retries = Vec::new();
-    let mut direct_stub = None;
+    let mut direct_stub = [None; 2];
     let mut decode_stub = None;
     let mut element_stub = None;
     let mut code_unit_stub = None;
@@ -2266,9 +2266,7 @@ fn emit_code(
     if let Some(stub) = code_unit_stub {
         fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
     }
-    if let Some(stub) = direct_stub {
-        direct::emit(&mut a, stub);
-    }
+    direct::emit(&mut a, direct_stub);
     let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
     #[cfg(target_os = "linux")]
     let code = if let Some(array_loop::Guards::Nested(plan)) = array_guards

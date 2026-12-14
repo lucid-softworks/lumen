@@ -27,16 +27,15 @@ struct Saved {
 }
 
 // The low bit of a nonzero result distinguishes an escaping exception.
-unsafe extern "C" fn invoke(
+unsafe extern "C" fn invoke<const METHOD: bool>(
     raw: *mut JitCtx,
     ic: *const CallIc,
     sp: *mut Value,
     meta: u64,
 ) -> usize {
     let packed = meta as u32;
-    let kind = (meta >> 32) as u32;
-    let argc = (kind >> 1) as usize;
-    let method = kind & 1 != 0;
+    let argc = (meta >> 32) as usize;
+    let method = METHOD;
     let ctx = &mut *raw;
     let ic = &*ic;
     let args = sp.sub(argc);
@@ -189,7 +188,7 @@ unsafe extern "C" fn invoke(
     ctx.code_base = s.code;
     ctx.pc_offsets = s.offsets;
     ptr::drop_in_place(callee);
-    let result = callee.sub((kind & 1) as usize);
+    let result = callee.sub(usize::from(method));
     if threw != 0 {
         return result as usize | 1;
     }
@@ -197,21 +196,14 @@ unsafe extern "C" fn invoke(
     result.add(1) as usize
 }
 
-pub(super) fn dispatch(
-    a: &mut Asm,
-    stub: usize,
-    argc: u16,
-    method: bool,
-    done: usize,
-    unwind: usize,
-) {
+pub(super) fn dispatch(a: &mut Asm, stub: usize, argc: u16, done: usize, unwind: usize) {
     let miss = a.label();
     a.bytes(&[0x41, 0xf6, 0x80]);
     a.bytes(&(offset_of!(CallIc, direct) as i32).to_le_bytes());
     a.bytes(&[8]);
     a.jcc(0x84, miss);
     a.bytes(&[0xb9]);
-    a.bytes(&(u32::from(argc) * 2 + u32::from(method)).to_le_bytes());
+    a.bytes(&(u32::from(argc)).to_le_bytes());
     a.bytes(&[0xe8]);
     a.rel32(stub);
     a.bytes(&[0x48, 0x85, 0xc0]);
@@ -222,9 +214,20 @@ pub(super) fn dispatch(
     a.bind(miss);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize) {
+// The bytecode already fixes the presence of a receiver. Keep the two
+// frame layouts separate all the way through argument setup and return.
+pub(super) fn emit(a: &mut Asm, stubs: [Option<usize>; 2]) {
+    if let Some(stub) = stubs[0] {
+        emit_kind::<false>(a, stub);
+    }
+    if let Some(stub) = stubs[1] {
+        emit_kind::<true>(a, stub);
+    }
+}
+
+fn emit_kind<const METHOD: bool>(a: &mut Asm, stub: usize) {
     a.bind(stub);
-    // Pack kind and pc into one argument. The call site still needs r10
+    // Pack argc and pc into one argument. The call site still needs r10
     // if the fast call declines. Saving it also aligns the native stack.
     a.bytes(&[0x41, 0x52, 0x48, 0xc1, 0xe1, 32, 0x4c, 0x09, 0xd1]);
     #[cfg(not(windows))]
@@ -235,7 +238,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize) {
         0xe1,
     ]);
     a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(invoke as *const () as usize).to_le_bytes());
+    a.bytes(&(invoke::<METHOD> as *const () as usize).to_le_bytes());
     a.bytes(&[0xff, 0xd0]);
     #[cfg(windows)]
     a.bytes(&[0x48, 0x83, 0xc4, 32]);
