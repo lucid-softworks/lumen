@@ -2,6 +2,8 @@ use super::*;
 use emit::{Math, Node, Test};
 struct Record<'a> {
     i: &'a Interp,
+    entry: Option<output::Entry<'a>>,
+    captured: FastMap<Rc<str>, V>,
     plan: Plan,
     objects: Vec<Gc>,
     fields: Vec<FastMap<Rc<str>, V>>,
@@ -13,13 +15,26 @@ struct Record<'a> {
     log: bool,
 }
 pub(super) fn compile(i: &Interp, c: &Chunk, this: &Value, args: &[Value]) -> Option<Box<Code>> {
+    build(i, c, this, args, None)
+}
+pub(super) fn build(
+    i: &Interp,
+    c: &Chunk,
+    this: &Value,
+    args: &[Value],
+    entry: Option<output::Entry<'_>>,
+) -> Option<Box<Code>> {
     let log = std::env::var_os("LUMEN_JIT_TRACE_LOG").is_some();
     if log {
         eprintln!("trace {:?}", c.jit_slot_names());
     }
     let mut r = Record {
         i,
+        entry,
+        captured: Default::default(),
         plan: Plan {
+            output: entry.map(|e| e.output),
+            stores: vec![],
             reads: vec![],
             pins: vec![],
             inherited: vec![],
@@ -45,16 +60,32 @@ pub(super) fn compile(i: &Interp, c: &Chunk, this: &Value, args: &[Value]) -> Op
         .map(|(j, v)| r.input(Source::Arg(j), v.clone()))
         .collect::<Option<Vec<_>>>()?;
     let result = r.eval(c, V::Obj(1), &args, 0)?;
-    result.scalar(&r.values)?;
+    if entry.is_some() {
+        if result != V::Obj(1)
+            || r.plan.stores.is_empty()
+            || r.plan.receiver_write.is_some()
+            || r.plan.global.is_some()
+        {
+            return None;
+        }
+    } else {
+        result.scalar(&r.values)?;
+    }
     let roots = [
         result.num(),
         r.plan.global.as_ref().map(|(_, n)| *n),
         r.plan.receiver_write.as_ref().and_then(|(_, v)| v.num()),
     ];
-    if roots.iter().all(Option::is_none) {
+    if roots.iter().all(Option::is_none) && r.plan.stores.is_empty() {
         return None;
     }
-    let bytes = emit::generate(&r.nodes, roots)?;
+    let bytes = emit::generate(
+        &r.nodes,
+        roots
+            .into_iter()
+            .flatten()
+            .chain(r.plan.stores.iter().copied()),
+    )?;
     // Retain only literal constants. Each entry supplies its own inputs and
     // recomputes all live intermediate values.
     for (x, node) in r.values.iter_mut().zip(&r.nodes) {
@@ -169,6 +200,11 @@ impl Record<'_> {
         Some(expect)
     }
     fn field(&mut self, v: V, key: &str) -> Option<V> {
+        // The output may have aliases. Indexed reads must see pending
+        // stores, so only its unchanged length is readable.
+        if v == V::Obj(1) && self.entry.is_some() && key != "length" {
+            return None;
+        }
         let j = match v {
             V::Local(k) => {
                 let (proto, fields) = &self.locals[k];
@@ -329,11 +365,17 @@ impl Record<'_> {
             return None;
         }
         let mut l = [V::U; 64];
-        for (dst, v) in l.iter_mut().take(c.jit_frame().0).zip(args) {
+        let entry = self.entry.filter(|_| d == 0);
+        let count = if entry.is_some() {
+            args.len()
+        } else {
+            c.jit_frame().0
+        };
+        for (dst, v) in l.iter_mut().take(count).zip(args) {
             *dst = *v
         }
         let mut s = Vec::with_capacity(12);
-        let mut pc = 0;
+        let mut pc = entry.map_or(0, |e| e.head);
         loop {
             let op = *c.jit_ops().get(pc)?;
             self.steps += 1;
@@ -350,10 +392,17 @@ impl Record<'_> {
                     _ => return None,
                 }),
                 Undef => s.push(V::U),
+                LoadThis if entry.is_some() => return None,
+                // Record the ordinary call with the actual callable. This
+                // path has its own identity guards and needs no inline IC.
+                InlineGuard(_, miss) => pc = miss as usize,
                 LoadThis => s.push(this),
                 LoadLocal(j) => s.push(l[j as usize]),
                 StoreLocal(j) => l[j as usize] = s.pop()?,
-                UpdateLocal(j, UpdKind::IncDiscard) => {
+                UpdateLocal(j, UpdKind::IncDiscard | UpdKind::PostInc) => {
+                    if matches!(op, UpdateLocal(_, UpdKind::PostInc)) {
+                        s.push(l[j as usize])
+                    }
                     let one = self.constant(1.);
                     l[j as usize] = self.math(Math::Add, l[j as usize].num()?, one)
                 }
@@ -361,6 +410,29 @@ impl Record<'_> {
                     s.pop()?;
                 }
                 Dup => s.push(*s.last()?),
+                LoadName(n, _) if entry.is_some() => {
+                    let key = c.jit_name(n);
+                    if let Some(&v) = self.captured.get(key) {
+                        s.push(v)
+                    } else {
+                        let val = output::captured(self.i, entry?.scope, key)?;
+                        let v = self.input(Source::Captured(Rc::from(key)), val)?;
+                        self.captured.insert(Rc::from(key), v);
+                        s.push(v);
+                    }
+                }
+                SetElemLocalDrop(j) if entry.is_some() && l[j as usize] == V::Obj(1) => {
+                    let value = s.pop()?.num()?;
+                    let idx = s.pop()?.num()?;
+                    if self.plan.stores.len() >= 65536 {
+                        return None;
+                    }
+                    let next = self.constant(self.plan.stores.len() as f64);
+                    if !self.check(Test::Eq, idx, next) {
+                        return None;
+                    }
+                    self.plan.stores.push(value)
+                }
                 LoadName(n, _) => s.push(self.field(V::Obj(0), c.jit_name(n))?),
                 StoreNameCached(n, _) => {
                     let key = c.jit_name(n);

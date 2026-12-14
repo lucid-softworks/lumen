@@ -4,6 +4,34 @@ use super::{Props, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT};
 use crate::value::{index_key, Property, Value};
 
 impl Props {
+    /// Publish a complete numeric fill, preserving the existing length descriptor.
+    /// Caller checks extensibility, array identity and prototype semantics.
+    pub(crate) fn fill_empty_numeric(&mut self, slots: &[usize], data: &[f64]) -> Option<()> {
+        if self.proto_flag.get()
+            || self.has_far.get()
+            || !self.elem_mode.get()
+            || !matches!(self.length_property()?.value(), Value::Num(n) if n == slots.len() as f64)
+            || self.entries.len() != 1
+            || self.elems.len() != 0
+            || self.elems.mirror_len() != 0
+            || self.elems.index.get().is_some()
+            || self
+                .elems
+                .packed_ref()
+                .is_some_and(|p| p.iter().any(|v| !v.is_hole()))
+        {
+            return None;
+        }
+        let packed = slots
+            .iter()
+            .map(|&n| Property::plain(Value::Num(data[n])))
+            .collect();
+        self.note_structural();
+        self.elems.set_packed(Some(Box::new(packed)));
+        self.mirror_flags = 0;
+        Some(())
+    }
+
     /// Reserve the exact backing storage for a dense array whose initial length is known.
     /// `entries` needs one additional slot for the array's own `length` property. Small arrays
     /// and nonnumeric arrays use the keyless packed representation: it avoids allocating/cloning
