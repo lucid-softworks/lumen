@@ -21,7 +21,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Only inspect runner status on trusted PRs. Never check out PR code in this job.
+  # Provision the Mini as an isolated runner before granting this public repo access.
+  mac-runner:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.author_association == 'MEMBER' ||
+       github.event.pull_request.author_association == 'OWNER')
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      available: ${{ steps.probe.outputs.available }}
+    steps:
+      - id: probe
+        name: Check for an idle Mac mini
+        env:
+          GH_TOKEN: ${{ secrets.LUMEN_RUNNER_READ_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "No runner status token configured. Using GitHub-hosted macOS."
+            exit 0
+          fi
+          if ! available=$(timeout 15s gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
+            --jq '.runners[] | select(.status == "online" and .busy == false)
+                  | [.labels[].name | ascii_downcase]
+                  | select((["self-hosted", "macos", "arm64", "lumen-mac-mini"] - .) == []) | "yes"'); then
+            echo "::warning::Runner status unavailable. Using GitHub-hosted macOS."
+          elif grep -qx yes <<< "$available"; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: mac-runner
+    # A skipped or failed probe must still run the hosted tests.
+    if: ${{ !cancelled() }}
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -33,14 +67,10 @@ jobs:
           - windows-latest
         include:
           - os: macos-latest
-            # The PR author, not the person approving or rerunning it, determines eligibility.
-            # Enable only with an isolated, disposable runner. PRs can edit workflow YAML.
+            # A rerun may reuse an earlier probe result. Use hosted capacity then.
             runner: &macos-runner >-
-              ${{ vars.LUMEN_MAC_MINI_ENABLED == 'true' &&
-                  github.event_name == 'pull_request' &&
-                  github.event.pull_request.head.repo.full_name == github.repository &&
-                  (github.event.pull_request.author_association == 'MEMBER' ||
-                   github.event.pull_request.author_association == 'OWNER') &&
+              ${{ github.run_attempt == '1' && needs.mac-runner.result == 'success' &&
+                  needs.mac-runner.outputs.available == 'true' &&
                   'lumen-mac-mini' || 'macos-latest' }}
     runs-on: ${{ matrix.runner || matrix.os }}
     env:
@@ -96,6 +126,8 @@ jobs:
   # Intel macOS runners are slow to compile on, so build the x86_64 test archive on Apple Silicon
   # and spend the Intel runners only on running tests.
   build-intel:
+    needs: mac-runner
+    if: ${{ !cancelled() }}
     runs-on: *macos-runner
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: '1'
@@ -133,6 +165,7 @@ jobs:
 
   test-intel:
     needs: build-intel
+    if: ${{ !cancelled() && needs.build-intel.result == 'success' }}
     runs-on: macos-15-intel
     strategy:
       fail-fast: false
