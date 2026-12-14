@@ -1380,12 +1380,29 @@ impl Property {
     }
 
     #[inline]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn object_identity(&self) -> Option<usize> {
+        if self.packed.tag() != PACK_OBJ {
+            return None;
+        }
+        let obj = std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<Gc>() });
+        Some(Rc::as_ptr(&obj) as usize)
+    }
+    #[inline]
     pub(crate) fn packed_bits(&self) -> u64 {
         self.packed.0
     }
     #[inline]
     pub(crate) fn value(&self) -> Value {
         self.packed.unpack()
+    }
+    #[inline]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn set_mirrored_int(&mut self, value: i32) {
+        // The dense numeric mirror proves that the old value has no
+        // owned payload, and every i32 has a non-tagged f64 encoding.
+        debug_assert!(matches!(self.value(), Value::Num(_)));
+        self.packed.0 = f64::from(value).to_bits();
     }
     #[inline]
     pub(crate) fn set_value(&mut self, value: Value) {

@@ -5973,7 +5973,7 @@ impl Chunk {
     /// and misses, an own data property of the ordinary global object fills the global mode
     /// instead. Returns the value on success; `None` = not cacheable at this site (the caller
     /// runs the interpreter's full walk, uncached).
-    fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
+    pub(crate) fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
         {
             let b = env.borrow();
             if b.with_obj.is_some() {

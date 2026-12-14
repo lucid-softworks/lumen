@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 #[derive(Default)]
 pub(super) struct Builder {
+    // Indexed by inline target, including nested expansions.
+    pub(super) slots: Vec<(usize, usize)>,
     sites: Vec<(u32, u32, bool)>,
     locations: Vec<u32>,
     current: u32,
@@ -27,10 +29,11 @@ impl Builder {
     pub fn leave(&mut self, previous: u32) {
         self.current = previous;
     }
-    pub fn checkpoint(&self) -> (usize, usize) {
-        (self.sites.len(), self.closures.len())
+    pub fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.sites.len(), self.closures.len(), self.slots.len())
     }
-    pub fn rollback(&mut self, (sites, closures): (usize, usize), pc: usize) {
+    pub fn rollback(&mut self, (sites, closures, slots): (usize, usize, usize), pc: usize) {
+        self.slots.truncate(slots);
         self.sites.truncate(sites);
         self.closures.truncate(closures);
         self.locations.truncate(if sites == 0 { 0 } else { pc });
@@ -60,6 +63,7 @@ impl Builder {
             }));
         }
         Some(Locations {
+            slots: self.slots,
             states,
             locations: self.locations,
             closures: self.closures,
@@ -68,12 +72,21 @@ impl Builder {
 }
 
 pub(super) struct Locations {
+    slots: Vec<(usize, usize)>,
     states: Vec<Rc<InlineFrame>>,
     locations: Vec<u32>,
     closures: Vec<(u32, super::inline_closure::Guard)>,
 }
 
 impl Chunk {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn inline_slots(&self, target: u32) -> (usize, usize) {
+        self.inline_frames
+            .as_ref()
+            .and_then(|f| f.slots.get(target as usize))
+            .copied()
+            .unwrap_or_default()
+    }
     pub(crate) fn inline_closure_target(&self, target: u32) -> bool {
         self.inline_closure(target).is_some()
     }

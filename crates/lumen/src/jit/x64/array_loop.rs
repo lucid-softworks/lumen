@@ -10,6 +10,9 @@ mod integer;
 #[cfg(not(windows))]
 #[path = "array_loop/jam.rs"]
 mod jam;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/nested.rs"]
+pub(super) mod nested;
 
 use super::{Asm, Op, Source, UpdKind};
 use crate::{
@@ -24,12 +27,14 @@ enum Bound {
     Local(u16),
     Name(u32),
     Length(u16),
+    Field(Option<u16>, u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Index {
     slot: u16,
     delta: i32,
+    offset: Option<(u16, bool)>,
 }
 
 struct Stream {
@@ -48,10 +53,13 @@ pub(in crate::jit) enum Guards {
     Indexed(indexed::Data),
     #[cfg(not(windows))]
     Jam(jam::Nest),
+    #[cfg(target_os = "linux")]
+    Nested(nested::Plan),
 }
 
 pub(in crate::jit) struct Affine {
     bound: Bound,
+    reverse: bool,
     inclusive: bool,
     counter: u16,
     increments: Vec<u16>,
@@ -134,6 +142,8 @@ impl Plan {
                     Op::Const(k) => Bound::Constant(f64::from_bits(source.jit_const_num(k)?)),
                     Op::LoadName(_, c) => Bound::Name(c),
                     Op::GetPropLocal(s, ..) if source.site(head + 1).length => Bound::Length(s),
+                    Op::GetPropLocal(s, key, _) => Bound::Field(Some(s), key),
+                    Op::GetPropThis(key, _) => Bound::Field(None, key),
                     _ => return None,
                 },
             ),
@@ -154,6 +164,7 @@ impl Plan {
         }
         let mut guards = Affine {
             bound,
+            reverse: false,
             inclusive: matches!(cmp, Op::Le),
             counter: *counter,
             increments,
@@ -169,9 +180,21 @@ impl Plan {
         let mut assigned = Vec::new();
         for op in body {
             match *op {
+                Op::LoadLocal(s) if s == *counter && matches!(guards.bound, Bound::Countdown) => {
+                    if !guards.increments.is_empty() {
+                        return None;
+                    }
+                    guards.reverse = true;
+                    stack.push(Operand::Index(Index {
+                        slot: s,
+                        delta: 0,
+                        offset: None,
+                    }));
+                }
                 Op::LoadLocal(s) if guards.increments.contains(&s) => {
                     stack.push(Operand::Index(Index {
                         slot: s,
+                        offset: None,
                         delta: i32::from(advanced.contains(&s)),
                     }));
                 }
@@ -183,6 +206,7 @@ impl Plan {
                     if !matches!(kind, UpdKind::IncDiscard) {
                         stack.push(Operand::Index(Index {
                             slot: s,
+                            offset: None,
                             delta: i32::from(matches!(kind, UpdKind::PreInc)),
                         }));
                     }
@@ -234,6 +258,15 @@ impl Plan {
                     match stack.last_mut()? {
                         Operand::Num(lhs) => code.push(Inst::Binary(*lhs, opcode)),
                         Operand::Index(index) if matches!(op, Op::Add | Op::Sub) => {
+                            if let Some(&Inst::Load(reg, s)) = code.last() {
+                                if reg != rhs || index.offset.is_some() {
+                                    return None;
+                                }
+                                index.offset = Some((s, matches!(op, Op::Sub)));
+                                code.pop();
+                                depth -= 1;
+                                continue;
+                            }
                             let Inst::Constant(reg, bits) = code.pop()? else {
                                 return None;
                             };
@@ -292,7 +325,14 @@ impl Plan {
             }
             peak = peak.max(depth);
         }
-        if let Bound::Local(s) = guards.bound {
+        if guards
+            .streams
+            .iter()
+            .any(|s| s.index.offset.is_some_and(|(k, _)| assigned.contains(&k)))
+        {
+            return None;
+        }
+        if let Bound::Local(s) | Bound::Field(Some(s), _) = guards.bound {
             if assigned.contains(&s) || guards.increments.contains(&s) {
                 return None;
             }
@@ -326,6 +366,8 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         Guards::Indexed(data) => return data.prepare(ctx, views).unwrap_or(0),
         #[cfg(not(windows))]
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
+        #[cfg(target_os = "linux")]
+        Guards::Nested(_) => return 0,
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
@@ -343,6 +385,32 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 }
                 let env = ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
                 let Value::Num(n) = (*ctx.chunk).name_ic_hit(&*ctx.interp, &env, cache)? else {
+                    return None;
+                };
+                n
+            }
+            Bound::Field(slot, key) => {
+                let Value::Obj(o) = (if let Some(k) = slot {
+                    &slots[k as usize]
+                } else {
+                    &ctx.this_val
+                }) else {
+                    return None;
+                };
+                let key = (*ctx.chunk).jit_name(key);
+                let b = o.try_borrow().ok()?;
+                if !b.ic_plain.get()
+                    || !matches!(b.exotic, Exotic::None)
+                    || !(*ctx.interp).ordinary_get_ptr(Rc::as_ptr(o) as usize)
+                    || crate::value::canonical_index(key).is_some()
+                {
+                    return None;
+                }
+                let p = b.props.get(key)?;
+                if p.accessor() {
+                    return None;
+                }
+                let Value::Num(n) = p.value() else {
                     return None;
                 };
                 n
@@ -388,7 +456,19 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
             let Value::Obj(o) = &slots[stream.array as usize] else {
                 return None;
             };
-            let start = natural(number(stream.index.slot)? + f64::from(stream.index.delta))?;
+            let mut start = if g.reverse {
+                0.0
+            } else {
+                natural(number(stream.index.slot)?)? as f64
+            };
+            if let Some((k, sub)) = stream.index.offset {
+                let offset = number(k)?;
+                if offset != f64::from(offset as i32) {
+                    return None;
+                }
+                start += if sub { -offset } else { offset };
+            }
+            let start = natural(start + f64::from(stream.index.delta))?;
             let mut obj = o.try_borrow_mut().ok()?;
             if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
                 return None;
@@ -517,6 +597,10 @@ pub(super) fn emit(
         nest.emit(a, layout, pcs[head], pins);
         return true;
     }
+    #[cfg(target_os = "linux")]
+    if nested::emit(a, source, pcs, head, jump, pins) {
+        return true;
+    }
     let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
         return indexed::emit(a, source, layout, pcs, head, jump, pins);
     };
@@ -532,10 +616,16 @@ pub(super) fn emit(
     if !countdown::emit(a, guard, layout, size, shadow, miss) {
         setup(a, &pin, size, miss);
     }
-    a.bytes(&[0x45, 0x31, 0xc9]); // r9=iteration
+    if guard.reverse {
+        a.bytes(&[0x4d, 0x89, 0xc1])
+    } else {
+        a.bytes(&[0x45, 0x31, 0xc9]);
+    } // r9=iteration
 
     let finished = a.label();
-    integer::emit(a, guard, &code, peak, shadow, layout, finished);
+    if !guard.reverse {
+        integer::emit(a, guard, &code, peak, shadow, layout, finished);
+    }
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
     let regs = if cfg!(windows) { 6 } else { 8 };
     let homes = &guard.scalars[..guard.scalars.len().min((regs - peak) as usize)];
@@ -551,6 +641,9 @@ pub(super) fn emit(
         }
     }
     a.bind(repeat);
+    if guard.reverse {
+        a.bytes(&[0x49, 0xff, 0xc9]);
+    }
     for inst in &code {
         match *inst {
             Inst::Constant(dst, bits) => super::numeric_loop::constant(a, dst, bits),
@@ -590,8 +683,13 @@ pub(super) fn emit(
             }
         }
     }
-    a.bytes(&[0x49, 0xff, 0xc1, 0x4d, 0x39, 0xc1]);
-    a.jcc(0x82, repeat);
+    if guard.reverse {
+        a.bytes(&[0x4d, 0x85, 0xc9]);
+        a.jcc(0x85, repeat)
+    } else {
+        a.bytes(&[0x49, 0xff, 0xc1, 0x4d, 0x39, 0xc1]);
+        a.jcc(0x82, repeat);
+    }
     for &s in homes {
         if code
             .iter()
@@ -681,4 +779,53 @@ fn countdown_enters_at_header_with_uninitialized_scratch() {
         )
         .unwrap();
     assert_eq!(TRIPS.get(), 64);
+}
+
+#[test]
+fn affine_reverse_and_dynamic_offsets() {
+    use crate::{bytecode::Tier, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+     function backwards(a,n,offset){
+        while(--n>=0)a[n]=a[n+offset]+1;
+        return n;
+     }
+     function shift(a,b,start,limit){
+        var i=start;
+        while(i<limit.end){
+            b[i-start]=a[i]*2;
+            ++i;
+        }
+        return i;
+     }
+     var a=[0,0,0,0,1];
+ "#,
+            false,
+        )
+        .unwrap();
+    TRIPS.set(0);
+    engine
+        .eval(
+            r#"
+    if(backwards(a,4,1)!==-1||a.join()!=='5,4,3,2,1')throw 1;
+    if(shift(a,a,1,{end:5})!==5||a.join()!=='8,6,4,2,1')throw 2;
+ "#,
+            false,
+        )
+        .unwrap();
+    assert_eq!(TRIPS.get(), 8);
+    engine
+        .eval(
+            r#"
+    var calls=0;
+    shift(a,a,3,{get end(){calls++;return 5}});
+    if(calls!==3)throw 3;
+ "#,
+            false,
+        )
+        .unwrap();
 }

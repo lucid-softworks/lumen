@@ -71,12 +71,14 @@ impl Compiler {
     ) -> Result<usize, Bail> {
         let f = &w.f;
         let t = self.inline_targets.len() as u32;
+        let frame_start = self.slot_names.len();
         let callee_slot = (w.shared_lexical && super::inline_closure::enabled()).then(|| {
             let slot = self.fresh_slot("(inline callee)");
             self.inline_frames
                 .closure(t, super::inline_closure::Guard::for_way(w, slot));
             slot
         });
+        self.inline_frames.slots.push((frame_start, frame_start));
         self.inline_targets.push(InlineTarget {
             expected: Rc::as_ptr(&w.obj) as usize,
             pin: Rc::downgrade(&w.obj),
@@ -120,6 +122,7 @@ impl Compiler {
         };
 
         let returns = self.emit_inline_body(w, &param_slots, this_slot)?;
+        self.inline_frames.slots[t as usize].1 = self.slot_names.len();
         if let Some(slot) = callee_slot {
             // Every successful return joins before releasing the hidden owner. Exceptions
             // release it with the ordinary physical frame or a subsequent overwritten slot.
