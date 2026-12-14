@@ -750,6 +750,8 @@ pub struct Chunk {
     #[cfg(target_arch = "x86_64")]
     literal_program: literal_factory::Cache,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) private_graph: std::cell::OnceCell<Option<Box<crate::jit::x64::graph::private::Code>>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::x64::graph::Code>>,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) output_traces: std::cell::RefCell<crate::jit::x64::trace::Cache>,
@@ -2189,6 +2191,8 @@ fn compile_inner(
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
         literal_program: Default::default(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        private_graph: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         graph_code: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -6431,6 +6435,27 @@ impl Chunk {
             "symbol" => Some(7),
             _ => None,
         }
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn private_inputs(&self) -> Option<(&[CapInit], &[Rc<Function>])> {
+        (!self.env_this
+            && self.arguments_slot.is_none()
+            && self.rest_slot.is_none()
+            && self.var_force_resets.is_empty())
+        .then_some((&self.cap_inits, &self.funcs))
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn graph_array(&self, idx: u32) -> Option<Vec<Value>> {
+        let props = self
+            .array_templates
+            .get(idx as usize)?
+            .instantiate_array_literal();
+        let Value::Num(len) = props.length_property()?.value() else {
+            return None;
+        };
+        (0..len as u32)
+            .map(|i| Some(props.get_index(i)?.value()))
+            .collect()
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) fn graph_const(&self, k: u32) -> &Value {

@@ -5479,6 +5479,23 @@ impl Interp {
         // belongs to whichever closure instance filled the entry).
         let env = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(env_ptr) });
         let chunk = unsafe { &*ic.chunk };
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        // The live callee keeps the original Function alive on both IC paths.
+        // Try the original bytecode before creating an activation or moving args.
+        if !saved_ctor && !ic.func.is_null() && chunk.jit_runs.get() >= 3 {
+            let func = unsafe { &*ic.func };
+            if let Some(value) = crate::jit::x64::graph::private::run(self, func, &env, unsafe {
+                std::slice::from_raw_parts(args, argc)
+            }) {
+                self.fn_frames.pop();
+                self.constructing = saved_ctor;
+                self.new_target = saved_nt;
+                self.depth -= 1;
+                drop_args();
+                unsafe { std::ptr::drop_in_place(this_slot as *mut Value) };
+                return Ok(value);
+            }
+        }
         let code = unsafe { &*ic.code };
         let this_read = unsafe { this_slot.read() };
         let this_val = if !ic.uses_this {

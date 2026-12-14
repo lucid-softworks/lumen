@@ -380,6 +380,51 @@ pub(super) fn update(
     true
 }
 
+/// Only a positive ASCII hint proves byte length equals UTF-16 length.
+/// Local and this receivers are borrowed. A stack receiver is consumed,
+/// so leave the last reference to the ordinary drop path.
+pub(super) fn string_length(a: &mut Asm, recv: Option<PropRecv>, done: usize) {
+    use crate::lstr;
+    let miss = a.label();
+    match recv {
+        Some(PropRecv::Slot(slot)) => {
+            let off = i32::from(slot) * 16;
+            a.load_byte_r15(off);
+            a.bytes(&[0x83, 0xf8, 6]);
+            a.jcc(0x85, miss);
+            a.mem(&[0x4d, 0x8b], 0x8f, off + 8);
+        }
+        Some(PropRecv::This) => {
+            a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x30, 0x80, 0x38, 6]);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x4c, 0x8b, 0x48, 8]);
+        }
+        None => {
+            a.cmp_byte_r13(-16, 6);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x4d, 0x8b, 0x4d, 0xf8, 0x49, 0x83, 0x39, 1]);
+            a.jcc(0x86, miss);
+        }
+        _ => unreachable!(),
+    }
+    a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
+    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, miss);
+    a.mem(&[0x41, 0x8b], 0x81, lstr::LEN_OFF as i32);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // xmm0 = double(zero-extended len)
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2]); // rdx = result bits
+    a.bytes(&[0xb8, 4, 0, 0, 0]);
+    if recv.is_none() {
+        a.bytes(&[0x49, 0xff, 0x09]);
+        a.store_pair_r13(-16);
+    } else {
+        a.store_pair_r13(0);
+        a.add_sp(16);
+    }
+    a.jmp(done);
+    a.bind(miss);
+}
+
 /// Array shapes exclude index keys, so use the object's own length-slot
 /// memo. A missing memo takes the ordinary path, which may repopulate it.
 pub(super) fn array_length(a: &mut Asm, layout: &JitLayout, recv: Option<PropRecv>, done: usize) {
