@@ -12069,6 +12069,28 @@ fn regexp_literal_replace_observes_live_component_getters() {
 }
 
 #[test]
+fn regexp_optional_literal_branches_preserve_backtracking() {
+    assert_eq!(
+        run(r#"
+        let out = [
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("α:😀;z"),
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("β;z"),
+            /^(a+)(?:ab)?c$/.exec("aaabc"),
+            /^(a+)(?:x)?a$/.exec("aaa"),
+            /^(?:aX|Ay)$/i.test("ay"),
+            /^(?:aX|ay)$/.test("ay"),
+            /^(?:(a?)|b){0,3}c$/.exec("abc"),
+            /^(?:xy){0,3}?xz$/.test("xyxyxz"),
+            /(?<=(?:ab|cd))x/.test("cdx"),
+            /^(?:🚀a|🌍b)$/u.test("🌍b")
+        ];
+        out.join("|")
+        "#),
+        "α:😀;z,α,z|β;z,β,z|aaabc,aa|aaa,aa|true|true|abc,|true|true|true"
+    );
+}
+
+#[test]
 fn regexp_repeated_literal_substitutions_observe_program_and_statics() {
     assert_eq!(
         run(r#"

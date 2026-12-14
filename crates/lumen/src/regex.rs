@@ -598,21 +598,31 @@ pub struct ReText {
     /// The source string when it is pure ASCII (element index == byte index): matching runs
     /// over its bytes and `slice` copies straight out of it.
     ascii_src: Option<crate::lstr::LStr>,
-    wide_src: Option<Box<ShortUtf16>>,
+    wide_src: Option<ShortUtf16>,
 }
 
-// For short mixed text, retain byte boundaries alongside the matching units.
-// A boundary inside a surrogate pair deliberately points into the UTF-8
-// sequence, so str::get rejects it and we fall back to encoding the units.
+// Outside the non-ASCII region the byte offset is either the unit
+// offset or that offset plus a constant. Keep just those two runs inline.
+// Interior boundaries, including surrogate halves, use the unit encoder.
 struct ShortUtf16 {
     src: crate::lstr::LStr,
-    offsets: [u8; 65],
+    prefix: u8,
+    suffix_start: u8,
+    extra: u8,
 }
 
 impl ShortUtf16 {
     fn slice(&self, a: usize, b: usize) -> Option<&str> {
-        self.src
-            .get(self.offsets[a] as usize..self.offsets[b] as usize)
+        let byte = |unit: usize| {
+            if unit <= self.prefix as usize {
+                Some(unit)
+            } else if unit >= self.suffix_start as usize {
+                Some(unit + self.extra as usize)
+            } else {
+                None
+            }
+        };
+        Some(&self.src[byte(a)?..byte(b)?])
     }
 }
 
@@ -693,16 +703,19 @@ impl ReText {
             // Smuggled surrogate pairs can require canonicalization, so
             // leave strings containing their lead byte on the general path.
             if s.len() <= 64 && !s.as_bytes().contains(&0xf4) {
-                let mut offsets = [0; 65];
                 let mut elems = Vec::with_capacity(s.len());
-                for (byte, c) in s.char_indices() {
-                    offsets[elems.len()] = byte as u8;
-                    if c.len_utf16() == 2 {
-                        offsets[elems.len() + 1] = byte as u8 + 1;
+                let mut prefix = None;
+                let mut suffix_start = 0;
+                for c in s.chars() {
+                    if c.is_ascii() {
+                        elems.push(c as u32);
+                    } else {
+                        prefix.get_or_insert(elems.len() as u8);
+                        elems.extend(c.encode_utf16(&mut [0; 2]).iter().map(|&u| u as u32));
+                        suffix_start = elems.len() as u8;
                     }
-                    elems.extend(c.encode_utf16(&mut [0; 2]).iter().map(|&u| u as u32));
                 }
-                offsets[elems.len()] = s.len() as u8;
+                let extra = (s.len() - elems.len()) as u8;
                 return ReText {
                     first_match: Default::default(),
                     n_elems: elems.len(),
@@ -710,10 +723,12 @@ impl ReText {
                     unit_of: None,
                     unicode,
                     ascii_src: None,
-                    wide_src: Some(Box::new(ShortUtf16 {
+                    wide_src: Some(ShortUtf16 {
                         src: src.unwrap_or_else(|| s.into()),
-                        offsets,
-                    })),
+                        prefix: prefix.expect("non-ASCII input"),
+                        suffix_start,
+                        extra,
+                    }),
                 };
             }
             let units = crate::jstr::units(s);
@@ -1166,7 +1181,7 @@ impl Regex {
             depth: 0,
             back: false,
             flags: scratch.flags,
-            unicode: self.flags.contains('u') || self.flags.contains('v'),
+            unicode: self.unicode,
         };
         let mut from = start;
         let result = 'scan: loop {
@@ -1219,11 +1234,13 @@ impl Regex {
                     }
                 }
             }
-            m.caps.fill(None);
-            m.marks.fill(None);
-            m.flags.truncate(1);
-            m.steps = 0;
-            m.depth = 0;
+            // The first attempt already has freshly initialized scratch.
+            if m.steps != 0 {
+                m.caps.fill(None);
+                m.marks.fill(None);
+                m.flags.truncate(1);
+                m.steps = 0;
+            }
             if m.run(&self.prog, 0, from) {
                 break 'scan Some(Captures::from_slots(&m.caps, self.ngroups));
             }
@@ -2466,17 +2483,32 @@ fn compile_repeat(
             };
         }
         Some(m) => {
+            // A consuming prefix proves progress on success. Omitting the
+            // mark also exposes literal choices to the matcher.
+            fn consumes(node: &Node) -> bool {
+                match node {
+                    Node::Char(_) | Node::Class(_) | Node::Any => true,
+                    Node::Group(_, inner) => consumes(inner),
+                    Node::Concat(nodes) => nodes.first().is_some_and(consumes),
+                    _ => false,
+                }
+            }
+            let needs_mark = !consumes(inner);
             let extra = m.saturating_sub(min);
             let mut splits = Vec::new();
             for _ in 0..extra {
-                let id = next_mark(nmarks);
+                let id = needs_mark.then(|| next_mark(nmarks));
                 let sp = prog.len();
                 prog.push(Inst::Split(0, 0));
                 let body = prog.len();
                 splits.push((sp, body));
-                prog.push(Inst::SetMark(id));
+                if let Some(id) = id {
+                    prog.push(Inst::SetMark(id));
+                }
                 body_with_clear(prog, nmarks)?;
-                prog.push(Inst::CheckProgress(id));
+                if let Some(id) = id {
+                    prog.push(Inst::CheckProgress(id));
+                }
             }
             let end = prog.len();
             for (sp, body) in splits {
@@ -3098,6 +3130,25 @@ impl<I: ReInput> Matcher<I> {
                 }
                 Inst::Split(a, b) => {
                     let (a, b) = (*a, *b);
+                    // When the alternatives start with different literals
+                    // at most one can succeed. Stay in the current frame.
+                    if let (Inst::Char(x), Inst::Char(y)) = (&prog[a], &prog[b]) {
+                        if x != y && !self.icase() {
+                            let Some((c, next)) = self.step(pos) else {
+                                return false;
+                            };
+                            pc = if c == *x {
+                                a + 1
+                            } else if c == *y {
+                                b + 1
+                            } else {
+                                return false;
+                            };
+                            self.steps += 1;
+                            pos = next;
+                            continue;
+                        }
+                    }
                     return self.run(prog, a, pos) || self.run(prog, b, pos);
                 }
                 Inst::SetMark(id) => {
@@ -3169,7 +3220,11 @@ impl<I: ReInput> Matcher<I> {
                         while matches!(prog.get(next), Some(Inst::Save(_))) {
                             next += 1;
                         }
-                        matches!(prog.get(next), Some(Inst::Char(c)) if !self.rep_matches(rep, *c))
+                        let excludes = |at| matches!(prog.get(at), Some(Inst::Char(c)) if !self.rep_matches(rep, *c));
+                        match prog.get(next) {
+                            Some(Inst::Split(a, b)) => excludes(*a) && excludes(*b),
+                            _ => excludes(next),
+                        }
                     };
                     if min == limit
                         || (greedy && (avail == min || (!self.icase() && disjoint_literal())))
