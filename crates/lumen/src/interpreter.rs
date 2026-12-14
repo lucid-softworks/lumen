@@ -216,6 +216,16 @@ pub(crate) struct RegexpLastMatch {
     pub lazy_captures: Option<(Rc<crate::regex::Regex>, usize)>,
 }
 
+/// A single repeated, capture-free RegExp split. The program and subject
+/// are weak keys so a large source or compiled expression is never pinned.
+#[derive(Default)]
+pub(crate) struct RegexpSplit {
+    pub program: std::rc::Weak<crate::regex::Regex>,
+    pub text: std::rc::Weak<crate::regex::ReText>,
+    pub pieces: Vec<Value>,
+    pub last: Option<((usize, usize), usize)>,
+}
+
 /// A split or capture can produce the same short subject in a fresh allocation.
 /// Compare those strings by value, but keep lookups constant-time on long inputs
 /// (for example, a global exec loop over an entire source file).
@@ -951,6 +961,7 @@ pub struct Interp {
     /// the 14 strings materialize into the constructor's hidden props only when an accessor
     /// actually reads them (see `builtins::flush_regexp_legacy`), not on every match.
     pub(crate) regexp_last: Option<RegexpLastMatch>,
+    pub(crate) regexp_split: RegexpSplit,
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
@@ -1564,6 +1575,7 @@ impl Interp {
             re_texts: Default::default(),
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
             regexp_last: None,
+            regexp_split: Default::default(),
             map_data: Default::default(),
             extra_protos: Default::default(),
             array_buffers: Default::default(),

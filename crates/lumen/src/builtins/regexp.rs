@@ -1191,6 +1191,31 @@ fn split_matches(
         }
         return;
     }
+    // Only intrinsic, unlimited splits reach here. With no captures the
+    // pieces are disjoint primitive strings. Keep at most one small result,
+    // and only after seeing the same immutable subject and separator twice.
+    let mut repeated = false;
+    if re.ngroups == 0 && input.len() <= 64 * 1024 {
+        if let Some(out) = output.as_deref_mut() {
+            let cache = &mut i.regexp_split;
+            if cache.program.as_ptr() == Rc::as_ptr(re) && cache.text.as_ptr() == Rc::as_ptr(&text)
+            {
+                if !cache.pieces.is_empty() {
+                    out.extend_from_slice(&cache.pieces);
+                    if let Some((span, start)) = cache.last {
+                        update_regexp_legacy_statics_lazy(i, re, span, start, &text, input);
+                    }
+                    return;
+                }
+                repeated = true;
+            } else {
+                cache.pieces.clear();
+                cache.program = Rc::downgrade(re);
+                cache.text = Rc::downgrade(&text);
+            }
+        }
+    }
+    let mut last = None;
     let mut p = 0;
     let mut q = 0;
     while q < text.len() {
@@ -1210,7 +1235,7 @@ fn split_matches(
         if a == text.len() {
             break;
         }
-        update_regexp_legacy_statics_lazy(i, re, (a, e), q, &text, input);
+        last = Some(((a, e), q));
         if e == p {
             q = a + 1;
             continue;
@@ -1227,8 +1252,17 @@ fn split_matches(
         p = e;
         q = e;
     }
+    // No user code runs in the loop. Only the final successful match
+    // (including an ignored empty match) can be observed through RegExp.$&.
+    if let Some((span, start)) = last {
+        update_regexp_legacy_statics_lazy(i, re, span, start, &text, input);
+    }
     if let Some(out) = output {
         out.push(Value::from_string(text.slice(p, text.len())));
+        if repeated && out.len() <= 2048 {
+            i.regexp_split.pieces.extend_from_slice(out);
+            i.regexp_split.last = last;
+        }
     }
 }
 

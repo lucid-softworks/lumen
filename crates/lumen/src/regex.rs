@@ -3002,6 +3002,13 @@ impl<I: ReInput> Matcher<I> {
                 },
                 Inst::Save(slot) => {
                     let slot = *slot;
+                    // At the root of an attempt there is no caller to roll
+                    // back to. The scan clears all slots before its next try.
+                    if self.depth == 1 {
+                        self.caps[slot] = Some(pos);
+                        pc += 1;
+                        continue;
+                    }
                     let old = self.caps[slot];
                     self.caps[slot] = Some(pos);
                     return if self.run(prog, pc + 1, pos) {
@@ -3056,11 +3063,42 @@ impl<I: ReInput> Matcher<I> {
                     let back = self.back;
                     let idx = |k: usize| if back { pos - 1 - k } else { pos + k };
                     let mut avail = 0;
+                    // Hoist the active flags and class dispatch out of the
+                    // ASCII run. Resume the ordinary predicate at a wide element.
+                    if let Rep::Class(class) = rep {
+                        if !self.icase() && class.props.is_empty() {
+                            let bits = class.ascii;
+                            while avail < cap {
+                                let c = self.input.at(idx(avail));
+                                if c >= 128 || bits[(c >> 6) as usize] & (1 << (c & 63)) == 0 {
+                                    break;
+                                }
+                                avail += 1;
+                            }
+                        }
+                    }
                     while avail < cap && self.rep_matches(rep, self.input.at(idx(avail))) {
                         avail += 1;
                     }
                     if avail < min {
                         return false;
+                    }
+                    // A fixed count has no alternatives. A greedy run also
+                    // cannot give back a character to a disjoint literal,
+                    // even across capture boundaries.
+                    let disjoint_literal = || {
+                        let mut next = pc + 1;
+                        while matches!(prog.get(next), Some(Inst::Save(_))) {
+                            next += 1;
+                        }
+                        matches!(prog.get(next), Some(Inst::Char(c)) if !self.rep_matches(rep, *c))
+                    };
+                    if min == limit
+                        || (greedy && (avail == min || (!self.icase() && disjoint_literal())))
+                    {
+                        pos = if back { pos - avail } else { pos + avail };
+                        pc += 1;
+                        continue;
                     }
                     // Backtrack the count (greedy: high→min; lazy: min→high), recursing only on the
                     // continuation, so a run of N characters costs O(N) here plus one match per attempt.

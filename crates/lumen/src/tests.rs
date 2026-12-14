@@ -11899,6 +11899,62 @@ fn regexp_split_uses_species_and_captures() {
 }
 
 #[test]
+fn repeated_regexp_splits_keep_fresh_arrays_and_live_statics() {
+    assert_eq!(
+        run(r#"
+        let sep = /[,;]+/g, source = "é,,猫;🙂";
+        sep.lastIndex = 4;
+        let results = [];
+        for (let k = 0; k < 4; k++) {
+            /(x)/.exec("x");
+            let a = source.split(sep);
+            results.push([a.join("-"), RegExp.lastMatch, RegExp.rightContext, RegExp.$1].join(":"));
+            a[0] = "changed";
+            a.length = 1;
+        }
+        results.push(sep.lastIndex, source.split(sep, 1).join(""), "x;y".split(sep).join(""));
+        Object.defineProperty(sep, "flags", {get() { results.push("getter"); return "g"; }});
+        results.push(source.split(sep).length);
+        results.join("|")
+        "#),
+        "é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|4|é|xy|getter|3"
+    );
+    assert_eq!(
+        run(r#"
+        let empty = /(?:)/u, miss = /!/;
+        for (let n = 0; n < 4; n++) "🙂z".split(empty);
+        let result = [RegExp.leftContext, RegExp.rightContext];
+        for (let n = 0; n < 4; n++) {
+            /(q)/.exec("q");
+            "abc".split(miss);
+        }
+        result.push(RegExp.$1);
+        result.join("|")
+        "#),
+        "🙂|z|q"
+    );
+}
+
+#[test]
+fn regexp_repeat_keeps_ambiguous_counts_and_capture_rollback() {
+    assert_eq!(
+        run(r#"
+        [
+            /([a-z]+)x/.exec("abxx")[1],
+            /([a-z]+)X/i.exec("abcX")[1],
+            /([a-z]+?)b/.exec("aabb")[1],
+            /([a-z]+)!(\d{2})/.exec("oops?ok!23").slice(1).join(""),
+            /(?<=a([a-z]+))!/.exec("abc!")[1],
+            /(?:(a+)b|(a+)c)/.exec("aaac").slice(1).join(","),
+            /^([α-ωa-z]+)\d+/u.exec("zλx3")[1],
+            /^([a-z]{2})\1/.exec("abab")[1]
+        ].join("|")
+        "#),
+        "abx|abc|aa|ok23|bc|,aaa|zλx|ab"
+    );
+}
+
+#[test]
 fn regexp_subject_cache_keeps_unicode_modes_and_long_string_identities_separate() {
     use crate::lstr::LStr;
     use std::rc::Rc;
