@@ -2482,7 +2482,7 @@ pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::r
     Some(re)
 }
 
-pub(crate) use regexp::{direct_split_program, discard_split_matches};
+pub(crate) use regexp::{direct_split_program, discard_split_matches, literal_split_dependencies};
 
 /// Allocation-free dead-result `String.prototype.split` for a direct ordinary RegExp separator.
 /// The child routine validates every protocol/species/flag dependency before touching state.
@@ -2511,6 +2511,7 @@ fn update_regexp_legacy_statics(
         Some(c) => c.clone(),
         None => return,
     };
+    i.regexp_generation = i.regexp_generation.wrapping_add(1);
     if let Some(prev) = &i.regexp_last {
         if !Rc::ptr_eq(&prev.ctor, &ctor) {
             flush_regexp_legacy(i);
@@ -2551,6 +2552,7 @@ pub(crate) fn update_regexp_legacy_statics_lazy(
         Some(c) => c.clone(),
         None => return,
     };
+    i.regexp_generation = i.regexp_generation.wrapping_add(1);
     if let Some(prev) = &i.regexp_last {
         if !Rc::ptr_eq(&prev.ctor, &ctor) {
             flush_regexp_legacy(i);
@@ -4757,6 +4759,28 @@ fn install_array(it: &mut Interp) {
     install_array_rest(it, &ap);
 }
 
+pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let o = arr_to_object(i, &this)?;
+    let ov = Value::Obj(o.clone());
+    let len = ab(i.checked_array_len(&o))?;
+    let sep = match arg(args, 0) {
+        Value::Undefined => ",".to_string(),
+        v => ab(i.to_string(&v))?.to_string(),
+    };
+    let mut parts = Vec::with_capacity(len);
+    for k in 0..len {
+        let v = ab(i.get_member(&ov, &k.to_string()))?;
+        parts.push(match v {
+            Value::Undefined | Value::Null => String::new(),
+            other => ab(i.to_string(&other))?.to_string(),
+        });
+    }
+    let out = parts.join(&sep);
+    Ok(Value::from_string(
+        crate::jstr::canonicalize(&out).unwrap_or(out),
+    ))
+}
+
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     // Dense fast path: a plain array whose `length` is a writable own data property and
@@ -5071,27 +5095,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Bool(false))
     });
-    it.def_method(&ap, "join", 1, |i, this, args| {
-        let o = arr_to_object(i, &this)?;
-        let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))?;
-        let sep = match arg(args, 0) {
-            Value::Undefined => ",".to_string(),
-            v => ab(i.to_string(&v))?.to_string(),
-        };
-        let mut parts = Vec::with_capacity(len);
-        for k in 0..len {
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
-            parts.push(match v {
-                Value::Undefined | Value::Null => String::new(),
-                other => ab(i.to_string(&other))?.to_string(),
-            });
-        }
-        let out = parts.join(&sep);
-        Ok(Value::from_string(
-            crate::jstr::canonicalize(&out).unwrap_or(out),
-        ))
-    });
+    it.def_method(&ap, "join", 1, nf_array_join);
     it.def_method(&ap, "concat", 1, |i, this, args| {
         // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
         let recv = Value::Obj(arr_to_object(i, &this)?);

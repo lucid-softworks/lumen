@@ -52,6 +52,7 @@ pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
+mod text_call;
 mod this_binding;
 mod write_strictness;
 
@@ -669,6 +670,7 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    text_calls: text_call::Cache,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -2145,6 +2147,7 @@ fn compile_inner(
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
     Some(Rc::new(Chunk {
+        text_calls: text_call::Cache::new(&c.ops),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
         consts: c.consts,
@@ -4676,7 +4679,7 @@ fn drive_vm(
     loop {
         let outcome = match pending_throw.take() {
             Some(e) => Err(Abrupt::Throw(e)),
-            None => run_vm(i, chunk, env, slots, stack, pc, this_val, handlers),
+            None => run_vm::<false>(i, chunk, env, slots, stack, pc, this_val, handlers, None),
         };
         match outcome {
             Ok(step) => return Ok(step),
@@ -4698,7 +4701,7 @@ fn drive_vm(
 /// only), or throws (`Err(Abrupt::Throw)`, caught by [`drive_vm`]). Operates on borrowed state so an
 /// async [`VmCoro`] can save it at a suspension and restore it on resume.
 #[allow(clippy::too_many_arguments)]
-fn run_vm(
+fn run_vm<const RECORD: bool>(
     i: &mut Interp,
     chunk: &Chunk,
     env: &Env,
@@ -4707,6 +4710,7 @@ fn run_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
+    mut trace: Option<&mut text_call::Trace>,
 ) -> Result<VmStep, Abrupt> {
     macro_rules! pop {
         () => {
@@ -4716,6 +4720,14 @@ fn run_vm(
     loop {
         chunk.record_inline_location(i, *pc, slots);
         let op = chunk.ops[*pc];
+        if RECORD {
+            if let Some(t) = trace.as_deref_mut() {
+                if t.observe(i, chunk, env, slots, stack, op).is_none() {
+                    t.valid = false;
+                    trace = None;
+                }
+            }
+        }
         *pc += 1;
         match op {
             Op::Const(k) => stack.push(chunk.consts[k as usize].clone()),

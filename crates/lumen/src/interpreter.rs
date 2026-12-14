@@ -205,8 +205,8 @@ pub(crate) enum StrUnits {
 /// Raw state of the last successful regex match, deferred for the legacy `RegExp.$1` statics.
 /// `ctor` is the %RegExp% constructor the statics belong to (the realm active at match time).
 #[derive(Clone)]
-pub(crate) struct RegexpLastMatch {
-    pub ctor: Gc,
+pub(crate) struct RegexpLastMatch<C = Gc> {
+    pub ctor: C,
     pub input: crate::lstr::LStr,
     pub text: Rc<crate::regex::ReText>,
     pub caps: Vec<Option<(usize, usize)>>,
@@ -214,6 +214,21 @@ pub(crate) struct RegexpLastMatch {
     /// Dead-result regexp operations record only the whole match and defer capture extraction
     /// until a legacy `RegExp.$1`-style accessor actually observes it.
     pub lazy_captures: Option<(Rc<crate::regex::Regex>, usize)>,
+}
+
+impl<C> RegexpLastMatch<C> {
+    /// A compiled chunk may outlive its realm. Retain the match data without
+    /// keeping a constructor (and its reachable object graph) alive.
+    pub(crate) fn with_ctor<T>(&self, ctor: T) -> RegexpLastMatch<T> {
+        RegexpLastMatch {
+            ctor,
+            input: self.input.clone(),
+            text: self.text.clone(),
+            caps: self.caps.clone(),
+            ngroups: self.ngroups,
+            lazy_captures: self.lazy_captures.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -927,6 +942,8 @@ pub struct Interp {
     /// the 14 strings materialize into the constructor's hidden props only when an accessor
     /// actually reads them (see `builtins::flush_regexp_legacy`), not on every match.
     pub(crate) regexp_last: Option<RegexpLastMatch>,
+    /// Distinguish no match from a successful match identical to the previous one.
+    pub(crate) regexp_generation: u64,
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
@@ -1539,6 +1556,7 @@ impl Interp {
             regexp_spans: Default::default(),
             re_texts: Default::default(),
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
+            regexp_generation: 0,
             regexp_last: None,
             map_data: Default::default(),
             extra_protos: Default::default(),
@@ -5365,10 +5383,18 @@ impl Interp {
             self.in_field_init_code = false;
             self.in_async_gen_body = false;
         }
+        let cached = if !is_construct
+            && self.tier == crate::bytecode::Tier::Jit
+            && chunk.jit.get().is_none()
+        {
+            chunk.try_text_call(self, closure, args)
+        } else {
+            None
+        };
         // Machine-code tier: compile once (None = unsupported — async or platform), then run the
         // JIT body; otherwise the bytecode VM.
         let mut jit_code = None;
-        if matches!(self.tier, crate::bytecode::Tier::Jit) {
+        if cached.is_none() && matches!(self.tier, crate::bytecode::Tier::Jit) {
             if chunk.jit.get().is_none() {
                 let layout = *self
                     .jit_layout
@@ -5390,10 +5416,10 @@ impl Interp {
                 jit_code = Some(code.clone());
             }
         }
-        let r = match jit_code {
+        let r = cached.unwrap_or_else(|| match jit_code {
             Some(code) => crate::jit::run(self, chunk, &code, closure, this_val, args),
             None => crate::bytecode::run(self, chunk, closure, this_val, args),
-        };
+        });
         self.strict = saved_strict;
         self.tco_ok = saved_tco;
         self.in_field_init_code = saved_field_init;
