@@ -52,6 +52,7 @@ pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
+mod text;
 mod this_binding;
 mod write_strictness;
 
@@ -669,6 +670,7 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -2149,6 +2151,7 @@ fn compile_inner(
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
     Some(Rc::new(Chunk {
+        text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
         consts: c.consts,

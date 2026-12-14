@@ -208,7 +208,7 @@ pub(crate) enum StrUnits {
 pub(crate) struct RegexpLastMatch {
     pub ctor: Gc,
     pub input: crate::lstr::LStr,
-    pub text: Rc<crate::regex::ReText>,
+    pub text: Option<Rc<crate::regex::ReText>>,
     pub caps: Vec<Option<(usize, usize)>>,
     pub ngroups: usize,
     /// Dead-result regexp operations record only the whole match and defer capture extraction
@@ -5357,6 +5357,11 @@ impl Interp {
         args: &[Value],
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
+        if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_text(self, closure, args) {
+                return Ok(result);
+            }
+        }
         let saved_strict = std::mem::replace(&mut self.strict, func.is_strict);
         let saved_tco = std::mem::replace(&mut self.tco_ok, func.is_strict && !is_construct);
         let saved_field_init = self.in_field_init_code;
