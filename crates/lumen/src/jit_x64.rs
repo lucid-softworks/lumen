@@ -249,12 +249,10 @@ impl Asm {
         self.mem(&[0x48, 0xff], 0x82, disp);
     }
     fn guard_dec_strong_rdx(&mut self, disp: i32, slow: usize) {
-        self.bytes(&[0x48, 0x8b, 0x82]); // rax=[payload+strong]
-        self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x48, 0x83, 0xf8, 0x01]);
+        self.mem(&[0x48, 0x83], 0xba, disp); // cmp [rdx+strong],1
+        self.bytes(&[1]);
         self.jcc(0x86, slow); // last reference needs the real destructor
-        self.bytes(&[0x48, 0xff, 0x8a]);
-        self.bytes(&disp.to_le_bytes());
+        self.mem(&[0x48, 0xff], 0x8a, disp);
     }
     fn numeric_compare(&mut self, setcc: u8, reject_unordered: bool) {
         // xmm0=lhs.payload, xmm1=rhs.payload; ucomisd supplies ordered scalar flags.
@@ -590,54 +588,48 @@ fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
 }
 
 fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
+    use crate::value::{
+        PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
+    };
+    const _: () = {
+        assert!(PACK_EMPTY >> 48 == (PACK_UNDEFINED >> 48) + 1);
+        assert!(PACK_NULL >> 48 == (PACK_UNDEFINED >> 48) + 2);
+        assert!(PACK_BOOL >> 48 == (PACK_UNDEFINED >> 48) + 3);
+        assert!(PACK_BIGINT >> 48 == (PACK_UNDEFINED >> 48) + 4);
+        assert!(PACK_STR >> 48 == (PACK_UNDEFINED >> 48) + 5);
+        assert!(PACK_SYM >> 48 == (PACK_UNDEFINED >> 48) + 6);
+    };
     a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 0x30]); // eax=upper 16 bits
     let number = a.label();
     let object = a.label();
-    let string = a.label();
-    let symbol = a.label();
     let boolean = a.label();
-    let scalar = a.label();
     let decoded = a.label();
     let clone_rc = a.label();
     a.bytes(&[0x3d]);
-    a.bytes(&0xfff9u32.to_le_bytes());
+    a.bytes(&((PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x84, object);
-    a.bytes(&[0x3d]);
-    a.bytes(&0x7ff9u32.to_le_bytes());
-    a.jcc(0x82, number);
-    a.bytes(&[0x3d]);
-    a.bytes(&0x7fffu32.to_le_bytes());
-    a.jcc(0x87, number);
-    for (tag, label) in [
-        (0x7ffc_u32, boolean),
-        (0x7ffe, string),
-        (0x7fff, symbol),
-        (0x7ffd, slow),
-    ] {
-        a.bytes(&[0x3d]);
-        a.bytes(&tag.to_le_bytes());
-        a.jcc(0x84, label);
-    }
-    a.jmp(scalar);
-    a.bind(number);
-    a.bytes(&[0xb8, 4, 0, 0, 0]); // Value::Num word 0
-    a.jmp(decoded);
-    a.bind(scalar); // Undefined, Empty and Null map to wide tags 0, 1 and 2.
+    // One unsigned range check separates numbers (including canonical NaN)
+    // from the seven contiguous positive tags. The first four offsets are
+    // already their wide discriminants.
     a.bytes(&[0x2d]);
-    a.bytes(&0x7ff9u32.to_le_bytes());
-    a.bytes(&[0x31, 0xd2]);
-    a.jmp(decoded);
+    a.bytes(&((PACK_UNDEFINED >> 48) as u32).to_le_bytes());
+    a.bytes(&[0x83, 0xf8, 6]);
+    a.jcc(0x87, number);
+    a.bytes(&[0x3c, 3]);
+    a.jcc(0x82, decoded);
+    a.jcc(0x84, boolean);
+    a.bytes(&[0x3c, 4]);
+    a.jcc(0x84, slow); // BigInt
+    a.bytes(&[0xff, 0xc0]); // string and symbol map to 6 and 7
+    a.jmp(clone_rc);
     a.bind(boolean);
-    a.bytes(&[
-        0x89, 0xd0, 0x83, 0xe0, 1, 0xc1, 0xe0, 8, 0x83, 0xc8, 3, 0x31, 0xd2,
-    ]);
+    a.bytes(&[0x88, 0xd4]); // mov ah,dl (packed boolean payload)
     a.jmp(decoded);
-    for (label, tag) in [(string, 6u32), (symbol, 7), (object, 8)] {
-        a.bind(label);
-        a.bytes(&[0xb8]);
-        a.bytes(&tag.to_le_bytes());
-        a.jmp(clone_rc);
-    }
+    a.bind(number);
+    a.bytes(&[0xb8, 4, 0, 0, 0]);
+    a.jmp(decoded);
+    a.bind(object);
+    a.bytes(&[0xb8, 8, 0, 0, 0]);
     a.bind(clone_rc);
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]); // remove packed tag
     a.inc_strong_rdx(strong);
@@ -1826,22 +1818,25 @@ fn emit_code(
                 cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
+            Op::StoreLocal(slot) if last_uses.initial_store(pc) => {
+                a.load_pair_r13(-16);
+                a.store_pair_r15(i32::from(*slot) * 16);
+                a.add_sp(-16);
+            }
             Op::StoreLocal(slot) => {
                 let slow = a.label();
                 let commit = a.label();
                 let exit = a.label();
                 let off = i32::from(*slot) * 16;
-                a.load_byte_r15(off);
+                a.mem(&[0x41, 0x80], 0xbf, off);
+                a.bytes(&[5]);
                 if rc_ok {
-                    a.bytes(&[0x83, 0xf8, 0x05]);
-                    a.jcc(0x84, slow);
-                    a.bytes(&[0x83, 0xf8, 0x06]);
                     a.jcc(0x82, commit);
-                    a.load_pair_r15(off); // old payload in rdx
+                    a.jcc(0x84, slow);
+                    a.mem(&[0x49, 0x8b], 0x97, off + 8);
                     a.guard_dec_strong_rdx(rc_strong, slow);
                 } else {
-                    a.bytes(&[0x83, 0xf8, 0x04]);
-                    a.jcc(0x87, slow);
+                    a.jcc(0x83, slow);
                 }
                 a.bind(commit);
                 a.load_pair_r13(-16); // move, including refcounted values
@@ -1854,17 +1849,15 @@ fn emit_code(
                 let slow = a.label();
                 let commit = a.label();
                 let exit = a.label();
-                a.load_byte_r13(-16);
+                a.mem(&[0x41, 0x80], 0xbd, -16);
+                a.bytes(&[5]);
                 if rc_ok {
-                    a.bytes(&[0x83, 0xf8, 0x05]);
-                    a.jcc(0x84, slow);
-                    a.bytes(&[0x83, 0xf8, 0x06]);
                     a.jcc(0x82, commit);
-                    a.load_pair_r13(-16);
+                    a.jcc(0x84, slow);
+                    a.mem(&[0x49, 0x8b], 0x95, -8);
                     a.guard_dec_strong_rdx(rc_strong, slow);
                 } else {
-                    a.bytes(&[0x83, 0xf8, 0x04]);
-                    a.jcc(0x87, slow);
+                    a.jcc(0x83, slow);
                 }
                 a.bind(commit);
                 a.add_sp(-16);
