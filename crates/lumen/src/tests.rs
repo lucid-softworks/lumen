@@ -11899,6 +11899,51 @@ fn regexp_split_uses_species_and_captures() {
 }
 
 #[test]
+fn regexp_subject_cache_keeps_unicode_modes_and_long_string_identities_separate() {
+    use crate::lstr::LStr;
+    use std::rc::Rc;
+
+    let mut i = crate::interpreter::Interp::new();
+    let short = "😀".repeat(16);
+    let a = LStr::from(short.as_str());
+    let b = LStr::from(short.as_str());
+    let units = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&units, &i.re_text(false, &b)));
+    assert_eq!(units.len(), 32);
+    assert_eq!(i.re_text(true, &b).len(), 16);
+    let long = short + "!";
+    let a = LStr::from(long.as_str());
+    let b = LStr::from(long.as_str());
+    let first = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&first, &i.re_text(false, &a)));
+    assert!(!Rc::ptr_eq(&first, &i.re_text(false, &b)));
+}
+
+#[test]
+fn regexp_literal_replace_observes_live_component_getters() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, seen = [];
+        r.lastIndex = {valueOf() { throw "global reset must skip coercion"; }};
+        let warm = "aba".replace(r, "x");
+        let replacement = {toString() {
+            Object.defineProperty(r, "global", {get() { seen.push("own"); return true; }});
+            return "y";
+        }};
+        let own = "aba".replace(r, replacement);
+        Object.defineProperty(RegExp.prototype, "sticky", {get() {
+            seen.push("prototype");
+            this.exec = () => null;
+            return false;
+        }});
+        let inherited = "aba".replace(/a/g, "z");
+        [warm, own, inherited, r.lastIndex, seen.join(",")].join("|")
+        "#),
+        "xbx|yby|aba|0|own,prototype"
+    );
+}
+
+#[test]
 fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
     assert_eq!(
         run(r#"

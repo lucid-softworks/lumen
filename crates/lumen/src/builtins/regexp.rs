@@ -784,6 +784,21 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     } else {
         ab(i.to_string(&repl))?
     };
+    // Coercion above may have changed the receiver or its prototype. Only
+    // skip the flags getter and its eight property reads after checking both.
+    let literal = !functional && !repl_str.contains('$');
+    if literal && !i.multi_realm() && i.depth + 2 < crate::interpreter::MAX_EVAL_DEPTH {
+        if let Value::Obj(obj) = &this {
+            if let Some((re, first)) =
+                direct_replace_target(i, obj).filter(|_| literal_match_dependencies_canonical(i))
+            {
+                if re.global {
+                    set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
+                }
+                return replace_literal(i, obj, &re, first, &s, &repl_str);
+            }
+        }
+    }
     // Globalness/unicodeness come from the `flags` string (whose getter Gets each flag prop).
     let flags_v = ab(i.get_member(&this, "flags"))?;
     let flags = ab(i.to_string(&flags_v))?;
@@ -792,7 +807,7 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     if global {
         set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
     }
-    if !functional && !repl_str.contains('$') {
+    if literal {
         if let Value::Obj(obj) = &this {
             if let Some((re, first)) = literal_replace_target(i, obj, &flags) {
                 return replace_literal(i, obj, &re, first, &s, &repl_str);

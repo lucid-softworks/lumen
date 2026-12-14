@@ -2438,11 +2438,16 @@ pub(crate) fn string_replace_discard_fast(
 }
 
 pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
+    direct_replace_target(i, obj).map(|(re, _)| re)
+}
+
+/// Return the program and its initial UTF-16 offset for ordinary @@replace.
+fn direct_replace_target(i: &Interp, obj: &Gc) -> Option<(Rc<crate::regex::Regex>, usize)> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     let proto = i.extra_protos.get("RegExp")?.clone();
     let replace_key = well_known_key(i, "replace")?;
-    {
+    let first = {
         let b = obj.borrow();
         if !matches!(b.exotic, Exotic::None)
             || b.props.contains(&replace_key)
@@ -2470,16 +2475,23 @@ pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::r
         }
         // RegExpBuiltinExec coerces lastIndex even when a non-sticky
         // match starts at zero. Only global replace resets it first.
-        if !re.global
-            && !matches!(
-                last.value(),
-                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
-            )
-        {
-            return None;
+        if re.global {
+            0
+        } else {
+            let Value::Num(n) = last.value() else {
+                return None;
+            };
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                return None;
+            }
+            if re.sticky {
+                n as usize
+            } else {
+                0
+            }
         }
-    }
-    Some(re)
+    };
+    Some((re, first))
 }
 
 pub(crate) use regexp::{direct_split_program, discard_split_matches};

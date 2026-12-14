@@ -216,6 +216,34 @@ pub(crate) struct RegexpLastMatch {
     pub lazy_captures: Option<(Rc<crate::regex::Regex>, usize)>,
 }
 
+/// A split or capture can produce the same short subject in a fresh allocation.
+/// Compare those strings by value, but keep lookups constant-time on long inputs
+/// (for example, a global exec loop over an entire source file).
+pub(crate) struct RegexpSubject(crate::lstr::LStr);
+
+impl RegexpSubject {
+    const BY_VALUE_LIMIT: usize = 64;
+}
+
+impl PartialEq for RegexpSubject {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+            || (self.0.len() <= Self::BY_VALUE_LIMIT && self.0 == other.0)
+    }
+}
+
+impl Eq for RegexpSubject {}
+
+impl std::hash::Hash for RegexpSubject {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.0.len() <= Self::BY_VALUE_LIMIT {
+            self.0.hash(state);
+        } else {
+            self.0.as_ptr().hash(state);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RegexpDependencyCache {
     pub proto: usize,
@@ -914,12 +942,8 @@ pub struct Interp {
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
-    /// Prepared regex subjects keyed by string identity and Unicode mode. The retained `LStr`
-    /// pins each pointer, making the integer key ABA-safe. This cache is deliberately larger
-    /// than the tiny UTF-16 indexing LRU: web workloads commonly prepare thousands of immutable
-    /// strings once and run several regexp passes over the same working set.
-    pub(crate) re_texts:
-        crate::fasthash::FastMap<(usize, bool), (crate::lstr::LStr, Rc<crate::regex::ReText>)>,
+    /// The key owns the subject so long-string pointers remain valid until eviction.
+    pub(crate) re_texts: crate::fasthash::FastMap<(RegexpSubject, bool), Rc<crate::regex::ReText>>,
     /// Shape-validated entry slots for the ten RegExp prototype dependencies checked by
     /// dead-result specializations. Values/accessors remain live-checked on every operation.
     pub(crate) regexp_dependency_cache: std::cell::Cell<RegexpDependencyCache>,
@@ -4385,18 +4409,15 @@ impl Interp {
         self.gc_pins.insert(Rc::as_ptr(o) as usize, o.clone());
     }
 
-    /// A regex-ready view of `s`, cached by string identity: repeated exec/replace/split over the
-    /// same subject (the common shape of both real code and the regexp benchmarks) skips the
-    /// O(len) element-vector rebuild. Strings are immutable, and each entry holds its `Rc` so the
-    /// pointer can't be reused by a new allocation while cached.
+    /// Reuse the prepared subject across exec, replace and split in the same Unicode mode.
     pub(crate) fn re_text(
         &mut self,
         unicode: bool,
         s: &crate::lstr::LStr,
     ) -> Rc<crate::regex::ReText> {
         const RE_TEXT_CACHE_CAPACITY: usize = 32_768;
-        let key = (s.as_ptr() as usize, unicode);
-        if let Some((_, t)) = self.re_texts.get(&key) {
+        let key = (RegexpSubject(s.clone()), unicode);
+        if let Some(t) = self.re_texts.get(&key) {
             return t.clone();
         }
         let t = Rc::new(crate::regex::ReText::new_rc(unicode, s));
@@ -4405,7 +4426,7 @@ impl Interp {
             // subject memory. Long-lived streaming workloads rebuild at most once per epoch.
             self.re_texts.clear();
         }
-        self.re_texts.insert(key, (s.clone(), t.clone()));
+        self.re_texts.insert(key, t.clone());
         t
     }
 
