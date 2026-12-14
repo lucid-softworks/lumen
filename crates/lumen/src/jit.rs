@@ -528,6 +528,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
         crate::bytecode::jit_get_elem as *const () as usize,
+        crate::bytecode::jit_probe_outer as *const () as usize,
     ]
 }
 
@@ -699,7 +700,8 @@ pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
 #[cfg(target_arch = "x86_64")]
 pub const H_GET_ELEM: usize = 31;
-pub const N_HELPERS: usize = 32;
+pub const H_PROBE_OUTER: usize = 32;
+pub const N_HELPERS: usize = 33;
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -22201,6 +22203,7 @@ pub fn run(
 ) -> Result<Value, Abrupt> {
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
+    let definition_env = env;
     let env = chunk.jit_make_run_env(i, env, &this_val, args);
     let (mut slots, mut stack) = i.vm_pool.pop().unwrap_or_default();
     let (n_params, n_slots) = chunk.jit_frame();
@@ -22261,8 +22264,7 @@ pub fn run(
     let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
     unsafe { ctx.unpack_slots() };
-    drop(env); // the env handle must outlive the run (ctx.env_ref aliases it)
-               // Drop any operands left on the raw stack (a throw can leave temporaries).
+    // Drop any operands left on the raw stack (a throw can leave temporaries).
     unsafe {
         let mut p = ctx.stack_base;
         while p < ctx.final_sp {
@@ -22271,6 +22273,9 @@ pub fn run(
         }
     }
     slots.clear();
+    if !Rc::ptr_eq(&env, definition_env) {
+        i.finish_activation(&env);
+    }
     stack.clear();
     if i.vm_pool.len() < 64 {
         i.vm_pool.push((slots, stack));
@@ -22567,7 +22572,7 @@ pub(crate) unsafe fn run_moved_env(
         )
     };
     if !Rc::ptr_eq(&activation, unsafe { &*definition_env }) {
-        crate::interpreter::release_local_closures(&activation);
+        i.finish_activation(&activation);
     }
     result
 }

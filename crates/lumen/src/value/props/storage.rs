@@ -138,6 +138,37 @@ impl DenseStorage {
             .get_mut()
             .map(Box::as_mut)
     }
+    /// Keep short stacks in the sidecar's existing inline storage. Detach
+    /// shared literal storage before writing, including on the first pop.
+    pub(super) fn push_packed(&mut self, prop: Property) {
+        let dense = self.buffers_mut();
+        if let Some(packed) = &mut dense.packed {
+            packed.push(prop);
+            return;
+        }
+        let inline = &mut dense.inline_packed;
+        if inline.len as usize == INLINE_PACKED_CAPACITY {
+            let mut values = inline.into_vec();
+            values.push(prop);
+            dense.packed = Some(Box::new(values));
+        } else {
+            inline.slots[inline.len as usize].write(prop);
+            inline.len += 1;
+        }
+    }
+
+    pub(super) fn pop_packed(&mut self) -> Option<Property> {
+        let dense = self.buffers_mut();
+        if let Some(packed) = &mut dense.packed {
+            return packed.pop();
+        }
+        let inline = &mut dense.inline_packed;
+        inline.len = inline.len.checked_sub(1)?;
+        // SAFETY: only the prefix below the old length was initialized.
+        // The updated length excludes this transferred owner from Drop.
+        Some(unsafe { inline.slots[inline.len as usize].assume_init_read() })
+    }
+
     /// Overwriting a live element needs no spare capacity or stable Vec header.
     /// Detach shared literals before exposing the initialized prefix for writes.
     pub(super) fn packed_slice_mut(&mut self) -> Option<&mut [Property]> {

@@ -22,6 +22,7 @@ pub(super) struct Guard {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Site {
     pub cache: usize,
+    pub capture: Option<i32>,
     pub caller_frame: usize,
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
@@ -37,6 +38,13 @@ impl Site {
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
+            Op::LoadCap(n) | Op::StoreCap(n) | Op::StoreCapInit(n) => {
+                let limit = i32::MAX as usize - std::mem::size_of::<crate::interpreter::Binding>();
+                site.capture = chunk
+                    .jit_capture_offset(n)
+                    .filter(|&off| off <= limit)
+                    .map(|off| off as i32);
+            }
             Op::Typeof => {
                 if let Some(Op::Const(k)) = chunk.jit_ops().get(pc + 1) {
                     site.typeof_tag = chunk.jit_typeof_tag(*k);

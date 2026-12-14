@@ -191,13 +191,28 @@ impl Props {
                 return Err(prop);
             }
             self.note_structural();
-            self.elems.packed_mut().unwrap().push(prop);
+            self.elems.push_packed(prop);
             return Ok(());
         }
         if self.has_far.get() || !self.elem_mode.get() || n as usize != self.elems.len() {
             return Err(prop);
         }
         self.note_structural();
+        // A fresh array growing from an object or string does not benefit
+        // from a numeric mirror. Keep its elements keyless, just like a
+        // literal array. Numeric-first arrays retain their existing layout.
+        if n == 0
+            && self.entries.len() == 1
+            && self.len_slot.get() == 0
+            && matches!(
+                prop.packed_bits() & !crate::value::PACK_PAYLOAD,
+                crate::value::PACK_OBJ | crate::value::PACK_STR
+            )
+        {
+            self.mirror_flags = 0;
+            self.elems.push_packed(prop);
+            return Ok(());
+        }
         let slot = self.entries.len();
         let key = index_key(n as usize);
         if let Some(index) = self.elems.index_mut() {
@@ -331,12 +346,7 @@ impl Props {
                 return None;
             }
             self.note_structural();
-            return self
-                .elems
-                .packed_mut()
-                .unwrap()
-                .pop()
-                .map(Property::into_value);
+            return self.elems.pop_packed().map(Property::into_value);
         }
         if n as usize + 1 != self.elems.len() {
             return None;

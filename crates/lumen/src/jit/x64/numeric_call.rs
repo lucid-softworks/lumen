@@ -332,10 +332,21 @@ pub(super) fn own_entry_tag<const WAYS: usize>(
     tag: u8,
     miss: usize,
 ) {
-    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
-    let [body, exotic, plain, shape, _, entries, len, size, flags, _, _] = offsets;
     a.bytes(&[0x49, 0xb9]); // r9=callee property cache
     a.bytes(&(cache as u64).to_le_bytes());
+    own_entry_tag_r9::<WAYS>(a, layout, offsets, tag, miss);
+}
+
+/// As above with the site's cache address already in r9.
+pub(super) fn own_entry_tag_r9<const WAYS: usize>(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    tag: u8,
+    miss: usize,
+) {
+    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
+    let [body, exotic, plain, shape, _, entries, len, size, flags, _, _] = offsets;
     a.mem(&[0x4d, 0x8d], 0x9b, body); // r11 = object body
     a.ordinary(3, plain, exotic, tag, miss);
     // A Rust cache hit in a secondary way need not change the first way.

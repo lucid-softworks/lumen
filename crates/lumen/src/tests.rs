@@ -8193,6 +8193,102 @@ fn compiled_regexp_literal_is_fresh() {
 }
 
 #[test]
+fn temporary_regexp_literals_release_matchers_without_sharing_live_state() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let before = engine.interp.regexps.len();
+        let result = engine
+            .eval(
+                r#"
+            function make(n) { return n & 1 ? /a/g : /b/y; }
+            function drive() {
+                const held = make(1);
+                held.lastIndex = 17;
+                for (let n = 0; n < 2000; n++) {
+                    let r = make(n);
+                    if (r === held || r.lastIndex !== 0 || !r.test(n & 1 ? "a" : "b"))
+                        throw "stale literal";
+                    // Explicitly release the slot before the next RHS is evaluated.
+                    r = null;
+                }
+                return held.source === "a" && held.lastIndex === 17;
+            }
+            drive()
+            "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "true"));
+        assert!(
+            engine.interp.regexps.len() <= before + 4,
+            "{tier:?} before {before} after {}",
+            engine.interp.regexps.len()
+        );
+    }
+}
+
+#[test]
+fn regexp_literal_storage_respects_observers_and_modified_descriptors() {
+    let mut engine = Engine::new();
+    let re = engine
+        .interp
+        .compiled_regexp("abc", "g")
+        .ok()
+        .expect("valid regex");
+    let make = |e: &mut Engine| {
+        e.interp
+            .make_regexp_compiled(re.clone())
+            .ok()
+            .expect("literal")
+    };
+    let first = make(&mut engine);
+    let weak = std::rc::Rc::downgrade(first.as_obj().unwrap());
+    drop(first);
+    let second = make(&mut engine);
+    assert_ne!(weak.as_ptr(), std::rc::Rc::as_ptr(second.as_obj().unwrap()));
+    drop(second);
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(0);
+    let result = engine
+        .eval(
+            r#"
+        function fresh() { return /x/g; }
+        function dirty(n) {
+            const r = fresh();
+            if (n === 0) Object.freeze(r);
+            if (n === 1) r.extra = 1;
+            if (n === 2) Object.setPrototypeOf(r, null);
+            if (n === 3) r.lastIndex = {valueOf(){ throw "leaked"; }};
+        }
+        for (let i = 0; i < 4; i++) {
+            dirty(i);
+            const r = fresh();
+            if (r.extra !== undefined || !Object.isExtensible(r) || !r.test("x")) throw "modified";
+        }
+        const saved = [];
+        const original = RegExp.prototype.exec;
+        RegExp.prototype.exec = function(s) {
+            saved.push(this);
+            return original.call(this, s);
+        };
+        function probe() { return /q/g.test("q"); }
+        for (let i = 0; i < 100; i++) {
+            if (!probe()) throw "test";
+            if (i % 20 === 0) $262.gc();
+        }
+        RegExp.prototype.exec = original;
+        if (new Set(saved).size !== 100 || saved[0].lastIndex !== 1) throw "escaped receiver";
+        "passed"
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "passed"));
+}
+
+#[test]
 fn bytecode_compiles_labelled_loops() {
     // Labelled loops used to bail out of the compiler (falling back to the interpreter). They now
     // compile to the fast tier: assert `compile` actually produces a chunk rather than `None`.
@@ -8218,8 +8314,9 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles(
         "function f(){ outer: for(var i=0;i<2;i++){ for(var j=0;j<2;j++){ continue outer; } } }"
     ));
-    // A label on a non-loop statement stays outside the compiled subset (bails to the interpreter).
-    assert!(!compiles("function f(){ a: { break a; } }"));
+    assert!(compiles("function f(){ a: { break a; } }"));
+    assert!(compiles("function f(x){ a: if (x) break a; }"));
+    assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
 }
 
 #[test]
@@ -15316,16 +15413,20 @@ fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
 
     let mut engine = Engine::new();
     let keep = new_scope(None);
-    let expired = new_scope(Some(keep.clone()));
+    // Register a full maintenance interval before dropping the batch. A live
+    // scope above it prevents suffix reclamation from hiding holes from gc_check.
+    let expired: Vec<_> = (0..=crate::interpreter::GC_DIRECT_MAINT_MASK)
+        .map(|_| new_scope(None))
+        .collect();
+    let escaped = new_scope(Some(keep.clone()));
     drop(expired);
-    // One direct-call maintenance interval should suffice even without object GC.
-    for _ in 0..=crate::interpreter::GC_DIRECT_MAINT_MASK {
-        drop(new_scope(None));
-    }
     assert!(engine.interp.gc_check().is_ok());
     with_scope_registry(|registry| {
         let entries = registry.borrow();
         assert!(entries.iter().all(|entry| entry.strong_count() > 0));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&escaped)));
         assert!(entries
             .iter()
             .any(|entry| entry.as_ptr() == Rc::as_ptr(&keep)));

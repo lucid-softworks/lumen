@@ -100,6 +100,16 @@ impl Props {
         self.find("prototype").map(|slot| slot as u32)
     }
 
+    /// A reusable one-field object must have no indexed storage, extra keys,
+    /// or prototype dependencies from earlier uses.
+    pub(crate) fn sole_property_mut(&mut self, key: &str) -> Option<&mut Property> {
+        if self.proto_flag.get() || self.elems.0.is_some() || self.entries.len() != 1 {
+            return None;
+        }
+        let (name, property) = self.entry_at_mut(0)?;
+        (&**name == key).then_some(property)
+    }
+
     pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Property> {
         if let Some(n) = canonical_index(key) {
             if self

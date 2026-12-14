@@ -35,7 +35,8 @@ impl Compiler {
         let jdefault = self.emit(Op::Jump(0));
         self.loops.push(LoopCtx {
             labels: std::mem::take(&mut self.pending_labels),
-            is_switch: true,
+            target: super::JumpTarget::Switch,
+            entry_try_depth: self.try_depth,
             ..LoopCtx::default()
         });
         let starts = self.switch_bodies(cases);

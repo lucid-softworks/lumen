@@ -1783,7 +1783,18 @@ fn forwarded_inputs_and_signed_squares_restart_atomically() {
         var s=new Stats(), a=new Array(4).fill(3), b=new Array(4).fill(0),
             t=new Array(2).fill(0);
         a[1]=1; a[3]=-2;
-        function warm(){for(var i=0;i<300;++i) s.run(a,b,t,2)} warm();
+        s.run(a,b,t,2);
+    "#,
+            false,
+        )
+        .unwrap();
+    // Keep the first call for method feedback, then compile the expanded
+    // pipeline synchronously so the hit check cannot race the JIT worker.
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+        function warm(){for(var i=0;i<299;++i) s.run(a,b,t,2)} warm();
     "#,
             false,
         )
