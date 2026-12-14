@@ -719,13 +719,6 @@ fn replace_literal(
             .expect("checked data property")
             .set_value(Value::Num(n as f64));
     };
-    let append = |out: &mut String, start, end| {
-        if input.ascii_hint() {
-            out.push_str(&input[start..end]);
-        } else {
-            out.push_str(&text.slice(start, end));
-        }
-    };
     let mut output = String::new();
     let mut next = 0;
     let mut matched = false;
@@ -741,13 +734,16 @@ fn replace_literal(
             break;
         };
         update_regexp_legacy_statics_lazy(i, re, (start, end), pos, &text, input);
-        matched = true;
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
         if output.len() <= MAX_STR_LEN {
-            append(&mut output, next, start);
+            if !matched {
+                output.reserve(input.len().min(256));
+            }
+            text.append_slice(&mut output, next, start);
             output.push_str(replacement);
         }
+        matched = true;
         next = end;
         if !re.global {
             if re.sticky {
@@ -768,7 +764,7 @@ fn replace_literal(
     if output.len() > MAX_STR_LEN {
         return Err(i.make_error("RangeError", "Invalid string length"));
     }
-    append(&mut output, next, text.len());
+    text.append_slice(&mut output, next, text.len());
     Ok(Value::from_string(
         crate::jstr::canonicalize(&output).unwrap_or(output),
     ))

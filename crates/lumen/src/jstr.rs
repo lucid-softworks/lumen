@@ -75,32 +75,39 @@ pub fn from_units(units: &[u16]) -> String {
         return String::from_utf8(bytes).unwrap();
     }
     let mut out = String::with_capacity(units.len());
+    append_units(&mut out, units);
+    out
+}
+
+/// Non-Unicode RegExp subjects store UTF-16 units in u32 slots. Consume
+/// either representation directly, including spans that split a pair.
+pub(crate) fn append_units<T: Copy + Into<u32>>(out: &mut String, units: &[T]) {
     let mut i = 0;
     while i < units.len() {
-        let u = units[i] as u32;
+        let u: u32 = units[i].into();
         if (0xD800..0xDC00).contains(&u)
             && i + 1 < units.len()
-            && (0xDC00..0xE000).contains(&(units[i + 1] as u32))
+            && (0xDC00..0xE000).contains(&units[i + 1].into())
         {
-            let c = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] as u32 - 0xDC00);
+            let low: u32 = units[i + 1].into();
+            let c = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00);
             if c < SMUGGLE_BASE {
                 out.push(char::from_u32(c).unwrap());
             } else {
                 // A real character in the smuggle range is stored as its smuggled pair.
-                out.push(smuggle(units[i]));
-                out.push(smuggle(units[i + 1]));
+                out.push(smuggle(u as u16));
+                out.push(smuggle(low as u16));
             }
             i += 2;
             continue;
         }
         if (0xD800..0xE000).contains(&u) {
-            out.push(smuggle(units[i]));
+            out.push(smuggle(u as u16));
         } else {
             out.push(char::from_u32(u).unwrap());
         }
         i += 1;
     }
-    out
 }
 
 /// The single-unit string for one code unit.
@@ -260,6 +267,10 @@ pub fn needs_join_fixup(a: &str, b: &str) -> bool {
 /// Canonicalize any adjacent smuggled high+low surrogate pairs inside `s` (needed after building
 /// a string from independently produced pieces, e.g. `join` or `repeat`).
 pub fn canonicalize(s: &str) -> Option<String> {
+    // Every smuggled surrogate starts with the UTF-8 lead byte 0xF4.
+    if !s.as_bytes().contains(&0xF4) {
+        return None;
+    }
     let mut prev_high = false;
     for c in s.chars() {
         if prev_high && smuggled_low(c).is_some() {

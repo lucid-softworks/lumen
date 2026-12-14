@@ -232,6 +232,8 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
 
 #[derive(Default, Clone)]
 struct CharClass {
+    // Filled when lowering to matcher instructions. One bit per ASCII character.
+    ascii: [u64; 2],
     negate: bool,
     ranges: Vec<(u32, u32)>,
     /// Builtin sub-classes by letter: 'd','w','s' (and uppercase negated forms expanded inline).
@@ -241,7 +243,49 @@ struct CharClass {
 }
 
 impl CharClass {
+    // Ranges are inclusive. Construct the bitmap in O(number of class atoms)
+    // without enumerating large Unicode ranges or testing every ASCII value.
+    fn ascii_mask(&self) -> [u64; 2] {
+        const fn range(lo: u32, hi: u32) -> u128 {
+            (u128::MAX << lo) & (u128::MAX >> (127 - hi))
+        }
+        const DIGIT: u128 = range(b'0' as u32, b'9' as u32);
+        const WORD: u128 =
+            DIGIT | range(b'A' as u32, b'Z' as u32) | (1 << b'_') | range(b'a' as u32, b'z' as u32);
+        const SPACE: u128 = range(9, 13) | (1 << b' ');
+        let mut bits = 0;
+        for &(lo, hi) in &self.ranges {
+            if lo < 128 {
+                bits |= range(lo, hi.min(127));
+            }
+        }
+        for b in &self.builtins {
+            bits |= match b {
+                'd' => DIGIT,
+                'D' => !DIGIT,
+                'w' => WORD,
+                'W' => !WORD,
+                's' => SPACE,
+                'S' => !SPACE,
+                _ => unreachable!(),
+            };
+        }
+        if self.negate {
+            bits = !bits;
+        }
+        [bits as u64, (bits >> 64) as u64]
+    }
+
+    #[inline]
     fn matches(&self, u: u32, icase: bool, unicode: bool) -> bool {
+        // Scoped modifiers can switch case folding on and off at run time.
+        if u < 128 && !icase && self.props.is_empty() {
+            return self.ascii[(u >> 6) as usize] & (1 << (u & 63)) != 0;
+        }
+        self.matches_slow(u, icase, unicode)
+    }
+
+    fn matches_slow(&self, u: u32, icase: bool, unicode: bool) -> bool {
         let mut hit = self.matches_raw2(u, icase, unicode);
         let c = char::from_u32(u);
         if !hit && icase {
@@ -676,8 +720,20 @@ impl ReText {
         if self.unicode {
             crate::jstr::from_code_points(elems)
         } else {
-            let units: Vec<u16> = elems.iter().map(|&e| e as u16).collect();
-            crate::jstr::from_units(&units)
+            let mut out = String::with_capacity(elems.len() + 4);
+            crate::jstr::append_units(&mut out, elems);
+            out
+        }
+    }
+
+    /// Copy ASCII and UTF-16 spans directly into an existing output.
+    pub(crate) fn append_slice(&self, out: &mut String, a: usize, b: usize) {
+        if let Some(src) = &self.ascii_src {
+            out.push_str(&src[a..b]);
+        } else if self.unicode {
+            out.push_str(&self.slice(a, b));
+        } else {
+            crate::jstr::append_units(out, &self.elems[a..b]);
         }
     }
 }
@@ -2183,7 +2239,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
         Node::Empty => {}
         Node::Char(c) => prog.push(Inst::Char(*c)),
         Node::Any => prog.push(Inst::Any),
-        Node::Class(cc) => prog.push(Inst::Class(Rc::new(clone_class(cc)))),
+        Node::Class(cc) => prog.push(Inst::Class(Rc::new(compile_class(cc)))),
         Node::Start => prog.push(Inst::AssertStart),
         Node::End => prog.push(Inst::AssertEnd),
         Node::WordB(b) => prog.push(Inst::WordBoundary(*b)),
@@ -2495,13 +2551,14 @@ fn single_char_rep(node: &Node) -> Option<Rep> {
     match node {
         Node::Char(c) => Some(Rep::Char(*c)),
         Node::Any => Some(Rep::Any),
-        Node::Class(cc) => Some(Rep::Class(Rc::new(clone_class(cc)))),
+        Node::Class(cc) => Some(Rep::Class(Rc::new(compile_class(cc)))),
         _ => None,
     }
 }
 
-fn clone_class(cc: &CharClass) -> CharClass {
+fn compile_class(cc: &CharClass) -> CharClass {
     CharClass {
+        ascii: cc.ascii_mask(),
         negate: cc.negate,
         ranges: cc.ranges.clone(),
         builtins: cc.builtins.clone(),
@@ -3520,6 +3577,7 @@ fn push_q_alternative(set: &mut ClassSet, alt: Vec<u32>) {
 fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
     let class = Node::Class(CharClass {
+        ascii: [0; 2],
         negate: false,
         ranges: set.ranges,
         builtins: Vec::new(),
@@ -3593,6 +3651,59 @@ mod internal_engine_diagnostics {
     fn legacy_identity_escaped_punctuation_compiles() {
         super::Regex::new(r#"(^|[^\\])\"\\\/Qngr\((-?[0-9]+)\)\\\/\""#, "g")
             .expect("internal matcher should accept legacy identity escapes");
+    }
+
+    #[test]
+    fn ascii_class_masks_agree_with_general_membership() {
+        for pattern in [
+            r"[]",
+            r"[^]",
+            r"[\x00-\x7f]",
+            r"[^@-~]",
+            r"[?-@]",
+            r"[a-Ω]",
+            r"[\d._]",
+            r"[^\D]",
+            r"\w",
+            r"\W",
+            r"\s",
+            r"\S",
+            r"[\p{Letter}0-9]",
+        ] {
+            let re = super::Regex::new(pattern, "u").unwrap();
+            let super::Inst::Class(class) = &re.prog[1] else {
+                panic!("expected character class for {pattern}");
+            };
+            for c in 0..=255 {
+                assert_eq!(
+                    class.matches(c, false, true),
+                    class.matches_slow(c, false, true),
+                    "{pattern} on {c}"
+                );
+            }
+        }
+        let re = super::Regex::new(r"^(?i:[a-z]+)(?-i:[a-z]+)$", "u").unwrap();
+        for (s, expected) in [("KZz", true), ("KZZ", false)] {
+            let text = super::ReText::new_rc(true, &s.into());
+            assert_eq!(re.exec_text_shared(&text, 0).is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn regexp_append_preserves_every_utf16_slice_boundary() {
+        let units = [
+            0x61, 0xd83d, 0xde80, 0xd800, 0x61, 0xdfff, 0xdbff, 0xdfff, 0x4e2d,
+        ];
+        let input = crate::jstr::from_units(&units).into();
+        let text = super::ReText::new_rc(false, &input);
+        for start in 0..=units.len() {
+            for end in start..=units.len() {
+                let mut output = String::from("prefix");
+                text.append_slice(&mut output, start, end);
+                assert_eq!(crate::jstr::units(&output[6..]), units[start..end]);
+                assert_eq!(&output[6..], text.slice(start, end));
+            }
+        }
     }
 
     #[test]
