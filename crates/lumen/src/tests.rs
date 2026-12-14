@@ -11920,6 +11920,43 @@ fn regexp_subject_cache_keeps_unicode_modes_and_long_string_identities_separate(
 }
 
 #[test]
+fn string_replace_rechecks_symbol_dispatch_and_global_state() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, results = [];
+        function replace() { return "aba".replace(r, "x"); }
+        results.push(replace());
+        Object.defineProperty(r, Symbol.replace, {configurable: true, get() {
+            results.push("own");
+            return function(s, v) { return this === r ? s + v : "bad"; };
+        }});
+        results.push(replace());
+        delete r[Symbol.replace];
+        let original = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = (s, v) => v + s;
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {get() {
+            results.push("proto");
+            return original;
+        }, configurable: true});
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {value: original});
+        let sticky = /a/gy;
+        sticky.lastIndex = 2;
+        results.push("aaba".replace(sticky, "z"), sticky.lastIndex);
+        let empty = /(?:)/gu;
+        results.push("🙂a".replace(empty, "_"), empty.lastIndex);
+        results.join("|")
+        "#),
+        "xbx|own|abax|xaba|proto|xbx|zzba|0|_🙂_a_|0"
+    );
+    assert_eq!(
+        throws(r#"let r = /a/g; Object.freeze(r); "a".replace(r, "x")"#),
+        "TypeError"
+    );
+}
+
+#[test]
 fn regexp_literal_replace_observes_live_component_getters() {
     assert_eq!(
         run(r#"

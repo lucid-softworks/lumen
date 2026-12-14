@@ -697,7 +697,7 @@ fn literal_replace_target(
 /// String replacements without substitutions can copy the unmatched ranges
 /// directly. The matcher uses elements (code points in Unicode mode, UTF-16
 /// units otherwise), so advancing one element handles empty matches in both.
-fn replace_literal(
+pub(super) fn replace_literal(
     i: &mut Interp,
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
@@ -723,12 +723,24 @@ fn replace_literal(
     let mut next = 0;
     let mut matched = false;
     loop {
-        ab(i.gc_check_amortized())?;
+        // A global literal replacement enters with lastIndex zero and
+        // terminates at zero. No JS runs between matches, so publish an
+        // intermediate offset only on an abrupt allocation-limit exit.
+        if let Err(error) = ab(i.gc_check_amortized()) {
+            if re.global && matched {
+                set_index(if pos > text.len() {
+                    size + 1
+                } else {
+                    text.unit_index(pos)
+                });
+            }
+            return Err(error);
+        }
         let Some((start, end)) = (pos <= text.len())
             .then(|| re.find_text_shared(&text, pos))
             .flatten()
         else {
-            if re.global || re.sticky {
+            if re.sticky && !re.global {
                 set_index(0);
             }
             break;
@@ -752,11 +764,6 @@ fn replace_literal(
             break;
         }
         pos = end + usize::from(start == end);
-        set_index(if pos > text.len() {
-            size + 1
-        } else {
-            text.unit_index(pos)
-        });
     }
     if !matched {
         return Ok(Value::Str(input.clone()));

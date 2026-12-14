@@ -257,7 +257,13 @@ pub fn concat(a: &str, b: &str) -> String {
 /// Whether joining `a + b` needs the smuggled-surrogate canonicalization fix-up (a smuggled
 /// high surrogate ending `a` meeting a smuggled low starting `b` — see [`concat`]). Callers
 /// building the result allocation directly must take the slow [`concat`] path when this holds.
+#[inline]
 pub fn needs_join_fixup(a: &str, b: &str) -> bool {
+    // A smuggled low surrogate always begins with this UTF-8 lead byte.
+    // Most joins can skip decoding both boundary characters.
+    if b.as_bytes().first() != Some(&0xF4) {
+        return false;
+    }
     match (a.chars().next_back(), b.chars().next()) {
         (Some(last), Some(first)) => smuggled_high(last).is_some() && smuggled_low(first).is_some(),
         _ => false,
@@ -324,6 +330,18 @@ pub fn from_code_points(cps: &[u32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_fixup_only_combines_adjacent_high_and_low_surrogates() {
+        let high = super::unit_str(0xd83d);
+        let low = super::unit_str(0xde80);
+        assert!(super::needs_join_fixup(&high, &low));
+        assert_eq!(super::concat(&high, &low), "🚀");
+        for right in ["", "ascii", "🚀", "\u{100000}", &high] {
+            assert!(!super::needs_join_fixup(&high, right));
+        }
+        assert!(!super::needs_join_fixup(&low, &low));
+    }
+
     #[test]
     fn single_unit_strings_preserve_every_utf16_code_unit() {
         for unit in 0..=u16::MAX {

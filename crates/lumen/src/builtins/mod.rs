@@ -2283,7 +2283,13 @@ pub(crate) fn regexp_literal_replace_is_canonical(i: &Interp) -> bool {
                     )
             )
         });
-    if !string_replace || !regexp::literal_match_dependencies_canonical(i) {
+    string_replace && regexp_replace_method_is_canonical(i)
+}
+
+/// Only the RegExp side of the protocol matters once String.prototype.replace
+/// has been entered (including calls via a saved reference to that builtin).
+fn regexp_replace_method_is_canonical(i: &Interp) -> bool {
+    if !regexp::literal_match_dependencies_canonical(i) {
         return false;
     }
     let Some(key) = well_known_key(i, "replace") else {
@@ -2445,31 +2451,36 @@ pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::r
 fn direct_replace_target(i: &Interp, obj: &Gc) -> Option<(Rc<crate::regex::Regex>, usize)> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
-    let proto = i.extra_protos.get("RegExp")?.clone();
-    let replace_key = well_known_key(i, "replace")?;
+    let proto = i.extra_protos.get("RegExp")?;
     let first = {
         let b = obj.borrow();
         if !matches!(b.exotic, Exotic::None)
-            || b.props.contains(&replace_key)
-            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, &proto))
-            || [
-                "exec",
-                "flags",
-                "hasIndices",
-                "global",
-                "ignoreCase",
-                "multiline",
-                "dotAll",
-                "unicode",
-                "unicodeSets",
-                "sticky",
-            ]
-            .iter()
-            .any(|name| b.props.contains(name))
+            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, proto))
         {
             return None;
         }
+        // A fresh RegExp has a single named property, lastIndex. Once we
+        // have found it, a second entry is necessary for any own override.
         let last = b.props.get("lastIndex")?;
+        if b.props.entry_at(1).is_some()
+            && (b.props.contains(&well_known_key(i, "replace")?)
+                || [
+                    "exec",
+                    "flags",
+                    "hasIndices",
+                    "global",
+                    "ignoreCase",
+                    "multiline",
+                    "dotAll",
+                    "unicode",
+                    "unicodeSets",
+                    "sticky",
+                ]
+                .iter()
+                .any(|name| b.props.contains(name)))
+        {
+            return None;
+        }
         if last.accessor() || !last.writable() {
             return None;
         }
@@ -8471,6 +8482,28 @@ pub(crate) fn nf_string_replace(
             "TypeError",
             "String.prototype.replace called on null or undefined",
         ));
+    }
+    // Two primitive strings require no observable coercions. Check the live
+    // symbol method, flags and exec before committing to the matcher.
+    if let (Value::Str(input), [search @ Value::Obj(obj), Value::Str(replacement), ..]) =
+        (&this, args)
+    {
+        if !i.multi_realm()
+            && i.depth + 3 < crate::interpreter::MAX_EVAL_DEPTH
+            && !replacement.contains('$')
+        {
+            if let Some((re, first)) =
+                direct_replace_target(i, obj).filter(|_| regexp_replace_method_is_canonical(i))
+            {
+                // Preserve the skipped native call's allocation-limit check
+                // before the first observable lastIndex write.
+                ab(i.gc_check_amortized())?;
+                if re.global {
+                    set_throw(i, search, "lastIndex", Value::Num(0.0))?;
+                }
+                return regexp::replace_literal(i, obj, &re, first, input, replacement);
+            }
+        }
     }
     // An object search value with a @@replace method handles the operation.
     let search = arg(args, 0);
