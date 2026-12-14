@@ -236,3 +236,95 @@ fn mapped_arguments_and_proxy_reads_use_live_values() {
         "trap1"
     );
 }
+
+#[test]
+fn register_payloads_keep_tags_and_full_offsets() {
+    for n in [i32::MIN, -1, 0, 1, i32::MAX] {
+        let v = V::integer(n);
+        assert_eq!(v.int(), Some(n));
+        assert_eq!(v.string(), None);
+        assert_eq!(v.truth(), n != 0);
+        assert_ne!(v, V::boolean(n != 0));
+    }
+    for (a, b) in [(0, 0), (65535, 65536), (65537, LIMIT), (LIMIT, LIMIT)] {
+        let span = Span::new(a as u32, b as u32);
+        let v = V::span(span);
+        assert_eq!(v.string(), Some(span));
+        assert_eq!(v.int(), None);
+        assert_eq!(v.truth(), a != b);
+    }
+}
+
+#[test]
+fn wide_captures_and_fallback_keep_identity_and_effect_order() {
+    let mut engine = warm(
+        r#"
+        function query(s, suffix) {
+            var re = /:(.*)/g, m = re.exec(s);
+            if (!m) return null;
+            if (m[1] === suffix) return re.lastIndex;
+            return m[1] + suffix;
+        }
+        query(":abc", "abc"); query(":abc", "!");
+        "#,
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        var s = "x".repeat(65536) + ":🥝";
+        [query(s, "🥝"), query(s, ""), query(":", ""), query("missing", "") === null].join("|")
+        "#
+        ),
+        "65539|🥝|1|true"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        var calls = 0, obj = { valueOf() { calls++; throw RegExp.$1; } };
+        try { query(s, obj); } catch (e) { e + calls }
+        "#
+        ),
+        "🥝1"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        var original = RegExp.prototype.exec;
+        RegExp.prototype.exec = function() { calls++; return [0, "patched"]; };
+        var patched = query(s, "!");
+        RegExp.prototype.exec = original;
+        patched + calls + query(s, "!")
+        "#
+        ),
+        "patched!2🥝!"
+    );
+}
+
+#[test]
+fn frame_indices_are_scoped_to_their_value_kind() {
+    let mut engine = warm(
+        r#"
+        function query(s, a, b) {
+            var r = /(.)/, m = r.exec(s), list = [];
+            if (r === m || m === list || list === r || m === r.exec(s)) return false;
+            if (a === b) return m[1] === s;
+            return false;
+        }
+        query("x", 1, 1);
+        "#,
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        var shared = {};
+        [query("x", false, 0), query("a", true, true), query("b", shared, shared),
+         query("c", shared, {}), query("d", null, undefined)].join("|")
+        "#
+        ),
+        "false|true|true|false|false"
+    );
+}
