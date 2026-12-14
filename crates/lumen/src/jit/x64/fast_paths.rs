@@ -3,36 +3,80 @@ use crate::{bytecode, value::JitLayout};
 
 /// The call probe left the matched way in r8 and the helper argument in r10.
 /// No operand is consumed until both decrements are known to be non-final.
-pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
+pub(super) fn math(
+    a: &mut Asm,
+    strong: i32,
+    method: bool,
+    argc: u16,
+    interp: &crate::interpreter::InterpLayout,
+    done: usize,
+) {
+    let (Ok(depth), Ok(tick)) = (i32::try_from(interp.depth), i32::try_from(interp.gc_tick)) else {
+        return;
+    };
+    // The zero-argument entry calls the engine PRNG using the SysV ABI.
+    if argc == 0 && cfg!(target_os = "windows") {
+        return;
+    }
     let miss = a.label();
-    a.bytes(&[0x41, 0x80, 0xb8]); // cmp byte [r8+intrinsic],sqrt
-    a.bytes(&(std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32).to_le_bytes());
-    a.bytes(&[bytecode::INTRINSIC_MATH_SQRT]);
-    a.jcc(0x85, miss);
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, miss);
-    a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx=callee RcBox
-    a.bytes(&[0x48, 0x83, 0xba]);
-    a.bytes(&strong.to_le_bytes());
+    let intrinsic = std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32;
+    let floor = std::is_x86_feature_detected!("sse4.1");
+    a.mem(&[0x41, 0x0f, 0xb6], 0x80, intrinsic);
+    if argc == 0 {
+        a.bytes(&[0x3c, bytecode::INTRINSIC_MATH_RANDOM]);
+        a.jcc(0x85, miss);
+    } else {
+        let number = a.label();
+        if floor {
+            a.bytes(&[0x3c, bytecode::INTRINSIC_MATH_FLOOR]);
+            a.jcc(0x84, number);
+        }
+        a.bytes(&[0x3c, bytecode::INTRINSIC_MATH_SQRT]);
+        a.jcc(0x85, miss);
+        a.bind(number);
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, miss);
+    }
+    let callee = -16 * (i32::from(argc) + 1);
+    a.mem(&[0x49, 0x8b], 0x95, callee + 8); // rdx=callee RcBox
+    a.mem(&[0x48, 0x83], 0xba, strong);
     a.bytes(&[1]);
     a.jcc(0x86, miss);
     if method {
-        a.cmp_byte_r13(-48, 8);
+        a.cmp_byte_r13(callee - 16, 8);
         a.jcc(0x85, miss);
-        a.bytes(&[0x49, 0x8b, 0x4d, 0xd8]); // rcx=receiver RcBox
+        a.mem(&[0x49, 0x8b], 0x8d, callee - 8); // rcx=receiver RcBox
         a.bytes(&[0x48, 0x39, 0xd1]);
-        a.jcc(0x84, miss); // receiver and callee alias
-        a.bytes(&[0x48, 0x83, 0xb9]);
-        a.bytes(&strong.to_le_bytes());
+        a.jcc(0x84, miss);
+        a.mem(&[0x48, 0x83], 0xb9, strong);
         a.bytes(&[1]);
         a.jcc(0x86, miss);
-        a.bytes(&[0x48, 0xff, 0x89]);
-        a.bytes(&strong.to_le_bytes());
     }
-    a.bytes(&[0x48, 0xff, 0x8a]);
-    a.bytes(&strong.to_le_bytes());
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd xmm0,[r13-8]
-    a.add_sp(if method { -32 } else { -16 });
+    super::numeric_call::poll(a, depth, tick, miss);
+    a.mem(&[0x41, 0x89], 0x83, tick);
+    if method {
+        a.mem(&[0x48, 0xff], 0x89, strong);
+    }
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    if argc == 0 {
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+        a.bytes(&[0xff, 0xd0]); // call rax, one state transition
+    } else {
+        let sqrt = a.label();
+        let result = a.label();
+        if floor {
+            a.mem(&[0x41, 0x80], 0xb8, intrinsic);
+            a.bytes(&[bytecode::INTRINSIC_MATH_SQRT]);
+            a.jcc(0x84, sqrt);
+            a.bytes(&[0x66, 0x41, 0x0f, 0x3a, 0x0b, 0x45, 0xf8, 9]); // roundsd toward -inf
+            a.jmp(result);
+        }
+        a.bind(sqrt);
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd xmm0,[r13-8]
+        a.bind(result);
+    }
+    a.add_sp(-16 * (argc as i8 + i8::from(method)));
     a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
     a.jmp(done);

@@ -376,6 +376,8 @@ pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
+pub const INTRINSIC_MATH_FLOOR: u8 = 18;
+pub const INTRINSIC_MATH_RANDOM: u8 = 19;
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
@@ -8643,6 +8645,17 @@ unsafe fn jit_call_inner(
                                         == crate::builtins::nf_math_sqrt as *const () as usize =>
                                     {
                                         INTRINSIC_MATH_SQRT
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_math_floor as *const () as usize =>
+                                    {
+                                        INTRINSIC_MATH_FLOOR
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_math_random as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_MATH_RANDOM
                                     }
                                     p if p
                                         == crate::builtins::nf_array_push as *const () as usize =>

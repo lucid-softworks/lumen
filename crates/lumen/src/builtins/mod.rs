@@ -40,9 +40,9 @@ mod typedarray;
 mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
-pub(crate) use math::nf_math_sqrt;
+pub(crate) use math::{nf_math_floor, nf_math_random, nf_math_sqrt};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) use math::{nf_math_floor, nf_math_max, nf_math_pow};
+pub(crate) use math::{nf_math_max, nf_math_pow};
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
@@ -9553,7 +9553,7 @@ fn to_uint32(n: f64) -> u32 {
 
 /// A small deterministic PRNG for `Math.random` (lumen has no entropy source; tests only check the
 /// `[0, 1)` range, not distribution).
-fn next_random() -> f64 {
+pub(crate) extern "C" fn next_random() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0x2545_F491_4F6C_DD1D);
     let mut x = STATE.load(Ordering::Relaxed);

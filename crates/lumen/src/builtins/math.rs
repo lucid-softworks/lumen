@@ -7,6 +7,10 @@ pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Resu
     Ok(Value::Num(x.sqrt()))
 }
 
+pub(crate) fn nf_math_random(_: &mut Interp, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(next_random()))
+}
+
 pub(super) fn install_math(it: &mut Interp) {
     let math = it.new_object();
     // The Math constants are { writable:false, enumerable:false, configurable:false }.
@@ -183,9 +187,7 @@ pub(super) fn install_math(it: &mut Interp) {
         let y = to_uint32(ab(i.to_number(&arg(a, 1)))?) as i32;
         Ok(Value::Num(x.wrapping_mul(y) as f64))
     });
-    it.def_method(&math, "random", 0, |_i, _t, _a| {
-        Ok(Value::Num(next_random()))
-    });
+    it.def_method(&math, "random", 0, nf_math_random);
     unary!("log", f64::ln);
     unary!("log2", f64::log2);
     unary!("log10", f64::log10);
