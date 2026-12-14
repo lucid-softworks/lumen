@@ -7615,7 +7615,7 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     }
     // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
     let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
-    if i.frame_pool.len() < 64 {
+    if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
         i.frame_pool.0.push(buf);
     } else {
         drop(Box::from_raw(std::slice::from_raw_parts_mut(

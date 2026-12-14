@@ -22272,6 +22272,15 @@ pub fn run(
 /// math instead of `Vec` bookkeeping. Frames that need more fall back to the pooled-`Vec` path.
 pub(crate) const FRAME_BUF: usize = 256;
 
+/// Keep enough buffers for deep direct calls on Linux x64. Allocate on
+/// demand and cap retained storage at 1 MiB per interpreter there.
+pub(crate) const FRAME_POOL_LIMIT: usize = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+{
+    256
+} else {
+    64
+};
+
 /// [`run`] for the JIT→JIT fast call: takes ownership of `argc` argument `Value`s at `args`
 /// (moved off the caller's operand stack — the caller must NOT drop them), seeding parameter
 /// slots by move instead of clone and dropping any surplus. Only for chunks with no activation
@@ -22450,7 +22459,7 @@ pub(crate) unsafe fn run_moved_shared(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
@@ -22681,7 +22690,7 @@ unsafe fn run_moved_inner(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
