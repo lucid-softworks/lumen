@@ -1281,6 +1281,9 @@ fn reflect_ordinary_set(
         // non-index is an inert success.
         if let Some(info) = map_ptr(&current).and_then(|p| i.typed_arrays.get(&p).copied()) {
             if i.canonical_numeric_index(key).is_some() {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    return Ok(false);
+                }
                 let same = matches!((&current, receiver), (Value::Obj(a), Value::Obj(b)) if Rc::ptr_eq(a, b));
                 if same {
                     if info.kind.is_bigint() {

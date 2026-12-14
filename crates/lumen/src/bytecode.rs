@@ -9711,7 +9711,7 @@ unsafe fn jit_bin_num(
     Ok(())
 }
 
-/// Number-only modulo entry used by the native ARM64 template. Keeping the exact ECMAScript
+/// Number-only modulo entry used by the native templates. Keeping the exact ECMAScript
 /// edge handling in `js_mod` means the generated path can avoid the generic opcode decoder
 /// without duplicating its NaN, infinity, and signed-zero rules.
 #[inline(never)]

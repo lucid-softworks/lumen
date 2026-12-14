@@ -788,14 +788,10 @@ impl Interp {
                     return Ok(LoopStep::Done(Value::Empty));
                 }
             }
+            // Test at the next entry only, including after a matching
+            // continue. Testing here as well repeats observable side effects.
             first = false;
-            let bv = me.exec_stmt(body, env)?;
-            let t = me.eval(test, env)?;
-            if !me.to_boolean(&t) {
-                Ok(LoopStep::Done(bv))
-            } else {
-                Ok(LoopStep::Continue(bv))
-            }
+            me.exec_stmt(body, env).map(LoopStep::Continue)
         })
     }
 

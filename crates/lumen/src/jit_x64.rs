@@ -1999,6 +1999,29 @@ fn emit_code(
                 cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
+            Op::Mod if std::env::var_os("LUMEN_JIT_NO_MOD_FAST").is_none() => {
+                let slow = a.label();
+                let done = a.label();
+                for offset in [-32, -16] {
+                    a.cmp_byte_r13(offset, 4);
+                    a.jcc(0x85, slow);
+                }
+                // Both ABIs pass the two doubles in xmm0/xmm1. Only the
+                // Number case can bypass ToNumeric and the generic decoder.
+                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x85, -24);
+                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x8d, -8);
+                a.bytes(&[0x48, 0xb8]);
+                a.bytes(&(crate::bytecode::jit_mod_num as *const () as usize).to_le_bytes());
+                #[cfg(target_os = "windows")]
+                a.bytes(&[0x48, 0x83, 0xec, 0x20]); // shadow space
+                a.bytes(&[0xff, 0xd0]); // call rax
+                #[cfg(target_os = "windows")]
+                a.bytes(&[0x48, 0x83, 0xc4, 0x20]);
+                a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x85, -24);
+                a.add_sp(-16);
+                cold.push((slow, done, H_EXEC, pc as u32));
+                a.bind(done);
+            }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 let slow = a.label();
                 let done = a.label();
@@ -2328,7 +2351,8 @@ fn emit_code(
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
-            Op::GetElem | Op::GetElemLocal(_) => {
+            Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {
+                let method = matches!(op, Op::GetMethodElem);
                 let slow = a.label();
                 let done = a.label();
                 let slot = if let Op::GetElemLocal(slot) = op {
@@ -2345,10 +2369,14 @@ fn emit_code(
                 }
                 if prop_probe_offsets(layout).is_some() {
                     let stub = *element_stub.get_or_insert_with(|| a.label());
-                    elements::read(&mut a, stub, slot, rc_strong, slow, done);
+                    elements::read(&mut a, stub, slot, method, rc_strong, slow, done);
                 }
                 a.bind(slow);
-                a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
+                a.helper_spflag(
+                    if method { H_EXEC } else { super::H_GET_ELEM },
+                    pc as u32,
+                    unwind,
+                );
                 a.bind(done);
             }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),

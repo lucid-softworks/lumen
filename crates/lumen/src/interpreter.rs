@@ -1787,7 +1787,11 @@ impl Interp {
 
     /// Read element `idx` of a TypedArray as a Number (or undefined if out of range / detached).
     pub(crate) fn ta_read(&self, info: &TaInfo, idx: usize) -> Value {
-        if idx >= self.ta_len(info).unwrap_or(0) {
+        // Validate against the same live allocation used for the access.
+        let Some(buffer) = self.array_buffers.get(&info.buffer) else {
+            return Value::Undefined;
+        };
+        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
             return Value::Undefined;
         }
         let es = info.kind.elsize();
@@ -1810,10 +1814,7 @@ impl Interp {
             }
             return Value::Undefined;
         }
-        match self.array_buffers.get(&info.buffer) {
-            Some(buf) => decode(buf),
-            _ => Value::Undefined,
-        }
+        decode(buffer)
     }
 
     /// The raw bytes of `nelems` elements starting at element `elem_start` (None when the view
@@ -1965,7 +1966,11 @@ impl Interp {
 
     /// Write Number `n` into element `idx` of a TypedArray (out-of-range writes are ignored).
     pub(crate) fn ta_write(&mut self, info: &TaInfo, idx: usize, n: f64) {
-        if idx >= self.ta_len(info).unwrap_or(0) {
+        // Validate against the same live allocation used for the access.
+        let Some(buffer) = self.array_buffers.get_mut(&info.buffer) else {
+            return;
+        };
+        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
             return;
         }
         let es = info.kind.elsize();
@@ -1981,11 +1986,7 @@ impl Interp {
             }
             return;
         }
-        if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
-            if start + es <= buf.len() {
-                buf[start..start + es].copy_from_slice(&bytes[..len]);
-            }
-        }
+        buffer[start..start + es].copy_from_slice(&bytes[..len]);
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2680,6 +2681,19 @@ impl Interp {
             return Err(v);
         }
         let n = n as u32;
+        // TypedArray creation clears ic_plain. Only skip IntegerIndexedElementSet's
+        // coercion for Number -> numeric views. Immutable buffers need the strict
+        // error path, and BigInt or object operands can throw or run user code.
+        if !o.borrow().ic_plain.get() {
+            if let (Value::Num(number), Some(info)) =
+                (&v, self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied())
+            {
+                if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
+                    self.ta_write(&info, n as usize, *number);
+                    return Ok(());
+                }
+            }
+        }
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
@@ -3963,6 +3977,11 @@ impl Interp {
         if let Some(info) = self.typed_arrays.get(&ptr).copied() {
             match self.ta_index_kind(&info, key) {
                 TaIndex::Element(_) | TaIndex::Exotic => {
+                    // Immutable views reject canonical numeric keys before
+                    // coercing the RHS, even when the index is out of bounds.
+                    if self.immutable_buffers.contains(&info.buffer) {
+                        return Ok(false);
+                    }
                     // IntegerIndexedElementSet coerces the value first — the coercion can resize
                     // the underlying buffer, changing which indices are valid — then re-checks the
                     // index and silently discards an out-of-bounds write.
@@ -4021,6 +4040,11 @@ impl Interp {
             if !Rc::ptr_eq(&o, &obj) {
                 if let Some(info) = self.typed_arrays.get(&optr).copied() {
                     match self.ta_index_kind(&info, key) {
+                        TaIndex::Element(_) | TaIndex::Exotic
+                            if self.immutable_buffers.contains(&info.buffer) =>
+                        {
+                            return Ok(false);
+                        }
                         TaIndex::Element(_) | TaIndex::Exotic if matches!(&receiver, Value::Obj(r) if Rc::ptr_eq(r, &o)) =>
                         {
                             // The receiver IS this TypedArray: IntegerIndexedElementSet applies
@@ -4291,7 +4315,11 @@ impl Interp {
     /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
     /// view recomputes its length from the buffer's current size.
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
-        let buflen = self.array_buffers.get(&info.buffer)?.len();
+        Self::ta_view_len(info, self.array_buffers.get(&info.buffer)?.len())
+    }
+
+    #[inline]
+    fn ta_view_len(info: &TaInfo, buflen: usize) -> Option<usize> {
         let es = info.kind.elsize();
         if info.track {
             if info.offset > buflen {
