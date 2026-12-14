@@ -17,18 +17,17 @@ mod tests;
 const LIMIT: usize = 1 << 22;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Span(u16, u16, u16);
+struct Span(u32, u32);
 impl Span {
-    // Two 24-bit offsets keep every register in one machine word.
     fn new(a: u32, b: u32) -> Self {
         debug_assert!(a <= b && b <= LIMIT as u32);
-        Self(a as u16, b as u16, ((a >> 16) | ((b >> 16) << 8)) as u16)
+        Self(a, b)
     }
     fn start(self) -> u32 {
-        self.0 as u32 | ((self.2 as u32 & 255) << 16)
+        self.0
     }
     fn end(self) -> u32 {
-        self.1 as u32 | ((self.2 as u32 >> 8) << 16)
+        self.1
     }
     fn range(self) -> std::ops::Range<usize> {
         self.start() as usize..self.end() as usize
@@ -50,37 +49,63 @@ enum Method {
     Join,
     Code,
 }
+// Keep register writes and dependent reads at the same width. A Rust enum
+// with differently sized payloads can generate several partial stores per
+// instruction. The upper byte is the tag, the low word is an integer or
+// frame index. Strings use the spare 24 bits for the end offset.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum V {
-    Undef,
-    Null,
-    Bool(bool),
-    Int(i32),
-    Str(Span),
-    Array(u32),
-    External(u32),
-    Re(u32),
-    Hit(u32),
+struct V(u64);
+const _: () = assert!(LIMIT < 1 << 24);
+
+mod tag {
+    pub const UNDEF: u8 = 0;
+    pub const NULL: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const INT: u8 = 3;
+    pub const STR: u8 = 4;
+    pub const ARRAY: u8 = 5;
+    pub const EXTERNAL: u8 = 6;
+    pub const RE: u8 = 7;
+    pub const HIT: u8 = 8;
 }
-const _: () = assert!(std::mem::size_of::<V>() == 8);
+
 impl V {
+    const UNDEF: Self = Self::new(tag::UNDEF, 0);
+    const NULL: Self = Self::new(tag::NULL, 0);
+    const fn new(tag: u8, data: u32) -> Self {
+        Self(((tag as u64) << 56) | data as u64)
+    }
+    fn boolean(b: bool) -> Self {
+        Self::new(tag::BOOL, b as u32)
+    }
+    fn integer(n: i32) -> Self {
+        Self::new(tag::INT, n as u32)
+    }
+    fn span(s: Span) -> Self {
+        Self(Self::new(tag::STR, s.start()).0 | ((s.end() as u64) << 32))
+    }
+    fn tag(self) -> u8 {
+        (self.0 >> 56) as u8
+    }
+    fn data(self) -> u32 {
+        self.0 as u32
+    }
     fn int(self) -> Option<i32> {
-        if let V::Int(x) = self {
-            Some(x)
-        } else {
-            None
-        }
+        (self.tag() == tag::INT).then_some(self.data() as i32)
     }
     fn string(self) -> Option<Span> {
-        if let V::Str(x) = self {
-            Some(x)
-        } else {
-            None
+        if self.tag() != tag::STR {
+            return None;
         }
+        Some(Span::new(self.data(), (self.0 >> 32) as u32 & 0xff_ffff))
     }
     fn truth(self) -> bool {
-        !matches!(self, V::Undef | V::Null | V::Bool(false) | V::Int(0))
-            && !matches!(self,V::Str(s) if s.len()==0)
+        match self.tag() {
+            tag::UNDEF | tag::NULL => false,
+            tag::INT | tag::BOOL => self.data() != 0,
+            tag::STR => self.string().unwrap().len() != 0,
+            _ => true,
+        }
     }
 }
 
@@ -197,10 +222,10 @@ struct Frame {
 impl Frame {
     fn import(&mut self, i: &mut Interp, v: Value) -> Option<V> {
         Some(match v {
-            Value::Undefined => V::Undef,
-            Value::Null => V::Null,
-            Value::Bool(b) => V::Bool(b),
-            Value::Num(n) if (n as i32 as f64).to_bits() == n.to_bits() => V::Int(n as i32),
+            Value::Undefined => V::UNDEF,
+            Value::Null => V::NULL,
+            Value::Bool(b) => V::boolean(b),
+            Value::Num(n) if (n as i32 as f64).to_bits() == n.to_bits() => V::integer(n as i32),
             Value::Str(s) => {
                 if self.inputs.len() >= 65536 {
                     return None;
@@ -212,7 +237,7 @@ impl Frame {
                     .take(4)
                     .find(|(key, _)| LStr::ptr_eq(key, &s))
                 {
-                    return Some(V::Str(*span));
+                    return Some(V::span(*span));
                 }
                 let start = self.text.len();
                 if start + s.len() > LIMIT {
@@ -236,14 +261,14 @@ impl Frame {
                 }
                 let span = Span::new(start as u32, self.text.len() as u32);
                 self.inputs.push((s, span));
-                V::Str(span)
+                V::span(span)
             }
             Value::Obj(o) => {
                 if self.objects.len() >= 65536 || i.htmldda.iter().any(|x| Rc::ptr_eq(x, &o)) {
                     return None;
                 }
                 self.objects.push(o);
-                V::External(self.objects.len() as u32 - 1)
+                V::new(tag::EXTERNAL, self.objects.len() as u32 - 1)
             }
             _ => return None,
         })
@@ -275,33 +300,33 @@ impl Frame {
     }
     fn prop(&mut self, i: &mut Interp, v: V, name: &str, key: lower::Key) -> Option<V> {
         use lower::Key;
-        let n = match (v, key) {
-            (V::Str(s), Key::Len) => s.len(),
-            (V::Array(a), Key::Len) => self.arrays[a as usize].len() as u32,
-            (V::Re(r), Key::Last) => self.cursors[r as usize].last,
-            (V::Hit(h), Key::Index) => self.hits[h as usize].caps[0],
-            (V::Hit(h), Key::Len) => self.hits[h as usize].groups + 1,
-            (V::Hit(h), Key::Input) => return Some(V::Str(self.hits[h as usize].input)),
-            (V::External(o), _) => return self.external(i, o, Some(name), 0),
+        let n = match (v.tag(), key) {
+            (tag::STR, Key::Len) => v.string()?.len(),
+            (tag::ARRAY, Key::Len) => self.arrays[v.data() as usize].len() as u32,
+            (tag::RE, Key::Last) => self.cursors[v.data() as usize].last,
+            (tag::HIT, Key::Index) => self.hits[v.data() as usize].caps[0],
+            (tag::HIT, Key::Len) => self.hits[v.data() as usize].groups + 1,
+            (tag::HIT, Key::Input) => return Some(V::span(self.hits[v.data() as usize].input)),
+            (tag::EXTERNAL, _) => return self.external(i, v.data(), Some(name), 0),
             _ => return None,
         };
-        Some(V::Int(n as i32))
+        Some(V::integer(n as i32))
     }
     fn elem(&mut self, i: &mut Interp, v: V, k: i32) -> Option<V> {
         let index = u32::try_from(k).ok()?;
-        match v {
-            V::Array(a) => self.arrays[a as usize].get(index as usize).copied(),
-            V::External(o) => self.external(i, o, None, index),
-            V::Hit(h) => {
-                let hit = &self.hits[h as usize];
+        match v.tag() {
+            tag::ARRAY => self.arrays[v.data() as usize].get(index as usize).copied(),
+            tag::EXTERNAL => self.external(i, v.data(), None, index),
+            tag::HIT => {
+                let hit = &self.hits[v.data() as usize];
                 if index > hit.groups {
                     return None;
                 }
                 let n = index as usize * 2;
                 Some(if hit.caps[n] == UNSET {
-                    V::Undef
+                    V::UNDEF
                 } else {
-                    V::Str(hit.input.sub(hit.caps[n], hit.caps[n + 1]))
+                    V::span(hit.input.sub(hit.caps[n], hit.caps[n + 1]))
                 })
             }
             _ => None,
@@ -320,7 +345,7 @@ impl Frame {
             cursor.last = if found { caps[1] } else { 0 };
         }
         if !found {
-            return Some(V::Null);
+            return Some(V::NULL);
         }
         self.last = Some((cursor.pattern, s, caps[0], caps[1], start));
         if self.hits.len() >= 65536 {
@@ -331,7 +356,7 @@ impl Frame {
             caps,
             groups: pat.re.ngroups as u32,
         });
-        Some(V::Hit(self.hits.len() as u32 - 1))
+        Some(V::new(tag::HIT, self.hits.len() as u32 - 1))
     }
 
     fn split(&mut self, p: &Plan, r: u32, s: Span) -> Option<V> {
@@ -351,17 +376,17 @@ impl Frame {
             if caps[0] == caps[1] || items.len() >= 65536 {
                 return None;
             }
-            items.push(V::Str(s.sub(at, caps[0])));
+            items.push(V::span(s.sub(at, caps[0])));
             self.last = Some((pattern, s, caps[0], caps[1], at));
             at = caps[1];
         }
-        items.push(V::Str(s.sub(at, s.len())));
+        items.push(V::span(s.sub(at, s.len())));
         self.items += items.len();
         if self.items > 1 << 20 || self.arrays.len() >= 4096 {
             return None;
         }
         self.arrays.push(items);
-        Some(V::Array(self.arrays.len() as u32 - 1))
+        Some(V::new(tag::ARRAY, self.arrays.len() as u32 - 1))
     }
 
     fn replace(&mut self, p: &Plan, r: u32, s: Span, rep: Span) -> Option<V> {
@@ -405,10 +430,10 @@ impl Frame {
         }
         cursor.last = 0;
         if at == 0 {
-            return Some(V::Str(s));
+            return Some(V::span(s));
         }
         self.text.extend_from_within(s.sub(at, s.len()).range());
-        Some(V::Str(Span::new(start, self.text.len() as u32)))
+        Some(V::span(Span::new(start, self.text.len() as u32)))
     }
 
     #[inline(always)]
@@ -421,9 +446,10 @@ impl Frame {
     }
     #[inline(always)]
     fn append(text: &mut Vec<u16>, v: V) -> Option<()> {
-        match v {
-            V::Str(s) => Self::copy(text, s),
-            V::Int(mut n) if n >= 0 => {
+        match v.tag() {
+            tag::STR => Self::copy(text, v.string()?),
+            tag::INT if v.data() <= i32::MAX as u32 => {
+                let mut n = v.data();
                 let mut buf = [0; 10];
                 let mut k = 10;
                 loop {
@@ -441,51 +467,57 @@ impl Frame {
         (text.len() <= LIMIT).then_some(())
     }
     fn add(&mut self, a: V, b: V) -> Option<V> {
-        if let (V::Int(x), V::Int(y)) = (a, b) {
-            return Some(V::Int(x.checked_add(y)?));
+        if let (Some(x), Some(y)) = (a.int(), b.int()) {
+            return Some(V::integer(x.checked_add(y)?));
         }
         let mut start = self.text.len() as u32;
-        if let V::Str(s) = a {
+        if let Some(s) = a.string() {
             if s.end() == start {
                 start = s.start();
             } else {
                 self.text.extend_from_within(s.range());
             }
-        } else if matches!(b, V::Str(_)) {
+        } else if b.tag() == tag::STR {
             Self::append(&mut self.text, a)?;
         } else {
             return None;
         }
         Self::append(&mut self.text, b)?;
-        Some(V::Str(Span::new(start, self.text.len() as u32)))
+        Some(V::span(Span::new(start, self.text.len() as u32)))
     }
     #[inline(always)]
     fn call(&mut self, p: &Plan, recv: V, m: Method, arg: V, other: V) -> Option<V> {
-        match (m, recv, arg) {
-            (Method::Exec, V::Re(r), V::Str(s)) => self.exec(p, r, s),
-            (Method::Split, V::Str(s), V::Re(r)) => self.split(p, r, s),
-            (Method::Replace, V::Str(s), V::Re(r)) => self.replace(p, r, s, other.string()?),
-            (Method::Code, V::Str(s), V::Int(k)) => {
-                Some(V::Int(*self.text[s.range()].get(k as usize)? as i32))
+        match (m, recv.tag(), arg.tag()) {
+            (Method::Exec, tag::RE, tag::STR) => self.exec(p, recv.data(), arg.string()?),
+            (Method::Split, tag::STR, tag::RE) => self.split(p, arg.data(), recv.string()?),
+            (Method::Replace, tag::STR, tag::RE) => {
+                self.replace(p, arg.data(), recv.string()?, other.string()?)
             }
-            (Method::Push, V::Array(a), v) => {
+            (Method::Code, tag::STR, tag::INT) => Some(V::integer(
+                *self.text[recv.string()?.range()].get(arg.data() as usize)? as i32,
+            )),
+            (Method::Push, tag::ARRAY, _) => {
+                let a = recv.data();
+                let v = arg;
                 self.items += 1;
                 if self.items > 1 << 20 {
                     return None;
                 }
                 let array = &mut self.arrays[a as usize];
                 array.push(v);
-                Some(V::Int(array.len() as i32))
+                Some(V::integer(array.len() as i32))
             }
-            (Method::Join, V::Array(a), V::Str(sep)) => {
+            (Method::Join, tag::ARRAY, tag::STR) => {
+                let a = recv.data();
+                let sep = arg.string()?;
                 let start = self.text.len() as u32;
                 for (k, &v) in self.arrays[a as usize].iter().enumerate() {
                     if k != 0 {
-                        Self::append(&mut self.text, V::Str(sep))?;
+                        Self::append(&mut self.text, V::span(sep))?;
                     }
                     Self::append(&mut self.text, v)?;
                 }
-                Some(V::Str(Span::new(start, self.text.len() as u32)))
+                Some(V::span(Span::new(start, self.text.len() as u32)))
             }
             _ => None,
         }
@@ -535,23 +567,25 @@ impl Chunk {
         plan: &Plan,
         f: &mut Frame,
     ) -> Option<Value> {
-        let mut slots = vec![V::Undef; plan.code.slots];
+        let mut slots = vec![V::UNDEF; plan.code.slots];
         for (slot, v) in slots[..self.n_params].iter_mut().zip(args) {
             *slot = f.import(i, v.clone())?;
         }
         for &s in &self.var_force_resets {
-            slots[s as usize] = V::Undef;
+            slots[s as usize] = V::UNDEF;
         }
         for (slot, v) in slots[self.n_slots..].iter_mut().zip(&self.consts) {
             *slot = f.import(i, v.clone())?;
         }
         let result = f.run(i, self, plan, env, &mut slots)?;
-        let val = match result {
-            V::Undef => Value::Undefined,
-            V::Null => Value::Null,
-            V::Bool(b) => Value::Bool(b),
-            V::Int(n) => Value::Num(n as f64),
-            V::Str(s) => Value::from_string(crate::jstr::from_units(&f.text[s.range()])),
+        let val = match result.tag() {
+            tag::UNDEF => Value::Undefined,
+            tag::NULL => Value::Null,
+            tag::BOOL => Value::Bool(result.truth()),
+            tag::INT => Value::Num(result.int()? as f64),
+            tag::STR => {
+                Value::from_string(crate::jstr::from_units(&f.text[result.string()?.range()]))
+            }
             _ => return None,
         };
         if let Some((pattern, s, a, b, start)) = f.last {
@@ -592,9 +626,9 @@ impl Frame {
             let a = || get(inst.a);
             let b = || get(inst.b);
             let v = match inst.op {
-                Op::Undef => V::Undef,
+                Op::Undef => V::UNDEF,
                 Op::StoreLocal(_) => a(),
-                Op::UpdateLocal(_, UpdKind::IncDiscard) => V::Int(a().int()?.checked_add(1)?),
+                Op::UpdateLocal(_, UpdKind::IncDiscard) => V::integer(a().int()?.checked_add(1)?),
                 Op::LoadName(n, k) => self.import(
                     i,
                     c.name_ic_hit(i, env, k)
@@ -608,14 +642,14 @@ impl Frame {
                         pattern: p.sites[inst.d as usize],
                         last: 0,
                     });
-                    V::Re(self.cursors.len() as u32 - 1)
+                    V::new(tag::RE, self.cursors.len() as u32 - 1)
                 }
                 Op::MakeArray(0) => {
                     if self.arrays.len() >= 4096 {
                         return None;
                     }
                     self.arrays.push(vec![]);
-                    V::Array(self.arrays.len() as u32 - 1)
+                    V::new(tag::ARRAY, self.arrays.len() as u32 - 1)
                 }
                 Op::GetProp(n, _) => self.prop(i, a(), &c.names[n as usize], inst.key)?,
                 Op::GetElem => self.elem(i, a(), b().int()?)?,
@@ -640,16 +674,16 @@ impl Frame {
                     continue;
                 }
                 Op::Typeof => {
-                    if !matches!(a(), V::Str(_)) {
+                    if a().tag() != tag::STR {
                         return None;
                     }
                     self.import(i, Value::from_string("string".into()))?
                 }
-                Op::Not => V::Bool(!a().truth()),
+                Op::Not => V::boolean(!a().truth()),
                 Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                     let b = b().int()?;
                     let a = a().int()?;
-                    V::Bool(match inst.op {
+                    V::boolean(match inst.op {
                         Op::Lt => a < b,
                         Op::Le => a <= b,
                         Op::Gt => a > b,
@@ -657,25 +691,26 @@ impl Frame {
                     })
                 }
                 Op::StrictNotEq | Op::StrictEq => {
-                    if matches!((a(), b()), (V::External(_), V::External(_))) {
+                    if a().tag() == tag::EXTERNAL && b().tag() == tag::EXTERNAL {
                         return None;
                     }
-                    let equal = match (a(), b()) {
-                        (V::Str(a), V::Str(b)) => self.text[a.range()] == self.text[b.range()],
+                    let equal = match (a().string(), b().string()) {
+                        (Some(a), Some(b)) => self.text[a.range()] == self.text[b.range()],
                         _ => a() == b(),
                     };
-                    V::Bool(equal == matches!(inst.op, Op::StrictEq))
+                    V::boolean(equal == matches!(inst.op, Op::StrictEq))
                 }
                 Op::Neg => {
                     let x = a().int()?;
                     if x == 0 {
                         return None;
                     }
-                    V::Int(x.checked_neg()?)
+                    V::integer(x.checked_neg()?)
                 }
-                Op::Plus => match a() {
-                    V::Int(n) => V::Int(n),
-                    V::Str(s) => {
+                Op::Plus => match a().tag() {
+                    tag::INT => a(),
+                    tag::STR => {
+                        let s = a().string()?;
                         let mut x = 0i32;
                         for &ch in &self.text[s.range()] {
                             let d = ch.wrapping_sub(48);
@@ -684,7 +719,7 @@ impl Frame {
                             }
                             x = x.checked_mul(10)?.checked_add(d as i32)?;
                         }
-                        V::Int(x)
+                        V::integer(x)
                     }
                     _ => return None,
                 },
@@ -695,7 +730,7 @@ impl Frame {
                     if a < 0 {
                         return None;
                     }
-                    V::Int(a.checked_rem(b)?)
+                    V::integer(a.checked_rem(b)?)
                 }
                 Op::Mul => {
                     let b = b().int()?;
@@ -703,11 +738,11 @@ impl Frame {
                     if (a == 0 && b < 0) || (b == 0 && a < 0) {
                         return None;
                     }
-                    V::Int(a.checked_mul(b)?)
+                    V::integer(a.checked_mul(b)?)
                 }
-                Op::BitOr => V::Int(a().int()? | b().int()?),
+                Op::BitOr => V::integer(a().int()? | b().int()?),
                 Op::Return => return Some(a()),
-                Op::ReturnUndef => return Some(V::Undef),
+                Op::ReturnUndef => return Some(V::UNDEF),
                 _ => return None,
             };
             slots[inst.dest as usize] = v;

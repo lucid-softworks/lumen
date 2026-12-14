@@ -38,8 +38,8 @@ impl Fold {
                 .wrapping_add((unit as i32).wrapping_mul(b))
                 .wrapping_add(c);
         }
-        slots[self.acc as usize] = V::Int(result);
-        slots[self.index as usize] = V::Int(s.len() as i32);
+        slots[self.acc as usize] = V::integer(result);
+        slots[self.index as usize] = V::integer(s.len() as i32);
         Some(self.end)
     }
 }
