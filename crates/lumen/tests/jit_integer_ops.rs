@@ -13,6 +13,11 @@ fn integer_templates_match_to_int32_and_shift_boundaries() {
         const out=[];
         for(const a of values) for(const b of values) out.push(bits(a,b).join(','));
         if(bits(-1,0)[5]!==4294967295 || bits(4294967297.9,0)[1]!==1 || bits(-1,31)[5]!==1) throw 'bad uint32';
+        for (const x of [undefined,null,true,false,33,-1,2**63+4096,NaN]) {
+            for (const y of [false,true,null,undefined,-33,1,Infinity]) {
+                out.push(bits(x,y).join(','));
+            }
+        }
         for(const v of [undefined,null,false,true,'3.9',{},[]]) out.push(bits(v,3).join(','));
         let effects='';
         const a={valueOf(){effects+='a';return -1.5;}},b={valueOf(){effects+='b';return 33.7;}};

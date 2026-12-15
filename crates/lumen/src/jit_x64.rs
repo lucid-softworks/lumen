@@ -285,20 +285,54 @@ impl Asm {
     fn to_int32(&mut self, disp: i32, rhs: bool, slow: usize) {
         self.bytes(&[0xf2, 0x49, 0x0f, 0x2c, if rhs { 0x8d } else { 0x85 }]); // cvttsd2si rax/rcx,[r13+disp]
         self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0xba]);
-        self.bytes(&(i64::MIN as u64).to_le_bytes()); // r10=invalid conversion sentinel
-        self.bytes(&[0x4c, 0x39, if rhs { 0xd1 } else { 0xd0 }]);
-        self.jcc(0x84, slow);
+        // Subtracting one overflows only for the indefinite sentinel.
+        self.bytes(&[0x48, 0x83, if rhs { 0xf9 } else { 0xf8 }, 1]);
+        self.jcc(0x80, slow);
     }
-    fn numeric_bitop(&mut self, op: &Op, slow: usize) {
+    /// Shared secondary entry for mixed primitive operands. Read both
+    /// without mutating the stack. Fall back before observable coercion.
+    fn primitive_pair(&mut self) {
+        let miss = self.label();
+        for (offset, reg) in [(-32, 0u8), (-16, 1u8)] {
+            let number = self.label();
+            let ready = self.label();
+            self.cmp_byte_r13(offset, 4);
+            self.jcc(0x84, number);
+            self.jcc(0x87, miss);
+            // Undefined and null truncate to zero. A Boolean carries its
+            // exact 0/1 payload in byte one. Empty isn't a JS value.
+            self.bytes(&[0x31, 0xc0 | reg << 3 | reg]);
+            self.cmp_byte_r13(offset, 0);
+            self.jcc(0x84, ready);
+            self.cmp_byte_r13(offset, 2);
+            self.jcc(0x84, ready);
+            self.jcc(0x82, miss);
+            self.bytes(&[0x41, 0x0f, 0xb6, 0x45 | reg << 3, (offset + 1) as u8]);
+            self.jmp(ready);
+            self.bind(number);
+            self.to_int32(offset + 8, reg == 1, miss);
+            self.bind(ready);
+        }
+        self.bytes(&[0xf8, 0xc3]); // clc; ret
+        self.bind(miss);
+        self.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    fn numeric_bitop(&mut self, op: &Op, slow: usize, convert: usize) -> usize {
+        self.cmp_byte_r13(-32, 4);
+        self.jcc(0x85, convert);
+        self.cmp_byte_r13(-16, 4);
+        self.jcc(0x85, convert);
         self.to_int32(-24, false, slow);
         self.to_int32(-8, true, slow);
+        let apply = self.label();
+        self.bind(apply);
         self.bitop_result(op, 0);
         self.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
         self.store_pair_r13(-32);
         self.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
         self.bytes(&(-24i32).to_le_bytes());
         self.add_sp(-16);
+        apply
     }
     /// Truncate both doubles before touching the destination. Invalid
     /// conversions (including the ambiguous -2^63) resume ordinary JS.
@@ -1615,6 +1649,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut primitive_edges = Vec::new();
     let mut scalar_read_stub = None;
     let mut typed_store_stub = None;
     let mut code_unit_stub = None;
@@ -2197,13 +2232,9 @@ fn emit_code(
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 let slow = a.label();
                 let done = a.label();
-                a.load_byte_r13(-32);
-                a.bytes(&[0x83, 0xf8, 0x04]);
-                a.jcc(0x85, slow);
-                a.load_byte_r13(-16);
-                a.bytes(&[0x83, 0xf8, 0x04]);
-                a.jcc(0x85, slow);
-                a.numeric_bitop(op, slow);
+                let convert = a.label();
+                let apply = a.numeric_bitop(op, slow, convert);
+                primitive_edges.push((convert, apply, slow));
                 cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
@@ -2664,6 +2695,18 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if !primitive_edges.is_empty() {
+        let pair = a.label();
+        a.bind(pair);
+        a.primitive_pair();
+        for (convert, apply, slow) in primitive_edges {
+            a.bind(convert);
+            a.bytes(&[0xe8]);
+            a.rel32(pair);
+            a.jcc(0x82, slow);
+            a.jmp(apply);
+        }
     }
     if let Some(stub) = scalar_read_stub {
         typed::scalar_read(&mut a, stub, layout);
