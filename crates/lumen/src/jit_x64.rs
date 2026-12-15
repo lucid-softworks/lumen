@@ -1236,6 +1236,7 @@ fn emit_elem_local_guard(
     layout: &crate::value::JitLayout,
     slot: u16,
     key_offset: i32,
+    nonplain: usize,
     slow: usize,
 ) -> bool {
     let offsets = [
@@ -1284,7 +1285,7 @@ fn emit_elem_local_guard(
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, slow);
+    a.jcc(0x84, nonplain);
     let mask = crate::value::MIRROR_OK | crate::value::MIRROR_NO_HOLES;
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&flags.to_le_bytes());
@@ -1306,7 +1307,7 @@ fn emit_elem_local_number(
     slot: u16,
     slow: usize,
 ) -> bool {
-    if !emit_elem_local_guard(a, layout, slot, -16, slow) {
+    if !emit_elem_local_guard(a, layout, slot, -16, slow, slow) {
         return false;
     }
     let mirror_ptr = (layout.dense_mirror + layout.vec_ptr_off) as i32;
@@ -1325,6 +1326,7 @@ fn emit_set_elem_local_number(
     layout: &crate::value::JitLayout,
     slot: u16,
     keep: bool,
+    nonplain: usize,
     slow: usize,
 ) -> bool {
     let offsets = [
@@ -1346,7 +1348,7 @@ fn emit_set_elem_local_number(
     }
     let [elements, elements_len, entries, entries_len, stride, value, flags, mirror] =
         offsets.map(|v| v as i32);
-    if !emit_elem_local_guard(a, layout, slot, -32, slow) {
+    if !emit_elem_local_guard(a, layout, slot, -32, nonplain, slow) {
         return false;
     }
     a.cmp_byte_r13(-16, 4);
@@ -2416,16 +2418,21 @@ fn emit_code(
                     Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => Some(*s),
                     _ => None,
                 };
+                // Only the non-plain edge can be a typed array. A dense
+                // miss (e.g. array growth) should not probe a view cache.
+                let nonplain = a.label();
                 if let Some(slot) = slot {
-                    let generic = a.label();
-                    if emit_set_elem_local_number(&mut a, layout, slot, keep, generic) {
+                    if emit_set_elem_local_number(&mut a, layout, slot, keep, nonplain, slow) {
                         a.jmp(done);
+                    } else {
+                        a.jmp(slow);
                     }
-                    a.bind(generic);
                 }
+                a.bind(nonplain);
                 if rc_ok {
-                    let stub = *typed_store_stub.get_or_insert_with(|| a.label());
-                    typed::store(&mut a, stub, slot, keep, rc_strong, slow);
+                    let (stack, local) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+                    let stub = if slot.is_some() { local } else { stack };
+                    typed::store(&mut a, stub, slot.is_some(), keep, rc_strong, slow);
                     a.jmp(done);
                 }
                 a.bind(slow);
@@ -2625,8 +2632,8 @@ fn emit_code(
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
     }
-    if let Some(stub) = typed_store_stub {
-        typed::store_stub(&mut a, layout, stub);
+    if let Some((stack, local)) = typed_store_stub {
+        typed::store_stub(&mut a, layout, stack, local);
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);

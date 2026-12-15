@@ -354,3 +354,57 @@ fn compound_stores_preserve_descriptors_aliasing_and_conversion_order() {
         "#,
     );
 }
+
+#[test]
+fn dense_misses_keep_sparse_keys_prototypes_and_typed_receivers_separate() {
+    check(
+        r#"
+        function store(a, i, v) { return a[i] = v; }
+        let x=[], y=[], view=new Uint8Array(130);
+        for(let i=0; i<130; i++) {
+            store(x, i, i);
+            store(y, i, i+1);
+            store(view, i, i+256);
+        }
+        if(x[64] !== 64 || y["64"] !== 65 || view[64] !== 64) throw Error("keys");
+        delete x[64];
+        let hits=0;
+        let proto=Object.create(Array.prototype);
+        Object.defineProperty(proto,"64",{set(v){++hits;this.saved=v}});
+        Object.setPrototypeOf(x,proto);
+        if(store(x,64,777) !== 777 || x.saved !== 777 || hits !== 1) throw Error("setter");
+        store(y, 16383, "before");
+        store(y, 16384, "after");
+        store(y, 1000000, "sparse");
+        if (y.length !== 1000001 || y["16383"] !== "before" || y["16384"] !== "after"
+            || y["1000000"] !== "sparse" || x.length !== 130) throw Error("sparse");
+        "passed";
+        "#,
+    );
+}
+
+#[test]
+fn cached_code_units_preserve_surrogates_and_overrides() {
+    check(
+        r#"
+        function read(s, k) { return s.charCodeAt(k); }
+        let s = "µ".repeat(80) + "😀" + "\udc01";
+        for (let i=0; i<240; ++i) {
+            if (read(s,80)!==0xd83d || read(s,81)!==0xde00 || read(s,82.9)!==0xdc01 ||
+                read(s,NaN)!==181 || read(s,-0.5)!==181 || !Number.isNaN(read(s,Infinity)) ||
+                !Number.isNaN(read(s,-1)) || !Number.isNaN(read(s,83))) throw Error("units");
+            if(i%8===0) read(String(i).repeat(70)+"ä",1);
+        }
+        let calls=0;
+        if(read(s,{valueOf(){++calls; return 81}})!==0xde00 || calls!==1) throw Error("index");
+        const orig = String.prototype.charCodeAt;
+        String.prototype.charCodeAt = String.prototype.codePointAt;
+        if(read(s,80)!==0x1f600) throw Error("identity");
+        String.prototype.charCodeAt = function(){++calls;return 91};
+        if(read(s,80)!==91 || calls!==2) throw Error("override");
+        String.prototype.charCodeAt = orig;
+        if(read(s,80)!==0xd83d) throw Error("restore");
+        "passed";
+        "#,
+    );
+}

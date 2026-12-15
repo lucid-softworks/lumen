@@ -4460,8 +4460,23 @@ impl Interp {
         u
     }
 
+    pub(crate) fn char_code_at_number(&mut self, s: &crate::lstr::LStr, n: f64) -> Value {
+        let idx = if n.is_nan() { 0.0 } else { n.trunc() };
+        if idx < 0.0 || !idx.is_finite() {
+            return Value::Num(f64::NAN);
+        }
+        Value::Num(self.unit_at(s, idx as usize).map_or(f64::NAN, f64::from))
+    }
+
     /// Code unit `idx` of `s`, through the cache. `None` = out of range.
     pub(crate) fn unit_at(&mut self, s: &crate::lstr::LStr, idx: usize) -> Option<u16> {
+        // Sequential reads usually hit the MRU entry. Borrow the units
+        // in place and avoid a search and two reference count changes.
+        if let Some((key, StrUnits::Units(units))) = self.str_units.last() {
+            if crate::lstr::LStr::ptr_eq(key, s) {
+                return units.get(idx).copied();
+            }
+        }
         match self.units_of(s) {
             StrUnits::Ascii => s.as_bytes().get(idx).map(|&b| b as u16),
             StrUnits::Units(u) => u.get(idx).copied(),
@@ -5740,6 +5755,20 @@ impl Interp {
             self.depth -= 1;
             drop_operands();
             return Err(e);
+        }
+        // A primitive string and Number index cannot run JS. The exact
+        // native identity keeps overridden methods and codePointAt on
+        // their ordinary paths. Depth and collection checks already ran.
+        if argc == 1
+            && std::ptr::fn_addr_eq(nf, crate::builtins::nf_char_code_at as crate::value::NativeFn)
+            && self.pending_tail.is_none()
+        {
+            if let (Value::Str(s), Value::Num(index)) = unsafe { (&*this_slot, &*args) } {
+                let value = self.char_code_at_number(s, *index);
+                self.depth -= 1;
+                drop_operands();
+                return Ok(value);
+            }
         }
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);

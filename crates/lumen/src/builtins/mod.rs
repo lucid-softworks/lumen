@@ -8444,14 +8444,7 @@ pub(crate) fn nf_char_code_at(
 ) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
     let n = ab(i.to_number(&arg(args, 0)))?;
-    let idx = if n.is_nan() { 0.0 } else { n.trunc() };
-    if idx < 0.0 || !idx.is_finite() {
-        return Ok(Value::Num(f64::NAN));
-    }
-    Ok(match i.unit_at(&s, idx as usize) {
-        Some(u) => Value::Num(u as f64),
-        None => Value::Num(f64::NAN),
-    })
+    Ok(i.char_code_at_number(&s, n))
 }
 
 /// `String.prototype.charAt` (named so the JIT call IC can prove and tag its exact identity).

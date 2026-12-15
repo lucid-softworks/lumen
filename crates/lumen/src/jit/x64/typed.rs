@@ -143,12 +143,10 @@ fn load(a: &mut Asm, layout: &JitLayout, dst: u8, miss: usize) {
     a.bind(result);
 }
 
-pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize) {
+pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize, local: usize) {
     a.bind(stub);
     let miss = a.label();
     let done = a.label();
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, miss);
     a.cmp_byte_r13(-32, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x45, 0xe8]); // truncate key to i64
@@ -157,6 +155,11 @@ pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize) {
     ]);
     a.jcc(0x85, miss);
     a.jcc(0x8a, miss); // unordered
+                       // Local stores already validated the receiver and converted the
+                       // integer key while checking for a dense array.
+    a.bind(local);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
     probe(a, layout, miss); // unsigned bounds reject negatives and invalid conversions
     let single = a.label();
     let double = a.label();
@@ -198,21 +201,8 @@ pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize) {
     a.bytes(&[0xf9, 0xc3]);
 }
 
-pub(super) fn store(
-    a: &mut Asm,
-    stub: usize,
-    slot: Option<u16>,
-    keep: bool,
-    strong: i32,
-    miss: usize,
-) {
-    if let Some(slot) = slot {
-        let off = i32::from(slot) * 16;
-        a.load_byte_r15(off);
-        a.bytes(&[0x3c, 8]);
-        a.jcc(0x85, miss);
-        a.mem(&[0x4d, 0x8b], 0x97, off + 8);
-    } else {
+pub(super) fn store(a: &mut Asm, stub: usize, local: bool, keep: bool, strong: i32, miss: usize) {
+    if !local {
         a.cmp_byte_r13(-48, 8);
         a.jcc(0x85, miss);
         a.bytes(&[0x4d, 0x8b, 0x55, 0xd8]);
@@ -223,10 +213,10 @@ pub(super) fn store(
     a.bytes(&[0xe8]);
     a.rel32(stub);
     a.jcc(0x82, miss);
-    if slot.is_none() {
+    if !local {
         a.mem(&[0x49, 0xff], 0x8a, strong);
     }
-    let width = if slot.is_some() { 32 } else { 48 };
+    let width = if local { 32 } else { 48 };
     if keep {
         a.load_pair_r13(-16);
         a.store_pair_r13(-width);
