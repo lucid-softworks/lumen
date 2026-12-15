@@ -380,6 +380,10 @@ impl Plan {
 }
 
 pub(super) fn constant(a: &mut Asm, dst: u8, bits: u64) {
+    if bits == 0 {
+        a.bytes(&[0x0f, 0x57, 0xc0 | dst << 3 | dst]); // xorps produces positive zero
+        return;
+    }
     a.bytes(&[0x48, 0xb8]); // movabs rax,bits
     a.bytes(&bits.to_le_bytes());
     a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | dst << 3]); // movq xmm,rax

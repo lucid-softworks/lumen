@@ -220,7 +220,8 @@ pub(super) fn emit(
     let mut start = pc;
     let mut view = None;
     let mut known = region.map(|r| r.views.clone()).unwrap_or_default();
-    let mut numeric = Vec::new();
+    let mut numeric = region.map(|r| r.numbers.clone()).unwrap_or_default();
+    let mut previous = None;
     let fallback = a.label();
     // Successful straight-line runs only touch trivial local slots and
     // unshared bytes. A separate entry at every original pc prevents other
@@ -251,7 +252,7 @@ pub(super) fn emit(
         let miss = if start == pc && region.is_none() {
             fallback
         } else {
-            pcs[start]
+            region.map_or(pcs[start], |r| r.exit(a, pcs[start]))
         };
         let mut names = Vec::new();
         let mut depth = 0u8;
@@ -339,7 +340,15 @@ pub(super) fn emit(
                         a.bytes(&[4]);
                         a.jcc(0x85, miss);
                     }
-                    a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87 | depth << 3, off + 8);
+                    // StoreLocal leaves its unboxed result in xmm0. Only
+                    // forward on immediate fallthrough with no other entry.
+                    if pos != start || previous != Some(slot) {
+                        if let Some(reg) = region.and_then(|r| r.register(slot)) {
+                            a.bytes(&[0x41, 0x0f, 0x28, 0xc0 | depth << 3 | reg]);
+                        } else {
+                            a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87 | depth << 3, off + 8);
+                        }
+                    }
                     depth += 1;
                 }
                 Op::Const(k) => {
@@ -405,7 +414,8 @@ pub(super) fn emit(
         }
         match ops[last] {
             Op::JumpIfFalse(target) => {
-                let dest = region.map_or(pcs[target as usize], |r| r.target(target as usize, pcs));
+                let dest =
+                    region.map_or(pcs[target as usize], |r| r.target(a, target as usize, pcs));
                 calls::commit(a, ilayout, count);
                 if matches!(ops[last - 1], Op::Not) {
                     let next = a.label();
@@ -426,7 +436,11 @@ pub(super) fn emit(
                     a.mem(&[0x49, 0xc7], 0x87, off);
                     a.bytes(&4u32.to_le_bytes());
                 }
-                a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
+                if let Some(reg) = region.and_then(|r| r.register(slot)) {
+                    a.bytes(&[0x44, 0x0f, 0x28, 0xc0 | reg << 3]);
+                } else {
+                    a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
+                }
                 calls::commit(a, ilayout, count);
             }
             Op::GetElem => {
@@ -472,6 +486,11 @@ pub(super) fn emit(
             }
             _ => unreachable!(),
         }
+        previous = if let Op::StoreLocal(slot) = ops[last] {
+            Some(slot)
+        } else {
+            None
+        };
         start = last + 1;
         if !matches!(
             ops[last],

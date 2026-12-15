@@ -13,8 +13,11 @@ pub(super) enum Key {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Views(Vec<(u32, TaKind)>);
+pub(super) struct Views(Vec<(u32, TaKind)>, usize);
 impl Views {
+    pub(super) fn limit(&mut self, limit: usize) {
+        self.1 = 8 - limit;
+    }
     pub(super) fn ready(&self, name: u32, kind: TaKind, store: bool) -> bool {
         !matches!(kind, TaKind::F16 | TaKind::I64 | TaKind::U64)
             && !(store && kind == TaKind::U8Clamped)
@@ -35,7 +38,7 @@ impl Views {
         super::super::typed::probe(a, layout, miss, None);
         a.bytes(&[0x83, 0xf9, kind as u8]);
         a.jcc(0x85, miss);
-        if !cfg!(windows) && self.0.len() < 8 {
+        if !cfg!(windows) && self.0.len() + self.1 < 8 {
             a.bytes(&[0x66, 0x4d, 0x0f, 0x6e, 0xc0 | (self.0.len() as u8) << 3]);
             self.0.push((name, kind));
         }

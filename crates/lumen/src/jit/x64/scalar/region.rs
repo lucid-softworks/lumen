@@ -8,19 +8,38 @@ use crate::{interpreter::InterpLayout, value::JitLayout};
 
 pub(in super::super) struct Region {
     pub(super) views: Views,
+    pub(super) numbers: Vec<u16>,
     pub(super) callee: Option<u32>,
     pub(super) inline: Option<super::leaf::Leaf>,
+    promoted: Vec<u16>,
+    exits: std::cell::RefCell<Vec<(usize, usize)>>,
     head: usize,
     labels: Vec<Option<usize>>,
 }
 
 impl Region {
-    pub(super) fn target(&self, pc: usize, pcs: &[usize]) -> usize {
+    // XMM8 and up hold views from the bottom and frequently accessed
+    // locals from the top. No external edge may bypass materialization.
+    pub(super) fn register(&self, slot: u16) -> Option<u8> {
+        self.promoted
+            .iter()
+            .position(|&s| s == slot)
+            .map(|n| 7 - n as u8)
+    }
+    pub(super) fn exit(&self, a: &mut Asm, dest: usize) -> usize {
+        if self.promoted.is_empty() {
+            return dest;
+        }
+        let label = a.label();
+        self.exits.borrow_mut().push((label, dest));
+        label
+    }
+    pub(super) fn target(&self, a: &mut Asm, pc: usize, pcs: &[usize]) -> usize {
         self.labels
             .get(pc.wrapping_sub(self.head))
             .copied()
             .flatten()
-            .unwrap_or(pcs[pc])
+            .unwrap_or_else(|| self.exit(a, pcs[pc]))
     }
 }
 
@@ -47,6 +66,7 @@ pub(in super::super) fn emit(
     let mut count = 0;
     let mut branches = 0;
     let mut callee = None;
+    let mut uses = Vec::<(u16, usize, bool)>::new();
     for pc in head..jump {
         match ops[pc] {
             Op::LoadName(name, _) => {
@@ -70,6 +90,13 @@ pub(in super::super) fn emit(
                     }
                 }
             }
+            Op::LoadLocal(slot) | Op::StoreLocal(slot) => {
+                if let Some((_, count, _)) = uses.iter_mut().find(|(s, _, _)| *s == slot) {
+                    *count += 1;
+                } else if uses.len() < 32 {
+                    uses.push((slot, 1, matches!(ops[pc], Op::LoadLocal(_))));
+                }
+            }
             Op::JumpIfFalse(_) => branches += 1,
             _ => {}
         }
@@ -79,6 +106,9 @@ pub(in super::super) fn emit(
     }
     let mut region = Region {
         views: Views::default(),
+        numbers: Vec::new(),
+        promoted: Vec::new(),
+        exits: Default::default(),
         callee: None,
         inline: None,
         head,
@@ -87,6 +117,26 @@ pub(in super::super) fn emit(
             .map(|&leader| leader.then(|| a.label()))
             .collect(),
     };
+    // Every path through the continuation either stores a number or exits
+    // before writing the slot. Check frequently used tags once per entry.
+    uses.sort_unstable_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+    for (slot, count, read_first) in uses {
+        if read_first && count >= 3 {
+            a.mem(&[0x41, 0x80], 0xbf, i32::from(slot) * 16);
+            a.bytes(&[4]);
+            a.jcc(0x85, pcs[head]);
+            region.numbers.push(slot);
+            if count >= 5 && region.promoted.len() + views.len() < 8 {
+                let reg = 7 - region.promoted.len() as u8;
+                a.mem(
+                    &[0xf2, 0x45, 0x0f, 0x10],
+                    0x87 | reg << 3,
+                    i32::from(slot) * 16 + 8,
+                );
+                region.promoted.push(slot);
+            }
+        }
+    }
     for (name, binding, kind) in views {
         region
             .views
@@ -103,6 +153,7 @@ pub(in super::super) fn emit(
         region.callee = Some(name);
     }
 
+    region.views.limit(8 - region.promoted.len());
     let mut pc = head;
     let mut live = true;
     while pc <= jump {
@@ -116,7 +167,8 @@ pub(in super::super) fn emit(
         }
         match ops[pc] {
             Op::Jump(target) => {
-                a.jmp(region.target(target as usize, pcs));
+                let to = region.target(a, target as usize, pcs);
+                a.jmp(to);
                 live = false;
             }
             Op::Const(k)
@@ -145,11 +197,31 @@ pub(in super::super) fn emit(
                     pc = next;
                     continue;
                 }
-                a.jmp(pcs[pc]);
+                let exit = region.exit(a, pcs[pc]);
+                a.jmp(exit);
                 live = false;
             }
         }
         pc += 1;
+    }
+    if !region.promoted.is_empty() {
+        let spill = a.label();
+        for (label, dest) in region.exits.into_inner() {
+            a.bind(label);
+            a.bytes(&[0x4c, 0x8d, 0x1d]); // lea r11, [rip + dest]
+            a.rel32(dest);
+            a.jmp(spill);
+        }
+        a.bind(spill);
+        for (i, slot) in region.promoted.into_iter().enumerate() {
+            let reg = 7 - i as u8;
+            a.mem(
+                &[0xf2, 0x45, 0x0f, 0x11],
+                0x87 | reg << 3,
+                i32::from(slot) * 16 + 8,
+            );
+        }
+        a.bytes(&[0x41, 0xff, 0xe3]); // jmp r11
     }
     true
 }
@@ -199,6 +271,57 @@ mod tests {
         };
         let expected = run(Tier::Interp);
         assert!(expected.contains("g0ccg1"));
+        assert_eq!(run(Tier::Jit), expected);
+    }
+
+    #[test]
+    fn spill_live_numbers_before_resuming_at_a_failed_access() {
+        let source = r#"
+            var p=new Int32Array(64), q=new Float64Array(64), r=new Uint8Array(64);
+            function choose(x) { if (x < 2) return 1-x; return x*2; }
+            function step(n,offset,w) {
+                var a=2,b=13,c=7,d=w,e=-23,h=22,g=-2,i=0;
+                while (true) {
+                    a=(a+p[i])|0;
+                    b=(b+a)|0;
+                    c=(c+b)|0;
+                    d=(d+c)|0;
+                    e=(e+d)|0;
+                    g=(g+h)|0;
+                    p[i]=(g+e+b)|0;
+                    if (choose(c)<choose(g)) {
+                        h=(h+b)|0;
+                        a=(a-h)|0;
+                        q[i]=d+g;
+                    } else {
+                        b=(b-c)|0;
+                        e=(e-b)|0;
+                        q[i]=b-a;
+                    }
+                    r[i]=(h+e)|0;
+                    d=(d+r[i]+q[i+offset])|0;
+                    i=(i+1)|0;
+                    if (i>=n) break;
+                }
+                return [a,b,c,d,e,h,g,i].join(',');
+            }
+            for (var k=0;k<600;++k) step(50,0,k);
+            var log="", result=[step(50,28,33),step(64,0,91)];
+            var key={valueOf(){log+="k";return 0;}};
+            result.push(step(5,key,99),log);
+            result.join('|')
+        "#;
+        let run = |tier| {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => v,
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        };
+        let expected = run(Tier::Interp);
+        assert!(expected.ends_with("|kkkkk"));
         assert_eq!(run(Tier::Jit), expected);
     }
 }
