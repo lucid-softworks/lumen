@@ -244,7 +244,7 @@ fn plan(
     (back && arithmetic >= 4).then_some(groups)
 }
 
-fn arithmetic(a: &mut Asm, op: Op, reg: u8, imm: Option<i32>, wrap: bool, miss: usize) {
+fn arithmetic(a: &mut Asm, op: Op, reg: u8, rhs: u8, imm: Option<i32>, wrap: bool, miss: usize) {
     let code = match op {
         Op::Add => 0,
         Op::Sub => 5,
@@ -263,7 +263,7 @@ fn arithmetic(a: &mut Asm, op: Op, reg: u8, imm: Option<i32>, wrap: bool, miss: 
                     a.bytes(&[0xc1, rm, n as u8 & 31]);
                 }
             } else {
-                a.bytes(&[0xd3, rm]);
+                a.bytes(&[0x89, 0xc1 | rhs << 3, 0xd3, rm]);
             }
             if matches!(op, Op::UShr) && !wrap && imm.is_none_or(|n| n & 31 == 0) {
                 a.bytes(&[0x85, 0xc0 | reg << 3 | reg]);
@@ -287,32 +287,42 @@ fn arithmetic(a: &mut Asm, op: Op, reg: u8, imm: Option<i32>, wrap: bool, miss: 
             a.bytes(&n.to_le_bytes());
         }
     } else {
-        a.bytes(&[code << 3 | 1, 0xc8 | reg]);
+        a.bytes(&[code << 3 | 1, 0xc0 | rhs << 3 | reg]);
     }
     if !wrap && matches!(op, Op::Add | Op::Sub) {
         a.jcc(0x80, miss);
     }
 }
 
-fn element(a: &mut Asm, idx: usize, kind: TaKind, reg: u8, write: bool, miss: usize) {
+fn element(a: &mut Asm, idx: usize, kind: TaKind, reg: u8, write: bool, hot: bool, miss: usize) {
     use TaKind::*;
     // Every expression register has been defined by a 32-bit write.
     // The preheader bounds lengths by i32::MAX so even negative indices
     // fail the unsigned check.
-    a.bytes(&[0x66, 0x4c, 0x0f, 0x7e, 0xc1 | (idx as u8) << 3]);
-    a.bytes(&[0x3b, 0x41 | reg << 3, 16]);
-    a.jcc(0x83, miss);
-    a.bytes(&[0x48, 0x8b, 0x49, 8]);
+    if hot {
+        a.bytes(&[0x44, 0x39, 0xe8 | reg]); // cmp index,r13d
+        a.jcc(0x83, miss);
+    } else {
+        a.bytes(&[0x66, 0x4c, 0x0f, 0x7e, 0xc1 | (idx as u8) << 3]);
+        a.bytes(&[0x3b, 0x41 | reg << 3, 16]);
+        a.jcc(0x83, miss);
+        a.bytes(&[0x48, 0x8b, 0x49, 8]);
+    }
     let scale = match kind {
         I8 | U8 => 0,
         I16 | U16 => 1,
         _ => 2,
     };
-    let sib = scale << 6 | reg << 3 | 1;
+    let sib = scale << 6 | reg << 3 | if hot { 6 } else { 1 };
+    if write && scale == 1 {
+        a.bytes(&[0x66]);
+    }
+    if hot {
+        a.bytes(&[0x41]);
+    } // r14 base
     if write {
         match kind {
             I8 | U8 => a.bytes(&[0x88, 0x14, sib]),
-            I16 | U16 => a.bytes(&[0x66, 0x89, 0x14, sib]),
             _ => a.bytes(&[0x89, 0x14, sib]),
         }
     } else {
@@ -350,10 +360,13 @@ pub(super) fn emit(
         return;
     };
     let mut frequency = [0usize; 32];
+    let mut accesses = [0usize; 8];
     for g in &groups {
         for op in &g.actions {
             if let Action::Load(s) | Action::Store(s) = *op {
                 frequency[s as usize] += 1;
+            } else if let Action::Read(i, _) | Action::Write(i, _) = *op {
+                accesses[i] += 1;
             }
         }
     }
@@ -361,13 +374,11 @@ pub(super) fn emit(
     // on their contents across an out-of-line call.
     let mut slots: Vec<_> = (0..32).filter(|&s| frequency[s] >= 4).collect();
     slots.sort_unstable_by_key(|&s| std::cmp::Reverse(frequency[s]));
-    slots.truncate(
-        if region.inline.is_none() && groups.iter().any(|g| g.calls != 0) {
-            0
-        } else {
-            3
-        },
-    );
+    let external = region.inline.is_none() && groups.iter().any(|g| g.calls != 0);
+    slots.truncate(if external { 0 } else { 3 });
+    let hot = (0..accesses.len())
+        .filter(|&i| !external && accesses[i] >= 4)
+        .max_by_key(|&i| accesses[i]);
     let home = |s: usize| slots.iter().position(|&v| v == s).map(|r| r as u8);
     let store = |a: &mut Asm, s: usize| {
         if let Some(r) = home(s) {
@@ -395,6 +406,15 @@ pub(super) fn emit(
         a.jcc(0x87, fallback);
     }
     // Preserve stack alignment for the internal leaf convention.
+    // Keep the most frequently used descriptor's length and data in
+    // r13d/r14. Take over these registers only in a call-free body. The
+    // entry may still reject before the first iteration, so both epilogues
+    // restore the original operand stack register and helper table.
+    if let Some(i) = hot {
+        a.bytes(&[0x41, 0x55, 0x41, 0x56]);
+        a.bytes(&[0x66, 0x4c, 0x0f, 0x7e, 0xc1 | (i as u8) << 3]);
+        a.bytes(&[0x4c, 0x8b, 0x69, 16, 0x4c, 0x8b, 0x71, 8]);
+    }
     a.bytes(&[0x53, 0x48, 0x81, 0xec]);
     a.bytes(&136u32.to_le_bytes());
     a.bytes(&[0xbb]);
@@ -488,12 +508,11 @@ pub(super) fn emit(
                 }
                 Binary(op, wrap) => {
                     depth -= 1;
-                    a.bytes(&[0x89, 0xc1 | REG[depth] << 3]);
-                    arithmetic(a, op, REG[depth - 1], None, wrap, miss);
+                    arithmetic(a, op, REG[depth - 1], REG[depth], None, wrap, miss);
                 }
-                Immediate(op, n, wrap) => arithmetic(a, op, REG[depth - 1], Some(n), wrap, miss),
-                Read(i, k) => element(a, i, k, REG[depth - 1], false, miss),
-                Write(i, k) => element(a, i, k, 0, true, miss),
+                Immediate(op, n, wrap) => arithmetic(a, op, REG[depth - 1], 0, Some(n), wrap, miss),
+                Read(i, k) => element(a, i, k, REG[depth - 1], false, hot == Some(i), miss),
+                Write(i, k) => element(a, i, k, 0, true, hot == Some(i), miss),
                 Store(s) => {
                     store(a, s as usize);
                     if proven & (1 << s) == 0 {
@@ -576,11 +595,18 @@ pub(super) fn emit(
     a.bind(done);
     a.bytes(&[0x48, 0x81, 0xc4]);
     a.bytes(&136u32.to_le_bytes());
-    a.bytes(&[0x5b, 0x41, 0xff, 0xe3]); // pop rbx; jmp r11
+    a.bytes(&[0x5b]);
+    if hot.is_some() {
+        a.bytes(&[0x41, 0x5e, 0x41, 0x5d]);
+    }
+    a.bytes(&[0x41, 0xff, 0xe3]); // jmp r11
     a.bind(reject);
     a.bytes(&[0x48, 0x81, 0xc4]);
     a.bytes(&136u32.to_le_bytes());
     a.bytes(&[0x5b]);
+    if hot.is_some() {
+        a.bytes(&[0x41, 0x5e, 0x41, 0x5d]);
+    }
     a.bind(fallback);
 }
 
@@ -684,5 +710,50 @@ mod tests {
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
             }
         }
+    }
+
+    #[test]
+    fn repeated_integer_access_handles_wide_offsets_and_late_exit() {
+        let source = r#"
+            var view=new Int16Array(48), log=[];
+            function probe(i) {
+                var j=i>>>0;
+                var x=view[j];
+                var y=view[j+1];
+                var z=view[j-2];
+                var w=view[j-2147483648];
+                return [x,y,z,w].join(',');
+            }
+            function mutate(n, seed) {
+                var i=1,h=seed;
+                while (true) {
+                    var x=view[i-1], y=view[i+1];
+                    var z=(x^y)+h;
+                    view[i]=z;
+                    h=(view[i]+x)|0;
+                    if(h<0)h=h^y;
+                    view[i+1]=h^i;
+                    i=(i+1)|0;
+                    if(i>=n)break;
+                }
+                return [i,h,z,view[46],view[47]].join(',');
+            }
+            for(var j=0;j<400;++j){mutate(46,j);probe(j&31);}
+            for(var seed of [0,1.5,2147483647,-2147483648,-0,NaN]) log.push(mutate(50,seed));
+            for(var i of [-1,0,1,46,47,2147483648,4294967295])log.push(probe(i));
+            view=new Uint8Array(16);
+            log.push(mutate(20,15),probe(0));
+            log.join('|')
+        "#;
+        let run = |tier| {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(8);
+            match e.eval(source, false).unwrap() {
+                Completion::Value(v) => v,
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        };
+        assert_eq!(run(Tier::Jit), run(Tier::Interp));
     }
 }
