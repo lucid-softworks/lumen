@@ -3422,7 +3422,6 @@ impl Interp {
         }
     }
 
-    /// Drain the microtask queue (called after the main script). Bounded to avoid an unbounded loop.
     /// Drive microtasks plus any pending `Atomics.waitAsync` operations to completion: resolve each
     /// async wait as its waiter thread reports, running the scheduled reactions in between.
     pub(crate) fn run_agent_event_loop(&mut self) {
@@ -3469,14 +3468,9 @@ impl Interp {
         }
     }
 
+    /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
-        let mut budget = 100_000u32;
         while let Some(job) = self.microtasks.pop_front() {
-            budget -= 1;
-            if budget == 0 {
-                self.microtasks.clear();
-                break;
-            }
             self.run_job(job);
         }
     }

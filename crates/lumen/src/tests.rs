@@ -831,6 +831,31 @@ fn async_functions() {
 }
 
 #[test]
+fn microtask_checkpoint_finishes_long_await_chain() {
+    let mut engine = Engine::new();
+    // The former checkpoint budget discarded job 100,000 and all later reactions.
+    engine
+        .eval(
+            r#"
+            var result = 0;
+            async function count() {
+                const one = Promise.resolve(1);
+                let total = 0;
+                for (let i = 0; i < 100000; i++) total += await one;
+                return total;
+            }
+            count().then(n => { result = n; });
+            "#,
+            false,
+        )
+        .expect("setup");
+    match engine.eval("result", false).expect("read result") {
+        Completion::Value(value) => assert_eq!(value, "100000"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
 fn strict_mode_assignment() {
     assert_eq!(
         throws("'use strict'; undeclaredStrict = 1;"),
