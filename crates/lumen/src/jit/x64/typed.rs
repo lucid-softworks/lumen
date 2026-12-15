@@ -168,13 +168,45 @@ pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize, local: us
     a.bind(local);
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // xmm0 = rhs
+    write(a, layout, miss, done);
+    a.bind(done);
+    a.bytes(&[0xf8, 0xc3]); // clear carry
+    a.bind(miss);
+    a.bytes(&[0xf9, 0xc3]);
+}
+
+// xmm0 holds a borrowed packed view, xmm1 the key and xmm2 the RHS.
+// Run only after all call guards. The common writer checks the live view
+// and conversion before committing. Preserve the caller's owner registers
+// and helper arguments on both exits.
+pub(super) fn leaf_store(a: &mut Asm, layout: &JitLayout, miss: usize) {
+    let fail = a.label();
+    let done = a.label();
+    a.bytes(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x52, 0x41, 0x53]);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc1]);
+    a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xc2]);
+    a.bytes(&[0x49, 0xc1, 0xe2, 16, 0x49, 0xc1, 0xea, 16]);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0, 0x66, 0x0f, 0x2e, 0xc1]);
+    a.jcc(0x85, fail);
+    a.jcc(0x8a, fail);
+    a.bytes(&[0x66, 0x0f, 0x28, 0xc2]);
+    write(a, layout, fail, done);
+    let restore = |a: &mut Asm| a.bytes(&[0x41, 0x5b, 0x41, 0x5a, 0x41, 0x58, 0x5a, 0x59, 0x58]);
+    a.bind(fail);
+    restore(a);
+    a.jmp(miss);
+    a.bind(done);
+    restore(a);
+}
+
+fn write(a: &mut Asm, layout: &JitLayout, miss: usize, done: usize) {
     probe(a, layout, miss); // unsigned bounds reject negatives and invalid conversions
     let single = a.label();
     let double = a.label();
     let byte = a.label();
     let word = a.label();
     let dword = a.label();
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // xmm0 = rhs
     kind(a, TaKind::F32, single);
     kind(a, TaKind::F64, double);
     a.bytes(&[0xf2, 0x4c, 0x0f, 0x2c, 0xc0]); // cvttsd2si r8,xmm0
@@ -203,10 +235,6 @@ pub(super) fn store_stub(a: &mut Asm, layout: &JitLayout, stub: usize, local: us
     a.jmp(done);
     a.bind(double);
     a.bytes(&[0xf2, 0x0f, 0x11, 0x04, 0xc2]);
-    a.bind(done);
-    a.bytes(&[0xf8, 0xc3]); // clear carry
-    a.bind(miss);
-    a.bytes(&[0xf9, 0xc3]);
 }
 
 pub(super) fn store(a: &mut Asm, stub: usize, local: bool, keep: bool, strong: i32, miss: usize) {

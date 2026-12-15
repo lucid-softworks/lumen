@@ -86,7 +86,31 @@ pub(super) fn emit(
     };
     let nested = !arms.is_empty();
     let mut setter = None;
-    let body = match ops {
+    // On a true own boolean the RHS of || is unreachable. A false
+    // value, getter, or any other type resumes at the original call.
+    let mut first = 0;
+    if !nested && table.is_none() && early.is_none() {
+        if let [Op::GetPropLocal(..) | Op::GetPropThis(..), Op::JumpIfTruePeek(t), ..] = ops {
+            if *t > 1 && matches!(ops.get(*t as usize), Some(Op::JumpIfFalse(_))) {
+                first = *t as usize + 1;
+            }
+        }
+    }
+    let mut indexed = false;
+    let tail = &ops[first..];
+    let body = match tail {
+        [body @ .., Op::SetElemDrop, Op::ReturnUndef]
+            if first + body.len() <= 26 && !nested && early.is_none() && table.is_none() =>
+        {
+            indexed = true;
+            body
+        }
+        _ if first != 0 => {
+            &tail[..tail
+                .iter()
+                .take(21)
+                .position(|op| matches!(op, Op::Return))?]
+        }
         _ if nested || empty || table.is_some() => &ops[..0],
         _ if early.is_some() => early?.0,
         [body @ .., store @ (Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..)), Op::ReturnUndef]
@@ -106,6 +130,13 @@ pub(super) fn emit(
     let mut reads_this = false;
     let mut objects = 0u8;
     let mut numbers = 0u8;
+    if first != 0 {
+        match ops[0] {
+            Op::GetPropLocal(s, ..) if (s as usize) < argc => objects |= 1 << s,
+            Op::GetPropThis(..) => reads_this = true,
+            _ => return None,
+        }
+    }
     match setter {
         Some(Op::SetPropLocalDrop(s, ..)) if (s as usize) < argc => objects |= 1 << s,
         Some(Op::SetPropThisDrop(..)) => reads_this = true,
@@ -122,7 +153,9 @@ pub(super) fn emit(
             view_fields |= 1u32 << producers[depth as usize - 2]?;
         }
         match op {
-            Op::LoadName(..) if argc == 0 && body.len() == 1 && setter.is_none() => depth += 1,
+            Op::LoadName(..) if first == 0 && argc == 0 && body.len() == 1 && setter.is_none() => {
+                depth += 1
+            }
             Op::LoadLocal(s) if (s as usize) < argc => {
                 numbers |= 1 << s;
                 depth += 1;
@@ -159,7 +192,10 @@ pub(super) fn emit(
         producers[depth as usize - 1] =
             matches!(op, Op::GetPropLocal(..) | Op::GetPropThis(..)).then_some(pc);
     }
-    let result_depth = if empty || nested {
+    let result_depth = if indexed {
+        view_fields |= 1u32 << producers[0]?;
+        3
+    } else if empty || nested {
         0
     } else if early.is_some() {
         2
@@ -202,6 +238,17 @@ pub(super) fn emit(
         classify::lookup(a, argument(0), label, miss);
         label
     });
+    if first != 0 {
+        let offset = match ops[0] {
+            Op::GetPropLocal(s, ..) => argument(s as usize),
+            _ => receiver,
+        };
+        own_entry(a, layout, offsets, source.site(0).cache, Some(offset), miss);
+        a.bytes(&[0x48, 0xba]);
+        a.bytes(&(crate::value::PACK_BOOL | 1).to_le_bytes());
+        a.mem(&[0x48, 0x39], 0x90, offsets[9]);
+        a.jcc(0x85, miss);
+    }
     depth = 0;
     for (pc, &op) in body.iter().enumerate() {
         match op {
@@ -238,7 +285,7 @@ pub(super) fn emit(
                     Op::GetPropLocal(slot, ..) => argument(slot as usize),
                     _ => receiver,
                 });
-                let cache = source.site(pc).cache;
+                let cache = source.site(first + pc).cache;
                 if view_fields & (1 << pc) != 0 {
                     object_field(a, layout, offsets, cache, recv, depth, miss);
                 } else {
@@ -336,9 +383,12 @@ pub(super) fn emit(
     let plain = a.label();
     let pop_this = a.label();
     a.bytes(&[0xf6, 0xc1, 1]);
-    a.jcc(0x84, plain);
+    let no_receiver = a.label();
+    let undefined = a.label();
+    let commit = a.label();
+    a.jcc(0x84, if indexed { no_receiver } else { plain });
     a.cmp_byte_r13(receiver, 0);
-    a.jcc(0x84, pop_this);
+    a.jcc(0x84, if indexed { undefined } else { pop_this });
     a.cmp_byte_r13(receiver, 8);
     a.jcc(0x85, miss);
     a.bytes(&[0x49, 0x8b, 0x8d]);
@@ -352,6 +402,21 @@ pub(super) fn emit(
     for i in borrowed.clone() {
         a.mem(&[0x49, 0x39], 0x8d, argument(i) + 8); // compare with receiver
         a.jcc(0x84, miss);
+    }
+    if indexed {
+        // Encode a missing receiver as zero and undefined as one.
+        // A real RcBox is aligned. No fallible work follows the store.
+        a.jmp(commit);
+        a.bind(no_receiver);
+        a.bytes(&[0x31, 0xc9]);
+        a.jmp(commit);
+        a.bind(undefined);
+        a.bytes(&[0xb9, 1, 0, 0, 0]);
+        a.bind(commit);
+        super::typed::leaf_store(a, layout, miss);
+        a.bytes(&[0x48, 0x83, 0xf9, 1]);
+        a.jcc(0x82, plain);
+        a.jcc(0x84, pop_this);
     }
     a.bytes(&[0x48, 0xff, 0x89]);
     a.bytes(&strong.to_le_bytes());
@@ -373,7 +438,7 @@ pub(super) fn emit(
         a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc8]);
         a.mem(&[0xf2, 0x0f, 0x11], 0x80, offsets[9]);
     }
-    if empty || nested || early.is_some() || setter.is_some() {
+    if indexed || empty || nested || early.is_some() || setter.is_some() {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
     } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.
