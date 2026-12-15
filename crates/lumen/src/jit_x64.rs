@@ -18,6 +18,9 @@ mod call_sites;
 #[path = "jit/x64/closure_read.rs"]
 mod closure_read;
 #[cfg(target_os = "linux")]
+#[path = "jit/x64/bigint_loop.rs"]
+mod bigint_loop;
+#[cfg(target_os = "linux")]
 #[path = "jit/x64/range_fill.rs"]
 mod range_fill;
 #[cfg(target_os = "linux")]
@@ -1813,7 +1816,10 @@ fn emit_code(
         }
         if let Some(jump) = back_edges[pc] {
             #[cfg(target_os = "linux")]
-            if search::emit(&mut a, chunk, pc) || range_fill::emit(&mut a, chunk, pc, jump) {
+            if bigint_loop::emit(&mut a, chunk, pc, jump)
+                || search::emit(&mut a, chunk, pc)
+                || range_fill::emit(&mut a, chunk, pc, jump)
+            {
                 let resume = a.label();
                 a.bind(resume);
                 loop_resume[pc] = resume;

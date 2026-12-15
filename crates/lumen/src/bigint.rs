@@ -229,6 +229,10 @@ impl JsBigInt {
         if o.is_zero() {
             return None;
         }
+        // A single digit needs no quotient or long division scratch space.
+        if let ([n], [d]) = (&self.0.mag[..], &o.0.mag[..]) {
+            return Some(Self::make(self.0.neg, vec![n % d]));
+        }
         let (_, r) = mag_divmod(&self.0.mag, &o.0.mag);
         Some(Self::make(self.0.neg, r))
     }
@@ -413,6 +417,10 @@ impl JsBigInt {
         }
         if n == 0.0 {
             return Some(Self::zero());
+        }
+        // The upper bound is exclusive since u64::MAX rounds up to 2^64.
+        if n.abs() < u64::MAX as f64 {
+            return Some(Self::make(n < 0.0, vec![n.abs() as u64]));
         }
         let neg = n < 0.0;
         let a = n.abs();
@@ -659,6 +667,22 @@ mod tests {
             big("2").pow(&big("200")).unwrap().cmp_f64(1e61),
             Some(Ordering::Less)
         );
+    }
+
+    #[test]
+    fn single_limb_boundaries() {
+        let limit = 1i128 << 64;
+        for n in [limit - 2048, limit, -limit + 2048, -limit] {
+            assert_eq!(JsBigInt::from_f64(n as f64), Some(JsBigInt::from_i128(n)));
+        }
+        for n in [limit - 1, 1 - limit, 0] {
+            for d in [-17, -1, 1, 17, limit - 1] {
+                assert_eq!(
+                    JsBigInt::from_i128(n).rem(&JsBigInt::from_i128(d)),
+                    Some(JsBigInt::from_i128(n % d))
+                );
+            }
+        }
     }
 
     #[test]
