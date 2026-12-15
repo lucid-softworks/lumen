@@ -328,3 +328,34 @@ fn frame_indices_are_scoped_to_their_value_kind() {
         "false|true|true|false|false"
     );
 }
+
+#[test]
+fn retained_matches_survive_misses_and_short_concatenations() {
+    let mut engine = warm(
+        r#"
+            function query(text, suffix) {
+                var re=/(a)|(b)/g;
+                var first=re.exec(text), second=re.exec(text);
+                if (!first || !second || re.exec(text)) return "other";
+                if (first[2] !== undefined || second[1] !== undefined) return "wrong";
+                return first[1]+suffix+second[2]+suffix+first.index+":"+second.index;
+            }
+            query("ab", ""); query("ab", "xx");
+        "#,
+    );
+    for suffix in ["", "x", "🥭", "a🥭", "🥭🥭", "abcde"] {
+        assert_eq!(
+            eval(&mut engine, &format!("query('🥭a--b','{suffix}')")),
+            format!("a{suffix}b{suffix}2:5")
+        );
+        assert_eq!(eval(&mut engine, "query('aba','')"), "other");
+    }
+    // A failed speculative conversion must replay the call exactly once.
+    assert_eq!(
+        eval(
+            &mut engine,
+            "var n=0; query('ab',{toString(){return ++n}})+'/'+n"
+        ),
+        "a1b20:1/2"
+    );
+}
