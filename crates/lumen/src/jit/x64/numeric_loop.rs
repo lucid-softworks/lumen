@@ -424,6 +424,9 @@ pub(super) fn emit(
     let start = a.label();
     let exit = a.label();
     let mut bailouts = Vec::new();
+    if plan.views.active() {
+        plan.views.range(a, chunk, &plan, head, jump, start, exit);
+    }
     if !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none() {
         integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
     }

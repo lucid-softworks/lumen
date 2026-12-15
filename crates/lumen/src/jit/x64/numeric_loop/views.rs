@@ -4,6 +4,8 @@
 //! at the loop header without replaying earlier iterations.
 use super::super::{scalar, typed};
 use super::{Asm, Source};
+#[path = "range.rs"]
+mod range;
 
 #[derive(Default)]
 pub(super) struct Views {
@@ -19,6 +21,18 @@ enum Receiver {
 }
 
 impl Views {
+    pub(super) fn range(
+        &self,
+        a: &mut Asm,
+        source: &Source<'_>,
+        plan: &super::Plan,
+        head: usize,
+        jump: usize,
+        miss: usize,
+        exit: usize,
+    ) {
+        range::emit(a, source, plan, head, jump, miss, exit);
+    }
     pub(super) fn active(&self) -> bool {
         !self.accesses.is_empty()
     }
