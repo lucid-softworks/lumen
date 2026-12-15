@@ -4842,6 +4842,7 @@ impl Interp {
                             self.map_data.insert(dp, v);
                         }
                         if let Some(v) = self.typed_arrays.remove(&sp) {
+                            self.array_buffers.forget_views();
                             dst.borrow().ic_plain.set(false);
                             self.typed_arrays.insert(dp, v);
                         }

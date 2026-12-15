@@ -165,6 +165,24 @@ thread_local! {
 pub(crate) fn index_key(n: usize) -> Rc<str> {
     if n < 64 {
         INDEX_KEYS.with(|k| k[n].clone())
+    } else if n < 4096 {
+        // Cache only the contiguous frontier. A sparse access must never
+        // allocate keys for the gap or retain an unbounded table.
+        thread_local! {
+            static SEQUENTIAL: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
+        }
+        SEQUENTIAL.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            let slot = n - 64;
+            if let Some(key) = keys.get(slot) {
+                return key.clone();
+            }
+            let key: Rc<str> = Rc::from(n.to_string().as_str());
+            if slot == keys.len() {
+                keys.push(key.clone());
+            }
+            key
+        })
     } else {
         Rc::from(n.to_string().as_str())
     }

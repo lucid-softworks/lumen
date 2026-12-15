@@ -376,6 +376,7 @@ pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
+pub const INTRINSIC_FROM_CHAR_CODE: u8 = 18;
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
@@ -6584,6 +6585,7 @@ impl Chunk {
             return None;
         };
         match &**name {
+            "undefined" => Some(0),
             "boolean" => Some(3),
             "number" => Some(4),
             "bigint" => Some(5),
@@ -7050,8 +7052,29 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
-    let cacheable =
-        left.strong_count() > 1 && right.strong_count() > 1 && left.len() + right.len() <= 128;
+    // At Add followed by StoreLocal, the old destination is dead once we
+    // know the add cannot throw. The RHS may have changed the local, so
+    // compare the live allocation, not just the preceding bytecode. Releasing
+    // this last duplicate lets concat_string_values grow the buffer in place.
+    let mut accumulating = false;
+    if !ctx.slots_packed && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN {
+        if let Some(Op::StoreLocal(slot)) = chunk.ops.get(pc as usize + 1) {
+            // SAFETY: StoreLocal identifies a valid wide slot of this frame.
+            // No callback or safepoint occurs before the fallthrough store.
+            let dst = unsafe { &mut *ctx.slots.add(*slot as usize) };
+            if matches!(dst, Value::Str(old) if crate::lstr::LStr::ptr_eq(old, &left)) {
+                accumulating = true;
+                if left.strong_count() == 2 {
+                    *dst = Value::Undefined;
+                }
+            }
+        }
+    }
+    // Caching a growing result would keep the next prefix shared.
+    let cacheable = !accumulating
+        && left.strong_count() > 1
+        && right.strong_count() > 1
+        && left.len() + right.len() <= 128;
     let site = pc as usize % 4;
     if cacheable {
         if let Some(hit) = chunk
@@ -8586,6 +8609,12 @@ unsafe fn jit_call_inner(
                                             as usize =>
                                     {
                                         INTRINSIC_ASCII_CODE_UNIT
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_from_char_code as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_FROM_CHAR_CODE
                                     }
                                     p if p == crate::builtins::nf_char_at as *const () as usize => {
                                         INTRINSIC_CHAR_AT

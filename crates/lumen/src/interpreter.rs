@@ -6,6 +6,7 @@
 
 mod arrays;
 mod bindings;
+pub(crate) mod buffers;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
@@ -201,6 +202,18 @@ pub(crate) enum StrUnits {
     Ascii,
     /// The materialized code units.
     Units(Rc<[u16]>),
+}
+
+/// The x64 code-unit stub reads this entry through the current interpreter.
+/// Both owners pin the checked addresses independently of LRU eviction.
+/// Holding the source also prevents in-place appends while this entry is live.
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+pub(crate) struct HotUnits {
+    pub source: crate::lstr::LStr,
+    pub data: *const u16,
+    pub len: usize,
+    units: Rc<[u16]>,
 }
 
 /// Raw state of the last successful regex match, deferred for the legacy `RegExp.$1` statics.
@@ -799,7 +812,11 @@ fn stub_slot(shape: u32, name: &str) -> usize {
 #[allow(dead_code)] // consumed incrementally as the asm thunk lands
 pub(crate) struct InterpLayout {
     #[cfg(target_arch = "x86_64")]
-    pub ascii_units: usize,
+    pub latin1_units: usize,
+    #[cfg(target_arch = "x86_64")]
+    pub hot_units: usize,
+    #[cfg(target_arch = "x86_64")]
+    pub integer_views: usize,
     pub depth: usize,
     pub gc_tick: usize,
     pub gc_next: usize,
@@ -877,11 +894,15 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     // Pin the buffers in the interpreter. Native code must not embed a pointer
     // to the compiling thread's TLS, especially across coroutine handoffs.
     #[cfg(target_arch = "x86_64")]
-    i.jit_ascii_units
+    i.jit_latin1_units
         .get_or_insert_with(|| Box::new(std::array::from_fn(|n| crate::jstr::unit_lstr(n as u16))));
     InterpLayout {
         #[cfg(target_arch = "x86_64")]
-        ascii_units: off(&i.jit_ascii_units as *const _ as usize),
+        latin1_units: off(&i.jit_latin1_units as *const _ as usize),
+        #[cfg(target_arch = "x86_64")]
+        hot_units: off(&i.hot_units as *const _ as usize),
+        #[cfg(target_arch = "x86_64")]
+        integer_views: off(i.array_buffers.views.as_ptr() as usize),
         depth: off(&i.depth as *const _ as usize),
         gc_tick: off(&i.gc_tick as *const _ as usize),
         gc_next: off(&i.gc_next as *const _ as usize),
@@ -1003,7 +1024,9 @@ pub struct Interp {
     pub(crate) jit_helpers: [usize; crate::jit::N_HELPERS],
     /// Non-null after the x64 layout probe. Each entry owns one immutable string.
     #[cfg(target_arch = "x86_64")]
-    jit_ascii_units: Option<Box<[crate::lstr::LStr; 128]>>,
+    jit_latin1_units: Option<Box<[crate::lstr::LStr; 256]>>,
+    #[cfg(target_arch = "x86_64")]
+    hot_units: Option<Box<HotUnits>>,
     /// Object-graph byte offsets the JIT's inline property-cache templates bake in (measured once;
     /// see [`crate::value::jit_layout`]). Lazily computed on first JIT compile.
     pub(crate) jit_layout: std::cell::OnceCell<crate::value::JitLayout>,
@@ -1104,7 +1127,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: crate::fasthash::FastMap<usize, Vec<u8>>,
+    pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
@@ -1640,7 +1663,9 @@ impl Interp {
             cur_coro: 0,
             jit_helpers: crate::jit::helper_table(),
             #[cfg(target_arch = "x86_64")]
-            jit_ascii_units: None,
+            jit_latin1_units: None,
+            #[cfg(target_arch = "x86_64")]
+            hot_units: None,
             jit_layout: std::cell::OnceCell::new(),
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
@@ -1909,6 +1934,15 @@ impl Interp {
             Some(buf) => apply(buf),
             None => None,
         }
+    }
+
+    // [[Set]] rejects every canonical index on an immutable view before
+    // coercing the RHS, even out of bounds or with a foreign receiver.
+    fn reject_immutable_element(&self) -> Result<bool, Abrupt> {
+        if self.strict {
+            return self.type_err("Cannot write to a TypedArray over an immutable ArrayBuffer");
+        }
+        Ok(false)
     }
 
     /// Store a JS value into a TypedArray element, coercing per the element type. BigInt arrays
@@ -2626,34 +2660,23 @@ impl Interp {
         ok
     }
 
-    fn plain_for_elems(&self, o: &Gc) -> bool {
-        if !matches!(o.borrow().exotic, Exotic::Array | Exotic::None) {
-            return false;
-        }
-        if !self.module_ns.is_empty() || !self.deferred_ns.is_empty() {
-            let ptr = Rc::as_ptr(o) as usize;
-            if self.module_ns.contains_key(&ptr) || self.deferred_ns.contains_key(&ptr) {
-                return false;
-            }
-        }
-        true
-    }
-
     /// `o[n]` read fast path: an own dense data element on a plain object/array, fetched without
     /// stringifying or hashing the index. `None` means "take the generic path" (miss, accessor,
     /// exotic receiver, non-index number) — never "absent".
     #[inline]
     pub(crate) fn fast_get_elem(&mut self, o: &Gc, n: f64) -> Option<Value> {
-        if let Some(value) = self.fast_typed_array_get(o, n) {
-            return Some(value);
-        }
-        if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
-            return None;
-        }
-        if !self.plain_for_elems(o) {
-            return None;
-        }
         let b = o.borrow();
+        // As in the generated element probe, only side-table receivers
+        // need a lookup. Proxies and namespaces must use the generic path.
+        if !b.ic_plain.get() {
+            return self.fast_typed_array_get(o, n);
+        }
+        if !matches!(b.exotic, Exotic::Array | Exotic::None)
+            || n.trunc() != n
+            || !(0.0..u32::MAX as f64).contains(&n)
+        {
+            return None;
+        }
         // One-load mirror hit (see `Props::mirror`); a miss only means "answer classically".
         if let Some(f) = b.props.mirror_get(n as u32) {
             return Some(Value::Num(f));
@@ -2673,28 +2696,24 @@ impl Interp {
         if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
             return Err(v);
         }
-        if (!self.module_ns.is_empty() || !self.deferred_ns.is_empty()) && {
-            let ptr = Rc::as_ptr(o) as usize;
-            self.module_ns.contains_key(&ptr) || self.deferred_ns.contains_key(&ptr)
-        } {
-            return Err(v);
-        }
+        let mut b = o.borrow_mut();
         let n = n as u32;
         // A Number stored into a numeric view has no observable coercion.
         // Leave BigInt mismatches and immutable buffer errors to the generic path.
         // ta_write rechecks live bounds and handles shared memory.
-        if !self.typed_arrays.is_empty() {
-            if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
-                if let Value::Num(number) = v {
+        if !b.ic_plain.get() {
+            if let Value::Num(number) = v {
+                if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
                     if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
                         self.ta_write(&info, n as usize, number);
+                        #[cfg(target_arch = "x86_64")]
+                        self.remember_integer_view(o, &info);
                         return Ok(());
                     }
                 }
-                return Err(v);
             }
+            return Err(v);
         }
-        let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
@@ -3977,6 +3996,9 @@ impl Interp {
         if let Some(info) = self.typed_arrays.get(&ptr).copied() {
             match self.ta_index_kind(&info, key) {
                 TaIndex::Element(_) | TaIndex::Exotic => {
+                    if self.immutable_buffers.contains(&info.buffer) {
+                        return self.reject_immutable_element();
+                    }
                     // IntegerIndexedElementSet coerces the value first — the coercion can resize
                     // the underlying buffer, changing which indices are valid — then re-checks the
                     // index and silently discards an out-of-bounds write.
@@ -4035,6 +4057,11 @@ impl Interp {
             if !Rc::ptr_eq(&o, &obj) {
                 if let Some(info) = self.typed_arrays.get(&optr).copied() {
                     match self.ta_index_kind(&info, key) {
+                        TaIndex::Element(_) | TaIndex::Exotic
+                            if self.immutable_buffers.contains(&info.buffer) =>
+                        {
+                            return self.reject_immutable_element();
+                        }
                         TaIndex::Element(_) | TaIndex::Exotic if matches!(&receiver, Value::Obj(r) if Rc::ptr_eq(r, &o)) =>
                         {
                             // The receiver IS this TypedArray: IntegerIndexedElementSet applies
@@ -4419,7 +4446,7 @@ impl Interp {
         if let Some(k) = self
             .str_units
             .iter()
-            .position(|(k, _)| crate::lstr::LStr::ptr_eq(k, s))
+            .rposition(|(k, _)| crate::lstr::LStr::ptr_eq(k, s))
         {
             let hit = self.str_units[k].1.clone();
             // Keep the hot entry last (evictions pop from the front).
@@ -4441,9 +4468,34 @@ impl Interp {
 
     /// Code unit `idx` of `s`, through the cache. `None` = out of range.
     pub(crate) fn unit_at(&mut self, s: &crate::lstr::LStr, idx: usize) -> Option<u16> {
+        #[cfg(target_arch = "x86_64")]
+        if !s.ascii_hint() {
+            if let Some(hit) = &self.hot_units {
+                if crate::lstr::LStr::ptr_eq(s, &hit.source) {
+                    return hit.units.get(idx).copied();
+                }
+            }
+        }
         match self.units_of(s) {
             StrUnits::Ascii => s.as_bytes().get(idx).map(|&b| b as u16),
-            StrUnits::Units(u) => u.get(idx).copied(),
+            StrUnits::Units(u) => {
+                let result = u.get(idx).copied();
+                #[cfg(target_arch = "x86_64")]
+                if s.len() >= 64 && self.jit_latin1_units.is_some() {
+                    let entry = HotUnits {
+                        source: s.clone(),
+                        data: u.as_ptr(),
+                        len: u.len(),
+                        units: u,
+                    };
+                    if let Some(slot) = &mut self.hot_units {
+                        **slot = entry;
+                    } else {
+                        self.hot_units = Some(Box::new(entry));
+                    }
+                }
+                result
+            }
         }
     }
 
@@ -4456,7 +4508,7 @@ impl Interp {
         if let Some(k) = self
             .str_units
             .iter()
-            .position(|(k, _)| crate::lstr::LStr::ptr_eq(k, s))
+            .rposition(|(k, _)| crate::lstr::LStr::ptr_eq(k, s))
         {
             if let StrUnits::Units(u) = &self.str_units[k].1 {
                 return u.clone();
@@ -4754,6 +4806,7 @@ impl Interp {
         // `gc_internal` doubles as the O(1) raw-registry slot outside collection. Restore it
         // before the sweep clears any property/side-table edge that could drop an object.
         crate::value::gc_restore_registry_slots();
+        self.array_buffers.forget_views();
 
         // Sweep: clear unmarked (garbage) objects to break their cycles; once `live` drops, their
         // refcounts hit zero and they are freed. Also evict them from pointer-keyed side tables so a

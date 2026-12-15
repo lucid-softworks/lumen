@@ -530,7 +530,7 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bytes(&value.to_le_bytes());
 }
 
-/// charAt, charCodeAt and codePointAt share in-bounds ASCII indexing. The
+/// In-bounds Latin-1 indexing and single-unit construction. The
 /// identity probe has selected a live CallIc. Keep r8 and r10 intact for
 /// the normal call if the receiver, index, ownership or poll checks fail.
 pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
@@ -542,6 +542,8 @@ pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
         std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32,
     );
     a.bytes(&[0x3c, bytecode::INTRINSIC_ASCII_CODE_UNIT]);
+    a.jcc(0x84, probe);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_FROM_CHAR_CODE]);
     a.jcc(0x84, probe);
     a.bytes(&[0x3c, bytecode::INTRINSIC_CHAR_AT]);
     a.jcc(0x85, other);
@@ -562,20 +564,47 @@ pub(super) fn code_unit_stub(
     use crate::lstr;
     let miss = a.label();
     a.bind(stub);
+    let from = a.label();
+    let latin1 = a.label();
+    let loaded = a.label();
+    let cached = a.label();
+    // The call probe leaves the verified intrinsic id in al.
+    a.bytes(&[0x3c, bytecode::INTRINSIC_FROM_CHAR_CODE]);
+    a.jcc(0x84, from);
     a.cmp_byte_r13(-48, 6);
     a.jcc(0x85, miss);
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8]); // r9 = string
+    // Unsigned bounds reject negatives, NaN and conversion overflow.
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = truncated index
     a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());
-    a.jcc(0x84, miss);
-    // ToIntegerOrInfinity truncates. cvttsd2si gives i64::MIN for NaN
-    // and overflow. Unsigned comparison sends those and negatives to JS.
-    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = index
+    a.jcc(0x84, cached);
     a.mem(&[0x41, 0x8b], 0x81, lstr::LEN_OFF as i32);
     a.bytes(&[0x48, 0x39, 0xc1]);
     a.jcc(0x83, miss);
+    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
+    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
+    a.jmp(loaded);
+    a.bind(cached);
+    use crate::interpreter::HotUnits;
+    use std::mem::offset_of;
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11 = interp
+    a.mem(&[0x49, 0x8b], 0x83, interp.hot_units as i32);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.mem(&[0x4c, 0x3b], 0x88, offset_of!(HotUnits, source) as i32);
+    a.jcc(0x85, miss);
+    a.mem(&[0x48, 0x3b], 0x88, offset_of!(HotUnits, len) as i32);
+    a.jcc(0x83, miss);
+    a.mem(&[0x48, 0x8b], 0x80, offset_of!(HotUnits, data) as i32);
+    a.bytes(&[0x0f, 0xb7, 0x0c, 0x48]); // movzx ecx,word [rax+rcx*2]
+    // All three methods agree in this range. Larger units may require
+    // surrogate pairing for codePointAt or allocation for charAt.
+    a.bytes(&[0x81, 0xf9, 0xff, 0, 0, 0]);
+    a.jcc(0x87, miss);
+    a.bind(loaded);
     a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx = callee
     a.mem(&[0x49, 0x83], 0xb9, 0); // LStr strong count
     a.bytes(&[1]);
@@ -585,8 +614,6 @@ pub(super) fn code_unit_stub(
     a.jcc(0x86, miss);
     super::numeric_call::poll(a, interp.depth as i32, interp.gc_tick as i32, miss);
     a.mem(&[0x41, 0x89], 0x83, interp.gc_tick as i32);
-    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
-    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
     a.bytes(&[0x49, 0xff, 0x09]);
     a.mem(&[0x48, 0xff], 0x8a, strong);
     a.add_sp(-32);
@@ -598,10 +625,37 @@ pub(super) fn code_unit_stub(
     );
     a.bytes(&[bytecode::INTRINSIC_CHAR_AT]);
     a.jcc(0x85, numeric);
-    // ASCII_HINT bounds ecx to 0..128. Option<Box<[LStr; 128]>> is a
-    // single pointer, initialized by the layout probe. The receiver slot
-    // already has the string tag. Acquire its new owner before returning.
-    a.mem(&[0x49, 0x8b], 0x83, interp.ascii_units as i32); // rax = [r11+table]
+    a.jmp(latin1);
+
+    // String.fromCharCode with a numeric argument and object receiver.
+    // Reject aliased owners and last references before committing either drop.
+    a.bind(from);
+    a.cmp_byte_r13(-48, 8);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]);
+    a.bytes(&[0x48, 0x81, 0xf9, 0xff, 0, 0, 0]);
+    a.jcc(0x87, miss);
+    a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8, 0x49, 0x8b, 0x55, 0xe8]);
+    a.bytes(&[0x49, 0x39, 0xd1]); // cmp r9,rdx
+    a.jcc(0x84, miss);
+    a.mem(&[0x49, 0x83], 0xb9, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x48, 0x83], 0xba, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    super::numeric_call::poll(a, interp.depth as i32, interp.gc_tick as i32, miss);
+    a.mem(&[0x41, 0x89], 0x83, interp.gc_tick as i32);
+    a.mem(&[0x49, 0xff], 0x89, strong);
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    a.add_sp(-32);
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 6, 0, 0, 0]); // String
+
+    // Both paths have proved ecx is in the pinned table's range.
+    a.bind(latin1);
+    a.mem(&[0x49, 0x8b], 0x83, interp.latin1_units as i32); // rax = [r11+table]
     a.bytes(&[0x48, 0x8b, 0x04, 0xc8]); // rax = [rax+rcx*8]
     a.bytes(&[0x48, 0xff, 0x00]); // inc LStr strong count
     a.bytes(&[0x49, 0x89, 0x45, 0xf8, 0xc3]); // [r13-8] = rax; non-null success

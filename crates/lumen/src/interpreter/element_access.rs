@@ -12,12 +12,14 @@ impl Interp {
     /// indexed exotic object and must not fall through to ordinary properties or prototypes.
     /// `ta_read` rechecks the live view length and backing buffer, so detached and resized views
     /// retain their existing behavior.
-    pub(super) fn fast_typed_array_get(&self, object: &Gc, key: f64) -> Option<Value> {
+    pub(super) fn fast_typed_array_get(&mut self, object: &Gc, key: f64) -> Option<Value> {
         let info = self
             .typed_arrays
             .get(&(Rc::as_ptr(object) as usize))
             .copied()?;
         let index = numeric_index(key).unwrap_or(usize::MAX);
+        #[cfg(target_arch = "x86_64")]
+        self.remember_integer_view(object, &info);
         Some(self.ta_read(&info, index))
     }
 }

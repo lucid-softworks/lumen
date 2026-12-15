@@ -1235,6 +1235,7 @@ fn emit_elem_local_guard(
     slot: u16,
     key_offset: i32,
     slow: usize,
+    non_plain: usize,
 ) -> bool {
     let offsets = [
         layout.obj_from_rc,
@@ -1282,7 +1283,7 @@ fn emit_elem_local_guard(
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, slow);
+    a.jcc(0x84, non_plain);
     let mask = crate::value::MIRROR_OK | crate::value::MIRROR_NO_HOLES;
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&flags.to_le_bytes());
@@ -1304,7 +1305,7 @@ fn emit_elem_local_number(
     slot: u16,
     slow: usize,
 ) -> bool {
-    if !emit_elem_local_guard(a, layout, slot, -16, slow) {
+    if !emit_elem_local_guard(a, layout, slot, -16, slow, slow) {
         return false;
     }
     let mirror_ptr = (layout.dense_mirror + layout.vec_ptr_off) as i32;
@@ -1324,6 +1325,7 @@ fn emit_set_elem_local_number(
     slot: u16,
     keep: bool,
     slow: usize,
+    views: usize,
 ) -> bool {
     let offsets = [
         layout.dense_elems + layout.vec_ptr_off,
@@ -1344,7 +1346,8 @@ fn emit_set_elem_local_number(
     }
     let [elements, elements_len, entries, entries_len, stride, value, flags, mirror] =
         offsets.map(|v| v as i32);
-    if !emit_elem_local_guard(a, layout, slot, -32, slow) {
+    let typed = a.label();
+    if !emit_elem_local_guard(a, layout, slot, -32, slow, typed) {
         return false;
     }
     a.cmp_byte_r13(-16, 4);
@@ -1375,6 +1378,33 @@ fn emit_set_elem_local_number(
     a.bytes(&[0x41, 0x80, 0xa3]);
     a.bytes(&flags.to_le_bytes());
     a.bytes(&[!crate::value::MIRROR_ALL_I32]);
+    let stored = a.label();
+    a.jmp(stored);
+    a.bind(typed);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, slow);
+    elements::integer_address(a, views, slow);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x4d, 0xf8]); // xmm1 = original RHS
+                                                    // Signed and unsigned integer views store the same low bits.
+                                                    // cvttsd2si returns i64::MIN for out-of-range inputs and NaN.
+                                                    // They can have nonzero low bits after JS conversion, so retry.
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc9]); // cvttsd2si rcx,xmm1
+    a.bytes(&[0x49, 0x89, 0xc8, 0x49, 0xf7, 0xd8]); // neg detects i64::MIN
+    a.jcc(0x80, slow);
+    let wide = a.label();
+    let dword = a.label();
+    a.bytes(&[0x41, 0x83, 0xf9, 1]);
+    a.jcc(0x85, wide);
+    a.bytes(&[0x88, 0x0c, 0x02]); // mov [rdx+rax],cl
+    a.jmp(stored);
+    a.bind(wide);
+    a.bytes(&[0x41, 0x83, 0xf9, 2]);
+    a.jcc(0x85, dword);
+    a.bytes(&[0x66, 0x89, 0x0c, 0x42]); // mov [rdx+rax*2],cx
+    a.jmp(stored);
+    a.bind(dword);
+    a.bytes(&[0x89, 0x0c, 0x82]); // mov [rdx+rax*4],ecx
+    a.bind(stored);
     if keep {
         a.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
         a.store_pair_r13(-32);
@@ -2075,6 +2105,18 @@ fn emit_code(
                 cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
+            Op::Typeof if rc_ok && rc_strong == 0 => {
+                if let (
+                    Some(tag),
+                    [Op::Const(_), cmp @ (Op::EqEq | Op::NotEq | Op::StrictEq | Op::StrictNotEq), _, ..],
+                ) = (chunk.site(pc).typeof_tag, &ops[pc + 1..])
+                {
+                    let slow = a.label();
+                    predicates::typeof_stack(&mut a, tag, *cmp, pcs[pc + 3], slow);
+                    a.bind(slow);
+                }
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+            }
             Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq if rc_ok => {
                 let slow = a.label();
                 let done = a.label();
@@ -2356,7 +2398,14 @@ fn emit_code(
                 let slow = a.label();
                 let done = a.label();
                 let keep = matches!(op, Op::SetElemLocal(_));
-                if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
+                if emit_set_elem_local_number(
+                    &mut a,
+                    layout,
+                    *slot,
+                    keep,
+                    slow,
+                    ilayout.integer_views,
+                ) {
                     a.jmp(done);
                     a.bind(slow);
                     a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
@@ -2559,7 +2608,7 @@ fn emit_code(
         a.bytes(&[0xf9, 0xc3]); // stc; ret
     }
     if let Some(stub) = element_stub {
-        elements::emit(&mut a, stub, layout);
+        elements::emit(&mut a, stub, layout, ilayout.integer_views);
     }
     call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {

@@ -452,6 +452,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 return None;
             }
         }
+        let mut bytes = false;
         for (i, stream) in g.streams.iter().enumerate() {
             let Value::Obj(o) = &slots[stream.array as usize] else {
                 return None;
@@ -470,6 +471,31 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
             }
             let start = natural(start + f64::from(stream.index.delta))?;
             let mut obj = o.try_borrow_mut().ok()?;
+            // A single dispatch at the header selects the storage format.
+            // Mixed streams, shared memory and immutable stores stay generic.
+            if i == 0 {
+                bytes = !obj.ic_plain.get();
+            }
+            if bytes {
+                let interp = &mut *ctx.interp;
+                let info = interp.typed_arrays.get(&(Rc::as_ptr(o) as usize))?;
+                if !matches!(info.kind, crate::value::TaKind::U8)
+                    || interp.shared_buffers.contains_key(&info.buffer)
+                    || (stream.write && interp.immutable_buffers.contains(&info.buffer))
+                    || start + count > interp.ta_len(info)?
+                {
+                    return None;
+                }
+                // The frame roots each view and its backing buffer. No call or
+                // resize can intervene until the generated loop exits. Multiple
+                // streams may point into the same Vec, even at different offsets.
+                let buf = interp.array_buffers.get_mut(&info.buffer)?;
+                let data = buf.as_mut_ptr().add(info.offset + start);
+                views
+                    .add(i)
+                    .write([data, std::ptr::null_mut(), std::ptr::null_mut()]);
+                continue;
+            }
             if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
                 return None;
             }
@@ -480,7 +506,8 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         }
         #[cfg(test)]
         TRIPS.set(TRIPS.get() + count);
-        Some(count)
+        // Counts are at most 2^32. Bit 63 is private to the affine entry.
+        Some(count | ((bytes as usize) << 63))
     };
     let Some(count) = run() else { return 0 };
     // These slots are overwritten before their first read. Only touch
@@ -612,20 +639,72 @@ pub(super) fn emit(
         unreachable!()
     };
     let miss = a.label();
-    let repeat = a.label();
-    if !countdown::emit(a, guard, layout, size, shadow, miss) {
+    let finished = a.label();
+    let checked = !countdown::emit(a, guard, layout, size, shadow, miss);
+    if checked {
         setup(a, &pin, size, miss);
     }
+    let byte_loop = a.label();
+    if checked {
+        a.bytes(&[0x49, 0x0f, 0xba, 0xf0, 63]); // btr r8,63
+    }
+    // Initialize r9 without disturbing the format bit in carry.
     if guard.reverse {
-        a.bytes(&[0x4d, 0x89, 0xc1])
+        a.bytes(&[0x4d, 0x89, 0xc1]); // r9=count
     } else {
-        a.bytes(&[0x45, 0x31, 0xc9]);
-    } // r9=iteration
-
-    let finished = a.label();
+        a.bytes(&[0x41, 0xb9, 0, 0, 0, 0]); // mov r9d,0
+    }
+    if checked {
+        a.jcc(0x82, byte_loop);
+    }
     if !guard.reverse {
         integer::emit(a, guard, &code, peak, shadow, layout, finished);
     }
+    kernel(a, guard, &code, peak, shadow, layout, false);
+    if checked {
+        a.jmp(finished);
+    }
+    a.bind(byte_loop);
+    if checked {
+        kernel(a, guard, &code, peak, shadow, layout, true);
+    }
+    a.bind(finished);
+    // Both the starting indices and count are bounded by uint32 range,
+    // so adding the trip count is exact even when the final index exceeds it.
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,r8
+    for &s in &guard.increments {
+        load(a, 0, s);
+        a.bytes(&[0xf2, 0x0f, 0x58, 0xc1]);
+        store(a, 0, s);
+    }
+    if matches!(guard.bound, Bound::Countdown) {
+        // The last failed --n >= 0 also decrements the counter.
+        super::numeric_loop::constant(a, 0, (-1.0f64).to_bits());
+        store(a, 0, guard.counter);
+    }
+    pins.push(pin);
+    a.bytes(&[0x48, 0x81, 0xc4]);
+    a.bytes(&size.to_le_bytes());
+    a.jmp(pcs[jump + 1]);
+    a.bind(miss);
+    a.bytes(&[0x48, 0x81, 0xc4]);
+    a.bytes(&size.to_le_bytes());
+    true
+}
+
+// r8 holds the trip count, r9 the current offset. Both variants
+// perform individual loads and stores in bytecode order, including
+// when several streams alias. No fallible operations after entry.
+fn kernel(
+    a: &mut Asm,
+    guard: &Affine,
+    code: &[Inst],
+    peak: u8,
+    shadow: usize,
+    layout: &JitLayout,
+    bytes: bool,
+) {
+    let repeat = a.label();
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
     let regs = if cfg!(windows) { 6 } else { 8 };
     let homes = &guard.scalars[..guard.scalars.len().min((regs - peak) as usize)];
@@ -644,7 +723,7 @@ pub(super) fn emit(
     if guard.reverse {
         a.bytes(&[0x49, 0xff, 0xc9]);
     }
-    for inst in &code {
+    for inst in code {
         match *inst {
             Inst::Constant(dst, bits) => super::numeric_loop::constant(a, dst, bits),
             Inst::Load(dst, s) => {
@@ -672,6 +751,20 @@ pub(super) fn emit(
                 a.bitop_result(&op, dst);
             }
             Inst::Binary(dst, op) => a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | (dst + 1)]),
+            Inst::Read(dst, i) if bytes => {
+                a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
+                a.bytes(&view(shadow, i, 0));
+                a.bytes(&[0x42, 0x0f, 0xb6, 0x04, 0x08]); // movzx eax,byte [rax+r9]
+                a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | dst << 3]); // cvtsi2sd xmm,eax
+            }
+            Inst::Write(src, i) if bytes => {
+                // ToUint8 is the low byte of ToInt32. Keep the original
+                // double live for the value of the assignment expression.
+                truncate(a, src, false);
+                a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+                a.bytes(&view(shadow, i, 0));
+                a.bytes(&[0x42, 0x88, 0x04, 0x0a]); // mov [rdx+r9],al
+            }
             Inst::Read(dst, i) => {
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
                 a.bytes(&view(shadow, i, 0));
@@ -698,28 +791,6 @@ pub(super) fn emit(
             store(a, home(s).unwrap(), s);
         }
     }
-    a.bind(finished);
-    // Both the starting indices and count are bounded by uint32 range,
-    // so adding the trip count is exact even when the final index exceeds it.
-    a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,r8
-    for &s in &guard.increments {
-        load(a, 0, s);
-        a.bytes(&[0xf2, 0x0f, 0x58, 0xc1]);
-        store(a, 0, s);
-    }
-    if matches!(guard.bound, Bound::Countdown) {
-        // The last failed --n >= 0 also decrements the counter.
-        super::numeric_loop::constant(a, 0, (-1.0f64).to_bits());
-        store(a, 0, guard.counter);
-    }
-    pins.push(pin);
-    a.bytes(&[0x48, 0x81, 0xc4]);
-    a.bytes(&size.to_le_bytes());
-    a.jmp(pcs[jump + 1]);
-    a.bind(miss);
-    a.bytes(&[0x48, 0x81, 0xc4]);
-    a.bytes(&size.to_le_bytes());
-    true
 }
 
 #[cfg(test)]
@@ -828,4 +899,35 @@ fn affine_reverse_and_dynamic_offsets() {
             false,
         )
         .unwrap();
+}
+
+#[test]
+fn byte_views_enter_with_current_bounds_and_leave_before_any_invalid_store() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+        function move(dst,src,n) {
+            for (let i=0; i<n; ++i) dst[i] = src[i] + 1;
+            return dst[n-1];
+        }
+        var buf=new ArrayBuffer(128,{maxByteLength:256});
+        var src=new Uint8Array(buf,0,64), dst=new Uint8Array(buf,1);
+    "#,
+            false,
+        )
+        .unwrap();
+    TRIPS.set(0);
+    let result = engine.eval("move(dst,src,64)", false).unwrap();
+    assert!(matches!(result,Completion::Value(v) if v=="64"));
+    assert_eq!(TRIPS.get(), 64);
+    TRIPS.set(0);
+    let result = engine
+        .eval("buf.resize(4);move(dst,src,64);dst.join()", false)
+        .unwrap();
+    assert!(matches!(result,Completion::Value(v) if v=="0,0,0"));
+    assert_eq!(TRIPS.get(), 0);
 }

@@ -1281,6 +1281,9 @@ fn reflect_ordinary_set(
         // non-index is an inert success.
         if let Some(info) = map_ptr(&current).and_then(|p| i.typed_arrays.get(&p).copied()) {
             if i.canonical_numeric_index(key).is_some() {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    return Ok(false);
+                }
                 let same = matches!((&current, receiver), (Value::Obj(a), Value::Obj(b)) if Rc::ptr_eq(a, b));
                 if same {
                     if info.kind.is_bigint() {
@@ -8753,6 +8756,32 @@ pub(crate) fn nf_string_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Re
     maybe_box(i, s)
 }
 
+pub(crate) fn nf_from_char_code(
+    i: &mut Interp,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    // The common single-unit case also shares charAt's ASCII storage.
+    let unit = |n: f64| {
+        if (0.0..65536.0).contains(&n) {
+            n as u16
+        } else {
+            to_uint32(n) as u16
+        }
+    };
+    if let [arg] = args {
+        let n = ab(i.to_number(arg))?;
+        return Ok(Value::Str(crate::jstr::unit_lstr(unit(n))));
+    }
+    let mut units = Vec::with_capacity(args.len());
+    for a in args {
+        units.push(unit(ab(i.to_number(a))?));
+    }
+    // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
+    // (see `jstr`), so the resulting string round-trips its exact unit sequence.
+    Ok(Value::from_string(crate::jstr::from_units(&units)))
+}
+
 fn install_string(it: &mut Interp) {
     let sp = it.string_proto.clone();
     // String.prototype[@@iterator]: a lazy String Iterator over the receiver, by code point.
@@ -9257,27 +9286,7 @@ fn install_string(it: &mut Interp) {
     sp.borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "fromCharCode", 1, |i, _this, args| {
-        // The common single-unit case also shares charAt's ASCII storage.
-        let unit = |n: f64| {
-            if (0.0..65536.0).contains(&n) {
-                n as u16
-            } else {
-                to_uint32(n) as u16
-            }
-        };
-        if let [arg] = args {
-            let n = ab(i.to_number(arg))?;
-            return Ok(Value::Str(crate::jstr::unit_lstr(unit(n))));
-        }
-        let mut units = Vec::with_capacity(args.len());
-        for a in args {
-            units.push(unit(ab(i.to_number(a))?));
-        }
-        // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
-        // (see `jstr`), so the resulting string round-trips its exact unit sequence.
-        Ok(Value::from_string(crate::jstr::from_units(&units)))
-    });
+    it.def_method(&ctor, "fromCharCode", 1, nf_from_char_code);
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
@@ -9326,7 +9335,7 @@ fn install_string(it: &mut Interp) {
 /// Named entry so the bytecode call cache can recognize and specialize ASCII string slicing.
 pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
-    if let crate::interpreter::StrUnits::Ascii = i.units_of(&s) {
+    let crate::interpreter::StrUnits::Units(chars) = i.units_of(&s) else {
         let len = s.len() as i64;
         let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
         let end = match arg(args, 1) {
@@ -9338,8 +9347,7 @@ pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Re
         } else {
             Value::str("")
         });
-    }
-    let chars = i.units_full(&s);
+    };
     let len = chars.len() as i64;
     let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
     let end = match arg(args, 1) {

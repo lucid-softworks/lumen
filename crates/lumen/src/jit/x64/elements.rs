@@ -46,11 +46,12 @@ pub(super) fn read(
     a.add_sp(width);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
+pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, views: usize) {
     a.bind(stub);
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
     let miss = a.label();
+    let typed = a.label();
     let classic = a.label();
     let inline = a.label();
     let packed = a.label();
@@ -68,7 +69,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, miss);
+    a.jcc(0x84, typed);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&exotic.to_le_bytes());
     let ordinary = a.label();
@@ -133,6 +134,85 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
         miss,
     );
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(typed);
+    integer_address(a, views, miss);
+    // r9d is the width, rcx includes the selected entry offset.
+    let wide = a.label();
+    let dword = a.label();
+    let number = a.label();
+    a.bytes(&[0x41, 0x83, 0xf9, 1]);
+    a.jcc(0x85, wide);
+    a.bytes(&[0x0f, 0xb6, 0x04, 0x02]); // movzx eax,byte [rdx+rax]
+    signed_load(a, views, number, &[0x48, 0x0f, 0xbe, 0xc0]); // movsx rax,al
+    a.bind(wide);
+    a.bytes(&[0x41, 0x83, 0xf9, 2]);
+    a.jcc(0x85, dword);
+    a.bytes(&[0x0f, 0xb7, 0x04, 0x42]); // movzx eax,word [rdx+rax*2]
+    signed_load(a, views, number, &[0x48, 0x0f, 0xbf, 0xc0]); // movsx rax,ax
+    a.bind(dword);
+    a.bytes(&[0x8b, 0x04, 0x82]); // mov eax,[rdx+rax*4]
+    signed_load(a, views, number, &[0x48, 0x63, 0xc0]); // movsxd rax,eax
+    a.bind(number);
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,rax
+    a.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
+    a.store_pair_r13(0);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
+    a.add_sp(16);
+    a.bytes(&[0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+/// r11 is the Object address and rax an exact unsigned element index.
+/// The view belongs to this interpreter. No call intervenes before access.
+pub(super) fn integer_address(a: &mut Asm, views: usize, miss: usize) {
+    use crate::interpreter::buffers::IntegerView;
+    use std::mem::{offset_of, size_of};
+    let view = views;
+    let hit = a.label();
+    a.bytes(&[0x49, 0x8b, 0x4c, 0x24, 0x48]); // rcx = interp
+    a.mem(
+        &[0x4c, 0x3b],
+        0x99,
+        (view + offset_of!(IntegerView, object)) as i32,
+    );
+    a.jcc(0x84, hit);
+    const _: () = assert!(size_of::<IntegerView>() < 128);
+    a.bytes(&[0x48, 0x83, 0xc1, size_of::<IntegerView>() as u8]);
+    a.mem(
+        &[0x4c, 0x3b],
+        0x99,
+        (view + offset_of!(IntegerView, object)) as i32,
+    );
+    a.jcc(0x85, miss);
+    a.bind(hit);
+    a.mem(
+        &[0x48, 0x3b],
+        0x81,
+        (view + offset_of!(IntegerView, len)) as i32,
+    );
+    a.jcc(0x83, miss);
+    a.mem(
+        &[0x44, 0x0f, 0xb6],
+        0x89,
+        (view + offset_of!(IntegerView, width)) as i32,
+    );
+    a.mem(
+        &[0x48, 0x8b],
+        0x91,
+        (view + offset_of!(IntegerView, data)) as i32,
+    );
+}
+
+fn signed_load(a: &mut Asm, views: usize, number: usize, extend: &[u8]) {
+    use crate::interpreter::buffers::IntegerView;
+    a.mem(
+        &[0x80],
+        0xb9,
+        (views + std::mem::offset_of!(IntegerView, signed)) as i32,
+    );
+    a.bytes(&[0]);
+    a.jcc(0x84, number);
+    a.bytes(extend);
+    a.jmp(number);
 }
