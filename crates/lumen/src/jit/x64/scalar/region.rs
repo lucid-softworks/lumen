@@ -9,6 +9,7 @@ use crate::{interpreter::InterpLayout, value::JitLayout};
 pub(in super::super) struct Region {
     pub(super) views: Views,
     pub(super) callee: Option<u32>,
+    pub(super) inline: Option<super::leaf::Leaf>,
     head: usize,
     labels: Vec<Option<usize>>,
 }
@@ -65,7 +66,7 @@ pub(in super::super) fn emit(
                 {
                     let cache = source.site(pc + 2).cache;
                     if cache != 0 {
-                        callee = Some((name, source.site(pc).cache, cache));
+                        callee = Some((name, source.site(pc).cache, cache, pc + 2));
                     }
                 }
             }
@@ -79,6 +80,7 @@ pub(in super::super) fn emit(
     let mut region = Region {
         views: Views::default(),
         callee: None,
+        inline: None,
         head,
         labels: leaders[head..=jump]
             .iter()
@@ -90,10 +92,14 @@ pub(in super::super) fn emit(
             .views
             .guard(a, layout, name, binding, kind, borrow, pcs[head]);
     }
-    if let Some((name, binding, cache)) = callee {
+    if let Some((name, binding, cache, site)) = callee {
         owner(a, binding, borrow, pcs[head]);
         calls::resolve(a, layout, cache, pcs[head]);
         a.bytes(&[0x48, 0x89, 0xc6]); // rsi = JitCode, preserved by the register convention
+        if let Some(leaf) = source.leaf(site) {
+            leaf.guard(a, pcs[head]);
+            region.inline = Some(leaf);
+        }
         region.callee = Some(name);
     }
 
@@ -117,7 +123,7 @@ pub(in super::super) fn emit(
                 if pc < jump
                     && !leaders[pc + 1]
                     && matches!(ops[pc + 1], Op::JumpIfFalse(_))
-                    && source.constant(k) == Some((259, 0)) =>
+                    && source.constant(k) == Some((3 | (1 << 8), 0)) =>
             {
                 // A true literal's only consumer is this conditional.
                 pc += 1;

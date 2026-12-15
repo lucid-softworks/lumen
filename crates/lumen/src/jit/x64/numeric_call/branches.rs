@@ -4,7 +4,7 @@
 use super::{Asm, Op};
 use crate::bytecode::Chunk;
 
-pub(super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<u8>>> {
+pub(in super::super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<u8>>> {
     let ops = chunk.jit_ops();
     if ops.len() > 64 || !ops.iter().any(|op| matches!(op, Op::JumpIfFalse(_))) {
         return None;

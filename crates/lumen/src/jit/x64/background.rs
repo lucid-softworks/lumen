@@ -2,6 +2,7 @@
 //! probe addresses are opaque immediates, never dereferenced off the JS thread.
 //! The receiving Chunk owns the caches and pins the probes until installation.
 //! Dropping a Chunk cancels publication, even if its job is already in flight.
+use super::scalar::leaf::Leaf;
 use super::{emit_code, install, Chunk, Image, JitCode, Op, PropProbes};
 use crate::{bytecode::IcState, interpreter::InterpLayout, value::JitLayout};
 use std::{
@@ -130,6 +131,7 @@ pub(super) struct Snapshot {
     ops: Vec<Op>,
     sites: Vec<Site>,
     constants: Vec<Option<(u64, u64)>>,
+    leaves: Vec<(usize, Leaf)>,
     closure_reads: Vec<(usize, super::closure_read::Read)>,
 }
 
@@ -144,6 +146,16 @@ impl Source<'_> {
         match self {
             Self::Live(c) => Site::read(c, pc),
             Self::Owned(s) => s.sites[pc],
+        }
+    }
+    pub(super) fn leaf(&self, pc: usize) -> Option<Leaf> {
+        match self {
+            Self::Live(c) => Leaf::capture(c, pc),
+            Self::Owned(s) => s
+                .leaves
+                .iter()
+                .find(|(at, _)| *at == pc)
+                .map(|(_, leaf)| leaf.clone()),
         }
     }
     pub(super) fn closure_read(&self, pc: usize) -> Option<super::closure_read::Read> {
@@ -248,7 +260,16 @@ pub(crate) fn poll_or_start(
             constants[k as usize] = live.constant(k);
         }
     }
+    let leaves = if chunk.has_view_feedback() {
+        (0..ops.len())
+            .filter_map(|pc| live.leaf(pc).map(|leaf| (pc, leaf)))
+            .take(16)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let source = Snapshot {
+        leaves,
         ops: ops.to_vec(),
         sites: (0..ops.len()).map(|pc| live.site(pc)).collect(),
         constants,

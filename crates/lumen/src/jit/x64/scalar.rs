@@ -4,6 +4,8 @@
 use super::{Asm, Op, Source};
 #[path = "scalar/calls.rs"]
 mod calls;
+#[path = "scalar/leaf.rs"]
+pub(super) mod leaf;
 #[path = "scalar/region.rs"]
 pub(super) mod region;
 #[path = "scalar/views.rs"]
@@ -274,7 +276,11 @@ pub(super) fn emit(
                         owner(a, site.cache, borrow, miss);
                     }
 
-                    calls::invoke(a, layout, source.site(pos).cache, depth - 1, cached, miss);
+                    if let Some(leaf) = region.filter(|_| cached).and_then(|r| r.inline.as_ref()) {
+                        leaf.emit(a, depth - 1, miss);
+                    } else {
+                        calls::invoke(a, layout, source.site(pos).cache, depth - 1, cached, miss);
+                    }
                     view = None;
                 }
                 Op::GetElem => {
