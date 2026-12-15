@@ -985,3 +985,30 @@ fn integer_view_width_and_sign_follow_the_live_receiver() {
     "#,
     );
 }
+
+#[test]
+fn stack_receiver_store_rechecks_coercion_and_clamping() {
+    compare(
+        r#"
+        function put(box,i,x){return box.view[i]=x}
+        function drop(box,i,x){box.view[i]=x}
+        let a=new Uint8ClampedArray(4), b=new Int16Array(4), current=a;
+        let gets=0, conversions=0, box={get view(){gets++; return current}};
+        let out=[];
+        for(let n=0;n<16;n++){
+            current=n%3 ? a : b;
+            for(let x of [-0,NaN,Infinity,-Infinity,0.5,1.5,2.5,254.5,255.5,-1.5,2**63+4096]){
+                let v=put(box,0,x);
+                drop(box,1,x);
+                out.push(Object.is(v,x),current[0],current[1]);
+            }
+        }
+        current=a;
+        let v={valueOf(){conversions++;current=b;return 8.5}};
+        out.push(put(box,2,v)===v,a[2],b[2]);
+        try{drop(box,3,{valueOf(){throw Error("coerce")}})}catch(e){out.push(e.message)}
+        out.push(gets,conversions);
+        out.join(",")
+    "#,
+    );
+}

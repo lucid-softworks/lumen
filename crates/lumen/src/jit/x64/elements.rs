@@ -216,3 +216,108 @@ fn signed_load(a: &mut Asm, views: usize, number: usize, extend: &[u8]) {
     a.bytes(extend);
     a.jmp(number);
 }
+
+/// Stack receiver form of the local integer store. The receiver owner
+/// remains on the operand stack until all guards have succeeded.
+pub(super) fn stack_store(
+    a: &mut Asm,
+    stub: &mut Option<usize>,
+    layout: &JitLayout,
+    keep: bool,
+    slow: usize,
+) {
+    a.cmp_byte_r13(-48, 8);
+    a.jcc(0x85, slow);
+    a.cmp_byte_r13(-32, 4);
+    a.jcc(0x85, slow);
+    a.bytes(&[0x4d, 0x8b, 0x55, 0xd8]); // r10=receiver
+    a.mem(&[0x49, 0x83], 0xba, layout.rc_strong_off as i32);
+    a.bytes(&[1]);
+    a.jcc(0x86, slow);
+    a.mem(&[0x4d, 0x8d], 0x9a, layout.obj_from_rc as i32);
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x45, 0xe8]); // rax=integer key
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]);
+    a.bytes(&[0x66, 0x41, 0x0f, 0x2e, 0x45, 0xe8]);
+    a.jcc(0x8a, slow);
+    a.jcc(0x85, slow);
+    // Unsigned comparison with the live length rejects negatives and
+    // conversion overflow. The stub preserves r10 and the original RHS.
+    call_store(a, stub, slow);
+    a.mem(&[0x49, 0xff], 0x8a, layout.rc_strong_off as i32);
+    if keep {
+        a.load_pair_r13(-16);
+        a.store_pair_r13(-48);
+        a.add_sp(-32);
+    } else {
+        a.add_sp(-48);
+    }
+}
+
+pub(super) fn call_store(a: &mut Asm, stub: &mut Option<usize>, slow: usize) {
+    let entry = *stub.get_or_insert_with(|| a.label());
+    a.bytes(&[0xe8]);
+    a.rel32(entry);
+    a.jcc(0x82, slow);
+}
+
+/// rax=index, r11=object. Return carry set without effects on failure.
+/// A successful store returns the unconverted assignment result in xmm1.
+pub(super) fn emit_store(a: &mut Asm, stub: usize, views: usize) {
+    use crate::interpreter::buffers::IntegerView;
+    let slow = a.label();
+    let stored = a.label();
+    let byte = a.label();
+    let normal = a.label();
+    a.bind(stub);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, slow);
+    integer_address(a, views, slow);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x4d, 0xf8]); // xmm1 = original RHS
+    a.mem(
+        &[0x80],
+        0xb9,
+        (views + std::mem::offset_of!(IntegerView, clamped)) as i32,
+    );
+    a.bytes(&[0]);
+    if std::is_x86_feature_detected!("sse4.1") {
+        a.jcc(0x84, normal);
+        // ToUint8Clamp selects zero on unordered comparison. Round ties
+        // to even explicitly, independently of the host rounding mode.
+        a.bytes(&[0x66, 0x0f, 0x28, 0xc1]); // movapd xmm0,xmm1
+        a.bytes(&[0x66, 0x0f, 0x57, 0xd2]); // xorpd xmm2,xmm2
+        a.bytes(&[0xf2, 0x0f, 0x5f, 0xc2]); // maxsd xmm0,xmm2
+        a.bytes(&[0xb9, 255, 0, 0, 0]);
+        a.bytes(&[0xf2, 0x0f, 0x2a, 0xd1]); // cvtsi2sd xmm2,ecx
+        a.bytes(&[0xf2, 0x0f, 0x5d, 0xc2]); // minsd xmm0,xmm2
+        a.bytes(&[0x66, 0x0f, 0x3a, 0x0b, 0xc0, 8]); // roundsd xmm0,xmm0,nearest
+        a.bytes(&[0xf2, 0x0f, 0x2c, 0xc8]);
+        a.jmp(byte);
+    } else {
+        a.jcc(0x85, slow);
+    }
+    a.bind(normal);
+    // Signed and unsigned integer views store the same low bits.
+    // cvttsd2si returns i64::MIN for out-of-range inputs and NaN.
+    // They can have nonzero low bits after JS conversion, so retry.
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc9]); // cvttsd2si rcx,xmm1
+    a.bytes(&[0x49, 0x89, 0xc8, 0x49, 0xf7, 0xd8]); // neg detects i64::MIN
+    a.jcc(0x80, slow);
+    let wide = a.label();
+    let dword = a.label();
+    a.bytes(&[0x41, 0x83, 0xf9, 1]);
+    a.jcc(0x85, wide);
+    a.bind(byte);
+    a.bytes(&[0x88, 0x0c, 0x02]);
+    a.jmp(stored);
+    a.bind(wide);
+    a.bytes(&[0x41, 0x83, 0xf9, 2]);
+    a.jcc(0x85, dword);
+    a.bytes(&[0x66, 0x89, 0x0c, 0x42]);
+    a.jmp(stored);
+    a.bind(dword);
+    a.bytes(&[0x89, 0x0c, 0x82]);
+    a.bind(stored);
+    a.bytes(&[0xf8, 0xc3]);
+    a.bind(slow);
+    a.bytes(&[0xf9, 0xc3]);
+}

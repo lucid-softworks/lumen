@@ -12,6 +12,7 @@ pub(crate) struct IntegerView {
     buffer: usize,
     pub width: u8,
     pub signed: bool,
+    pub clamped: bool,
 }
 
 #[derive(Default)]
@@ -75,7 +76,7 @@ impl super::Interp {
     ) {
         use crate::value::TaKind::*;
         let signed = match info.kind {
-            U8 | U16 | U32 => false,
+            U8 | U16 | U32 | U8Clamped => false,
             I8 | I16 | I32 => true,
             _ => return,
         };
@@ -101,6 +102,7 @@ impl super::Interp {
             buffer: info.buffer,
             width: info.kind.elsize() as u8,
             signed,
+            clamped: matches!(info.kind, U8Clamped),
         };
     }
 }

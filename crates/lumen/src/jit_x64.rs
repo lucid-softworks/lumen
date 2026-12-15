@@ -1325,7 +1325,7 @@ fn emit_set_elem_local_number(
     slot: u16,
     keep: bool,
     slow: usize,
-    views: usize,
+    stub: &mut Option<usize>,
 ) -> bool {
     let offsets = [
         layout.dense_elems + layout.vec_ptr_off,
@@ -1381,29 +1381,7 @@ fn emit_set_elem_local_number(
     let stored = a.label();
     a.jmp(stored);
     a.bind(typed);
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, slow);
-    elements::integer_address(a, views, slow);
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x4d, 0xf8]); // xmm1 = original RHS
-                                                    // Signed and unsigned integer views store the same low bits.
-                                                    // cvttsd2si returns i64::MIN for out-of-range inputs and NaN.
-                                                    // They can have nonzero low bits after JS conversion, so retry.
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc9]); // cvttsd2si rcx,xmm1
-    a.bytes(&[0x49, 0x89, 0xc8, 0x49, 0xf7, 0xd8]); // neg detects i64::MIN
-    a.jcc(0x80, slow);
-    let wide = a.label();
-    let dword = a.label();
-    a.bytes(&[0x41, 0x83, 0xf9, 1]);
-    a.jcc(0x85, wide);
-    a.bytes(&[0x88, 0x0c, 0x02]); // mov [rdx+rax],cl
-    a.jmp(stored);
-    a.bind(wide);
-    a.bytes(&[0x41, 0x83, 0xf9, 2]);
-    a.jcc(0x85, dword);
-    a.bytes(&[0x66, 0x89, 0x0c, 0x42]); // mov [rdx+rax*2],cx
-    a.jmp(stored);
-    a.bind(dword);
-    a.bytes(&[0x89, 0x0c, 0x82]); // mov [rdx+rax*4],ecx
+    elements::call_store(a, stub, slow);
     a.bind(stored);
     if keep {
         a.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
@@ -1641,6 +1619,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut integer_store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
@@ -2393,6 +2372,21 @@ fn emit_code(
                 a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
+            Op::SetElem | Op::SetElemDrop if rc_ok => {
+                let slow = a.label();
+                let done = a.label();
+                elements::stack_store(
+                    &mut a,
+                    &mut integer_store_stub,
+                    layout,
+                    matches!(op, Op::SetElem),
+                    slow,
+                );
+                a.jmp(done);
+                a.bind(slow);
+                a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
+                a.bind(done);
+            }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
             Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
                 let slow = a.label();
@@ -2404,7 +2398,7 @@ fn emit_code(
                     *slot,
                     keep,
                     slow,
-                    ilayout.integer_views,
+                    &mut integer_store_stub,
                 ) {
                     a.jmp(done);
                     a.bind(slow);
@@ -2606,6 +2600,9 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if let Some(stub) = integer_store_stub {
+        elements::emit_store(&mut a, stub, ilayout.integer_views);
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout, ilayout.integer_views);
