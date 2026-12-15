@@ -719,64 +719,6 @@ pub(super) fn code_unit_stub(
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }
 
-/// A zero-argument builtin may borrow both receiver and callee directly.
-/// Nothing can run JS between probing the name and committing the call.
-/// Only the live function identity authorizes advancing the PRNG.
-#[cfg(target_os = "linux")]
-pub(super) fn borrowed_random(
-    a: &mut Asm,
-    source: &super::Source<'_>,
-    layout: &JitLayout,
-    interp: &crate::interpreter::InterpLayout,
-    pc: usize,
-    probe: usize,
-    done: usize,
-) -> Option<()> {
-    let method = source.site(pc + 1);
-    let call = source.site(pc + 2).cache;
-    if !interp.valid || !method.random || call == 0 {
-        return None;
-    }
-    let offsets = prop_probe_offsets(layout)?;
-    let depth = i32::try_from(interp.depth).ok()?;
-    let tick = i32::try_from(interp.gc_tick).ok()?;
-    let data = i32::try_from(layout.gc_data_off).ok()?;
-    let miss = a.label();
-    a.bytes(&[0x49, 0xb8]); // r8 = name cache
-    a.bytes(&source.site(pc).cache.to_le_bytes());
-    a.bytes(&[0x48, 0xb8]);
-    a.bytes(&probe.to_le_bytes());
-    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
-    a.jcc(0x84, miss);
-    a.bytes(&[0x49, 0x89, 0xc3]); // r11 = borrowed receiver
-    super::numeric_call::own_entry_tag::<1>(
-        a,
-        layout,
-        offsets,
-        method.cache,
-        layout.exotic_none_tag,
-        miss,
-    );
-    super::string_call::guard_builtin(
-        a,
-        offsets[9],
-        data,
-        call,
-        bytecode::INTRINSIC_MATH_RANDOM,
-        miss,
-    );
-    super::numeric_call::poll(a, depth, tick, miss);
-    a.mem(&[0x41, 0x89], 0x83, tick);
-    a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
-    a.bytes(&[0xff, 0xd0]);
-    a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
-    a.add_sp(16);
-    a.jmp(done);
-    a.bind(miss);
-    Some(())
-}
-
 /// An owned accumulator can absorb one ASCII byte without calling Rust.
 /// Only non-final RHS decrements are allowed. The counts prove the two
 /// buffers cannot alias. One byte of valid UTF-8 preserves the ASCII hint

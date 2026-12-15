@@ -23,6 +23,9 @@ mod direct;
 mod elements;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/math_expr.rs"]
+mod math_expr;
 #[path = "jit/x64/field_math.rs"]
 mod field_math;
 #[path = "jit/x64/getter.rs"]
@@ -1866,25 +1869,8 @@ fn emit_code(
                 let for_call = matches!(op, Op::LoadNameForCall(..));
                 if let Some(entries) = prop_probes {
                     #[cfg(target_os = "linux")]
-                    if matches!(
-                        &ops[pc..],
-                        [
-                            Op::LoadName(..),
-                            Op::GetMethod(..),
-                            Op::CallWithThis(0, _),
-                            _,
-                            ..
-                        ]
-                    ) {
-                        fast_paths::borrowed_random(
-                            &mut a,
-                            chunk,
-                            layout,
-                            ilayout,
-                            pc,
-                            entries[6],
-                            pcs[pc + 3],
-                        );
+                    if !for_call && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
+                        math_expr::emit(&mut a, chunk, layout, ilayout, pc, entries[6], &pcs);
                     }
                     if rc_ok && !for_call {
                         names::read_field(&mut a, chunk, layout, &pcs, pc, entries[6]);
