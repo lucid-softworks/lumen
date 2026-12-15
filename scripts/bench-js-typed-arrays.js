@@ -125,3 +125,22 @@ function transport(n, steps) {
   return checksum(new Uint8Array(density.buffer));
 }
 measure("transport", transport, [1031, 4133], 256);
+
+// Convert signed samples to offset binary and apply a position mask.
+var samplesIn, samplesOut;
+function encodeSamples(bytes) {
+  for (var i = 0; i < bytes / 2; ++i) samplesOut[i] = (samplesIn[i] + 32768) ^ i;
+}
+function audioFrames(n, count) {
+  samplesIn = new Int16Array(n);
+  samplesOut = new Uint16Array(n);
+  for (var i = 0; i < n; ++i) samplesIn[i] = (i * 881) ^ (i >> 4);
+  var hash = 0;
+  for (var j = 0; j < count; ++j) {
+    samplesIn[j % n] ^= j;
+    encodeSamples(n * 2);
+    hash = (hash + samplesOut[j % n]) | 0;
+  }
+  return hash ^ checksum(new Uint8Array(samplesOut.buffer));
+}
+measure("audio", audioFrames, [8191, 32768], 256);

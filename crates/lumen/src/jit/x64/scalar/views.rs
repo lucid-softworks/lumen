@@ -7,6 +7,8 @@ use crate::value::{JitLayout, TaKind};
 
 pub(super) enum Key {
     Number,
+    // The key is an exact integer of at most 53 magnitude bits.
+    Integral,
     // The preceding bitwise operation left its result sign- or zero-extended.
     Accumulator,
     Saved,
@@ -75,7 +77,7 @@ impl Views {
             self.guard(a, layout, name, binding, kind, borrow, miss);
         }
         match key {
-            Key::Number => a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | index]),
+            Key::Number | Key::Integral => a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | index]),
             Key::Accumulator => {}
             Key::Saved => a.bytes(&[0x48, 0x89, 0xf8]), // rax=rdi
         }

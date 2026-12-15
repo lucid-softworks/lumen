@@ -307,6 +307,7 @@ pub(super) fn emit(
                 Op::GetElem => {
                     let (name, site) = names.pop().unwrap();
                     let binding = site.cache;
+                    let integral = stack[depth as usize - 1] != 0;
                     stack[depth as usize - 1] = 0;
                     let in_rax = std::mem::take(&mut accumulator);
                     if site.view.is_some_and(|kind| {
@@ -322,6 +323,8 @@ pub(super) fn emit(
                             false,
                             if in_rax {
                                 views::Key::Accumulator
+                            } else if integral {
+                                views::Key::Integral
                             } else {
                                 views::Key::Number
                             },
@@ -383,7 +386,33 @@ pub(super) fn emit(
                         bits ^= 1u64 << 63;
                         pos += 1;
                     }
-                    if depth != 0 && bitwise(ops[pos + 1]) {
+                    // An exact integer base plus a small displacement can be
+                    // formed directly in rax. No signed 64-bit wrap or double
+                    // rounding is possible under these bounds. A first probe
+                    // would overwrite rax, so only use a live descriptor.
+                    let offset = f64::from_bits(bits);
+                    if depth != 0
+                        && (1..=52).contains(&stack[depth as usize - 1])
+                        && matches!(ops[pos + 1], Op::Add | Op::Sub)
+                        && matches!(ops.get(pos + 2), Some(Op::GetElem))
+                        && offset == offset as i32 as f64
+                        && names.last().is_some_and(|(name, site)| {
+                            site.view.is_some_and(|k| known.ready(*name, k, false))
+                        })
+                    {
+                        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | (depth - 1)]);
+                        a.bytes(&[
+                            0x48,
+                            if matches!(ops[pos + 1], Op::Add) {
+                                0x05
+                            } else {
+                                0x2d
+                            },
+                        ]);
+                        a.bytes(&(offset as i32).to_le_bytes());
+                        accumulator = true;
+                        pos += 1;
+                    } else if depth != 0 && bitwise(ops[pos + 1]) {
                         // The rhs is already a Number. Convert once at compile
                         // time and retain the normal large-value exit for lhs.
                         let dst = depth - 1;
@@ -510,6 +539,8 @@ pub(super) fn emit(
                         true,
                         if saved {
                             views::Key::Saved
+                        } else if stack[0] != 0 {
+                            views::Key::Integral
                         } else {
                             views::Key::Number
                         },

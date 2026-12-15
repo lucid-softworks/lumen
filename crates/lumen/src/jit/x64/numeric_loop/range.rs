@@ -128,20 +128,40 @@ pub(super) fn emit(
     if width != 1 {
         return;
     }
-    let mut kinds = Vec::new();
-    for receiver in &plan.views.receivers {
-        let Receiver::Name(pc) = *receiver else {
-            return;
-        };
-        let Some(kind @ (I8 | U8 | U8Clamped | I16 | U16 | I32 | U32)) = source.site(pc).view
-        else {
-            return;
-        };
-        kinds.push(kind);
-    }
-    let Some(code) = lower(source, plan, test + 2, jump - 1, index, &kinds) else {
-        return;
+    // A long-running loop may reach the compiler without view feedback.
+    // In that case version by a common element width. Signedness is
+    // immaterial only if *every* operand and the destination have that
+    // width, since all supported operations commute with truncation.
+    let observed = plan
+        .views
+        .receivers
+        .iter()
+        .map(|receiver| match *receiver {
+            Receiver::Name(pc) => source.site(pc).view,
+            Receiver::Local(_) => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    let uniform = observed.is_none();
+    let variants = match observed {
+        Some(kinds)
+            if kinds
+                .iter()
+                .all(|kind| matches!(kind, I8 | U8 | U8Clamped | I16 | U16 | I32 | U32)) =>
+        {
+            vec![kinds]
+        }
+        Some(_) => return,
+        None => [I8, I16, I32]
+            .map(|k| vec![k; plan.views.receivers.len()])
+            .to_vec(),
     };
+    let mut bodies = Vec::new();
+    for kinds in variants {
+        let Some(code) = lower(source, plan, test + 2, jump - 1, index, &kinds) else {
+            return;
+        };
+        bodies.push((kinds, code));
+    }
     let mut depth = 0u8;
     for pc in head + 1..test {
         match ops[pc] {
@@ -182,14 +202,42 @@ pub(super) fn emit(
     }
     a.bytes(&[0x39, 0xc8]);
     a.jcc(0x83, exit);
-    for (id, kind) in kinds.iter().enumerate() {
-        let base = 6 + id as u8;
-        a.bytes(&[0x80, 0x78 | base, 24, *kind as u8]);
-        a.jcc(0x85, miss);
-        a.bytes(&[0x48, 0x39, 0x48 | base, 16]);
+    for id in 0..plan.views.receivers.len() as u8 {
+        a.bytes(&[0x48, 0x39, 0x48 | (6 + id), 16]);
         a.jcc(0x82, miss);
     }
-    for id in 0..kinds.len() as u8 {
+    for (kinds, code) in bodies {
+        let other = a.label();
+        for (id, kind) in kinds.iter().enumerate() {
+            let base = 6 + id as u8;
+            a.bytes(&[0x80, 0x78 | base, 24, *kind as u8]);
+            if uniform {
+                let ok = a.label();
+                a.jcc(0x84, ok);
+                let unsigned = match kind {
+                    I8 => U8,
+                    I16 => U16,
+                    I32 => U32,
+                    _ => unreachable!(),
+                };
+                a.bytes(&[0x80, 0x78 | base, 24, unsigned as u8]);
+                a.jcc(0x85, other);
+                a.bind(ok);
+            } else {
+                a.jcc(0x85, other);
+            }
+        }
+        body(a, code, kinds.len());
+        a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | plan.reg(index) << 3]);
+        a.jmp(exit);
+        a.bind(other);
+    }
+    a.jmp(miss);
+}
+
+fn body(a: &mut Asm, code: Vec<Instruction>, count: usize) {
+    use TaKind::*;
+    for id in 0..count as u8 {
         let base = 6 + id;
         a.bytes(&[0x48, 0x8b, 0x40 | base << 3 | base, 8]);
     }
@@ -228,8 +276,6 @@ pub(super) fn emit(
     }
     a.bytes(&[0xff, 0xc0, 0x39, 0xc8]);
     a.jcc(0x82, start);
-    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | plan.reg(index) << 3]);
-    a.jmp(exit);
 }
 
 #[cfg(test)]
