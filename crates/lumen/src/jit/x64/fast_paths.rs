@@ -421,6 +421,9 @@ pub(super) fn update(
     slow: usize,
 ) -> bool {
     use super::UpdKind::*;
+    if cache == 0 {
+        return false;
+    }
     let Some(offsets) = prop_probe_offsets(layout) else {
         return false;
     };
@@ -564,7 +567,9 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&exotic.to_le_bytes());
     a.bytes(&[layout.exotic_array_tag]);
-    a.jcc(0x85, miss);
+    let typed = a.label();
+    let done = a.label();
+    a.jcc(0x85, typed);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
@@ -583,6 +588,10 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.jcc(0x85, miss);
     a.bytes(&[0x48, 0x8b, 0x90]); // rdx = array length, always a number
     a.bytes(&value.to_le_bytes());
+    a.jmp(done);
+    a.bind(typed);
+    super::typed::length(a, layout, miss);
+    a.bind(done);
 }
 
 /// charAt, charCodeAt and codePointAt share in-bounds ASCII indexing. The

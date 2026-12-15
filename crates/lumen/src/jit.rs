@@ -354,6 +354,12 @@ pub struct JitCode {
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
     _array_guards: x64::array_loop::Pins,
+    /// Alternate receiver shape checked by a scalar effect entry.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    scalar_shape: std::sync::atomic::AtomicU32,
 }
 
 impl JitCode {
@@ -4662,13 +4668,13 @@ fn emit_direct_call(
     let strong = 0i32;
 
     // ---- checks (entry state: x12 = ic0 ptr, x10 = callee stored Rc ptr; NO mutations) ----
-    // direct bits 0 (no force resets) and 2 (recompile settled)
+    // direct bits 0 (no rest parameter) and 2 (recompile settled)
     if attempted_off >= 4096 {
         return false;
     }
     a.ldurb(9, 12, IC_DIRECT);
     let field1b = asm::logical_imm_w(1).unwrap();
-    a.logic_imm_w(0, 11, 9, field1b); // bit 0: no force resets
+    a.logic_imm_w(0, 11, 9, field1b); // bit 0: no rest parameter
     a.cbz(11, false, hit_slow);
     let field8 = asm::logical_imm_w(8).unwrap();
     a.logic_imm_w(0, 11, 9, field8); // bit 3: frame fits FRAME_BUF
@@ -22238,9 +22244,6 @@ pub fn run(
             slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
         }
     }
-    for &s in chunk.jit_var_force_resets() {
-        slots[s as usize] = Value::Undefined;
-    }
     drop(params);
     stack.clear();
     // Leave room for small direct calls in the reusable root stack.
@@ -22414,13 +22417,6 @@ pub(crate) unsafe fn run_moved_shared(
         }
         for k in seed..n_slots {
             *(slots_ptr.add(k) as *mut u8) = 0;
-        }
-        for &s in chunk.jit_var_force_resets() {
-            let s = s as usize;
-            if s < seed {
-                std::ptr::drop_in_place(slots_ptr.add(s));
-                slots_ptr.add(s).write(Value::Undefined);
-            }
         }
     }
 
@@ -22633,7 +22629,6 @@ unsafe fn run_moved_inner(
     materialized: Option<(usize, Value)>,
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
-    let materialized_slot = materialized.as_ref().map(|(slot, _)| *slot);
     // Frame memory: one fixed-size raw buffer from the freelist ([slots | operand stack]);
     // oversized frames use the legacy pooled-Vec pair. The buffer is a plain allocation (not a
     // bump arena), so parked coroutines holding frames on other threads can't be aliased.
@@ -22669,13 +22664,6 @@ unsafe fn run_moved_inner(
                 std::ptr::drop_in_place(slots_ptr.add(slot));
             }
             slots_ptr.add(slot).write(value);
-        }
-        for &s in chunk.jit_var_force_resets() {
-            let s = s as usize;
-            if s < seed || materialized_slot == Some(s) {
-                std::ptr::drop_in_place(slots_ptr.add(s));
-                slots_ptr.add(s).write(Value::Undefined);
-            }
         }
     }
 

@@ -189,6 +189,11 @@ fn borrowed_indices_keep_owners_and_fall_back_on_holes() {
         try{replace(a,2)}catch(e){log.push(e)}
         log.push(nested(o,{toString(){o.arr=[11];return '3'}},a),o.arr[0]);
         log.push(replace(new Proxy(a,{get(t,k){log.push(k);return 13}}),1));
+        let view=new Float64Array([4,-0,NaN]);
+        for(let i=0;i<300;i++){
+            let k=i%3;
+            if(!Object.is(replace(view,k),view[k])||!Object.is(nested({arr:view},k,q),view[k]))throw "typed";
+        }
         log.push(replace([a],0)===a,replace({0:8},0),replace([9n],0));
         log.join(',')
     "#;

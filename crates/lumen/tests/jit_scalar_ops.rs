@@ -149,3 +149,51 @@ fn repeated_predicates_keep_their_own_caches_and_fallback_locations() {
         }
     }
 }
+
+#[test]
+fn conditional_updates_forward_pending_writes_and_replay_failed_guards_once() {
+    let source = r#"
+        let log = [];
+        function event(s) { log.push(s.x, s.y, s.z); }
+        function advance(s) {
+            if (++s.x === 50) event(s);
+            s.y = (s.x ^ s.y) + 1;
+            if (--s.z < 0) event(s);
+            s.x = s.y + s.x;
+            if (s.x >= 1e7) throw 'overflow';
+        }
+        const s = {x: 1, y: 2, z: 3};
+        for (let i = 0; i < 1000; ++i) {
+            s.x = i % 57;
+            s.y = i * 13;
+            s.z = i % 17;
+            advance(s);
+            if (s.x !== (i % 57 + 1) + ((i % 57 + 1 ^ i * 13) + 1)) throw i;
+        }
+        s.x = 1e8;
+        try { advance(s); } catch (e) { log.push(e, s.x, s.y, s.z); }
+        s.y = 3;
+        s.x = {valueOf() { log.push('coerce'); return 49; }};
+        let z = 0;
+        Object.defineProperty(s, 'z', {
+            get() { log.push('read', s.x, s.y); return z; },
+            set(v) { log.push('write', v); z = v; }
+        });
+        advance(s);
+        log.push(s.x, s.y, z);
+        log.join('|')
+    "#;
+    let mut expected = None;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => match &expected {
+                None => expected = Some(v),
+                Some(expected) => assert_eq!(&v, expected, "{tier:?}"),
+            },
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
