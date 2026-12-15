@@ -23,6 +23,8 @@ pub(crate) mod array_destructure;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 mod call_site;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod closure_sum;
 mod call_spread;
 mod captured_objects;
 pub use call_site::CallSite;
