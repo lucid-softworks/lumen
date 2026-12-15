@@ -1757,7 +1757,14 @@ fn emit_code(
             }
         }
         if pc >= expr_end {
-            expr_end = numeric_expr::emit(&mut a, chunk, &pcs, pc, integer_entry);
+            expr_end = numeric_expr::emit(
+                &mut a,
+                chunk,
+                &pcs,
+                pc,
+                integer_entry,
+                prop_probes.map(|p| p[6]),
+            );
         }
         // A declined region leaves every original bytecode entry available.
         let region = match op {

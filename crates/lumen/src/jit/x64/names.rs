@@ -86,7 +86,7 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         a.jmp(done);
     }
     a.bind(global);
-    if matches!(probe, Probe::Load) {
+    if matches!(probe, Probe::Load | Probe::BorrowObject) {
         // An exact child identity also proves its immutable parent is live.
         // Generation changes in either map invalidate the binding pointer.
         let ordinary = a.label();
