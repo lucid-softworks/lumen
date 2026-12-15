@@ -6,6 +6,7 @@
 
 mod arrays;
 mod bindings;
+pub(crate) mod buffers;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
@@ -1107,7 +1108,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: crate::fasthash::FastMap<usize, Vec<u8>>,
+    pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
@@ -2674,6 +2675,11 @@ impl Interp {
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
     #[inline]
     pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, mut v: Value) -> Result<(), Value> {
+        if let Value::Num(value) = v {
+            if !self.typed_arrays.is_empty() && self.fast_typed_array_set(o, n, value) {
+                return Ok(());
+            }
+        }
         if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
             return Err(v);
         }
@@ -5936,7 +5942,11 @@ impl Interp {
                     && crate::jit::x64::graph::local_inputs(chunk))))
         .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
-        if plan.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let specialize_views = chunk.has_view_feedback();
+        #[cfg(not(target_arch = "x86_64"))]
+        let specialize_views = false;
+        if plan.is_empty() && !specialize_views {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);
