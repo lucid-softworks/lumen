@@ -2,6 +2,30 @@
 
 use super::*;
 
+pub(super) fn regexp_test(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
+    // RegExpExec: an own/inherited callable `exec` takes precedence over the built-in matcher.
+    if !matches!(this, Value::Obj(_)) {
+        return Err(i.make_error("TypeError", "RegExp.prototype.test requires an object"));
+    }
+    let s = ab(i.to_string(&arg(a, 0)))?;
+    // A boolean result needs no match array. Check after ToString, which
+    // may install a new exec method or recompile the receiver.
+    if !i.multi_realm()
+        && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+        && regexp_literal_exec_is_canonical(i)
+    {
+        if let Value::Obj(obj) = &this {
+            if let Some(re) = inherited_exec_program(i, obj) {
+                return Ok(Value::Bool(regexp_exec_discard_direct(i, obj, &re, &s)));
+            }
+        }
+    }
+    Ok(Value::Bool(!matches!(
+        regexp_exec_abstract(i, &this, s)?,
+        Value::Null
+    )))
+}
+
 /// A RegExp prototype getter: a flag boolean (`Some(char)`), or the special source/flags string.
 fn re_flag_get(i: &Interp, this: &Value, flag: Option<char>) -> Result<Value, Value> {
     if let Some(ptr) = map_ptr(this) {
@@ -292,29 +316,7 @@ pub(super) fn install_regexp(it: &mut Interp) {
         Ok(this)
     });
     it.def_method(&proto, "exec", 1, regexp_exec);
-    it.def_method(&proto, "test", 1, |i, this, a| {
-        // RegExpExec: an own/inherited callable `exec` takes precedence over the built-in matcher.
-        if !matches!(this, Value::Obj(_)) {
-            return Err(i.make_error("TypeError", "RegExp.prototype.test requires an object"));
-        }
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        // A boolean result needs no match array. Check after ToString, which
-        // may install a new exec method or recompile the receiver.
-        if !i.multi_realm()
-            && i.depth < crate::interpreter::MAX_EVAL_DEPTH
-            && regexp_literal_exec_is_canonical(i)
-        {
-            if let Value::Obj(obj) = &this {
-                if let Some(re) = inherited_exec_program(i, obj) {
-                    return Ok(Value::Bool(regexp_exec_discard_direct(i, obj, &re, &s)));
-                }
-            }
-        }
-        Ok(Value::Bool(!matches!(
-            regexp_exec_abstract(i, &this, s)?,
-            Value::Null
-        )))
-    });
+    it.def_method(&proto, "test", 1, regexp_test);
     it.def_method(&proto, "toString", 0, |i, this, _| {
         if !matches!(this, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "RegExp.prototype.toString requires an object"));

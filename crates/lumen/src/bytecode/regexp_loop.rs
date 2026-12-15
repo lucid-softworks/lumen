@@ -135,9 +135,24 @@ struct Entry {
     span: Option<((usize, usize), usize)>,
 }
 
+// The entry table pins each program and immutable string. Group the
+// handles by call so repeated scans need only one program/mode check
+// per column and sequential reads of the live array and cached inputs.
+struct ArrayGuard {
+    width: usize,
+    inputs: Vec<LStr>,
+    last: Option<usize>,
+}
+
+#[derive(Default)]
+struct Site {
+    entries: Vec<Option<Entry>>,
+    array: Option<ArrayGuard>,
+}
+
 #[derive(Default)]
 pub(crate) struct SpanCache {
-    sites: crate::fasthash::FastMap<(usize, usize), Vec<Option<Entry>>>,
+    sites: crate::fasthash::FastMap<(usize, usize), Site>,
     slots: usize,
 }
 
@@ -147,12 +162,16 @@ impl SpanCache {
         if count > LIMIT {
             return &mut [];
         }
-        let old = self.sites.get(&key).map_or(0, Vec::len);
+        let old = self.sites.get(&key).map_or(0, |s| s.entries.len());
         if self.slots + count.saturating_sub(old) > LIMIT {
             self.sites.clear();
             self.slots = 0;
         }
-        let entries = self.sites.entry(key).or_default();
+        let site = self.sites.entry(key).or_default();
+        // This is the only mutable entry access. The summary depends on
+        // every entry and must be dropped before any row can change.
+        site.array = None;
+        let entries = &mut site.entries;
         if entries.len() < count {
             self.slots += count - entries.len();
             entries.resize_with(count, || None);
@@ -176,48 +195,106 @@ impl Pending<'_> {
 }
 
 impl Call {
-    // For a single independent search per iteration, fuse array preflight
-    // with validation of the cached spans. Each entry owns its immutable
-    // string and weakly pins its program, so neither address can be recycled.
-    // No match effects are published until every live element has passed.
-    fn cached_array(&self, i: &mut Interp, key: (usize, usize), count: usize) -> Option<()> {
-        let global = match &self.effect {
-            Effect::Search(global) => *global,
-            Effect::GlobalReplace(_) => true,
-            Effect::Stateful(_) | Effect::Split => return None,
-        };
-        let Subject::Array(a) = &self.subject else {
-            return None;
-        };
-        let entries = i.regexp_spans.sites.get(&key)?.get(..count)?;
-        let array = a.borrow();
+    // A sequence of independent searches may only publish its final
+    // successful match after every descriptor, input and program is
+    // verified. Stateful searches and splits keep the ordered path.
+    fn cached_batch(
+        calls: &[Self],
+        i: &mut Interp,
+        key: (usize, usize),
+        count: usize,
+    ) -> Option<()> {
+        let width = calls.len();
+        let total = count.checked_mul(width)?;
+        let site = i.regexp_spans.sites.get_mut(&key)?;
+        let entries = site.entries.get(..total)?;
+        let guard = site
+            .array
+            .as_ref()
+            .filter(|g| g.width == width && g.inputs.len() == total);
         let mut last = None;
-        for (k, entry) in entries.iter().enumerate() {
-            let hit = entry.as_ref()?;
-            let p = array.props.get_index(k as u32)?;
-            if p.accessor()
-                || !p.holds_string(&hit.input)
-                || hit.program.as_ptr() != Rc::as_ptr(&self.re)
-                || hit.global != global
-            {
-                return None;
-            }
-            if let Some((whole, start)) = hit.span {
-                last = Some((&hit.input, whole, start));
+        for (col, call) in calls.iter().enumerate() {
+            let global = match call.effect {
+                Effect::Search(global) => global,
+                Effect::GlobalReplace(_) => true,
+                Effect::Stateful(_) | Effect::Split => return None,
+            };
+            let program = Rc::as_ptr(&call.re);
+            let array = match &call.subject {
+                Subject::Array(a) => Some(a.borrow()),
+                Subject::Fixed(_) => None,
+            };
+            let same_input = |k: usize, input: &LStr| match (&array, &call.subject) {
+                (Some(a), _) => a
+                    .props
+                    .get_index(k as u32)
+                    .is_some_and(|p| !p.accessor() && p.holds_string(input)),
+                (_, Subject::Fixed(s)) => LStr::ptr_eq(s, input),
+                _ => false,
+            };
+            if let Some(g) = guard {
+                // All rows were checked for an identical program and mode
+                // when constructing this column. Entries are immutable
+                // until SpanCache::entries invalidates the guard.
+                let first = entries[col].as_ref()?;
+                if first.program.as_ptr() != program || first.global != global {
+                    return None;
+                }
+                for (k, input) in g.inputs[col * count..(col + 1) * count].iter().enumerate() {
+                    if !same_input(k, input) {
+                        return None;
+                    }
+                }
+                last = g.last;
+            } else {
+                for k in 0..count {
+                    let row = k * width + col;
+                    let hit = entries[row].as_ref()?;
+                    if hit.program.as_ptr() != program
+                        || hit.global != global
+                        || !same_input(k, &hit.input)
+                    {
+                        return None;
+                    }
+                    // The validation order is column-major, but the last
+                    // successful match is determined by JS execution order.
+                    if hit.span.is_some() && last.is_none_or(|previous| row > previous) {
+                        last = Some(row);
+                    }
+                }
             }
         }
-        drop(array);
-        let last = last.map(|(s, whole, start)| (s.clone(), whole, start));
-        // A canonical global replace resets a writable data property.
-        // No other call or getter can observe intermediate resets here.
-        if let Effect::GlobalReplace(obj) = &self.effect {
-            obj.borrow_mut()
-                .props
-                .get_mut("lastIndex")?
-                .set_value(Value::Num(0.));
+        if guard.is_none() && total >= 16 {
+            let mut inputs = Vec::with_capacity(total);
+            for col in 0..width {
+                for entry in entries[col..].iter().step_by(width) {
+                    inputs.push(entry.as_ref()?.input.clone());
+                }
+            }
+            site.array = Some(ArrayGuard {
+                width,
+                inputs,
+                last,
+            });
         }
-        if let Some((input, whole, start)) = last {
-            Pending(Some((&self.re, &input, whole, start))).publish(i);
+        let last = last.and_then(|k| {
+            let entry = entries[k].as_ref()?;
+            let (whole, start) = entry.span?;
+            Some((&calls[k % width].re, entry.input.clone(), whole, start))
+        });
+        // The program guards established ordinary writable lastIndex
+        // slots. No JS or stateful reads can observe intermediate resets.
+        for call in calls {
+            if let Effect::GlobalReplace(obj) = &call.effect {
+                obj.borrow_mut()
+                    .props
+                    .get_mut("lastIndex")
+                    .expect("guarded lastIndex")
+                    .set_value(Value::Num(0.));
+            }
+        }
+        if let Some((re, input, whole, start)) = last {
+            Pending(Some((re, &input, whole, start))).publish(i);
         }
         Some(())
     }
@@ -428,19 +505,18 @@ pub(super) fn run(
             }
             _ => return None,
         };
-        let call = Call {
+        calls.push(Call {
             subject,
             re,
             effect,
-        };
+        });
+    }
+    if !calls.is_empty() && Call::cached_batch(&calls, i, key, range.len()).is_some() {
+        *slot = Value::Num(limit);
+        return Some(());
+    }
+    for call in &calls {
         if let Subject::Array(a) = &call.subject {
-            if calls.is_empty()
-                && rest.is_empty()
-                && call.cached_array(i, key, range.len()).is_some()
-            {
-                *slot = Value::Num(limit);
-                return Some(());
-            }
             let array = a.borrow();
             for k in range.clone() {
                 let p = array.props.get_index(k as u32)?;
@@ -449,7 +525,6 @@ pub(super) fn run(
                 }
             }
         }
-        calls.push(call);
     }
     // Every search runs in source order, even for aliases of the same RegExp.
     let mut cache = std::mem::take(&mut i.regexp_spans);

@@ -6,12 +6,15 @@
 mod guards;
 #[path = "numeric_loop/integer.rs"]
 mod integer;
+#[path = "numeric_loop/views.rs"]
+mod views;
 use super::{Asm, Op, Source, UpdKind};
 
 struct Input {
     pc: usize,
     receiver: Option<u16>,
     end: usize,
+    indexed: bool,
 }
 
 enum Body {
@@ -29,6 +32,7 @@ struct Call {
 }
 
 struct Plan {
+    views: views::Views,
     call: Option<Call>,
     slots: Vec<u16>,
     inputs: Vec<Input>,
@@ -40,6 +44,19 @@ impl Plan {
     fn build(chunk: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
         let ops = chunk.jit_ops();
         let mut slots = Vec::new();
+        // Field-backed reads use the existing per-access bailout. The
+        // range planner accepts only local and named view receivers.
+        let memory = !ops[head..jump]
+            .iter()
+            .any(|op| matches!(op, Op::GetPropLocal(..) | Op::GetProp(..)))
+            && ops[head..jump].iter().any(|op| {
+                matches!(
+                    op,
+                    Op::GetElem | Op::GetElemLocal(_) | Op::SetElemDrop | Op::SetElemLocalDrop(_)
+                )
+            });
+        let mut views = views::Views::default();
+        let mut committed = false;
         let mut inputs: Vec<Input> = Vec::new();
         let mut write = false;
         let mut depth = 0u8;
@@ -55,6 +72,57 @@ impl Plan {
         for pc in head..jump {
             if pc < skip {
                 continue;
+            }
+            if memory {
+                if cfg!(windows) {
+                    return None;
+                }
+                match ops[pc] {
+                    Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard)
+                        if tested && depth == 0 =>
+                    {
+                        committed = true
+                    }
+                    _ if committed => return None,
+                    Op::LoadName(..) if tested => {
+                        views.name(pc, depth);
+                        continue;
+                    }
+                    Op::GetElem | Op::GetElemLocal(_) if tested => {
+                        let local = if let Op::GetElemLocal(s) = ops[pc] {
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        views.access(pc, local, depth.checked_sub(1)?)?;
+                        continue;
+                    }
+                    Op::SetElemDrop | Op::SetElemLocalDrop(_) if tested && depth == 2 => {
+                        let local = if let Op::SetElemLocalDrop(s) = ops[pc] {
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        views.access(pc, local, 0)?;
+                        depth = 0;
+                        committed = true;
+                        continue;
+                    }
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..) => {}
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::UShr
+                        if depth >= views.floor() + 2 => {}
+                    Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::JumpIfFalse(_) => {}
+                    _ => return None,
+                }
             }
             if let Some((_, base)) = pending {
                 // A failed argument conversion resumes at the name load.
@@ -132,6 +200,7 @@ impl Plan {
                         pc,
                         receiver: Some(slot),
                         end: pc,
+                        indexed: false,
                     });
                     depth += 1;
                 }
@@ -196,6 +265,7 @@ impl Plan {
                         pc,
                         receiver: None,
                         end: pc,
+                        indexed: false,
                     });
                     depth += 1;
                 }
@@ -204,6 +274,7 @@ impl Plan {
                         pc,
                         receiver: None,
                         end: pc,
+                        indexed: false,
                     });
                     write = true;
                     peak = peak.max(depth + 1);
@@ -223,6 +294,24 @@ impl Plan {
                 Op::StoreLocal(_) if tested => depth = depth.checked_sub(1)?,
                 Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
                     peak = peak.max(depth + 1);
+                }
+                Op::GetElem if depth >= 2 => {
+                    // Keep only borrowed field receivers. An index load with
+                    // no effects lets a miss resume at the original field read
+                    // without materializing a borrowed pointer on the JS stack.
+                    let input = inputs.last_mut()?;
+                    if input.receiver.is_none()
+                        || input.end + 2 != pc
+                        || !matches!(ops[pc - 1], Op::LoadLocal(_) | Op::Const(_))
+                    {
+                        return None;
+                    }
+                    input.indexed = true;
+                    depth -= 1;
+                }
+                Op::Mod if depth >= 2 => {
+                    peak = peak.max(depth + 1);
+                    depth -= 1;
                 }
                 Op::Add
                 | Op::Sub
@@ -257,16 +346,19 @@ impl Plan {
         }
         // Only one externally visible location may be written. With no other
         // heap inputs, aliasing cannot make a hoisted read stale.
-        let regs = if (inputs.is_empty() && call.is_none()) || cfg!(windows) {
+        let regs = if (!memory && inputs.is_empty() && call.is_none()) || cfg!(windows) {
             6
         } else {
             8
         };
+        if memory && (!views.valid(&slots) || peak > 4 || slots.len() + inputs.len() > 2) {
+            return None;
+        }
         if pending.is_some()
             || (call.is_some() && !inputs.is_empty())
             || !tested
             || depth != 0
-            || (write && inputs.len() != 1)
+            || (write && (inputs.len() != 1 || inputs[0].indexed))
             || peak as usize + slots.len() + inputs.len() + homes > regs as usize
             || objects.iter().any(|s| slots.contains(s))
             || inputs
@@ -276,6 +368,7 @@ impl Plan {
             return None;
         }
         Some(Self {
+            views,
             call,
             slots,
             inputs,
@@ -314,6 +407,10 @@ impl Plan {
 }
 
 pub(super) fn constant(a: &mut Asm, dst: u8, bits: u64) {
+    if bits == 0 {
+        a.bytes(&[0x0f, 0x57, 0xc0 | dst << 3 | dst]); // xorps produces positive zero
+        return;
+    }
     a.bytes(&[0x48, 0xb8]); // movabs rax,bits
     a.bytes(&bits.to_le_bytes());
     a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | dst << 3]); // movq xmm,rax
@@ -327,6 +424,9 @@ pub(super) fn emit(
     head: usize,
     jump: usize,
     name_probe: Option<usize>,
+    borrow: Option<usize>,
+    reads: &mut Option<(usize, usize)>,
+    stores: &mut Option<(usize, usize, usize, usize)>,
 ) -> bool {
     if head >= jump || jump + 1 >= pcs.len() || jump - head > 64 {
         return false;
@@ -335,6 +435,9 @@ pub(super) fn emit(
         return false;
     };
     if !guards::emit(a, chunk, layout, &plan, pcs[head], name_probe) {
+        return false;
+    }
+    if !plan.views.guard(a, chunk, layout, borrow, pcs[head]) {
         return false;
     }
     for &slot in &plan.slots {
@@ -348,9 +451,13 @@ pub(super) fn emit(
     let start = a.label();
     let exit = a.label();
     let mut bailouts = Vec::new();
-    if plan.inputs.is_empty() && plan.call.is_none() {
+    if plan.views.active() {
+        plan.views.range(a, chunk, &plan, head, jump, start, exit);
+    }
+    if !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none() {
         integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
     }
+    let retry = a.label();
     a.bind(start);
     let mut depth = 0u8;
     for pc in head..jump {
@@ -382,6 +489,16 @@ pub(super) fn emit(
                 constant(a, depth, chunk.jit_const_num(k).unwrap());
                 depth += 1;
             }
+            Op::GetElem | Op::GetElemLocal(_) if plan.views.active() => {
+                plan.views.select(a, pc);
+                super::scalar::read(a, reads, true, depth - 1, retry);
+            }
+            Op::SetElemDrop | Op::SetElemLocalDrop(_) => {
+                plan.views.select(a, pc);
+                super::scalar::store(a, stores, true, retry);
+                depth = 0;
+            }
+            Op::LoadName(..) if plan.views.active() && !plan.inputs.iter().any(|i| i.pc == pc) => {}
             Op::GetProp(..) => {} // folded into the root load
             Op::GetPropLocal(..) | Op::LoadName(..) => {
                 let index = plan.inputs.iter().position(|i| i.pc == pc).unwrap();
@@ -414,6 +531,71 @@ pub(super) fn emit(
                 };
                 a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | dst << 3 | depth]);
             }
+            Op::GetElem => {
+                let receiver = plan
+                    .inputs
+                    .iter()
+                    .find(|i| i.indexed && i.end + 2 == pc)
+                    .unwrap();
+                let slow = a.label();
+                bailouts.push((slow, receiver.pc, depth - 2));
+                depth -= 1;
+                super::typed::expression(a, layout, depth - 1, slow);
+            }
+            Op::Mod => {
+                let slow = a.label();
+                bailouts.push((slow, pc, depth));
+                // A constant positive integer needs no runtime divisor
+                // conversion. The RHS stays live for the exact side exit.
+                let divisor = match chunk.jit_ops()[pc - 1] {
+                    Op::Const(k) if plan.call.is_none() => {
+                        chunk.jit_const_num(k).and_then(|bits| {
+                            let f = f64::from_bits(bits);
+                            let d = f as i32;
+                            (d > 0 && f == f64::from(d)).then_some(d as u32)
+                        })
+                    }
+                    _ => None,
+                };
+                // Guard the divisor first so either sign of zero can keep
+                // its original dividend bits on success. The signed check
+                // also excludes the conversion sentinel for unordered inputs.
+                for (reg, src) in [(1, depth - 1), (0, depth - 2)] {
+                    if reg == 1 && divisor.is_some() {
+                        continue;
+                    }
+                    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
+                    a.bytes(&[0x85, 0xc0 | reg << 3 | reg]);
+                    a.jcc(if reg == 1 { 0x8e } else { 0x88 }, slow);
+                    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | depth << 3 | reg]);
+                    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | depth << 3 | src]);
+                    a.jcc(0x85, slow);
+                }
+                let zero = a.label();
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, zero);
+                match divisor {
+                    Some(d) if d.is_power_of_two() => {
+                        a.bytes(&[0x89, 0xc2, 0x81, 0xe2]);
+                        a.bytes(&(d - 1).to_le_bytes());
+                    }
+                    Some(d) => {
+                        // The high half of n * ceil(2^64/d) is floor(n/d).
+                        // Rounding up introduces error < n/2^64 < 1/d for
+                        // these i32 inputs, too small to cross an integer.
+                        let reciprocal = u64::MAX / u64::from(d) + 1;
+                        a.bytes(&[0x89, 0xc1, 0x48, 0xba]); // save n in ecx
+                        a.bytes(&reciprocal.to_le_bytes());
+                        a.bytes(&[0x48, 0xf7, 0xe2, 0x69, 0xd2]); // mul rdx; imul edx,edx,-d
+                        a.bytes(&(-(d as i32)).to_le_bytes());
+                        a.bytes(&[0x01, 0xca]);
+                    }
+                    None => a.bytes(&[0x31, 0xd2, 0xf7, 0xf1]),
+                }
+                depth -= 1;
+                a.bytes(&[0xf2, 0x0f, 0x2a, 0xc2 | (depth - 1) << 3]);
+                a.bind(zero);
+            }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
                 let opcode = match op {
@@ -425,6 +607,11 @@ pub(super) fn emit(
                 a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                if plan.views.active() {
+                    depth -= 1;
+                    a.checked_bitop(&op, depth - 1, depth, depth - 1, retry);
+                    continue;
+                }
                 let slow = a.label();
                 if let Some(call) = plan
                     .call
@@ -461,7 +648,12 @@ pub(super) fn emit(
     plan.flush(a);
     a.jmp(pcs[jump + 1]);
 
-    // Resume at the failing bit operation, preserving earlier writes and any
+    a.bind(retry);
+    if plan.views.active() {
+        plan.flush(a);
+        a.jmp(pcs[head]);
+    }
+    // Resume at the failing operation, preserving earlier writes and any
     // partially evaluated expression above the original operand stack.
     for (label, pc, depth) in bailouts {
         a.bind(label);

@@ -168,12 +168,25 @@ fn plan_inlines_at(
             repeated[c as usize] = true;
         }
     }
+    // The register entry is already guarded by callee identity and arity.
+    // A bytecode splice splits the surrounding numeric expression with
+    // InlineGuard and activation setup, forcing a loop exit on every call.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let numeric_loop = depth == 0 && !repeated.is_empty() && chunk.has_view_feedback();
     let in_loop = |idx: usize| repeated.get(idx).copied().unwrap_or(false);
     for (idx, site) in sites
         .clone()
         .filter(|(idx, _)| in_loop(*idx))
         .chain(sites.filter(|(idx, _)| !in_loop(*idx)))
     {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if numeric_loop && in_loop(idx) {
+            if let [(0, ic)] = filled(site).as_slice() {
+                if ic.n_params == 1 && ic.direct & super::CALL_IC_NUMERIC != 0 {
+                    continue;
+                }
+            }
+        }
         let ways = planner.ways(idx, site, in_loop(idx));
         if !ways.is_empty() {
             plan.insert(idx as u32, InlinePlanEntry { ways });

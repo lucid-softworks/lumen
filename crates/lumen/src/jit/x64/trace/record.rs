@@ -361,7 +361,7 @@ impl Record<'_> {
     }
     fn execute(&mut self, c: &Chunk, this: V, args: &[V], d: u32) -> Option<V> {
         use Op::*;
-        if !c.jit_no_activation() || !c.jit_var_force_resets().is_empty() || c.jit_frame().1 > 64 {
+        if !c.jit_no_activation() || c.jit_frame().1 > 64 {
             return None;
         }
         let mut l = [V::U; 64];

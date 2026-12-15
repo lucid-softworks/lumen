@@ -7,39 +7,9 @@ pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Resu
     Ok(Value::Num(x.sqrt()))
 }
 
-// Keep the numeric implementation shared with guarded JIT calls.
-macro_rules! unary_intrinsics {
-    ($($name:ident => $op:ident),* $(,)?) => {
-        $(
-            pub(crate) fn $name(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, Value> {
-                Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.$op()))
-            }
-        )*
-
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        pub(crate) fn unary_intrinsic(native: usize) -> Option<extern "C" fn(f64) -> f64> {
-            $(
-                if native == $name as *const () as usize {
-                    extern "C" fn apply(x: f64) -> f64 {
-                        x.$op()
-                    }
-                    return Some(apply);
-                }
-            )*
-            None
-        }
-    }
+pub(crate) fn nf_math_random(_: &mut Interp, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(next_random()))
 }
-unary_intrinsics!(
-    nf_math_abs => abs,
-    nf_math_ceil => ceil,
-    nf_math_trunc => trunc,
-    nf_math_cbrt => cbrt,
-    nf_math_exp => exp,
-    nf_math_sin => sin,
-    nf_math_cos => cos,
-    nf_math_tan => tan,
-);
 
 pub(super) fn install_math(it: &mut Interp) {
     let math = it.new_object();
@@ -67,7 +37,10 @@ pub(super) fn install_math(it: &mut Interp) {
     macro_rules! unary {
         ($name:expr, $f:expr) => {
             it.def_method(&math, $name, 1, |i, _t, a| {
-                let x = ab(i.to_number(&arg(a, 0)))?;
+                let x = match a.first() {
+                    Some(Value::Num(x)) => *x,
+                    _ => ab(i.to_number(&arg(a, 0)))?,
+                };
                 Ok(Value::Num($f(x)))
             });
         };
@@ -100,11 +73,11 @@ pub(super) fn install_math(it: &mut Interp) {
     });
     unary!("expm1", f64::exp_m1);
     unary!("log1p", f64::ln_1p);
-    unary!("sinh", f64::sinh);
-    unary!("cosh", f64::cosh);
-    unary!("tanh", f64::tanh);
-    unary!("asinh", f64::asinh);
-    unary!("acosh", f64::acosh);
+    it.def_method(&math, "sinh", 1, nf_math_sinh);
+    it.def_method(&math, "cosh", 1, nf_math_cosh);
+    it.def_method(&math, "tanh", 1, nf_math_tanh);
+    it.def_method(&math, "asinh", 1, nf_math_asinh);
+    it.def_method(&math, "acosh", 1, nf_math_acosh);
     // fdlibm atanh — the platform libm loses ~400 ulp near |x| = 1; log1p keeps it exact.
     unary!("atanh", |x: f64| {
         let ax = x.abs();
@@ -217,19 +190,17 @@ pub(super) fn install_math(it: &mut Interp) {
         let y = to_uint32(ab(i.to_number(&arg(a, 1)))?) as i32;
         Ok(Value::Num(x.wrapping_mul(y) as f64))
     });
-    it.def_method(&math, "random", 0, |_i, _t, _a| {
-        Ok(Value::Num(next_random()))
-    });
-    unary!("log", f64::ln);
-    unary!("log2", f64::log2);
-    unary!("log10", f64::log10);
+    it.def_method(&math, "random", 0, nf_math_random);
+    it.def_method(&math, "log", 1, nf_math_log);
+    it.def_method(&math, "log2", 1, nf_math_log2);
+    it.def_method(&math, "log10", 1, nf_math_log10);
     it.def_method(&math, "exp", 1, nf_math_exp);
     it.def_method(&math, "sin", 1, nf_math_sin);
     it.def_method(&math, "cos", 1, nf_math_cos);
     it.def_method(&math, "tan", 1, nf_math_tan);
-    unary!("atan", f64::atan);
-    unary!("asin", f64::asin);
-    unary!("acos", f64::acos);
+    it.def_method(&math, "atan", 1, nf_math_atan);
+    it.def_method(&math, "asin", 1, nf_math_asin);
+    it.def_method(&math, "acos", 1, nf_math_acos);
     it.def_method(&math, "pow", 2, nf_math_pow);
     it.def_method(&math, "atan2", 2, |i, _t, a| {
         Ok(Value::Num(
@@ -341,4 +312,97 @@ pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Valu
 
 pub(crate) fn nf_math_floor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.floor()))
+}
+
+// Keep the ordinary entry and the JIT's primitive operation in one
+// definition. The cache records a scalar tag only for a known native
+// function, independent of its property name or current receiver.
+macro_rules! scalar_methods {
+    ($($vis:vis $entry:ident => $op:ident,)+) => {
+        $(
+            $vis fn $entry(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+                let n = match args.first() {
+                    Some(Value::Num(n)) => *n,
+                    _ => ab(i.to_number(&arg(args, 0)))?,
+                };
+                Ok(Value::Num(n.$op()))
+            }
+        )+
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        pub(crate) mod scalar {
+            use super::*;
+
+            pub(crate) const BASE: u8 = 32;
+
+            #[allow(non_camel_case_types)]
+            #[repr(u8)]
+            enum Tag {
+                Decimal = BASE,
+                Floor,
+                $($entry,)+
+            }
+
+            pub(crate) const FLOOR: u8 = Tag::Floor as u8;
+
+            pub(crate) fn identify(native: usize) -> Option<u8> {
+                if native == globals::nf_parse_int as *const () as usize {
+                    return Some(Tag::Decimal as u8);
+                }
+                if native == nf_math_floor as *const () as usize {
+                    return Some(Tag::Floor as u8);
+                }
+                $(
+                    if native == $entry as *const () as usize {
+                        return Some(Tag::$entry as u8);
+                    }
+                )+
+                None
+            }
+
+            // Only pure unary Math operations can run in a numeric fill.
+            // Other scalar tags can have different coercion or exit rules.
+            pub(crate) fn unary_intrinsic(native: usize) -> Option<extern "C" fn(f64) -> f64> {
+                $(
+                    if native == $entry as *const () as usize {
+                        extern "C" fn apply(n: f64) -> f64 {
+                            n.$op()
+                        }
+                        return Some(apply);
+                    }
+                )+
+                None
+            }
+
+            pub(crate) fn evaluate(tag: u8, n: f64) -> Option<f64> {
+                match tag {
+                    t if t == Tag::Decimal as u8 => globals::decimal_prefix(n),
+                    t if t == Tag::Floor as u8 => Some(n.floor()),
+                    $(t if t == Tag::$entry as u8 => Some(n.$op()),)+
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+scalar_methods! {
+    pub(crate) nf_math_abs => abs,
+    nf_math_ceil => ceil,
+    nf_math_trunc => trunc,
+    nf_math_sin => sin,
+    nf_math_cos => cos,
+    nf_math_tan => tan,
+    nf_math_atan => atan,
+    nf_math_asin => asin,
+    nf_math_acos => acos,
+    nf_math_cbrt => cbrt,
+    nf_math_exp => exp,
+    nf_math_log => ln,
+    nf_math_log2 => log2,
+    nf_math_log10 => log10,
+    nf_math_sinh => sinh,
+    nf_math_cosh => cosh,
+    nf_math_tanh => tanh,
+    nf_math_asinh => asinh,
+    nf_math_acosh => acosh,
 }

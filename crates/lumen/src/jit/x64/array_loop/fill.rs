@@ -240,7 +240,7 @@ unsafe fn run(ctx: &JitCtx, p: &Fill, kernel: Kernel) -> Option<()> {
                 let Callable::Native(fun) = f.try_borrow().ok()?.call else {
                     return None;
                 };
-                args[i] = crate::builtins::unary_intrinsic(fun as usize)? as usize;
+                args[i] = crate::builtins::scalar::unary_intrinsic(fun as usize)? as usize;
             }
             _ => {}
         }

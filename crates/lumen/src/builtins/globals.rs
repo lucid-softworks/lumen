@@ -9,15 +9,7 @@ pub(super) fn install_globals(it: &mut Interp) {
         i.console.push(s.to_string());
         Ok(Value::Undefined)
     });
-    global_fn(it, "parseInt", 2, |i, _t, a| {
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
-        let radix = match arg(a, 1) {
-            Value::Undefined => 0,
-            v => ab(i.to_uint32(&v))?,
-        };
-        Ok(Value::Num(parse_int(&s, radix)))
-    });
+    global_fn(it, "parseInt", 2, nf_parse_int);
     global_fn(it, "parseFloat", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
         Ok(Value::Num(parse_float(&s)))
@@ -173,6 +165,14 @@ fn parse_int(s: &str, mut radix: u32) -> f64 {
     if !(2..=36).contains(&radix) {
         return f64::NAN;
     }
+    // A decimal prefix with more than 15 digits can exceed the exact
+    // integer range. Round once, not at each multiply and add. The prefix
+    // is ASCII, so the byte count always ends on a UTF-8 boundary.
+    if radix == 10 && body.len() > 15 {
+        let end = body.bytes().take_while(u8::is_ascii_digit).count();
+        let value = body[..end].parse::<f64>().unwrap_or(f64::NAN);
+        return if neg { -value } else { value };
+    }
     let mut acc = 0.0;
     let mut any = false;
     for c in body.chars() {
@@ -248,4 +248,45 @@ fn parse_float(s: &str) -> f64 {
         }
     }
     t[..pos].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+pub(crate) fn decimal_prefix(x: f64) -> Option<f64> {
+    // Fixed notation round-trips integral doubles. Negative zero alone
+    // stringifies as "0", whereas a negative fraction retains its sign.
+    if x == 0.0 {
+        Some(0.0)
+    } else if (1e-6..1e21).contains(&x.abs()) {
+        Some(x.trunc())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn nf_parse_int(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
+    if let [Value::Num(x), rest @ ..] = a {
+        let decimal = match rest.first() {
+            None | Some(Value::Undefined) => true,
+            Some(Value::Num(r)) => matches!(to_uint32(*r), 0 | 10),
+            _ => false,
+        };
+        if decimal {
+            if let Some(n) = decimal_prefix(*x) {
+                return Ok(Value::Num(n));
+            }
+        }
+    }
+    // Primitive strings are immutable, including across radix coercion.
+    let owned;
+    let s = if let Some(Value::Str(s)) = a.first() {
+        s.as_str()
+    } else {
+        owned = ab(i.to_string(&arg(a, 0)))?;
+        &owned
+    };
+    // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
+    let radix = match arg(a, 1) {
+        Value::Undefined => 0,
+        v => ab(i.to_uint32(&v))?,
+    };
+    Ok(Value::Num(parse_int(s, radix)))
 }

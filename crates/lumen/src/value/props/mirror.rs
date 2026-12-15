@@ -49,17 +49,22 @@ impl Props {
         if self.mirror_flags & MIRROR_OK == 0 {
             return;
         }
-        // Peek the value first: an object-element array (its very first push, typically) must
-        // not pay a buffer allocation just to invalidate it.
-        {
-            let p = &self.entries[slot].1;
-            let ok = matches!(p.value(), Value::Num(f) if f.to_bits() != MIRROR_HOLE)
-                && !p.accessor()
-                && p.writable();
-            if !ok {
-                self.mirror_invalidate();
-                return;
+        // Decode once and append the actual value. Check lockstep before
+        // growing, including on paths that inserted a run of absent slots.
+        let p = &self.entries[slot].1;
+        let value = match p.value() {
+            Value::Num(f)
+                if !p.accessor()
+                    && p.writable()
+                    && f.to_bits() != MIRROR_HOLE
+                    && self.elems.mirror_len() + pads + 1 == self.elems.len() =>
+            {
+                f
             }
+            _ => return self.mirror_invalidate(),
+        };
+        if !f64_exact_i32(value) {
+            self.mirror_flags &= !MIRROR_ALL_I32;
         }
         if pads > 0 {
             self.mirror_flags &= !MIRROR_NO_HOLES;
@@ -67,9 +72,7 @@ impl Props {
             self.elems
                 .mirror_extend(std::iter::repeat_n(f64::from_bits(MIRROR_HOLE), pads));
         }
-        self.elems.mirror_push(0.0);
-        let n = self.elems.mirror_len() - 1;
-        self.mirror_sync(n, slot, false); // freshly appended: never a pre-existing hole
+        self.elems.mirror_push(value);
     }
 
     /// One-load dense element read: `Some(f)` is the element's Num value; `None` means the
