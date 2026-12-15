@@ -42,7 +42,7 @@ mod weakrefs;
 pub(crate) use function_proto::nf_function_call;
 pub(crate) use math::{nf_math_floor, nf_math_random, nf_math_sqrt};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) use math::{nf_math_max, nf_math_pow};
+pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
