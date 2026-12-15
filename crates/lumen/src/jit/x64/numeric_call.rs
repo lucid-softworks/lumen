@@ -88,12 +88,16 @@ pub(super) fn emit(
         Vec::new()
     };
     let nested = !arms.is_empty();
-    let effects = effects::Plan::build(source, argc, layout);
+    let effects = if early.is_none() && !nested && table.is_none() {
+        effects::Plan::build(source, argc, layout)
+    } else {
+        None
+    };
     let mut setter = None;
     // On a true own boolean the RHS of || is unreachable. A false
     // value, getter, or any other type resumes at the original call.
     let mut first = 0;
-    if !nested && table.is_none() && early.is_none() {
+    if effects.is_none() && !nested && table.is_none() && early.is_none() {
         if let [Op::GetPropLocal(..) | Op::GetPropThis(..), Op::JumpIfTruePeek(t), ..] = ops {
             if *t > 1 && matches!(ops.get(*t as usize), Some(Op::JumpIfFalse(_))) {
                 first = *t as usize + 1;

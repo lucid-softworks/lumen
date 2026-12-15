@@ -1,4 +1,4 @@
-//! Straight-line leaves over one borrowed object. Prove every access and
+//! Scalar paths over one borrowed object. Prove every access and
 //! numeric input before the first effect. Once committed, the program has
 //! no calls, exits, allocations or changes to object ownership.
 use super::{Asm, JitLayout, Op, Source};
@@ -24,12 +24,16 @@ enum Step {
     Move(u8, u8),
     Const(u8, u64),
     Binary(u8, Op),
+    RequireFalse(u8),
+    Save(u8, u8),
+    Reload(u8, u8),
 }
 
 pub(super) struct Plan {
     shapes: [u32; 2],
     fields: Vec<Field>,
     steps: Vec<Step>,
+    preview: Vec<Step>,
 }
 
 impl Plan {
@@ -37,7 +41,7 @@ impl Plan {
         let [body @ .., Op::ReturnUndef] = source.jit_ops() else {
             return None;
         };
-        Self::parse(source, argc, layout, 0, body, None)
+        Self::parse(source, argc, layout, 0, body, None, true)
     }
 
     fn parse(
@@ -47,9 +51,10 @@ impl Plan {
         start: usize,
         body: &[Op],
         scratch: Option<u16>,
+        leaf: bool,
     ) -> Option<Self> {
         if argc > 1
-            || !(4..=48).contains(&body.len())
+            || !(4..=192).contains(&body.len())
             || layout.entry_writable != layout.entry_accessor
         {
             return None;
@@ -61,7 +66,17 @@ impl Plan {
         let mut shapes = None;
         let mut stores = 0;
         let mut local = None;
-        for (pc, &op) in body.iter().enumerate() {
+        let mut next = 0;
+        let mut conditional = false;
+        let mut budget = 48;
+        while next < body.len() {
+            let pc = next;
+            let op = body[pc];
+            next += 1;
+            budget -= 1;
+            if budget < 0 {
+                return None;
+            }
             let mut field = || {
                 let site = source.site(start + pc);
                 let (pair, slot) = site.common_slot()?;
@@ -132,6 +147,48 @@ impl Plan {
                     }
                     steps.push(Step::Read(stack.len() as u8, f.offset));
                     stack.push(f.written.unwrap_or(Kind::Number));
+                }
+                Op::JumpIfFalse(t) if leaf && cfg!(target_os = "linux") => {
+                    if stack.pop()? != Kind::Boolean
+                        || (t as usize) <= pc
+                        || t as usize > body.len()
+                    {
+                        return None;
+                    }
+                    conditional = true;
+                    steps.push(Step::RequireFalse(depth - 1));
+                    next = t as usize;
+                }
+                Op::UpdateProp(_, _, kind) => {
+                    use crate::bytecode::UpdKind::*;
+                    if depth >= 4
+                        || stack.pop()? != Kind::Object
+                        || !matches!(kind, PreInc | PreDec)
+                    {
+                        return None;
+                    }
+                    let idx = field()?;
+                    let f = &mut fields[idx];
+                    match f.written {
+                        None => f.input = true,
+                        Some(Kind::Number) => {}
+                        _ => return None,
+                    }
+                    let dst = depth - 1;
+                    steps.push(Step::Read(dst, f.offset));
+                    steps.push(Step::Const(depth, 1f64.to_bits()));
+                    steps.push(Step::Binary(
+                        dst,
+                        if matches!(kind, PreInc) {
+                            Op::Add
+                        } else {
+                            Op::Sub
+                        },
+                    ));
+                    steps.push(Step::Write(dst, f.offset, Kind::Number));
+                    f.written = Some(Kind::Number);
+                    stack.push(Kind::Number);
+                    stores += 1;
                 }
                 Op::AppendProp(..) => {
                     if stack.pop()? != Kind::Number
@@ -208,7 +265,37 @@ impl Plan {
         if !stack.is_empty() || stores < 2 {
             return None;
         }
+        // On SysV x64 xmm8..15 are volatile. Hold each pending value
+        // there until the last possible exit, forwarding the latest
+        // write on subsequent reads of the same checked slot.
+        let mut preview = Vec::new();
+        if conditional {
+            if stores > 8 {
+                return None;
+            }
+            let mut offsets = Vec::new();
+            for step in std::mem::take(&mut steps) {
+                match step {
+                    Step::Write(src, off, kind) => {
+                        let index = offsets.len() as u8;
+                        preview.push(Step::Save(index, src));
+                        offsets.push(off);
+                        steps.push(Step::Reload(0, index));
+                        steps.push(Step::Write(0, off, kind));
+                    }
+                    Step::Read(dst, off) => {
+                        if let Some(index) = offsets.iter().rposition(|&o| o == off) {
+                            preview.push(Step::Reload(dst, index as u8));
+                        } else {
+                            preview.push(step);
+                        }
+                    }
+                    _ => preview.push(step),
+                }
+            }
+        }
         Some(Self {
+            preview,
             shapes: shapes?,
             fields,
             steps,
@@ -294,6 +381,18 @@ impl Plan {
         a.mem(&[0x4d, 0x8b], 0x95, owner + 8);
         self.guard_shape(a, layout, restore, true);
         self.fields(a, layout, restore);
+        if !self.preview.is_empty() {
+            let failed = a.label();
+            // Bitwise operations may use both rcx and r10. Preserve
+            // the call kind and the helper argument across every exit.
+            a.bytes(&[0x51]);
+            Self::emit_steps(&self.preview, a, layout, Some(failed));
+            a.bytes(&[0x59, 0x41, 0x5a]);
+            a.jmp(ready);
+            a.bind(failed);
+            a.bytes(&[0x59]);
+            a.jmp(restore);
+        }
         a.bytes(&[0x41, 0x5a]);
         a.jmp(ready);
         a.bind(restore);
@@ -344,8 +443,12 @@ impl Plan {
     }
 
     pub(super) fn commit(&self, a: &mut Asm, layout: &JitLayout) {
+        Self::emit_steps(&self.steps, a, layout, None);
+    }
+
+    fn emit_steps(steps: &[Step], a: &mut Asm, layout: &JitLayout, miss: Option<usize>) {
         a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xeb]); // r11 = entries
-        for step in &self.steps {
+        for step in steps {
             match *step {
                 Step::Read(dst, off) => a.mem(
                     &[0xf2, 0x41, 0x0f, 0x10],
@@ -363,6 +466,16 @@ impl Plan {
                 Step::Move(dst, src) => a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3 | src]),
                 Step::Const(dst, bits) => super::super::numeric_loop::constant(a, dst, bits),
                 Step::Binary(dst, op) => binary(a, dst, op),
+                Step::Save(index, src) => {
+                    a.bytes(&[0x66, 0x44, 0x0f, 0x28, 0xc0 | index << 3 | src])
+                }
+                Step::Reload(dst, index) => {
+                    a.bytes(&[0x66, 0x41, 0x0f, 0x28, 0xc0 | dst << 3 | index])
+                }
+                Step::RequireFalse(src) => {
+                    a.bytes(&[0x66, 0x0f, 0x7e, 0xc0 | src << 3, 0xa8, 1]);
+                    a.jcc(0x85, miss.unwrap());
+                }
             }
         }
     }
@@ -461,7 +574,7 @@ pub(in crate::jit::x64) fn block(
     // A short attempt limit also bounds planner work for incompatible
     // shapes near the end of a long group.
     for &(end, scratch, input, output) in ends.iter().skip(1).rev().take(3) {
-        let Some(plan) = Plan::parse(source, 0, layout, pc, &ops[pc..end], scratch) else {
+        let Some(plan) = Plan::parse(source, 0, layout, pc, &ops[pc..end], scratch, false) else {
             continue;
         };
         let miss = a.label();
