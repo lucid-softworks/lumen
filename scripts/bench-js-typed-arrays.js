@@ -90,3 +90,38 @@ function limitedDiffusion(size, steps) {
   return checksum(new Uint8Array(field.buffer));
 }
 measure("limited", limitedDiffusion, [1021, 4093], 256);
+
+// Integer transport on a one-dimensional grid with variable permeability.
+// The source and destination swap on each step. Boundaries stay at zero.
+var density, nextDensity, permeability;
+function transportStep(limit) {
+  var i = 1;
+  while (true) {
+    var current = density[i];
+    var left = (density[i - 1] - current) | 0;
+    var right = (density[i + 1] - current) | 0;
+    var delta = (left >> permeability[i]) + (right >> permeability[i + 1]);
+    var amount = (current + delta) | 0;
+    if (amount < 0) amount = 0;
+    if (amount > 65535) amount = 65535;
+    nextDensity[i] = amount;
+    i = (i + 1) | 0;
+    if (i >= limit) break;
+  }
+}
+function transport(n, steps) {
+  density = new Int32Array(n);
+  nextDensity = new Int32Array(n);
+  permeability = new Uint8Array(n);
+  for (var i = 1; i < n - 1; ++i) {
+    density[i] = (i * 15731) & 65535;
+    permeability[i] = 2 + (i % 4);
+  }
+  permeability[n - 1] = 2;
+  for (var t = 0; t < steps; ++t) {
+    transportStep(n - 1);
+    var tmp = density; density = nextDensity; nextDensity = tmp;
+  }
+  return checksum(new Uint8Array(density.buffer));
+}
+measure("transport", transport, [1031, 4133], 256);

@@ -1,8 +1,10 @@
 //! Backedge-only continuation for control flow between numeric expressions.
-//! External branches still enter the ordinary body. Internal edges preserve
-//! only the preheader's guarded views and one numeric entry point. Unsupported
-//! operations, user calls, polling and misses permanently leave this entry
-//! until another ordinary backedge. Each statement commits in program order.
+//! External branches enter the ordinary body. The integer version restores
+//! all dirty slots on a miss before handing control back to the baseline.
+//! Guarded views and a pure callee survive internal edges only. A poll,
+//! observable call or unsupported operation exits at the current statement.
+#[path = "integers.rs"]
+mod integers;
 use super::{calls, owner, views::Views, Asm, Op, Source};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
@@ -156,6 +158,9 @@ pub(in super::super) fn emit(
     region.views.limit(8 - region.promoted.len());
     let entry = region.numbers.clone();
     let facts = numeric_facts(&ops[head..=jump], head);
+    integers::emit(
+        a, source, pcs, head, jump, layout, leaders, interp, &region, &facts,
+    );
     let mut pc = head;
     let mut live = true;
     while pc <= jump {

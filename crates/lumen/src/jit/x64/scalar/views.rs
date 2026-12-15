@@ -15,6 +15,9 @@ pub(super) enum Key {
 #[derive(Clone, Default)]
 pub(super) struct Views(Vec<(u32, TaKind)>, usize);
 impl Views {
+    pub(super) fn entries(&self) -> &[(u32, TaKind)] {
+        &self.0
+    }
     pub(super) fn kind(&self, name: u32) -> Option<TaKind> {
         self.0
             .iter()
