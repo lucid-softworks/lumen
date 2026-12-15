@@ -3,7 +3,7 @@
 //! or observable frame inspection can finish here. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
 #[path = "numeric_call/branches.rs"]
-mod branches;
+pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};

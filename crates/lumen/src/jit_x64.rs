@@ -1621,9 +1621,13 @@ fn emit_code(
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
+    let mut leaders = vec![false; ops.len()];
     #[cfg(target_os = "linux")]
     let mut loop_resume = pcs.clone();
     for (pc, op) in ops.iter().enumerate() {
+        if let Op::Jump(head) | Op::JumpIfFalse(head) = *op {
+            leaders[head as usize] = true;
+        }
         if let Op::Jump(head) = *op {
             if (head as usize) < pc {
                 back_edges[head as usize] = Some(pc);
@@ -1757,6 +1761,8 @@ fn emit_code(
                     chunk,
                     &pcs,
                     pc,
+                    layout,
+                    &leaders,
                     entries[6],
                     &mut scalar_read_stub,
                     &mut typed_store_stub,

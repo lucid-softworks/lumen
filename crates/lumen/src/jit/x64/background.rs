@@ -32,6 +32,7 @@ pub(super) struct Site {
     pub code_unit: bool,
     pub length: bool,
     pub typeof_tag: Option<u8>,
+    pub view: Option<crate::value::TaKind>,
 }
 
 impl Site {
@@ -59,6 +60,7 @@ impl Site {
             | Op::UpdateNameCached(_, c, _)
             | Op::StoreNameCached(_, c) => {
                 site.cache = chunk.jit_name_cache_ptr(c);
+                site.view = chunk.jit_name_view(c);
             }
             Op::GetProp(_, c)
             | Op::GetMethod(_, c)

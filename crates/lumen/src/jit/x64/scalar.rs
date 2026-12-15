@@ -2,6 +2,8 @@
 //! Each guard miss resumes at the first opcode with the original stack and
 //! locals. Interior bytecode labels retain their normal, unfused entries.
 use super::{Asm, Op, Source};
+#[path = "scalar/views.rs"]
+mod views;
 
 fn bitwise(op: Op) -> bool {
     matches!(
@@ -29,6 +31,20 @@ fn end(source: &Source<'_>, start: usize) -> Option<usize> {
                 floor = depth;
             }
             Op::Neg if depth > floor => operators += 1,
+            Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::EqEq
+            | Op::StrictEq
+            | Op::NotEq
+            | Op::StrictNotEq
+                if depth == 2
+                    && names.is_empty()
+                    && matches!(ops.get(pc + 1), Some(Op::JumpIfFalse(_))) =>
+            {
+                return Some(pc + 1)
+            }
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -115,6 +131,8 @@ pub(super) fn emit(
     source: &Source<'_>,
     pcs: &[usize],
     pc: usize,
+    layout: &crate::value::JitLayout,
+    leaders: &[bool],
     borrow: usize,
     element_stub: &mut Option<(usize, usize)>,
     stores: &mut Option<(usize, usize, usize, usize)>,
@@ -122,12 +140,13 @@ pub(super) fn emit(
     let ops = source.jit_ops();
     let mut start = pc;
     let mut view = None;
+    let mut known = views::Views::default();
     let mut numeric = Vec::new();
     let fallback = a.label();
     // Successful straight-line runs only touch trivial local slots and
     // unshared bytes. A separate entry at every original pc prevents other
     // branches from consuming these proofs. No proof survives a helper.
-    while start < pc + 96 {
+    while start < pc + 192 && (start == pc || !leaders.get(start).copied().unwrap_or(true)) {
         let Some(last) = end(source, start) else {
             break;
         };
@@ -140,9 +159,28 @@ pub(super) fn emit(
         let mut pos = start;
         while pos <= last {
             match ops[pos] {
-                Op::LoadName(name, _) => names.push((name, source.site(pos).cache)),
+                Op::LoadName(name, _) => names.push((name, source.site(pos))),
                 Op::GetElem => {
-                    let (name, binding) = names.pop().unwrap();
+                    let (name, site) = names.pop().unwrap();
+                    let binding = site.cache;
+                    if site.view.is_some_and(|kind| {
+                        known.access(
+                            a,
+                            layout,
+                            name,
+                            binding,
+                            kind,
+                            borrow,
+                            miss,
+                            depth - 1,
+                            false,
+                            bitwise(ops[pos - 1]),
+                        )
+                    }) {
+                        view = Some(name);
+                        pos += 1;
+                        continue;
+                    }
                     let reuse = view == Some(name);
                     if !reuse {
                         owner(a, binding, borrow, miss);
@@ -154,7 +192,17 @@ pub(super) fn emit(
                     super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
                     a.bytes(&[0x66, 0x0f, 0x57, 0xc5 | (depth - 1) << 3]);
                 }
-                Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
+                Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::EqEq
+                | Op::StrictEq
+                | Op::NotEq
+                | Op::StrictNotEq
+                | Op::StoreLocal(_)
+                | Op::SetElem
+                | Op::SetElemDrop => break,
                 Op::LoadLocal(slot) => {
                     let off = i32::from(slot) * 16;
                     if !numeric.contains(&slot) {
@@ -202,6 +250,9 @@ pub(super) fn emit(
             pos += 1;
         }
         match ops[last] {
+            Op::JumpIfFalse(target) => {
+                super::numeric_call::branches::branch(a, ops[last - 1], 2, pcs[target as usize]);
+            }
             Op::StoreLocal(slot) => {
                 let off = i32::from(slot) * 16;
                 if !numeric.contains(&slot) {
@@ -220,13 +271,20 @@ pub(super) fn emit(
                 a.add_sp(16);
             }
             Op::SetElem | Op::SetElemDrop => {
-                let (name, binding) = names.pop().unwrap();
-                let reuse = view == Some(name);
-                if !reuse {
-                    owner(a, binding, borrow, miss);
+                let (name, site) = names.pop().unwrap();
+                let binding = site.cache;
+                if site.view.is_some_and(|kind| {
+                    known.access(a, layout, name, binding, kind, borrow, miss, 0, true, false)
+                }) {
                     view = Some(name);
+                } else {
+                    let reuse = view == Some(name);
+                    if !reuse {
+                        owner(a, binding, borrow, miss);
+                        view = Some(name);
+                    }
+                    store(a, stores, reuse, miss);
                 }
-                store(a, stores, reuse, miss);
                 if matches!(ops[last], Op::SetElem) {
                     a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xca]);
                     a.store_pair_r13(0);
@@ -236,7 +294,10 @@ pub(super) fn emit(
             _ => unreachable!(),
         }
         start = last + 1;
-        if !matches!(ops[last], Op::StoreLocal(_) | Op::SetElemDrop) {
+        if !matches!(
+            ops[last],
+            Op::StoreLocal(_) | Op::SetElemDrop | Op::JumpIfFalse(_)
+        ) {
             break;
         }
     }

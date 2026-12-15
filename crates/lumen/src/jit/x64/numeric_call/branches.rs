@@ -63,7 +63,7 @@ pub(super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<u8>>> {
     Some(depths)
 }
 
-pub(super) fn branch(a: &mut Asm, op: Op, depth: u8, target: usize) {
+pub(in super::super) fn branch(a: &mut Asm, op: Op, depth: u8, target: usize) {
     // Orient ordered comparisons as > or >= so unordered always takes
     // the false edge. Equality needs a separate parity check for NaN.
     let (left, right) = if matches!(op, Op::Lt | Op::Le) {
