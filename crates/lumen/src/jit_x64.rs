@@ -2523,6 +2523,9 @@ fn emit_code(
                                 retry,
                             );
                         if !numeric
+                            && !elements::borrowed(
+                                &mut a, chunk, layout, &pcs, pc, &mut element_stub, retry,
+                            )
                             && !predicates::consume_field(&mut a, chunk, layout, &pcs, pc, retry)
                         {
                             if matches!(op, Op::GetMethod(..)) {

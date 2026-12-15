@@ -146,3 +146,86 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }
+
+// Consume an object-valued data property and a pure index without
+// materializing either operand. The original owner keeps the receiver
+// rooted through the non-calling dense/typed probe. A computed method
+// acquires its receiver only once lookup has succeeded.
+pub(super) fn borrowed(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+    stub: &mut Option<usize>,
+    retry: usize,
+) -> bool {
+    use super::{Op, PropRecv};
+    let [Op::GetPropThis(..) | Op::GetPropLocal(..), index, op @ (Op::GetElem | Op::GetMethodElem), _, ..] =
+        &source.jit_ops()[pc..]
+    else {
+        return false;
+    };
+    let Some([.., strong]) = prop_probe_offsets(layout) else {
+        return false;
+    };
+    match *index {
+        Op::LoadLocal(s) => {
+            let off = i32::from(s) * 16;
+            a.mem(&[0x41, 0x80], 0xbf, off);
+            a.bytes(&[4]);
+            a.jcc(0x85, retry);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87, off + 8);
+            super::predicates::unpack_object(a, retry);
+        }
+        Op::Const(k) => {
+            let Some(bits) = source.jit_const_num(k) else {
+                return false;
+            };
+            super::numeric_loop::constant(a, 0, bits);
+            super::predicates::unpack_object(a, retry);
+        }
+        Op::GetPropThis(..) | Op::GetPropLocal(..) => {
+            let site = source.site(pc + 1);
+            if site.preferred.is_none() && site.own_pair.is_none() {
+                return false;
+            }
+            let recv = match *index {
+                Op::GetPropLocal(s, ..) => PropRecv::Slot(s),
+                _ => PropRecv::This,
+            };
+            super::predicates::unpack_object(a, retry);
+            a.bytes(&[0x66, 0x49, 0x0f, 0x6e, 0xda]); // xmm3 = borrowed receiver
+            if !super::emit_site_word(a, layout, site, Some(recv), retry) {
+                a.jmp(retry);
+                return true;
+            }
+            a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2]); // xmm0 = packed key
+                                                      // Packed tags and numeric NaNs both fail the index check.
+            a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xda]);
+        }
+        _ => return false,
+    }
+    let method = matches!(op, Op::GetMethodElem);
+    if method {
+        a.add_sp(16);
+    }
+    let entry = *stub.get_or_insert_with(|| a.label());
+    a.bytes(&[0xe8]);
+    a.rel32(entry);
+    a.bytes(&[0x85, 0xc0]);
+    if method {
+        let hit = a.label();
+        a.jcc(0x85, hit);
+        a.add_sp(-16);
+        a.jmp(retry);
+        a.bind(hit);
+        a.bytes(&[0x4c, 0x89, 0xd2, 0xb8, 8, 0, 0, 0]);
+        a.inc_strong_rdx(strong);
+        a.store_pair_r13(-32);
+    } else {
+        a.jcc(0x84, retry);
+    }
+    a.jmp(pcs[pc + 3]);
+    true
+}
