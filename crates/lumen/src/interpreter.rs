@@ -6,6 +6,7 @@
 
 mod arrays;
 mod bindings;
+pub(crate) mod buffers;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
@@ -1104,7 +1105,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: crate::fasthash::FastMap<usize, Vec<u8>>,
+    pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,

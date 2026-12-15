@@ -21,6 +21,10 @@ mod search;
 mod direct;
 #[path = "jit/x64/elements.rs"]
 mod elements;
+#[path = "jit/x64/typed.rs"]
+mod typed;
+#[path = "jit/x64/scalar.rs"]
+mod scalar;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
 #[path = "jit/x64/field_math.rs"]
@@ -1611,6 +1615,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut typed_store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
@@ -1631,6 +1636,7 @@ fn emit_code(
     #[cfg(target_os = "linux")]
     let mut field_run_end = 0;
     let mut string_call_end = 0;
+    let mut scalar_end = 0;
     let mut indexed_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
@@ -1645,6 +1651,13 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadLocal(_) | Op::Const(_)) {
+            if let Some(entries) = prop_probes {
+                if let Some(end) = scalar::emit(&mut a, chunk, &pcs, pc, entries[6], &mut element_stub, &mut typed_store_stub) {
+                    scalar_end = end;
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
@@ -2351,6 +2364,29 @@ fn emit_code(
                 a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
+            Op::SetElem | Op::SetElemDrop if layout.valid => {
+                let (stub, _) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+                let slow = a.label();
+                let done = a.label();
+                a.bytes(&[0xe8]);
+                a.rel32(stub);
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, slow);
+                // The stack receiver was checked for a second strong owner.
+                a.bytes(&[0x49, 0xff, 0x8a]);
+                a.bytes(&rc_strong.to_le_bytes());
+                if matches!(op, Op::SetElem) {
+                    a.load_pair_r13(-16);
+                    a.store_pair_r13(-48);
+                    a.add_sp(-32);
+                } else {
+                    a.add_sp(-48);
+                }
+                a.jmp(done);
+                a.bind(slow);
+                a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
+                a.bind(done);
+            }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
             Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
                 let slow = a.label();
@@ -2359,6 +2395,28 @@ fn emit_code(
                 if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
                     a.jmp(done);
                     a.bind(slow);
+                    let generic = a.label();
+                    let (_, borrowed) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+                    // A local owns its receiver throughout the leaf.
+                    let off = i32::from(*slot) * 16;
+                    a.load_byte_r15(off);
+                    a.bytes(&[0x83, 0xf8, 8]);
+                    a.jcc(0x85, generic);
+                    a.bytes(&[0x4d, 0x8b, 0x97]);
+                    a.bytes(&(off + 8).to_le_bytes());
+                    a.bytes(&[0xe8]);
+                    a.rel32(borrowed);
+                    a.bytes(&[0x85, 0xc0]);
+                    a.jcc(0x84, generic);
+                    if keep {
+                        a.load_pair_r13(-16);
+                        a.store_pair_r13(-32);
+                        a.add_sp(-16);
+                    } else {
+                        a.add_sp(-32);
+                    }
+                    a.jmp(done);
+                    a.bind(generic);
                     a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
                     a.bind(done);
                 } else {
@@ -2557,6 +2615,9 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if let Some(stub) = typed_store_stub {
+        typed::store(&mut a, stub, layout, rc_strong);
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);

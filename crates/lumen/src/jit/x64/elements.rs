@@ -68,7 +68,8 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, miss);
+    let typed = a.label();
+    a.jcc(0x84, typed);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&exotic.to_le_bytes());
     let ordinary = a.label();
@@ -133,6 +134,8 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
         miss,
     );
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(typed);
+    super::typed::read(a, layout, miss);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }

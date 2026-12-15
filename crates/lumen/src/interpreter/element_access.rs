@@ -5,6 +5,20 @@ use crate::value::{Gc, TaInfo, Value};
 use std::rc::Rc;
 
 impl Interp {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn remember_view(&mut self, object: &Gc) {
+        let receiver = Rc::as_ptr(object) as usize;
+        let Some(&info) = self.typed_arrays.get(&receiver) else {
+            return;
+        };
+        if !info.kind.is_bigint()
+            && !self.shared_buffers.contains_key(&info.buffer)
+            && !self.immutable_buffers.contains(&info.buffer)
+        {
+            self.array_buffers.remember(receiver, info);
+        }
+    }
+
     /// Read a numeric TypedArray key without materializing its property-key string.
     ///
     /// Returning `Some(undefined)` for a non-index numeric key is intentional: canonical
@@ -46,12 +60,8 @@ impl Interp {
         if self.shared_buffers.contains_key(&info.buffer) {
             let info = *info;
             self.ta_write(&info, index, value);
-        } else if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
-            if let Some(range) = element_range(info, index, buf.len()) {
-                let mut bytes = [0; 8];
-                let len = info.kind.write_into(value, &mut bytes);
-                buf[range].copy_from_slice(&bytes[..len]);
-            }
+        } else {
+            self.array_buffers.overwrite(info, index, value);
         }
         true
     }
@@ -60,7 +70,11 @@ impl Interp {
 // Derive bounds from the same live buffer borrow used for the access. A fixed
 // view must fit in its entirety, even when only its first element is requested.
 #[inline]
-fn element_range(info: &TaInfo, index: usize, bytes: usize) -> Option<std::ops::Range<usize>> {
+pub(super) fn element_range(
+    info: &TaInfo,
+    index: usize,
+    bytes: usize,
+) -> Option<std::ops::Range<usize>> {
     let width = info.kind.elsize();
     let available = bytes.checked_sub(info.offset)? / width;
     if index >= available || (!info.track && (info.len > available || index >= info.len)) {
@@ -243,6 +257,64 @@ mod tests {
             engine.set_tier(tier);
             engine.set_tier_threshold(0);
             match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
+
+    #[test]
+    fn typed_view_cache_rechecks_aliases_and_live_storage() {
+        let script = r#"
+            function check(x) { if (!x) throw Error("stale view"); }
+            var b = new ArrayBuffer(32, {maxByteLength: 4096});
+            var view = new Int32Array(b, 4, 4);
+            var fixed = view, tracking = new Uint8Array(b, 4);
+            function put(k, v) { return view[k] = v; }
+            function get(k) { return view[k]; }
+            function poke(k, v) { tracking[k] = v; }
+            for (var i=0; i<128; ++i) {
+                check(put(i & 3, i) === i && get(i & 3) === i);
+                poke(0, i);
+                check(get(0) === i);
+            }
+            check(Object.is(put(-0, -0), -0) && get(0) === 0);
+            check(put(0, 2 ** 63 + 2048) === 2 ** 63 + 2048 && get(0) === 2048);
+            put(0, Infinity); check(get(0) === 0);
+            put(0, 123);
+            b.resize(12);
+            check(get(0) === undefined && tracking[0] === 123);
+            put(0, 99); check(tracking[0] === 123);
+            b.resize(4096);
+            check(get(0) === 123 && get(3) === 0);
+            poke(4091, 53); check(tracking[4091] === 53);
+            var copy = b.transfer();
+            put(0, 7); poke(0, 9);
+            check(get(0) === undefined && new Uint8Array(copy)[4] === 123);
+            var views = [];
+            for (var i=0; i<130; ++i) views.push(new Int16Array(2));
+            for (var i=0; i<130; ++i) { view = views[i]; put(1, i); }
+            for (var i=0; i<130; ++i) { view = views[i]; check(get(1) === i); }
+            view = new Float32Array(4);
+            check(put(0, 1.1) === 1.1 && get(0) === Math.fround(1.1));
+            check(Object.is(put(2, -0), -0) && Object.is(get(2), -0));
+            check(Number.isNaN(put(3, NaN)) && Number.isNaN(get(3)));
+            view = new Uint8ClampedArray(1);
+            put(0, 2.5); check(get(0) === 2);
+            put(0, 3.5); check(get(0) === 4);
+            view = new BigInt64Array(1);
+            put(0, 23n); check(get(0) === 23n);
+            view = {set 0(x) { throw x; }};
+            var caught = false;
+            try { put(0, 123); } catch(e) { caught = e === 123; }
+            check(caught);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            match engine.eval(script, false).unwrap() {
                 Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
             }

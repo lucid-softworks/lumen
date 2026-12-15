@@ -2,6 +2,8 @@
 //! the caller's operand stack. Only expressions with no calls, writes, coercions
 //! or observable frame inspection can finish here. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
+#[path = "numeric_call/branches.rs"]
+mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
@@ -46,8 +48,10 @@ pub(super) fn emit(
         return None;
     }
     let table = (argc != 0).then(|| classify::table(chunk)).flatten();
+    let flow = branches::depths(chunk, argc);
     let body = match ops {
         _ if table.is_some() => &ops[..0],
+        _ if flow.is_some() => ops,
         [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
         _ => return None,
     };
@@ -55,11 +59,11 @@ pub(super) fn emit(
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some());
+    let mut depth = u8::from(table.is_some() || flow.is_some());
     let mut reads_this = false;
     let mut objects = 0u8;
     let mut numbers = 0u8;
-    for &op in body {
+    for &op in if flow.is_some() { &[] } else { body } {
         match op {
             Op::LoadName(..) if argc == 0 && body.len() == 1 => depth += 1,
             Op::LoadLocal(s) if (s as usize) < argc => {
@@ -124,8 +128,30 @@ pub(super) fn emit(
         label
     });
     depth = 0;
-    for &op in body {
+    let labels: Vec<_> = flow.iter().flatten().map(|_| a.label()).collect();
+    let finish = a.label();
+    for (pc, &op) in body.iter().enumerate() {
+        if let Some(depths) = &flow {
+            a.bind(labels[pc]);
+            let Some(d) = depths[pc] else { continue };
+            depth = d;
+        }
         match op {
+            Op::Jump(target) => a.jmp(labels[target as usize]),
+            Op::Return => a.jmp(finish),
+            Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::EqEq
+            | Op::NotEq
+            | Op::StrictEq
+            | Op::StrictNotEq => {
+                let Op::JumpIfFalse(target) = body[pc + 1] else {
+                    unreachable!()
+                };
+                branches::branch(a, op, depth, labels[target as usize]);
+            }
             Op::LoadName(..) => {
                 // The identity-checked callee keeps this exact environment alive.
                 // Test its generation before dereferencing the cached binding.
@@ -187,6 +213,7 @@ pub(super) fn emit(
             }
         }
     }
+    a.bind(finish);
     poll(a, depth_off, tick, miss);
     a.bytes(&[0x49, 0x8b, 0x95]);
     a.bytes(&(callee + 8).to_le_bytes()); // rdx=callee RcBox

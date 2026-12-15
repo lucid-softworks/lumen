@@ -8055,6 +8055,8 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
         {
             let value = *value;
             if !obj.borrow().ic_plain.get() && i.fast_typed_array_set(obj, *key, value) {
+                #[cfg(target_arch = "x86_64")]
+                i.remember_view(obj);
                 sp = sp.sub(3);
                 // Both Number operands are trivially droppable.
                 drop(sp.read());
@@ -8108,7 +8110,12 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
             let local = unsafe { &*ctx.slots.add(slot as usize) };
             if let (Value::Obj(o), Value::Num(n)) = (local, &key) {
                 match i.fast_set_elem(o, *n, value) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        #[cfg(target_arch = "x86_64")]
+                        if !i.typed_arrays.is_empty() && !o.borrow().ic_plain.get() {
+                            i.remember_view(o);
+                        }
+                    }
                     Err(back) => {
                         let object = local.clone();
                         let property_key = i.to_property_key(&key)?;
@@ -8417,6 +8424,8 @@ pub(crate) unsafe extern "C" fn jit_get_elem(
         if let (Value::Obj(obj), Value::Num(key)) = (&*sp.sub(2), &*sp.sub(1)) {
             if !obj.borrow().ic_plain.get() {
                 if let Some(value) = i.fast_typed_array_get(obj, *key) {
+                    #[cfg(target_arch = "x86_64")]
+                    i.remember_view(obj);
                     sp = sp.sub(2);
                     // The numeric key needs no drop. Replace the owned receiver.
                     *sp = value;
@@ -8433,7 +8442,14 @@ pub(crate) unsafe extern "C" fn jit_get_elem(
     let result = match (&*ctx.chunk).ops[pc as usize] {
         Op::GetElemLocal(slot) => {
             debug_assert!(!ctx.slots_packed);
-            get_element(i, &*ctx.slots.add(slot as usize), &key)
+            let local = &*ctx.slots.add(slot as usize);
+            #[cfg(target_arch = "x86_64")]
+            if let (Value::Obj(o), Value::Num(_)) = (local, &key) {
+                if !i.typed_arrays.is_empty() && !o.borrow().ic_plain.get() {
+                    i.remember_view(o);
+                }
+            }
+            get_element(i, local, &key)
         }
         Op::GetElem => {
             sp = sp.sub(1);
