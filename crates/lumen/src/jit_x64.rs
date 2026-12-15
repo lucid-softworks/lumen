@@ -1688,6 +1688,7 @@ fn emit_code(
     let mut field_run_end = 0;
     let mut string_call_end = 0;
     let mut indexed_end = 0;
+    let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1760,6 +1761,9 @@ fn emit_code(
                 a.bind(resume);
                 loop_resume[pc] = resume;
             }
+        }
+        if pc >= effects_end && matches!(op, Op::LoadThis | Op::GetPropThis(..)) {
+            effects_end = numeric_call::block(&mut a, chunk, layout, &pcs, pc);
         }
         if matches!(op, Op::LoadThis | Op::LoadLocal(_)) {
             match ops.get(pc + 1) {

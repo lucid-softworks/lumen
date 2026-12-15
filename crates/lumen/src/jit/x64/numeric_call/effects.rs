@@ -37,6 +37,17 @@ impl Plan {
         let [body @ .., Op::ReturnUndef] = source.jit_ops() else {
             return None;
         };
+        Self::parse(source, argc, layout, 0, body, None)
+    }
+
+    fn parse(
+        source: &Source<'_>,
+        argc: usize,
+        layout: &JitLayout,
+        start: usize,
+        body: &[Op],
+        scratch: Option<u16>,
+    ) -> Option<Self> {
         if argc > 1
             || !(4..=48).contains(&body.len())
             || layout.entry_writable != layout.entry_accessor
@@ -52,7 +63,7 @@ impl Plan {
         let mut local = None;
         for (pc, &op) in body.iter().enumerate() {
             let mut field = || {
-                let site = source.site(pc);
+                let site = source.site(start + pc);
                 let (pair, slot) = site.common_slot()?;
                 if *shapes.get_or_insert(pair) != pair || site.cache == 0 {
                     return None;
@@ -81,13 +92,17 @@ impl Plan {
                 Op::LoadThis if argc == 0 => stack.push(Kind::Object),
                 Op::LoadLocal(0) if argc == 1 => stack.push(Kind::Object),
                 Op::Dup if stack.last() == Some(&Kind::Object) => stack.push(Kind::Object),
-                Op::LoadLocal(s) if s as usize == argc => {
-                    stack.push(local?);
+                Op::LoadLocal(s) if s == scratch.unwrap_or(argc as u16) => {
+                    stack.push(if scratch.is_some() {
+                        Kind::Number
+                    } else {
+                        local?
+                    });
                     steps.push(Step::Move(depth, 4));
                 }
-                Op::StoreLocal(s) if s as usize == argc => {
+                Op::StoreLocal(s) if s == scratch.unwrap_or(argc as u16) => {
                     let k = stack.pop()?;
-                    if k == Kind::Object {
+                    if k == Kind::Object || (scratch.is_some() && k != Kind::Number) {
                         return None;
                     }
                     local = Some(k);
@@ -117,6 +132,20 @@ impl Plan {
                     }
                     steps.push(Step::Read(stack.len() as u8, f.offset));
                     stack.push(f.written.unwrap_or(Kind::Number));
+                }
+                Op::AppendProp(..) => {
+                    if stack.pop()? != Kind::Number
+                        || stack.pop()? != Kind::Number
+                        || stack.pop()? != Kind::Object
+                    {
+                        return None;
+                    }
+                    let idx = field()?;
+                    let f = &mut fields[idx];
+                    f.written = Some(Kind::Number);
+                    steps.push(Step::Binary(depth - 2, Op::Add));
+                    steps.push(Step::Write(depth - 2, f.offset, Kind::Number));
+                    stores += 1;
                 }
                 Op::SetProp(..)
                 | Op::SetPropDrop(..)
@@ -190,7 +219,7 @@ impl Plan {
     // Validate every offset against the live ICs once per new layout.
     // A published shape proves only the mapping of keys to slots. All
     // length, tag and attribute checks still run on every invocation.
-    fn guard_shape(&self, a: &mut Asm, layout: &JitLayout, miss: usize) {
+    fn guard_shape(&self, a: &mut Asm, layout: &JitLayout, miss: usize, adaptive: bool) {
         use crate::bytecode::{
             CallIc, IcState, IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS,
         };
@@ -219,6 +248,11 @@ impl Plan {
             a.bytes(&[0x41, 0x81, 0xfb]);
             a.bytes(&shape.to_le_bytes());
             a.jcc(0x84, hit);
+        }
+        if !adaptive {
+            a.jmp(miss);
+            a.bind(hit);
+            return;
         }
         a.bytes(&[0x45, 0x85, 0xdb]);
         a.jcc(0x84, miss); // zero is the empty alternate
@@ -258,7 +292,17 @@ impl Plan {
         let ready = a.label();
         a.bytes(&[0x41, 0x52]); // save helper argument
         a.mem(&[0x4d, 0x8b], 0x95, owner + 8);
-        self.guard_shape(a, layout, restore);
+        self.guard_shape(a, layout, restore, true);
+        self.fields(a, layout, restore);
+        a.bytes(&[0x41, 0x5a]);
+        a.jmp(ready);
+        a.bind(restore);
+        a.bytes(&[0x41, 0x5a]);
+        a.jmp(miss);
+        a.bind(ready);
+    }
+
+    fn fields(&self, a: &mut Asm, layout: &JitLayout, restore: usize) {
         let length = layout.obj_from_rc + layout.obj_props + layout.props_entries;
         a.mem(&[0x49, 0x81], 0xba, length as i32);
         let max = self
@@ -297,12 +341,6 @@ impl Plan {
             }
         }
         a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xe8]); // xmm5 = entries through ownership checks
-        a.bytes(&[0x41, 0x5a]);
-        a.jmp(ready);
-        a.bind(restore);
-        a.bytes(&[0x41, 0x5a]);
-        a.jmp(miss);
-        a.bind(ready);
     }
 
     pub(super) fn commit(&self, a: &mut Asm, layout: &JitLayout) {
@@ -357,4 +395,101 @@ fn binary(a: &mut Asm, dst: u8, op: Op) {
         super::super::array_loop::truncate(a, dst + 1, true);
         a.bitop_result(&op, dst);
     }
+}
+
+// Share one receiver proof across a straight-line group inside a larger
+// function. Keep ordinary entries for every interior branch target.
+// A local may be carried in xmm4 only when it starts as a number or
+// is overwritten before its first read, and its old value needs no drop.
+pub(in crate::jit::x64) fn block(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+) -> usize {
+    if super::prop_probe_offsets(layout).is_none() {
+        return pc;
+    }
+    let ops = source.jit_ops();
+    let mut ends = Vec::new();
+    let mut scratch = None;
+    let mut input = false;
+    let mut output = false;
+    for (i, op) in ops[pc..ops.len() - 1].iter().take(48).enumerate() {
+        match *op {
+            Op::LoadLocal(s) | Op::StoreLocal(s) => {
+                if *scratch.get_or_insert(s) != s {
+                    break;
+                }
+                if matches!(op, Op::StoreLocal(_)) {
+                    output = true
+                } else if !output {
+                    input = true
+                }
+            }
+            Op::SetPropThisDrop(..) | Op::AppendProp(..) | Op::SetPropDrop(..) => {
+                ends.push((pc + i + 1, scratch, input, output));
+            }
+            Op::Const(_)
+            | Op::LoadThis
+            | Op::Dup
+            | Op::GetProp(..)
+            | Op::GetPropThis(..)
+            | Op::SetProp(..)
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::EqEq
+            | Op::StrictEq
+            | Op::NotEq
+            | Op::StrictNotEq
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge => {}
+            _ => break,
+        }
+    }
+    // A short attempt limit also bounds planner work for incompatible
+    // shapes near the end of a long group.
+    for &(end, scratch, input, output) in ends.iter().skip(1).rev().take(3) {
+        let Some(plan) = Plan::parse(source, 0, layout, pc, &ops[pc..end], scratch) else {
+            continue;
+        };
+        let miss = a.label();
+        if let Some(s) = scratch {
+            let off = i32::from(s) * 16;
+            a.load_byte_r15(off);
+            if input {
+                a.bytes(&[0x83, 0xf8, 4]);
+                a.jcc(0x85, miss);
+                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0xa7, off + 8);
+            } else {
+                a.bytes(&[0x83, 0xf8, 4]);
+                a.jcc(0x87, miss);
+            }
+        }
+        super::super::emit_prop_receiver(a, super::super::PropRecv::This, miss);
+        plan.guard_shape(a, layout, miss, false);
+        plan.fields(a, layout, miss);
+        plan.commit(a, layout);
+        if let Some(s) = scratch.filter(|_| output) {
+            let off = i32::from(s) * 16;
+            a.mem(&[0x41, 0xc6], 0x87, off);
+            a.bytes(&[4]);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0xa7, off + 8);
+        }
+        a.jmp(pcs[end]);
+        a.bind(miss);
+        return end;
+    }
+    pc
 }

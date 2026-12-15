@@ -6,6 +6,7 @@
 mod classify;
 #[path = "numeric_call/effects.rs"]
 mod effects;
+pub(super) use effects::block;
 #[path = "numeric_call/forward.rs"]
 mod forward;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
