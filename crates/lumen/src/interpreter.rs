@@ -5535,7 +5535,7 @@ impl Interp {
         // JIT body; otherwise the bytecode VM.
         let mut jit_code = None;
         if matches!(self.tier, crate::bytecode::Tier::Jit) {
-            if chunk.jit.get().is_none() && !chunk.sample_fields(func, self.tier_threshold) {
+            if chunk.jit.get().is_none() {
                 let layout = *self
                     .jit_layout
                     .get_or_init(|| crate::value::jit_layout(&self.object_proto));

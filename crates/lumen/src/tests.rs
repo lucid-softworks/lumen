@@ -199,7 +199,7 @@ fn jit_borrowed_binding_fields_retry_before_observable_reads() {
     let expected = "true:4:9:true:true:15:TypeError:2";
     assert_eq!(run(script), expected);
     assert_eq!(run_jit(script), expected);
-    // Exercise the first-tier feedback path as well as forced-immediate JIT.
+    // Check delayed tiering as well as forced-immediate JIT.
     let mut engine = Engine::new();
     engine.set_tier(crate::bytecode::Tier::Jit);
     engine.set_tier_threshold(1);

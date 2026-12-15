@@ -864,10 +864,6 @@ pub struct Chunk {
     /// Guard data for speculatively inlined call sites (`Op::InlineGuard` indexes this).
     inline_targets: Vec<InlineTarget>,
     inline_frames: Option<inline_frames::Locations>,
-    /// A first bytecode execution can seed guarded property reads in the
-    /// initial native image. Kept separate from the native inlining budget.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    field_sampled: std::cell::Cell<bool>,
     /// Machine-code runs of this chunk (the [`plan_inlines`] trigger counts these).
     pub(crate) jit_runs: std::cell::Cell<u32>,
     /// Whether the one-shot inline recompile has been attempted for this chunk.
@@ -2346,8 +2342,6 @@ fn compile_inner(
         call_pins: std::cell::RefCell::new(c.call_pins),
         inline_frames: c.inline_frames.finish(&c.inline_targets),
         inline_targets: c.inline_targets,
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        field_sampled: std::cell::Cell::new(false),
         jit_runs: std::cell::Cell::new(0),
         inline_attempted: std::cell::Cell::new(false),
         #[cfg(all(
@@ -5933,29 +5927,6 @@ impl Drop for JitWideSlots {
 }
 
 impl Chunk {
-    /// Give the first native image a field observation when it can combine
-    /// a binding and a property read. Keep non-leaf functions on the normal
-    /// schedule: sampling changes call feedback and can displace inlines.
-    /// Mark before execution so reentry cannot defer compilation again.
-    pub(crate) fn sample_fields(&self, func: &Function, threshold: u32) -> bool {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        {
-            threshold != 0
-                && self.call_caches.is_empty()
-                && !self.field_sampled.replace(true)
-                && func.code2.get().is_none()
-                && func.scan_flags() & crate::ast::SCAN_HAS_LOOP == 0
-                && self.ops.windows(2).any(|pair| {
-                    matches!(pair, [Op::LoadName(..), Op::GetProp(..)])
-                })
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        {
-            let _ = (func, threshold);
-            false
-        }
-    }
-
     pub(crate) fn jit_ops(&self) -> &[Op] {
         &self.ops
     }
