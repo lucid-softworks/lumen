@@ -381,7 +381,15 @@ pub(super) fn emit(
                     // Allow the original key probe on a name-cache miss.
                     return first;
                 }
-                super::elements::read(a, stub, slot, strong, miss, pcs[end + 1], Some(start as i8));
+                super::elements::read(
+                    a,
+                    stub,
+                    slot,
+                    super::elements::Key::Integer(start as i8),
+                    strong,
+                    miss,
+                    pcs[end + 1],
+                );
                 a.bind(miss);
                 return end + 1;
             }

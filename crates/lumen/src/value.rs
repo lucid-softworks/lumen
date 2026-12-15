@@ -975,49 +975,39 @@ pub(crate) fn live_objects_ptr() -> *const i64 {
 #[allow(dead_code)]
 pub fn gc_snapshot() -> Vec<Gc> {
     let mut live = Vec::new();
-    gc_snapshot_into(&mut live);
+    gc_snapshot_into::<false>(&mut live);
     live
 }
 
-/// Fill a reusable buffer with strong handles to every currently-live heap object.
-pub(crate) fn gc_snapshot_into(live: &mut Vec<Gc>) {
+/// A collecting snapshot keeps the live handles in exact registry order. The
+/// root pass can then recover the slot from the snapshot index, without a
+/// separate pass over all objects. Diagnostic snapshots leave slots intact.
+pub(crate) fn gc_snapshot_into<const COLLECT: bool>(live: &mut Vec<Gc>) {
     live.clear();
     GC_STATE.with(|current| {
         let state = current.borrow();
-        let reg = state.registry.borrow();
-        live.reserve(reg.entries.len().saturating_sub(reg.free.len()));
-        for &ptr in &reg.entries {
-            if ptr.is_null() {
-                continue;
-            }
-            unsafe {
-                Rc::increment_strong_count(ptr);
-                live.push(Rc::from_raw(ptr));
-            }
-        }
-    })
-}
-
-/// Restore `gc_internal` from scratch reference counts to registry-slot ids. Collection calls
-/// this after marking and before sweeping side tables/properties can release the final owner of
-/// any object, so `Object::drop` always sees its stable slot.
-pub(crate) fn gc_restore_registry_slots() {
-    GC_STATE.with(|current| {
-        let state = current.borrow();
         let mut reg = state.registry.borrow_mut();
-        // Slots are already invalid while marking. Repack sparse registries before
-        // restoring the indices so subsequent snapshots visit only live objects.
-        if reg.free.len() > reg.entries.len() / 4 {
+        live.reserve(reg.entries.len() - reg.free.len());
+        if COLLECT && !reg.free.is_empty() {
             reg.entries.retain(|ptr| !ptr.is_null());
             reg.free.clear();
         }
-        for (slot, &ptr) in reg.entries.iter().enumerate() {
-            if !ptr.is_null() {
-                let slot: u32 = slot.try_into().expect("object registry exceeded u32 slots");
-                unsafe { (*ptr).borrow().gc_internal.set(slot) };
+        for &ptr in &reg.entries {
+            if !COLLECT && ptr.is_null() {
+                continue;
             }
+            // As in gc_snapshot, the owning thread has exclusive access to
+            // the heap. Pin every object until after its slot is restored.
+            let object = unsafe {
+                Rc::increment_strong_count(ptr);
+                Rc::from_raw(ptr)
+            };
+            if COLLECT {
+                object.borrow().gc_internal.set(0);
+            }
+            live.push(object);
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -1120,10 +1110,10 @@ impl TaKind {
     }
     /// Encode a Number into a fixed-size scratch buffer without allocating.
     pub(crate) fn write_into(self, n: f64, out: &mut [u8; 8]) -> usize {
+        // Float-to-integer casts already truncate. Outside the signed range they
+        // saturate, so use JS modulo conversion there before narrowing.
         let int = |n: f64| {
-            // A saturating f64-to-i64 cast loses the low bits outside the signed
-            // range. Integer element stores require modulo conversion instead.
-            if n.abs() < -(i64::MIN as f64) {
+            if (i64::MIN as f64..-(i64::MIN as f64)).contains(&n) {
                 n as i64
             } else {
                 crate::eval::to_int32(n) as i64

@@ -4,21 +4,30 @@
 use super::{emit_cloned_prop, prop_probe_offsets, Asm};
 use crate::value::JitLayout;
 
+pub(super) enum Key {
+    Stack { method: bool },
+    // Byte offset of the first operand consumed by the fused key.
+    Integer(i8),
+}
+
 pub(super) fn read(
     a: &mut Asm,
     stub: usize,
     slot: Option<u16>,
+    key: Key,
     strong: i32,
     slow: usize,
     done: usize,
-    integer_offset: Option<i8>,
 ) {
-    // A fused key is already in rax. Its inputs must stay live on a miss.
-    let key = integer_offset.unwrap_or(-16);
-    if integer_offset.is_none() {
-        a.cmp_byte_r13(-16, 4);
-        a.jcc(0x85, slow);
-    }
+    let (offset, method) = match key {
+        Key::Stack { method } => {
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, slow);
+            a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
+            (-16, method)
+        }
+        Key::Integer(offset) => (offset, false),
+    };
     if let Some(s) = slot {
         let off = i32::from(s) * 16;
         a.mem(&[0x41, 0x80], 0xbf, off);
@@ -27,25 +36,27 @@ pub(super) fn read(
         a.bytes(&[0x4d, 0x8b, 0x97]);
         a.bytes(&(off + 8).to_le_bytes());
     } else {
-        a.cmp_byte_r13(i32::from(key) - 16, 8);
+        a.cmp_byte_r13(i32::from(offset) - 16, 8);
         a.jcc(0x85, slow);
-        a.mem(&[0x4d, 0x8b], 0x95, i32::from(key) - 8);
+        a.mem(&[0x4d, 0x8b], 0x95, i32::from(offset) - 8);
+    }
+    // A computed method call keeps the receiver below the cloned callee.
+    // Only an ordinary stack read consumes an owner on a successful probe.
+    let consume = slot.is_none() && !method;
+    if consume {
         a.bytes(&[0x49, 0x83, 0xba]);
         a.bytes(&strong.to_le_bytes());
         a.bytes(&[1]);
         a.jcc(0x86, slow);
     }
-    if integer_offset.is_none() {
-        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    }
-    let width = if slot.is_some() { -key } else { 16 - key };
+    let width = if consume { 16 - offset } else { -offset };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
     let miss = a.label();
     a.bytes(&[0x85, 0xc0]);
     a.jcc(0x84, miss);
-    if slot.is_none() {
+    if consume {
         a.bytes(&[0x49, 0xff, 0x8a]);
         a.bytes(&strong.to_le_bytes());
     }
@@ -59,7 +70,6 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize)
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
     let miss = a.label();
-    let typed = a.label();
     let classic = a.label();
     let inline = a.label();
     let packed = a.label();
@@ -78,6 +88,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize)
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
+    let typed = a.label();
     a.jcc(0x84, typed);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&exotic.to_le_bytes());
@@ -144,7 +155,50 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize)
     );
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(typed);
-    super::typed_elements::load(a, miss);
+    super::typed::read(a, layout, miss);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn indexed_method_retains_receiver_before_evaluating_arguments() {
+        let source = r#"
+            function f(v){return this.x+v;}
+            function g(v){return this.x-v;}
+            function apply(a,k,b){return a[k](b());}
+            function one(){return 1;}
+            function check(ok){if(!ok)throw Error("method");}
+            var a=[f,g];a.x=41;
+            for(var i=0;i<800;++i)check(apply(a,i&1,one)===(i&1?40:42));
+            check(apply(a,-0,function(){a[0]=g;return 2;})===43);
+            check(apply(a,0,one)===40);
+            var trace="";
+            Object.setPrototypeOf(a,{get 1(){trace+="g";return f;}});
+            delete a[1];
+            function arg(){trace+="a";return 5;}
+            check(apply(a,1,arg)===46 && trace==="ga");
+            Object.defineProperty(a,"0",{get(){trace+="t";throw 19;}});
+            try{apply(a,0,arg);}catch(e){check(e===19);}
+            check(trace==="gat");
+            var p=new Proxy(a,{get(t,k){trace+=k;return k==="x"?17:g;}});
+            check(apply(p,{toString(){trace+="k";return "2";}},arg)===12);
+            check(trace==="gatk2ax");
+            function temporary(){return [function(){return this.length;}][0]();}
+            for(var j=0;j<200;++j)check(temporary()===1);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
 }

@@ -980,6 +980,9 @@ pub struct Interp {
     /// shape probe as the per-site ways, so stale entries are misses, never wrong hits — the
     /// table needs no invalidation.
     pub(crate) stub_cache: Vec<std::cell::Cell<StubEntry>>,
+    // Overflow for shared initialization sites with many distinct prototypes.
+    // Own the name so recycled chunk addresses cannot alias a different key.
+    creation_cache: Vec<Option<(Rc<str>, crate::bytecode::IcState)>>,
     /// Freelist of fixed-size raw frame buffers ([`crate::jit::FRAME_BUF`] `Value`s each) for the
     /// JIT fast call's slots + operand stack — a pop and pointer math per call instead of `Vec`
     /// bookkeeping. Buffers hold no live values while pooled.
@@ -1105,7 +1108,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: buffers::ArrayBuffers,
+    pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
@@ -1637,6 +1640,7 @@ impl Interp {
             stub_cache: vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_SIZE],
             frame_pool: FramePool(Vec::new()),
             creation_pins: Default::default(),
+            creation_cache: Vec::new(),
             global_env_pins: Vec::new(),
             cur_coro: 0,
             jit_helpers: crate::jit::helper_table(),
@@ -1982,8 +1986,11 @@ impl Interp {
             }
             return;
         }
-        self.array_buffers
-            .write_bytes(info.buffer, start, &bytes[..len]);
+        if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
+            if start + es <= buf.len() {
+                buf[start..start + es].copy_from_slice(&bytes[..len]);
+            }
+        }
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2663,11 +2670,16 @@ impl Interp {
         Some(p.value())
     }
 
-    /// `o[n] = v` write fast path: numeric TypedArray stores or writable dense elements.
+    /// `o[n] = v` write fast path: overwrite an existing own writable dense data element.
     /// Correct regardless of the prototype chain — an own writable data property always wins
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
     #[inline]
     pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, mut v: Value) -> Result<(), Value> {
+        if let Value::Num(value) = v {
+            if !self.typed_arrays.is_empty() && self.fast_typed_array_set(o, n, value) {
+                return Ok(());
+            }
+        }
         if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
             return Err(v);
         }
@@ -2679,22 +2691,6 @@ impl Interp {
         }
         let n = n as u32;
         let mut b = o.borrow_mut();
-        if !b.ic_plain.get() {
-            if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
-                drop(b);
-                // Only a Number RHS on a numeric view is free of observable
-                // conversion. Generic stores handle coercion and strict errors.
-                if let Value::Num(value) = v {
-                    if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
-                        self.ta_write(&info, n as usize, value);
-                        #[cfg(target_arch = "x86_64")]
-                        self.remember_view(o, info);
-                        return Ok(());
-                    }
-                }
-                return Err(v);
-            }
-        }
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
@@ -3207,6 +3203,27 @@ impl Interp {
         Ok(())
     }
 
+    #[inline]
+    fn creation_slot(shape: u32, name: &str, proto: usize) -> usize {
+        (stub_slot(shape, name) ^ (proto >> 4) ^ (proto >> 12)) & (STUB_CACHE_SIZE - 1)
+    }
+
+    /// Only a candidate. The consumer must still validate prototype identity
+    /// and epoch exactly as for a site-local creation entry.
+    #[inline]
+    pub(crate) fn creation_candidate(
+        &self,
+        shape: u32,
+        name: &Rc<str>,
+        proto: usize,
+    ) -> Option<crate::bytecode::IcState> {
+        let (key, state) = self
+            .creation_cache
+            .get(Self::creation_slot(shape, name, proto))?
+            .as_ref()?;
+        (state.recv_shape == shape && Rc::ptr_eq(key, name)).then_some(*state)
+    }
+
     fn try_ic_set(
         &mut self,
         o: &Gc,
@@ -3242,6 +3259,14 @@ impl Interp {
                             .set_value(std::mem::take(v));
                         return true;
                     }
+                }
+            }
+        }
+        if !self.creation_cache.is_empty() && cache.get().depth == crate::bytecode::IC_CREATE {
+            let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
+            if let Some(st) = self.creation_candidate(b.props.shape(), name, proto) {
+                if st.try_create(&mut b, name, v) {
+                    return true;
                 }
             }
         }
@@ -3366,6 +3391,16 @@ impl Interp {
         }
         b.props
             .insert(name.clone(), Property::plain(std::mem::take(v)));
+        // Save the displaced proof, leaving monomorphic sites allocation-free.
+        let old = self.ic_way(cache, crate::bytecode::PROP_IC_WAYS - 1).get();
+        if old.depth == IC_CREATE && old.mid_shape == epoch {
+            let proto = ((u64::from(old.mid2_shape) << 32) | u64::from(old.slot)) as usize;
+            let slot = Self::creation_slot(old.recv_shape, name, proto);
+            if self.creation_cache.is_empty() {
+                self.creation_cache.resize(STUB_CACHE_SIZE, None);
+            }
+            self.creation_cache[slot] = Some((name.clone(), old));
+        }
         self.ic_insert(
             cache,
             IcState {
@@ -4562,7 +4597,7 @@ impl Interp {
     pub(crate) fn gc_collect(&mut self) {
         let _inline_roots = self.inline_gc_roots();
         let mut scratch = std::mem::take(&mut self.gc_scratch);
-        crate::value::gc_snapshot_into(&mut scratch.live);
+        crate::value::gc_snapshot_into::<true>(&mut scratch.live);
         // Scopes are graph nodes too: a closure's captured environment references objects (its
         // bindings) and vice versa (`Callable::User`), so cycles routinely pass through them.
         scope_snapshot_into(&mut scratch.scopes);
@@ -4581,12 +4616,7 @@ impl Interp {
         let s_internal = &mut scratch.s_internal;
         let s_mark = &mut scratch.s_mark;
 
-        // Reset scratch, then count references between heap nodes (objects and scopes).
-        for o in live {
-            let b = o.borrow();
-            b.gc_mark.set(false);
-            b.gc_internal.set(0);
-        }
+        // The snapshot reset internal counts. Count edges between heap nodes.
         for o in live {
             crate::value::gc_edges::visit(o, |p| {
                 let pb = p.borrow();
@@ -4645,11 +4675,23 @@ impl Interp {
         let sstack = &mut scratch.sstack;
         stack.clear();
         sstack.clear();
-        for o in live {
-            let internal = o.borrow().gc_internal.get() as usize;
-            if Rc::strong_count(o) > internal + 1 {
-                o.borrow().gc_mark.set(true);
+        let dump = std::env::var_os("LUMEN_GC_DUMP").is_some();
+        let mut shown = 0;
+        for (slot, o) in live.iter().enumerate() {
+            let b = o.borrow();
+            // Each slot was checked to fit u32 at allocation. Compaction
+            // only decreases it. No object can drop during the snapshot.
+            let internal = b.gc_internal.replace(slot as u32) as usize;
+            let strong = Rc::strong_count(o);
+            let root = strong > internal + 1;
+            b.gc_mark.set(root);
+            if root {
                 stack.push(o.clone());
+                if dump && shown < 60 {
+                    let keys = b.props.diagnostic_keys();
+                    eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
+                    shown += 1;
+                }
             }
         }
         for (k, e) in scopes.iter().enumerate() {
@@ -4660,22 +4702,7 @@ impl Interp {
         }
         // Debug: `LUMEN_GC_DUMP=1` prints each external-rooted object's shape (its first prop
         // names) with strong/internal counts — the fastest way to see WHAT pins a leaked graph.
-        if std::env::var_os("LUMEN_GC_DUMP").is_some() {
-            let mut shown = 0;
-            for o in live {
-                let b = o.borrow();
-                if !b.gc_mark.get() {
-                    continue;
-                }
-                let internal = b.gc_internal.get() as usize;
-                let strong = Rc::strong_count(o);
-                let keys = b.props.diagnostic_keys();
-                eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
-                shown += 1;
-                if shown >= 60 {
-                    break;
-                }
-            }
+        if dump {
             let mut sshown = 0;
             for (k, e) in scopes.iter().enumerate() {
                 let internal = s_internal[k] as usize;
@@ -4747,10 +4774,6 @@ impl Interp {
                 }
             }
         }
-
-        // `gc_internal` doubles as the O(1) raw-registry slot outside collection. Restore it
-        // before the sweep clears any property/side-table edge that could drop an object.
-        crate::value::gc_restore_registry_slots();
 
         // Sweep: clear unmarked (garbage) objects to break their cycles; once `live` drops, their
         // refcounts hit zero and they are freed. Also evict them from pointer-keyed side tables so a
@@ -5919,7 +5942,11 @@ impl Interp {
                     && crate::jit::x64::graph::local_inputs(chunk))))
         .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
-        if plan.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let specialize_views = chunk.has_view_feedback();
+        #[cfg(not(target_arch = "x86_64"))]
+        let specialize_views = false;
+        if plan.is_empty() && !specialize_views {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);

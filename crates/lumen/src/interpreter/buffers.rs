@@ -1,143 +1,110 @@
-//! The x64 element probes borrow backing addresses between calls. Keep their
-//! invalidation at the storage boundary, including for host detachment, GC,
-//! transfer, resizing and mutable slices handed to other builtins.
+//! The buffer map owns all addresses used by the x64 integer-indexed leaf.
+//! A mutable map borrow can resize, replace or detach a buffer and therefore
+//! evicts every view before the borrow escapes. GC and subclass slot moves
+//! also remove the old object's buffer entry (even when it was a view).
 use crate::fasthash::FastMap;
+use crate::value::TaInfo;
 use std::ops::{Deref, DerefMut};
 
-#[derive(Default)]
-pub(crate) struct ArrayBuffers {
-    bytes: FastMap<usize, Vec<u8>>,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) views: Option<Box<[View; VIEW_COUNT]>>,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) epoch: u32,
-}
-
-impl Deref for ArrayBuffers {
-    type Target = FastMap<usize, Vec<u8>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.bytes
-    }
-}
-
-impl DerefMut for ArrayBuffers {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.epoch = self.epoch.wrapping_add(1);
-            if self.epoch == 0 {
-                self.views = None;
-            }
-        }
-        &mut self.bytes
-    }
-}
+type Map = FastMap<usize, Vec<u8>>;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) const VIEW_COUNT: usize = 256;
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Default, Clone, Copy)]
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct View {
-    pub(crate) object: usize,
-    pub(crate) data: usize,
-    pub(crate) len: usize,
-    pub(crate) kind: u32,
-    pub(crate) epoch: u32,
+    pub receiver: usize,
+    pub data: *mut u8,
+    pub len: usize,
+    pub kind: u8,
 }
 
 #[cfg(target_arch = "x86_64")]
-impl super::Interp {
-    /// Called on an element miss. The view and its buffer are GC-pinned.
-    /// Evicting either pin mutates array_buffers, as does moving native slots
-    /// onto a subclass instance. No generated probe calls JS between checking
-    /// the identity, epoch and bounds and using the address.
-    pub(super) fn remember_view(&mut self, object: &crate::value::Gc, info: crate::value::TaInfo) {
-        use crate::value::TaKind::*;
-        if self.tier != crate::bytecode::Tier::Jit
-            || !matches!(info.kind, I8 | U8 | I16 | U16 | I32 | U32 | F32 | F64)
-            || self.shared_buffers.contains_key(&info.buffer)
-            || self.immutable_buffers.contains(&info.buffer)
-        {
-            return;
-        }
-        let Some(len) = self.ta_len(&info).filter(|&len| len > 0) else {
-            return;
-        };
-        let buffers = &mut self.array_buffers;
-        // Taking the pointer does not change the allocation or create a slice.
-        let buf = buffers.bytes.get_mut(&info.buffer).unwrap();
-        let object = object.as_ptr() as usize;
-        let entry = View {
-            object,
-            data: buf.as_mut_ptr().wrapping_add(info.offset) as usize,
-            len,
-            kind: info.kind as u32,
-            epoch: buffers.epoch,
-        };
-        let views = buffers
-            .views
-            .get_or_insert_with(|| Box::new([View::default(); VIEW_COUNT]));
-        views[(object >> 5) & (VIEW_COUNT - 1)] = entry;
-    }
+pub(crate) const VIEW_COUNT: usize = 64;
+
+pub(crate) struct Buffers {
+    map: Map,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) views: Box<[View; VIEW_COUNT * 2]>,
+    #[cfg(target_arch = "x86_64")]
+    populated: bool,
 }
 
-impl ArrayBuffers {
-    /// An in-place element write changes neither the allocation nor any
-    /// view's bounds. Going through DerefMut here would evict all *other*
-    /// views on every miss, even when writing two disjoint arrays in turn.
-    pub(super) fn write_bytes(&mut self, id: usize, start: usize, bytes: &[u8]) {
-        let Some(buf) = self.bytes.get_mut(&id) else {
-            return;
-        };
-        if start <= buf.len() && bytes.len() <= buf.len() - start {
-            // SAFETY: The source is independent of this exclusively borrowed
-            // table and the destination range was checked above. Use the Vec
-            // pointer API so we don't materialize a mutable slice that would
-            // invalidate pointers held by other views of the same storage.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    buf.as_mut_ptr().add(start),
-                    bytes.len(),
-                );
-            }
+impl Default for Buffers {
+    fn default() -> Self {
+        Self {
+            map: Map::default(),
+            #[cfg(target_arch = "x86_64")]
+            views: Box::new([View::default(); VIEW_COUNT * 2]),
+            #[cfg(target_arch = "x86_64")]
+            populated: false,
         }
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use crate::{bytecode::Tier, Completion, Engine};
+impl Deref for Buffers {
+    type Target = Map;
+    fn deref(&self) -> &Map {
+        &self.map
+    }
+}
 
-    #[test]
-    fn view_cache_expires_on_gc_and_epoch_wrap() {
-        let mut engine = Engine::new();
-        engine.set_tier(Tier::Jit);
-        engine.set_tier_threshold(0);
-        let result = engine
-            .eval(
-                "var a=new Int32Array(16); function put(v){v[0]=42;return v[0]} put(a)",
-                false,
-            )
-            .unwrap();
-        assert!(matches!(result, Completion::Value(v) if v == "42"));
-        let buffers = &engine.interp.array_buffers;
-        let epoch = buffers.epoch;
-        assert!(buffers
-            .views
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|v| v.object != 0 && v.epoch == epoch));
-        engine.eval("a=null", false).unwrap();
-        engine.interp.gc_collect();
-        let buffers = &mut engine.interp.array_buffers;
-        assert_ne!(buffers.epoch, epoch);
-        buffers.epoch = u32::MAX;
-        buffers.clear();
-        assert!(buffers.views.is_none());
+impl DerefMut for Buffers {
+    fn deref_mut(&mut self) -> &mut Map {
+        #[cfg(target_arch = "x86_64")]
+        if self.populated {
+            self.views.fill(View::default());
+            self.populated = false;
+        }
+        &mut self.map
+    }
+}
+
+impl Buffers {
+    // Only called for non-shared, mutable Number views after checking their
+    // side-table identity. Never publish a pointer to an out-of-bounds view.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn remember(&mut self, receiver: usize, info: TaInfo) {
+        let Some(buf) = self.map.get_mut(&info.buffer) else {
+            return;
+        };
+        let Some(bytes) = buf.len().checked_sub(info.offset) else {
+            return;
+        };
+        let available = bytes / info.kind.elsize();
+        if !info.track && info.len > available {
+            return;
+        }
+        let index = ((receiver >> 4) ^ (receiver >> 12)) & (VIEW_COUNT - 1);
+        let index = index * 2;
+        if self.views[index].receiver != receiver {
+            self.views[index + 1] = self.views[index];
+        }
+        self.views[index] = View {
+            receiver,
+            data: buf.as_mut_ptr().wrapping_add(info.offset),
+            len: if info.track { available } else { info.len },
+            kind: info.kind as u8,
+        };
+        self.populated = true;
+    }
+
+    // A checked overwrite never changes the allocation. As with the generated
+    // leaf, write through Vec::as_mut_ptr without creating an exclusive slice
+    // that could invalidate pointers cached for overlapping views.
+    pub(super) fn overwrite(&mut self, info: &TaInfo, index: usize, value: f64) {
+        let Some(buf) = self.map.get_mut(&info.buffer) else {
+            return;
+        };
+        let Some(range) = super::element_access::element_range(info, index, buf.len()) else {
+            return;
+        };
+        let mut bytes = [0; 8];
+        let len = info.kind.write_into(value, &mut bytes);
+        assert_eq!(len, range.len());
+        // SAFETY: element_range checked the live length, the source is separate
+        // scratch storage and this unshared allocation cannot change during the copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().add(range.start), len);
+        }
     }
 }
