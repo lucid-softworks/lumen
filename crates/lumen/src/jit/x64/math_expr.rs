@@ -2,9 +2,8 @@
 //! All lookups must be ordinary data reads. Prove every operand, target and
 //! poll before the first PRNG transition so a miss can re-enter at LoadName.
 use super::{numeric_call, prop_probe_offsets, string_call, Asm, Op, Source};
-use crate::bytecode::{
-    INTRINSIC_MATH_FLOOR as FLOOR, INTRINSIC_MATH_RANDOM as RANDOM, INTRINSIC_MATH_SQRT as SQRT,
-};
+use crate::builtins::scalar::FLOOR;
+use crate::bytecode::{INTRINSIC_MATH_RANDOM as RANDOM, INTRINSIC_MATH_SQRT as SQRT};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
 enum Step {

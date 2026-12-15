@@ -1178,7 +1178,7 @@ impl TaKind {
                 8
             }
             TaKind::I64 | TaKind::U64 => {
-                self.write_bigint_into(int(n) as i128, out);
+                self.write_bigint_into(if n.is_finite() { n as i64 as i128 } else { 0 }, out);
                 8
             }
         }

@@ -8393,6 +8393,36 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles("function f(x){ a: if (x) break a; }"));
     assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
 }
+#[test]
+fn loop_var_hoisting_preserves_existing_bindings() {
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for src in [
+            "function f(a){ for(var a; false;); return a } f(42) === 42",
+            "function f(a){ 'use strict'; for(var a=a+1; false;); return a } f(41) === 42",
+            "function f(a){ for(var a in {}); return a } f(42) === 42",
+            "function f(a){ for(var [a] of []); return a } f(42) === 42",
+            "function f(a=42){ for(var a; false;); return () => a } f()() === 42",
+            "function f(a){ var get=()=>a, before=get(); for(var a of [2,3]); return before+get() } f(39) === 42",
+            "function f(a){ for(var a=a+1; false;); return arguments[0] } f(41) === 42",
+            "function f(a){ eval('for(var a; false;);'); return a } f(42) === 42",
+            "function f(a){ try { for(var a=a.fail(); false;); } catch(e){ return a===e } }
+             f({ fail(){ throw this } })",
+            "function f(a){ for(var a; false;); return a } function call(x){ return f(x) }
+             for(var i=0; i<300; ++i) if(call(i)!==i) throw i;
+             var obj={}; call(obj)===obj && call('x')==='x' && call()===undefined",
+        ] {
+            let mut engine = Engine::new();
+            engine.interp.tier = tier;
+            engine.interp.tier_threshold = 0;
+            match engine.eval(src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}: {src}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {src}: {name}: {message}"),
+            }
+        }
+    }
+}
+
 
 #[test]
 fn bytecode_labelled_loops_match_interp() {
@@ -14012,6 +14042,60 @@ fn parse_float_infinity_and_prefix() {
     assert_eq!(run("String(parseFloat('.5e'))"), "0.5");
     assert_eq!(run("String(parseFloat('e10'))"), "NaN");
     assert_eq!(run("String(parseFloat('-.'))"), "NaN");
+}
+
+#[test]
+fn parse_int_numeric_prefix_and_coercion_order() {
+    assert_eq!(
+        run("parseInt('425642754649743400px') === 425642754649743400"),
+        "true"
+    );
+    assert_eq!(
+        run("parseInt('-45276415650732820000.3') === -45276415650732820000"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+        function read(x, r) { return parseInt(x, r); }
+        for (let i = 0; i < 500; ++i) read(i + 0.5, 10);
+        let ok = true;
+        for (let x of [-0, 0, -0.1, -1e-6, 9.999999999999997e-7, 1e-7,
+                       1e21, -1.3e25, 9007199254740991, 9007199254740992,
+                       Infinity, -Infinity, NaN, 42.99, -42.99]) {
+            for (let r of [undefined, 0, -0, 10, 2, 16, 4294967306]) {
+                ok = ok && Object.is(read(x, r), parseInt(String(x), r));
+            }
+        }
+        let log = "";
+        const radix = {valueOf() { log += "r"; return 2; }};
+        const input = {toString() { log += "s"; return "101"; }};
+        let a = read(input, radix), b = read(11.5, radix);
+        try { read(10, {valueOf() { throw 7; }}); } catch (e) { log += e; }
+        [ok, a, b, log, Object.is(parseInt(-0), 0), Object.is(parseInt(-0.2), -0)].join()
+        "#),
+        "true,5,3,srr7,true,true"
+    );
+}
+
+#[test]
+fn unary_math_rechecks_inputs_and_callee_after_numeric_warmup() {
+    assert_eq!(
+        run(r#"
+        function read(x) { return Math.cos(x); }
+        for (let i = 0; i < 1000; ++i) read(i);
+        let log = [];
+        const input = {valueOf() {
+            log.push("coerce");
+            Math.cos = function(y) { return y === input ? 42 : 0; };
+            return 0;
+        }};
+        log.push(read(input), read(input));
+        try { Math.sin({valueOf() { throw 7; }}); } catch (e) { log.push(e); }
+        log.push(Object.is(Math.sin(-0), -0), Number.isNaN(Math.sin()));
+        log.join()
+        "#),
+        "coerce,1,42,7,true,true"
+    );
 }
 
 #[test]

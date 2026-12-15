@@ -14,6 +14,9 @@ pub(in crate::jit) struct Data {
     inclusive: bool,
     scalars: Vec<u16>,
     arrays: Vec<(u16, bool)>,
+    // Own data fields holding typed arrays. Each virtual receiver is
+    // consumed by a single numeric store before any possible side exit.
+    fields: Vec<(Option<u16>, u32)>,
     names: Vec<u32>,
 }
 
@@ -28,7 +31,9 @@ impl Data {
         if *exit as usize != jump + 1
             || counter != s
             || body.len() > 256
-            || !body.iter().any(|op| matches!(op, Op::GetElemLocal(_)))
+            || !body
+                .iter()
+                .any(|op| matches!(op, Op::GetElemLocal(_) | Op::SetElemDrop))
         {
             return None;
         }
@@ -44,14 +49,27 @@ impl Data {
             inclusive: matches!(cmp, Op::Le),
             scalars: vec![],
             arrays: vec![],
+            fields: vec![],
             names: vec![],
         };
         let mut depth = 0u8;
+        let mut field = None;
         let mut targets = Vec::new();
         let mut empty = Vec::new();
         for (j, op) in body.iter().enumerate() {
             let pc = head + 4 + j;
-            if depth == 0 {
+            if field.is_some()
+                && matches!(
+                    op,
+                    Op::Jump(_)
+                        | Op::JumpIfFalse(_)
+                        | Op::GetElemLocal(_)
+                        | Op::SetElemLocalDrop(_)
+                )
+            {
+                return None;
+            }
+            if depth == 0 && field.is_none() {
                 empty.push(pc);
             }
             let (take, give) = match *op {
@@ -105,6 +123,22 @@ impl Data {
                     targets.push((pc, target as usize));
                     (0, 0)
                 }
+                Op::GetPropThis(k, _) | Op::GetPropLocal(_, k, _)
+                    if depth == 0 && field.is_none() =>
+                {
+                    let slot = if let Op::GetPropLocal(s, ..) = *op {
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let key = (slot, k);
+                    if !data.fields.contains(&key) {
+                        data.fields.push(key);
+                    }
+                    field = Some(key);
+                    (0, 0)
+                }
+                Op::SetElemDrop if depth == 2 && field.take().is_some() => (2, 0),
                 Op::GetElemLocal(s) | Op::SetElemLocalDrop(s) => {
                     let write = matches!(op, Op::SetElemLocalDrop(_));
                     if let Some(entry) = data.arrays.iter_mut().find(|e| e.0 == s) {
@@ -127,7 +161,8 @@ impl Data {
         }
         empty.push(jump - 1);
         if depth != 0
-            || data.arrays.len() > 12
+            || field.is_some()
+            || data.arrays.len() + data.fields.len() > 12
             || data.names.len() > 12
             || !targets.iter().all(|(pc, t)| t > pc && empty.contains(t))
         {
@@ -168,7 +203,8 @@ impl Data {
         for &s in &self.scalars {
             number(s)?;
         }
-        let lengths = views.add(self.arrays.len()).cast::<usize>();
+        let arrays = self.arrays.len() + self.fields.len();
+        let lengths = views.add(arrays).cast::<usize>();
         for (i, &(s, write)) in self.arrays.iter().enumerate() {
             let Value::Obj(obj) = &slots[s as usize] else {
                 return None;
@@ -184,7 +220,46 @@ impl Data {
             views.add(i).write(b.props.jit_numeric_range(0, n, write)?);
             lengths.add(i).write(n);
         }
-        let names = lengths.add(self.arrays.len()).cast::<f64>();
+        for (index, &(slot, name)) in self.fields.iter().enumerate() {
+            let base = match slot {
+                Some(s) => &slots[s as usize],
+                None => &*ctx.this_raw,
+            };
+            let Value::Obj(owner) = base else { return None };
+            let interp = &mut *ctx.interp;
+            if !interp.ordinary_get_ptr(Rc::as_ptr(owner) as usize) {
+                return None;
+            }
+            let b = owner.try_borrow().ok()?;
+            let key = (*ctx.chunk).jit_name(name);
+            if !b.ic_plain.get()
+                || !matches!(b.exotic, Exotic::None)
+                || crate::value::canonical_index(key).is_some()
+            {
+                return None;
+            }
+            let p = b.props.get(key)?;
+            if p.accessor() {
+                return None;
+            }
+            let Value::Obj(view) = p.value() else {
+                return None;
+            };
+            let info = interp.typed_arrays.get(&(Rc::as_ptr(&view) as usize))?;
+            if interp.shared_buffers.contains_key(&info.buffer) {
+                return None;
+            }
+            let n = interp.ta_len(info)?;
+            let (ptr, kind) = interp.typed_loop_range(&view, 0, n, true)?;
+            let i = self.arrays.len() + index;
+            views.add(i).write([
+                ptr,
+                std::ptr::null_mut(),
+                std::ptr::without_provenance_mut(kind as usize + 1),
+            ]);
+            lengths.add(i).write(n);
+        }
+        let names = lengths.add(arrays).cast::<f64>();
         for (i, &c) in self.names.iter().enumerate() {
             names.add(i).write(name(c)?);
         }
@@ -214,7 +289,7 @@ pub(super) fn emit(
         unreachable!()
     };
     let shadow = if cfg!(windows) { 32 } else { 0 };
-    let arrays = data.arrays.len();
+    let arrays = data.arrays.len() + data.fields.len();
     let size = (shadow + arrays * 32 + data.names.len() * 8).next_multiple_of(16) as u32;
     let miss = a.label();
     let start = head + 4;
@@ -268,6 +343,7 @@ pub(super) fn emit(
     };
     let mut depth = 0u8;
     let mut name = 0;
+    let mut field = None;
     for pc in start..jump {
         a.bind(labels[pc - start]);
         let op = ops[pc];
@@ -353,11 +429,29 @@ pub(super) fn emit(
             }
             Op::JumpIfFalse(_) => {}
             Op::Jump(t) => a.jmp(labels[t as usize - start]),
-            Op::GetElemLocal(s) | Op::SetElemLocalDrop(s) => {
-                let write = matches!(op, Op::SetElemLocalDrop(_));
-                let i = data.arrays.iter().position(|e| e.0 == s).unwrap();
+            Op::GetPropThis(k, _) | Op::GetPropLocal(_, k, _) => {
+                let slot = if let Op::GetPropLocal(s, ..) = op {
+                    Some(s)
+                } else {
+                    None
+                };
+                field = Some(
+                    data.arrays.len() + data.fields.iter().position(|f| *f == (slot, k)).unwrap(),
+                );
+            }
+            Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemDrop => {
+                let plain = match op {
+                    Op::GetElemLocal(s) | Op::SetElemLocalDrop(s) => Some(s),
+                    _ => None,
+                };
+                let write = !matches!(op, Op::GetElemLocal(_));
                 let exit = a.label();
-                exits.push((exit, pc, depth));
+                let i = if let Some(s) = plain {
+                    exits.push((exit, pc, depth));
+                    data.arrays.iter().position(|e| e.0 == s).unwrap()
+                } else {
+                    field.take().unwrap()
+                };
                 let index = depth - if write { 2 } else { 1 };
                 a.bytes(&[0xf2, 0x4c, 0x0f, 0x2c, 0xc8 | index]); // cvttsd2si r9, index
                 a.bytes(&[0x4c, 0x3b, 0x8c, 0x24]);
@@ -369,7 +463,13 @@ pub(super) fn emit(
                 a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc1 | TEMP << 3]);
                 a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | TEMP << 3 | index]);
                 a.jcc(0x85, exit);
-                if write {
+                if plain.is_none() {
+                    // For a writable integer-indexed exotic and a Number
+                    // RHS, invalid numeric keys have no observable effect.
+                    super::write_typed(a, depth - 1, shadow, i, exit);
+                    a.bind(exit);
+                    depth -= 2;
+                } else if write {
                     super::canonicalize(a, depth - 1);
                     super::write(a, layout, shadow, i);
                     depth -= 2;
@@ -544,4 +644,44 @@ fn cold_indexed_temporaries_warm_and_reenter_after_side_exit() {
         )
         .unwrap();
     assert_eq!(TRIPS.get(), 0);
+}
+
+#[test]
+fn field_views_guard_owners_and_preserve_sequential_writes() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let r = engine
+        .eval(
+            r#"
+        function scatter(other,n) {
+            for (let i=0;i<n;i++) {
+                this.words[(i*11)&255]=i*511;
+                other.bytes[(i*2)+1]=i;
+                this.words[i/2+128]=i;
+            }
+        }
+        let buffer=new ArrayBuffer(512);
+        let a={scatter,words:new Uint16Array(buffer)},b={bytes:new Uint8Array(buffer)};
+        a.scatter(b,512);
+        let ref=new ArrayBuffer(512), expected=new Uint16Array(ref), raw=new Uint8Array(ref);
+        for(let i=0;i<512;i++){
+            expected[(i*11)&255]=i*511;
+            raw[i*2+1]=i;
+            expected[i/2+128]=i;
+        }
+        if(expected.join()!==a.words.join())throw 'order';
+        let reads=0;
+        Object.defineProperty(a,'words',{get(){reads++;return expected;}});
+        a.scatter(b,32);
+        if(reads!==64)throw 'getter';
+        'passed'
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(r,Completion::Value(s) if s=="passed"));
+    assert!(TRIPS.get() >= 512, "only {} iterations", TRIPS.get());
 }

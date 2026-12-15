@@ -28,6 +28,8 @@ pub(super) struct Site {
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
+    #[cfg(target_os = "linux")]
+    pub forward_args: bool,
     pub array: bool,
     pub string: bool,
     pub code_unit: bool,
@@ -39,9 +41,27 @@ pub(super) struct Site {
 }
 
 impl Site {
+    // A consumer may reuse an earlier receiver proof only if every
+    // accepted shape maps this key to the same own data slot.
+    pub(super) fn common_slot(self) -> Option<([u32; 2], u32)> {
+        if let Some(s) = self.preferred {
+            return (s.depth == 0).then_some(([s.recv_shape; 2], s.slot));
+        }
+        let [a, b] = self.own_pair?;
+        (a.slot == b.slot).then_some((
+            [
+                a.recv_shape.min(b.recv_shape),
+                a.recv_shape.max(b.recv_shape),
+            ],
+            a.slot,
+        ))
+    }
+
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
+            #[cfg(target_os = "linux")]
+            Op::LoadLocal(s) => site.forward_args = chunk.virtual_arguments() == Some(s),
             Op::LoadCap(n) | Op::StoreCap(n) | Op::StoreCapInit(n) => {
                 let limit = i32::MAX as usize - std::mem::size_of::<crate::interpreter::Binding>();
                 site.capture = chunk
@@ -54,7 +74,7 @@ impl Site {
                     site.typeof_tag = chunk.jit_typeof_tag(*k);
                 }
             }
-            Op::InstanceOf(c) | Op::UpdateProp(_, c, _) => site.cache = chunk.jit_cache_ptr(c),
+            Op::InstanceOf(c) => site.cache = chunk.jit_cache_ptr(c),
             Op::Const(k) if chunk.jit_const_is_str(k) => {
                 site.cache = chunk.jit_const_ptr(k) as usize
             }
@@ -84,7 +104,8 @@ impl Site {
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
                     site.math = match name {
                         "random" => Some(crate::bytecode::INTRINSIC_MATH_RANDOM),
-                        "floor" => Some(crate::bytecode::INTRINSIC_MATH_FLOOR),
+                        #[cfg(target_os = "linux")]
+                        "floor" => Some(crate::builtins::scalar::FLOOR),
                         "sqrt" => Some(crate::bytecode::INTRINSIC_MATH_SQRT),
                         _ => None,
                     };
@@ -93,8 +114,10 @@ impl Site {
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
-            Op::SetPropThisDrop(n, c)
+            Op::UpdateProp(n, c, _)
+            | Op::SetPropThisDrop(n, c)
             | Op::SetPropLocalDrop(_, n, c)
+            | Op::SetProp(n, c)
             | Op::SetPropDrop(n, c)
             | Op::AppendProp(n, c) => {
                 // Indexed keys must also maintain the numeric element mirror.
@@ -106,6 +129,9 @@ impl Site {
                 {
                     site.cache = chunk.jit_cache_ptr(c);
                     site.preferred = chunk.jit_cache_preferred(c).filter(|s| s.depth == 0);
+                    if site.preferred.is_none() {
+                        site.own_pair = chunk.jit_own_pair(c);
+                    }
                 }
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
@@ -137,6 +163,7 @@ pub(super) enum Source<'a> {
 }
 
 pub(super) struct Snapshot {
+    numeric_arity: Option<usize>,
     ops: Vec<Op>,
     sites: Vec<Site>,
     constants: Vec<Option<(u64, u64)>>,
@@ -145,6 +172,14 @@ pub(super) struct Snapshot {
 }
 
 impl Source<'_> {
+    // Only copy the frame eligibility decision to the background worker.
+    // The worker never follows the live chunk or any site's IC address.
+    pub(super) fn numeric_arity(&self) -> Option<usize> {
+        match self {
+            Self::Live(c) => c.jit_no_activation().then(|| c.jit_frame().0),
+            Self::Owned(s) => s.numeric_arity,
+        }
+    }
     pub(super) fn jit_ops(&self) -> &[Op] {
         match self {
             Self::Live(c) => c.jit_ops(),
@@ -278,6 +313,7 @@ pub(crate) fn poll_or_start(
         Vec::new()
     };
     let source = Snapshot {
+        numeric_arity: live.numeric_arity(),
         leaves,
         ops: ops.to_vec(),
         sites: (0..ops.len()).map(|pc| live.site(pc)).collect(),

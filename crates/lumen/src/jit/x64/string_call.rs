@@ -210,7 +210,7 @@ pub(super) fn emit(
     if method.char_at {
         // The character table is initialized by the interpreter layout
         // probe. The ASCII hint proved the byte is a valid table index.
-        a.mem(&[0x49, 0x8b], 0x83, interp.ascii_units as i32);
+        a.mem(&[0x49, 0x8b], 0x83, interp.latin1_units as i32);
         a.bytes(&[0x48, 0x8b, 0x04, 0xc8, 0x48, 0xff, 0x00]);
         a.bytes(&[0x41, 0xc6, 0x45, 0, 6, 0x49, 0x89, 0x45, 8]);
     } else {

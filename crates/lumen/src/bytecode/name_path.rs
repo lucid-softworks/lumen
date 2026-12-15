@@ -443,6 +443,32 @@ impl Chunk {
                 });
             }
         }
+        // The same pinned child proves its global parent remains live.
+        // Tag bit zero selects global property guards instead of treating
+        // the payload as a pointer to a lexical binding.
+        #[cfg(target_arch = "x86_64")]
+        if let PathKind::Guarded(GuardedPath {
+            guards,
+            holder: Holder::Global { shape, slot, .. },
+        }) = &path.0
+        {
+            if let [ScopeGuard::Exact {
+                scope,
+                generation: child,
+            }, ScopeGuard::Exact {
+                generation: parent, ..
+            }] = guards.as_slice()
+            {
+                let index = cache as usize;
+                self.name_pins.borrow_mut()[index] = Some(scope.clone());
+                self.name_caches[index].set(NameIc {
+                    env: scope.as_ptr() as usize | NameIc::EXACT_PARENT | 1,
+                    binding: (u64::from(*shape) << 32) | *slot as u64,
+                    gen: *parent,
+                    act_gen: *child,
+                });
+            }
+        }
         *self.name_paths[cache as usize].borrow_mut() = Some(CachedPath::Outer(path));
         self.record_name(interp, cache as usize, &value);
         Some(value)

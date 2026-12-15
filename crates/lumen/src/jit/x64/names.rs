@@ -86,24 +86,37 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         a.jmp(done);
     }
     a.bind(global);
+    let global_gen = a.label();
     if matches!(probe, Probe::Load | Probe::BorrowObject) {
         // An exact child identity also proves its immutable parent is live.
         // Generation changes in either map invalidate the binding pointer.
         let ordinary = a.label();
         a.bytes(&[0x41, 0xf6, 0xc1, NameIc::EXACT_PARENT as u8]);
         a.jcc(0x84, ordinary);
-        a.bytes(&[0x49, 0x83, 0xe9, NameIc::EXACT_PARENT as u8]);
+        a.bytes(&[0x49, 0x83, 0xe1, 0xf8]); // strip parent and global tags
         a.bytes(&[0x4d, 0x39, 0xcb]);
         a.jcc(0x85, slow);
         a.mem(&[0x41, 0x3b], 0x90, offset_of!(NameIc, act_gen) as i32);
         a.jcc(0x85, slow);
         a.mem(&[0x49, 0x8b], 0x83, layout.scope_parent as i32);
         a.mem(&[0x8b], 0x90, layout.parent_gen as i32);
-        a.jmp(scope);
+        a.bytes(&[0x41, 0xf6, 0x00, 1]); // test byte [r8],global
+        a.jcc(0x84, scope);
+        // The stored Rc points to its header. Compare the parent's
+        // RefCell address with the active realm's global environment.
+        a.mem(
+            &[0x48, 0x8d],
+            0x88,
+            (layout.parent_gen - layout.scope_gen) as i32,
+        );
+        a.bytes(&[0x49, 0x3b, 0x4c, 0x24, offset_of!(JitCtx, genv) as u8]);
+        a.jcc(0x85, slow);
+        a.jmp(global_gen);
         a.bind(ordinary);
     }
     a.bytes(&[0x49, 0xff, 0xc3, 0x4d, 0x39, 0xcb]); // env|1
     a.jcc(0x85, slow);
+    a.bind(global_gen);
     a.bytes(&[0x41, 0x3b, 0x90]);
     a.bytes(&(offset_of!(NameIc, gen) as i32).to_le_bytes());
     a.jcc(0x85, slow);

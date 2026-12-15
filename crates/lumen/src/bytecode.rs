@@ -306,8 +306,8 @@ pub struct CallIc {
     /// `Chunk::jit_frame()` at fill time: the callee frame shape without touching the chunk.
     pub n_params: u16,
     pub n_slots: u16,
-    /// Direct-call gates computed at fill: bit 0 = the chunk has NO `jit_var_force_resets`
-    /// (the asm sequence's tag-byte slot init suffices); bit 1 = the chunk needs the realm's
+    /// Direct-call gates computed at fill: bit 0 = no rest parameter to materialize;
+    /// bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
@@ -375,10 +375,19 @@ pub const INTRINSIC_REGEXP_EXEC_DISCARD: u8 = 9;
 pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
-// IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
-pub const INTRINSIC_MATH_FLOOR: u8 = 18;
-pub const INTRINSIC_MATH_RANDOM: u8 = 19;
+pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
 pub const INTRINSIC_STRING_CONCAT: u8 = 20;
+pub const INTRINSIC_MATH_RANDOM: u8 = 21;
+
+// IDs 13..=17 are collection operations. Linux x64 also reserves 18
+// for virtual arguments and 32 and above for scalar built-ins.
+fn other_intrinsic(native: usize) -> u8 {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Some(tag) = crate::builtins::scalar::identify(native) {
+        return tag;
+    }
+    crate::builtins::collection_intrinsic(native)
+}
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
@@ -780,9 +789,6 @@ pub struct Chunk {
     /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
     /// covering common variadic helpers.
     arguments_slot: Option<u16>,
-    /// Slots reset to undefined after parameter seeding (the tree-walker's `for`-head var
-    /// hoisting overwrites same-named params; replicated bug-for-bug — it is the oracle).
-    var_force_resets: Vec<u16>,
     uses_this: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
@@ -836,6 +842,8 @@ pub struct Chunk {
     regions: std::cell::RefCell<Vec<region::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    virtual_arguments: std::cell::OnceCell<Option<u16>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
@@ -867,6 +875,10 @@ pub struct Chunk {
     /// Guard data for speculatively inlined call sites (`Op::InlineGuard` indexes this).
     inline_targets: Vec<InlineTarget>,
     inline_frames: Option<inline_frames::Locations>,
+    /// Allow one bytecode invocation to populate field feedback before
+    /// the x64 compiler snapshots inline caches.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) field_warmup: std::cell::Cell<bool>,
     /// Machine-code runs of this chunk (the [`plan_inlines`] trigger counts these).
     pub(crate) jit_runs: std::cell::Cell<u32>,
     /// Whether the one-shot inline recompile has been attempted for this chunk.
@@ -2188,38 +2200,6 @@ fn compile_inner(
                     c.scope_bind(&name, slot, false);
                 }
             }
-            HoistOp::VarForce(name) => {
-                if captured.contains(&name) {
-                    // A for-head var shares one activation binding across iterations.
-                    // Var hoists precede functions and body code, so an existing var
-                    // is still undefined. Keep parameter resets on the interpreter.
-                    if c.cap_inits
-                        .iter()
-                        .any(|init| matches!(init, CapInit::Param(_, n) if &**n == name))
-                    {
-                        return None;
-                    }
-                    if !c.env_has(&name) {
-                        c.cap_inits.push(CapInit::Var(Rc::from(name.as_str())));
-                        c.env_bind(&name, false);
-                    }
-                    continue;
-                }
-                let slot = match c.lookup(&name) {
-                    Some((s, _)) => s,
-                    None => {
-                        let s = c.fresh_slot(&name);
-                        c.scope_bind(&name, s, false);
-                        s
-                    }
-                };
-                if (slot as usize) < func.params.len() {
-                    if func.params[slot as usize].default.is_some() {
-                        return None; // reset would clobber the default (oracle order differs)
-                    }
-                    c.var_force_resets.push(slot);
-                }
-            }
             HoistOp::Fn(name, f) => {
                 let fidx = c.funcs.len() as u16;
                 c.funcs.push(f.clone());
@@ -2315,7 +2295,6 @@ fn compile_inner(
         n_params: c.n_params,
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
-        var_force_resets: c.var_force_resets,
         uses_this: c.uses_this,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
@@ -2340,6 +2319,8 @@ fn compile_inner(
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         regions: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        virtual_arguments: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
         literal_program: Default::default(),
@@ -2358,6 +2339,8 @@ fn compile_inner(
         call_pins: std::cell::RefCell::new(c.call_pins),
         inline_frames: c.inline_frames.finish(&c.inline_targets),
         inline_targets: c.inline_targets,
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        field_warmup: Default::default(),
         jit_runs: std::cell::Cell::new(0),
         inline_attempted: std::cell::Cell::new(false),
         #[cfg(all(
@@ -2492,7 +2475,6 @@ struct Compiler {
     n_params: usize,
     rest_slot: Option<u16>,
     arguments_slot: Option<u16>,
-    var_force_resets: Vec<u16>,
     loops: Vec<LoopCtx>,
     /// Labels collected from an enclosing `Stmt::Labeled` chain, waiting to be attached to the next
     /// loop's `LoopCtx` (drained when that loop pushes its context).
@@ -4830,9 +4812,6 @@ pub fn run(
     if let Some(s) = chunk.arguments_slot {
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
-    for &s in &chunk.var_force_resets {
-        slots[s as usize] = Value::Undefined;
-    }
     drop(params);
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
@@ -5719,9 +5698,6 @@ impl VmCoro {
         for (k, a) in args.iter().take(chunk.n_params).enumerate() {
             slots[k] = a.clone();
         }
-        for &s in &chunk.var_force_resets {
-            slots[s as usize] = Value::Undefined;
-        }
         drop(params);
         VmCoro {
             chunk,
@@ -5965,6 +5941,90 @@ impl Chunk {
         self.caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<IcState>>()
     }
+    /// A loop can reach machine code on the very first invocation, before
+    /// any bytecode has populated its field caches. Seed empty own-data
+    /// sites from entry values without performing a JS property read. The
+    /// receiver is only a hint, even for a parameter reassigned in the body.
+    /// Generated probes still check the actual shape, slot and descriptor.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn seed_entry_fields(&self, this: &Value, args: &[Value]) {
+        if self.caches.is_empty() || self.pending_jit.borrow().is_some() {
+            return;
+        }
+        let args = &args[..args.len().min(self.n_params)];
+        // Recover a receiver hint for stack-based compound and chained
+        // assignments. Bound the backwards walk independently of chunk size.
+        // This never substitutes the entry value for the actual receiver.
+        let stacked = |pc: usize, mut depth: usize| {
+            for at in (pc.saturating_sub(24)..pc).rev() {
+                let (pop, push) = self.jit_stack_effect(at)?;
+                if depth < push {
+                    match self.ops[at] {
+                        Op::LoadThis => return Some(this),
+                        Op::LoadLocal(s) => return args.get(s as usize),
+                        Op::Dup => depth = 0,
+                        _ => return None,
+                    }
+                } else {
+                    depth = depth - push + pop;
+                }
+            }
+            None
+        };
+        for (pc, &op) in self.ops.iter().enumerate() {
+            let (base, name, cache) = match op {
+                Op::GetProp(n, c) | Op::SetProp(n, c) | Op::SetPropDrop(n, c)
+                | Op::AppendProp(n, c) | Op::UpdateProp(n, c, _) => {
+                    let depth = match op {
+                        Op::AppendProp(..) => 2,
+                        Op::SetProp(..) | Op::SetPropDrop(..) => 1,
+                        _ => 0,
+                    };
+                    let Some(base) = stacked(pc, depth) else { continue };
+                    (base, n, c)
+                }
+                Op::GetPropThis(n, c) | Op::SetPropThisDrop(n, c) => (this, n, c),
+                Op::GetPropLocal(s, n, c) | Op::SetPropLocalDrop(s, n, c) => {
+                    let Some(base) = args.get(s as usize) else {
+                        continue;
+                    };
+                    (base, n, c)
+                }
+                _ => continue,
+            };
+            let Value::Obj(obj) = base else { continue };
+            let site = &self.caches[cache as usize];
+            if site.get().depth != IC_EMPTY {
+                continue;
+            }
+            let key = &self.names[name as usize];
+            if key.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let Ok(b) = obj.try_borrow() else { continue };
+            if !b.ic_plain.get() || !matches!(b.exotic, crate::value::Exotic::None) {
+                continue;
+            }
+            let Some(slot) = b.props.slot_of(key) else {
+                continue;
+            };
+            let Some((_, prop)) = b.props.entry_at(slot) else {
+                continue;
+            };
+            if prop.accessor() {
+                continue;
+            }
+            let shape = b.props.shape();
+            site.set(IcState {
+                recv_shape: shape,
+                holder_shape: shape,
+                slot: slot as u32,
+                depth: 0,
+                ..IcState::EMPTY
+            });
+        }
+    }
+
     /// The hottest property-cache way observed during bytecode warmup. A compact JIT site may
     /// bake this state behind full shape/prototype guards and route misses to the checked helper.
     pub(crate) fn jit_cache_preferred(&self, idx: u32) -> Option<IcState> {
@@ -6406,6 +6466,22 @@ impl Chunk {
     pub(crate) fn jit_frame(&self) -> (usize, usize) {
         (self.n_params, self.n_slots)
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn virtual_arguments(&self) -> Option<u16> {
+        let slot = self.arguments_slot?;
+        *self.virtual_arguments.get_or_init(|| {
+            // The call helper packs its bytecode PC in the low 16 bits.
+            if self.n_params != 0
+                || self.rest_slot.is_some()
+                || self.makes_env()
+                || self.ops.len() > u16::MAX as usize
+            {
+                return None;
+            }
+            crate::jit::x64::arguments::analyze(&self.ops, slot)
+        })
+    }
+
     pub(crate) fn jit_arguments_slot(&self) -> Option<u16> {
         self.arguments_slot
     }
@@ -6544,10 +6620,7 @@ impl Chunk {
         if self.rest_slot.is_some() {
             return 0;
         }
-        let mut f = 0u8;
-        if self.jit_var_force_resets().is_empty() {
-            f |= 1;
-        }
+        let mut f = 1u8;
         #[cfg(all(
             any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "macos", target_os = "linux", target_os = "windows")
@@ -6589,9 +6662,6 @@ impl Chunk {
         }
         f
     }
-    pub(crate) fn jit_var_force_resets(&self) -> &[u16] {
-        &self.var_force_resets
-    }
     /// Whether const `k` is a trivially-copyable value the JIT may materialize inline.
     pub(crate) fn jit_const_copyable(&self, k: u32) -> bool {
         matches!(
@@ -6612,6 +6682,7 @@ impl Chunk {
             return None;
         };
         match &**name {
+            "undefined" => Some(0),
             "boolean" => Some(3),
             "number" => Some(4),
             "bigint" => Some(5),
@@ -6624,8 +6695,7 @@ impl Chunk {
     pub(crate) fn private_inputs(&self) -> Option<(&[CapInit], &[Rc<Function>])> {
         (!self.env_this
             && self.arguments_slot.is_none()
-            && self.rest_slot.is_none()
-            && self.var_force_resets.is_empty())
+            && self.rest_slot.is_none())
         .then_some((&self.cap_inits, &self.funcs))
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -7230,9 +7300,27 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             flag: 0,
         };
     }
-    // Do not pin the first result in a character-at-a-time builder.
-    // Subsequent additions can then extend its allocation in place.
-    let cacheable = right.len() > 1
+    // At Add followed by StoreLocal, the old destination is dead once we
+    // know the add cannot throw. The RHS may have changed the local, so
+    // compare the live allocation, not just the preceding bytecode. Releasing
+    // this last duplicate lets concat_string_values grow the buffer in place.
+    let mut accumulating = false;
+    if !ctx.slots_packed && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN {
+        if let Some(Op::StoreLocal(slot)) = chunk.ops.get(pc as usize + 1) {
+            // SAFETY: StoreLocal identifies a valid wide slot of this frame.
+            // No callback or safepoint occurs before the fallthrough store.
+            let dst = unsafe { &mut *ctx.slots.add(*slot as usize) };
+            if matches!(dst, Value::Str(old) if crate::lstr::LStr::ptr_eq(old, &left)) {
+                accumulating = true;
+                if left.strong_count() == 2 {
+                    *dst = Value::Undefined;
+                }
+            }
+        }
+    }
+    // Caching a growing result would keep the next prefix shared.
+    let cacheable = !accumulating
+        && right.len() > 1
         && left.strong_count() > 1
         && right.strong_count() > 1
         && left.len() + right.len() <= 128;
@@ -7450,6 +7538,11 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         )
                         .map_err(Abrupt::Throw),
                     }
+                }
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                crate::jit::x64::arguments::FORWARD => {
+                    let list = ctx.arguments.as_ref().expect("guarded virtual arguments");
+                    i.call((*base).clone(), (*base.add(2)).clone(), &list.args)
                 }
                 INTRINSIC_FUNCTION_APPLY => {
                     // The dominant `initialize.apply(this, arguments)` shape has an unmapped,
@@ -8112,6 +8205,12 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
+    // A secondary x64 hit has no primary way. If its direct entry
+    // declined, repeat validation rather than reading an unrelated cell.
+    #[cfg(target_arch = "x86_64")]
+    if (pc >> 16) as usize == CALL_IC_WAYS {
+        return jit_call(ctx, pc & 0xffff, sp);
+    }
     let way = (pc >> 16) as usize & (CALL_IC_WAYS - 1);
     let pc = pc & 0xFFFF;
     jit_opstat(ctx, pc);
@@ -8854,6 +8953,12 @@ unsafe fn jit_call_inner(
                                     {
                                         INTRINSIC_ASCII_CODE_UNIT
                                     }
+                                    p if p
+                                        == crate::builtins::nf_from_char_code as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_FROM_CHAR_CODE
+                                    }
                                     p if p == crate::builtins::nf_char_at as *const () as usize => {
                                         INTRINSIC_CHAR_AT
                                     }
@@ -8879,11 +8984,6 @@ unsafe fn jit_call_inner(
                                         == crate::builtins::nf_math_sqrt as *const () as usize =>
                                     {
                                         INTRINSIC_MATH_SQRT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_math_floor as *const () as usize =>
-                                    {
-                                        INTRINSIC_MATH_FLOOR
                                     }
                                     p if p
                                         == crate::builtins::nf_math_random as *const ()
@@ -8930,7 +9030,7 @@ unsafe fn jit_call_inner(
                                     {
                                         INTRINSIC_STRING_SPLIT_DISCARD
                                     }
-                                    p => crate::builtins::collection_intrinsic(p),
+                                    p => other_intrinsic(p),
                                 },
                             });
                         }
@@ -9096,7 +9196,7 @@ unsafe fn jit_callstat(
             break 'r "emit: argc > 64";
         }
         if ic.direct & 1 == 0 {
-            break 'r "gate: var force resets";
+            break 'r "gate: rest parameter";
         }
         if ic.direct & 8 == 0 {
             break 'r "gate: frame > FRAME_BUF";
@@ -9995,7 +10095,7 @@ unsafe fn jit_bin_num(
     Ok(())
 }
 
-/// Number-only modulo entry used by the native ARM64 template. Keeping the exact ECMAScript
+/// Number-only modulo entry used by the native templates. Keeping the exact ECMAScript
 /// edge handling in `js_mod` means the generated path can avoid the generic opcode decoder
 /// without duplicating its NaN, infinity, and signed-zero rules.
 #[inline(never)]

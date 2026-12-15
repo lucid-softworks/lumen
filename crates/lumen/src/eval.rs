@@ -789,14 +789,10 @@ impl Interp {
                     return Ok(LoopStep::Done(Value::Empty));
                 }
             }
+            // Test at the next entry only, including after a matching
+            // continue. Testing here as well repeats observable side effects.
             first = false;
-            let bv = me.exec_stmt(body, env)?;
-            let t = me.eval(test, env)?;
-            if !me.to_boolean(&t) {
-                Ok(LoopStep::Done(bv))
-            } else {
-                Ok(LoopStep::Continue(bv))
-            }
+            me.exec_stmt(body, env).map(LoopStep::Continue)
         })
     }
 
@@ -4848,13 +4844,9 @@ impl Interp {
                             self.map_data.insert(dp, v);
                         }
                         if let Some(v) = self.typed_arrays.remove(&sp) {
+                            self.array_buffers.invalidate();
                             dst.borrow().ic_plain.set(false);
                             self.typed_arrays.insert(dp, v);
-                        }
-                        // The TypedArray's `buffer` slot lives in a parallel side table keyed by the
-                        // view's pointer, so it must move to `this` alongside its TaInfo.
-                        if let Some(v) = self.ta_buffer.remove(&sp) {
-                            self.ta_buffer.insert(dp, v);
                         }
                         if let Some(v) = self.data_views.remove(&sp) {
                             self.data_views.insert(dp, v);
@@ -7327,6 +7319,12 @@ pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
     }
     if a == 0.0 {
         return a;
+    }
+    // A positive integral dividend cannot produce negative zero.
+    let x = a as u32;
+    let y = b as u32;
+    if x as f64 == a && y != 0 && y as f64 == b {
+        return (x % y) as f64;
     }
     a % b
 }

@@ -27,6 +27,8 @@ mod globals;
 mod host;
 mod json;
 mod math;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) use math::scalar;
 mod primitives;
 mod promise;
 mod proxy;
@@ -571,9 +573,12 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
         if let Some(info) = ta_info(i, o) {
             let resizable = Rc::as_ptr(o) as usize;
             let resizable = i
-                .ta_buffer
-                .get(&resizable)
-                .and_then(|b| b.as_obj())
+                .typed_arrays
+                .backing(&resizable)
+                .and_then(|b| match b {
+                    crate::interpreter::buffers::Backing::Private(_) => None,
+                    crate::interpreter::buffers::Backing::Published(v) => Some(v),
+                })
                 .is_some_and(|b| {
                     matches!(
                         b.borrow().props.get("__abResizable").map(|p| p.value()),
@@ -640,7 +645,24 @@ fn ta_length_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Val
 fn ta_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let _ = ta_receiver(i, &this)?;
     let ptr = map_ptr(&this).unwrap();
-    Ok(i.ta_buffer.get(&ptr).cloned().unwrap_or(Value::Undefined))
+    Ok(view_buffer(i, ptr))
+}
+
+pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
+    use crate::interpreter::buffers::Backing;
+    let buffer = match i.typed_arrays.backing(&ptr) {
+        None => return Value::Undefined,
+        Some(Backing::Published(v)) => return Value::Obj(v.clone()),
+        Some(Backing::Private(o)) => o.clone(),
+    };
+    // No JS can access this object until the brand and independent
+    // lifetime are installed. Subarrays and later getters share it.
+    let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
+    i.gc_pin(&buffer);
+    set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
+    set_internal(&buffer, "__abResizable", Value::Bool(false));
+    i.typed_arrays.publish(ptr, buffer.clone());
+    Value::Obj(buffer)
 }
 
 /// If `v` is a Proxy, its (target, handler) pair.
@@ -1281,6 +1303,9 @@ fn reflect_ordinary_set(
         // non-index is an inert success.
         if let Some(info) = map_ptr(&current).and_then(|p| i.typed_arrays.get(&p).copied()) {
             if i.canonical_numeric_index(key).is_some() {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    return Ok(false);
+                }
                 let same = matches!((&current, receiver), (Value::Obj(a), Value::Obj(b)) if Rc::ptr_eq(a, b));
                 if same {
                     if info.kind.is_bigint() {
@@ -6138,11 +6163,7 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
     } else {
         (ab(i.to_number(&arg(args, 1)))? as i64).clamp(0, len - start)
     };
-    let items: Vec<Value> = if args.len() > 2 {
-        args[2..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let items = args.get(2..).unwrap_or_default();
     // A result length past 2^53-1 is a TypeError (before any mutation or species construction).
     if (len - delete_count + items.len() as i64) as u64 > 9007199254740991 {
         return Err(i.make_error("TypeError", "splice result is too long"));
@@ -6157,6 +6178,24 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
         }
     }
     ab(i.set_member(&removed, "length", Value::Num(delete_count as f64)))?;
+    // Species, getters and result setters can all mutate the receiver. Prove
+    // the current layout only after the last potentially observable call.
+    if i.ordinary_get_ptr(Rc::as_ptr(&o) as usize) && i.array_prototypes_unshadowed() {
+        let mut array = o.borrow_mut();
+        if matches!(array.exotic, Exotic::Array)
+            && array.extensible
+            && array
+                .proto
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
+            && array
+                .props
+                .splice_dense(len as usize, start as usize, delete_count as usize, items)
+                .is_some()
+        {
+            return Ok(removed);
+        }
+    }
     let item_count = items.len() as i64;
     // Shift the trailing elements (preserving holes) to open or close the gap.
     if item_count < delete_count {
@@ -8481,14 +8520,7 @@ pub(crate) fn nf_char_code_at(
 ) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
     let n = ab(i.to_number(&arg(args, 0)))?;
-    let idx = if n.is_nan() { 0.0 } else { n.trunc() };
-    if idx < 0.0 || !idx.is_finite() {
-        return Ok(Value::Num(f64::NAN));
-    }
-    Ok(match i.unit_at(&s, idx as usize) {
-        Some(u) => Value::Num(u as f64),
-        None => Value::Num(f64::NAN),
-    })
+    Ok(i.char_code_at_number(&s, n))
 }
 
 /// `String.prototype.charAt` (named so the JIT call IC can prove and tag its exact identity).
@@ -8815,6 +8847,32 @@ pub(crate) fn nf_string_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Re
         Some(v) => Value::Str(ab(i.to_string(v))?),
     };
     maybe_box(i, s)
+}
+
+pub(crate) fn nf_from_char_code(
+    i: &mut Interp,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    // The common single-unit case also shares charAt's ASCII storage.
+    let unit = |n: f64| {
+        if (0.0..65536.0).contains(&n) {
+            n as u16
+        } else {
+            to_uint32(n) as u16
+        }
+    };
+    if let [arg] = args {
+        let n = ab(i.to_number(arg))?;
+        return Ok(Value::Str(crate::jstr::unit_lstr(unit(n))));
+    }
+    let mut units = Vec::with_capacity(args.len());
+    for a in args {
+        units.push(unit(ab(i.to_number(a))?));
+    }
+    // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
+    // (see `jstr`), so the resulting string round-trips its exact unit sequence.
+    Ok(Value::from_string(crate::jstr::from_units(&units)))
 }
 
 fn install_string(it: &mut Interp) {
@@ -9312,21 +9370,7 @@ fn install_string(it: &mut Interp) {
     sp.borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "fromCharCode", 1, |i, _this, args| {
-        let mut units: Vec<u16> = Vec::with_capacity(args.len());
-        for a in args {
-            // Each argument is ToUint16'd (so -1 -> 0xFFFF, 0x10000 -> 0), not truncated.
-            let num = ab(i.to_number(a))?;
-            units.push(if num.is_finite() {
-                num.trunc().rem_euclid(65536.0) as u16
-            } else {
-                0
-            });
-        }
-        // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
-        // (see `jstr`), so the resulting string round-trips its exact unit sequence.
-        Ok(Value::from_string(crate::jstr::from_units(&units)))
-    });
+    it.def_method(&ctor, "fromCharCode", 1, nf_from_char_code);
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
@@ -9375,7 +9419,7 @@ fn install_string(it: &mut Interp) {
 /// Named entry so the bytecode call cache can recognize and specialize ASCII string slicing.
 pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
-    if let crate::interpreter::StrUnits::Ascii = i.units_of(&s) {
+    let crate::interpreter::StrUnits::Units(chars) = i.units_of(&s) else {
         let len = s.len() as i64;
         let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
         let end = match arg(args, 1) {
@@ -9387,8 +9431,7 @@ pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Re
         } else {
             Value::str("")
         });
-    }
-    let chars = i.units_full(&s);
+    };
     let len = chars.len() as i64;
     let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
     let end = match arg(args, 1) {

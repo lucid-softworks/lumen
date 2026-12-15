@@ -26,10 +26,7 @@ impl Leaf {
         // SAFETY: jit_call_target upgrades the lifetime pin. The function
         // retains both generations of its bytecode while _owner is live.
         let body = unsafe { ic.chunk_raw.as_ref()? };
-        if body.jit_ops().len() > 24
-            || !body.jit_no_activation()
-            || !body.jit_var_force_resets().is_empty()
-        {
+        if body.jit_ops().len() > 24 || !body.jit_no_activation() {
             return None;
         }
         let depths = branches::depths(body, 1)?;

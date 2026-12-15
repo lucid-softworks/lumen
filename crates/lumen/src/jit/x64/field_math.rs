@@ -65,7 +65,7 @@ pub(super) fn emit(
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
             Op::LoadName(..) if name_probe.is_some() => depth += 1,
             Op::GetPropThis(..) | Op::GetPropLocal(..)
-                if source.site(i).preferred.is_some_and(|s| s.depth == 0) =>
+                if source.site(i).common_slot().is_some() =>
             {
                 depth += 1
             }
@@ -115,13 +115,7 @@ pub(super) fn emit(
         } else {
             PropRecv::This
         };
-        if super::emit_prop_word(
-            a,
-            layout,
-            source.site(pc + 1).preferred.unwrap(),
-            Some(recv),
-            miss,
-        ) {
+        if super::emit_site_word(a, layout, source.site(pc + 1), Some(recv), miss) {
             a.bytes(&[0x49, 0x39, 0xd0]);
             a.jcc(
                 if matches!(op, Op::StrictEq) {
@@ -137,8 +131,223 @@ pub(super) fn emit(
         }
         a.bind(numeric);
     }
+    expression(a, source, layout, pcs, pc, end, name_probe, miss, false)
+}
+
+// Lower an unused compound assignment as a single checked read/modify/write.
+// Only pure numeric RHS instructions can run while r8 holds the destination.
+// If any guard fails the original receiver and both operands are evaluated
+// normally, with no writes or observable reads to replay.
+pub(super) fn compound(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    start: usize,
+) {
+    let ops = source.jit_ops();
+    let [receiver, Op::Dup, Op::GetProp(key, _), ..] = &ops[start..] else {
+        return;
+    };
+    let receiver = match receiver {
+        Op::LoadThis => PropRecv::This,
+        Op::LoadLocal(s) => PropRecv::Slot(*s),
+        _ => return,
+    };
+    let Some(offsets) = super::prop_probe_offsets(layout) else {
+        return;
+    };
+    let pc = start + 2;
+    let mut depth = 1;
+    for i in (pc + 1..ops.len().saturating_sub(1)).take(24) {
+        match ops[i] {
+            Op::LoadLocal(_) => depth += 1,
+            Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
+            Op::GetPropThis(..) | Op::GetPropLocal(..) if source.site(i).cache != 0 => depth += 1,
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+                if depth >= 2 =>
+            {
+                depth -= 1
+            }
+            Op::AppendProp(k, _) | Op::SetPropDrop(k, _)
+                if k == *key
+                    && source.site(i).cache != 0
+                    && depth
+                        == if matches!(ops[i], Op::AppendProp(..)) {
+                            2
+                        } else {
+                            1
+                        } =>
+            {
+                let miss = a.label();
+                let site = source.site(pc);
+                if let Some((_, slot)) = site.common_slot() {
+                    if super::emit_site_word(a, layout, site, Some(receiver), miss) {
+                        let base = slot as usize * layout.entry_size;
+                        a.mem(&[0xf6], 0x80, (base + layout.entry_writable) as i32);
+                        a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+                        a.jcc(0x84, miss);
+                        a.mem(&[0x4c, 0x8d], 0x80, (base + layout.entry_value) as i32);
+                        expression(a, source, layout, pcs, pc, i, None, miss, true);
+                        a.bind(miss);
+                        return;
+                    }
+                    a.bind(miss);
+                    return;
+                }
+                super::emit_prop_receiver(a, receiver, miss);
+                a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = receiver
+                super::numeric_call::own_entry(
+                    a,
+                    layout,
+                    offsets,
+                    source.site(pc).cache,
+                    None,
+                    miss,
+                );
+                a.mem(&[0xf6], 0x80, offsets[8]);
+                a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+                a.jcc(0x84, miss);
+                a.mem(&[0x4c, 0x8d], 0x80, offsets[9]); // r8 = writable packed field
+                a.bytes(&[0x49, 0x8b, 0x10]); // rdx = original value
+                expression(a, source, layout, pcs, pc, i, None, miss, true);
+                a.bind(miss);
+                return;
+            }
+            _ => return,
+        }
+        if depth > 5 {
+            return;
+        }
+    }
+}
+
+// The initial snapshot probe left the live entry base in rax and its
+// receiver in r10. Reuse that shape proof only for the same receiver
+// and a straight-line expression with no calls or local writes.
+struct Group {
+    max: u32,
+    store: Option<u32>,
+}
+
+impl Group {
+    fn plan(source: &Source<'_>, layout: &JitLayout, pc: usize, end: usize) -> Option<Self> {
+        let ops = source.jit_ops();
+        let (shapes, _) = source.site(pc).common_slot()?;
+        let receiver = match ops[pc] {
+            Op::GetProp(..) => ops[pc.checked_sub(2)?],
+            op => op,
+        };
+        let slot = |i: usize| -> Option<u32> {
+            match (receiver, ops[i]) {
+                (
+                    Op::GetPropThis(..) | Op::LoadThis,
+                    Op::GetPropThis(..) | Op::SetPropThisDrop(..),
+                ) => {}
+                (
+                    Op::GetPropLocal(a, ..) | Op::LoadLocal(a),
+                    Op::GetPropLocal(b, ..) | Op::SetPropLocalDrop(b, ..),
+                ) if a == b => {}
+                _ => return None,
+            }
+            let (other, slot) = source.site(i).common_slot()?;
+            if shapes != other {
+                return None;
+            }
+            i32::try_from(
+                (slot as usize)
+                    .checked_mul(layout.entry_size)?
+                    .checked_add(layout.entry_accessor.max(layout.entry_value))?,
+            )
+            .ok()?;
+            Some(slot)
+        };
+        let mut max = None;
+        for i in pc + 1..end {
+            match ops[i] {
+                Op::GetPropThis(..) | Op::GetPropLocal(..) => {
+                    max = Some(max.unwrap_or(0u32).max(slot(i)?))
+                }
+                // The binding probe and object-identity comparison clobber rax.
+                Op::LoadName(..) | Op::StrictEq | Op::StrictNotEq => return None,
+                _ => {}
+            }
+        }
+        let store = if matches!(
+            ops.get(end),
+            Some(Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..))
+        ) && end + 1 < ops.len()
+            && condition(ops[end - 1]).is_none()
+        {
+            slot(end)
+        } else {
+            None
+        };
+        if let Some(s) = store {
+            max = Some(max.unwrap_or(0).max(s));
+        }
+        Some(Self { max: max?, store })
+    }
+
+    fn guard(&self, a: &mut Asm, layout: &JitLayout, miss: usize) {
+        a.mem(
+            &[0x49, 0x81],
+            0xba,
+            (layout.obj_from_rc + layout.obj_props + layout.props_entries) as i32,
+        );
+        a.bytes(&self.max.to_le_bytes());
+        a.jcc(0x86, miss);
+        a.bytes(&[0x49, 0x89, 0xc1]); // r9 = guarded entries
+    }
+
+    fn read(a: &mut Asm, layout: &JitLayout, slot: u32, dst: u8, write: bool, miss: usize) {
+        let offset = slot as usize * layout.entry_size;
+        let flags = (offset + layout.entry_accessor) as i32;
+        a.mem(&[0x41, 0xf6], 0x81, flags);
+        a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+        a.jcc(0x85, miss);
+        if write {
+            a.mem(&[0x41, 0xf6], 0x81, (offset + layout.entry_writable) as i32);
+            a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+            a.jcc(0x84, miss);
+        }
+        a.mem(
+            &[0xf2, 0x41, 0x0f, 0x10],
+            0x81 | dst << 3,
+            (offset + layout.entry_value) as i32,
+        );
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | dst << 3 | dst]);
+        a.jcc(0x8a, miss);
+    }
+}
+
+fn expression(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+    end: usize,
+    name_probe: Option<usize>,
+    miss: usize,
+    append: bool,
+) -> bool {
+    let ops = source.jit_ops();
+    let group = Group::plan(source, layout, pc, end);
+    if let Some(g) = &group {
+        g.guard(a, layout, miss);
+    }
     packed(a, 1, miss);
-    depth = 1;
+    let mut depth = 1;
     for i in pc + 1..end {
         let dst = depth + 1;
         let op = ops[i];
@@ -173,17 +382,30 @@ pub(super) fn emit(
                 } else {
                     PropRecv::This
                 };
-                if !super::emit_prop_word(
-                    a,
-                    layout,
-                    source.site(i).preferred.unwrap(),
-                    Some(recv),
-                    miss,
-                ) {
-                    a.jmp(miss);
-                    return true;
+                let site = source.site(i);
+                if group.is_some() {
+                    Group::read(a, layout, site.common_slot().unwrap().1, dst, false, miss);
+                } else if site.preferred.is_some() || site.own_pair.is_some() {
+                    if !super::emit_site_word(a, layout, site, Some(recv), miss) {
+                        a.jmp(miss);
+                        return true;
+                    }
+                    packed(a, dst, miss);
+                } else {
+                    // A cold RHS can warm its own data cache independently
+                    // of the destination. The probe preserves r8.
+                    super::emit_prop_receiver(a, recv, miss);
+                    a.bytes(&[0x4d, 0x89, 0xd3]);
+                    super::numeric_call::field(
+                        a,
+                        layout,
+                        super::prop_probe_offsets(layout).unwrap(),
+                        site.cache,
+                        None,
+                        dst,
+                        miss,
+                    );
                 }
-                packed(a, dst, miss);
                 depth = dst;
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -246,8 +468,118 @@ pub(super) fn emit(
             }
         }
     }
+    if let Some(slot) = group.and_then(|g| g.store) {
+        // A numeric data property can be overwritten without releasing
+        // an owner. Leave NaN canonicalization to the ordinary path.
+        Group::read(a, layout, slot, 2, true, miss);
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
+        a.jcc(0x8a, miss);
+        a.mem(
+            &[0xf2, 0x41, 0x0f, 0x11],
+            0x89,
+            (slot as usize * layout.entry_size + layout.entry_value) as i32,
+        );
+        a.jmp(pcs[end + 1]);
+        return true;
+    }
+    if append {
+        // AppendProp includes addition. With an explicit store the
+        // preceding numeric expression already holds the final result.
+        if matches!(ops[end], Op::AppendProp(..)) {
+            a.bytes(&[0xf2, 0x0f, 0x58, 0xca]);
+        }
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
+        a.jcc(0x8a, miss); // canonicalize NaN on the generic path
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x08]); // movsd [r8],xmm1
+        a.jmp(pcs[end + 1]);
+        return true;
+    }
     a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x4d, 8]);
     a.add_sp(16);
     a.jmp(pcs[end]);
     true
+}
+
+// A local or this already owns the receiver. There is no need to
+// acquire a temporary owner just to release it in UpdateProp. Consume
+// an adjacent numeric comparison only when both operands are ordered.
+pub(super) fn update(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+) {
+    use super::UpdKind::*;
+    let ops = source.jit_ops();
+    let [receiver, Op::UpdateProp(_, _, kind), _, ..] = &ops[pc..] else {
+        return;
+    };
+    let recv = match receiver {
+        Op::LoadThis => PropRecv::This,
+        Op::LoadLocal(s) => PropRecv::Slot(*s),
+        _ => return,
+    };
+    let site = source.site(pc + 1);
+    let Some((_, slot)) = site.common_slot() else {
+        return;
+    };
+    let miss = a.label();
+    if !super::emit_site_word(a, layout, site, Some(recv), miss) {
+        a.bind(miss);
+        return;
+    }
+    let base = layout.entry_size * slot as usize;
+    a.mem(&[0xf6], 0x80, (base + layout.entry_writable) as i32);
+    a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+    a.jcc(0x84, miss);
+    packed(a, 0, miss);
+    // No NaN can result from adding or subtracting one here.
+    let post = matches!(kind, PostInc | PostDec);
+    if post {
+        a.bytes(&[0x66, 0x0f, 0x28, 0xd0]);
+    }
+    a.bytes(&[0xb9, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xc9]);
+    let code = if matches!(kind, PreInc | PostInc | IncDiscard) {
+        0x58
+    } else {
+        0x5c
+    };
+    a.bytes(&[0xf2, 0x0f, code, 0xc1]);
+    a.mem(
+        &[0xf2, 0x0f, 0x11],
+        0x80,
+        (base + layout.entry_value) as i32,
+    );
+    if !matches!(kind, IncDiscard | DecDiscard) {
+        let result = if post { 2 } else { 0 };
+        if let [Op::Const(k), op, Op::JumpIfFalse(t), _, ..] = &ops[pc + 2..] {
+            if let (Some(bits), Some(cc)) = (source.jit_const_num(*k), condition(*op)) {
+                if !f64::from_bits(bits).is_nan() {
+                    super::numeric_loop::constant(a, 1, bits);
+                    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1 | result << 3]);
+                    a.jcc(cc, pcs[pc + 5]);
+                    a.jmp(pcs[*t as usize]);
+                    a.bind(miss);
+                    return;
+                }
+            }
+        }
+        a.bytes(&[
+            0x41,
+            0xc6,
+            0x45,
+            0,
+            4,
+            0xf2,
+            0x41,
+            0x0f,
+            0x11,
+            0x45 | result << 3,
+            8,
+        ]);
+        a.add_sp(16);
+    }
+    a.jmp(pcs[pc + 2]);
+    a.bind(miss);
 }

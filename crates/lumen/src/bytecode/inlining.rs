@@ -170,19 +170,6 @@ impl Compiler {
                         resets.push(slot);
                     }
                 }
-                HoistOp::VarForce(name) => {
-                    let slot = match self.lookup(&name) {
-                        Some((s, _)) => s,
-                        None => {
-                            let s = self.fresh_slot(&name);
-                            self.scope_bind(&name, s, false);
-                            s
-                        }
-                    };
-                    if !resets.contains(&slot) {
-                        resets.push(slot);
-                    }
-                }
                 HoistOp::Fn(..) | HoistOp::AnnexB(..) => return Err(Bail),
             }
         }
