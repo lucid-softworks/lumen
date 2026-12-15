@@ -5,9 +5,21 @@
 use super::{owner, Asm};
 use crate::value::{JitLayout, TaKind};
 
+pub(super) enum Key {
+    Number,
+    // The preceding bitwise operation left its result sign- or zero-extended.
+    Accumulator,
+    Saved,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Views(Vec<(u32, TaKind)>);
 impl Views {
+    pub(super) fn ready(&self, name: u32, kind: TaKind, store: bool) -> bool {
+        !matches!(kind, TaKind::F16 | TaKind::I64 | TaKind::U64)
+            && !(store && kind == TaKind::U8Clamped)
+            && self.0.contains(&(name, kind))
+    }
     pub(super) fn guard(
         &mut self,
         a: &mut Asm,
@@ -39,7 +51,7 @@ impl Views {
         miss: usize,
         index: u8,
         store: bool,
-        integer: bool,
+        key: Key,
     ) -> bool {
         use TaKind::*;
         if matches!(kind, F16 | I64 | U64) || (store && kind == U8Clamped) {
@@ -50,10 +62,14 @@ impl Views {
         } else {
             self.guard(a, layout, name, binding, kind, borrow, miss);
         }
-        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | index]); // rax = truncate(key)
+        match key {
+            Key::Number => a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | index]),
+            Key::Accumulator => {}
+            Key::Saved => a.bytes(&[0x48, 0x89, 0xf8]), // rax=rdi
+        }
         a.bytes(&[0x49, 0x3b, 0x40, 16]); // unsigned comparison rejects invalid conversion
         a.jcc(0x83, miss);
-        if !integer {
+        if matches!(key, Key::Number) {
             a.bytes(&[
                 0xf2,
                 0x48,

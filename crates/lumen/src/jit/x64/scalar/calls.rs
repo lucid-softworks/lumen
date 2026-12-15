@@ -35,10 +35,8 @@ pub(super) fn resolve(a: &mut Asm, layout: &crate::value::JitLayout, cache: usiz
 pub(super) fn invoke(
     a: &mut Asm,
     layout: &crate::value::JitLayout,
-    interp: &InterpLayout,
     cache: usize,
     dst: u8,
-    count: u8,
     cached: bool,
     miss: usize,
 ) {
@@ -46,14 +44,6 @@ pub(super) fn invoke(
         resolve(a, layout, cache, miss);
         a.bytes(&[0x49, 0x89, 0xc0]); // r8 = JitCode
     }
-    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // interp
-    a.mem(&[0x41, 0x81], 0xbb, interp.depth as i32);
-    a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
-    a.jcc(0x83, miss);
-    a.mem(&[0x41, 0x8b], 0x83, interp.gc_tick as i32);
-    a.bytes(&[0x83, 0xc0, count, 0xa9]);
-    a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
-    a.jcc(0x84, miss);
     if dst != 0 {
         a.bytes(&[0x0f, 0x28, 0xf8]);
     } // preserve lhs in xmm7
@@ -72,6 +62,29 @@ pub(super) fn invoke(
     if dst != 0 {
         a.bytes(&[0x0f, 0x28, 0xc8, 0x0f, 0x28, 0xc7]);
     }
+}
+
+// All callees in one arithmetic expression are pure numeric leaves.
+// Check the whole interval before entry so the first due poll, including
+// a wrapped counter, still runs through the regular call machinery.
+pub(super) fn poll(a: &mut Asm, interp: &InterpLayout, count: u8, miss: usize) {
+    if count == 0 {
+        return;
+    }
+    const MASK: u32 = crate::interpreter::GC_CALL_POLL_MASK;
+    const {
+        assert!(MASK >= 32 && (MASK + 1).is_power_of_two());
+    }
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // interp
+    a.mem(&[0x41, 0x81], 0xbb, interp.depth as i32);
+    a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
+    a.jcc(0x83, miss);
+    a.mem(&[0x41, 0x8b], 0x83, interp.gc_tick as i32);
+    a.bytes(&[0x25]);
+    a.bytes(&MASK.to_le_bytes());
+    a.bytes(&[0x3d]);
+    a.bytes(&(MASK - u32::from(count)).to_le_bytes());
+    a.jcc(0x87, miss);
 }
 
 pub(super) fn commit(a: &mut Asm, interp: &InterpLayout, count: u8) {

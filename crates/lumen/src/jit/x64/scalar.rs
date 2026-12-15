@@ -148,6 +148,59 @@ pub(super) fn store(
     a.jcc(0x84, miss);
 }
 
+// Walk just the value expression backwards to find the instruction
+// producing the key. The enclosing expression was already validated.
+fn store_index(ops: &[Op], start: usize, last: usize) -> Option<usize> {
+    if cfg!(windows) || !matches!(ops[last], Op::SetElem | Op::SetElemDrop) {
+        return None;
+    }
+    let mut needed = 1;
+    for pos in (start + 1..last).rev() {
+        match ops[pos] {
+            Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..) => needed -= 1,
+            Op::Neg => {}
+            // A binary operator or GetElem consumes two inputs.
+            _ => needed += 1,
+        }
+        if needed == 0 {
+            return Some(pos - 1);
+        }
+    }
+    None
+}
+
+fn immediate(a: &mut Asm, op: Op, bits: u64) {
+    let n = crate::eval::to_int32(f64::from_bits(bits));
+    match op {
+        Op::Shl | Op::Shr | Op::UShr => {
+            let shift = (n & 31) as u8;
+            if shift == 0 {
+                if matches!(op, Op::UShr) {
+                    a.bytes(&[0x89, 0xc0]);
+                }
+            } else {
+                let kind = match op {
+                    Op::Shl => 0xe0,
+                    Op::Shr => 0xf8,
+                    _ => 0xe8,
+                };
+                a.bytes(&[0xc1, kind, shift]);
+            }
+        }
+        Op::BitOr | Op::BitXor if n == 0 => {}
+        Op::BitAnd if n == -1 => {}
+        _ => {
+            a.bytes(&[match op {
+                Op::BitAnd => 0x25,
+                Op::BitOr => 0x0d,
+                Op::BitXor => 0x35,
+                _ => unreachable!(),
+            }]);
+            a.bytes(&n.to_le_bytes());
+        }
+    }
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
@@ -200,7 +253,14 @@ pub(super) fn emit(
         };
         let mut names = Vec::new();
         let mut depth = 0u8;
-        let mut count = 0;
+        let count = ops[start..last]
+            .iter()
+            .filter(|o| matches!(o, Op::CallWithThis(..)))
+            .count() as u8;
+        calls::poll(a, ilayout, count, miss);
+        let key_end = store_index(ops, start, last);
+        let mut saved = false;
+        let mut accumulator = false;
         let mut pos = start;
         while pos <= last {
             match ops[pos] {
@@ -213,22 +273,14 @@ pub(super) fn emit(
                     if !cached {
                         owner(a, site.cache, borrow, miss);
                     }
-                    count += 1;
-                    calls::invoke(
-                        a,
-                        layout,
-                        ilayout,
-                        source.site(pos).cache,
-                        depth - 1,
-                        count,
-                        cached,
-                        miss,
-                    );
+
+                    calls::invoke(a, layout, source.site(pos).cache, depth - 1, cached, miss);
                     view = None;
                 }
                 Op::GetElem => {
                     let (name, site) = names.pop().unwrap();
                     let binding = site.cache;
+                    let in_rax = std::mem::take(&mut accumulator);
                     if site.view.is_some_and(|kind| {
                         known.access(
                             a,
@@ -240,7 +292,11 @@ pub(super) fn emit(
                             miss,
                             depth - 1,
                             false,
-                            bitwise(ops[pos - 1]),
+                            if in_rax {
+                                views::Key::Accumulator
+                            } else {
+                                views::Key::Number
+                            },
                         )
                     }) {
                         view = Some(name);
@@ -281,17 +337,43 @@ pub(super) fn emit(
                     depth += 1;
                 }
                 Op::Const(k) => {
-                    let bits = source.jit_const_num(k).unwrap();
+                    let mut bits = source.jit_const_num(k).unwrap();
+                    if matches!(ops[pos + 1], Op::Neg) {
+                        bits ^= 1u64 << 63;
+                        pos += 1;
+                    }
                     if depth != 0 && bitwise(ops[pos + 1]) {
                         // The rhs is already a Number. Convert once at compile
                         // time and retain the normal large-value exit for lhs.
                         let dst = depth - 1;
                         a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | dst, 0x48, 0x83, 0xf8, 1]);
                         a.jcc(0x80, miss);
-                        a.bytes(&[0xb9]);
-                        a.bytes(&crate::eval::to_int32(f64::from_bits(bits)).to_le_bytes());
-                        a.bitop_result(&ops[pos + 1], dst);
                         pos += 1;
+                        let op = ops[pos];
+                        immediate(a, op, bits);
+                        let store = key_end == Some(pos);
+                        let direct = (store || matches!(ops[pos + 1], Op::GetElem))
+                            && names.last().is_some_and(|(name, site)| {
+                                site.view
+                                    .is_some_and(|kind| known.ready(*name, kind, store))
+                            });
+                        if direct {
+                            if !matches!(op, Op::UShr) {
+                                a.bytes(&[0x48, 0x98]);
+                            } // cdqe
+                            if store {
+                                // rdi is untouched by named probes, arithmetic
+                                // and element leaves. A store RHS cannot call.
+                                a.bytes(&[0x48, 0x89, 0xc7]);
+                                saved = true;
+                            } else {
+                                accumulator = true;
+                            }
+                        } else if matches!(op, Op::UShr) {
+                            a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0 | dst << 3]);
+                        } else {
+                            a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | dst << 3]);
+                        }
                     } else {
                         super::numeric_loop::constant(a, depth, bits);
                         depth += 1;
@@ -350,7 +432,22 @@ pub(super) fn emit(
                 let (name, site) = names.pop().unwrap();
                 let binding = site.cache;
                 if site.view.is_some_and(|kind| {
-                    known.access(a, layout, name, binding, kind, borrow, miss, 0, true, false)
+                    known.access(
+                        a,
+                        layout,
+                        name,
+                        binding,
+                        kind,
+                        borrow,
+                        miss,
+                        0,
+                        true,
+                        if saved {
+                            views::Key::Saved
+                        } else {
+                            views::Key::Number
+                        },
+                    )
                 }) {
                     view = Some(name);
                 } else {
