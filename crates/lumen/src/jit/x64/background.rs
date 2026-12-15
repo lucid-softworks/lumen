@@ -30,6 +30,7 @@ pub(super) struct Site {
     pub array: bool,
     pub string: bool,
     pub code_unit: bool,
+    pub char_at: bool,
     pub random: bool,
     pub length: bool,
     pub typeof_tag: Option<u8>,
@@ -79,7 +80,8 @@ impl Site {
                     let name = chunk.jit_name(n);
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
                     site.random = name == "random";
-                    site.code_unit = matches!(name, "charCodeAt" | "codePointAt");
+                    site.char_at = name == "charAt";
+                    site.code_unit = site.char_at || matches!(name, "charCodeAt" | "codePointAt");
                     site.string = site.array && name != "length" && name != "description";
                 }
             }

@@ -17879,3 +17879,110 @@ fn jit_append_byte_respects_aliases_capacity_and_unicode() {
         "ok"
     );
 }
+
+#[test]
+fn jit_regexp_array_guard_rechecks_elements_bounds_and_program() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exercise() {
+                var data = [], pattern = /item-(\d+)/, reads = 0;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) pattern.exec(data[i]);
+                    return RegExp.$1;
+                }
+                for (var j=0; j<100; ++j) data.push("item-" + j);
+                for (var j=0; j<100; ++j) if (scan(100) !== "99") throw "warm";
+                data[99] = "miss";
+                if (scan(100) !== "98" || scan(35) !== "34") throw "length";
+                pattern = /item-(\d)\d/;
+                if (scan(100) !== "9") throw "program";
+                for (var j=0; j<50; ++j) scan(100);
+                Object.defineProperty(data,99,{get:function(){ ++reads; return "item-21"; }});
+                if (scan(100) !== "2" || reads !== 1) throw "getter";
+                pattern.exec = function(){ ++reads; };
+                scan(100);
+                if (reads !== 102) throw "replacement";
+                return "ok";
+            }
+            exercise();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_regexp_batch_keeps_match_order_and_replays_guard_misses() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exerciseMany() {
+                var a = [], b = [], c = [], re = /A(\d+)/, search = /B(\d+)/g, end = /C(\d+)/;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) {
+                        re.exec(a[i]);
+                        b[i].replace(search, "");
+                        end.exec(c[i]);
+                    }
+                    return RegExp.$1;
+                }
+                for (var k=0; k<40; k++) {
+                    a.push("A" + k);
+                    b.push("B" + (100+k));
+                    c.push("C" + (200+k));
+                }
+                for (var j=0; j<100; j++) {
+                    search.lastIndex = 7;
+                    if (scan(40) !== "239" || search.lastIndex !== 0) throw "reset";
+                }
+                c[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "139") throw "last column";
+                b[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "39") throw "order";
+                if (scan(20) !== "219") throw "bound";
+                re = /B(\d+)/;
+                if (scan(40) !== "238") throw "program";
+                var count = 0;
+                Object.defineProperty(c, 39, {get:function(){count++; return "C501";}});
+                if (scan(40) !== "501" || count !== 1) throw "accessor";
+                return "ok";
+            }
+            exerciseMany();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_borrowed_char_at_checks_actual_method_and_index_effects() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function at(text, i) {
+                if (i < text.length) return text.charAt(i);
+                return "end";
+            }
+            function fetch(text, i) { return text.charAt(i); }
+            for (var k=0; k<200; k++) {
+                if (at("abc", k%3) !== "abc"[k%3] || fetch("xyz", k%3) !== "xyz"[k%3]) throw "bad";
+            }
+            if (at("abc", 1.9)!=="b" || at("a",-1)!=="" || fetch("b", NaN)!=="b") throw "number";
+            if (at("x😀",2)!=="\ude00" || at("",0)!=="end") throw "units";
+            var savedAt = String.prototype.charAt, seen = [];
+            Object.defineProperty(String.prototype, "charAt", {configurable:true, get:function(){
+                seen.push("get"); return function(i){ seen.push(i); return String(this); };
+            }});
+            if (at("ok",1) !== "ok" || seen.join() !== "get,1") throw "getter";
+            Object.defineProperty(String.prototype, "charAt", {configurable:true,writable:true,value:savedAt});
+            var index = {valueOf:function(){seen.push("index");return 0;}};
+            if (at("abc", index) !== "a" || seen.join() !== "get,1,index,index") throw "coercion";
+            var obj = {get length(){seen.push("len"); return 1;}, charAt:function(){return "obj";}};
+            if (at(obj,0) !== "obj" || seen.pop() !== "len") throw "object";
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}

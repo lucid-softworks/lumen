@@ -81,6 +81,16 @@ pub(super) fn emit(
     // If the call is inside another inlined frame, the bounds check can
     // still use the same guarded inputs and continue at the inlined body.
     let (index, text, call_at, below) = match &ops[pc..] {
+        [Op::LoadLocal(idx), Op::GetPropLocal(receiver, ..), Op::Lt, Op::JumpIfFalse(_), Op::LoadLocal(s), Op::GetMethod(..), Op::LoadLocal(arg), Op::CallWithThis(1, _), _, ..]
+            if idx == arg
+                && receiver == s
+                && source.site(pc + 1).length
+                && source.site(pc + 5).code_unit =>
+        {
+            // The length property of a primitive string is immutable.
+            // Both reads borrow the same local until the method call.
+            (pc, pc + 4, Some(pc + 4), pc + 4)
+        }
         [index, text, Op::GetProp(..), Op::Lt, Op::JumpIfFalse(_), recv, Op::GetMethod(..), arg, Op::CallWithThis(1, _), _, ..]
             if same(*text, *recv)
                 && same(*index, *arg)
@@ -111,7 +121,10 @@ pub(super) fn emit(
         }
         _ => return None,
     };
-    let (text_slot, _) = field(ops[text])?;
+    let text_field = field(ops[text]);
+    if !matches!(ops[text], Op::LoadLocal(_)) && text_field.is_none() {
+        return None;
+    }
     let arg = ops[index];
     if !matches!(arg, Op::LoadLocal(_)) && field(arg).is_none() {
         return None;
@@ -144,9 +157,17 @@ pub(super) fn emit(
         // Packed non-numbers are NaNs, which convert to the i64::MIN sentinel.
         a.mem(&[0xf2, 0x48, 0x0f, 0x2c], 0x88, offsets[9]);
     }
-    entry(a, text_slot, text);
-    pointer(a, offsets[9], PACK_STR, miss);
-    a.bytes(&[0x49, 0x89, 0xd2]); // r10 = borrowed string
+    if let Some((slot, _)) = text_field {
+        entry(a, slot, text);
+        pointer(a, offsets[9], PACK_STR, miss);
+        a.bytes(&[0x49, 0x89, 0xd2]); // r10 = borrowed string
+    } else if let Op::LoadLocal(slot) = ops[text] {
+        let off = i32::from(slot) * 16;
+        a.mem(&[0x41, 0x80], 0xbf, off);
+        a.bytes(&[6]);
+        a.jcc(0x85, miss);
+        a.mem(&[0x4d, 0x8b], 0x97, off + 8); // r10 = borrowed local
+    }
     a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());
     a.jcc(0x84, miss);
@@ -176,13 +197,26 @@ pub(super) fn emit(
         layout.exotic_strwrap_tag,
         miss,
     );
-    guard_builtin(a, offsets[9], data, call, INTRINSIC_ASCII_CODE_UNIT, miss);
+    let intrinsic = if method.char_at {
+        crate::bytecode::INTRINSIC_CHAR_AT
+    } else {
+        INTRINSIC_ASCII_CODE_UNIT
+    };
+    guard_builtin(a, offsets[9], data, call, intrinsic, miss);
     numeric_call::poll(a, depth, tick, miss);
     a.mem(&[0x41, 0x89], 0x83, tick);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x0a]); // ecx = byte [r10 + rcx + data]
     a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
-    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]);
-    a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
+    if method.char_at {
+        // The character table is initialized by the interpreter layout
+        // probe. The ASCII hint proved the byte is a valid table index.
+        a.mem(&[0x49, 0x8b], 0x83, interp.ascii_units as i32);
+        a.bytes(&[0x48, 0x8b, 0x04, 0xc8, 0x48, 0xff, 0x00]);
+        a.bytes(&[0x41, 0xc6, 0x45, 0, 6, 0x49, 0x89, 0x45, 8]);
+    } else {
+        a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]);
+        a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
+    }
     a.add_sp(16);
     a.jmp(pcs[at + 4]);
     a.bind(miss);
