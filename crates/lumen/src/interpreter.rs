@@ -1138,7 +1138,7 @@ pub struct Interp {
     pub(crate) gc_pins: crate::fasthash::FastMap<usize, Gc>,
     /// The backing ArrayBuffer *object* for each TypedArray (so the `buffer` getter can return it
     /// without storing it as an observable own property). Keyed by the TypedArray's pointer.
-    pub(crate) ta_buffer: crate::fasthash::FastMap<usize, Value>,
+    pub(crate) ta_buffer: crate::fasthash::FastMap<usize, buffers::Backing>,
     /// Each `ShadowRealm` instance owns an isolated realm (a full sub-interpreter), keyed by the
     /// ShadowRealm object's pointer. Only primitive completion values cross the boundary.
     pub(crate) shadow_realms: crate::fasthash::FastMap<usize, Box<Interp>>,
@@ -3592,13 +3592,7 @@ impl Interp {
                             }))
                         }
                         "BYTES_PER_ELEMENT" => return Ok(Value::Num(info.kind.elsize() as f64)),
-                        "buffer" => {
-                            return Ok(self
-                                .ta_buffer
-                                .get(&ptr)
-                                .cloned()
-                                .unwrap_or(Value::Undefined))
-                        }
+                        "buffer" => return Ok(crate::builtins::view_buffer(self, ptr)),
                         _ => {}
                     }
                 }
@@ -4819,7 +4813,12 @@ impl Interp {
                     self.promises.remove(&ptr);
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
-                    self.ta_buffer.remove(&ptr);
+                    // An unexposed backing is kept alive solely through
+                    // the view's side table. Evict its bytes with the view
+                    // before the backing address can be reused.
+                    if let Some(buffers::Backing::Private(buffer)) = self.ta_buffer.remove(&ptr) {
+                        self.array_buffers.remove(&(Rc::as_ptr(&buffer) as usize));
+                    }
                     self.shared_buffers.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);

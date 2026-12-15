@@ -3,6 +3,14 @@
 //! invalidates the x64 lookup table before changing it.
 use crate::fasthash::FastMap;
 
+/// A length-constructed view owns its fresh fixed buffer until the
+/// buffer is exposed. Keep its object and original realm prototype
+/// from construction, so the key in every copy of TaInfo stays stable.
+pub(crate) enum Backing {
+    Private(crate::value::Gc),
+    Published(crate::value::Value),
+}
+
 #[derive(Default)]
 pub(crate) struct Buffers {
     storage: FastMap<usize, Vec<u8>>,
@@ -208,4 +216,52 @@ impl super::Interp {
         // streams may alias, even through views of different widths.
         Some((buf.as_mut_ptr().wrapping_add(offset), kind))
     }
+}
+
+#[test]
+fn private_and_exposed_buffers_have_independent_lifetimes() {
+    use crate::{Completion, Engine};
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.array_buffers.len();
+    let eval = |engine: &mut Engine, text: &str| match engine.eval(text, false).unwrap() {
+        Completion::Value(v) => assert_eq!(v, "ok"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    };
+    eval(
+        &mut engine,
+        r#"
+        var held = new Uint16Array(4);
+        held[0] = 427;
+        for (var i = 0; i < 300; i++) new Float32Array(i);
+        'ok'
+    "#,
+    );
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.array_buffers.len(), initial + 1);
+    eval(
+        &mut engine,
+        r#"
+        var saved = Object.getOwnPropertyDescriptor(
+            Object.getPrototypeOf(Uint16Array.prototype), 'buffer').get.call(held);
+        if (saved !== held.buffer || saved.byteLength !== 8 ||
+            saved.maxByteLength !== 8 || saved.resizable) throw Error('identity');
+        held = null;
+        'ok'
+    "#,
+    );
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.array_buffers.len(), initial + 1);
+    eval(
+        &mut engine,
+        r#"
+        if (new Uint16Array(saved)[0] !== 427) throw Error('data');
+        saved = null;
+        'ok'
+    "#,
+    );
+    // The last temporary view can retain its exposed buffer for one sweep.
+    engine.interp.gc_collect();
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.array_buffers.len(), initial);
 }

@@ -1380,6 +1380,7 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
         return Err(i.make_error("TypeError", "TypedArray constructor requires 'new'"));
     }
     let es = kind.elsize();
+    let mut private = false;
     let (buf_val, buf_ptr, offset, len, track) = match args.first() {
         None => {
             let (bv, bp) = make_array_buffer(i, 0);
@@ -1454,8 +1455,12 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             if len > MAX_BUFFER_BYTES / es {
                 return Err(i.make_error("RangeError", "Invalid typed array length"));
             }
-            let (bv, bp) = make_array_buffer(i, len * es);
-            (bv, bp, 0, len, false)
+            // No buffer argument was supplied. Capture the prototype now,
+            // but let the view own the buffer until its first exposure.
+            private = true;
+            let buffer = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
+            let key = Rc::as_ptr(&buffer) as usize;
+            (Value::Obj(buffer), key, 0, len, false)
         }
         Some(Value::Obj(o)) if i.typed_arrays.contains_key(&(Rc::as_ptr(o) as usize)) => {
             // TypedArray inputs bypass @@iterator and array-like properties. Same-kind
@@ -1558,8 +1563,16 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     // length / byteLength / byteOffset / buffer / BYTES_PER_ELEMENT are inherited accessors+constants,
     // not own properties: length/byteLength/byteOffset are computed in get_member, the buffer object
     // is kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
-    let _ = es;
-    i.ta_buffer.insert(p, buf_val);
+    use crate::interpreter::buffers::Backing;
+    let backing = if private {
+        // Do not register unpinned bytes across a throwing prototype read.
+        let Value::Obj(buffer) = buf_val else { unreachable!() };
+        i.array_buffers.insert(buf_ptr, vec![0u8; len * es]);
+        Backing::Private(buffer)
+    } else {
+        Backing::Published(buf_val)
+    };
+    i.ta_buffer.insert(p, backing);
     Ok(Value::Obj(obj))
 }
 
