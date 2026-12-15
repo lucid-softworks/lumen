@@ -82,115 +82,151 @@ pub(super) fn emit(
     pcs: &[usize],
     pc: usize,
     borrow: usize,
-    element_stub: &mut Option<usize>,
-    stores: &mut Option<(usize, usize, usize)>,
+    element_stub: &mut Option<(usize, usize)>,
+    stores: &mut Option<(usize, usize, usize, usize)>,
 ) -> Option<usize> {
     let ops = source.jit_ops();
-    let last = end(source, pc)?;
-    let exit = *pcs.get(last + 1)?;
-    let miss = a.label();
-    let mut names = Vec::new();
-    let mut depth = 0u8;
-    let mut pos = pc;
-    while pos <= last {
-        match ops[pos] {
-            Op::LoadName(..) => names.push(source.site(pos).cache),
-            Op::GetElem => {
-                owner(a, names.pop().unwrap(), borrow, miss);
-                let dst = depth - 1;
-                if dst != 0 {
-                    a.bytes(&[0x0f, 0x28, 0xe0, 0x0f, 0x28, 0xc0 | dst]); // save xmm0 in xmm4
-                }
-                a.bytes(&[0xe8]);
-                let stub = *element_stub.get_or_insert_with(|| a.label());
-                a.rel32(stub);
-                a.bytes(&[0x85, 0xc0]);
-                a.jcc(0x84, miss);
-                if dst != 0 {
-                    a.bytes(&[0x0f, 0x28, 0xc0 | dst << 3, 0x0f, 0x28, 0xc4]);
-                }
-            }
-            Op::Neg => {
-                super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
-                a.bytes(&[0x66, 0x0f, 0x57, 0xc5 | (depth - 1) << 3]);
-            }
-            Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
-            Op::LoadLocal(slot) => {
-                let off = i32::from(slot) * 16;
-                a.mem(&[0x41, 0x80], 0xbf, off);
-                a.bytes(&[4]);
-                a.jcc(0x85, miss);
-                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87 | depth << 3, off + 8);
-                depth += 1;
-            }
-            Op::Const(k) => {
-                let bits = source.jit_const_num(k).unwrap();
-                if depth != 0 && bitwise(ops[pos + 1]) {
-                    // The rhs is already a Number. Convert once at compile
-                    // time and retain the normal large-value exit for lhs.
+    let mut start = pc;
+    let mut view = None;
+    let mut numeric = Vec::new();
+    let fallback = a.label();
+    // Successful straight-line runs only touch trivial local slots and
+    // unshared bytes. A separate entry at every original pc prevents other
+    // branches from consuming these proofs. No proof survives a helper.
+    while start < pc + 96 {
+        let Some(last) = end(source, start) else {
+            break;
+        };
+        if last + 1 >= pcs.len() {
+            break;
+        }
+        let miss = if start == pc { fallback } else { pcs[start] };
+        let mut names = Vec::new();
+        let mut depth = 0u8;
+        let mut pos = start;
+        while pos <= last {
+            match ops[pos] {
+                Op::LoadName(name, _) => names.push((name, source.site(pos).cache)),
+                Op::GetElem => {
+                    let (name, binding) = names.pop().unwrap();
+                    let reuse = view == Some(name);
+                    if !reuse {
+                        owner(a, binding, borrow, miss);
+                        view = Some(name);
+                    }
                     let dst = depth - 1;
-                    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | dst, 0x48, 0x83, 0xf8, 1]);
-                    a.jcc(0x80, miss);
-                    a.bytes(&[0xb9]);
-                    a.bytes(&crate::eval::to_int32(f64::from_bits(bits)).to_le_bytes());
-                    a.bitop_result(&ops[pos + 1], dst);
-                    pos += 1;
-                } else {
-                    super::numeric_loop::constant(a, depth, bits);
+                    if dst != 0 {
+                        a.bytes(&[0x0f, 0x28, 0xe0, 0x0f, 0x28, 0xc0 | dst]); // save xmm0 in xmm4
+                    }
+                    a.bytes(&[0xe8]);
+                    let (first, next) = *element_stub.get_or_insert_with(|| (a.label(), a.label()));
+                    a.rel32(if reuse { next } else { first });
+                    a.bytes(&[0x85, 0xc0]);
+                    a.jcc(0x84, miss);
+                    if dst != 0 {
+                        a.bytes(&[0x0f, 0x28, 0xc0 | dst << 3, 0x0f, 0x28, 0xc4]);
+                    }
+                }
+                Op::Neg => {
+                    super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
+                    a.bytes(&[0x66, 0x0f, 0x57, 0xc5 | (depth - 1) << 3]);
+                }
+                Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
+                Op::LoadLocal(slot) => {
+                    let off = i32::from(slot) * 16;
+                    if !numeric.contains(&slot) {
+                        numeric.push(slot);
+                        a.mem(&[0x41, 0x80], 0xbf, off);
+                        a.bytes(&[4]);
+                        a.jcc(0x85, miss);
+                    }
+                    a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87 | depth << 3, off + 8);
                     depth += 1;
                 }
+                Op::Const(k) => {
+                    let bits = source.jit_const_num(k).unwrap();
+                    if depth != 0 && bitwise(ops[pos + 1]) {
+                        // The rhs is already a Number. Convert once at compile
+                        // time and retain the normal large-value exit for lhs.
+                        let dst = depth - 1;
+                        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | dst, 0x48, 0x83, 0xf8, 1]);
+                        a.jcc(0x80, miss);
+                        a.bytes(&[0xb9]);
+                        a.bytes(&crate::eval::to_int32(f64::from_bits(bits)).to_le_bytes());
+                        a.bitop_result(&ops[pos + 1], dst);
+                        pos += 1;
+                    } else {
+                        super::numeric_loop::constant(a, depth, bits);
+                        depth += 1;
+                    }
+                }
+                op if bitwise(op) => {
+                    depth -= 1;
+                    a.checked_bitop(&op, depth - 1, depth, depth - 1, miss);
+                }
+                op => {
+                    let opcode = match op {
+                        Op::Add => 0x58,
+                        Op::Sub => 0x5c,
+                        Op::Mul => 0x59,
+                        Op::Div => 0x5e,
+                        _ => unreachable!(),
+                    };
+                    depth -= 1;
+                    a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
+                }
             }
-            op if bitwise(op) => {
-                depth -= 1;
-                a.checked_bitop(&op, depth - 1, depth, depth - 1, miss);
+            pos += 1;
+        }
+        match ops[last] {
+            Op::StoreLocal(slot) => {
+                let off = i32::from(slot) * 16;
+                if !numeric.contains(&slot) {
+                    numeric.push(slot);
+                    a.mem(&[0x41, 0x80], 0xbf, off);
+                    a.bytes(&[5]);
+                    a.jcc(0x83, miss); // old local needs drop
+                    a.mem(&[0x49, 0xc7], 0x87, off);
+                    a.bytes(&4u32.to_le_bytes());
+                }
+                a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
             }
-            op => {
-                let opcode = match op {
-                    Op::Add => 0x58,
-                    Op::Sub => 0x5c,
-                    Op::Mul => 0x59,
-                    Op::Div => 0x5e,
-                    _ => unreachable!(),
-                };
-                depth -= 1;
-                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
-            }
-        }
-        pos += 1;
-    }
-    match ops[last] {
-        Op::StoreLocal(slot) => {
-            let off = i32::from(slot) * 16;
-            a.mem(&[0x41, 0x80], 0xbf, off);
-            a.bytes(&[5]);
-            a.jcc(0x83, miss); // old local needs drop
-            a.mem(&[0x49, 0xc7], 0x87, off);
-            a.bytes(&4u32.to_le_bytes());
-            a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
-        }
-        Op::GetElem => {
-            a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
-            a.store_pair_r13(0);
-            a.add_sp(16);
-        }
-        Op::SetElem | Op::SetElemDrop => {
-            owner(a, names.pop().unwrap(), borrow, miss);
-            let (_, _, stub) = *stores.get_or_insert_with(|| (a.label(), a.label(), a.label()));
-            a.bytes(&[0x0f, 0x28, 0xd1, 0xe8]); // xmm2 = value, preserve xmm1 for assignment
-            a.rel32(stub);
-            a.bytes(&[0x85, 0xc0]);
-            a.jcc(0x84, miss);
-            if matches!(ops[last], Op::SetElem) {
-                a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xca]);
+            Op::GetElem => {
+                a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
                 a.store_pair_r13(0);
                 a.add_sp(16);
             }
+            Op::SetElem | Op::SetElemDrop => {
+                let (name, binding) = names.pop().unwrap();
+                let reuse = view == Some(name);
+                if !reuse {
+                    owner(a, binding, borrow, miss);
+                    view = Some(name);
+                }
+                let (_, _, first, next) =
+                    *stores.get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
+                a.bytes(&[0x0f, 0x28, 0xd1, 0xe8]); // xmm2 = value, preserve xmm1 for assignment
+                a.rel32(if reuse { next } else { first });
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, miss);
+                if matches!(ops[last], Op::SetElem) {
+                    a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xca]);
+                    a.store_pair_r13(0);
+                    a.add_sp(16);
+                }
+            }
+            _ => unreachable!(),
         }
-        _ => unreachable!(),
+        start = last + 1;
+        if !matches!(ops[last], Op::StoreLocal(_) | Op::SetElemDrop) {
+            break;
+        }
     }
-    a.jmp(exit);
-    a.bind(miss);
-    Some(last + 1)
+    if start != pc {
+        a.jmp(pcs[start]);
+    }
+    a.bind(fallback);
+    (start != pc).then_some(start)
 }
 
 #[cfg(test)]
@@ -248,6 +284,28 @@ mod tests {
             map = [1];
             var value={ valueOf(){ log+="x"; mem=null; return 9; } };
             check(copy(0,value)===9 && old[1]===9 && log==="g0x");
+            var bytes = new Uint8Array(32);
+            function sequence(i, j, x) {
+                var prev=bytes[i];
+                bytes[i]=prev+1;
+                bytes[i+1]=bytes[i]+x;
+                var next=bytes[j]+bytes[i];
+                return next;
+            }
+            function assert(v){ if(!v) throw Error("replay"); }
+            for(var i=0;i<300;++i){
+                bytes[0]=i;
+                assert(sequence(0,1,7)===((i+1)&255)+((i+8)&255));
+            }
+            bytes[0]=5;
+            assert(Number.isNaN(sequence(0,32,7)) && bytes[0]===6 && bytes[1]===13);
+            var first=bytes;
+            var count=0;
+            var operand={valueOf(){++count; bytes=new Uint8Array([10,20]); return 8;}};
+            assert(sequence(0,1,operand)===30 && first[0]===7 && first[1]===15 && count===1);
+            var fail={valueOf(){++count; throw 17;}};
+            try {sequence(0,1,fail);} catch(e){assert(e===17);}
+            assert(count===2 && bytes[0]===11 && bytes[1]===20);
             true
         "#;
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

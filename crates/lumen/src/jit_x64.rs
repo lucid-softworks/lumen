@@ -1652,21 +1652,6 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
-        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadLocal(_) | Op::Const(_)) {
-            if let Some(entries) = prop_probes {
-                if let Some(end) = scalar::emit(
-                    &mut a,
-                    chunk,
-                    &pcs,
-                    pc,
-                    entries[6],
-                    &mut scalar_read_stub,
-                    &mut typed_store_stub,
-                ) {
-                    scalar_end = end;
-                }
-            }
-        }
         #[cfg(target_os = "linux")]
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
@@ -1763,6 +1748,21 @@ fn emit_code(
         {
             if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
                 string_call_end = end;
+            }
+        }
+        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadLocal(_) | Op::Const(_)) {
+            if let Some(entries) = prop_probes {
+                if let Some(end) = scalar::emit(
+                    &mut a,
+                    chunk,
+                    &pcs,
+                    pc,
+                    entries[6],
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
+                ) {
+                    scalar_end = end;
+                }
             }
         }
         // A declined region leaves every original bytecode entry available.
@@ -2374,8 +2374,8 @@ fn emit_code(
                 a.bind(done);
             }
             Op::SetElem | Op::SetElemDrop if rc_ok => {
-                let (stub, _, _) = *typed_store_stub
-                    .get_or_insert_with(|| (a.label(), a.label(), a.label()));
+                let (stub, _, _, _) = *typed_store_stub
+                    .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
                 let slow = a.label();
                 let done = a.label();
                 a.bytes(&[0xe8]);
@@ -2406,8 +2406,8 @@ fn emit_code(
                     a.jmp(done);
                     a.bind(slow);
                     let generic = a.label();
-                    let (_, borrowed, _) = *typed_store_stub
-                        .get_or_insert_with(|| (a.label(), a.label(), a.label()));
+                    let (_, borrowed, _, _) = *typed_store_stub
+                        .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
                     // A local owns its receiver throughout the leaf.
                     let off = i32::from(*slot) * 16;
                     a.load_byte_r15(off);

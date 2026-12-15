@@ -10,7 +10,7 @@ use std::mem::{offset_of, size_of};
 
 /// r10 = owned or borrowed receiver, rax = exact non-negative index.
 /// Return rdx = first byte and ecx = kind, preserving rax and r10.
-fn probe(a: &mut Asm, layout: &JitLayout, miss: usize) {
+fn probe(a: &mut Asm, layout: &JitLayout, miss: usize, reuse: Option<usize>) {
     const {
         assert!(size_of::<View>() == 32 && VIEW_COUNT == 64);
         assert!(offset_of!(View, receiver) == 0 && offset_of!(View, data) == 8);
@@ -33,6 +33,13 @@ fn probe(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.jcc(0x84, hit);
     a.bytes(&[0x49, 0x83, 0xc0, 32, 0x49, 0x39, 0x08]);
     a.jcc(0x85, miss);
+    if let Some(entry) = reuse {
+        // Prior successful access left the live view in r8. Even within a
+        // single block the next key needs its own conversion and bounds guard.
+        a.jmp(hit);
+        a.bind(entry);
+        index(a, miss);
+    }
     a.bind(hit);
     a.bytes(&[0x49, 0x3b, 0x40, 16]); // cmp rax, [r8+len]
     a.jcc(0x83, miss);
@@ -45,7 +52,7 @@ fn kind(a: &mut Asm, k: TaKind, target: usize) {
 }
 
 pub(super) fn read(a: &mut Asm, layout: &JitLayout, miss: usize) {
-    load(a, layout, miss);
+    load(a, layout, miss, None);
     a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
     a.store_pair_r13(0);
     a.add_sp(16);
@@ -54,16 +61,16 @@ pub(super) fn read(a: &mut Asm, layout: &JitLayout, miss: usize) {
 
 /// Numeric-only entry. xmm0 holds the index and then the result. Preserve
 /// xmm1..4 so this can appear anywhere inside a numeric expression.
-pub(super) fn scalar_read(a: &mut Asm, stub: usize, layout: &JitLayout) {
+pub(super) fn scalar_read(a: &mut Asm, (stub, reuse): (usize, usize), layout: &JitLayout) {
     a.bind(stub);
     let miss = a.label();
     index(a, miss);
-    load(a, layout, miss);
+    load(a, layout, miss, Some(reuse));
     finish(a, miss);
 }
 
-fn load(a: &mut Asm, layout: &JitLayout, miss: usize) {
-    probe(a, layout, miss);
+fn load(a: &mut Asm, layout: &JitLayout, miss: usize, reuse: Option<usize>) {
+    probe(a, layout, miss, reuse);
     let done = a.label();
     let signed = a.label();
     let float = a.label();
@@ -114,7 +121,7 @@ fn index(a: &mut Asm, miss: usize) {
 
 pub(super) fn store(
     a: &mut Asm,
-    (stub, borrowed, registers): (usize, usize, usize),
+    (stub, borrowed, registers, reuse): (usize, usize, usize, usize),
     layout: &JitLayout,
     strong: i32,
 ) {
@@ -135,7 +142,7 @@ pub(super) fn store(
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x55, 0xf8]); // xmm2 = assignment value
     a.bind(registers);
     index(a, miss);
-    probe(a, layout, miss);
+    probe(a, layout, miss, Some(reuse));
     let done = a.label();
     let float = a.label();
     let double = a.label();
@@ -146,8 +153,8 @@ pub(super) fn store(
     kind(a, TaKind::F64, double);
     // Truncate to i64 then keep the low bits. The indefinite conversion
     // sentinel (including valid i64::MIN) must use JS modulo conversion.
-    a.bytes(&[0xf2, 0x4c, 0x0f, 0x2c, 0xc2, 0x49, 0x83, 0xf8, 1]);
-    a.jcc(0x80, miss); // sub 1 overflows iff r8 == i64::MIN
+    a.bytes(&[0xf2, 0x4c, 0x0f, 0x2c, 0xda, 0x49, 0x83, 0xfb, 1]);
+    a.jcc(0x80, miss); // sub 1 overflows iff r11 == i64::MIN
     kind(a, TaKind::I32, word);
     kind(a, TaKind::U32, word);
     kind(a, TaKind::I16, half);
@@ -156,13 +163,13 @@ pub(super) fn store(
     kind(a, TaKind::U8, byte);
     a.jmp(miss);
     a.bind(word);
-    a.bytes(&[0x44, 0x89, 0x04, 0x82]);
+    a.bytes(&[0x44, 0x89, 0x1c, 0x82]);
     a.jmp(done);
     a.bind(half);
-    a.bytes(&[0x66, 0x44, 0x89, 0x04, 0x42]);
+    a.bytes(&[0x66, 0x44, 0x89, 0x1c, 0x42]);
     a.jmp(done);
     a.bind(byte);
-    a.bytes(&[0x44, 0x88, 0x04, 0x02]);
+    a.bytes(&[0x44, 0x88, 0x1c, 0x02]);
     a.jmp(done);
     a.bind(float);
     a.bytes(&[0xf2, 0x0f, 0x5a, 0xc2, 0xf3, 0x0f, 0x11, 0x04, 0x82]);
