@@ -1,7 +1,8 @@
 //! Shared dense read for local and stack receivers. The leaf accepts an
 //! object in r10 and a double index in xmm0. It replaces the operands at
-//! r13 only after checking bounds, holes and descriptor flags.
-use super::{emit_cloned_prop, prop_probe_offsets, Asm};
+//! r13 after checking bounds, holes and descriptor flags. The borrowed
+//! variant leaves the packed element in rdx without changing the stack.
+use super::{prop_probe_offsets, Asm};
 use crate::value::JitLayout;
 
 pub(super) fn read(
@@ -46,7 +47,7 @@ pub(super) fn read(
     a.add_sp(width);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
+pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, borrow: bool) {
     a.bind(stub);
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
@@ -125,13 +126,15 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     offset(a, layout.property_value + 6);
     a.bytes(&((crate::value::PACK_EMPTY >> 48) as u16).to_le_bytes());
     a.jcc(0x84, miss);
-    emit_cloned_prop(
+    super::load_packed(
         a,
         layout.property_meta as i32,
         layout.property_value as i32,
-        strong,
         miss,
     );
+    if !borrow {
+        super::clone_packed(a, strong, miss);
+    }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);

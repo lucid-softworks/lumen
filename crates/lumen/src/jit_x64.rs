@@ -1627,6 +1627,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut borrowed_element_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
@@ -1762,7 +1763,9 @@ fn emit_code(
         }
         if pc >= assignment_end {
             if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc)
-                .or_else(|| field_copy::emit(&mut a, chunk, layout, &pcs, pc))
+                .or_else(|| {
+                    field_copy::emit(&mut a, chunk, layout, &pcs, pc, &mut borrowed_element_stub)
+                })
             {
                 assignment_end = end;
             }
@@ -2587,7 +2590,10 @@ fn emit_code(
         a.bytes(&[0xf9, 0xc3]); // stc; ret
     }
     if let Some(stub) = element_stub {
-        elements::emit(&mut a, stub, layout);
+        elements::emit(&mut a, stub, layout, false);
+    }
+    if let Some(stub) = borrowed_element_stub {
+        elements::emit(&mut a, stub, layout, true);
     }
     call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {
