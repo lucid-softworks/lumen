@@ -2743,6 +2743,7 @@ fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) 
         numeric_entry: numeric_offset.map_or(0, |offset| mem as usize + offset),
         _prop_probes: prop_probes,
         _array_guards: array_guards,
+        scalar_shape: std::sync::atomic::AtomicU32::new(0),
         mem,
         len,
         pc_offsets,

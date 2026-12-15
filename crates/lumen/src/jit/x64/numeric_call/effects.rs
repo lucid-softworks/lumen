@@ -12,6 +12,7 @@ enum Kind {
 }
 
 struct Field {
+    cache: usize,
     offset: i32,
     input: bool,
     written: Option<Kind>,
@@ -26,7 +27,7 @@ enum Step {
 }
 
 pub(super) struct Plan {
-    first: usize,
+    shapes: [u32; 2],
     fields: Vec<Field>,
     steps: Vec<Step>,
 }
@@ -45,7 +46,7 @@ impl Plan {
         let mut fields: Vec<Field> = Vec::new();
         let mut steps = Vec::new();
         let mut stack = Vec::new();
-        let mut first = None;
+
         let mut shapes = None;
         let mut stores = 0;
         let mut local = None;
@@ -56,7 +57,7 @@ impl Plan {
                 if *shapes.get_or_insert(pair) != pair || site.cache == 0 {
                     return None;
                 }
-                first.get_or_insert(pc);
+
                 let base = (slot as usize).checked_mul(layout.entry_size)?;
                 i32::try_from(base.checked_add(layout.entry_accessor.max(layout.entry_value))?)
                     .ok()?;
@@ -66,6 +67,7 @@ impl Plan {
                     .position(|f| f.offset == offset)
                     .unwrap_or_else(|| {
                         fields.push(Field {
+                            cache: site.cache,
                             offset,
                             input: false,
                             written: None,
@@ -178,27 +180,85 @@ impl Plan {
             return None;
         }
         Some(Self {
-            first: first?,
+            shapes: shapes?,
             fields,
             steps,
         })
     }
 
-    pub(super) fn guard(
-        &self,
-        a: &mut Asm,
-        source: &Source<'_>,
-        layout: &JitLayout,
-        owner: i32,
-        miss: usize,
-    ) {
+    // A callee may be compiled before a second receiver shape appears.
+    // Validate every offset against the live ICs once per new layout.
+    // A published shape proves only the mapping of keys to slots. All
+    // length, tag and attribute checks still run on every invocation.
+    fn guard_shape(&self, a: &mut Asm, layout: &JitLayout, miss: usize) {
+        use crate::bytecode::{
+            CallIc, IcState, IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS,
+        };
+        use std::mem::{offset_of, size_of};
+        let body = layout.obj_from_rc;
+        a.ordinary(
+            2,
+            (body + layout.obj_ic_plain) as i32,
+            (body + layout.obj_exotic) as i32,
+            layout.exotic_none_tag,
+            miss,
+        );
+        let hit = a.label();
+        a.mem(
+            &[0x45, 0x8b],
+            0x9a,
+            (body + layout.obj_props + layout.props_shape) as i32,
+        ); // r11d=shape
+        for shape in [
+            Some(self.shapes[0]),
+            (self.shapes[1] != self.shapes[0]).then_some(self.shapes[1]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            a.bytes(&[0x41, 0x81, 0xfb]);
+            a.bytes(&shape.to_le_bytes());
+            a.jcc(0x84, hit);
+        }
+        a.bytes(&[0x45, 0x85, 0xdb]);
+        a.jcc(0x84, miss); // zero is the empty alternate
+        a.mem(&[0x49, 0x8b], 0x80, offset_of!(CallIc, code) as i32);
+        let alternate = offset_of!(super::JitCode, scalar_shape) as i32;
+        a.mem(&[0x44, 0x39], 0x98, alternate);
+        a.jcc(0x84, hit);
+        for field in &self.fields {
+            a.bytes(&[0x49, 0xb9]);
+            a.bytes(&field.cache.to_le_bytes());
+            let found = a.label();
+            const STRIDE: usize = size_of::<IcState>();
+            const _: () = assert!(STRIDE <= i8::MAX as usize);
+            for way in 0..PROP_IC_WAYS {
+                a.mem(&[0x45, 0x39], 0x99, IC_OFF_RECV_SHAPE as i32);
+                if way + 1 == PROP_IC_WAYS {
+                    a.jcc(0x85, miss);
+                } else {
+                    a.jcc(0x84, found);
+                    a.bytes(&[0x49, 0x83, 0xc1, STRIDE as u8]);
+                }
+            }
+            a.bind(found);
+            a.mem(&[0x41, 0x80], 0xb9, IC_OFF_DEPTH as i32);
+            a.bytes(&[0]);
+            a.jcc(0x85, miss);
+            a.mem(&[0x41, 0x81], 0xb9, IC_OFF_SLOT as i32);
+            a.bytes(&((field.offset as usize / layout.entry_size) as u32).to_le_bytes());
+            a.jcc(0x85, miss);
+        }
+        a.mem(&[0x44, 0x89], 0x98, alternate);
+        a.bind(hit);
+    }
+
+    pub(super) fn guard(&self, a: &mut Asm, layout: &JitLayout, owner: i32, miss: usize) {
         let restore = a.label();
         let ready = a.label();
         a.bytes(&[0x41, 0x52]); // save helper argument
         a.mem(&[0x4d, 0x8b], 0x95, owner + 8);
-        if !super::super::emit_site_word(a, layout, source.site(self.first), None, restore) {
-            a.jmp(restore);
-        }
+        self.guard_shape(a, layout, restore);
         let length = layout.obj_from_rc + layout.obj_props + layout.props_entries;
         a.mem(&[0x49, 0x81], 0xba, length as i32);
         let max = self
@@ -209,6 +269,7 @@ impl Plan {
             .unwrap();
         a.bytes(&(max as u32).to_le_bytes());
         a.jcc(0x86, restore);
+        a.entries(layout, (length + 8) as i32, 2, 0);
         for f in &self.fields {
             let flags = f.offset + layout.entry_accessor as i32;
             a.mem(&[0xf6], 0x80, flags);

@@ -245,7 +245,6 @@ pub(super) fn emit(
     if let Some(plan) = &effects {
         plan.guard(
             a,
-            source,
             layout,
             if argc == 0 { receiver } else { argument(0) },
             miss,
