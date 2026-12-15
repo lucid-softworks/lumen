@@ -450,19 +450,54 @@ pub(super) fn emit(
             Op::Mod => {
                 let slow = a.label();
                 bailouts.push((slow, pc, depth));
-                // Require two exact positive i32s. Keep both inputs for
-                // deoptimization on fractions, -0, overflow or zero divisor.
-                for (reg, src) in [(0, depth - 2), (1, depth - 1)] {
+                // A constant positive integer needs no runtime divisor
+                // conversion. The RHS stays live for the exact side exit.
+                let divisor = match chunk.jit_ops()[pc - 1] {
+                    Op::Const(k) if plan.call.is_none() => chunk.jit_const_num(k).and_then(|bits| {
+                        let f = f64::from_bits(bits);
+                        let d = f as i32;
+                        (d > 0 && f == f64::from(d)).then_some(d as u32)
+                    }),
+                    _ => None,
+                };
+                // Guard the divisor first so either sign of zero can keep
+                // its original dividend bits on success. The signed check
+                // also excludes the conversion sentinel for unordered inputs.
+                for (reg, src) in [(1, depth - 1), (0, depth - 2)] {
+                    if reg == 1 && divisor.is_some() {
+                        continue;
+                    }
                     a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
                     a.bytes(&[0x85, 0xc0 | reg << 3 | reg]);
-                    a.jcc(0x8e, slow);
+                    a.jcc(if reg == 1 { 0x8e } else { 0x88 }, slow);
                     a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | depth << 3 | reg]);
                     a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | depth << 3 | src]);
                     a.jcc(0x85, slow);
                 }
-                a.bytes(&[0x31, 0xd2, 0xf7, 0xf1]); // edx:eax / ecx
+                let zero = a.label();
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, zero);
+                match divisor {
+                    Some(d) if d.is_power_of_two() => {
+                        a.bytes(&[0x89, 0xc2, 0x81, 0xe2]);
+                        a.bytes(&(d - 1).to_le_bytes());
+                    }
+                    Some(d) => {
+                        // The high half of n * ceil(2^64/d) is floor(n/d).
+                        // Rounding up introduces error < n/2^64 < 1/d for
+                        // these i32 inputs, too small to cross an integer.
+                        let reciprocal = u64::MAX / u64::from(d) + 1;
+                        a.bytes(&[0x89, 0xc1, 0x48, 0xba]); // save n in ecx
+                        a.bytes(&reciprocal.to_le_bytes());
+                        a.bytes(&[0x48, 0xf7, 0xe2, 0x69, 0xd2]); // mul rdx; imul edx,edx,-d
+                        a.bytes(&(-(d as i32)).to_le_bytes());
+                        a.bytes(&[0x01, 0xca]);
+                    }
+                    None => a.bytes(&[0x31, 0xd2, 0xf7, 0xf1]),
+                }
                 depth -= 1;
                 a.bytes(&[0xf2, 0x0f, 0x2a, 0xc2 | (depth - 1) << 3]);
+                a.bind(zero);
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
