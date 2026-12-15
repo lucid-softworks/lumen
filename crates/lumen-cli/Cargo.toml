@@ -10,7 +10,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
-default = ["fibers", "bytecode-default", "linux-x64-allocator"]
+default = ["fibers", "linux-x64-allocator"]
 bytecode-default = ["lumen-runtime/bytecode-default"]
 linux-x64-allocator = ["dep:mimalloc"]
 fibers = ["lumen-host/fibers"]
