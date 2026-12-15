@@ -42,6 +42,7 @@ impl Props {
             inline_packed,
             elems: Vec::new(),
             mirror: Vec::new(),
+            column: None,
         })));
         Self::from_packed(len, elems)
     }

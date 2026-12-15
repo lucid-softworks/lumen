@@ -3,6 +3,12 @@
 //! a precise side exit. Both keep loads and stores in source order.
 #[path = "array_loop/countdown.rs"]
 mod countdown;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/dense.rs"]
+mod dense;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/fill.rs"]
+mod fill;
 #[path = "array_loop/indexed.rs"]
 mod indexed;
 #[path = "array_loop/integer.rs"]
@@ -10,6 +16,9 @@ mod integer;
 #[cfg(not(windows))]
 #[path = "array_loop/jam.rs"]
 mod jam;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/memo.rs"]
+mod memo;
 #[cfg(target_os = "linux")]
 #[path = "array_loop/nested.rs"]
 pub(super) mod nested;
@@ -35,12 +44,20 @@ struct Index {
     slot: u16,
     delta: i32,
     offset: Option<(u16, bool)>,
+    scale: Option<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Local(u16),
+    Field(Option<u16>, u32),
 }
 
 struct Stream {
-    array: u16,
+    array: Base,
     index: Index,
     write: bool,
+    read: bool,
 }
 
 // Machine code embeds pointers to these guards. Growing the vector
@@ -55,6 +72,10 @@ pub(in crate::jit) enum Guards {
     Jam(jam::Nest),
     #[cfg(target_os = "linux")]
     Nested(nested::Plan),
+    #[cfg(target_os = "linux")]
+    Dense(dense::Plan),
+    #[cfg(target_os = "linux")]
+    Fill(fill::Fill),
 }
 
 pub(in crate::jit) struct Affine {
@@ -66,25 +87,52 @@ pub(in crate::jit) struct Affine {
     scalars: Vec<u16>,
     scratch: Vec<u16>,
     streams: Vec<Stream>,
+    #[cfg(target_os = "linux")]
+    memo: Option<Box<memo::Memo>>,
 }
 
 impl Affine {
+    // Scaled reads use the view metadata for a physical step and
+    // immutable backing identity. Keep every stream in that loop dense.
+    fn scaled(&self) -> bool {
+        self.streams.iter().any(|s| s.index.scale.is_some())
+    }
+
+    // Each increment advances its slot once per complete body. The
+    // countdown counter is handled separately and always steps by one.
+    fn stride(&self, slot: u16) -> usize {
+        self.increments
+            .iter()
+            .filter(|&&s| s == slot)
+            .count()
+            .max(1)
+    }
+
+    // Packed input validation scans the range once. After a miss,
+    // retrying every suffix could make a single late hole quadratic.
+    // Named bounds can still warm their binding on the first iteration.
+    pub(super) fn probe_once(&self) -> bool {
+        !matches!(self.bound, Bound::Name(_))
+    }
+
     // The same induction variable plus offset denotes the same range.
     // Share the address and request the strongest permission needed by
     // any use. This alone never reorders a load relative to a store.
-    fn stream(&mut self, array: u16, index: Index, write: bool) -> usize {
+    fn stream(&mut self, array: Base, index: Index, write: bool) -> usize {
         if let Some(i) = self
             .streams
             .iter()
             .position(|s| s.array == array && s.index == index)
         {
             self.streams[i].write |= write;
+            self.streams[i].read |= !write;
             return i;
         }
         self.streams.push(Stream {
             array,
             index,
             write,
+            read: !write,
         });
         self.streams.len() - 1
     }
@@ -102,6 +150,7 @@ enum Inst {
 
 #[derive(Clone, Copy)]
 enum Operand {
+    Array(Base),
     Index(Index),
     Num(u8),
 }
@@ -114,6 +163,11 @@ struct Plan {
 
 impl Plan {
     fn build(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
+        Self::plan(source, head, jump, false)
+    }
+
+    // Outer loop transforms currently require unit-stride streams.
+    fn plan(source: &Source<'_>, head: usize, jump: usize, strided: bool) -> Option<Self> {
         let ops = source.jit_ops();
         let [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] = ops.get(head..jump)? else {
             return None;
@@ -121,10 +175,61 @@ impl Plan {
         if *exit as usize != jump + 1 || body.len() > 96 {
             return None;
         }
+        // Recover invariant slot receivers from stack operations, e.g.
+        // lexical locals which still need TDZ checks in generic code.
+        // The entry guard checks the actual slot for an object. A store
+        // to that slot anywhere in the body disqualifies the rewrite.
+        let normalized;
+        let body = if body
+            .iter()
+            .any(|o| matches!(o, Op::SetElemDrop | Op::SetElem | Op::GetElem))
+        {
+            let Source::Live(chunk) = source else {
+                return None;
+            };
+            let mut stack: Vec<usize> = Vec::new();
+            let mut edits: Vec<_> = body.iter().copied().map(Some).collect();
+            for (pc, op) in body.iter().enumerate() {
+                let (pop, push) = chunk.jit_stack_effect(head + 4 + pc)?;
+                let base = stack.len().checked_sub(pop)?;
+                if matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop) {
+                    let root = *stack.get(base)?;
+                    // A field receiver stays on the operand stack. The
+                    // affine parser and entry guards validate its owner.
+                    if matches!(op, Op::GetElem)
+                        && matches!(body[root], Op::GetPropThis(..) | Op::GetPropLocal(..))
+                    {
+                        stack.truncate(base);
+                        stack.extend(std::iter::repeat_n(pc, push));
+                        continue;
+                    }
+                    let Op::LoadLocal(slot) = body[root] else {
+                        return None;
+                    };
+                    if body.iter().any(
+                        |o| matches!(o, Op::StoreLocal(s) | Op::UpdateLocal(s,_) if *s == slot),
+                    ) {
+                        return None;
+                    }
+                    edits[root] = None;
+                    edits[pc] = Some(match op {
+                        Op::GetElem => Op::GetElemLocal(slot),
+                        Op::SetElem => Op::SetElemLocal(slot),
+                        _ => Op::SetElemLocalDrop(slot),
+                    });
+                }
+                stack.truncate(base);
+                stack.extend(std::iter::repeat_n(pc, push));
+            }
+            normalized = edits.into_iter().flatten().collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            body
+        };
         if !body.iter().any(|op| {
             matches!(
                 op,
-                Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)
+                Op::GetElem | Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)
             )
         }) {
             return None;
@@ -153,7 +258,7 @@ impl Plan {
         for op in body {
             if let Op::UpdateLocal(s, UpdKind::IncDiscard | UpdKind::PreInc | UpdKind::PostInc) = op
             {
-                if increments.contains(s) {
+                if increments.contains(s) && (!strided || matches!(bound, Bound::Countdown)) {
                     return None;
                 }
                 increments.push(*s);
@@ -171,6 +276,8 @@ impl Plan {
             scalars: vec![],
             scratch: vec![],
             streams: vec![],
+            #[cfg(target_os = "linux")]
+            memo: None,
         };
         let mut advanced = Vec::new();
         let mut code = Vec::new();
@@ -189,13 +296,15 @@ impl Plan {
                         slot: s,
                         delta: 0,
                         offset: None,
+                        scale: None,
                     }));
                 }
                 Op::LoadLocal(s) if guards.increments.contains(&s) => {
                     stack.push(Operand::Index(Index {
                         slot: s,
                         offset: None,
-                        delta: i32::from(advanced.contains(&s)),
+                        scale: None,
+                        delta: advanced.iter().filter(|&&v| v == s).count() as i32,
                     }));
                 }
                 Op::UpdateLocal(
@@ -207,7 +316,9 @@ impl Plan {
                         stack.push(Operand::Index(Index {
                             slot: s,
                             offset: None,
-                            delta: i32::from(matches!(kind, UpdKind::PreInc)),
+                            scale: None,
+                            delta: advanced.iter().filter(|&&v| v == s).count() as i32
+                                - i32::from(matches!(kind, UpdKind::PostInc)),
                         }));
                     }
                 }
@@ -243,6 +354,31 @@ impl Plan {
                         _ => None,
                     };
                     code.push(Inst::Bitwise(lhs, *op, immediate));
+                    depth -= 1;
+                }
+                Op::Mul
+                    if matches!(stack.last(), Some(Operand::Index(_)))
+                        || matches!(stack.iter().rev().nth(1), Some(Operand::Index(_))) =>
+                {
+                    let (index, reg) = match (stack.pop()?, stack.pop()?) {
+                        (Operand::Index(i), Operand::Num(r))
+                        | (Operand::Num(r), Operand::Index(i)) => (i, r),
+                        _ => return None,
+                    };
+                    let Inst::Load(r, scale) = code.pop()? else {
+                        return None;
+                    };
+                    if r != reg
+                        || index.scale.is_some()
+                        || index.offset.is_some()
+                        || index.delta != 0
+                    {
+                        return None;
+                    }
+                    stack.push(Operand::Index(Index {
+                        scale: Some(scale),
+                        ..index
+                    }));
                     depth -= 1;
                 }
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -284,9 +420,21 @@ impl Plan {
                     }
                     depth -= 1;
                 }
-                Op::GetElemLocal(array) => {
+                Op::GetPropThis(key, _) => stack.push(Operand::Array(Base::Field(None, key))),
+                Op::GetPropLocal(s, key, _) => {
+                    stack.push(Operand::Array(Base::Field(Some(s), key)))
+                }
+                Op::GetElem | Op::GetElemLocal(_) => {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
+                    };
+                    let array = if let Op::GetElemLocal(s) = *op {
+                        Base::Local(s)
+                    } else {
+                        let Operand::Array(base) = stack.pop()? else {
+                            return None;
+                        };
+                        base
                     };
                     code.push(Inst::Read(depth, guards.stream(array, index, false)));
                     stack.push(Operand::Num(depth));
@@ -299,7 +447,10 @@ impl Plan {
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
                     };
-                    code.push(Inst::Write(src, guards.stream(array, index, true)));
+                    code.push(Inst::Write(
+                        src,
+                        guards.stream(Base::Local(array), index, true),
+                    ));
                     if matches!(op, Op::SetElemLocal(_)) {
                         stack.push(Operand::Num(src));
                     } else {
@@ -325,11 +476,12 @@ impl Plan {
             }
             peak = peak.max(depth);
         }
-        if guards
-            .streams
-            .iter()
-            .any(|s| s.index.offset.is_some_and(|(k, _)| assigned.contains(&k)))
-        {
+        if guards.streams.iter().any(|s| {
+            s.index.offset.is_some_and(|(k, _)| assigned.contains(&k))
+                || s.index
+                    .scale
+                    .is_some_and(|k| assigned.contains(&k) || s.write)
+        }) {
             return None;
         }
         if let Bound::Local(s) | Bound::Field(Some(s), _) = guards.bound {
@@ -345,6 +497,10 @@ impl Plan {
         guards.scalars.sort_by_key(|s| !assigned.contains(s));
         if !stack.is_empty() || peak > 6 || guards.streams.len() > 16 {
             return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            guards.memo = memo::Memo::plan(&guards, &code, peak).map(Box::new);
         }
         Some(Self { guards, code, peak })
     }
@@ -367,12 +523,35 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         #[cfg(not(windows))]
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
         #[cfg(target_os = "linux")]
-        Guards::Nested(_) => return 0,
+        Guards::Nested(_) | Guards::Fill(_) | Guards::Dense(_) => return 0,
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
         Value::Num(n) => Some(n),
         _ => None,
+    };
+    let field = |slot: Option<u16>, key| {
+        let Value::Obj(o) = (if let Some(k) = slot {
+            &slots[k as usize]
+        } else {
+            &*ctx.this_raw
+        }) else {
+            return None;
+        };
+        let key = (*ctx.chunk).jit_name(key);
+        let b = o.try_borrow().ok()?;
+        if !b.ic_plain.get()
+            || !matches!(b.exotic, Exotic::None)
+            || !(*ctx.interp).ordinary_get_ptr(Rc::as_ptr(o) as usize)
+            || crate::value::canonical_index(key).is_some()
+        {
+            return None;
+        }
+        let p = b.props.get(key)?;
+        if p.accessor() {
+            return None;
+        }
+        Some(p.value())
     };
     let run = || -> Option<usize> {
         let limit = match g.bound {
@@ -390,27 +569,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 n
             }
             Bound::Field(slot, key) => {
-                let Value::Obj(o) = (if let Some(k) = slot {
-                    &slots[k as usize]
-                } else {
-                    &*ctx.this_raw
-                }) else {
-                    return None;
-                };
-                let key = (*ctx.chunk).jit_name(key);
-                let b = o.try_borrow().ok()?;
-                if !b.ic_plain.get()
-                    || !matches!(b.exotic, Exotic::None)
-                    || !(*ctx.interp).ordinary_get_ptr(Rc::as_ptr(o) as usize)
-                    || crate::value::canonical_index(key).is_some()
-                {
-                    return None;
-                }
-                let p = b.props.get(key)?;
-                if p.accessor() {
-                    return None;
-                }
-                let Value::Num(n) = p.value() else {
+                let Value::Num(n) = field(slot, key)? else {
                     return None;
                 };
                 n
@@ -420,17 +579,24 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                     return None;
                 };
                 let obj = o.try_borrow().ok()?;
-                if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
-                    return None;
+                if obj.ic_plain.get() && matches!(obj.exotic, Exotic::Array) {
+                    let p = obj.props.length_property()?;
+                    if p.accessor() {
+                        return None;
+                    }
+                    let Value::Num(n) = p.value() else {
+                        return None;
+                    };
+                    n
+                } else {
+                    if obj.props.contains("length") {
+                        return None;
+                    }
+                    drop(obj);
+                    let interp = &mut *ctx.interp;
+                    let info = *interp.typed_arrays.get(&(Rc::as_ptr(o) as usize))?;
+                    interp.intrinsic_view_length(o, &info)? as f64
                 }
-                let p = obj.props.length_property()?;
-                if p.accessor() {
-                    return None;
-                }
-                let Value::Num(n) = p.value() else {
-                    return None;
-                };
-                n
             }
         };
         let count = if matches!(g.bound, Bound::Countdown) {
@@ -438,6 +604,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         } else {
             (natural(limit)? + usize::from(g.inclusive))
                 .checked_sub(natural(number(g.counter)?)?)?
+                .div_ceil(g.stride(g.counter))
         };
         if count == 0 {
             return None;
@@ -452,15 +619,35 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 return None;
             }
         }
+        let scaled = g.scaled();
+        let mut output = None;
         for (i, stream) in g.streams.iter().enumerate() {
-            let Value::Obj(o) = &slots[stream.array as usize] else {
-                return None;
+            let owner;
+            let o = match stream.array {
+                Base::Local(s) => {
+                    let Value::Obj(o) = &slots[s as usize] else {
+                        return None;
+                    };
+                    o
+                }
+                Base::Field(slot, key) => {
+                    let Value::Obj(o) = field(slot, key)? else {
+                        return None;
+                    };
+                    owner = o;
+                    &owner
+                }
             };
             let mut start = if g.reverse {
                 0.0
             } else {
                 natural(number(stream.index.slot)?)? as f64
             };
+            let scale = match stream.index.scale {
+                Some(s) => natural(number(s)?)?,
+                None => 1,
+            };
+            start *= scale as f64;
             if let Some((k, sub)) = stream.index.offset {
                 let offset = number(k)?;
                 if offset != f64::from(offset as i32) {
@@ -469,14 +656,94 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 start += if sub { -offset } else { offset };
             }
             let start = natural(start + f64::from(stream.index.delta))?;
+            // Validate through the very last element even if the last
+            // body overshoots the loop bound. Stride and count are
+            // bounded by the bytecode limit and a uint32 respectively.
+            let stride = g.stride(stream.index.slot);
+            let span = (count - 1) * stride + 1;
             let mut obj = o.try_borrow_mut().ok()?;
-            if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
-                return None;
+            if scaled {
+                if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
+                    return None;
+                }
+                let end = start
+                    .checked_add((span - 1).checked_mul(scale)?)?
+                    .checked_add(1)?;
+                let view = if stream.write {
+                    obj.props.jit_numeric_range(start, end, true)?
+                } else {
+                    let (mut view, width) =
+                        obj.props
+                            .affine_read(start, end, stream.index.scale.is_some())?;
+                    if stream.index.scale.is_some() {
+                        view[1] = scale.checked_mul(width)? as *mut u8;
+                    }
+                    view
+                };
+                views.add(i).write(view);
+                continue;
             }
-            let view = obj
+            if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
+                let (data, kind) = (*ctx.interp).typed_loop_range(o, start, span, stream.write)?;
+                views.add(i).write([
+                    data,
+                    std::ptr::null_mut(),
+                    std::ptr::without_provenance_mut(kind as usize + 1),
+                ]);
+            } else if let Some(view) =
+                obj.props
+                    .jit_numeric_range(start, start + span, stream.write)
+            {
+                views.add(i).write(view);
+            } else if !stream.write && g.probe_once() {
+                let data = obj.props.jit_packed_input(start, start + span)?;
+                views.add(i).write([
+                    data.cast_mut().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ]);
+            } else {
+                // Delay publication until every other stream and scalar has
+                // been checked. An aliased read must see the original holes.
+                let interp = &*ctx.interp;
+                if output.is_some()
+                    || !stream.write
+                    || stream.read
+                    || stride != 1
+                    || start != 0
+                    || g.reverse
+                    || !obj.extensible
+                    || !matches!(&obj.proto,Some(p) if Rc::ptr_eq(p,&interp.array_proto))
+                    || !interp.array_prototypes_unshadowed()
+                {
+                    return None;
+                }
+                let aliases =
+                    |s: u16| matches!(&slots[s as usize],Value::Obj(v) if Rc::ptr_eq(v,o));
+                if matches!(g.bound,Bound::Length(s) if aliases(s))
+                    || g.streams.iter().enumerate().any(|(j, s)| {
+                        j != i
+                            && match s.array {
+                                Base::Local(slot) => aliases(slot),
+                                // A field can alias the output through another owner.
+                                Base::Field(..) => true,
+                            }
+                    })
+                {
+                    return None;
+                }
+                output = Some((i, o.clone()));
+            }
+        }
+        if let Some((i, o)) = output {
+            let data = o
+                .try_borrow_mut()
+                .ok()?
                 .props
-                .jit_numeric_range(start, start + count, stream.write)?;
-            views.add(i).write(view);
+                .jit_new_numeric_output(count)?;
+            views
+                .add(i)
+                .write([data.cast(), std::ptr::null_mut(), std::ptr::null_mut()]);
         }
         #[cfg(test)]
         TRIPS.set(TRIPS.get() + count);
@@ -488,6 +755,12 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
     for &s in &g.scratch {
         ctx.slots.add(s as usize).write(Value::Num(0.0));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(memo) = &g.memo {
+        if memo::probe(ctx, g, memo, views, count) {
+            return usize::MAX;
+        }
+    }
     count
 }
 
@@ -495,7 +768,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
 // cvttsd2si returns i64::MIN for overflow and nonfinite inputs. For
 // |x| >= 2^63 only the low mantissa word can affect the result, shifted
 // left by exponent - 52. At 2^84 and above (including nonfinite) it is zero.
-fn truncate(a: &mut Asm, src: u8, rhs: bool) {
+pub(super) fn truncate(a: &mut Asm, src: u8, rhs: bool) {
     let done = a.label();
     let zero = a.label();
     let target = u8::from(rhs);
@@ -532,7 +805,69 @@ fn view(shadow: usize, i: usize, word: usize) -> [u8; 4] {
     ((shadow + i * std::mem::size_of::<View>() + word * 8) as u32).to_le_bytes()
 }
 
-fn canonicalize(a: &mut Asm, src: u8) {
+// Ordinary streams always have a non-null dense slot map. Typed
+// streams and packed properties use a null map instead.
+fn branch_dense(a: &mut Asm, shadow: usize, i: usize, dense: usize) {
+    a.bytes(&[0x48, 0x83, 0xbc, 0x24]);
+    a.bytes(&view(shadow, i, 1));
+    a.bytes(&[0]);
+    a.jcc(0x85, dense);
+}
+
+// Every integer view takes the low 8, 16 or 32 bits. The range
+// guard excludes clamped, immutable and shared stores.
+// Keep the source register intact for assignment expressions.
+fn write_typed(a: &mut Asm, src: u8, shadow: usize, i: usize, done: usize) {
+    use crate::value::TaKind;
+    let single = a.label();
+    let double = a.label();
+    for (kind, label) in [(TaKind::F32, single), (TaKind::F64, double)] {
+        a.bytes(&[0x83, 0xbc, 0x24]);
+        a.bytes(&view(shadow, i, 2));
+        a.bytes(&[kind as u8 + 1]);
+        a.jcc(0x84, label);
+    }
+    truncate(a, src, false);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    a.bytes(&[0x8b, 0x8c, 0x24]);
+    a.bytes(&view(shadow, i, 2));
+    let byte = a.label();
+    let word = a.label();
+    for (kind, label) in [
+        (TaKind::U8, byte),
+        (TaKind::I8, byte),
+        (TaKind::U16, word),
+        (TaKind::I16, word),
+    ] {
+        a.bytes(&[0x83, 0xf9, kind as u8 + 1]);
+        a.jcc(0x84, label);
+    }
+    a.bytes(&[0x42, 0x89, 0x04, 0x8a]); // [rdx+r9*4] = eax
+    a.jmp(done);
+    a.bind(word);
+    a.bytes(&[0x66, 0x42, 0x89, 0x04, 0x4a]);
+    a.jmp(done);
+    a.bind(byte);
+    a.bytes(&[0x42, 0x88, 0x04, 0x0a]);
+    a.jmp(done);
+    a.bind(single);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    // Save the unrounded assignment result while narrowing the store.
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc0 | src << 3]);
+    a.bytes(&[0xf2, 0x0f, 0x5a, 0xc0 | src << 3 | src]);
+    a.bytes(&[0xf3, 0x42, 0x0f, 0x11, 0x04 | src << 3, 0x8a]);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | src << 3]);
+    a.jmp(done);
+    a.bind(double);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    a.bytes(&[0xf2, 0x42, 0x0f, 0x11, 0x04 | src << 3, 0xca]);
+    a.jmp(done);
+}
+
+pub(super) fn canonicalize(a: &mut Asm, src: u8) {
     // Canonicalize NaNs on the packed heap boundary without
     // changing the assignment expression's original register.
     a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]); // movq rdx,xmm
@@ -601,7 +936,15 @@ pub(super) fn emit(
     if nested::emit(a, source, pcs, head, jump, pins) {
         return true;
     }
-    let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
+    #[cfg(target_os = "linux")]
+    if dense::emit(a, source, pcs, head, jump, pins) {
+        return true;
+    }
+    let Some(Plan { guards, code, peak }) = Plan::plan(source, head, jump, true) else {
+        #[cfg(target_os = "linux")]
+        if fill::emit(a, source, pcs, head, jump, pins) {
+            return true;
+        }
         return indexed::emit(a, source, layout, pcs, head, jump, pins);
     };
     let shadow = if cfg!(windows) { 32 } else { 0 };
@@ -613,8 +956,19 @@ pub(super) fn emit(
     };
     let miss = a.label();
     let repeat = a.label();
-    if !countdown::emit(a, guard, layout, size, shadow, miss) {
+    let dense_only = countdown::emit(a, guard, layout, size, shadow, miss);
+    if !dense_only {
         setup(a, &pin, size, miss);
+    }
+    let scaled = guard.scaled();
+    let dense_only = dense_only || scaled;
+    #[cfg(target_os = "linux")]
+    let cached = a.label();
+    #[cfg(target_os = "linux")]
+    if guard.memo.is_some() {
+        // A trip count is at most 2^32. MAX indicates a complete hit.
+        a.bytes(&[0x49, 0x83, 0xf8, 0xff]); // cmp r8,-1
+        a.jcc(0x84, cached);
     }
     if guard.reverse {
         a.bytes(&[0x4d, 0x89, 0xc1])
@@ -623,8 +977,14 @@ pub(super) fn emit(
     } // r9=iteration
 
     let finished = a.label();
-    if !guard.reverse {
-        integer::emit(a, guard, &code, peak, shadow, layout, finished);
+    if !guard.reverse
+        && !scaled
+        && guard
+            .streams
+            .iter()
+            .all(|s| guard.stride(s.index.slot) == 1)
+    {
+        integer::emit(a, guard, &code, peak, shadow, layout, finished, dense_only);
     }
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
     let regs = if cfg!(windows) { 6 } else { 8 };
@@ -640,11 +1000,58 @@ pub(super) fn emit(
             load(a, home(s).unwrap(), s);
         }
     }
+    // Convert scaled read-only streams to pointer recurrences. On SysV
+    // the arithmetic templates leave these caller-saved GPRs free. The
+    // bitwise templates need scratch registers and can exit the integer
+    // path partway through the loop, so keep their original addressing.
+    let mut cursors = Vec::new();
+    if !cfg!(windows)
+        && scaled
+        && guard
+            .streams
+            .iter()
+            .all(|s| guard.stride(s.index.slot) == 1)
+        && !guard.reverse
+        && guard
+            .streams
+            .iter()
+            .filter(|s| s.index.scale.is_some())
+            .count()
+            <= 3
+        && !code
+            .iter()
+            .any(|op| matches!(op, Inst::Bitwise(..) | Inst::Write(..)))
+    {
+        let mut regs = [7u8, 6, 1, 2, 10, 11].into_iter();
+        for (i, stream) in guard.streams.iter().enumerate() {
+            if stream.index.scale.is_none() {
+                continue;
+            }
+            let (Some(base), Some(stride)) = (regs.next(), regs.next()) else {
+                break;
+            };
+            for (word, reg) in [base, stride].into_iter().enumerate() {
+                a.bytes(&[0x48 | (reg >> 3) << 2, 0x8b, 0x84 | (reg & 7) << 3, 0x24]);
+                a.bytes(&view(shadow, i, word));
+            }
+            a.bytes(&[0x48 | (stride >> 3), 0xc1, 0xe0 | (stride & 7), 3]); // elements to bytes
+            cursors.push((i, base, stride));
+        }
+    }
     a.bind(repeat);
     if guard.reverse {
         a.bytes(&[0x49, 0xff, 0xc9]);
     }
     for inst in &code {
+        let stride = match *inst {
+            Inst::Read(_, i) | Inst::Write(_, i) => guard.stride(guard.streams[i].index.slot),
+            _ => 1,
+        };
+        if stride != 1 {
+            // The leaf read/write sequences use rax, rcx, rdx and r10.
+            // Keep the original iteration in r11 and scale only the index.
+            a.bytes(&[0x4d, 0x89, 0xcb, 0x4d, 0x6b, 0xc9, stride as u8]);
+        }
         match *inst {
             Inst::Constant(dst, bits) => super::numeric_loop::constant(a, dst, bits),
             Inst::Load(dst, s) => {
@@ -673,15 +1080,87 @@ pub(super) fn emit(
             }
             Inst::Binary(dst, op) => a.bytes(&[0xf2, 0x0f, op, 0xc0 | dst << 3 | (dst + 1)]),
             Inst::Read(dst, i) => {
+                if let Some(&(_, base, _)) = cursors.iter().find(|c| c.0 == i) {
+                    a.bytes(&[
+                        0xf2,
+                        0x40 | (base >> 3),
+                        0x0f,
+                        0x10,
+                        (dst << 3) | (base & 7),
+                    ]);
+                    continue;
+                }
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
                 a.bytes(&view(shadow, i, 0));
-                a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
+                if guard.streams[i].index.scale.is_some() {
+                    a.bytes(&[0x4c, 0x89, 0xca, 0x48, 0x0f, 0xaf, 0x94, 0x24]); // rdx=r9*stride
+                    a.bytes(&view(shadow, i, 1));
+                    a.bytes(&[0xf2, 0x0f, 0x10, 0x04 | dst << 3, 0xd0]);
+                } else {
+                    let done = a.label();
+                    if !dense_only {
+                        let dense = a.label();
+                        branch_dense(a, shadow, i, dense);
+                        a.bytes(&[0x48, 0x89, 0xc2, 0x4c, 0x89, 0xc8]); // rdx = data, rax = iteration
+                        a.bytes(&[0x8b, 0x8c, 0x24]);
+                        a.bytes(&view(shadow, i, 2));
+                        if !guard.streams[i].write && guard.probe_once() {
+                            let typed = a.label();
+                            a.bytes(&[0x85, 0xc9]); // zero marker selects packed properties
+                            a.jcc(0x85, typed);
+                            a.bytes(&[0x48, 0x69, 0xc0]);
+                            a.bytes(&(layout.property_size as u32).to_le_bytes());
+                            a.bytes(&[0xf2, 0x0f, 0x10, 0x84 | dst << 3, 0x02]);
+                            a.bytes(&(layout.property_value as i32).to_le_bytes());
+                            a.jmp(done);
+                            a.bind(typed);
+                        }
+                        a.bytes(&[0xff, 0xc9]); // ecx = kind
+                        super::typed::load_kind(a, dst, None);
+                        a.jmp(done);
+                        a.bind(dense);
+                    }
+                    a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
+                    a.bind(done);
+                }
             }
             Inst::Write(src, i) => {
                 canonicalize(a, src);
+                let done = a.label();
+                if !dense_only {
+                    let dense = a.label();
+                    let packed = a.label();
+                    branch_dense(a, shadow, i, dense);
+                    if !guard.streams[i].read {
+                        a.bytes(&[0x83, 0xbc, 0x24]);
+                        a.bytes(&view(shadow, i, 2));
+                        a.bytes(&[0]);
+                        a.jcc(0x84, packed);
+                    }
+                    write_typed(a, src, shadow, i, done);
+                    a.bind(packed);
+                    a.bytes(&[0x49, 0x69, 0xc1]); // rax = r9 * sizeof(Property)
+                    a.bytes(&(layout.property_size as u32).to_le_bytes());
+                    a.bytes(&[0x48, 0x03, 0x84, 0x24]);
+                    a.bytes(&view(shadow, i, 0));
+                    a.mem(&[0x48, 0x89], 0x90, layout.property_value as i32);
+                    a.jmp(done);
+                    a.bind(dense);
+                }
                 write(a, layout, shadow, i);
+                a.bind(done);
             }
         }
+        if stride != 1 {
+            a.bytes(&[0x4d, 0x89, 0xd9]); // r9 = iteration
+        }
+    }
+    for (_, base, stride) in cursors {
+        a.bytes(&[
+            0x48 | ((stride >> 3) << 2) | (base >> 3),
+            0x01,
+            0xc0 | ((stride & 7) << 3) | (base & 7),
+        ]);
     }
     if guard.reverse {
         a.bytes(&[0x4d, 0x85, 0xc9]);
@@ -699,8 +1178,8 @@ pub(super) fn emit(
         }
     }
     a.bind(finished);
-    // Both the starting indices and count are bounded by uint32 range,
-    // so adding the trip count is exact even when the final index exceeds it.
+    // Add one trip count for every increment in the body. Even with
+    // 96 increments, uint32 inputs keep every result exactly representable.
     a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,r8
     for &s in &guard.increments {
         load(a, 0, s);
@@ -711,6 +1190,13 @@ pub(super) fn emit(
         // The last failed --n >= 0 also decrements the counter.
         super::numeric_loop::constant(a, 0, (-1.0f64).to_bits());
         store(a, 0, guard.counter);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(memo) = &guard.memo {
+            memo.emit_record(a, guard);
+        }
+        a.bind(cached);
     }
     pins.push(pin);
     a.bytes(&[0x48, 0x81, 0xc4]);
@@ -828,4 +1314,222 @@ fn affine_reverse_and_dynamic_offsets() {
             false,
         )
         .unwrap();
+}
+
+#[test]
+fn scaled_fields_check_ranges_and_refresh_owners() {
+    use crate::{bytecode::Tier, Engine};
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    e.eval(
+        r#"
+        function gather(o,a,k) {
+            var t=0;
+            for(var j=0;j<a.length;j++) t+=o.data[j*k]*a[j];
+            return t;
+        }
+        var a=[],b=[],o={data:b};
+        for(var i=0;i<64;i++){a.push(1); b.push(i,i);}
+    "#,
+        false,
+    )
+    .unwrap();
+    TRIPS.set(0);
+    e.eval(
+        r#"
+        if(gather(o,a,2)!==2016 || gather(o,a,0)!==0)throw 1;
+    "#,
+        false,
+    )
+    .unwrap();
+    assert!(TRIPS.get() >= 128);
+    e.eval(
+        r#"
+        o.data=a;
+        if(gather(o,a,1)!==64 || !Number.isNaN(gather(o,a,2)))throw 2;
+        var count=0;
+        if(gather({get data(){count++;return a}},a,1)!==64||count!==64)throw 3;
+        count=0;
+        if(gather(o,a,{valueOf(){count++;return 1}})!==64||count!==64)throw 4;
+        if(!Number.isNaN(gather(o,a,.5))||!Number.isNaN(gather(o,a,4294967295))) throw 5;
+        delete a[16];
+        if(!Number.isNaN(gather(o,a,1)))throw 6;
+        Object.defineProperty(a,"16",{get(){throw 42}});
+        try{gather(o,a,1);throw 7}catch(x){if(x!==42)throw x}
+    "#,
+        false,
+    )
+    .unwrap();
+}
+
+#[test]
+fn distinct_strides_share_no_cursor_state() {
+    use crate::{bytecode::Tier, Engine};
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    e.eval(
+        r#"
+        function three(a,b,c,x,y,z,n) {
+            var sum=0;
+            for(var j=0;j<n;j++)
+                sum+=a[x*j]+b[y*j]+c[z*j]+a[x*j];
+            return sum;
+        }
+        function four(a,x,y,z,w,n) {
+            var sum=0;
+            for(var j=0;j<n;j++)
+                sum+=a[x*j]+a[y*j]+a[z*j]+a[w*j];
+            return sum;
+        }
+        var a=[];for(var i=0;i<256;i++)a.push(i);
+    "#,
+        false,
+    )
+    .unwrap();
+    TRIPS.set(0);
+    e.eval(
+        r#"
+        if(three(a,a,a,2,1,3,64)!==2016*8)throw 1;
+        if(four(a,2,1,3,4,64)!==2016*10)throw 2;
+    "#,
+        false,
+    )
+    .unwrap();
+    assert!(TRIPS.get() >= 128);
+}
+
+#[test]
+fn typed_input_and_fresh_destination_enter_native_loop() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function transform(a) {
+            let b=[];
+            for(let i=0;i<a.length;++i) b[i]=(a[i]^37)+3;
+            return b;
+        }
+        let input=new Uint16Array(800);
+        input[799]=66;
+        let out=transform(input);
+        out.length + "," + out[0] + "," + out[799]
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(s) if s == "800,40,106"));
+    assert!(TRIPS.get() >= 800);
+}
+
+#[test]
+fn packed_inputs_and_narrowing_stores_run_in_source_order() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function fill(a,b,n) {
+            for(let j=0;j<n;j++) a[j]=b[j]=16777217;
+        }
+        function convert(src) {
+            let out=[];
+            for(let j=0;j<src.length;j++)out[j]=src[j]-16777216;
+            return out;
+        }
+        function sum(a) {
+            let s=0;
+            for(let j=0;j<a.length;j++)s+=a[j];
+            return s;
+        }
+        let x=new Float64Array(1024),y=new Float32Array(1024);
+        fill(x,y,1024);
+        let data=convert(x);
+        if(y[333]!==16777216 || sum(data)!==1024) throw 1;
+        let reads=0;
+        Object.defineProperty(data,1022,{get(){reads++; data[1023]=91;return 4;}});
+        if(sum(data)!==1117 || reads!==1) throw 2;
+        "passed"
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result,Completion::Value(s) if s=="passed"));
+    assert!(TRIPS.get() >= 3072, "{} native iterations", TRIPS.get());
+}
+
+#[test]
+fn strided_streams_run_complete_bodies() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function convert(a,b,n) {
+            var i=0,j=0;
+            while (i<n) {
+                b[i++]=a[j]+1;
+                b[i++]=a[j++]+2;
+                i++;
+            }
+            return [i,j,b[i-3],b[i-2],b[i-1]].join(",");
+        }
+        var a=new Uint8Array(200),b=new Int16Array(600);
+        a[199]=17;
+        convert(a,b,598);
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(ref v) if v=="600,200,18,19,0"));
+    assert_eq!(TRIPS.get(), 200);
+}
+
+#[test]
+fn scaled_reads_account_for_every_induction_step() {
+    use crate::{bytecode::Tier, Engine};
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    e.eval(
+        r#"
+        function gather(o,k,n) {
+            var i=0,t=0;
+            while(i<n) {
+                t+=o.data[i*k];
+                i++;
+                i++;
+            }
+            return t;
+        }
+        var a=[];
+        for(var j=0;j<256;j++) a.push(j);
+        "#,
+        false,
+    )
+    .unwrap();
+    TRIPS.set(0);
+    e.eval("if(gather({data:a},2,127)!==8064)throw 1;", false)
+        .unwrap();
+    assert!(TRIPS.get() >= 64);
+    e.eval(
+        r#"
+        if(!Number.isNaN(gather({data:a},2,129)))throw 2;
+        if(gather({data:new Uint16Array(a)},2,127)!==8064)throw 3;
+        if(gather({data:[1,2,3,4,5]},2,3)!==6)throw 4;
+        "#,
+        false,
+    )
+    .unwrap();
 }

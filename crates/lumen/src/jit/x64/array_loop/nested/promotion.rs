@@ -18,19 +18,21 @@ impl Streams {
         let count = local(g.counter)?;
         let mut indices = vec![];
         for stream in g.streams {
+            let super::super::Base::Local(slot) = stream.array else {
+                return None;
+            };
             let index = local(stream.index.slot)?;
-            if stream.index.delta != 0
+            if stream.index.scale.is_some()
+                || stream.index.delta != 0
                 || stream.index.offset.is_some()
                 || indices.iter().any(|&(i, _)| i == index)
             {
                 return None;
             }
-            let path = if let Some(j) = local(stream.array) {
+            let path = if let Some(j) = local(slot) {
                 p.locals[j].1?
             } else {
-                p.inputs
-                    .iter()
-                    .position(|x| *x == Input::Local(stream.array))?
+                p.inputs.iter().position(|x| *x == Input::Local(slot))?
             };
             let array = p.arrays.iter().position(|x| x.0 == path)?;
             indices.push((index, array));

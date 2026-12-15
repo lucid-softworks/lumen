@@ -2,6 +2,7 @@
 //! of `interpreter.rs` to keep each file readable; this is the same `impl Interp`.
 
 mod enumeration;
+mod numeric_for;
 
 use crate::ast::*;
 use crate::interpreter::*;
@@ -788,14 +789,10 @@ impl Interp {
                     return Ok(LoopStep::Done(Value::Empty));
                 }
             }
+            // Test at the next entry only, including after a matching
+            // continue. Testing here as well repeats observable side effects.
             first = false;
-            let bv = me.exec_stmt(body, env)?;
-            let t = me.eval(test, env)?;
-            if !me.to_boolean(&t) {
-                Ok(LoopStep::Done(bv))
-            } else {
-                Ok(LoopStep::Continue(bv))
-            }
+            me.exec_stmt(body, env).map(LoopStep::Continue)
         })
     }
 
@@ -938,6 +935,11 @@ impl Interp {
                         self.bind_pattern(pat, v, loop_env, mode)?;
                     }
                 }
+            }
+        }
+        if let (Some(test), Some(update)) = (test.as_deref(), update.as_deref()) {
+            if let Some(outcome) = numeric_for::run(self, loop_env, test, update, body) {
+                return outcome;
             }
         }
         // CreatePerIterationEnvironment: a `let` head re-binds its names each round, copying the
@@ -4842,13 +4844,9 @@ impl Interp {
                             self.map_data.insert(dp, v);
                         }
                         if let Some(v) = self.typed_arrays.remove(&sp) {
+                            self.array_buffers.invalidate();
                             dst.borrow().ic_plain.set(false);
                             self.typed_arrays.insert(dp, v);
-                        }
-                        // The TypedArray's `buffer` slot lives in a parallel side table keyed by the
-                        // view's pointer, so it must move to `this` alongside its TaInfo.
-                        if let Some(v) = self.ta_buffer.remove(&sp) {
-                            self.ta_buffer.insert(dp, v);
                         }
                         if let Some(v) = self.data_views.remove(&sp) {
                             self.data_views.insert(dp, v);
@@ -6254,12 +6252,21 @@ impl Interp {
     }
 
     fn compare(&mut self, op: &str, l: Value, r: Value) -> Result<Value, Abrupt> {
-        let lp = self.to_primitive(&l, Hint::Number)?;
-        let rp = self.to_primitive(&r, Hint::Number)?;
+        // Primitive operands are already the result of ToPrimitive. Moving
+        // them avoids two refcount round trips in character comparisons.
+        let (lp, rp) = match (l, r) {
+            (l @ Value::Str(_), r @ Value::Str(_)) => (l, r),
+            (l, r) => (
+                self.to_primitive(&l, Hint::Number)?,
+                self.to_primitive(&r, Hint::Number)?,
+            ),
+        };
         if let (Value::Str(a), Value::Str(b)) = (&lp, &rp) {
-            // String relational comparison is per UTF-16 code unit (which differs from `str`
-            // byte order once supplementary-plane characters are involved).
-            let ord = crate::jstr::cmp_units(a, b);
+            let ord = if a.ascii_hint() && b.ascii_hint() {
+                a.as_str().cmp(b.as_str())
+            } else {
+                crate::jstr::cmp_units(a, b)
+            };
             let res = match op {
                 "<" => ord.is_lt(),
                 ">" => ord.is_gt(),
@@ -7313,10 +7320,19 @@ pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
     if a == 0.0 {
         return a;
     }
+    // A positive integral dividend cannot produce negative zero.
+    let x = a as u32;
+    let y = b as u32;
+    if x as f64 == a && y != 0 && y as f64 == b {
+        return (x % y) as f64;
+    }
     a % b
 }
 
 pub(crate) fn to_int32(n: f64) -> i32 {
+    if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
+        return n as i32;
+    }
     if !n.is_finite() || n == 0.0 {
         return 0;
     }

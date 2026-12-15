@@ -65,7 +65,7 @@ pub(super) fn emit(
     for &op in ops {
         match op {
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => bitwise = true,
-            Op::Div => return,
+            Op::Div | Op::Mod => return,
             Op::Const(k) if source.jit_const_num(k).and_then(as_i32).is_none() => return,
             _ => {}
         }

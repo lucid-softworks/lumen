@@ -64,15 +64,22 @@ pub(crate) unsafe extern "C" fn enter(raw: *mut crate::jit::JitCtx, pc: u32, n: 
         // A rarer receiver shape can displace the hot transition from
         // the first way. Match the whole chain against live entries.
         let start = cache as usize;
-        let Some(next) = chunk.caches[start..start + super::PROP_IC_WAYS]
+        let transition = |st: super::IcState| {
+            (st.depth == IC_CREATE
+                && st.recv_shape == shape
+                && st.mid_shape == epoch
+                && ((u64::from(st.mid2_shape) << 32) | u64::from(st.slot)) as usize == proto)
+                .then_some(st.holder_shape)
+        };
+        let ways = &chunk.caches[start..start + super::PROP_IC_WAYS];
+        let Some(next) = ways
             .iter()
-            .find_map(|way| {
-                let st = way.get();
-                (st.depth == IC_CREATE
-                    && st.recv_shape == shape
-                    && st.mid_shape == epoch
-                    && ((u64::from(st.mid2_shape) << 32) | u64::from(st.slot)) as usize == proto)
-                    .then_some(st.holder_shape)
+            .find_map(|way| transition(way.get()))
+            .or_else(|| {
+                // Keep the overflow probe off the common monomorphic path.
+                unsafe { &*ctx.interp }
+                    .creation_candidate(shape, &chunk.names[name as usize], proto)
+                    .and_then(transition)
             })
         else {
             return 0;
