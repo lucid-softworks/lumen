@@ -95,13 +95,13 @@ pub(super) fn emit(
     layout: &JitLayout,
     ilayout: &InterpLayout,
 ) -> Option<usize> {
-    let argc = source.numeric_arity()?;
     #[cfg(target_os = "linux")]
-    if argc == 1 {
+    if ilayout.valid {
         if let Some(start) = closure_sum::emit(a, source) {
             return Some(start);
         }
     }
+    let argc = source.numeric_arity()?;
     let ops = source.jit_ops();
     if argc > 4 || !ilayout.valid {
         return None;

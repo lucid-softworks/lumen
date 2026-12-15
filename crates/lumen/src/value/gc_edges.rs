@@ -16,6 +16,18 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
         debug_assert!(matches!(object.call, Callable::None | Callable::User(_)));
         return;
     }
+    // Never instantiate lazy closures while walking the GC snapshot.
+    // The scope edge is accounted for by Interp::visit_scope_edges.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Some(factory) = object.props.arrow_factory() {
+        edge(&factory.proto);
+        if object.props.arrows_pending() {
+            for (_, property) in object.props.iter() {
+                property.visit_edges(&mut edge);
+            }
+            return;
+        }
+    }
     for property in object.props.values() {
         property.visit_edges(&mut edge);
     }

@@ -48,6 +48,7 @@ impl Props {
         self.mirror_flags = 0;
         self.mirror_holes = 0;
         self.elems.buffers_mut().column = Some(Box::new(super::storage::Column {
+            factory: None,
             data,
             offset,
             width,
@@ -63,6 +64,10 @@ impl Props {
         scaled: bool,
     ) -> Option<([*mut u8; 3], usize)> {
         if let Some(c) = &self.elems.column {
+            #[cfg(target_os = "linux")]
+            if c.factory.is_some() {
+                return None;
+            }
             if start >= end || end > c.data.len() / c.width || (!scaled && c.width != 1) {
                 return None;
             }
@@ -669,6 +674,73 @@ impl Props {
         self.entries.push((key, prop));
         self.elems.push(slot as u32);
         self.mirror_grow(0, slot);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl Props {
+    pub(crate) fn arrow_factory(&self) -> Option<&crate::bytecode::closure_loop::Factory> {
+        self.elems.column.as_ref()?.factory.as_ref()
+    }
+
+    pub(crate) fn arrows_pending(&self) -> bool {
+        self.elems
+            .column
+            .as_ref()
+            .is_some_and(|c| c.factory.is_some() && c.properties.get().is_none())
+    }
+
+    /// Only replace a complete set of ordinary own data slots. Length,
+    /// descriptors and named properties must remain unchanged.
+    pub(crate) fn can_replace_arrows(&self, len: usize) -> bool {
+        if self.proto_flag.get()
+            || self.has_far.get()
+            || !self.elem_mode.get()
+            || self.elems.len() != 0
+            || self.entries.len() != 1
+            || !matches!(self.length_property().map(Property::value),Some(Value::Num(n)) if n==len as f64)
+        {
+            return false;
+        }
+        if let Some(c) = &self.elems.column {
+            return c.factory.is_some() && c.data.len() == len;
+        }
+        self.elems.packed_ref().is_some_and(|p| {
+            p.len() == len
+                && p.iter().all(|v| {
+                    !v.is_hole()
+                        && !v.accessor()
+                        && v.writable()
+                        && v.configurable()
+                        && v.enumerable()
+                })
+        })
+    }
+
+    pub(crate) fn replace_arrows(
+        &mut self,
+        len: usize,
+        factory: crate::bytecode::closure_loop::Factory,
+    ) -> &mut [f64] {
+        use super::storage::Column;
+        use std::sync::Arc;
+        self.mirror_invalidate();
+        let dense = self.elems.buffers_mut();
+        if let Some(c) = dense.column.as_mut() {
+            c.properties.take();
+            c.factory = Some(factory);
+        } else {
+            dense.inline_packed = Default::default();
+            dense.packed = None;
+            dense.column = Some(Box::new(Column {
+                data: Arc::new(vec![0.; len]),
+                width: 1,
+                offset: 0,
+                properties: Default::default(),
+                factory: Some(factory),
+            }));
+        }
+        Arc::make_mut(&mut dense.column.as_mut().unwrap().data).as_mut_slice()
     }
 }
 

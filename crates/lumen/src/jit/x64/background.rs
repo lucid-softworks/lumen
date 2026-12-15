@@ -166,6 +166,8 @@ pub(super) enum Source<'a> {
 
 pub(super) struct Snapshot {
     #[cfg(target_os = "linux")]
+    pub(super) closure_loop: Option<usize>,
+    #[cfg(target_os = "linux")]
     pub(super) closure_sum: Option<crate::bytecode::closure_sum::Plan>,
     numeric_arity: Option<usize>,
     ops: Vec<Op>,
@@ -317,6 +319,8 @@ pub(crate) fn poll_or_start(
         Vec::new()
     };
     let source = Snapshot {
+        #[cfg(target_os = "linux")]
+        closure_loop: chunk.closure_loop().map(|p| p as *const _ as usize),
         #[cfg(target_os = "linux")]
         closure_sum: crate::bytecode::closure_sum::Plan::build(chunk),
         numeric_arity: live.numeric_arity(),
