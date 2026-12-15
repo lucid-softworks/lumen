@@ -5504,32 +5504,6 @@ impl Interp {
         }
     }
 
-    /// Let the bytecode VM populate the live property caches before the
-    /// first x64 compile. Mark the sample before execution so recursion
-    /// cannot keep postponing compilation. Loops must tier on first entry,
-    /// and inline recompilations already have the caller's feedback.
-    fn sample_fields(&self, func: &Function, chunk: &crate::bytecode::Chunk) -> bool {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        {
-            use crate::bytecode::Op;
-            self.tier_threshold != 0
-                && !chunk.field_sampled.replace(true)
-                && func.code2.get().is_none()
-                && func.scan_flags() & crate::ast::SCAN_HAS_LOOP == 0
-                && chunk.jit_ops().iter().any(|op| {
-                    matches!(
-                        op,
-                        Op::GetPropLocal(..) | Op::GetPropThis(..) | Op::GetProp(..)
-                    )
-                })
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        {
-            let _ = (func, chunk);
-            false
-        }
-    }
-
     /// Run an already-compiled chunk (JIT or bytecode VM), saving/restoring the per-body engine
     /// flags (`strict`, `tco_ok`, field-init / async-gen-body markers). Shared by the lean
     /// [`call_user_inner`] path and the [`call_compiled_fast`] shortcut so they can't diverge.
@@ -5561,7 +5535,7 @@ impl Interp {
         // JIT body; otherwise the bytecode VM.
         let mut jit_code = None;
         if matches!(self.tier, crate::bytecode::Tier::Jit) {
-            if chunk.jit.get().is_none() && !self.sample_fields(func, chunk) {
+            if chunk.jit.get().is_none() && !chunk.sample_fields(func, self.tier_threshold) {
                 let layout = *self
                     .jit_layout
                     .get_or_init(|| crate::value::jit_layout(&self.object_proto));
