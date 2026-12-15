@@ -632,7 +632,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
 // cvttsd2si returns i64::MIN for overflow and nonfinite inputs. For
 // |x| >= 2^63 only the low mantissa word can affect the result, shifted
 // left by exponent - 52. At 2^84 and above (including nonfinite) it is zero.
-fn truncate(a: &mut Asm, src: u8, rhs: bool) {
+pub(super) fn truncate(a: &mut Asm, src: u8, rhs: bool) {
     let done = a.label();
     let zero = a.label();
     let target = u8::from(rhs);
@@ -731,7 +731,7 @@ fn write_typed(a: &mut Asm, src: u8, shadow: usize, i: usize, done: usize) {
     a.jmp(done);
 }
 
-fn canonicalize(a: &mut Asm, src: u8) {
+pub(super) fn canonicalize(a: &mut Asm, src: u8) {
     // Canonicalize NaNs on the packed heap boundary without
     // changing the assignment expression's original register.
     a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]); // movq rdx,xmm

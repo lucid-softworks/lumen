@@ -5962,8 +5962,37 @@ impl Chunk {
             return;
         }
         let args = &args[..args.len().min(self.n_params)];
-        for &op in &self.ops {
+        // Recover a receiver hint for stack-based compound and chained
+        // assignments. Bound the backwards walk independently of chunk size.
+        // This never substitutes the entry value for the actual receiver.
+        let stacked = |pc: usize, mut depth: usize| {
+            for at in (pc.saturating_sub(24)..pc).rev() {
+                let (pop, push) = self.jit_stack_effect(at)?;
+                if depth < push {
+                    match self.ops[at] {
+                        Op::LoadThis => return Some(this),
+                        Op::LoadLocal(s) => return args.get(s as usize),
+                        Op::Dup => depth = 0,
+                        _ => return None,
+                    }
+                } else {
+                    depth = depth - push + pop;
+                }
+            }
+            None
+        };
+        for (pc, &op) in self.ops.iter().enumerate() {
             let (base, name, cache) = match op {
+                Op::GetProp(n, c) | Op::SetProp(n, c) | Op::SetPropDrop(n, c)
+                | Op::AppendProp(n, c) | Op::UpdateProp(n, c, _) => {
+                    let depth = match op {
+                        Op::AppendProp(..) => 2,
+                        Op::SetProp(..) | Op::SetPropDrop(..) => 1,
+                        _ => 0,
+                    };
+                    let Some(base) = stacked(pc, depth) else { continue };
+                    (base, n, c)
+                }
                 Op::GetPropThis(n, c) | Op::SetPropThisDrop(n, c) => (this, n, c),
                 Op::GetPropLocal(s, n, c) | Op::SetPropLocalDrop(s, n, c) => {
                     let Some(base) = args.get(s as usize) else {

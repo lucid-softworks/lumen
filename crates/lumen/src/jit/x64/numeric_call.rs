@@ -4,6 +4,8 @@
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
 #[path = "numeric_call/classify.rs"]
 mod classify;
+#[path = "numeric_call/effects.rs"]
+mod effects;
 #[path = "numeric_call/forward.rs"]
 mod forward;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
@@ -85,6 +87,7 @@ pub(super) fn emit(
         Vec::new()
     };
     let nested = !arms.is_empty();
+    let effects = effects::Plan::build(source, argc, layout);
     let mut setter = None;
     // On a true own boolean the RHS of || is unreachable. A false
     // value, getter, or any other type resumes at the original call.
@@ -99,6 +102,7 @@ pub(super) fn emit(
     let mut indexed = false;
     let tail = &ops[first..];
     let body = match tail {
+        _ if effects.is_some() => &ops[..0],
         [body @ .., Op::SetElemDrop, Op::ReturnUndef]
             if first + body.len() <= 26 && !nested && early.is_none() && table.is_none() =>
         {
@@ -127,8 +131,8 @@ pub(super) fn emit(
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
     let mut depth = u8::from(table.is_some());
-    let mut reads_this = false;
-    let mut objects = 0u8;
+    let mut reads_this = effects.is_some() && argc == 0;
+    let mut objects = u8::from(effects.is_some() && argc == 1);
     let mut numbers = 0u8;
     if first != 0 {
         match ops[0] {
@@ -195,7 +199,7 @@ pub(super) fn emit(
     let result_depth = if indexed {
         view_fields |= 1u32 << producers[0]?;
         3
-    } else if empty || nested {
+    } else if empty || nested || effects.is_some() {
         0
     } else if early.is_some() {
         2
@@ -238,6 +242,15 @@ pub(super) fn emit(
         classify::lookup(a, argument(0), label, miss);
         label
     });
+    if let Some(plan) = &effects {
+        plan.guard(
+            a,
+            source,
+            layout,
+            if argc == 0 { receiver } else { argument(0) },
+            miss,
+        );
+    }
     if first != 0 {
         let offset = match ops[0] {
             Op::GetPropLocal(s, ..) => argument(s as usize),
@@ -438,7 +451,10 @@ pub(super) fn emit(
         a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc8]);
         a.mem(&[0xf2, 0x0f, 0x11], 0x80, offsets[9]);
     }
-    if indexed || empty || nested || early.is_some() || setter.is_some() {
+    if let Some(plan) = &effects {
+        plan.commit(a, layout);
+    }
+    if effects.is_some() || indexed || empty || nested || early.is_some() || setter.is_some() {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
     } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.

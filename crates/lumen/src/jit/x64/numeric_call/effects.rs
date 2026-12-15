@@ -1,0 +1,299 @@
+//! Straight-line leaves over one borrowed object. Prove every access and
+//! numeric input before the first effect. Once committed, the program has
+//! no calls, exits, allocations or changes to object ownership.
+use super::{Asm, JitLayout, Op, Source};
+use crate::value::{PACK_BOOL, PROP_ACCESSOR, PROP_WRITABLE};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Object,
+    Number,
+    Boolean,
+}
+
+struct Field {
+    offset: i32,
+    input: bool,
+    written: Option<Kind>,
+}
+
+enum Step {
+    Read(u8, i32),
+    Write(u8, i32, Kind),
+    Move(u8, u8),
+    Const(u8, u64),
+    Binary(u8, Op),
+}
+
+pub(super) struct Plan {
+    first: usize,
+    fields: Vec<Field>,
+    steps: Vec<Step>,
+}
+
+impl Plan {
+    pub(super) fn build(source: &Source<'_>, argc: usize, layout: &JitLayout) -> Option<Self> {
+        let [body @ .., Op::ReturnUndef] = source.jit_ops() else {
+            return None;
+        };
+        if argc > 1
+            || !(4..=48).contains(&body.len())
+            || layout.entry_writable != layout.entry_accessor
+        {
+            return None;
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        let mut steps = Vec::new();
+        let mut stack = Vec::new();
+        let mut first = None;
+        let mut shapes = None;
+        let mut stores = 0;
+        let mut local = None;
+        for (pc, &op) in body.iter().enumerate() {
+            let mut field = || {
+                let site = source.site(pc);
+                let (pair, slot) = site.common_slot()?;
+                if *shapes.get_or_insert(pair) != pair || site.cache == 0 {
+                    return None;
+                }
+                first.get_or_insert(pc);
+                let base = (slot as usize).checked_mul(layout.entry_size)?;
+                i32::try_from(base.checked_add(layout.entry_accessor.max(layout.entry_value))?)
+                    .ok()?;
+                let offset = base as i32;
+                let idx = fields
+                    .iter()
+                    .position(|f| f.offset == offset)
+                    .unwrap_or_else(|| {
+                        fields.push(Field {
+                            offset,
+                            input: false,
+                            written: None,
+                        });
+                        fields.len() - 1
+                    });
+                Some(idx)
+            };
+            let depth = stack.len() as u8;
+            match op {
+                Op::LoadThis if argc == 0 => stack.push(Kind::Object),
+                Op::LoadLocal(0) if argc == 1 => stack.push(Kind::Object),
+                Op::Dup if stack.last() == Some(&Kind::Object) => stack.push(Kind::Object),
+                Op::LoadLocal(s) if s as usize == argc => {
+                    stack.push(local?);
+                    steps.push(Step::Move(depth, 4));
+                }
+                Op::StoreLocal(s) if s as usize == argc => {
+                    let k = stack.pop()?;
+                    if k == Kind::Object {
+                        return None;
+                    }
+                    local = Some(k);
+                    steps.push(Step::Move(4, depth - 1));
+                }
+                Op::Const(k) => {
+                    let (tag, bits) = source.constant(k)?;
+                    let (kind, bits) = match tag {
+                        4 => (Kind::Number, bits),
+                        3 | 259 => (Kind::Boolean, PACK_BOOL | (tag >> 8)),
+                        _ => return None,
+                    };
+                    steps.push(Step::Const(depth, bits));
+                    stack.push(kind);
+                }
+                Op::GetProp(..) | Op::GetPropThis(..) | Op::GetPropLocal(0, ..) => {
+                    match op {
+                        Op::GetProp(..) if stack.pop()? == Kind::Object => {}
+                        Op::GetPropThis(..) if argc == 0 => {}
+                        Op::GetPropLocal(..) if argc == 1 => {}
+                        _ => return None,
+                    }
+                    let idx = field()?;
+                    let f = &mut fields[idx];
+                    if f.written.is_none() {
+                        f.input = true;
+                    }
+                    steps.push(Step::Read(stack.len() as u8, f.offset));
+                    stack.push(f.written.unwrap_or(Kind::Number));
+                }
+                Op::SetProp(..)
+                | Op::SetPropDrop(..)
+                | Op::SetPropThisDrop(..)
+                | Op::SetPropLocalDrop(0, ..) => {
+                    let k = stack.pop()?;
+                    if k == Kind::Object {
+                        return None;
+                    }
+                    match op {
+                        Op::SetProp(..) | Op::SetPropDrop(..) if stack.pop()? == Kind::Object => {}
+                        Op::SetPropThisDrop(..) if argc == 0 => {}
+                        Op::SetPropLocalDrop(..) if argc == 1 => {}
+                        _ => return None,
+                    }
+                    let idx = field()?;
+                    let f = &mut fields[idx];
+                    f.written = Some(k);
+                    steps.push(Step::Write(depth - 1, f.offset, k));
+                    if matches!(op, Op::SetProp(..)) {
+                        steps.push(Step::Move(depth - 2, depth - 1));
+                        stack.push(k);
+                    }
+                    stores += 1;
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::UShr
+                | Op::EqEq
+                | Op::StrictEq
+                | Op::NotEq
+                | Op::StrictNotEq
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge => {
+                    if stack.pop()? != Kind::Number || stack.pop()? != Kind::Number {
+                        return None;
+                    }
+                    steps.push(Step::Binary(depth - 2, op));
+                    stack.push(if super::condition(&op).is_some() {
+                        Kind::Boolean
+                    } else {
+                        Kind::Number
+                    });
+                }
+                _ => return None,
+            }
+            if stack.len() > 4 {
+                return None;
+            }
+        }
+        if !stack.is_empty() || stores < 2 {
+            return None;
+        }
+        Some(Self {
+            first: first?,
+            fields,
+            steps,
+        })
+    }
+
+    pub(super) fn guard(
+        &self,
+        a: &mut Asm,
+        source: &Source<'_>,
+        layout: &JitLayout,
+        owner: i32,
+        miss: usize,
+    ) {
+        let restore = a.label();
+        let ready = a.label();
+        a.bytes(&[0x41, 0x52]); // save helper argument
+        a.mem(&[0x4d, 0x8b], 0x95, owner + 8);
+        if !super::super::emit_site_word(a, layout, source.site(self.first), None, restore) {
+            a.jmp(restore);
+        }
+        let length = layout.obj_from_rc + layout.obj_props + layout.props_entries;
+        a.mem(&[0x49, 0x81], 0xba, length as i32);
+        let max = self
+            .fields
+            .iter()
+            .map(|f| f.offset as usize / layout.entry_size)
+            .max()
+            .unwrap();
+        a.bytes(&(max as u32).to_le_bytes());
+        a.jcc(0x86, restore);
+        for f in &self.fields {
+            let flags = f.offset + layout.entry_accessor as i32;
+            a.mem(&[0xf6], 0x80, flags);
+            a.bytes(&[PROP_ACCESSOR as u8]);
+            a.jcc(0x85, restore);
+            if f.written.is_some() {
+                a.mem(&[0xf6], 0x80, flags);
+                a.bytes(&[PROP_WRITABLE as u8]);
+                a.jcc(0x84, restore);
+            }
+            let value = f.offset + layout.entry_value as i32;
+            a.mem(&[0xf2, 0x0f, 0x10], 0x80, value);
+            a.bytes(&[0x66, 0x0f, 0x2e, 0xc0]);
+            if f.input {
+                a.jcc(0x8a, restore);
+            } else {
+                // Also allow an overwritten Boolean. All other tagged
+                // values, including owning pointers, use normal cleanup.
+                let scalar = a.label();
+                a.jcc(0x8b, scalar);
+                a.mem(&[0x66, 0x81], 0xb8, value + 6);
+                a.bytes(&((PACK_BOOL >> 48) as u16).to_le_bytes());
+                a.jcc(0x85, restore);
+                a.bind(scalar);
+            }
+        }
+        a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xe8]); // xmm5 = entries through ownership checks
+        a.bytes(&[0x41, 0x5a]);
+        a.jmp(ready);
+        a.bind(restore);
+        a.bytes(&[0x41, 0x5a]);
+        a.jmp(miss);
+        a.bind(ready);
+    }
+
+    pub(super) fn commit(&self, a: &mut Asm, layout: &JitLayout) {
+        a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xeb]); // r11 = entries
+        for step in &self.steps {
+            match *step {
+                Step::Read(dst, off) => a.mem(
+                    &[0xf2, 0x41, 0x0f, 0x10],
+                    0x83 | dst << 3,
+                    off + layout.entry_value as i32,
+                ),
+                Step::Write(src, off, k) => {
+                    if k == Kind::Number {
+                        super::super::array_loop::canonicalize(a, src);
+                    } else {
+                        a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]);
+                    }
+                    a.mem(&[0x49, 0x89], 0x93, off + layout.entry_value as i32);
+                }
+                Step::Move(dst, src) => a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3 | src]),
+                Step::Const(dst, bits) => super::super::numeric_loop::constant(a, dst, bits),
+                Step::Binary(dst, op) => binary(a, dst, op),
+            }
+        }
+    }
+}
+
+fn binary(a: &mut Asm, dst: u8, op: Op) {
+    let pair = 0xc0 | dst << 3 | (dst + 1);
+    if let Some(cc) = super::condition(&op) {
+        let unequal = matches!(op, Op::NotEq | Op::StrictNotEq);
+        a.bytes(&[0x66, 0x0f, 0x2e, pair, 0x0f, cc + 16, 0xc0]);
+        // Unordered comparisons are true only for inequality.
+        if unequal {
+            a.bytes(&[0x0f, 0x9a, 0xc2, 0x08, 0xd0]);
+        } else {
+            a.bytes(&[0x0f, 0x9b, 0xc2, 0x20, 0xd0]);
+        }
+        a.bytes(&[0x0f, 0xb6, 0xc0, 0x48, 0xba]);
+        a.bytes(&PACK_BOOL.to_le_bytes());
+        a.bytes(&[0x48, 0x09, 0xd0, 0x66, 0x48, 0x0f, 0x6e, 0xc0 | dst << 3]);
+    } else if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) {
+        let opcode = match op {
+            Op::Add => 0x58,
+            Op::Sub => 0x5c,
+            Op::Mul => 0x59,
+            _ => 0x5e,
+        };
+        a.bytes(&[0xf2, 0x0f, opcode, pair]);
+    } else {
+        super::super::array_loop::truncate(a, dst, false);
+        super::super::array_loop::truncate(a, dst + 1, true);
+        a.bitop_result(&op, dst);
+    }
+}
