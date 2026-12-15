@@ -10,14 +10,25 @@ fn bitwise(op: Op) -> bool {
     )
 }
 
-fn end(source: &Source<'_>, start: usize, named: bool) -> Option<usize> {
+// Keep object operands as deferred probes. Only plain, initialized
+// bindings and unshared numeric views can hit, so there is no observable
+// effect until the final store. Never move a probe over a JS call.
+fn end(source: &Source<'_>, start: usize) -> Option<usize> {
     let mut depth = 0;
+    let mut floor = 0;
+    let mut names = Vec::new();
     let mut operators = 0;
+    let mut read = None;
     let ops = source.jit_ops();
-    for pc in start..ops.len().min(start + 24) {
+    for pc in start..ops.len().min(start + 32) {
         match ops[pc] {
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
             Op::LoadLocal(_) => depth += 1,
+            Op::LoadName(..) if source.site(pc).cache != 0 => {
+                names.push(floor);
+                floor = depth;
+            }
+            Op::Neg if depth > floor => operators += 1,
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -28,21 +39,41 @@ fn end(source: &Source<'_>, start: usize, named: bool) -> Option<usize> {
             | Op::Shl
             | Op::Shr
             | Op::UShr
-                if depth >= 2 =>
+                if depth >= floor + 2 =>
             {
                 depth -= 1;
                 operators += 1;
             }
-            Op::GetElem if named && depth == 1 => return Some(pc),
-            Op::SetElem | Op::SetElemDrop if named && depth == 2 => return Some(pc),
-            Op::StoreLocal(_) if !named && depth == 1 && operators != 0 => return Some(pc),
-            _ => return None,
+            Op::GetElem if !names.is_empty() && depth == floor + 1 => {
+                floor = names.pop().unwrap();
+                operators += 1;
+                if names.is_empty() && depth == 1 {
+                    read = Some(pc);
+                }
+            }
+            Op::SetElem | Op::SetElemDrop if names.len() == 1 && floor == 0 && depth == 2 => {
+                return Some(pc)
+            }
+            Op::StoreLocal(_) if names.is_empty() && depth == 1 && operators != 0 => {
+                return Some(pc)
+            }
+            _ => break,
         }
-        if depth > 6 {
-            return None;
+        if depth > 4 {
+            break;
         }
     }
-    None
+    read
+}
+
+fn owner(a: &mut Asm, binding: usize, borrow: usize, miss: usize) {
+    a.bytes(&[0x49, 0xb8]);
+    a.bytes(&binding.to_le_bytes());
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&borrow.to_le_bytes());
+    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x49, 0x89, 0xc2]);
 }
 
 pub(super) fn emit(
@@ -52,35 +83,38 @@ pub(super) fn emit(
     pc: usize,
     borrow: usize,
     element_stub: &mut Option<usize>,
-    stores: &mut Option<(usize, usize)>,
+    stores: &mut Option<(usize, usize, usize)>,
 ) -> Option<usize> {
     let ops = source.jit_ops();
-    let named = matches!(ops[pc], Op::LoadName(..));
-    let start = pc + usize::from(named);
-    let last = end(source, start, named)?;
+    let last = end(source, pc)?;
     let exit = *pcs.get(last + 1)?;
     let miss = a.label();
-    if named {
-        let binding = source.site(pc).cache;
-        if binding == 0 {
-            a.bind(miss);
-            return None;
-        }
-        // The name probe only accepts data properties and initialized
-        // bindings. No call or mutation can invalidate this borrowed owner
-        // during the numeric evaluation. r10 is untouched by checked_bitop.
-        a.bytes(&[0x49, 0xb8]);
-        a.bytes(&binding.to_le_bytes());
-        a.bytes(&[0x48, 0xb8]);
-        a.bytes(&borrow.to_le_bytes());
-        a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
-        a.jcc(0x84, miss);
-        a.bytes(&[0x49, 0x89, 0xc2]);
-    }
+    let mut names = Vec::new();
     let mut depth = 0u8;
-    let mut pos = start;
-    while pos < last {
+    let mut pos = pc;
+    while pos <= last {
         match ops[pos] {
+            Op::LoadName(..) => names.push(source.site(pos).cache),
+            Op::GetElem => {
+                owner(a, names.pop().unwrap(), borrow, miss);
+                let dst = depth - 1;
+                if dst != 0 {
+                    a.bytes(&[0x0f, 0x28, 0xe0, 0x0f, 0x28, 0xc0 | dst]); // save xmm0 in xmm4
+                }
+                a.bytes(&[0xe8]);
+                let stub = *element_stub.get_or_insert_with(|| a.label());
+                a.rel32(stub);
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, miss);
+                if dst != 0 {
+                    a.bytes(&[0x0f, 0x28, 0xc0 | dst << 3, 0x0f, 0x28, 0xc4]);
+                }
+            }
+            Op::Neg => {
+                super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
+                a.bytes(&[0x66, 0x0f, 0x57, 0xc5 | (depth - 1) << 3]);
+            }
+            Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
             Op::LoadLocal(slot) => {
                 let off = i32::from(slot) * 16;
                 a.mem(&[0x41, 0x80], 0xbf, off);
@@ -135,32 +169,19 @@ pub(super) fn emit(
             a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
         }
         Op::GetElem => {
-            // The shared read leaf consumes r10 and xmm0, pushing a single
-            // owned result only on success.
-            a.bytes(&[0xe8]);
-            let stub = *element_stub.get_or_insert_with(|| a.label());
-            a.rel32(stub);
-            a.bytes(&[0x85, 0xc0]);
-            a.jcc(0x84, miss);
+            a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
+            a.store_pair_r13(0);
+            a.add_sp(16);
         }
         Op::SetElem | Op::SetElemDrop => {
-            // The original ops require at least three free slots. Materialize
-            // only two trivial Numbers for the borrowed store leaf.
-            let (_, stub) = *stores.get_or_insert_with(|| (a.label(), a.label()));
-            a.bytes(&[
-                0x49, 0xc7, 0x45, 0, 4, 0, 0, 0, 0xf2, 0x41, 0x0f, 0x11, 0x45, 8,
-            ]);
-            a.bytes(&[
-                0x49, 0xc7, 0x45, 16, 4, 0, 0, 0, 0xf2, 0x41, 0x0f, 0x11, 0x4d, 24,
-            ]);
-            a.add_sp(32);
-            a.bytes(&[0xe8]);
+            owner(a, names.pop().unwrap(), borrow, miss);
+            let (_, _, stub) = *stores.get_or_insert_with(|| (a.label(), a.label(), a.label()));
+            a.bytes(&[0x0f, 0x28, 0xd1, 0xe8]); // xmm2 = value, preserve xmm1 for assignment
             a.rel32(stub);
-            a.add_sp(-32);
             a.bytes(&[0x85, 0xc0]);
             a.jcc(0x84, miss);
             if matches!(ops[last], Op::SetElem) {
-                a.load_pair_r13(16);
+                a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xca]);
                 a.store_pair_r13(0);
                 a.add_sp(16);
             }
@@ -204,6 +225,29 @@ mod tests {
             var thrown;
             try { write(Symbol(),rhs); } catch(e) { thrown = e instanceof TypeError; }
             check(thrown && events === "kvr2s37");
+            // Keep operands live across multiple dependent typed reads.
+            var mem = new Float64Array([2,4,6,8]);
+            var map = new Uint32Array([3,2,1,0]);
+            function mix(i,x) {
+                var a = -x + (mem[map[i]] - (mem[i] * -2));
+                return a;
+            }
+            function copy(i, x) { return mem[map[i]] = -mem[i] + x; }
+            for (var i=0;i<512;i++) {
+                var k=i&3;
+                check(mix(k,i)===-i+(8-2*k)+4*(k+1));
+                check(copy(k,10)===8-2*k);
+            }
+            check(Number.isNaN(mix(4,1)));
+            check(copy(0,2)===0);
+            check(copy(3,-0)===0 && Object.is(mem[0],-0));
+            var log="", old=mem;
+            map = new Proxy({}, { get(o,k){ log+="g"+k; mem=[11,22]; return 2; } });
+            check(copy(0,4)===-7 && old[2]===-7 && log==="g0");
+            mem=old;
+            map = [1];
+            var value={ valueOf(){ log+="x"; mem=null; return 9; } };
+            check(copy(0,value)===9 && old[1]===9 && log==="g0x");
             true
         "#;
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

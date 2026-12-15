@@ -1615,6 +1615,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut scalar_read_stub = None;
     let mut typed_store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
@@ -1653,7 +1654,15 @@ fn emit_code(
         pc_offsets.push(a.code.len() as u32);
         if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadLocal(_) | Op::Const(_)) {
             if let Some(entries) = prop_probes {
-                if let Some(end) = scalar::emit(&mut a, chunk, &pcs, pc, entries[6], &mut element_stub, &mut typed_store_stub) {
+                if let Some(end) = scalar::emit(
+                    &mut a,
+                    chunk,
+                    &pcs,
+                    pc,
+                    entries[6],
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
+                ) {
                     scalar_end = end;
                 }
             }
@@ -2364,8 +2373,9 @@ fn emit_code(
                 a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetElem | Op::SetElemDrop if layout.valid => {
-                let (stub, _) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+            Op::SetElem | Op::SetElemDrop if rc_ok => {
+                let (stub, _, _) = *typed_store_stub
+                    .get_or_insert_with(|| (a.label(), a.label(), a.label()));
                 let slow = a.label();
                 let done = a.label();
                 a.bytes(&[0xe8]);
@@ -2396,7 +2406,8 @@ fn emit_code(
                     a.jmp(done);
                     a.bind(slow);
                     let generic = a.label();
-                    let (_, borrowed) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+                    let (_, borrowed, _) = *typed_store_stub
+                        .get_or_insert_with(|| (a.label(), a.label(), a.label()));
                     // A local owns its receiver throughout the leaf.
                     let off = i32::from(*slot) * 16;
                     a.load_byte_r15(off);
@@ -2615,6 +2626,9 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if let Some(stub) = scalar_read_stub {
+        typed::scalar_read(&mut a, stub, layout);
     }
     if let Some(stub) = typed_store_stub {
         typed::store(&mut a, stub, layout, rc_strong);

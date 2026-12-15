@@ -45,6 +45,24 @@ fn kind(a: &mut Asm, k: TaKind, target: usize) {
 }
 
 pub(super) fn read(a: &mut Asm, layout: &JitLayout, miss: usize) {
+    load(a, layout, miss);
+    a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
+    a.store_pair_r13(0);
+    a.add_sp(16);
+    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+}
+
+/// Numeric-only entry. xmm0 holds the index and then the result. Preserve
+/// xmm1..4 so this can appear anywhere inside a numeric expression.
+pub(super) fn scalar_read(a: &mut Asm, stub: usize, layout: &JitLayout) {
+    a.bind(stub);
+    let miss = a.label();
+    index(a, miss);
+    load(a, layout, miss);
+    finish(a, miss);
+}
+
+fn load(a: &mut Asm, layout: &JitLayout, miss: usize) {
     probe(a, layout, miss);
     let done = a.label();
     let signed = a.label();
@@ -85,15 +103,18 @@ pub(super) fn read(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bind(double);
     a.bytes(&[0xf2, 0x0f, 0x10, 0x04, 0xc2]);
     a.bind(done);
-    a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
-    a.store_pair_r13(0);
-    a.add_sp(16);
-    a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+}
+
+fn index(a: &mut Asm, miss: usize) {
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0, 0x48, 0x85, 0xc0]);
+    a.jcc(0x88, miss); // includes invalid conversion (NaN, overflow)
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xe8, 0x66, 0x0f, 0x2e, 0xc5]);
+    a.jcc(0x85, miss);
 }
 
 pub(super) fn store(
     a: &mut Asm,
-    (stub, borrowed): (usize, usize),
+    (stub, borrowed, registers): (usize, usize, usize),
     layout: &JitLayout,
     strong: i32,
 ) {
@@ -111,12 +132,10 @@ pub(super) fn store(
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xe8]); // xmm0 = key
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0, 0x48, 0x85, 0xc0]);
-    a.jcc(0x88, miss); // includes invalid conversion (NaN, overflow)
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0x66, 0x0f, 0x2e, 0xc1]);
-    a.jcc(0x85, miss);
-    probe(a, layout, miss);
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x55, 0xf8]); // xmm2 = assignment value
+    a.bind(registers);
+    index(a, miss);
+    probe(a, layout, miss);
     let done = a.label();
     let float = a.label();
     let double = a.label();
@@ -151,7 +170,10 @@ pub(super) fn store(
     a.bind(double);
     a.bytes(&[0xf2, 0x0f, 0x11, 0x14, 0xc2]);
     a.bind(done);
+    finish(a, miss);
+}
 
+fn finish(a: &mut Asm, miss: usize) {
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
