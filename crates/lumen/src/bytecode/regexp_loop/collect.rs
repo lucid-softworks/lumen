@@ -263,8 +263,8 @@ fn project(
         let wide;
         let piece: &str = match part {
             Part::Text(s) => s,
-            Part::Number(n) => super::super::integer_digits(*n, &mut digits)?,
-            Part::Index => super::super::integer_digits(index, &mut digits)?,
+            Part::Number(n) => crate::jstr::integer_digits(*n, &mut digits)?,
+            Part::Index => crate::jstr::integer_digits(index, &mut digits)?,
             Part::Capture(k) => {
                 let (a, b) = caps[*k]?;
                 if input.ascii_hint() {

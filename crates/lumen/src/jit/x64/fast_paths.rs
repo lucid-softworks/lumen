@@ -94,6 +94,116 @@ pub(super) fn unary_math(
     a.bind(miss);
 }
 
+pub(super) fn random(
+    a: &mut Asm,
+    strong: i32,
+    method: bool,
+    interp: &crate::interpreter::InterpLayout,
+    done: usize,
+) {
+    let (Ok(depth), Ok(tick)) = (i32::try_from(interp.depth), i32::try_from(interp.gc_tick)) else {
+        return;
+    };
+    // The zero-argument entry calls the engine PRNG using the SysV ABI.
+    if cfg!(target_os = "windows") {
+        return;
+    }
+    let miss = a.label();
+    let intrinsic = std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32;
+    a.mem(&[0x41, 0x0f, 0xb6], 0x80, intrinsic);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_MATH_RANDOM]);
+    a.jcc(0x85, miss);
+    let callee = -16;
+    a.mem(&[0x49, 0x8b], 0x95, callee + 8); // rdx=callee RcBox
+    a.mem(&[0x48, 0x83], 0xba, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    if method {
+        a.cmp_byte_r13(callee - 16, 8);
+        a.jcc(0x85, miss);
+        a.mem(&[0x49, 0x8b], 0x8d, callee - 8); // rcx=receiver RcBox
+        a.bytes(&[0x48, 0x39, 0xd1]);
+        a.jcc(0x84, miss);
+        a.mem(&[0x48, 0x83], 0xb9, strong);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    super::numeric_call::poll(a, depth, tick, miss);
+    a.mem(&[0x41, 0x89], 0x83, tick);
+    if method {
+        a.mem(&[0x48, 0xff], 0x89, strong);
+    }
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+    a.bytes(&[0xff, 0xd0]); // call rax, one state transition
+    if method {
+        a.add_sp(-16);
+    }
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+/// Fold a positive power-of-two divisor into a mask for nonnegative
+/// i32 dividends. A sign-bit check rejects negative zero as well. The
+/// round trip excludes fractions, nonfinite values and out-of-range inputs.
+pub(super) fn constant_remainder(a: &mut Asm, divisor: f64, done: usize) {
+    let d = divisor as u32;
+    if d as f64 != divisor || !d.is_power_of_two() {
+        return;
+    }
+    let miss = a.label();
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x80, 0x7d, 0xff, 0]); // cmp byte [r13-1],0
+    a.jcc(0x88, miss); // js
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // movsd xmm0,[r13-8]
+    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]);
+    a.jcc(0x8a, miss);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x25]);
+    a.bytes(&(d - 1).to_le_bytes());
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,eax
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+/// Two one-byte UTF-8 strings are also single ASCII code units. Both
+/// operands must have surviving owners. Equal pointers and final releases
+/// stay with the helper so the two decrements are independent.
+pub(super) fn compare_bytes(a: &mut Asm, setcc: u8, resume: usize) {
+    use crate::lstr::{DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x39, 0xd1]);
+    a.jcc(0x84, miss);
+    for base in [0xb9, 0xba] {
+        a.mem(&[0x83], base, LEN_OFF as i32);
+        a.bytes(&[1]);
+        a.jcc(0x85, miss);
+        a.mem(&[0x48, 0x83], base, 0);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    a.bytes(&[0x48, 0xff, 0x09, 0x48, 0xff, 0x0a]); // dec [rcx], dec [rdx]
+    a.mem(&[0x8a], 0x81, DATA_OFF as i32);
+    a.mem(&[0x3a], 0x82, DATA_OFF as i32); // cmp al,[rdx+data]
+    a.bytes(&[0x0f, setcc, 0xc0]);
+    a.commit_comparison();
+    a.jmp(resume);
+    a.bind(miss);
+}
+
 /// Replace a plain writable field. The stack transfers its owner to the
 /// packed entry only after all descriptor, value and lifetime guards pass.
 pub(super) fn store(
@@ -405,7 +515,10 @@ pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind
     }
     match argc {
         0 => emit(INTRINSIC_ARRAY_POP, &[(-32, 8)]),
-        1 => emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]),
+        1 => {
+            emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]);
+            emit(INTRINSIC_STRING_CONCAT, &[(-48, 6)]);
+        }
         _ => {}
     }
     if (1..=8).contains(&argc) {
@@ -730,6 +843,45 @@ pub(super) fn code_unit_stub(
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+/// An owned accumulator can absorb one ASCII byte without calling Rust.
+/// Only non-final RHS decrements are allowed. The counts prove the two
+/// buffers cannot alias. One byte of valid UTF-8 preserves the ASCII hint
+/// and cannot form a surrogate pair with the existing suffix.
+pub(super) fn append_byte(a: &mut Asm, resume: usize) {
+    use crate::lstr::{ASCII_HINT, CAP_OFF, DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x83, 0x39, 1]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x48, 0x83, 0x3a, 1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x83], 0xba, LEN_OFF as i32);
+    a.bytes(&[1]);
+    a.jcc(0x85, miss);
+    a.mem(&[0x8b], 0x81, LEN_OFF as i32); // eax = len
+    a.bytes(&[0x3d]);
+    a.bytes(&(crate::interpreter::MAX_STR_LEN as u32).to_le_bytes());
+    a.jcc(0x83, miss);
+    a.mem(&[0x44, 0x8b], 0x81, CAP_OFF as i32);
+    a.bytes(&[0x41, 0x81, 0xe0]);
+    a.bytes(&(!ASCII_HINT).to_le_bytes());
+    a.bytes(&[0x44, 0x39, 0xc0]); // cmp eax,r8d
+    a.jcc(0x83, miss);
+    a.bytes(&[0x48, 0xff, 0x0a]); // dec [rdx]
+    a.mem(&[0x8a], 0x92, DATA_OFF as i32); // dl = right byte
+    a.bytes(&[0x88, 0x94, 0x01]); // [rcx+rax+data] = dl
+    a.bytes(&(DATA_OFF as i32).to_le_bytes());
+    a.mem(&[0xff], 0x81, LEN_OFF as i32);
+    a.add_sp(-16);
+    a.jmp(resume);
+    a.bind(miss);
 }
 
 #[cfg(test)]

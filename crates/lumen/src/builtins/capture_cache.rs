@@ -44,6 +44,9 @@ impl CaptureCache {
         materialize: bool,
     ) -> Option<(Captures, Option<Rc<Props>>)> {
         if !re.cacheable_global_search() {
+            if start == 0 {
+                return re.initial_captures(text).map(|caps| (caps, None));
+            }
             return re.exec_text_shared(text, start).map(|caps| (caps, None));
         }
         const BUCKETS: usize = 128;

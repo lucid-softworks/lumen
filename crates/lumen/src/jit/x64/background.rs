@@ -33,6 +33,8 @@ pub(super) struct Site {
     pub array: bool,
     pub string: bool,
     pub code_unit: bool,
+    pub char_at: bool,
+    pub math: Option<u8>,
     pub length: bool,
     pub typeof_tag: Option<u8>,
     pub view: Option<crate::value::TaKind>,
@@ -100,7 +102,15 @@ impl Site {
                 if let Op::GetMethod(n, _) = chunk.jit_ops()[pc] {
                     let name = chunk.jit_name(n);
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
-                    site.code_unit = matches!(name, "charCodeAt" | "codePointAt");
+                    site.math = match name {
+                        "random" => Some(crate::bytecode::INTRINSIC_MATH_RANDOM),
+                        #[cfg(target_os = "linux")]
+                        "floor" => Some(crate::builtins::scalar::FLOOR),
+                        "sqrt" => Some(crate::bytecode::INTRINSIC_MATH_SQRT),
+                        _ => None,
+                    };
+                    site.char_at = name == "charAt";
+                    site.code_unit = site.char_at || matches!(name, "charCodeAt" | "codePointAt");
                     site.string = site.array && name != "length" && name != "description";
                 }
             }

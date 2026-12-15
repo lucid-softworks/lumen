@@ -33,6 +33,9 @@ mod typed;
 mod scalar;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/math_expr.rs"]
+mod math_expr;
 #[path = "jit/x64/field_copy.rs"]
 mod field_copy;
 #[path = "jit/x64/field_math.rs"]
@@ -285,6 +288,10 @@ impl Asm {
         } else if setcc == 0x95 {
             self.bytes(&[0x0f, 0x9a, 0xc2, 0x08, 0xd0]); // setp dl; or al,dl (NaN !=)
         }
+        self.commit_comparison();
+    }
+
+    fn commit_comparison(&mut self) {
         self.bytes(&[
             0x0f, 0xb6, 0xc0, // movzx eax,al
             0xc1, 0xe0, 0x08, // shl eax,8 (Bool payload)
@@ -1590,6 +1597,9 @@ fn emit_call_stub(
     }
     direct::dispatch(a, if method { receiver } else { plain }, argc);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
+        if argc == 0 && ilayout.valid {
+            fast_paths::random(a, strong, method, ilayout, done);
+        }
         if argc == 1 {
             #[cfg(target_os = "linux")]
             scalar_builtin::emit(a, method, checked, done);
@@ -1900,6 +1910,47 @@ fn emit_code(
                 string_call_end = end;
             }
         }
+        #[cfg(target_os = "linux")]
+        if matches!(op, Op::MakeRegExp(..)) {
+            // LastUses excludes captured frames and catch edges. A failed
+            // guard resumes at the literal, before any observable operation.
+            let method = match &ops[pc + 1..] {
+                [Op::StoreLocal(x), Op::LoadLocal(y), ..]
+                    if x == y && last_uses.contains(pc + 2) =>
+                {
+                    pc + 3
+                }
+                _ => pc + 1,
+            };
+            if matches!(
+                &ops[method..],
+                [
+                    Op::GetMethod(..),
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..),
+                    Op::CallWithThis(1, _),
+                    _,
+                    ..
+                ]
+            ) {
+                a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=pc
+                a.bytes(&(pc as u32).to_le_bytes());
+                a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]); // rdx=sp
+                a.bytes(&(crate::bytecode::jit_literal_test as *const () as usize).to_le_bytes());
+                a.bytes(&[0xff, 0xd0, 0x84, 0xc0]);
+                let miss = a.label();
+                a.jcc(0x84, miss);
+                a.add_sp(16);
+                a.jmp(pcs[method + 3]);
+                a.bind(miss);
+            }
+        }
+        if let Op::Const(k) = op {
+            if matches!(ops.get(pc + 1), Some(Op::Mod)) && pc + 2 < pcs.len() {
+                if let Some(bits) = chunk.jit_const_num(*k) {
+                    fast_paths::constant_remainder(&mut a, f64::from_bits(bits), pcs[pc + 2]);
+                }
+            }
+        }
         if pc >= assignment_end {
             if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc)
                 .or_else(|| {
@@ -2019,6 +2070,10 @@ fn emit_code(
                 let done = a.label();
                 let for_call = matches!(op, Op::LoadNameForCall(..));
                 if let Some(entries) = prop_probes {
+                    #[cfg(target_os = "linux")]
+                    if !for_call && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
+                        math_expr::emit(&mut a, chunk, layout, ilayout, pc, entries[6], &pcs);
+                    }
                     if rc_ok && !for_call {
                         names::read_field(&mut a, chunk, layout, &pcs, pc, entries[6]);
                     }
@@ -2845,6 +2900,42 @@ fn emit_code(
     }
     for (slow, resume, helper, pc) in cold {
         a.bind(slow);
+        #[cfg(target_os = "linux")]
+        if helper == H_ADD_STRINGS {
+            let width = match &ops[pc as usize + 1..] {
+                [Op::Add, Op::StoreNameCached(..), _, ..] => 3,
+                [Op::StoreNameCached(..), _, ..] => 2,
+                _ => 0,
+            };
+            if width != 0 {
+                let miss = a.label();
+                a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+                a.bytes(&pc.to_le_bytes());
+                a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+                a.bytes(&(crate::bytecode::jit_append_global as *const () as usize).to_le_bytes());
+                a.bytes(&[0xff, 0xd0, 0x84, 0xc0]);
+                a.jcc(0x84, miss);
+                a.add_sp(-16 * width);
+                a.jmp(pcs[pc as usize + width as usize]);
+                a.bind(miss);
+            }
+        }
+        if helper == H_ADD_STRINGS && matches!(ops.get(pc as usize + 1), Some(Op::StoreLocal(_))) {
+            fast_paths::append_byte(&mut a, resume);
+        }
+        // Keep character comparisons off the hot numeric path.
+        if helper == H_EXEC {
+            let condition = match ops[pc as usize] {
+                Op::Lt => Some(0x92),
+                Op::Gt => Some(0x97),
+                Op::Le => Some(0x96),
+                Op::Ge => Some(0x93),
+                _ => None,
+            };
+            if let Some(setcc) = condition {
+                fast_paths::compare_bytes(&mut a, setcc, resume);
+            }
+        }
         a.helper_spflag(helper, pc, unwind);
         a.jmp(resume);
     }

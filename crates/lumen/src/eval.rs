@@ -2,6 +2,7 @@
 //! of `interpreter.rs` to keep each file readable; this is the same `impl Interp`.
 
 mod enumeration;
+mod numeric_for;
 
 use crate::ast::*;
 use crate::interpreter::*;
@@ -934,6 +935,11 @@ impl Interp {
                         self.bind_pattern(pat, v, loop_env, mode)?;
                     }
                 }
+            }
+        }
+        if let (Some(test), Some(update)) = (test.as_deref(), update.as_deref()) {
+            if let Some(outcome) = numeric_for::run(self, loop_env, test, update, body) {
+                return outcome;
             }
         }
         // CreatePerIterationEnvironment: a `let` head re-binds its names each round, copying the
@@ -6246,12 +6252,21 @@ impl Interp {
     }
 
     fn compare(&mut self, op: &str, l: Value, r: Value) -> Result<Value, Abrupt> {
-        let lp = self.to_primitive(&l, Hint::Number)?;
-        let rp = self.to_primitive(&r, Hint::Number)?;
+        // Primitive operands are already the result of ToPrimitive. Moving
+        // them avoids two refcount round trips in character comparisons.
+        let (lp, rp) = match (l, r) {
+            (l @ Value::Str(_), r @ Value::Str(_)) => (l, r),
+            (l, r) => (
+                self.to_primitive(&l, Hint::Number)?,
+                self.to_primitive(&r, Hint::Number)?,
+            ),
+        };
         if let (Value::Str(a), Value::Str(b)) = (&lp, &rp) {
-            // String relational comparison is per UTF-16 code unit (which differs from `str`
-            // byte order once supplementary-plane characters are involved).
-            let ord = crate::jstr::cmp_units(a, b);
+            let ord = if a.ascii_hint() && b.ascii_hint() {
+                a.as_str().cmp(b.as_str())
+            } else {
+                crate::jstr::cmp_units(a, b)
+            };
             let res = match op {
                 "<" => ord.is_lt(),
                 ">" => ord.is_gt(),
@@ -7315,6 +7330,9 @@ pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
 }
 
 pub(crate) fn to_int32(n: f64) -> i32 {
+    if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
+        return n as i32;
+    }
     if !n.is_finite() || n == 0.0 {
         return 0;
     }

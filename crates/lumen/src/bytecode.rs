@@ -376,6 +376,8 @@ pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
 pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
+pub const INTRINSIC_STRING_CONCAT: u8 = 20;
+pub const INTRINSIC_MATH_RANDOM: u8 = 21;
 
 // IDs 13..=17 are collection operations. Linux x64 also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
@@ -7027,6 +7029,67 @@ pub(crate) unsafe extern "C" fn jit_strict_eq(
     }
 }
 
+/// Enter only for a direct literal or a store/reload proven to be the
+/// last read of a private local. All declines leave the frame untouched.
+/// The first execution uses normal allocation to compile the expression.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) unsafe extern "C" fn jit_literal_test(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &mut *raw;
+    let chunk = &*ctx.chunk;
+    let i = &mut *ctx.interp;
+    let tick = i.gc_tick.wrapping_add(1);
+    if ctx.slots_packed
+        || tick & crate::interpreter::GC_CALL_POLL_MASK == 0
+        || i.depth >= crate::interpreter::MAX_EVAL_DEPTH
+        || !crate::builtins::literal_test_is_canonical(i)
+    {
+        return false;
+    }
+    let Some(re) = chunk.regexp_literals[pc].get() else {
+        return false;
+    };
+    let (method, destination) = match chunk.ops[pc + 1] {
+        Op::StoreLocal(slot) => (pc + 3, Some(slot)),
+        _ => (pc + 1, None),
+    };
+    let Op::GetMethod(n, _) = chunk.ops[method] else {
+        return false;
+    };
+    if &*chunk.names[n as usize] != "test" {
+        return false;
+    }
+    let value = match chunk.ops[method + 1] {
+        Op::Const(k) => chunk.consts[k as usize].clone(),
+        Op::LoadLocal(s) if Some(s) != destination => (*ctx.slots.add(s as usize)).clone(),
+        Op::LoadName(_, cache) => {
+            // Same pinned activation as jit_exec_inner. Only take an
+            // already validated plain binding, never a getter or proxy.
+            let env = std::mem::ManuallyDrop::new(Rc::from_raw(
+                ctx.env_raw
+                    .cast::<std::cell::RefCell<crate::interpreter::Scope>>(),
+            ));
+            let Some(v) = chunk.name_ic_hit(i, &env, cache) else {
+                return false;
+            };
+            v
+        }
+        _ => return false,
+    };
+    let Value::Str(input) = value else {
+        return false;
+    };
+    i.gc_tick = tick;
+    if let Some(slot) = destination {
+        *ctx.slots.add(slot as usize) = Value::Undefined;
+    }
+    sp.write(Value::Bool(crate::builtins::test_literal(i, re, &input)));
+    true
+}
+
 /// Allocate a fresh RegExp literal wrapper from the chunk's per-site compiled matcher.
 pub(crate) unsafe extern "C" fn jit_make_regexp(
     ctx: *mut crate::jit::JitCtx,
@@ -7063,37 +7126,13 @@ struct StringAdd {
     result: crate::lstr::LStr,
 }
 
-/// Format exact i32 operands without allocating an intermediate JS string.
-/// The round-trip guard also accepts -0, whose string representation is "0".
-fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
-    let integer = n as i32;
-    if integer as f64 != n {
-        return None;
-    }
-    let mut magnitude = integer.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    if integer < 0 {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    std::str::from_utf8(&buf[pos..]).ok()
-}
-
 /// Operate on the two live operands only after proving that no conversion
 /// can run JS or exceed the string limit. ASCII digits cannot join surrogates.
 fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
     let mut buf = [0; 11];
     match (&mut *left, &mut *right) {
         (Value::Str(s), Value::Num(n)) => {
-            let digits = integer_digits(*n, &mut buf)?;
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
             if s.len() + digits.len() > crate::interpreter::MAX_STR_LEN {
                 return None;
             }
@@ -7102,7 +7141,7 @@ fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
             }
         }
         (Value::Num(n), Value::Str(s)) => {
-            let digits = integer_digits(*n, &mut buf)?;
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
             if digits.len() + s.len() > crate::interpreter::MAX_STR_LEN {
                 return None;
             }
@@ -7112,6 +7151,100 @@ fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+/// An immediately following name store may own the only other handle to the
+/// left string. Revalidate the cached global resolution *after* the RHS, then
+/// temporarily release the slot's handle. Only an ordinary writable data
+/// property is eligible: no JS can intervene before the idempotent store.
+fn append_global_in_place(
+    i: &Interp,
+    chunk: &Chunk,
+    env_raw: *const u8,
+    pc: usize,
+    left: &mut crate::lstr::LStr,
+    right: &str,
+    tail: &str,
+) -> bool {
+    let Some(&Op::StoreNameCached(_, c)) = chunk.ops.get(pc + 1) else {
+        return false;
+    };
+    let ic = chunk.name_caches[c as usize].get();
+    if env_raw != Rc::as_ptr(&i.global_env).cast()
+        || ic.env != (env_raw as usize | 1)
+        || i.global_env.borrow().vars.generation() != ic.gen
+        || left.len() + right.len() + tail.len() > crate::interpreter::MAX_STR_LEN
+        || crate::jstr::needs_join_fixup(left, right)
+        || crate::jstr::needs_join_fixup(if right.is_empty() { left } else { right }, tail)
+    {
+        return false;
+    }
+    let mut global = i.global.borrow_mut();
+    if !global.ic_plain.get()
+        || !matches!(global.exotic, crate::value::Exotic::None)
+        || global.props.shape() != (ic.binding >> 32) as u32
+    {
+        return false;
+    }
+    let Some((_, p)) = global.props.entry_at_mut(ic.binding as u32 as usize) else {
+        return false;
+    };
+    if p.accessor()
+        || !p.writable()
+        || !matches!(p.value(), Value::Str(cur) if crate::lstr::LStr::ptr_eq(&cur, left))
+    {
+        return false;
+    }
+    drop(p.take_value());
+    let appended = left.append_pair_in_place(right, tail);
+    p.set_value(Value::Str(left.clone()));
+    appended
+}
+
+/// Try a primitive string append, including `destination += a + b`.
+/// Emitted only on the nonnumeric edge of Add with an immediate store.
+/// Both addition boundaries are checked before transferring any owner.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) unsafe extern "C" fn jit_append_global(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &*raw;
+    let chunk = &*ctx.chunk;
+    let pair = matches!(chunk.ops[pc + 1], Op::Add);
+    let width = if pair { 3 } else { 2 };
+    let base = sp.sub(width);
+    let Value::Str(left) = &mut *base else {
+        return false;
+    };
+    if left.strong_count() != 2 {
+        return false;
+    }
+    let Value::Str(first) = &*base.add(1) else {
+        return false;
+    };
+    let tail = if pair {
+        let Value::Str(second) = &*base.add(2) else {
+            return false;
+        };
+        second.as_str()
+    } else {
+        ""
+    };
+    if !append_global_in_place(
+        &*ctx.interp,
+        chunk,
+        ctx.env_raw,
+        pc + usize::from(pair),
+        left,
+        first,
+        tail,
+    ) {
+        return false;
+    }
+    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(base, width));
+    true
 }
 
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
@@ -7137,7 +7270,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
         return unsafe { jit_exec(ctx, pc, sp) };
     }
 
-    let Value::Str(left) = (unsafe { base.read() }) else {
+    let Value::Str(mut left) = (unsafe { base.read() }) else {
         unreachable!()
     };
     let Value::Str(right) = (unsafe { base.add(1).read() }) else {
@@ -7146,6 +7279,27 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
+    if left.strong_count() == 1
+        && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN
+        && !crate::jstr::needs_join_fixup(&left, &right)
+        && left.append_in_place(&right)
+    {
+        base.write(Value::Str(left));
+        return crate::jit::SpFlag {
+            sp: base.add(1),
+            flag: 0,
+        };
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    if left.strong_count() == 2
+        && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
+    {
+        unsafe { base.write(Value::Str(left)) };
+        return crate::jit::SpFlag {
+            sp: unsafe { base.add(1) },
+            flag: 0,
+        };
+    }
     // At Add followed by StoreLocal, the old destination is dead once we
     // know the add cannot throw. The RHS may have changed the local, so
     // compare the live allocation, not just the preceding bytecode. Releasing
@@ -7166,6 +7320,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     }
     // Caching a growing result would keep the next prefix shared.
     let cacheable = !accumulating
+        && right.len() > 1
         && left.strong_count() > 1
         && right.strong_count() > 1
         && left.len() + right.len() <= 128;
@@ -7247,15 +7402,33 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     let call_argc = (packed >> 24) as usize;
     let _pc = (packed & 0xffff) as usize;
     let width = match intrinsic {
-        INTRINSIC_CHAR_AT => 3,    // [receiver, callee, index]
-        INTRINSIC_ARRAY_PUSH => 3, // [receiver, callee, arg]
-        INTRINSIC_ARRAY_POP => 2,  // [receiver, callee]
+        INTRINSIC_CHAR_AT | INTRINSIC_STRING_CONCAT => 3, // [receiver, callee, index]
+        INTRINSIC_ARRAY_PUSH => 3,                        // [receiver, callee, arg]
+        INTRINSIC_ARRAY_POP => 2,                         // [receiver, callee]
         INTRINSIC_FUNCTION_CALL => call_argc + 2,
         INTRINSIC_REGEXP_EXEC_DISCARD => 3,
         INTRINSIC_STRING_SPLIT_DISCARD => 3,
         _ => 4, // [receiver, callee, arg0, arg1]
     };
     let base = sp.sub(width);
+    if intrinsic == INTRINSIC_STRING_CONCAT {
+        // The call probe established builtin identity and a string receiver.
+        // Integer conversion cannot run JS. Keep the result in the receiver
+        // slot, dropping only the function (the argument is a number).
+        let tick = i.gc_tick.wrapping_add(1);
+        if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+            && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+            && matches!(&*base.add(2), Value::Num(_))
+            && add_integer_string(&mut *base, &mut *base.add(2)).is_some()
+        {
+            i.gc_tick = tick;
+            std::ptr::drop_in_place(base.add(1));
+            return crate::jit::SpFlag {
+                sp: base.add(1),
+                flag: 0,
+            };
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -7270,6 +7443,17 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             let saved_ctor = std::mem::replace(&mut i.constructing, false);
             let saved_nt = std::mem::replace(&mut i.new_target, Value::Undefined);
             let r = match intrinsic {
+                INTRINSIC_STRING_CONCAT => {
+                    // The call cache checked builtin identity. Move the
+                    // receiver so a last-use string can grow in place.
+                    let receiver = base.replace(Value::Undefined);
+                    crate::builtins::nf_string_concat(
+                        i,
+                        receiver,
+                        std::slice::from_ref(&*base.add(2)),
+                    )
+                    .map_err(Abrupt::Throw)
+                }
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")
@@ -8802,6 +8986,18 @@ unsafe fn jit_call_inner(
                                         INTRINSIC_MATH_SQRT
                                     }
                                     p if p
+                                        == crate::builtins::nf_math_random as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_MATH_RANDOM
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_string_concat as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_STRING_CONCAT
+                                    }
+                                    p if p
                                         == crate::builtins::nf_array_push as *const () as usize =>
                                     {
                                         INTRINSIC_ARRAY_PUSH
@@ -10074,6 +10270,136 @@ mod jit_string_add_tests {
         let mut engine = Engine::new();
         engine.set_tier(Tier::Jit);
         engine.eval(source, false).expect("test source parses")
+    }
+
+    #[test]
+    fn append_rechecks_the_destination_after_rhs_evaluation() {
+        let source = r#"
+            globalThis.text=""; var snapshot, events=[];
+            function extend(suffix) { text += suffix(); }
+            function chunk() { return "ñ"; }
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function(){text="replacement";return "!"});
+            if (text!==snapshot+"!") throw "lost left value";
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function() {
+                Object.defineProperty(globalThis, "text", {
+                    get(){return "different";},
+                    set(v){events.push(v);}
+                });
+                return "?";
+            });
+            if (events.length!==1 || events[0]!==snapshot+"?") throw "setter";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn append_preserves_unicode_and_optional_captures() {
+        let source = r#"
+            var audit = "", saved;
+            function record(re, input) {
+                var pair = re.exec(input);
+                if (!pair) return;
+                if (!saved) saved = pair;
+                audit += pair[1].concat("/", pair[2], ";");
+            }
+            var rules = [/^(\w+):(\d+)$/, /^(.)(.*)$/u, /^(x)(y)?$/];
+            for (var i = 0; i < 100; i++) {
+                record(rules[0], "id:" + i);
+                record(rules[1], "😄é");
+                record(rules[2], "x");
+                record(rules[0], "invalid");
+            }
+            if (saved.input !== "id:0" || saved[1] !== "id" || saved[2] !== "0") throw "captures";
+            if (!audit.endsWith("id/99;😄/é;x/undefined;")) throw "audit";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn global_append_reuses_unaliased_storage() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        engine
+            .eval("var text = ''; function append(s) { text += s; }", false)
+            .unwrap();
+        let mut previous = std::ptr::null();
+        let mut reused = 0;
+        for _ in 0..40 {
+            engine.eval("append('abcdefgh');", false).unwrap();
+            let global = engine.interp.global.borrow();
+            let crate::value::Value::Str(s) = global.props.get("text").unwrap().value() else {
+                panic!("expected a string");
+            };
+            if s.as_ptr() == previous {
+                reused += 1;
+            }
+            previous = s.as_ptr();
+        }
+        assert!(reused > 10, "only reused the buffer {reused} times");
+    }
+
+    #[test]
+    fn concat_converts_in_order_and_compares_utf16() {
+        let source = r#"
+            function combine(x, y) { return x.concat(y, -0, -2147483648, 2.5); }
+            for (let i = 0; i < 100; i++) {
+                let original = "abc" + i;
+                if (combine(original, i) !== original + i + "0-21474836482.5") throw i;
+                if (original !== "abc" + i) throw "alias";
+            }
+            let order = "";
+            let a = { toString() { order += "a"; return "a"; } };
+            let b = { toString() { order += "b"; throw 42; } };
+            try { String.prototype.concat.call(a, b, a); } catch (e) { if (e !== 42) throw e; }
+            if (order !== "ab") throw order;
+            let face = "".concat("\ud83d", "\ude00");
+            if (face !== "😀" || !(face < "\ue000") || !("az" < "b")) throw "order";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn global_append_rechecks_aliases_and_descriptors() {
+        let source = r#"
+            globalThis.text = ""; var saved = [], seen = [], calls = 0;
+            function append(x) { text += x; }
+            function check(b) { if (!b) throw Error("bad append"); }
+            for (var i=0;i<250;i++) {
+                if (i%25===0) saved.push(text);
+                append("abc");
+            }
+            for (var j=0;j<saved.length;j++) check(saved[j]==="abc".repeat(25*j));
+            append(text);
+            check(text==="abc".repeat(500));
+            append("\ud83d");
+            append("\udcbb");
+            check(text.slice(-2)==="💻" && text.length===1502);
+            var old=text;
+            append({toString(){text="replaced";return "!"}});
+            check(text===old+"!");
+            try {append({valueOf(){throw 17}});throw Error("expected throw")} catch(e){check(e===17)}
+            check(text===old+"!");
+            Object.defineProperty(globalThis,"text",{configurable:true,get(){calls++;return "x"},set(v){seen.push(v)}});
+            append("y");
+            check(calls===1 && seen.join("")==="xy");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"readonly",writable:false});
+            append("z");
+            check(text==="readonly");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"",writable:true});
+            for(var t=0;t<150;t++) append("b");
+            check(text==="b".repeat(150));
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
     }
 
     #[test]
