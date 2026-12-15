@@ -130,7 +130,7 @@ impl super::Interp {
 // ordinary prototype chain and the getter's identity before recording it.
 // The JIT also checks for own properties at every use.
 impl super::Interp {
-    pub(super) fn intrinsic_view_length(
+    pub(crate) fn intrinsic_view_length(
         &mut self,
         object: &crate::value::Gc,
         info: &crate::value::TaInfo,
@@ -166,5 +166,46 @@ impl super::Interp {
             }
         }
         Some(self.ta_len(info).unwrap_or(0))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl super::Interp {
+    /// Borrow a synchronous range for a call-free compiled loop. No cache
+    /// entry is required. The frame holds the view and collection cannot run.
+    pub(crate) fn typed_loop_range(
+        &mut self,
+        object: &crate::value::Gc,
+        start: usize,
+        count: usize,
+        write: bool,
+    ) -> Option<(*mut u8, crate::value::TaKind)> {
+        use crate::value::TaKind;
+        let info = self
+            .typed_arrays
+            .get(&(std::rc::Rc::as_ptr(object) as usize))?;
+        if self.shared_buffers.contains_key(&info.buffer)
+            || (write && self.immutable_buffers.contains(&info.buffer))
+        {
+            return None;
+        }
+        let kind = match info.kind {
+            TaKind::I64 | TaKind::U64 | TaKind::F16 => return None,
+            TaKind::U8Clamped if write => return None,
+            TaKind::U8Clamped => TaKind::U8,
+            kind => kind,
+        };
+        let buf = self.array_buffers.storage.get_mut(&info.buffer)?;
+        let end = start.checked_add(count)?;
+        if end > Self::ta_view_len(info, buf.len())? {
+            return None;
+        }
+        let offset = info.offset.checked_add(start.checked_mul(kind.elsize())?)?;
+        if offset.checked_add(count.checked_mul(kind.elsize())?)? > buf.len() {
+            return None;
+        }
+        // as_mut_ptr does not create a slice over the allocation. Distinct
+        // streams may alias, even through views of different widths.
+        Some((buf.as_mut_ptr().wrapping_add(offset), kind))
     }
 }

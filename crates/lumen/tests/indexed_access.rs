@@ -330,6 +330,17 @@ fn compound_stores_preserve_descriptors_aliasing_and_conversion_order() {
         r#"
         function step(o,x) { "use strict"; o.total += x + o.bias; }
         function update(x) { this.total += x >> this.shift; }
+        function combine(x,y) { "use strict"; x.bits ^= y.mask << y.shift; x.scale /= y.factor; }
+        let x={bits:7,scale:30,mask:3,shift:2,factor:1};
+        for(let i=0;i<501;i++) combine(x,x);
+        if(x.bits!==11 || x.scale!==30) throw Error("alias");
+        let reads=0;
+        combine(x,{get mask(){ reads++; x.bits=42; return 2; },shift:1,factor:-0});
+        if(reads!==1 || x.bits!==15 || x.scale!==-Infinity) throw Error("order");
+        Object.defineProperty(x,"bits",{writable:false});
+        try { combine(x,x); throw Error("missing throw"); } catch(e) {
+            if(!(e instanceof TypeError)) throw e;
+        }
         let o = {total:1, bias:2, shift:2, update};
         for(let i=0; i<300; ++i) { step(o,1); o.update(8); }
         if (o.total !== 1501) throw Error("warm");
@@ -405,6 +416,240 @@ fn cached_code_units_preserve_surrogates_and_overrides() {
         String.prototype.charCodeAt = orig;
         if(read(s,80)!==0xd83d) throw Error("restore");
         "passed";
+        "#,
+    );
+}
+
+#[test]
+fn affine_streams_guard_length_growth_aliases_and_prototypes() {
+    check(r#"
+        function copy(a,b) {
+            for(let i=0; i<a.length; ++i) b[i]=a[i];
+            return b;
+        }
+        function calc(a,b,n) {
+            let s=0;
+            for(let i=0;i<n;i++) s+=a[i]*b[i];
+            return s;
+        }
+        for(let C of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+                      Int32Array, Uint32Array, Float32Array, Float64Array]) {
+            let a=new C(72).subarray(3,70);
+            a[0]=-5.25; a[1]=4294967295; a[4]=-0; a[66]=NaN;
+            for(let k=0;k<20;k++) {
+                let b=copy(a, k%2 ? [] : new Array(67));
+                if(b.length!==67 || Object.keys(b).length!==67) throw Error("length");
+                for(let j=0;j<67;j++) if(!Object.is(a[j],b[j])) throw Error("copy");
+                b.push(99); delete b[3];
+                if(b[67]!==99 || 3 in b) throw Error("mutation");
+            }
+        }
+        let a=new Uint8Array([2,3,4]);
+        if(calc(a,a,3)!==29 || !Number.isNaN(calc(a,a,4))) throw Error("bounds");
+        let gets=0, sets=0;
+        let p=Object.create(Array.prototype);
+        Object.defineProperty(p, "1",{set(v){sets+=v}});
+        let out=Object.setPrototypeOf([],p);
+        copy(a,out);
+        if(sets!==3 || out[1]!==undefined || out[2]!==4) throw Error("setter");
+        Object.defineProperty(a,"length",{get(){++gets;return 2;}});
+        if(copy(a,[]).join()!=="2,3" || gets!==3) throw Error("getter");
+        let frozen=Object.freeze([]);
+        copy(a,frozen);
+        if(frozen.length!==0) throw Error("frozen");
+        let holes=new Array(3);
+        copy(holes,holes);
+        if(!holes.hasOwnProperty("0") || holes[0]!==undefined) throw Error("alias");
+        let x=new ArrayBuffer(8,{maxByteLength:16});
+        let t=new Uint16Array(x);
+        t[0]=77;
+        if(copy(t,[]).length!==4) throw Error("first");
+        x.resize(6);
+        if(copy(t,[]).join()!=="77,0,0") throw Error("shrink");
+        x.transfer();
+        if(copy(t,[]).length!==0) throw Error("detach");
+        "passed";
+    "#);
+}
+
+#[test]
+fn conditional_return_guards_replay_effectful_calls_once() {
+    check(
+        r#"
+        function skip() { if (this.x !== 7) { this.effects++; return this.x; } }
+        function gate(x) { if (x.n < 0) return; return ++x.calls; }
+        function ignore(a) {}
+        function call(o) { return o.f(); }
+        function pass(o) { return gate(o); }
+        function empty(o,a) { return o.f(a); }
+        let o = {x: 7, n: -1, effects: 0, calls: 0, f: skip};
+        let e = {f: ignore};
+        for(let i=0; i<3000; i++) {
+            if (call(o)!==undefined || pass(o)!==undefined || empty(e,o)!==undefined) throw 1;
+        }
+        if (o.effects || o.calls) throw 2;
+        o.x = NaN; o.n = NaN;
+        if (!Number.isNaN(call(o)) || pass(o)!==1 || o.effects!==1) throw 3;
+        let reads=0, conversions=0;
+        Object.defineProperty(o,'x',{get(){ reads++; return 7; }});
+        o.n={valueOf(){ conversions++; return -1; }};
+        if (call(o)!==undefined || pass(o)!==undefined || reads!==1 || conversions!==1) throw 4;
+        Object.defineProperty(o,'n',{get(){throw 51;}});
+        try { pass(o); throw 5; } catch(exc) { if(exc!==51) throw exc; }
+        if(empty(e,e)!==undefined || empty(e,ignore)!==undefined || empty(e,3)!==undefined) throw 6;
+        o.f=function(){return 19;};
+        if(call(o)!==19 || skip.call({x:2,effects:0})!==2) throw 7;
+        'passed'
+        "#,
+    );
+}
+
+#[test]
+fn forwarded_methods_revalidate_both_receivers_and_the_live_callee() {
+    check(
+        r#"
+        function visit(x) {
+            if (x.n<10) x.a();
+            else if (x.n>=12) x.b();
+            else x.calls+=5;
+        }
+        function run(x) { return visit(x); }
+        function a(){ if (this.ready !== 1) this.calls++; }
+        function b(){ if (this.ready === 0) this.calls+=2; }
+        let proto = {a,b}, x = Object.create(proto);
+        x.ready=1; x.n=0; x.calls=0;
+        for (let i=0;i<5000;i++) {
+            x.n=(i&1)*16;
+            if (run(x)!==undefined) throw 1;
+        }
+        if(x.calls) throw 2;
+        x.ready=0; run(x); x.n=3; run(x); x.n=NaN; run(x);
+        if(x.calls!==8) throw 3;
+        x.ready=1; x.n=0;
+        proto.a=function(){this.calls+=11; return 42;};
+        if(run(x)!==undefined || x.calls!==19) throw 4;
+        x.a=a;
+        Object.defineProperty(x,'ready',{get(){this.calls+=3;return 1;}});
+        run(x);
+        if(x.calls!==22) throw 5;
+        Object.defineProperty(x,'a',{get(){this.calls++; throw 77;}});
+        try { run(x); throw 6; } catch(e){ if(e!==77 || x.calls!==23) throw e; }
+        'passed'
+        "#,
+    );
+}
+
+#[test]
+fn integer_streams_keep_alias_order_and_unconverted_assignment_values() {
+    check(
+        r#"
+        function copy(a,b,n) {
+            let last=0;
+            for(let i=0;i<n;i++) last=(b[i]=a[i]*2+1);
+            return last;
+        }
+        function update(a) {
+            for(let i=0;i<a.length;i++) a[i]=a[i]*-3+0.5;
+        }
+        let values=new Float64Array(1024);
+        for(let i=0;i<1024;i++) values[i]=[0.5,-1.75,NaN,Infinity,2**63+4096,-(2**70+2**20),2**94,4294967301][i&7];
+        for (let T of [Int8Array,Uint8Array,Int16Array,Uint16Array,Int32Array,Uint32Array,Uint8ClampedArray,Float32Array,Float64Array]) {
+            let result=new T(1024), cell=new T(1);
+            if(copy(values,result,1024)!==8589934603) throw 'assignment';
+            update(result);
+            for(let i=0;i<result.length;i++){
+                cell[0]=values[i]*2+1;
+                cell[0]=cell[0]*-3+0.5;
+                if(!Object.is(result[i],cell[0]))throw 'conversion '+i;
+            }
+        }
+        let buf=new ArrayBuffer(512), a=new Uint8Array(buf), b=new Uint8Array(buf,1);
+        a[0]=1;
+        copy(a,b,511);
+        if(a[2]!==7 || a[510]!==255) throw 'overlap';
+        let c=new Uint16Array(buf);
+        copy(a,c,256);
+        if(c[0]!==3 || c[1]!==1 || c[2]!==3) throw 'width';
+        'passed'
+        "#,
+    );
+}
+
+#[test]
+fn leaf_assignment_commits_after_operand_and_descriptor_checks() {
+    check(
+        r#"
+        function assign(o,v){ "use strict"; o.x=o.y+v; }
+        function write(o,v){ return assign(o,v); }
+        function inc(v){ this.x=this.x+v; }
+        function call(o,v){ return o.inc(v); }
+        let obj={x:0,y:5,inc}, log=[];
+        for(let i=0;i<4000;i++) {
+            if(write(obj,i)!==undefined || call(obj,2)!==undefined || obj.x!==i+7) throw 'result';
+        }
+        obj.x={old:true};
+        write(obj,5);
+        if(obj.x!==10) throw 'owner';
+        write(obj,NaN);
+        if(!Number.isNaN(obj.x))throw 'NaN';
+        write(obj,{valueOf(){log.push(1);obj.x=12;return 2;}});
+        if(obj.x!==7 || log.length!==1)throw 'conversion';
+        Object.defineProperty(obj,"x",{get(){log.push(2);return 9;},set(v){log.push(v);}});
+        call(obj,5);
+        write(obj,6);
+        if(log.join()!=="1,2,14,11")throw 'effects';
+        Object.defineProperty(obj,'x',{value:8,writable:false});
+        try { write(obj,1); throw 1; } catch(e){ if(!(e instanceof TypeError)) throw e; }
+        'passed'
+        "#,
+    );
+}
+
+#[test]
+fn first_call_field_hints_never_read_a_getter_or_pin_the_argument() {
+    check(
+        r#"
+        function sum(x,n,reassign) {
+            let total=0;
+            if(reassign)x=this.other;
+            for(let i=0;i<n;i++){
+                total+=x.field*2+this.bias;
+                if(i===5)this.next(x);
+            }
+            return total;
+        }
+        let log=[], other={field:3}, self={other,bias:1,sum,next(x){
+            Object.defineProperty(x,'field',{get(){log.push('get');return 8;},configurable:true});
+        }};
+        let ignored={get field(){throw 'unexpected read';}};
+        if(self.sum(ignored,10,true)!==110 || log.length!==4) throw 'guard';
+        let p=new Proxy({field:5},{get(t,k){log.push(k);return t[k];}});
+        if(self.sum(p,3,false)!==33 || log.length!==7)throw 'proxy';
+        let first={field:6};
+        if(self.sum(first,10,false)!==146 || log.length!==11)throw 'transition';
+        'passed'
+        "#,
+    );
+}
+
+#[test]
+fn chained_assignment_preserves_value_and_setter_order() {
+    check(
+        r#"
+        function assign(o,v) { "use strict"; return o.a=o.b=o.c=v; }
+        let o={a:1,b:2,c:3};
+        for(let i=0;i<3000;i++){
+            let v=[true,false,null,undefined,-0,17,NaN,'x',o][i%9];
+            if(!Object.is(assign(o,v),v) || !Object.is(o.a,v) ||
+               !Object.is(o.b,v) || !Object.is(o.c,v))throw 1;
+        }
+        let log=[];
+        Object.defineProperty(o,'c',{set(v){log.push('c'+v);}});
+        Object.defineProperty(o,'b',{set(v){log.push('b'+v); throw 74;}});
+        let before=o.a;
+        try {assign(o,21);throw 2;}catch(e){if(e!==74)throw e;}
+        if(log.join()!=='c21,b21'||o.a!==before)throw 3;
+        'passed'
         "#,
     );
 }

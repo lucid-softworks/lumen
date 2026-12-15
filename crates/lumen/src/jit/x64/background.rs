@@ -83,6 +83,7 @@ impl Site {
             }
             Op::SetPropThisDrop(n, c)
             | Op::SetPropLocalDrop(_, n, c)
+            | Op::SetProp(n, c)
             | Op::SetPropDrop(n, c)
             | Op::AppendProp(n, c) => {
                 // Indexed keys must also maintain the numeric element mirror.
@@ -125,6 +126,7 @@ pub(super) enum Source<'a> {
 }
 
 pub(super) struct Snapshot {
+    numeric_arity: Option<usize>,
     ops: Vec<Op>,
     sites: Vec<Site>,
     constants: Vec<Option<(u64, u64)>>,
@@ -132,6 +134,15 @@ pub(super) struct Snapshot {
 }
 
 impl Source<'_> {
+    // Only copy the frame eligibility decision to the background worker.
+    // The worker never follows the live chunk or any site's IC address.
+    pub(super) fn numeric_arity(&self) -> Option<usize> {
+        match self {
+            Self::Live(c) => (c.jit_no_activation() && c.jit_var_force_resets().is_empty())
+                .then(|| c.jit_frame().0),
+            Self::Owned(s) => s.numeric_arity,
+        }
+    }
     pub(super) fn jit_ops(&self) -> &[Op] {
         match self {
             Self::Live(c) => c.jit_ops(),
@@ -247,6 +258,7 @@ pub(crate) fn poll_or_start(
         }
     }
     let source = Snapshot {
+        numeric_arity: live.numeric_arity(),
         ops: ops.to_vec(),
         sites: (0..ops.len()).map(|pc| live.site(pc)).collect(),
         constants,

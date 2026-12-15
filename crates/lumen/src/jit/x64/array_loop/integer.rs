@@ -50,6 +50,7 @@ pub(super) fn emit(
     shadow: usize,
     layout: &JitLayout,
     finished: usize,
+    dense_only: bool,
 ) {
     if peak > 3
         || g.scalars.len() > HOMES.len()
@@ -91,6 +92,17 @@ pub(super) fn emit(
     let miss = a.label();
     let resume = a.label();
     let repeat = a.label();
+    // The integer kernel assumes ordinary mirrored storage. Other
+    // streams enter the general kernel with an untouched register file.
+    let general = a.label();
+    if !dense_only {
+        for i in 0..g.streams.len() {
+            a.bytes(&[0x48, 0x83, 0xbc, 0x24]);
+            a.bytes(&super::view(shadow, i, 1));
+            a.bytes(&[0]);
+            a.jcc(0x84, general);
+        }
+    }
     // Preserve both ABIs' nonvolatile registers. No calls until restored.
     a.bytes(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56]);
     let views = shadow + 6 * 8;
@@ -221,4 +233,5 @@ pub(super) fn emit(
     }
     a.bind(miss);
     restore(a);
+    a.bind(general);
 }

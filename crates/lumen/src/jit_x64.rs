@@ -15,6 +15,9 @@ mod call_sites;
 #[path = "jit/x64/closure_read.rs"]
 mod closure_read;
 #[cfg(target_os = "linux")]
+#[path = "jit/x64/range_fill.rs"]
+mod range_fill;
+#[cfg(target_os = "linux")]
 #[path = "jit/x64/search.rs"]
 mod search;
 #[path = "jit/x64/direct.rs"]
@@ -1555,6 +1558,7 @@ fn prepare(
                     | Op::GetMethod(..)
                     | Op::SetPropThisDrop(..)
                     | Op::SetPropLocalDrop(..)
+                    | Op::SetProp(..)
                     | Op::SetPropDrop(..)
                     | Op::AppendProp(..)
                     | Op::GetProp(..)
@@ -1642,7 +1646,6 @@ fn emit_code(
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
-    #[cfg(target_os = "linux")]
     let mut loop_resume = pcs.clone();
     for (pc, op) in ops.iter().enumerate() {
         if let Op::Jump(head) = *op {
@@ -1691,13 +1694,21 @@ fn emit_code(
         }
         if let Some(jump) = back_edges[pc] {
             #[cfg(target_os = "linux")]
-            if search::emit(&mut a, chunk, pc) {
+            if search::emit(&mut a, chunk, pc) || range_fill::emit(&mut a, chunk, pc, jump) {
                 let resume = a.label();
                 a.bind(resume);
                 loop_resume[pc] = resume;
             }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+            if _emitted && matches!(
+                array_guards.last().map(Box::as_ref),
+                Some(array_loop::Guards::Affine(g)) if g.probe_once()
+            ) {
+                let resume = a.label();
+                a.bind(resume);
+                loop_resume[pc] = resume;
+            }
             if _emitted
                 && matches!(
                     array_guards.last().map(Box::as_ref),
@@ -2246,10 +2257,7 @@ fn emit_code(
                     pc,
                     prop_probes.map(|p| p[5]),
                 ) {
-                    #[cfg(target_os = "linux")]
                     a.jmp(loop_resume[*target as usize]);
-                    #[cfg(not(target_os = "linux"))]
-                    a.jmp(pcs[*target as usize]);
                 }
             }
             Op::JumpIfFalse(target) => {
@@ -2551,10 +2559,12 @@ fn emit_code(
             Op::SetPropThisDrop(..)
             | Op::SetPropLocalDrop(..)
             | Op::SetPropDrop(..)
+            | Op::SetProp(..)
             | Op::AppendProp(..) => {
+                let keep = matches!(op, Op::SetProp(..));
                 let recv = match op {
                     Op::SetPropLocalDrop(slot, ..) => PropRecv::Slot(*slot),
-                    Op::SetPropDrop(..) => PropRecv::StackStore,
+                    Op::SetPropDrop(..) | Op::SetProp(..) => PropRecv::StackStore,
                     Op::AppendProp(..) => PropRecv::StackAppend,
                     _ => PropRecv::This,
                 };
@@ -2565,6 +2575,12 @@ fn emit_code(
                 } else {
                     H_SET_PROP
                 };
+                if keep {
+                    // Only copy owner-free scalars after the shared stub
+                    // consumes the receiver and moves the RHS into the heap.
+                    a.cmp_byte_r13(-16, 4);
+                    a.jcc(0x87, slow);
+                }
                 if fast_paths::store(
                     &mut a,
                     layout,
@@ -2573,6 +2589,12 @@ fn emit_code(
                     prop_probes,
                     slow,
                 ) {
+                    if keep {
+                        // The successful store left the input bytes intact.
+                        a.load_pair_r13(16);
+                        a.store_pair_r13(0);
+                        a.add_sp(16);
+                    }
                     cold.push((slow, done, helper, pc as u32));
                 } else {
                     a.bind(slow);
@@ -2580,7 +2602,6 @@ fn emit_code(
                 }
                 a.bind(done);
             }
-            Op::SetProp(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
             _ => a.helper_spflag(H_EXEC, pc as u32, unwind),
         }
     }

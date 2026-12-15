@@ -44,6 +44,7 @@ struct Stream {
     array: u16,
     index: Index,
     write: bool,
+    read: bool,
 }
 
 // Machine code embeds pointers to these guards. Growing the vector
@@ -74,6 +75,13 @@ pub(in crate::jit) struct Affine {
 }
 
 impl Affine {
+    // Packed input validation scans the range once. After a miss,
+    // retrying every suffix could make a single late hole quadratic.
+    // Named bounds can still warm their binding on the first iteration.
+    pub(super) fn probe_once(&self) -> bool {
+        !matches!(self.bound, Bound::Name(_))
+    }
+
     // The same induction variable plus offset denotes the same range.
     // Share the address and request the strongest permission needed by
     // any use. This alone never reorders a load relative to a store.
@@ -84,12 +92,14 @@ impl Affine {
             .position(|s| s.array == array && s.index == index)
         {
             self.streams[i].write |= write;
+            self.streams[i].read |= !write;
             return i;
         }
         self.streams.push(Stream {
             array,
             index,
             write,
+            read: !write,
         });
         self.streams.len() - 1
     }
@@ -126,6 +136,48 @@ impl Plan {
         if *exit as usize != jump + 1 || body.len() > 96 {
             return None;
         }
+        // Recover invariant slot receivers from stack operations, e.g.
+        // lexical locals which still need TDZ checks in generic code.
+        // The entry guard checks the actual slot for an object. A store
+        // to that slot anywhere in the body disqualifies the rewrite.
+        let normalized;
+        let body = if body
+            .iter()
+            .any(|o| matches!(o, Op::SetElemDrop | Op::SetElem | Op::GetElem))
+        {
+            let Source::Live(chunk) = source else {
+                return None;
+            };
+            let mut stack: Vec<usize> = Vec::new();
+            let mut edits: Vec<_> = body.iter().copied().map(Some).collect();
+            for (pc, op) in body.iter().enumerate() {
+                let (pop, push) = chunk.jit_stack_effect(head + 4 + pc)?;
+                let base = stack.len().checked_sub(pop)?;
+                if matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop) {
+                    let root = *stack.get(base)?;
+                    let Op::LoadLocal(slot) = body[root] else {
+                        return None;
+                    };
+                    if body.iter().any(
+                        |o| matches!(o, Op::StoreLocal(s) | Op::UpdateLocal(s,_) if *s == slot),
+                    ) {
+                        return None;
+                    }
+                    edits[root] = None;
+                    edits[pc] = Some(match op {
+                        Op::GetElem => Op::GetElemLocal(slot),
+                        Op::SetElem => Op::SetElemLocal(slot),
+                        _ => Op::SetElemLocalDrop(slot),
+                    });
+                }
+                stack.truncate(base);
+                stack.extend(std::iter::repeat_n(pc, push));
+            }
+            normalized = edits.into_iter().flatten().collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            body
+        };
         if !body.iter().any(|op| {
             matches!(
                 op,
@@ -425,17 +477,24 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                     return None;
                 };
                 let obj = o.try_borrow().ok()?;
-                if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
-                    return None;
+                if obj.ic_plain.get() && matches!(obj.exotic, Exotic::Array) {
+                    let p = obj.props.length_property()?;
+                    if p.accessor() {
+                        return None;
+                    }
+                    let Value::Num(n) = p.value() else {
+                        return None;
+                    };
+                    n
+                } else {
+                    if obj.props.contains("length") {
+                        return None;
+                    }
+                    drop(obj);
+                    let interp = &mut *ctx.interp;
+                    let info = *interp.typed_arrays.get(&(Rc::as_ptr(o) as usize))?;
+                    interp.intrinsic_view_length(o, &info)? as f64
                 }
-                let p = obj.props.length_property()?;
-                if p.accessor() {
-                    return None;
-                }
-                let Value::Num(n) = p.value() else {
-                    return None;
-                };
-                n
             }
         };
         let count = if matches!(g.bound, Bound::Countdown) {
@@ -457,6 +516,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 return None;
             }
         }
+        let mut output = None;
         for (i, stream) in g.streams.iter().enumerate() {
             let Value::Obj(o) = &slots[stream.array as usize] else {
                 return None;
@@ -476,12 +536,61 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
             let start = natural(start + f64::from(stream.index.delta))?;
             let mut obj = o.try_borrow_mut().ok()?;
             if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
-                return None;
+                let (data, kind) = (*ctx.interp).typed_loop_range(o, start, count, stream.write)?;
+                views.add(i).write([
+                    data,
+                    std::ptr::null_mut(),
+                    std::ptr::without_provenance_mut(kind as usize + 1),
+                ]);
+            } else if let Some(view) =
+                obj.props
+                    .jit_numeric_range(start, start + count, stream.write)
+            {
+                views.add(i).write(view);
+            } else if !stream.write && g.probe_once() {
+                let data = obj.props.jit_packed_input(start, start + count)?;
+                views.add(i).write([
+                    data.cast_mut().cast(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ]);
+            } else {
+                // Delay publication until every other stream and scalar has
+                // been checked. An aliased read must see the original holes.
+                let interp = &*ctx.interp;
+                if output.is_some()
+                    || !stream.write
+                    || stream.read
+                    || start != 0
+                    || g.reverse
+                    || !obj.extensible
+                    || !matches!(&obj.proto,Some(p) if Rc::ptr_eq(p,&interp.array_proto))
+                    || !interp.array_prototypes_unshadowed()
+                {
+                    return None;
+                }
+                let aliases =
+                    |s: u16| matches!(&slots[s as usize],Value::Obj(v) if Rc::ptr_eq(v,o));
+                if matches!(g.bound,Bound::Length(s) if aliases(s))
+                    || g.streams
+                        .iter()
+                        .enumerate()
+                        .any(|(j, s)| j != i && aliases(s.array))
+                {
+                    return None;
+                }
+                output = Some((i, o));
             }
-            let view = obj
+        }
+        if let Some((i, o)) = output {
+            let data = o
+                .try_borrow_mut()
+                .ok()?
                 .props
-                .jit_numeric_range(start, start + count, stream.write)?;
-            views.add(i).write(view);
+                .jit_new_numeric_output(count)?;
+            views
+                .add(i)
+                .write([data.cast(), std::ptr::null_mut(), std::ptr::null_mut()]);
         }
         #[cfg(test)]
         TRIPS.set(TRIPS.get() + count);
@@ -535,6 +644,68 @@ fn store(a: &mut Asm, src: u8, s: u16) {
 
 fn view(shadow: usize, i: usize, word: usize) -> [u8; 4] {
     ((shadow + i * std::mem::size_of::<View>() + word * 8) as u32).to_le_bytes()
+}
+
+// Ordinary streams always have a non-null dense slot map. Typed
+// streams and packed properties use a null map instead.
+fn branch_dense(a: &mut Asm, shadow: usize, i: usize, dense: usize) {
+    a.bytes(&[0x48, 0x83, 0xbc, 0x24]);
+    a.bytes(&view(shadow, i, 1));
+    a.bytes(&[0]);
+    a.jcc(0x85, dense);
+}
+
+// Every integer view takes the low 8, 16 or 32 bits. The range
+// guard excludes clamped, immutable and shared stores.
+// Keep the source register intact for assignment expressions.
+fn write_typed(a: &mut Asm, src: u8, shadow: usize, i: usize, done: usize) {
+    use crate::value::TaKind;
+    let single = a.label();
+    let double = a.label();
+    for (kind, label) in [(TaKind::F32, single), (TaKind::F64, double)] {
+        a.bytes(&[0x83, 0xbc, 0x24]);
+        a.bytes(&view(shadow, i, 2));
+        a.bytes(&[kind as u8 + 1]);
+        a.jcc(0x84, label);
+    }
+    truncate(a, src, false);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    a.bytes(&[0x8b, 0x8c, 0x24]);
+    a.bytes(&view(shadow, i, 2));
+    let byte = a.label();
+    let word = a.label();
+    for (kind, label) in [
+        (TaKind::U8, byte),
+        (TaKind::I8, byte),
+        (TaKind::U16, word),
+        (TaKind::I16, word),
+    ] {
+        a.bytes(&[0x83, 0xf9, kind as u8 + 1]);
+        a.jcc(0x84, label);
+    }
+    a.bytes(&[0x42, 0x89, 0x04, 0x8a]); // [rdx+r9*4] = eax
+    a.jmp(done);
+    a.bind(word);
+    a.bytes(&[0x66, 0x42, 0x89, 0x04, 0x4a]);
+    a.jmp(done);
+    a.bind(byte);
+    a.bytes(&[0x42, 0x88, 0x04, 0x0a]);
+    a.jmp(done);
+    a.bind(single);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    // Save the unrounded assignment result while narrowing the store.
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc0 | src << 3]);
+    a.bytes(&[0xf2, 0x0f, 0x5a, 0xc0 | src << 3 | src]);
+    a.bytes(&[0xf3, 0x42, 0x0f, 0x11, 0x04 | src << 3, 0x8a]);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | src << 3]);
+    a.jmp(done);
+    a.bind(double);
+    a.bytes(&[0x48, 0x8b, 0x94, 0x24]);
+    a.bytes(&view(shadow, i, 0));
+    a.bytes(&[0xf2, 0x42, 0x0f, 0x11, 0x04 | src << 3, 0xca]);
+    a.jmp(done);
 }
 
 fn canonicalize(a: &mut Asm, src: u8) {
@@ -622,7 +793,8 @@ pub(super) fn emit(
     };
     let miss = a.label();
     let repeat = a.label();
-    if !countdown::emit(a, guard, layout, size, shadow, miss) {
+    let dense_only = countdown::emit(a, guard, layout, size, shadow, miss);
+    if !dense_only {
         setup(a, &pin, size, miss);
     }
     if guard.reverse {
@@ -633,7 +805,7 @@ pub(super) fn emit(
 
     let finished = a.label();
     if !guard.reverse {
-        integer::emit(a, guard, &code, peak, shadow, layout, finished);
+        integer::emit(a, guard, &code, peak, shadow, layout, finished, dense_only);
     }
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
     let regs = if cfg!(windows) { 6 } else { 8 };
@@ -684,11 +856,57 @@ pub(super) fn emit(
             Inst::Read(dst, i) => {
                 a.bytes(&[0x48, 0x8b, 0x84, 0x24]);
                 a.bytes(&view(shadow, i, 0));
+                let done = a.label();
+                if !dense_only {
+                    let dense = a.label();
+                    branch_dense(a, shadow, i, dense);
+                    a.bytes(&[0x48, 0x89, 0xc2, 0x4c, 0x89, 0xc8]); // rdx = data, rax = iteration
+                    a.bytes(&[0x8b, 0x8c, 0x24]);
+                    a.bytes(&view(shadow, i, 2));
+                    if !guard.streams[i].write && guard.probe_once() {
+                        let typed = a.label();
+                        a.bytes(&[0x85, 0xc9]); // zero marker selects packed properties
+                        a.jcc(0x85, typed);
+                        a.bytes(&[0x48, 0x69, 0xc0]);
+                        a.bytes(&(layout.property_size as u32).to_le_bytes());
+                        a.bytes(&[0xf2, 0x0f, 0x10, 0x84 | dst << 3, 0x02]);
+                        a.bytes(&(layout.property_value as i32).to_le_bytes());
+                        a.jmp(done);
+                        a.bind(typed);
+                    }
+                    a.bytes(&[0xff, 0xc9]); // ecx = kind
+                    super::typed::load_kind(a, dst, None);
+                    a.jmp(done);
+                    a.bind(dense);
+                }
                 a.bytes(&[0xf2, 0x42, 0x0f, 0x10, 0x04 | dst << 3, 0xc8]); // mirror[r9]
+                a.bind(done);
             }
             Inst::Write(src, i) => {
                 canonicalize(a, src);
+                let done = a.label();
+                if !dense_only {
+                    let dense = a.label();
+                    let packed = a.label();
+                    branch_dense(a, shadow, i, dense);
+                    if !guard.streams[i].read {
+                        a.bytes(&[0x83, 0xbc, 0x24]);
+                        a.bytes(&view(shadow, i, 2));
+                        a.bytes(&[0]);
+                        a.jcc(0x84, packed);
+                    }
+                    write_typed(a, src, shadow, i, done);
+                    a.bind(packed);
+                    a.bytes(&[0x49, 0x69, 0xc1]); // rax = r9 * sizeof(Property)
+                    a.bytes(&(layout.property_size as u32).to_le_bytes());
+                    a.bytes(&[0x48, 0x03, 0x84, 0x24]);
+                    a.bytes(&view(shadow, i, 0));
+                    a.mem(&[0x48, 0x89], 0x90, layout.property_value as i32);
+                    a.jmp(done);
+                    a.bind(dense);
+                }
                 write(a, layout, shadow, i);
+                a.bind(done);
             }
         }
     }
@@ -837,4 +1055,70 @@ fn affine_reverse_and_dynamic_offsets() {
             false,
         )
         .unwrap();
+}
+
+#[test]
+fn typed_input_and_fresh_destination_enter_native_loop() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function transform(a) {
+            let b=[];
+            for(let i=0;i<a.length;++i) b[i]=(a[i]^37)+3;
+            return b;
+        }
+        let input=new Uint16Array(800);
+        input[799]=66;
+        let out=transform(input);
+        out.length + "," + out[0] + "," + out[799]
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(s) if s == "800,40,106"));
+    assert!(TRIPS.get() >= 800);
+}
+
+#[test]
+fn packed_inputs_and_narrowing_stores_run_in_source_order() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function fill(a,b,n) {
+            for(let j=0;j<n;j++) a[j]=b[j]=16777217;
+        }
+        function convert(src) {
+            let out=[];
+            for(let j=0;j<src.length;j++)out[j]=src[j]-16777216;
+            return out;
+        }
+        function sum(a) {
+            let s=0;
+            for(let j=0;j<a.length;j++)s+=a[j];
+            return s;
+        }
+        let x=new Float64Array(1024),y=new Float32Array(1024);
+        fill(x,y,1024);
+        let data=convert(x);
+        if(y[333]!==16777216 || sum(data)!==1024) throw 1;
+        let reads=0;
+        Object.defineProperty(data,1022,{get(){reads++; data[1023]=91;return 4;}});
+        if(sum(data)!==1117 || reads!==1) throw 2;
+        "passed"
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result,Completion::Value(s) if s=="passed"));
+    assert!(TRIPS.get() >= 3072, "{} native iterations", TRIPS.get());
 }

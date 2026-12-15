@@ -169,11 +169,7 @@ pub(super) fn compound(
         match ops[i] {
             Op::LoadLocal(_) => depth += 1,
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
-            Op::GetPropThis(..) | Op::GetPropLocal(..)
-                if source.site(i).preferred.is_some_and(|s| s.depth == 0) =>
-            {
-                depth += 1
-            }
+            Op::GetPropThis(..) | Op::GetPropLocal(..) if source.site(i).cache != 0 => depth += 1,
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -184,11 +180,20 @@ pub(super) fn compound(
             | Op::Shl
             | Op::Shr
             | Op::UShr
-                if depth >= 3 =>
+                if depth >= 2 =>
             {
                 depth -= 1
             }
-            Op::AppendProp(k, _) if k == *key && depth == 2 && source.site(i).cache != 0 => {
+            Op::AppendProp(k, _) | Op::SetPropDrop(k, _)
+                if k == *key
+                    && source.site(i).cache != 0
+                    && depth
+                        == if matches!(ops[i], Op::AppendProp(..)) {
+                            2
+                        } else {
+                            1
+                        } =>
+            {
                 let miss = a.label();
                 super::emit_prop_receiver(a, receiver, miss);
                 a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = receiver
@@ -265,17 +270,28 @@ fn expression(
                 } else {
                     PropRecv::This
                 };
-                if !super::emit_prop_word(
-                    a,
-                    layout,
-                    source.site(i).preferred.unwrap(),
-                    Some(recv),
-                    miss,
-                ) {
-                    a.jmp(miss);
-                    return true;
+                let site = source.site(i);
+                if let Some(st) = site.preferred {
+                    if !super::emit_prop_word(a, layout, st, Some(recv), miss) {
+                        a.jmp(miss);
+                        return true;
+                    }
+                    packed(a, dst, miss);
+                } else {
+                    // A cold RHS can warm its own data cache independently
+                    // of the destination. The probe preserves r8.
+                    super::emit_prop_receiver(a, recv, miss);
+                    a.bytes(&[0x4d, 0x89, 0xd3]);
+                    super::numeric_call::field(
+                        a,
+                        layout,
+                        super::prop_probe_offsets(layout).unwrap(),
+                        site.cache,
+                        None,
+                        dst,
+                        miss,
+                    );
                 }
-                packed(a, dst, miss);
                 depth = dst;
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
@@ -339,7 +355,12 @@ fn expression(
         }
     }
     if append {
-        a.bytes(&[0xf2, 0x0f, 0x58, 0xca, 0x66, 0x0f, 0x2e, 0xc9]); // lhs + rhs
+        // AppendProp includes addition. With an explicit store the
+        // preceding numeric expression already holds the final result.
+        if matches!(ops[end], Op::AppendProp(..)) {
+            a.bytes(&[0xf2, 0x0f, 0x58, 0xca]);
+        }
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
         a.jcc(0x8a, miss); // canonicalize NaN on the generic path
         a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x08]); // movsd [r8],xmm1
         a.jmp(pcs[end + 1]);

@@ -108,6 +108,12 @@ pub(super) fn expression(a: &mut Asm, layout: &JitLayout, dst: u8, miss: usize) 
 
 fn load(a: &mut Asm, layout: &JitLayout, dst: u8, miss: usize) {
     probe(a, layout, miss);
+    load_kind(a, dst, Some(miss));
+}
+
+// rdx holds the base, ecx the view kind and rax the in-bounds index.
+// The affine loop guard proves membership in the supported set up front.
+pub(super) fn load_kind(a: &mut Asm, dst: u8, miss: Option<usize>) {
     let signed = a.label();
     let result = a.label();
     for (k, load) in [
@@ -128,8 +134,10 @@ fn load(a: &mut Asm, layout: &JitLayout, dst: u8, miss: usize) {
     let double = a.label();
     kind(a, TaKind::F32, single);
     kind(a, TaKind::F64, double);
-    a.bytes(&[0x83, 0xf9, TaKind::U32 as u8]);
-    a.jcc(0x85, miss);
+    if let Some(miss) = miss {
+        a.bytes(&[0x83, 0xf9, TaKind::U32 as u8]);
+        a.jcc(0x85, miss);
+    }
     a.bytes(&[0x8b, 0x04, 0x82, 0xf2, 0x48, 0x0f, 0x2a, 0xc0 | dst << 3]);
     a.jmp(result);
     a.bind(signed);

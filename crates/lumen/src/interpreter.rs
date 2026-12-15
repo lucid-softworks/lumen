@@ -5567,6 +5567,8 @@ impl Interp {
                     let l = interp_layout(self);
                     self.interp_layout.set(l);
                 }
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                chunk.seed_entry_fields(&this_val, args);
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
                     &layout,

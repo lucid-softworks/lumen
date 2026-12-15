@@ -5951,6 +5951,61 @@ impl Chunk {
         self.caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<IcState>>()
     }
+    /// A loop can reach machine code on the very first invocation, before
+    /// any bytecode has populated its field caches. Seed empty own-data
+    /// sites from entry values without performing a JS property read. The
+    /// receiver is only a hint, even for a parameter reassigned in the body.
+    /// Generated probes still check the actual shape, slot and descriptor.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn seed_entry_fields(&self, this: &Value, args: &[Value]) {
+        if self.caches.is_empty() || self.pending_jit.borrow().is_some() {
+            return;
+        }
+        let args = &args[..args.len().min(self.n_params)];
+        for &op in &self.ops {
+            let (base, name, cache) = match op {
+                Op::GetPropThis(n, c) | Op::SetPropThisDrop(n, c) => (this, n, c),
+                Op::GetPropLocal(s, n, c) | Op::SetPropLocalDrop(s, n, c) => {
+                    let Some(base) = args.get(s as usize) else {
+                        continue;
+                    };
+                    (base, n, c)
+                }
+                _ => continue,
+            };
+            let Value::Obj(obj) = base else { continue };
+            let site = &self.caches[cache as usize];
+            if site.get().depth != IC_EMPTY {
+                continue;
+            }
+            let key = &self.names[name as usize];
+            if key.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let Ok(b) = obj.try_borrow() else { continue };
+            if !b.ic_plain.get() || !matches!(b.exotic, crate::value::Exotic::None) {
+                continue;
+            }
+            let Some(slot) = b.props.slot_of(key) else {
+                continue;
+            };
+            let Some((_, prop)) = b.props.entry_at(slot) else {
+                continue;
+            };
+            if prop.accessor() {
+                continue;
+            }
+            let shape = b.props.shape();
+            site.set(IcState {
+                recv_shape: shape,
+                holder_shape: shape,
+                slot: slot as u32,
+                depth: 0,
+                ..IcState::EMPTY
+            });
+        }
+    }
+
     /// The hottest property-cache way observed during bytecode warmup. A compact JIT site may
     /// bake this state behind full shape/prototype guards and route misses to the checked helper.
     pub(crate) fn jit_cache_preferred(&self, idx: u32) -> Option<IcState> {
