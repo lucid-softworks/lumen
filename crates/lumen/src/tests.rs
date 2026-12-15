@@ -167,6 +167,49 @@ fn instanceof_default_intrinsic_and_override() {
 }
 
 #[test]
+fn jit_borrowed_binding_fields_retry_before_observable_reads() {
+    let script = r#"
+        var owner = {inner: {value: 4}}, calls = 0, out = [];
+        function read() { return owner.inner.value; }
+        function capture(box) {
+            var root = box;
+            return [function() { return root.inner.value; },
+                    function(next) { root = next; }];
+        }
+        var pair = capture(owner);
+        for (var i = 0; i < 2000; i++) { read(); pair[0](); }
+        var original = owner, token = {};
+        owner = {inner: {value: token}};
+        out.push(read() === token, pair[0]());
+        Object.defineProperty(original.inner, "value", {
+            get: function() { calls++; pair[1](owner); return 9; }
+        });
+        out.push(pair[0](), pair[0]() === token);
+        owner.inner = new Proxy({}, {get: function(t, k) {
+            calls++; throw token;
+        }});
+        try { read(); } catch (e) { out.push(e === token); }
+        owner = {inner: {value: 15n}};
+        out.push(String(read()));
+        owner = null;
+        try { read(); } catch (e) { out.push(e.name); }
+        out.push(calls);
+        out.join(":")
+    "#;
+    let expected = "true:4:9:true:true:15:TypeError:2";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+    // Exercise the first-tier feedback path as well as forced-immediate JIT.
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(1);
+    match engine.eval(script, false).unwrap() {
+        Completion::Value(value) => assert_eq!(value, expected),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
 fn shared_field_creation_rechecks_displaced_prototypes() {
     let script = r#"
         function fill(o, v) {
@@ -17530,12 +17573,13 @@ fn interp_layout_probes() {
 
 #[test]
 fn gc_sparse_registry_reindexes_surviving_objects() {
-    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    use crate::value::{gc_registry_stats, gc_snapshot, Object};
+    let mut engine = Engine::new();
     let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
     let survivor = objects.last().unwrap().clone();
     drop(objects);
     let before = gc_registry_stats();
-    gc_restore_registry_slots();
+    engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
     assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));

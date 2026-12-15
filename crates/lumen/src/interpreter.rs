@@ -4591,7 +4591,7 @@ impl Interp {
     pub(crate) fn gc_collect(&mut self) {
         let _inline_roots = self.inline_gc_roots();
         let mut scratch = std::mem::take(&mut self.gc_scratch);
-        crate::value::gc_snapshot_into(&mut scratch.live);
+        crate::value::gc_snapshot_into::<true>(&mut scratch.live);
         // Scopes are graph nodes too: a closure's captured environment references objects (its
         // bindings) and vice versa (`Callable::User`), so cycles routinely pass through them.
         scope_snapshot_into(&mut scratch.scopes);
@@ -4610,12 +4610,7 @@ impl Interp {
         let s_internal = &mut scratch.s_internal;
         let s_mark = &mut scratch.s_mark;
 
-        // Reset scratch, then count references between heap nodes (objects and scopes).
-        for o in live {
-            let b = o.borrow();
-            b.gc_mark.set(false);
-            b.gc_internal.set(0);
-        }
+        // The snapshot reset internal counts. Count edges between heap nodes.
         for o in live {
             crate::value::gc_edges::visit(o, |p| {
                 let pb = p.borrow();
@@ -4674,11 +4669,23 @@ impl Interp {
         let sstack = &mut scratch.sstack;
         stack.clear();
         sstack.clear();
-        for o in live {
-            let internal = o.borrow().gc_internal.get() as usize;
-            if Rc::strong_count(o) > internal + 1 {
-                o.borrow().gc_mark.set(true);
+        let dump = std::env::var_os("LUMEN_GC_DUMP").is_some();
+        let mut shown = 0;
+        for (slot, o) in live.iter().enumerate() {
+            let b = o.borrow();
+            // Each slot was checked to fit u32 at allocation. Compaction
+            // only decreases it. No object can drop during the snapshot.
+            let internal = b.gc_internal.replace(slot as u32) as usize;
+            let strong = Rc::strong_count(o);
+            let root = strong > internal + 1;
+            b.gc_mark.set(root);
+            if root {
                 stack.push(o.clone());
+                if dump && shown < 60 {
+                    let keys = b.props.diagnostic_keys();
+                    eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
+                    shown += 1;
+                }
             }
         }
         for (k, e) in scopes.iter().enumerate() {
@@ -4689,22 +4696,7 @@ impl Interp {
         }
         // Debug: `LUMEN_GC_DUMP=1` prints each external-rooted object's shape (its first prop
         // names) with strong/internal counts — the fastest way to see WHAT pins a leaked graph.
-        if std::env::var_os("LUMEN_GC_DUMP").is_some() {
-            let mut shown = 0;
-            for o in live {
-                let b = o.borrow();
-                if !b.gc_mark.get() {
-                    continue;
-                }
-                let internal = b.gc_internal.get() as usize;
-                let strong = Rc::strong_count(o);
-                let keys = b.props.diagnostic_keys();
-                eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
-                shown += 1;
-                if shown >= 60 {
-                    break;
-                }
-            }
+        if dump {
             let mut sshown = 0;
             for (k, e) in scopes.iter().enumerate() {
                 let internal = s_internal[k] as usize;
@@ -4776,10 +4768,6 @@ impl Interp {
                 }
             }
         }
-
-        // `gc_internal` doubles as the O(1) raw-registry slot outside collection. Restore it
-        // before the sweep clears any property/side-table edge that could drop an object.
-        crate::value::gc_restore_registry_slots();
 
         // Sweep: clear unmarked (garbage) objects to break their cycles; once `live` drops, their
         // refcounts hit zero and they are freed. Also evict them from pointer-keyed side tables so a
@@ -5516,6 +5504,32 @@ impl Interp {
         }
     }
 
+    /// Let the bytecode VM populate the live property caches before the
+    /// first x64 compile. Mark the sample before execution so recursion
+    /// cannot keep postponing compilation. Loops must tier on first entry,
+    /// and inline recompilations already have the caller's feedback.
+    fn sample_fields(&self, func: &Function, chunk: &crate::bytecode::Chunk) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            use crate::bytecode::Op;
+            self.tier_threshold != 0
+                && !chunk.field_sampled.replace(true)
+                && func.code2.get().is_none()
+                && func.scan_flags() & crate::ast::SCAN_HAS_LOOP == 0
+                && chunk.jit_ops().iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::GetPropLocal(..) | Op::GetPropThis(..) | Op::GetProp(..)
+                    )
+                })
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            let _ = (func, chunk);
+            false
+        }
+    }
+
     /// Run an already-compiled chunk (JIT or bytecode VM), saving/restoring the per-body engine
     /// flags (`strict`, `tco_ok`, field-init / async-gen-body markers). Shared by the lean
     /// [`call_user_inner`] path and the [`call_compiled_fast`] shortcut so they can't diverge.
@@ -5547,7 +5561,7 @@ impl Interp {
         // JIT body; otherwise the bytecode VM.
         let mut jit_code = None;
         if matches!(self.tier, crate::bytecode::Tier::Jit) {
-            if chunk.jit.get().is_none() {
+            if chunk.jit.get().is_none() && !self.sample_fields(func, chunk) {
                 let layout = *self
                     .jit_layout
                     .get_or_init(|| crate::value::jit_layout(&self.object_proto));
