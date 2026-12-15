@@ -269,7 +269,11 @@ pub(super) fn emit(
         while pos <= last {
             match ops[pos] {
                 Op::LoadName(name, _) | Op::LoadNameForCall(name, _) => {
-                    names.push((name, source.site(pos)))
+                    let mut site = source.site(pos);
+                    // A cold reference to the same binding may have no feedback.
+                    // A successful guard dominates this use even across branches.
+                    site.view = known.kind(name).or(site.view);
+                    names.push((name, site))
                 }
                 Op::CallWithThis(1, _) => {
                     let (name, site) = names.pop().unwrap();

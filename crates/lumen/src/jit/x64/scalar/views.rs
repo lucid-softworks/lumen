@@ -15,6 +15,12 @@ pub(super) enum Key {
 #[derive(Clone, Default)]
 pub(super) struct Views(Vec<(u32, TaKind)>, usize);
 impl Views {
+    pub(super) fn kind(&self, name: u32) -> Option<TaKind> {
+        self.0
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, kind)| *kind)
+    }
     pub(super) fn limit(&mut self, limit: usize) {
         self.1 = 8 - limit;
     }

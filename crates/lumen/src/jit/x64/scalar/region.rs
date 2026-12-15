@@ -154,11 +154,19 @@ pub(in super::super) fn emit(
     }
 
     region.views.limit(8 - region.promoted.len());
+    let entry = region.numbers.clone();
+    let facts = numeric_facts(&ops[head..=jump], head);
     let mut pc = head;
     let mut live = true;
     while pc <= jump {
         if let Some(label) = region.labels[pc - head] {
             a.bind(label);
+            region.numbers.clone_from(&entry);
+            let mut mask = facts[pc - head];
+            while mask != 0 {
+                region.numbers.push(mask.trailing_zeros() as u16);
+                mask &= mask - 1;
+            }
             live = true;
         }
         if !live {
@@ -224,6 +232,42 @@ pub(in super::super) fn emit(
         a.bytes(&[0x41, 0xff, 0xe3]); // jmp r11
     }
     true
+}
+
+// A successful load guards the type and every accepted store writes a
+// Number. An unsupported opcode leaves the continuation. Intersect these
+// proofs at forward joins. Reset at backedge targets to avoid assuming any
+// facts from a previous iteration. Slots outside the bitmap keep their guards.
+fn numeric_facts(ops: &[Op], head: usize) -> Vec<u64> {
+    let mut incoming = vec![u64::MAX; ops.len()];
+    incoming[0] = 0;
+    for (i, op) in ops.iter().enumerate() {
+        if let Op::Jump(t) | Op::JumpIfFalse(t) = *op {
+            let to = (t as usize).wrapping_sub(head);
+            if to <= i {
+                incoming[to] = 0;
+            }
+        }
+    }
+    let mut live = 0;
+    for (i, &op) in ops.iter().enumerate() {
+        live &= incoming[i];
+        incoming[i] = live;
+        match op {
+            Op::LoadLocal(s) | Op::StoreLocal(s) if s < 64 => live |= 1 << s,
+            Op::Jump(t) | Op::JumpIfFalse(t) => {
+                let to = (t as usize).wrapping_sub(head);
+                if to > i && to < ops.len() {
+                    incoming[to] &= live;
+                }
+                if matches!(op, Op::Jump(_)) {
+                    live = u64::MAX;
+                }
+            }
+            _ => {}
+        }
+    }
+    incoming
 }
 
 #[cfg(test)]
@@ -323,5 +367,37 @@ mod tests {
         let expected = run(Tier::Interp);
         assert!(expected.ends_with("|kkkkk"));
         assert_eq!(run(Tier::Jit), expected);
+    }
+
+    #[test]
+    fn join_requires_a_number_on_every_incoming_edge() {
+        use super::{numeric_facts, Op::*};
+        let facts = numeric_facts(
+            &[
+                LoadLocal(3),
+                JumpIfFalse(15),
+                StoreLocal(4),
+                StoreLocal(5),
+                Jump(16),
+                StoreLocal(5),
+                LoadLocal(4),
+                Jump(10),
+            ],
+            10,
+        );
+        assert_eq!(facts[6], (1 << 3) | (1 << 5));
+        assert_eq!(facts[0], 0);
+        let nested = numeric_facts(
+            &[
+                LoadLocal(1),
+                LoadLocal(2),
+                LoadLocal(3),
+                JumpIfFalse(11),
+                Jump(10),
+            ],
+            10,
+        );
+        assert_eq!(nested[1], 0);
+        assert_eq!(nested[3], (1 << 2) | (1 << 3));
     }
 }
