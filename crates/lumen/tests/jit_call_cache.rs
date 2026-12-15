@@ -2,7 +2,15 @@ use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]
 fn cached_calls_preserve_dispatch_receivers_and_operand_ownership() {
-    let source = include_str!("fixtures/jit-call-cache.js");
+    check(include_str!("fixtures/jit-call-cache.js"));
+}
+
+#[test]
+fn packed_shift_and_dispatch_with_live_proxies() {
+    check(include_str!("fixtures/packed-shift-dispatch.js"));
+}
+
+fn check(source: &str) {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         for threshold in [0, 8] {
             let mut engine = Engine::new();

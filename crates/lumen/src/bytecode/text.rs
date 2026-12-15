@@ -337,26 +337,30 @@ impl Frame {
         let cursor = &mut self.cursors[r as usize];
         let pat = &p.patterns[cursor.pattern as usize];
         let start = cursor.last;
-        let mut caps = [UNSET; 16];
-        let found = pat
-            .code
-            .find(&pat.re, &self.text[s.range()], start as usize, &mut caps)?;
-        if pat.re.global || pat.re.sticky {
-            cursor.last = if found { caps[1] } else { 0 };
-        }
-        if !found {
-            return Some(V::NULL);
-        }
-        self.last = Some((cursor.pattern, s, caps[0], caps[1], start));
-        if self.hits.len() >= 65536 {
+        // Match directly into the result. Copying the entire capture array
+        // after individual slot writes stalls on overlapping wide loads.
+        let index = self.hits.len();
+        if index >= 65536 {
             return None;
         }
         self.hits.push(Hit {
             input: s,
-            caps,
+            caps: [UNSET; 16],
             groups: pat.re.ngroups as u32,
         });
-        Some(V::new(tag::HIT, self.hits.len() as u32 - 1))
+        let caps = &mut self.hits[index].caps;
+        let found = pat
+            .code
+            .find(&pat.re, &self.text[s.range()], start as usize, caps)?;
+        if pat.re.global || pat.re.sticky {
+            cursor.last = if found { caps[1] } else { 0 };
+        }
+        if !found {
+            self.hits.pop();
+            return Some(V::NULL);
+        }
+        self.last = Some((cursor.pattern, s, caps[0], caps[1], start));
+        Some(V::new(tag::HIT, index as u32))
     }
 
     fn split(&mut self, p: &Plan, r: u32, s: Span) -> Option<V> {
@@ -441,9 +445,18 @@ impl Frame {
         match s.len() {
             0 => {}
             1 => text.push(text[s.start() as usize]),
+            2 => Self::copy_short::<2>(text, s),
+            3 => Self::copy_short::<3>(text, s),
+            4 => Self::copy_short::<4>(text, s),
             _ => text.extend_from_within(s.range()),
         }
     }
+    #[inline(always)]
+    fn copy_short<const N: usize>(text: &mut Vec<u16>, s: Span) {
+        let units: [u16; N] = text[s.range()].try_into().unwrap();
+        text.extend_from_slice(&units);
+    }
+
     #[inline(always)]
     fn append(text: &mut Vec<u16>, v: V) -> Option<()> {
         match v.tag() {
@@ -475,7 +488,7 @@ impl Frame {
             if s.end() == start {
                 start = s.start();
             } else {
-                self.text.extend_from_within(s.range());
+                Self::copy(&mut self.text, s);
             }
         } else if b.tag() == tag::STR {
             Self::append(&mut self.text, a)?;
@@ -607,6 +620,7 @@ impl Chunk {
 }
 
 impl Frame {
+    #[inline(never)]
     fn run(
         &mut self,
         i: &mut Interp,

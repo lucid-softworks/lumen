@@ -8895,16 +8895,21 @@ unsafe fn jit_call_inner(
     };
     let mut r = i.call_jit_cached(chunk, c, &*sp.sub(argc + 1), this_slot, args_ptr, argc);
     if r.is_none() {
-        // Plain-native fast call: a bare `fn` callee in a proxy-free single-realm engine skips the
+        // Plain-native fast call: a bare `fn` callee in a single-realm engine skips the
         // call/call_inner/call_dispatch layering. The callee is ALSO recorded as a native IC
         // entry (identity-pinned like a user callee), so subsequent calls take the machine-code
         // probe + `call_native_committed` — no receiver borrow, no `Callable` dispatch.
-        if i.proxies.is_empty() && !i.multi_realm() {
+        if !i.multi_realm() {
             let callee = &*sp.sub(argc + 1);
             if let Value::Obj(o) = callee {
-                let nf = match &o.borrow().call {
-                    crate::value::Callable::Native(nf) => Some(*nf),
-                    _ => None,
+                // Callable proxies use a native placeholder. Creation and revocation
+                // both clear ic_plain, so their traps stay on the generic path.
+                let nf = {
+                    let b = o.borrow();
+                    match &b.call {
+                        crate::value::Callable::Native(nf) if b.ic_plain.get() => Some(*nf),
+                        _ => None,
+                    }
                 };
                 if let Some(nf) = nf {
                     {

@@ -83,7 +83,7 @@ impl CollectionData {
 
     /// Each occupied slot owns both values, even when a Set stores the
     /// same object twice. The index and tombstones own no references.
-    /// Live weak collections still retain their stored handles conservatively.
+    /// Count these ownership edges even for weak collections during root discovery.
     pub(crate) fn visit_objects(&self, mut visit: impl FnMut(&crate::value::Gc)) {
         for (key, value) in self.iter() {
             if let Value::Obj(object) = key {
@@ -92,6 +92,28 @@ impl CollectionData {
             if let Value::Obj(object) = value {
                 visit(object);
             }
+        }
+    }
+
+    pub(crate) fn is_weak(&self) -> bool {
+        matches!(self.kind, CollectionKind::WeakMap | CollectionKind::WeakSet)
+    }
+
+    /// The collector still holds its snapshot while removing these entries.
+    /// Symbols are outside the object graph and are retained conservatively.
+    pub(crate) fn sweep_weak_keys(&mut self) {
+        if !self.is_weak() {
+            return;
+        }
+        let dead: Vec<_> = self
+            .iter()
+            .filter_map(|(key, _)| match key {
+                Value::Obj(o) if !o.borrow().gc_mark.get() => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in dead {
+            self.remove_weak(&key);
         }
     }
 

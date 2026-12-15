@@ -2909,9 +2909,22 @@ fn array_species_result(
     original: &Value,
     len: usize,
 ) -> Result<(Value, bool), Value> {
+    match custom_array_species(i, original, len)? {
+        Some(result) => Ok((result, false)),
+        None => make_sparse_array(i, len).map(|v| (v, true)),
+    }
+}
+
+/// Run every observable species lookup and construction exactly once. None
+/// means ArrayCreate in the current realm, with no user-visible result yet.
+fn custom_array_species(
+    i: &mut Interp,
+    original: &Value,
+    len: usize,
+) -> Result<Option<Value>, Value> {
     // IsArray pierces proxies (a proxy over an array is an array).
     if !json_is_array(i, original)? {
-        return make_sparse_array(i, len).map(|v| (v, true));
+        return Ok(None);
     }
     let mut c = ab(i.get_member(original, "constructor"))?;
     // A constructor that is another realm's %Array% counts as the default (its @@species is
@@ -2926,7 +2939,7 @@ fn array_species_result(
                 )
             });
             if foreign_array {
-                return make_sparse_array(i, len).map(|v| (v, true));
+                return Ok(None);
             }
         }
     }
@@ -2939,18 +2952,18 @@ fn array_species_result(
         }
     }
     if matches!(c, Value::Undefined) {
-        return make_sparse_array(i, len).map(|v| (v, true));
+        return Ok(None);
     }
     let array_ctor = i.global.borrow().props.get("Array").map(|p| p.value());
     if let (Value::Obj(s), Some(Value::Obj(ac))) = (&c, &array_ctor) {
         if Rc::ptr_eq(s, ac) {
-            return make_sparse_array(i, len).map(|v| (v, true));
+            return Ok(None);
         }
     }
     if !is_constructor_value(&c) {
         return Err(i.make_error("TypeError", "Array @@species is not a constructor"));
     }
-    ab(i.construct(c, &[Value::Num(len as f64)])).map(|v| (v, false))
+    ab(i.construct(c, &[Value::Num(len as f64)])).map(Some)
 }
 
 // Validate the entire interval after all observable coercion and species
@@ -2968,15 +2981,7 @@ fn own_array_values(i: &Interp, o: &Gc, start: usize, count: usize) -> Option<Ve
     if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
         return None;
     }
-    let mut values = Vec::with_capacity(count.min(1024));
-    for k in start..start + count {
-        let p = b.props.get_index(k as u32)?;
-        if p.accessor() {
-            return None;
-        }
-        values.push(p.value());
-    }
-    Some(values)
+    b.props.dense_range(start, count)
 }
 
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
@@ -5136,6 +5141,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             set_throw(i, &ov, "length", Value::Num(0.0))?;
             return Ok(Value::Undefined);
         }
+        if matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize)
+        {
+            if let Some(first) = o.borrow_mut().props.shift_packed(len) {
+                return Ok(first);
+            }
+        }
         let first = ab(i.get_member(&ov, "0"))?;
         for k in 1..len {
             let from = k.to_string();
@@ -5188,19 +5199,17 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let (result, fresh) = array_species_result(i, &this, count)?;
-        if fresh {
-            if let Some(values) = own_array_values(i, &o, start as usize, count) {
-                let mut out = result.as_obj().unwrap().borrow_mut();
-                let numeric = values.iter().all(|v| matches!(v, Value::Num(_)));
-                out.props.reserve_dense_exact(count, numeric);
-                for v in values {
-                    out.props.push_dense(Property::plain(v));
+        let result = match custom_array_species(i, &this, count)? {
+            Some(result) => result,
+            None => {
+                // Argument coercion and species getters may have changed the
+                // source. Validate live slots only after those calls return.
+                if let Some(values) = own_array_values(i, &o, start as usize, count) {
+                    return Ok(i.make_array(values));
                 }
-                drop(out);
-                return Ok(result);
+                make_sparse_array(i, count)?
             }
-        }
+        };
         let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;

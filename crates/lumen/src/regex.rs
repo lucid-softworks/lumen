@@ -735,12 +735,12 @@ impl ReText {
                     }),
                 };
             }
-            let units = crate::jstr::units(s);
+            let elems = crate::jstr::wide_units(s);
             ReText {
                 first_match: Default::default(),
                 wide_src: None,
-                n_elems: units.len(),
-                elems: units.iter().map(|&u| u as u32).collect(),
+                n_elems: elems.len(),
+                elems,
                 unit_of: None,
                 unicode,
                 ascii_src: None,
