@@ -10,6 +10,10 @@ use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
 
+// The ordinary entry receives (argc << 1) | method. Setting the high bit
+// fails that arity check for all entries without a register-only convention.
+pub(super) const REGISTER: u32 = 1 << 31;
+
 pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
     let normal = a.label();
     a.bytes(&[0x41, 0xf6, 0x80]);
@@ -104,6 +108,16 @@ pub(super) fn emit(
     }
     let start = a.code.len();
     let miss = a.label();
+    // SysV reserves xmm6 for the numeric argument and xmm7 for a caller
+    // temporary. The checked body uses xmm0..5 only. Both conventions share
+    // the same comparisons, coercion exits and arithmetic.
+    let registers = (!cfg!(windows) && argc == 1 && !reads_this && objects == 0 && table.is_none())
+        .then(|| a.label());
+    if let Some(entry) = registers {
+        a.bytes(&[0x81, 0xf9]);
+        a.bytes(&REGISTER.to_le_bytes());
+        a.jcc(0x84, entry);
+    }
     let callee = -16 * (argc as i32 + 1);
     let receiver = callee - 16;
     a.bytes(&[0x89, 0xc8, 0xd1, 0xe8, 0x83, 0xf8, argc as u8]); // eax=ecx>>1
@@ -121,6 +135,10 @@ pub(super) fn emit(
     for i in 0..argc {
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
+    }
+    if let Some(entry) = registers {
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x75, 0xf8]); // xmm6 = first argument
+        a.bind(entry);
     }
     let table_label = table.as_ref().map(|_| {
         let label = a.label();
@@ -171,6 +189,10 @@ pub(super) fn emit(
                 a.mem(&[0xf2, 0x0f, 0x10], 0x82, (layout.binding_value + 8) as i32);
                 depth += 1;
             }
+            Op::LoadLocal(_) if registers.is_some() => {
+                a.bytes(&[0x0f, 0x28, 0xc6 | depth << 3]);
+                depth += 1;
+            }
             Op::LoadLocal(s) => {
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x85 | depth << 3]);
                 a.bytes(&(callee + 24 + 16 * i32::from(s)).to_le_bytes());
@@ -214,6 +236,13 @@ pub(super) fn emit(
         }
     }
     a.bind(finish);
+    if registers.is_some() {
+        let ordinary = a.label();
+        a.bytes(&[0x85, 0xc9]);
+        a.jcc(0x89, ordinary); // jns
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]); // xmm0 is live, caller commits the tick
+        a.bind(ordinary);
+    }
     poll(a, depth_off, tick, miss);
     a.bytes(&[0x49, 0x8b, 0x95]);
     a.bytes(&(callee + 8).to_le_bytes()); // rdx=callee RcBox

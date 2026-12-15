@@ -1754,7 +1754,7 @@ fn emit_code(
                 string_call_end = end;
             }
         }
-        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadLocal(_) | Op::Const(_)) {
+        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadNameForCall(..) | Op::LoadLocal(_) | Op::Const(_)) {
             if let Some(entries) = prop_probes {
                 if let Some(end) = scalar::emit(
                     &mut a,
@@ -1763,6 +1763,7 @@ fn emit_code(
                     pc,
                     layout,
                     &leaders,
+                    ilayout,
                     entries[6],
                     &mut scalar_read_stub,
                     &mut typed_store_stub,

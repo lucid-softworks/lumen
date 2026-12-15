@@ -2,6 +2,8 @@
 //! Each guard miss resumes at the first opcode with the original stack and
 //! locals. Interior bytecode labels retain their normal, unfused entries.
 use super::{Asm, Op, Source};
+#[path = "scalar/calls.rs"]
+mod calls;
 #[path = "scalar/views.rs"]
 mod views;
 
@@ -15,20 +17,34 @@ fn bitwise(op: Op) -> bool {
 // Keep object operands as deferred probes. Only plain, initialized
 // bindings and unshared numeric views can hit, so there is no observable
 // effect until the final store. Never move a probe over a JS call.
-fn end(source: &Source<'_>, start: usize) -> Option<usize> {
+fn end(source: &Source<'_>, start: usize, allow_calls: bool) -> Option<usize> {
     let mut depth = 0;
     let mut floor = 0;
     let mut names = Vec::new();
     let mut operators = 0;
     let mut read = None;
+    let mut calls = 0;
     let ops = source.jit_ops();
     for pc in start..ops.len().min(start + 32) {
         match ops[pc] {
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
             Op::LoadLocal(_) => depth += 1,
             Op::LoadName(..) if source.site(pc).cache != 0 => {
-                names.push(floor);
+                names.push((floor, false));
                 floor = depth;
+            }
+            Op::LoadNameForCall(..) if allow_calls && depth < 2 && source.site(pc).cache != 0 => {
+                names.push((floor, true));
+                floor = depth;
+            }
+            Op::CallWithThis(1, _)
+                if depth == floor + 1
+                    && names.last().is_some_and(|n| n.1)
+                    && source.site(pc).cache != 0 =>
+            {
+                floor = names.pop().unwrap().0;
+                calls += 1;
+                operators += 1;
             }
             Op::Neg if depth > floor => operators += 1,
             Op::Lt
@@ -39,11 +55,13 @@ fn end(source: &Source<'_>, start: usize) -> Option<usize> {
             | Op::StrictEq
             | Op::NotEq
             | Op::StrictNotEq
-                if depth == 2
-                    && names.is_empty()
-                    && matches!(ops.get(pc + 1), Some(Op::JumpIfFalse(_))) =>
+                if depth == 2 && names.is_empty() =>
             {
-                return Some(pc + 1)
+                let branch = pc + 1 + usize::from(matches!(ops.get(pc + 1), Some(Op::Not)));
+                if matches!(ops.get(branch), Some(Op::JumpIfFalse(_))) {
+                    return Some(branch);
+                }
+                break;
             }
             Op::Add
             | Op::Sub
@@ -60,14 +78,16 @@ fn end(source: &Source<'_>, start: usize) -> Option<usize> {
                 depth -= 1;
                 operators += 1;
             }
-            Op::GetElem if !names.is_empty() && depth == floor + 1 => {
-                floor = names.pop().unwrap();
+            Op::GetElem if names.last().is_some_and(|n| !n.1) && depth == floor + 1 => {
+                floor = names.pop().unwrap().0;
                 operators += 1;
-                if names.is_empty() && depth == 1 {
+                if names.is_empty() && depth == 1 && calls == 0 {
                     read = Some(pc);
                 }
             }
-            Op::SetElem | Op::SetElemDrop if names.len() == 1 && floor == 0 && depth == 2 => {
+            Op::SetElem | Op::SetElemDrop
+                if names.len() == 1 && !names[0].1 && floor == 0 && depth == 2 && calls == 0 =>
+            {
                 return Some(pc)
             }
             Op::StoreLocal(_) if names.is_empty() && depth == 1 && operators != 0 => {
@@ -133,6 +153,7 @@ pub(super) fn emit(
     pc: usize,
     layout: &crate::value::JitLayout,
     leaders: &[bool],
+    ilayout: &crate::interpreter::InterpLayout,
     borrow: usize,
     element_stub: &mut Option<(usize, usize)>,
     stores: &mut Option<(usize, usize, usize, usize)>,
@@ -147,7 +168,14 @@ pub(super) fn emit(
     // unshared bytes. A separate entry at every original pc prevents other
     // branches from consuming these proofs. No proof survives a helper.
     while start < pc + 192 && (start == pc || !leaders.get(start).copied().unwrap_or(true)) {
-        let Some(last) = end(source, start) else {
+        let Some(last) = end(
+            source,
+            start,
+            !cfg!(windows)
+                && ilayout.valid
+                && ilayout.depth <= i32::MAX as usize
+                && ilayout.gc_tick <= i32::MAX as usize,
+        ) else {
             break;
         };
         if last + 1 >= pcs.len() {
@@ -156,10 +184,28 @@ pub(super) fn emit(
         let miss = if start == pc { fallback } else { pcs[start] };
         let mut names = Vec::new();
         let mut depth = 0u8;
+        let mut count = 0;
         let mut pos = start;
         while pos <= last {
             match ops[pos] {
-                Op::LoadName(name, _) => names.push((name, source.site(pos))),
+                Op::LoadName(name, _) | Op::LoadNameForCall(name, _) => {
+                    names.push((name, source.site(pos)))
+                }
+                Op::CallWithThis(1, _) => {
+                    let (_, site) = names.pop().unwrap();
+                    owner(a, site.cache, borrow, miss);
+                    count += 1;
+                    calls::invoke(
+                        a,
+                        layout,
+                        ilayout,
+                        source.site(pos).cache,
+                        depth - 1,
+                        count,
+                        miss,
+                    );
+                    view = None;
+                }
                 Op::GetElem => {
                     let (name, site) = names.pop().unwrap();
                     let binding = site.cache;
@@ -251,7 +297,20 @@ pub(super) fn emit(
         }
         match ops[last] {
             Op::JumpIfFalse(target) => {
-                super::numeric_call::branches::branch(a, ops[last - 1], 2, pcs[target as usize]);
+                calls::commit(a, ilayout, count);
+                if matches!(ops[last - 1], Op::Not) {
+                    let next = a.label();
+                    super::numeric_call::branches::branch(a, ops[last - 2], 2, next);
+                    a.jmp(pcs[target as usize]);
+                    a.bind(next);
+                } else {
+                    super::numeric_call::branches::branch(
+                        a,
+                        ops[last - 1],
+                        2,
+                        pcs[target as usize],
+                    );
+                }
             }
             Op::StoreLocal(slot) => {
                 let off = i32::from(slot) * 16;
@@ -264,6 +323,7 @@ pub(super) fn emit(
                     a.bytes(&4u32.to_le_bytes());
                 }
                 a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x87, off + 8);
+                calls::commit(a, ilayout, count);
             }
             Op::GetElem => {
                 a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xc2]);
