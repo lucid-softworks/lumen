@@ -136,7 +136,7 @@ impl Props {
     pub(crate) fn can_append_plain_run(&self, count: usize) -> bool {
         !self.proto_flag.get()
             && self.elems.0.is_none()
-            && self.entries.len() + count <= Self::PLAIN_FIELD_LIMIT
+            && self.entries.len() + count <= shapes::INDEX_THRESHOLD
     }
 
     pub(crate) fn new() -> Props {

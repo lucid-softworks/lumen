@@ -167,6 +167,81 @@ fn instanceof_default_intrinsic_and_override() {
 }
 
 #[test]
+fn jit_borrowed_binding_fields_retry_before_observable_reads() {
+    let script = r#"
+        var owner = {inner: {value: 4}}, calls = 0, out = [];
+        function read() { return owner.inner.value; }
+        function capture(box) {
+            var root = box;
+            return [function() { return root.inner.value; },
+                    function(next) { root = next; }];
+        }
+        var pair = capture(owner);
+        for (var i = 0; i < 2000; i++) { read(); pair[0](); }
+        var original = owner, token = {};
+        owner = {inner: {value: token}};
+        out.push(read() === token, pair[0]());
+        Object.defineProperty(original.inner, "value", {
+            get: function() { calls++; pair[1](owner); return 9; }
+        });
+        out.push(pair[0](), pair[0]() === token);
+        owner.inner = new Proxy({}, {get: function(t, k) {
+            calls++; throw token;
+        }});
+        try { read(); } catch (e) { out.push(e === token); }
+        owner = {inner: {value: 15n}};
+        out.push(String(read()));
+        owner = null;
+        try { read(); } catch (e) { out.push(e.name); }
+        out.push(calls);
+        out.join(":")
+    "#;
+    let expected = "true:4:9:true:true:15:TypeError:2";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+    // Check delayed tiering as well as forced-immediate JIT.
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(1);
+    match engine.eval(script, false).unwrap() {
+        Completion::Value(value) => assert_eq!(value, expected),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
+fn shared_field_creation_rechecks_displaced_prototypes() {
+    let script = r#"
+        function fill(o, v) {
+            "use strict";
+            o.a=v; o.b=v; o.c=v; o.d=v; o.e=v; o.f=v;
+            o.g=v; o.h=v; o.i=v; o.j=v; o.k=v; o.l=v;
+        }
+        var ps=[], trace=[], token={};
+        for (var k=0;k<13;k++) ps.push({id:k});
+        for (var i=0;i<1300;i++) fill(Object.create(ps[i%13]), token);
+        var before=Object.create(ps[0]);
+        fill(before,token);
+        Object.defineProperty(ps[0],"j",{set:function(v){
+            trace.push(this.i===v,v===token,Object.hasOwn(this,"k"));
+            this.k=42;
+        }});
+        var changed=Object.create(ps[0]);
+        fill(changed,token);
+        trace.push(before.j===token,changed.k===token,Object.hasOwn(changed,"j"));
+        Object.setPrototypeOf(ps[1],Object.defineProperty({},"c",{value:1}));
+        var stopped=Object.create(ps[1]);
+        try { fill(stopped, token); } catch(e) { trace.push(e.name,Object.keys(stopped)); }
+        try { fill(Object.preventExtensions(Object.create(ps[2])),token); }
+        catch(e) { trace.push(e.name); }
+        trace.join(":")
+    "#;
+    let expected = "true:true:false:true:true:false:TypeError:a,b:TypeError";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -17498,12 +17573,13 @@ fn interp_layout_probes() {
 
 #[test]
 fn gc_sparse_registry_reindexes_surviving_objects() {
-    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    use crate::value::{gc_registry_stats, gc_snapshot, Object};
+    let mut engine = Engine::new();
     let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
     let survivor = objects.last().unwrap().clone();
     drop(objects);
     let before = gc_registry_stats();
-    gc_restore_registry_slots();
+    engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
     assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
@@ -17711,4 +17787,33 @@ fn jit_completed_activations_keep_escaped_recursive_closures() {
         ),
         "501500/15/33/44"
     );
+}
+
+#[test]
+fn jit_computed_method_keeps_receiver_and_retries_before_arguments() {
+    let src = r#"
+        var hits = "", calls = 0;
+        function call(a, k) { return a[k](++calls); }
+        function f(v) { return this.x + v; }
+        var a = [f, f];
+        a.x = 7;
+        var sum = 0;
+        for (var j = 0; j < 1000; j++) sum += call(a, j & 1);
+        Object.setPrototypeOf(a, {0: f});
+        delete a[0];
+        var inherited = call(a, -0);
+        Object.defineProperty(a, 1, {get: function() { hits += 'g'; this.x++; return f }});
+        var accessor = call(a, 1);
+        var key = {toString: function() { hits += 'k'; return '1' }};
+        var keyed = call(a, key);
+        var proxy = new Proxy(a, {get: function(t,k,r) { hits += k; return Reflect.get(t,k,r) }});
+        var trapped = call(proxy, 0);
+        Object.defineProperty(a, 2, {get: function() { throw 37 }});
+        try { call(a, 2) } catch (e) { hits += e }
+        a[3] = 1;
+        try { call(a, 3) } catch (e) { hits += e.name }
+        var tmp = call([function() { return this.length }], 0);
+        [sum, inherited, accessor, keyed, trapped, hits, calls, tmp].join('/');
+    "#;
+    assert_eq!(run_jit(src), "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1");
 }
