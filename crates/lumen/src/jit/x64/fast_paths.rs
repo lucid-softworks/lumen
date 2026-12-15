@@ -3,13 +3,64 @@ use crate::{bytecode, value::JitLayout};
 
 /// The call probe left the matched way in r8 and the helper argument in r10.
 /// No operand is consumed until both decrements are known to be non-final.
-pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
+pub(super) fn unary_math(
+    a: &mut Asm,
+    strong: i32,
+    interp: &crate::interpreter::InterpLayout,
+    method: bool,
+    done: usize,
+) {
+    use super::scalar::calls;
+    if !interp.valid
+        || [interp.depth, interp.gc_tick, interp.pending_tail]
+            .iter()
+            .any(|&n| i32::try_from(n).is_err())
+    {
+        return;
+    }
     let miss = a.label();
-    a.bytes(&[0x41, 0x80, 0xb8]); // cmp byte [r8+intrinsic],sqrt
-    a.bytes(&(std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32).to_le_bytes());
-    a.bytes(&[bytecode::INTRINSIC_MATH_SQRT]);
+    let ready = a.label();
+    // The IC probe checked the live function, generation and realm.
+    // Select by actual native entry, including when called through an alias.
+    let native = std::mem::offset_of!(bytecode::CallIc, native) as i32;
+    a.mem(&[0x49, 0x8b], 0x80, native);
+    #[cfg(target_os = "linux")]
+    {
+        if std::is_x86_feature_detected!("sse4.1") {
+            let next = a.label();
+            a.bytes(&[0x48, 0xb9]);
+            a.bytes(&(crate::builtins::nf_math_floor as *const () as usize).to_le_bytes());
+            a.bytes(&[0x48, 0x39, 0xc8]);
+            a.jcc(0x85, next);
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x66, 0x41, 0x0f, 0x3a, 0x0b, 0x45, 0xf8, 9]); // roundsd down
+            a.jmp(ready);
+            a.bind(next);
+        }
+        let next = a.label();
+        a.bytes(&[0x48, 0xb9]);
+        a.bytes(&(crate::builtins::nf_math_abs as *const () as usize).to_le_bytes());
+        a.bytes(&[0x48, 0x39, 0xc8]);
+        a.jcc(0x85, next);
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, miss);
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
+        a.bytes(&[0x66, 0x0f, 0x73, 0xf0, 1, 0x66, 0x0f, 0x73, 0xd0, 1]); // clear sign
+        a.jmp(ready);
+        a.bind(next);
+    }
+    a.bytes(&[0x48, 0xb9]);
+    a.bytes(&(crate::builtins::nf_math_sqrt as *const () as usize).to_le_bytes());
+    a.bytes(&[0x48, 0x39, 0xc8]);
     a.jcc(0x85, miss);
     a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd
+    a.bind(ready);
+    calls::poll(a, interp, 1, miss);
+    a.mem(&[0x49, 0x83], 0xbb, interp.pending_tail as i32);
+    a.bytes(&[0]);
     a.jcc(0x85, miss);
     a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx=callee RcBox
     a.bytes(&[0x48, 0x83, 0xba]);
@@ -17,6 +68,9 @@ pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
     a.bytes(&[1]);
     a.jcc(0x86, miss);
     if method {
+        let trivial = a.label();
+        a.cmp_byte_r13(-48, 0);
+        a.jcc(0x84, trivial);
         a.cmp_byte_r13(-48, 8);
         a.jcc(0x85, miss);
         a.bytes(&[0x49, 0x8b, 0x4d, 0xd8]); // rcx=receiver RcBox
@@ -28,14 +82,125 @@ pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
         a.jcc(0x86, miss);
         a.bytes(&[0x48, 0xff, 0x89]);
         a.bytes(&strong.to_le_bytes());
+        a.bind(trivial);
     }
+    calls::commit(a, interp, 1);
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd xmm0,[r13-8]
     a.add_sp(if method { -32 } else { -16 });
     a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
     a.jmp(done);
+    a.bind(miss);
+}
+
+pub(super) fn random(
+    a: &mut Asm,
+    strong: i32,
+    method: bool,
+    interp: &crate::interpreter::InterpLayout,
+    done: usize,
+) {
+    let (Ok(depth), Ok(tick)) = (i32::try_from(interp.depth), i32::try_from(interp.gc_tick)) else {
+        return;
+    };
+    // The zero-argument entry calls the engine PRNG using the SysV ABI.
+    if cfg!(target_os = "windows") {
+        return;
+    }
+    let miss = a.label();
+    let intrinsic = std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32;
+    a.mem(&[0x41, 0x0f, 0xb6], 0x80, intrinsic);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_MATH_RANDOM]);
+    a.jcc(0x85, miss);
+    let callee = -16;
+    a.mem(&[0x49, 0x8b], 0x95, callee + 8); // rdx=callee RcBox
+    a.mem(&[0x48, 0x83], 0xba, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    if method {
+        a.cmp_byte_r13(callee - 16, 8);
+        a.jcc(0x85, miss);
+        a.mem(&[0x49, 0x8b], 0x8d, callee - 8); // rcx=receiver RcBox
+        a.bytes(&[0x48, 0x39, 0xd1]);
+        a.jcc(0x84, miss);
+        a.mem(&[0x48, 0x83], 0xb9, strong);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    super::numeric_call::poll(a, depth, tick, miss);
+    a.mem(&[0x41, 0x89], 0x83, tick);
+    if method {
+        a.mem(&[0x48, 0xff], 0x89, strong);
+    }
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+    a.bytes(&[0xff, 0xd0]); // call rax, one state transition
+    if method {
+        a.add_sp(-16);
+    }
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+/// Fold a positive power-of-two divisor into a mask for nonnegative
+/// i32 dividends. A sign-bit check rejects negative zero as well. The
+/// round trip excludes fractions, nonfinite values and out-of-range inputs.
+pub(super) fn constant_remainder(a: &mut Asm, divisor: f64, done: usize) {
+    let d = divisor as u32;
+    if d as f64 != divisor || !d.is_power_of_two() {
+        return;
+    }
+    let miss = a.label();
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x80, 0x7d, 0xff, 0]); // cmp byte [r13-1],0
+    a.jcc(0x88, miss); // js
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // movsd xmm0,[r13-8]
+    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]);
+    a.jcc(0x8a, miss);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x25]);
+    a.bytes(&(d - 1).to_le_bytes());
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,eax
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+/// Two one-byte UTF-8 strings are also single ASCII code units. Both
+/// operands must have surviving owners. Equal pointers and final releases
+/// stay with the helper so the two decrements are independent.
+pub(super) fn compare_bytes(a: &mut Asm, setcc: u8, resume: usize) {
+    use crate::lstr::{DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x39, 0xd1]);
+    a.jcc(0x84, miss);
+    for base in [0xb9, 0xba] {
+        a.mem(&[0x83], base, LEN_OFF as i32);
+        a.bytes(&[1]);
+        a.jcc(0x85, miss);
+        a.mem(&[0x48, 0x83], base, 0);
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+    }
+    a.bytes(&[0x48, 0xff, 0x09, 0x48, 0xff, 0x0a]); // dec [rcx], dec [rdx]
+    a.mem(&[0x8a], 0x81, DATA_OFF as i32);
+    a.mem(&[0x3a], 0x82, DATA_OFF as i32); // cmp al,[rdx+data]
+    a.bytes(&[0x0f, setcc, 0xc0]);
+    a.commit_comparison();
+    a.jmp(resume);
     a.bind(miss);
 }
 
@@ -350,7 +515,10 @@ pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind
     }
     match argc {
         0 => emit(INTRINSIC_ARRAY_POP, &[(-32, 8)]),
-        1 => emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]),
+        1 => {
+            emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]);
+            emit(INTRINSIC_STRING_CONCAT, &[(-48, 6)]);
+        }
         _ => {}
     }
     if (1..=8).contains(&argc) {
@@ -366,6 +534,9 @@ pub(super) fn update(
     slow: usize,
 ) -> bool {
     use super::UpdKind::*;
+    if cache == 0 {
+        return false;
+    }
     let Some(offsets) = prop_probe_offsets(layout) else {
         return false;
     };
@@ -509,7 +680,9 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&exotic.to_le_bytes());
     a.bytes(&[layout.exotic_array_tag]);
-    a.jcc(0x85, miss);
+    let typed = a.label();
+    let done = a.label();
+    a.jcc(0x85, typed);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
@@ -528,9 +701,13 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.jcc(0x85, miss);
     a.bytes(&[0x48, 0x8b, 0x90]); // rdx = array length, always a number
     a.bytes(&value.to_le_bytes());
+    a.jmp(done);
+    a.bind(typed);
+    super::typed::length(a, layout, miss);
+    a.bind(done);
 }
 
-/// charAt, charCodeAt and codePointAt share in-bounds ASCII indexing. The
+/// In-bounds Latin-1 indexing and single-unit construction. The
 /// identity probe has selected a live CallIc. Keep r8 and r10 intact for
 /// the normal call if the receiver, index, ownership or poll checks fail.
 pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
@@ -542,6 +719,8 @@ pub(super) fn code_unit(a: &mut Asm, stub: usize, done: usize) {
         std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32,
     );
     a.bytes(&[0x3c, bytecode::INTRINSIC_ASCII_CODE_UNIT]);
+    a.jcc(0x84, probe);
+    a.bytes(&[0x3c, bytecode::INTRINSIC_FROM_CHAR_CODE]);
     a.jcc(0x84, probe);
     a.bytes(&[0x3c, bytecode::INTRINSIC_CHAR_AT]);
     a.jcc(0x85, other);
@@ -562,20 +741,47 @@ pub(super) fn code_unit_stub(
     use crate::lstr;
     let miss = a.label();
     a.bind(stub);
+    let from = a.label();
+    let latin1 = a.label();
+    let loaded = a.label();
+    let cached = a.label();
+    // The call probe leaves the verified intrinsic id in al.
+    a.bytes(&[0x3c, bytecode::INTRINSIC_FROM_CHAR_CODE]);
+    a.jcc(0x84, from);
     a.cmp_byte_r13(-48, 6);
     a.jcc(0x85, miss);
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8]); // r9 = string
+    // Unsigned bounds reject negatives, NaN and conversion overflow.
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = truncated index
     a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());
-    a.jcc(0x84, miss);
-    // ToIntegerOrInfinity truncates. cvttsd2si gives i64::MIN for NaN
-    // and overflow. Unsigned comparison sends those and negatives to JS.
-    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = index
+    a.jcc(0x84, cached);
     a.mem(&[0x41, 0x8b], 0x81, lstr::LEN_OFF as i32);
     a.bytes(&[0x48, 0x39, 0xc1]);
     a.jcc(0x83, miss);
+    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
+    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
+    a.jmp(loaded);
+    a.bind(cached);
+    use crate::interpreter::HotUnits;
+    use std::mem::offset_of;
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11 = interp
+    a.mem(&[0x49, 0x8b], 0x83, interp.hot_units as i32);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.mem(&[0x4c, 0x3b], 0x88, offset_of!(HotUnits, source) as i32);
+    a.jcc(0x85, miss);
+    a.mem(&[0x48, 0x3b], 0x88, offset_of!(HotUnits, len) as i32);
+    a.jcc(0x83, miss);
+    a.mem(&[0x48, 0x8b], 0x80, offset_of!(HotUnits, data) as i32);
+    a.bytes(&[0x0f, 0xb7, 0x0c, 0x48]); // movzx ecx,word [rax+rcx*2]
+    // All three methods agree in this range. Larger units may require
+    // surrogate pairing for codePointAt or allocation for charAt.
+    a.bytes(&[0x81, 0xf9, 0xff, 0, 0, 0]);
+    a.jcc(0x87, miss);
+    a.bind(loaded);
     a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx = callee
     a.mem(&[0x49, 0x83], 0xb9, 0); // LStr strong count
     a.bytes(&[1]);
@@ -585,8 +791,6 @@ pub(super) fn code_unit_stub(
     a.jcc(0x86, miss);
     super::numeric_call::poll(a, interp.depth as i32, interp.gc_tick as i32, miss);
     a.mem(&[0x41, 0x89], 0x83, interp.gc_tick as i32);
-    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
-    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
     a.bytes(&[0x49, 0xff, 0x09]);
     a.mem(&[0x48, 0xff], 0x8a, strong);
     a.add_sp(-32);
@@ -598,10 +802,37 @@ pub(super) fn code_unit_stub(
     );
     a.bytes(&[bytecode::INTRINSIC_CHAR_AT]);
     a.jcc(0x85, numeric);
-    // ASCII_HINT bounds ecx to 0..128. Option<Box<[LStr; 128]>> is a
-    // single pointer, initialized by the layout probe. The receiver slot
-    // already has the string tag. Acquire its new owner before returning.
-    a.mem(&[0x49, 0x8b], 0x83, interp.ascii_units as i32); // rax = [r11+table]
+    a.jmp(latin1);
+
+    // String.fromCharCode with a numeric argument and object receiver.
+    // Reject aliased owners and last references before committing either drop.
+    a.bind(from);
+    a.cmp_byte_r13(-48, 8);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]);
+    a.bytes(&[0x48, 0x81, 0xf9, 0xff, 0, 0, 0]);
+    a.jcc(0x87, miss);
+    a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8, 0x49, 0x8b, 0x55, 0xe8]);
+    a.bytes(&[0x49, 0x39, 0xd1]); // cmp r9,rdx
+    a.jcc(0x84, miss);
+    a.mem(&[0x49, 0x83], 0xb9, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x48, 0x83], 0xba, strong);
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    super::numeric_call::poll(a, interp.depth as i32, interp.gc_tick as i32, miss);
+    a.mem(&[0x41, 0x89], 0x83, interp.gc_tick as i32);
+    a.mem(&[0x49, 0xff], 0x89, strong);
+    a.mem(&[0x48, 0xff], 0x8a, strong);
+    a.add_sp(-32);
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 6, 0, 0, 0]); // String
+
+    // Both paths have proved ecx is in the pinned table's range.
+    a.bind(latin1);
+    a.mem(&[0x49, 0x8b], 0x83, interp.latin1_units as i32); // rax = [r11+table]
     a.bytes(&[0x48, 0x8b, 0x04, 0xc8]); // rax = [rax+rcx*8]
     a.bytes(&[0x48, 0xff, 0x00]); // inc LStr strong count
     a.bytes(&[0x49, 0x89, 0x45, 0xf8, 0xc3]); // [r13-8] = rax; non-null success
@@ -612,4 +843,83 @@ pub(super) fn code_unit_stub(
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+/// An owned accumulator can absorb one ASCII byte without calling Rust.
+/// Only non-final RHS decrements are allowed. The counts prove the two
+/// buffers cannot alias. One byte of valid UTF-8 preserves the ASCII hint
+/// and cannot form a surrogate pair with the existing suffix.
+pub(super) fn append_byte(a: &mut Asm, resume: usize) {
+    use crate::lstr::{ASCII_HINT, CAP_OFF, DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x83, 0x39, 1]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x48, 0x83, 0x3a, 1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x83], 0xba, LEN_OFF as i32);
+    a.bytes(&[1]);
+    a.jcc(0x85, miss);
+    a.mem(&[0x8b], 0x81, LEN_OFF as i32); // eax = len
+    a.bytes(&[0x3d]);
+    a.bytes(&(crate::interpreter::MAX_STR_LEN as u32).to_le_bytes());
+    a.jcc(0x83, miss);
+    a.mem(&[0x44, 0x8b], 0x81, CAP_OFF as i32);
+    a.bytes(&[0x41, 0x81, 0xe0]);
+    a.bytes(&(!ASCII_HINT).to_le_bytes());
+    a.bytes(&[0x44, 0x39, 0xc0]); // cmp eax,r8d
+    a.jcc(0x83, miss);
+    a.bytes(&[0x48, 0xff, 0x0a]); // dec [rdx]
+    a.mem(&[0x8a], 0x92, DATA_OFF as i32); // dl = right byte
+    a.bytes(&[0x88, 0x94, 0x01]); // [rcx+rax+data] = dl
+    a.bytes(&(DATA_OFF as i32).to_le_bytes());
+    a.mem(&[0xff], 0x81, LEN_OFF as i32);
+    a.add_sp(-16);
+    a.jmp(resume);
+    a.bind(miss);
+}
+
+#[cfg(test)]
+mod unary_tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn unary_math_cache_checks_callable_and_numeric_argument() {
+        let source = r#"
+            var f=Math.floor, a={op:Math.abs}, count=0;
+            function call(x) {return f(x);}
+            function method(x) {return a.op(x);}
+            function check(ok){if(!ok)throw Error("math");}
+            for(var i=0;i<3000;++i){
+                check(call(-i-0.75)===-i-1);
+                check(method(-i)===i);
+            }
+            check(Object.is(call(-0),-0) && Object.is(method(-0),0));
+            check(Number.isNaN(call(NaN)) && method(-Infinity)===Infinity);
+            check(call({valueOf(){count++;return -1.2;}})===-2 && count===1);
+            try{method({valueOf(){throw 42;}});}catch(e){check(e===42);count++;}
+            check(count===2);
+            a.op=Math.sqrt;
+            check(method(9)===3 && Object.is(method(-0),-0));
+            a.op=function(x){return this===a ? x*7 : 0;};
+            check(method(6)===42);
+            f=new Proxy(Math.floor,{apply(t,r,args){return args[0]+12;}});
+            check(call(1.25)===13.25);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
 }

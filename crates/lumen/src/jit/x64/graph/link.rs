@@ -35,7 +35,6 @@ pub(super) struct Model {
 
 pub(super) fn eligible(c: &Chunk) -> bool {
     c.jit_no_activation()
-        && c.jit_var_force_resets().is_empty()
         && c.jit_frame().0 <= c.jit_frame().1
         && c.jit_frame().1 <= 64
         && c.jit_ops().len() <= 512

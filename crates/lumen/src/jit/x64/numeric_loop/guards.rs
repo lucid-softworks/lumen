@@ -159,6 +159,31 @@ pub(super) fn emit(
                 a.jcc(0x85, miss);
                 a.bytes(&[0x49, 0xc1, 0xe3, 16, 0x49, 0xc1, 0xeb, 16]);
             }
+            if input.indexed {
+                numeric_call::object_field(
+                    a,
+                    layout,
+                    offsets,
+                    chunk.site(input.end).cache,
+                    None,
+                    dst,
+                    miss,
+                );
+                continue;
+            }
+            let loaded = a.label();
+            if !plan.write && chunk.site(input.end).length {
+                let plain = a.label();
+                a.mem(&[0x41, 0x80], 0xbb, offsets[0] + offsets[2]);
+                a.bytes(&[0]);
+                a.jcc(0x85, plain);
+                a.bytes(&[0x4d, 0x89, 0xda]); // r10 = RcBox
+                a.mem(&[0x4d, 0x8d], 0x9a, offsets[0]);
+                super::super::typed::length(a, layout, miss);
+                a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | dst << 3]);
+                a.jmp(loaded);
+                a.bind(plain);
+            }
             numeric_call::field(
                 a,
                 layout,
@@ -168,6 +193,7 @@ pub(super) fn emit(
                 dst,
                 miss,
             );
+            a.bind(loaded);
             if plan.write {
                 a.bytes(&[0xf6, 0x80]);
                 a.bytes(&offsets[8].to_le_bytes());

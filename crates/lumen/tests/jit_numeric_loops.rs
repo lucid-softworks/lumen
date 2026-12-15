@@ -274,3 +274,36 @@ fn method_loops_revalidate_receiver_arguments_and_callee() {
     "#,
     );
 }
+
+#[test]
+fn constant_remainders_preserve_signed_zero_and_side_exits() {
+    check(
+        r#"
+        function trace(x,n) {
+            let a=0,b=0,c=0,d=0,e=0;
+            for(let i=0;i<n;i++) {
+                a+=x%3; b+=x%65536; c+=x%2147483647;
+                d+=x%1; e+=x%65537;
+                x=(x+7919)&2147483647;
+            }
+            return [a,b,c,d,e].join("/");
+        }
+        function constant(x) {
+            let v=0;
+            for(let i=0;i<90;i++) v=x%127;
+            return 1/v;
+        }
+        function dynamic(x,y) {
+            let v=0;
+            for(let i=0;i<90;i++) v=x%y;
+            return 1/v;
+        }
+        let values=[];
+        for(let x of [0,-0,1,126,127,128,255,65535,65537,2147483646,2147483647,
+                      -127,0.75,2147483648,NaN,Infinity,-Infinity]) {
+            values.push(trace(x,71),constant(x),dynamic(x,127),dynamic(x,0));
+        }
+        values.join(",")
+    "#,
+    );
+}

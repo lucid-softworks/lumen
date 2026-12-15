@@ -769,3 +769,246 @@ fn discarded_replace_observes_non_global_last_index_coercion() {
     "#,
     );
 }
+
+#[test]
+fn byte_streams_keep_store_results_and_observe_view_changes() {
+    compare(
+        r#"
+        function scale(a,b,n,x){
+            let sum=0;
+            for(let i=0;i<n;i++) sum+=(b[i]=a[i]*x);
+            return sum;
+        }
+        function reverse(a,b,n){
+            while(--n>=0) b[n]=a[n]^17;
+            return n;
+        }
+        let buf=new ArrayBuffer(140,{maxByteLength:280}), a=new Uint8Array(buf,2,100);
+        let b=new Uint8Array(buf,3), log=[];
+        for(let j=0;j<40;j++){
+            a.fill(j+1);
+            log.push(scale(a,b,99,j/3),reverse(b,a,90),a[1],a[70],b[98]);
+        }
+        for(let x of [NaN,-0,Infinity,-7.25,1e20,-1e20]) {
+            a.fill(1);
+            log.push(scale(a,b,80,x),b[0],b[79]);
+        }
+        buf.resize(10);
+        log.push(scale(a,b,90,3),b.join());
+        buf.resize(140);
+        a.fill(7);
+        let clamped=new Uint8ClampedArray(100);
+        log.push(scale(a,clamped,100,99),clamped[50]);
+        let s=new Uint8Array(new SharedArrayBuffer(100));
+        log.push(scale(a,s,100,99),s[50]);
+        let count=0;
+        let proxy=new Proxy(a,{get(t,k){count++;return t[k]}});
+        log.push(scale(proxy,b,60,2),count);
+        $262.detachArrayBuffer(buf);
+        log.push(scale(a,b,10,1),b.length);
+        log.join(':')
+    "#,
+    );
+}
+
+#[test]
+fn string_accumulators_preserve_saved_prefixes_and_reentrant_updates() {
+    compare(
+        r#"
+        function build(n) {
+            let s='', history=[];
+            for (let j=0;j<n;j++) {
+                if (j%61===0) history.push(s);
+                s+=String.fromCharCode(65+j%26);
+            }
+            s=s+'\ud83d'; s+='\ude00';
+            history.push(s);
+            s+=s;
+            s+=(s='changed');
+            try { s+={toString(){throw Error()}} }catch(e){}
+            return history.join('|')+s;
+        }
+        build(850)
+    "#,
+    );
+}
+
+#[test]
+fn hot_code_units_recheck_the_callee_input_and_owner() {
+    compare(
+        r#"
+        function encode(receiver,n) { return receiver.fromCharCode(n) }
+        function describe(s,i) {
+            return [s.charAt(i),s.charCodeAt(i),s.codePointAt(i)].join('/');
+        }
+        const inputs=['é'.repeat(80)+'😀Ā', 'à'.repeat(80)+'🚲', 'x'.repeat(110)];
+        let out=[],calls=0;
+        for(let k=0;k<50;k++) {
+            let s=inputs[k%3];
+            for(let j=77;j<85;j++) out.push(describe(s,j));
+            out.push(encode(String,k+193));
+        }
+        for(let x of [-0.5,NaN,Infinity,256,65539,0xdfff,1e40,
+            {valueOf(){calls++;return 255}}]) out.push(encode(String,x));
+        const orig=String.fromCharCode;
+        String.fromCharCode=x=>'<'+x+'>';
+        out.push(encode(String,88));
+        String.fromCharCode=orig;
+        orig.fromCharCode=orig;
+        out.push(encode(orig,89),encode(String,90));
+        let old=String.prototype.charCodeAt;
+        String.prototype.charCodeAt=function(){return 500};
+        out.push(describe(inputs[0],79));
+        String.prototype.charCodeAt=old;
+        out.push(describe(inputs[0],79),calls);
+        JSON.stringify(out)
+    "#,
+    );
+}
+
+#[test]
+fn type_tests_and_string_comparisons_retain_ownership_and_effects() {
+    compare(
+        r#"
+        let calls=0, current, box={get x(){calls++; return current;}};
+        function test(v,a,b) {
+            current=v;
+            return [typeof box.x == "undefined", typeof v === "undefined",
+                    typeof box.x != "number", typeof box.x === "string",
+                    a == b, a !== b, a === a].join();
+        }
+        let out=[];
+        for (let n=0;n<=20;n++) {
+            let s="a".repeat(n);
+            for (let v of [null, undefined, false, 0, NaN, 3n, Symbol(), {}, s, ()=>{}]) {
+                out.push(test(v,s,("."+s).slice(1)));
+                out.push(test(v,s,n ? "b"+s.slice(1) : "b"));
+                out.push(test(v,s,s.slice(1)+"b"));
+            }
+        }
+        out.push(test("é","é","ê"),test("𐀀","𐀀","𐀀"),calls);
+        out.join(":")
+    "#,
+    );
+}
+
+#[test]
+fn byte_access_caches_follow_aliases_detach_and_resize() {
+    compare(
+        r#"
+        function load(a,i){return a[i]}
+        function store(a,i,v){return a[i]=v}
+        function warm(a) {
+            let hash=0;
+            for(let k=0;k<80;k++){
+                let n=k%a.length;
+                store(a,n,k);
+                hash+=load(a,n);
+            }
+            return hash;
+        }
+        class Bytes extends Uint8Array {}
+        let b=new ArrayBuffer(64,{maxByteLength:65536});
+        let a=new Bytes(b,3), fixed=new Uint8Array(b,3,32);
+        let out=[warm(a),warm(fixed),warm(a)];
+        for (let v of [3.7,-1.8,NaN,-Infinity,Infinity,2**32+19,2**63,1e100,-0]) {
+            out.push(Object.is(store(a,2,v),v),load(a,2));
+        }
+        new DataView(b).setUint8(5,211);
+        out.push(load(a,2),load(fixed,2),load(a,-0),load(a,1.5));
+        b.resize(5);
+        out.push(load(a,2),store(a,2,92),load(fixed,0));
+        b.resize(65536);
+        out.push(load(a,2),store(a,2,93),load(fixed,2));
+        let calls=0;
+        store(a,2,{valueOf(){calls++;b.resize(3);return 66}});
+        b.resize(64);
+        out.push(calls,load(a,2),warm(a));
+        let other=b.transfer();
+        out.push(load(a,2),store(a,2,73),load(new Uint8Array(other),5));
+        let immutable=new Uint8Array(other.transferToImmutable());
+        for (let i=0;i<40;i++) load(immutable,5);
+        try {store(immutable,5,22)} catch(e){out.push(e.name)}
+        out.push(load(immutable,5));
+        out.join(",")
+    "#,
+    );
+}
+
+#[test]
+fn immutable_canonical_stores_reject_before_value_coercion() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine.eval(r#"
+            let a=new Uint8Array(new ArrayBuffer(3).transferToImmutable());
+            let receiver=Object.create(a), calls=0, failures=0;
+            let rhs={valueOf(){calls++;return 91}};
+            function strict(o,k,v){"use strict";o[k]=v}
+            function put(o,k,v){o[k]=v}
+            for(let k of [0,-1,"-0",1.5,Infinity,NaN,9]){
+                for(let o of [a,receiver]){
+                    if(Reflect.set(a,k,rhs,o)) failures++;
+                    put(o,k,rhs);
+                    try {strict(o,k,91);failures++} catch(e){if(!(e instanceof TypeError)) failures++}
+                }
+            }
+            put(a,"01",32);
+            [a[0],a["01"],calls,failures,Object.keys(receiver).length].join()
+        "#,false).unwrap();
+        assert!(
+            matches!(&result, Completion::Value(v) if v=="0,32,0,0,0"),
+            "{tier:?}"
+        );
+    }
+}
+
+#[test]
+fn integer_view_width_and_sign_follow_the_live_receiver() {
+    compare(
+        r#"
+        function access(a,i,v) {
+            let old=a[i], stored=(a[i]=v);
+            return old+":"+a[i]+":"+Object.is(stored,v);
+        }
+        let bytes=new ArrayBuffer(96), out=[];
+        let values=[-1, -127.5, 128, 255, 32768, -65537.2, 2**31+5, 2**32-1,
+                    -(2**32+2), 2**63+2048, -(2**63)-4096,NaN,Infinity,-0];
+        for(let C of [Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,
+                      Int32Array,Uint8ClampedArray,Float32Array,Uint8Array]){
+            let a=new C(bytes,8,16);
+            for(let n=0;n<80;n++) out.push(access(a,n%4,values[n%values.length]));
+            out.push(access(a,18,31),access(a,1.25,-1),access(a,-1,2));
+        }
+        out.join(",")
+    "#,
+    );
+}
+
+#[test]
+fn stack_receiver_store_rechecks_coercion_and_clamping() {
+    compare(
+        r#"
+        function put(box,i,x){return box.view[i]=x}
+        function drop(box,i,x){box.view[i]=x}
+        let a=new Uint8ClampedArray(4), b=new Int16Array(4), current=a;
+        let gets=0, conversions=0, box={get view(){gets++; return current}};
+        let out=[];
+        for(let n=0;n<16;n++){
+            current=n%3 ? a : b;
+            for(let x of [-0,NaN,Infinity,-Infinity,0.5,1.5,2.5,254.5,255.5,-1.5,2**63+4096]){
+                let v=put(box,0,x);
+                drop(box,1,x);
+                out.push(Object.is(v,x),current[0],current[1]);
+            }
+        }
+        current=a;
+        let v={valueOf(){conversions++;current=b;return 8.5}};
+        out.push(put(box,2,v)===v,a[2],b[2]);
+        try{drop(box,3,{valueOf(){throw Error("coerce")}})}catch(e){out.push(e.message)}
+        out.push(gets,conversions);
+        out.join(",")
+    "#,
+    );
+}

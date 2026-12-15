@@ -167,6 +167,81 @@ fn instanceof_default_intrinsic_and_override() {
 }
 
 #[test]
+fn jit_borrowed_binding_fields_retry_before_observable_reads() {
+    let script = r#"
+        var owner = {inner: {value: 4}}, calls = 0, out = [];
+        function read() { return owner.inner.value; }
+        function capture(box) {
+            var root = box;
+            return [function() { return root.inner.value; },
+                    function(next) { root = next; }];
+        }
+        var pair = capture(owner);
+        for (var i = 0; i < 2000; i++) { read(); pair[0](); }
+        var original = owner, token = {};
+        owner = {inner: {value: token}};
+        out.push(read() === token, pair[0]());
+        Object.defineProperty(original.inner, "value", {
+            get: function() { calls++; pair[1](owner); return 9; }
+        });
+        out.push(pair[0](), pair[0]() === token);
+        owner.inner = new Proxy({}, {get: function(t, k) {
+            calls++; throw token;
+        }});
+        try { read(); } catch (e) { out.push(e === token); }
+        owner = {inner: {value: 15n}};
+        out.push(String(read()));
+        owner = null;
+        try { read(); } catch (e) { out.push(e.name); }
+        out.push(calls);
+        out.join(":")
+    "#;
+    let expected = "true:4:9:true:true:15:TypeError:2";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+    // Check delayed tiering as well as forced-immediate JIT.
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(1);
+    match engine.eval(script, false).unwrap() {
+        Completion::Value(value) => assert_eq!(value, expected),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
+fn shared_field_creation_rechecks_displaced_prototypes() {
+    let script = r#"
+        function fill(o, v) {
+            "use strict";
+            o.a=v; o.b=v; o.c=v; o.d=v; o.e=v; o.f=v;
+            o.g=v; o.h=v; o.i=v; o.j=v; o.k=v; o.l=v;
+        }
+        var ps=[], trace=[], token={};
+        for (var k=0;k<13;k++) ps.push({id:k});
+        for (var i=0;i<1300;i++) fill(Object.create(ps[i%13]), token);
+        var before=Object.create(ps[0]);
+        fill(before,token);
+        Object.defineProperty(ps[0],"j",{set:function(v){
+            trace.push(this.i===v,v===token,Object.hasOwn(this,"k"));
+            this.k=42;
+        }});
+        var changed=Object.create(ps[0]);
+        fill(changed,token);
+        trace.push(before.j===token,changed.k===token,Object.hasOwn(changed,"j"));
+        Object.setPrototypeOf(ps[1],Object.defineProperty({},"c",{value:1}));
+        var stopped=Object.create(ps[1]);
+        try { fill(stopped, token); } catch(e) { trace.push(e.name,Object.keys(stopped)); }
+        try { fill(Object.preventExtensions(Object.create(ps[2])),token); }
+        catch(e) { trace.push(e.name); }
+        trace.join(":")
+    "#;
+    let expected = "true:true:false:true:true:false:TypeError:a,b:TypeError";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -8318,6 +8393,36 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles("function f(x){ a: if (x) break a; }"));
     assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
 }
+#[test]
+fn loop_var_hoisting_preserves_existing_bindings() {
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for src in [
+            "function f(a){ for(var a; false;); return a } f(42) === 42",
+            "function f(a){ 'use strict'; for(var a=a+1; false;); return a } f(41) === 42",
+            "function f(a){ for(var a in {}); return a } f(42) === 42",
+            "function f(a){ for(var [a] of []); return a } f(42) === 42",
+            "function f(a=42){ for(var a; false;); return () => a } f()() === 42",
+            "function f(a){ var get=()=>a, before=get(); for(var a of [2,3]); return before+get() } f(39) === 42",
+            "function f(a){ for(var a=a+1; false;); return arguments[0] } f(41) === 42",
+            "function f(a){ eval('for(var a; false;);'); return a } f(42) === 42",
+            "function f(a){ try { for(var a=a.fail(); false;); } catch(e){ return a===e } }
+             f({ fail(){ throw this } })",
+            "function f(a){ for(var a; false;); return a } function call(x){ return f(x) }
+             for(var i=0; i<300; ++i) if(call(i)!==i) throw i;
+             var obj={}; call(obj)===obj && call('x')==='x' && call()===undefined",
+        ] {
+            let mut engine = Engine::new();
+            engine.interp.tier = tier;
+            engine.interp.tier_threshold = 0;
+            match engine.eval(src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}: {src}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {src}: {name}: {message}"),
+            }
+        }
+    }
+}
+
 
 #[test]
 fn bytecode_labelled_loops_match_interp() {
@@ -11201,6 +11306,54 @@ fn math_constants_and_hypot() {
 }
 
 #[test]
+fn jit_character_comparisons_fall_back_for_unicode_aliases_and_coercion() {
+    let source = r#"
+        function compare(a, b) {
+            return (a < b) + 2 * (a <= b) + 4 * (a > b) + 8 * (a >= b);
+        }
+        var alphabet = "Ω\u0000Az7.😄\ud800\ue000";
+        for (var j = 0; j < 1000; j++) {
+            var x = alphabet.charAt(j % alphabet.length);
+            var y = alphabet.charAt((j * 3 + 1) % alphabet.length);
+            if (compare(x, y) !== compare(x.charCodeAt(0), y.charCodeAt(0))) throw "unit";
+        }
+        if (compare("a", "a") !== 10 || compare("abc", "ab") !== 12) throw "length";
+        if (compare("", "b") !== 3 || compare("a", 1) !== 0) throw "mixed";
+        var reads = 0, obj = { valueOf() { reads++; return "z"; } };
+        if (compare("a", obj) !== 3 || reads !== 4) throw "coercion";
+        "ok"
+    "#;
+    assert_eq!(run_jit(source), "ok");
+}
+
+#[test]
+fn jit_math_floor_and_random_guard_inputs_and_callee_identity() {
+    let source = r#"
+        function round(x) { return Math.floor(x); }
+        function sample() { return Math.random(); }
+        function plain(f) { return f(); }
+        function unary(f,x) { return f(x); }
+        var saved = Math.random, count = 0, first, varied = false;
+        for (var i = 0; i < 2000; i++) {
+            var r = i % 2 ? sample() : plain(saved);
+            if (!(r >= 0 && r < 1)) throw "random";
+            if (i === 0) first = r; else if (r !== first) varied = true;
+            if (round(i - 0.25) !== i - 1 || unary(Math.floor, -i - 0.1) !== -i - 1) throw "round";
+        }
+        if (!varied) throw "constant random";
+        if (!Object.is(round(-0), -0) || !Number.isNaN(round(NaN)) || round(Infinity) !== Infinity) throw "edge";
+        if (round({valueOf(){ count++; return -1.5; }}) !== -2 || count !== 1) throw "coercion";
+        try { round(Symbol()); throw "missing"; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        Math.random = function() { count++; return 7; };
+        Math.floor = function(x) { count++; return x + 1; };
+        if (sample() !== 7 || round(4) !== 5 || count !== 3) throw "replacement";
+        if (unary(Math.sqrt, 64) !== 8) throw "polymorphic";
+        "ok"
+    "#;
+    assert_eq!(run_jit(source), "ok");
+}
+
+#[test]
 fn jit_math_sqrt_intrinsic_preserves_fallbacks_and_identity_guards() {
     assert_eq!(
         run_jit(
@@ -13889,6 +14042,60 @@ fn parse_float_infinity_and_prefix() {
     assert_eq!(run("String(parseFloat('.5e'))"), "0.5");
     assert_eq!(run("String(parseFloat('e10'))"), "NaN");
     assert_eq!(run("String(parseFloat('-.'))"), "NaN");
+}
+
+#[test]
+fn parse_int_numeric_prefix_and_coercion_order() {
+    assert_eq!(
+        run("parseInt('425642754649743400px') === 425642754649743400"),
+        "true"
+    );
+    assert_eq!(
+        run("parseInt('-45276415650732820000.3') === -45276415650732820000"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+        function read(x, r) { return parseInt(x, r); }
+        for (let i = 0; i < 500; ++i) read(i + 0.5, 10);
+        let ok = true;
+        for (let x of [-0, 0, -0.1, -1e-6, 9.999999999999997e-7, 1e-7,
+                       1e21, -1.3e25, 9007199254740991, 9007199254740992,
+                       Infinity, -Infinity, NaN, 42.99, -42.99]) {
+            for (let r of [undefined, 0, -0, 10, 2, 16, 4294967306]) {
+                ok = ok && Object.is(read(x, r), parseInt(String(x), r));
+            }
+        }
+        let log = "";
+        const radix = {valueOf() { log += "r"; return 2; }};
+        const input = {toString() { log += "s"; return "101"; }};
+        let a = read(input, radix), b = read(11.5, radix);
+        try { read(10, {valueOf() { throw 7; }}); } catch (e) { log += e; }
+        [ok, a, b, log, Object.is(parseInt(-0), 0), Object.is(parseInt(-0.2), -0)].join()
+        "#),
+        "true,5,3,srr7,true,true"
+    );
+}
+
+#[test]
+fn unary_math_rechecks_inputs_and_callee_after_numeric_warmup() {
+    assert_eq!(
+        run(r#"
+        function read(x) { return Math.cos(x); }
+        for (let i = 0; i < 1000; ++i) read(i);
+        let log = [];
+        const input = {valueOf() {
+            log.push("coerce");
+            Math.cos = function(y) { return y === input ? 42 : 0; };
+            return 0;
+        }};
+        log.push(read(input), read(input));
+        try { Math.sin({valueOf() { throw 7; }}); } catch (e) { log.push(e); }
+        log.push(Object.is(Math.sin(-0), -0), Number.isNaN(Math.sin()));
+        log.join()
+        "#),
+        "coerce,1,42,7,true,true"
+    );
 }
 
 #[test]
@@ -17498,12 +17705,13 @@ fn interp_layout_probes() {
 
 #[test]
 fn gc_sparse_registry_reindexes_surviving_objects() {
-    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    use crate::value::{gc_registry_stats, gc_snapshot, Object};
+    let mut engine = Engine::new();
     let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
     let survivor = objects.last().unwrap().clone();
     drop(objects);
     let before = gc_registry_stats();
-    gc_restore_registry_slots();
+    engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
     assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
@@ -17790,4 +17998,364 @@ fn gc_weak_entries_require_independently_reachable_keys() {
         engine.interp.gc_collect();
         assert_eq!(entries(&engine), before);
     }
+}
+
+#[test]
+fn jit_literal_test_concat_append_and_remainder_guards() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function check(x) { if (!x) throw Error("guard failed"); }
+            function literal(s) { var re = /(.)(z)/gu; return re.test(s); }
+            function sticky(s) { return /(a)/y.test(s); }
+            function live(s) { var re = /a/g; re.test(s); return re.lastIndex; }
+            function append(a,b) { result += a + b; }
+            function cat(s,x) { return s.concat(x); }
+            function rem(n) { return n % 8; }
+            var result = "", alias;
+            for (var j=0; j<300; j++) {
+                check(literal("az") && !literal("ab") && sticky("a") && !sticky("ba"));
+                check(live("ba") === 2 && cat("s", j) === "s" + j);
+                append("a", "b");
+                check(rem(j) === (j & 7));
+            }
+            check(literal("x😀z") && RegExp.$1 === "😀" && RegExp.$2 === "z");
+            var exec = RegExp.prototype.exec, test = RegExp.prototype.test, saved = [];
+            RegExp.prototype.exec = function() { saved.push(this); return null; };
+            check(!literal("az") && !literal("az") && saved[0] !== saved[1]);
+            RegExp.prototype.exec = exec;
+            Object.defineProperty(RegExp.prototype,"test",{configurable:true,get:function(){
+                saved.push(this); return function() { return this === saved[2]; };
+            }});
+            check(literal("no") && saved.length === 3);
+            Object.defineProperty(RegExp.prototype,"test",{value:test,writable:true,configurable:true});
+            check(!literal({toString:function(){ RegExp.prototype.exec=function(){return null;}; return "az"; }}));
+            RegExp.prototype.exec = exec;
+            check(literal("bz") && RegExp.$1 === "b");
+            alias = result;
+            append(1,2);
+            append("\ud83d", "\ude00");
+            append("", "\ud83d");
+            append("", "\ude00");
+            check(alias.length === 600 && result === alias + "3😀😀");
+            var concat = String.prototype.concat;
+            String.prototype.concat = function(x) { return x; };
+            check(cat("abc", 42) === 42);
+            String.prototype.concat = concat;
+            var caught = false;
+            try { cat("a", {toString:function(){throw 42;}}); } catch(e) { caught = e === 42; }
+            check(caught && cat("a", -0) === "a0");
+            check(Object.is(rem(-0),-0) && Object.is(rem(-8),-0) && rem(-9) === -1);
+            check(rem(10.25) === 2.25 && rem(4294967297) === 1 && rem("13") === 5);
+            check(isNaN(rem(NaN)) && isNaN(rem(Infinity)));
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn regexp_repeated_initial_captures_keep_arrays_fresh_and_offsets_distinct() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function reuse(s, re) {
+                var seen = re.test(s);
+                var a = re.exec(s);
+                if (seen !== !!a) throw Error("wrong success");
+                if (!seen) return "";
+                var key = a.join("/");
+                a[1] = "changed";
+                if (a.groups) a.groups.head = "changed";
+                var b = re.exec(s);
+                if (a === b || b.join("/") !== key || (b.groups && b.groups.head !== b[1]))
+                    throw Error("not fresh");
+                return key;
+            }
+            var first = /(?<head>.)(a)(b)(c)(d)(e)?/u, second = /(.)(a)(b)(c)(d)/;
+            for (var i=0; i<100; i++) {
+                var s = "😀abcd";
+                if (reuse(s,first) !== "😀abcd/😀/a/b/c/d/" || RegExp.$1 !== "😀") throw Error("unicode");
+                if (reuse(s,second) !== "\ude00abcd/\ude00/a/b/c/d") throw Error("units");
+                if (reuse(s,/(foo)/u) || reuse(s,first) === "") throw Error("program");
+                var r = /(a)(b)(c)(d)/g;
+                if (!r.exec(s) || r.lastIndex !== 6 || r.exec(s) !== null || r.lastIndex !== 0) throw Error("start");
+            }
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_append_byte_respects_aliases_capacity_and_unicode() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function build(input, start) {
+                var text = start, saved = [];
+                for (var j = 0; j < input.length; j++) {
+                    if (j % 9 === 0) saved.push(text);
+                    text += input[j];
+                }
+                return [text, saved];
+            }
+            var letters = ["a", "b", "c", "0", "\u0000", "x", "ü", "\ud83d", "\ude00", "Ω"];
+            var seq = [], expected = "", history = [];
+            for (var j = 0; j < 350; j++) {
+                if (j % 9 === 0) history.push(expected);
+                seq.push(letters[j % letters.length]);
+                expected = seq.join("");
+            }
+            var result = build(seq, "");
+            if (expected !== result[0] || history.join("|") !== result[1].join("|")) throw "append";
+            if (build(["a", "b", {toString(){ return "c"; }}], "δ")[0] !== "δabc") throw "coerce";
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_regexp_array_guard_rechecks_elements_bounds_and_program() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exercise() {
+                var data = [], pattern = /item-(\d+)/, reads = 0;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) pattern.exec(data[i]);
+                    return RegExp.$1;
+                }
+                for (var j=0; j<100; ++j) data.push("item-" + j);
+                for (var j=0; j<100; ++j) if (scan(100) !== "99") throw "warm";
+                data[99] = "miss";
+                if (scan(100) !== "98" || scan(35) !== "34") throw "length";
+                pattern = /item-(\d)\d/;
+                if (scan(100) !== "9") throw "program";
+                for (var j=0; j<50; ++j) scan(100);
+                Object.defineProperty(data,99,{get:function(){ ++reads; return "item-21"; }});
+                if (scan(100) !== "2" || reads !== 1) throw "getter";
+                pattern.exec = function(){ ++reads; };
+                scan(100);
+                if (reads !== 102) throw "replacement";
+                return "ok";
+            }
+            exercise();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_regexp_batch_keeps_match_order_and_replays_guard_misses() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exerciseMany() {
+                var a = [], b = [], c = [], re = /A(\d+)/, search = /B(\d+)/g, end = /C(\d+)/;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) {
+                        re.exec(a[i]);
+                        b[i].replace(search, "");
+                        end.exec(c[i]);
+                    }
+                    return RegExp.$1;
+                }
+                for (var k=0; k<40; k++) {
+                    a.push("A" + k);
+                    b.push("B" + (100+k));
+                    c.push("C" + (200+k));
+                }
+                for (var j=0; j<100; j++) {
+                    search.lastIndex = 7;
+                    if (scan(40) !== "239" || search.lastIndex !== 0) throw "reset";
+                }
+                c[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "139") throw "last column";
+                b[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "39") throw "order";
+                if (scan(20) !== "219") throw "bound";
+                re = /B(\d+)/;
+                if (scan(40) !== "238") throw "program";
+                var count = 0;
+                Object.defineProperty(c, 39, {get:function(){count++; return "C501";}});
+                if (scan(40) !== "501" || count !== 1) throw "accessor";
+                return "ok";
+            }
+            exerciseMany();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_borrowed_char_at_checks_actual_method_and_index_effects() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function at(text, i) {
+                if (i < text.length) return text.charAt(i);
+                return "end";
+            }
+            function fetch(text, i) { return text.charAt(i); }
+            for (var k=0; k<200; k++) {
+                if (at("abc", k%3) !== "abc"[k%3] || fetch("xyz", k%3) !== "xyz"[k%3]) throw "bad";
+            }
+            if (at("abc", 1.9)!=="b" || at("a",-1)!=="" || fetch("b", NaN)!=="b") throw "number";
+            if (at("x😀",2)!=="\ude00" || at("",0)!=="end") throw "units";
+            var savedAt = String.prototype.charAt, seen = [];
+            Object.defineProperty(String.prototype, "charAt", {configurable:true, get:function(){
+                seen.push("get"); return function(i){ seen.push(i); return String(this); };
+            }});
+            if (at("ok",1) !== "ok" || seen.join() !== "get,1") throw "getter";
+            Object.defineProperty(String.prototype, "charAt", {configurable:true,writable:true,value:savedAt});
+            var index = {valueOf:function(){seen.push("index");return 0;}};
+            if (at("abc", index) !== "a" || seen.join() !== "get,1,index,index") throw "coercion";
+            var obj = {get length(){seen.push("len"); return 1;}, charAt:function(){return "obj";}};
+            if (at(obj,0) !== "obj" || seen.pop() !== "len") throw "object";
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_script_numeric_loops_preserve_order_and_completion() {
+    assert_eq!(
+        run_jit("var x=4294967297.25,i;for(i=0;i<4;i++){ x = (x << 1) | i; x += 0.5; }"),
+        "23.5"
+    );
+    assert_eq!(run_jit("var i=0; for(;i<=5;i++) i += 1;"), "5");
+    assert_eq!(run_jit("var i=3; for(;i<2;i++) i += 1;"), "undefined");
+    assert_eq!(
+        run_jit(
+            r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        if(!Object.is(c,-0) || i!==0) throw "sign";
+        [a,b,c,d,i].join();
+    "#
+        ),
+        run(r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        [a,b,c,d,i].join();
+    "#)
+    );
+}
+
+#[test]
+fn jit_script_numeric_loop_guards_run_after_initializer() {
+    assert_eq!(
+        run_jit(
+            r#"
+        var count=0,i,obs=1;
+        globalThis.x=42;
+        function change() {
+            Object.defineProperty(globalThis,"x",{get(){count++;return obs},set(v){count++;obs=v}});
+            return 0;
+        }
+        for(i=change();i<4;i++) x += i;
+        if(count!==8 || obs!==7) throw "accessor";
+        globalThis.y=100;
+        let y=2;
+        for(i=0;i<3;i++) y *= 2;
+        if(y!==16 || globalThis.y!==100) throw "shadow";
+        Object.defineProperty(globalThis,"z",{value:2,writable:false});
+        for(i=0;i<2;i++) z += i;
+        if(z!==2) throw "readonly";
+        var obj={valueOf(){throw 21}}, caught=false;
+        try {for(i=0;i<3;i++) obj &= i;} catch(e){caught=e===21}
+        if(!caught || i!==0) throw "conversion";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_positional_constructor_defaults_and_invalidation() {
+    assert_eq!(
+        run_jit(
+            r#"
+        function Row(a,b){ this.a=a?a:42; this.b=b?b:"missing"; }
+        var o={valueOf(){ throw "conversion"; }};
+        for(var i=0;i<500;i++) {
+            var r=new Row(o,o), s=new Row(-0,NaN);
+            if(r.a!==o || r.b!==o || s.a!==42 || s.b!=="missing") throw "default";
+        }
+        if(new Row(false).b!=="missing" || new Row("",null,o).a!==42) throw "arity";
+        var seen;
+        Object.defineProperty(Row.prototype,"a",{set(v){seen=v}});
+        var changed=new Row(0,o);
+        if(seen!==42 || changed.hasOwnProperty("a") || changed.b!==o) throw "prototype";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_computed_method_keeps_receiver_and_retries_before_arguments() {
+    let src = r#"
+        var hits = "", calls = 0;
+        function call(a, k) { return a[k](++calls); }
+        function f(v) { return this.x + v; }
+        var a = [f, f];
+        a.x = 7;
+        var sum = 0;
+        for (var j = 0; j < 1000; j++) sum += call(a, j & 1);
+        Object.setPrototypeOf(a, {0: f});
+        delete a[0];
+        var inherited = call(a, -0);
+        Object.defineProperty(a, 1, {get: function() { hits += 'g'; this.x++; return f }});
+        var accessor = call(a, 1);
+        var key = {toString: function() { hits += 'k'; return '1' }};
+        var keyed = call(a, key);
+        var proxy = new Proxy(a, {get: function(t,k,r) { hits += k; return Reflect.get(t,k,r) }});
+        var trapped = call(proxy, 0);
+        Object.defineProperty(a, 2, {get: function() { throw 37 }});
+        try { call(a, 2) } catch (e) { hits += e }
+        a[3] = 1;
+        try { call(a, 3) } catch (e) { hits += e.name }
+        var tmp = call([function() { return this.length }], 0);
+        [sum, inherited, accessor, keyed, trapped, hits, calls, tmp].join('/');
+    "#;
+    assert_eq!(run_jit(src), "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1");
+}
+
+#[test]
+fn jit_nested_math_validates_all_targets_before_effects() {
+    let src = r#"
+        function distance(x,y){ return Math.floor(Math.sqrt(x*x+y*y)-Math.sqrt(y)/2); }
+        function sample(x){ return Math.sqrt((x+Math.random())/(Math.random()+1)); }
+        function nested(x){ return Math.floor(Math.sqrt(x)); }
+        var hash=0;
+        for(var i=0;i<2500;i++) {
+            var n=sample(i);
+            if(!(n>=Math.sqrt(i/2) && n<=Math.sqrt(i+1))) throw "range";
+            hash=(31*hash+distance(i,i%25)+nested(i))|0;
+        }
+        if(!Object.is(nested(-0),-0) || !Number.isNaN(nested(-1))) throw "specials";
+        var saved=Math.sqrt, log=[];
+        Object.defineProperty(Math,"sqrt",{configurable:true,get(){log.push("S");return saved;}});
+        Object.defineProperty(Math,"floor",{configurable:true,get(){
+            log.push("F");return function(x){log.push(x);return x+7;};
+        }});
+        var result=nested({valueOf(){log.push("V");return 16;}});
+        if(result!==11 || log.join()!=="F,S,V,4") throw "lookup order";
+        Math.random=function(){log.push("R");return 1;};
+        if(sample(7)!==2 || log.join()!=="F,S,V,4,S,R,R") throw "replacement";
+        hash;
+    "#;
+    assert_eq!(run_jit(src), run(src));
 }

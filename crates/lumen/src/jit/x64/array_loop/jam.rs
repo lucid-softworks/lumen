@@ -56,7 +56,9 @@ impl Nest {
         let inner = Plan::build(src, back, jump - 2)?;
         let g = &inner.guards;
         if g.reverse
-            || g.streams.iter().any(|st| st.index.offset.is_some())
+            || g.streams
+                .iter()
+                .any(|st| st.index.scale.is_some() || st.index.offset.is_some())
             || matches!(
                 g.bound,
                 Bound::Field(..) | Bound::Length(_) | Bound::Countdown
@@ -155,7 +157,12 @@ impl Nest {
             }
             init.push(inst);
         }
-        if depth != 0 || g.streams.iter().any(|st| locals.contains(&st.array)) {
+        if depth != 0
+            || g.streams.iter().any(|st| match st.array {
+                super::Base::Local(s) => locals.contains(&s),
+                _ => true,
+            })
+        {
             return None;
         }
         Some(Self {
@@ -283,8 +290,14 @@ impl Nest {
             for (r, n) in vals[local(st.index.slot)].iter().enumerate() {
                 offsets[r] = natural(*n + f64::from(st.index.delta))?;
             }
-            let [data, indices, entries] =
-                view(st.array, *offsets.iter().max()? + count, st.write)?;
+            let [data, indices, entries] = view(
+                match st.array {
+                    super::Base::Local(s) => s,
+                    _ => return None,
+                },
+                *offsets.iter().max()? + count,
+                st.write,
+            )?;
             // A common row stride permits sharing one index register
             // across all loads and stores, including aliased streams.
             if i == 0 {

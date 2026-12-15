@@ -261,6 +261,31 @@ fn smuggled_low(c: char) -> Option<u16> {
     smuggled(c).filter(|u| (0xDC00..0xE000).contains(&(*u as u32)))
 }
 
+/// Format exact i32 operands without allocating an intermediate JS string.
+/// The round-trip guard also accepts -0, whose string representation is "0".
+pub(crate) fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
+    let integer = n as i32;
+    if integer as f64 != n {
+        return None;
+    }
+    let mut magnitude = integer.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if integer < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // Every byte written above is an ASCII digit or a leading minus.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) })
+}
+
 /// String concatenation with the canonical-form fix-up: a smuggled high surrogate at the end of
 /// `a` followed by a smuggled low surrogate at the start of `b` combines into the astral scalar,
 /// so `"\uD834" + "\uDF06"` equals the literal `"𝌆"`.

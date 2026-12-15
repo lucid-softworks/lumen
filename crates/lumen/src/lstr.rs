@@ -139,6 +139,29 @@ impl LStr {
         self.hdr().strong.get()
     }
 
+    /// Check both suffixes before the first write so a declined fused
+    /// append can replay both original additions without rolling back.
+    #[inline]
+    pub(crate) fn append_pair_in_place(&mut self, a: &str, b: &str) -> bool {
+        let h = self.hdr();
+        if h.strong.get() != 1
+            || self.len() + a.len() + b.len() > (h.cap.get() & !ASCII_HINT) as usize
+        {
+            return false;
+        }
+        // Both writes are covered by the capacity and uniqueness checks
+        // above. Publish the new length only after initializing both spans.
+        let len = h.len.get() as usize;
+        unsafe {
+            let end = (self.p.as_ptr() as *mut u8).add(HDR + len);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), end, a.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), end.add(a.len()), b.len());
+        }
+        h.len.set((len + a.len() + b.len()) as u32);
+        self.and_ascii(a.is_ascii() && b.is_ascii());
+        true
+    }
+
     /// Append in place when this is the ONLY reference and capacity suffices. Returns false
     /// (without modifying anything) otherwise — the caller copies. The unique-owner requirement
     /// is what makes the mutation invisible: no other handle can observe the content, and the

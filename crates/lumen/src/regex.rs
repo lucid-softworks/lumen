@@ -19,7 +19,7 @@ pub(crate) enum Captures {
         len: u8,
         spans: [Option<(usize, usize)>; INLINE_CAPTURES],
     },
-    Heap(Box<[Option<(usize, usize)>]>),
+    Heap(Rc<[Option<(usize, usize)>]>),
 }
 
 impl Captures {
@@ -45,7 +45,7 @@ impl Captures {
                     _ => None,
                 });
             }
-            Captures::Heap(spans.into_boxed_slice())
+            Captures::Heap(spans.into())
         }
     }
 
@@ -628,6 +628,9 @@ impl ShortUtf16 {
 }
 
 struct FirstMatch {
+    // Present only for a successful full exec with subgroups. A missing
+    // span represents a cached failure even when no groups were requested.
+    groups: Option<Box<Captures>>,
     replacement: Option<(crate::lstr::LStr, crate::lstr::LStr)>,
     continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
@@ -1103,6 +1106,39 @@ impl Regex {
         }
     }
 
+    /// Share immutable capture offsets with whole-match queries. Only use
+    /// this for the initial search on a prepared subject. Avoid retaining
+    /// unbounded group vectors. Array creation, lastIndex and legacy statics
+    /// still run for every JS call, including on a hit.
+    pub(crate) fn initial_captures(&self, text: &ReText) -> Option<Captures> {
+        if self.literal_ascii.is_some() || self.ngroups > 32 {
+            return self.exec_text_shared(text, 0);
+        }
+        if let Some(hit) = text.first_match.borrow().as_ref() {
+            if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
+                let span = hit.span?;
+                if self.ngroups == 0 {
+                    return Some(Captures::one(span));
+                }
+                if let Some(groups) = &hit.groups {
+                    return Some((**groups).clone());
+                }
+            }
+        }
+        let result = self.exec_text_shared(text, 0);
+        text.first_match.replace(Some(FirstMatch {
+            groups: result
+                .as_ref()
+                .filter(|_| self.ngroups != 0)
+                .map(|c| Box::new(c.clone())),
+            replacement: None,
+            continuation: None,
+            program: Rc::downgrade(&self.identity),
+            span: result.as_ref().and_then(|c| c[0]),
+        }));
+        result
+    }
+
     /// A complete global search from zero with exactly one match has a
     /// stable literal substitution. Keep at most one short pair alongside
     /// its span. The caller still runs both searches and updates statics.
@@ -1156,6 +1192,7 @@ impl Regex {
         }
         let span = search();
         text.first_match.replace(Some(FirstMatch {
+            groups: None,
             replacement: None,
             continuation: None,
             program: Rc::downgrade(&self.identity),
