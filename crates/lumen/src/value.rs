@@ -1522,10 +1522,20 @@ pub(crate) fn canonical_index(k: &str) -> Option<u32> {
     if first == b'0' {
         return (bytes.len() == 1).then_some(0);
     }
-    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+    // The first digit is already validated. Parse the remaining bytes
+    // once, widening to cover the largest possible ten-digit candidate.
+    if bytes.len() > 10 {
         return None;
     }
-    k.parse::<u32>().ok().filter(|&n| n != u32::MAX)
+    let mut index = u64::from(first - b'0');
+    for &b in &bytes[1..] {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        index = index * 10 + u64::from(digit);
+    }
+    (index < u64::from(u32::MAX)).then_some(index as u32)
 }
 
 /// Convenience: define a plain own data property by key/value.

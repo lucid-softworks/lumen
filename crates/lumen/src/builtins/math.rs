@@ -360,6 +360,20 @@ macro_rules! scalar_methods {
                 None
             }
 
+            // Only pure unary Math operations can run in a numeric fill.
+            // Other scalar tags can have different coercion or exit rules.
+            pub(crate) fn unary_intrinsic(native: usize) -> Option<extern "C" fn(f64) -> f64> {
+                $(
+                    if native == $entry as *const () as usize {
+                        extern "C" fn apply(n: f64) -> f64 {
+                            n.$op()
+                        }
+                        return Some(apply);
+                    }
+                )+
+                None
+            }
+
             pub(crate) fn evaluate(tag: u8, n: f64) -> Option<f64> {
                 match tag {
                     t if t == Tag::Decimal as u8 => globals::decimal_prefix(n),

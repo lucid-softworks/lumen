@@ -32,9 +32,12 @@ pub(super) fn emit(
     if !matches!(g.bound, Bound::Countdown)
         || g.reverse
         || g.streams.len() < 2
-        || g.streams
-            .iter()
-            .any(|s| s.index.delta != 0 || s.index.offset.is_some())
+        || g.streams.iter().any(|s| {
+            !matches!(s.array, super::Base::Local(_))
+                || s.index.scale.is_some()
+                || s.index.delta != 0
+                || s.index.offset.is_some()
+        })
         || g.increments
             .iter()
             .any(|&s| !g.streams.iter().any(|v| v.index.slot == s))
@@ -61,7 +64,10 @@ pub(super) fn emit(
     for (i, s) in g.streams.iter().enumerate() {
         index(a, s.index.slot, miss);
         a.bytes(&[0x49, 0x89, 0xc1]); // start
-        let off = 16 * i32::from(s.array);
+        let super::Base::Local(slot) = s.array else {
+            unreachable!()
+        };
+        let off = 16 * i32::from(slot);
         a.mem(&[0x41, 0x80], 0xbf, off);
         a.bytes(&[8]);
         a.jcc(0x85, miss);

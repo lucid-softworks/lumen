@@ -2899,9 +2899,19 @@ fn make_sparse_array(i: &mut Interp, len: usize) -> Result<Value, Value> {
 }
 
 fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<Value, Value> {
+    array_species_result(i, original, len).map(|(result, _)| result)
+}
+
+// Only the default path guarantees a fresh, unexposed target. A custom
+// species can return a proxy or even the source array itself.
+fn array_species_result(
+    i: &mut Interp,
+    original: &Value,
+    len: usize,
+) -> Result<(Value, bool), Value> {
     // IsArray pierces proxies (a proxy over an array is an array).
     if !json_is_array(i, original)? {
-        return make_sparse_array(i, len);
+        return make_sparse_array(i, len).map(|v| (v, true));
     }
     let mut c = ab(i.get_member(original, "constructor"))?;
     // A constructor that is another realm's %Array% counts as the default (its @@species is
@@ -2916,7 +2926,7 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
                 )
             });
             if foreign_array {
-                return make_sparse_array(i, len);
+                return make_sparse_array(i, len).map(|v| (v, true));
             }
         }
     }
@@ -2929,18 +2939,44 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
         }
     }
     if matches!(c, Value::Undefined) {
-        return make_sparse_array(i, len);
+        return make_sparse_array(i, len).map(|v| (v, true));
     }
     let array_ctor = i.global.borrow().props.get("Array").map(|p| p.value());
     if let (Value::Obj(s), Some(Value::Obj(ac))) = (&c, &array_ctor) {
         if Rc::ptr_eq(s, ac) {
-            return make_sparse_array(i, len);
+            return make_sparse_array(i, len).map(|v| (v, true));
         }
     }
     if !is_constructor_value(&c) {
         return Err(i.make_error("TypeError", "Array @@species is not a constructor"));
     }
-    ab(i.construct(c, &[Value::Num(len as f64)]))
+    ab(i.construct(c, &[Value::Num(len as f64)])).map(|v| (v, false))
+}
+
+// Validate the entire interval after all observable coercion and species
+// lookups. Holes, accessors and proxies need the ordinary HasProperty/Get
+// sequence. A failed probe has performed no observable operations.
+fn own_array_values(i: &Interp, o: &Gc, start: usize, count: usize) -> Option<Vec<Value>> {
+    if count == 0
+        || count > MAX_ARRAY_OP_LEN
+        || start.checked_add(count)? > u32::MAX as usize
+        || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
+    {
+        return None;
+    }
+    let b = o.try_borrow().ok()?;
+    if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(count.min(1024));
+    for k in start..start + count {
+        let p = b.props.get_index(k as u32)?;
+        if p.accessor() {
+            return None;
+        }
+        values.push(p.value());
+    }
+    Some(values)
 }
 
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
@@ -5152,7 +5188,19 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let result = array_species_create(i, &this, count)?;
+        let (result, fresh) = array_species_result(i, &this, count)?;
+        if fresh {
+            if let Some(values) = own_array_values(i, &o, start as usize, count) {
+                let mut out = result.as_obj().unwrap().borrow_mut();
+                let numeric = values.iter().all(|v| matches!(v, Value::Num(_)));
+                out.props.reserve_dense_exact(count, numeric);
+                for v in values {
+                    out.props.push_dense(Property::plain(v));
+                }
+                drop(out);
+                return Ok(result);
+            }
+        }
         let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;
@@ -5242,7 +5290,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(&ap, "concat", 1, |i, this, args| {
         // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
         let recv = Value::Obj(arr_to_object(i, &this)?);
-        let result = array_species_create(i, &recv, 0)?;
+        let (result, fresh) = array_species_result(i, &recv, 0)?;
         let mut n = 0u64;
         let items: Vec<Value> = std::iter::once(recv).chain(args.iter().cloned()).collect();
         for v in &items {
@@ -5267,6 +5315,17 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 }))? as u64;
                 if n + len > 9007199254740991 {
                     return Err(i.make_error("TypeError", "concat result is too long"));
+                }
+                if fresh && n + len <= MAX_ARRAY_OP_LEN as u64 {
+                    if let Some(values) = own_array_values(i, v.as_obj().unwrap(), 0, len as usize) {
+                        let mut out = result.as_obj().unwrap().borrow_mut();
+                        if matches!(out.props.length_property().map(|p| p.value()), Some(Value::Num(x)) if x == n as f64)
+                            && out.props.extend_packed_array(values).is_some()
+                        {
+                            n += len;
+                            continue;
+                        }
+                    }
                 }
                 for k in 0..len {
                     let key = k.to_string();
@@ -9724,4 +9783,32 @@ fn to_exponential(x: f64, f: usize, shortest: bool) -> String {
         format!("{}.{}", &ds[..1], &ds[1..])
     };
     format!("{sign}{m}{}", fmt_exp(exp))
+}
+
+#[test]
+fn array_copy_observes_species_holes_and_accessors() {
+    let mut e = crate::Engine::new();
+    e.eval(r#"
+        var a=[1,2,3], seen=[];
+        var copy=a.slice({valueOf(){a[0]=8;return 0}});
+        if(copy.join()!=="8,2,3")throw 1;
+        a.constructor={get [Symbol.species](){a[1]=7;return undefined}};
+        if(a.slice(1).join()!=="7,3")throw 2;
+        var b=[2,3];
+        Object.defineProperty(b,Symbol.isConcatSpreadable,{get(){a[0]=0;b[1]=9;return true}});
+        if(a.concat(b).join()!=="8,7,3,2,9")throw 3;
+        Object.defineProperty(b,0,{get(){delete b[1];return 4}});
+        var c=[,1].concat(b,[6]);
+        if(0 in c || 3 in c || c.length!==5 || c[2]!==4 || c[4]!==6)throw 4;
+        var target=new Proxy({}, {defineProperty(o,k,d){seen.push(k);return Reflect.defineProperty(o,k,d)}});
+        a.constructor={[Symbol.species]:function(){return target}};
+        if(a.slice()!==target || seen.join()!=="0,1,2,length")throw 5;
+        a.constructor={[Symbol.species]:function(){return a}};
+        if(a.slice(1)!==a || a.join()!=="7,3")throw 6;
+        var keys=[];
+        keys["4294967295"]=1;keys["01"]=2;keys["9999999999"]=3;
+        if(keys.length!==0)throw 7;
+        keys["4294967294"]=4;
+        if(keys.length!==4294967295)throw 8;
+    "#,false).unwrap();
 }
