@@ -90,6 +90,51 @@ thread_local! {
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
 
+    #[test]
+    fn global_parent_rechecks_shadowing_shape_and_accessors() {
+        for tier in [Tier::Interp, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(
+                    r#"
+                globalThis.shared = 3;
+                let log=[];
+                function make() {
+                    eval('var spare=1');
+                    return [function(){return shared},function(){return spare}];
+                }
+                let read=make()[0];
+                for(let i=0;i<500;i++)if(read()!==3)throw i;
+                globalThis.shared=4;
+                log.push(read());
+                Object.defineProperty(globalThis,'shared',{get(){log.push('get');return 6},
+                    configurable:true});
+                log.push(read());
+                delete globalThis.shared;
+                try{read()}catch(e){log.push(e.name)}
+                globalThis.shared=9;
+                log.push(read());
+                (function(){
+                    eval('var spare=0');
+                    function get(){return shared}
+                    for(let i=0;i<500;i++)if(get()!==9)throw i;
+                    eval('var shared=8');
+                    log.push(get(),read());
+                })();
+                log.join(',')
+            "#,
+                    false,
+                )
+                .unwrap();
+            match result {
+                Completion::Value(v) => assert_eq!(v, "4,get,6,ReferenceError,9,8,9"),
+                Completion::Throw { name, message } => panic!("{name}: {message}"),
+            }
+        }
+    }
+
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
