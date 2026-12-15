@@ -1755,25 +1755,7 @@ fn emit_code(
                 string_call_end = end;
             }
         }
-        if pc >= scalar_end && matches!(op, Op::LoadName(..) | Op::LoadNameForCall(..) | Op::LoadLocal(_) | Op::Const(_)) {
-            if let Some(entries) = prop_probes {
-                if let Some(end) = scalar::emit(
-                    &mut a,
-                    chunk,
-                    &pcs,
-                    pc,
-                    layout,
-                    &leaders,
-                    ilayout,
-                    entries[6],
-                    &mut scalar_read_stub,
-                    &mut typed_store_stub,
-                    None,
-                ) {
-                    scalar_end = end;
-                }
-            }
-        }
+        // Give whole regions first refusal before fusing their condition.
         // A declined region leaves every original bytecode entry available.
         let region = match op {
             Op::LoadLocal(_) => {
@@ -1797,6 +1779,30 @@ fn emit_code(
             a.jcc(0x84, pcs[exit]);
             a.bytes(&[0x83, 0xf8, 2]);
             a.jcc(0x84, unwind);
+        }
+        if pc >= scalar_end
+            && matches!(
+                op,
+                Op::LoadName(..) | Op::LoadNameForCall(..) | Op::LoadLocal(_) | Op::Const(_)
+            )
+        {
+            if let Some(entries) = prop_probes {
+                if let Some(end) = scalar::emit(
+                    &mut a,
+                    chunk,
+                    &pcs,
+                    pc,
+                    layout,
+                    &leaders,
+                    ilayout,
+                    entries[6],
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
+                    None,
+                ) {
+                    scalar_end = end;
+                }
+            }
         }
         match op {
             Op::MakeObject(..) => a.helper_spflag(super::H_MAKE_OBJECT, pc as u32, unwind),
@@ -2226,9 +2232,23 @@ fn emit_code(
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
                 ) {
-                    if *target as usize >= region_end && prop_probes.is_some_and(|p|scalar::region::emit(
-                        &mut a,chunk,&pcs,*target as usize,pc,layout,&leaders,ilayout,p[6],&mut scalar_read_stub,&mut typed_store_stub
-                    )) {
+                    if *target as usize >= region_end
+                        && prop_probes.is_some_and(|p| {
+                            scalar::region::emit(
+                                &mut a,
+                                chunk,
+                                &pcs,
+                                *target as usize,
+                                pc,
+                                layout,
+                                &leaders,
+                                ilayout,
+                                p[6],
+                                &mut scalar_read_stub,
+                                &mut typed_store_stub,
+                            )
+                        })
+                    {
                         region_end = pc + 1;
                         continue;
                     }
