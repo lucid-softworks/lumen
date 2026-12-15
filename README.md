@@ -1,9 +1,10 @@
 # lumen
 
 Lumen is a JavaScript **engine** written from scratch in Rust and a **runtime**
-that adds an event loop and host APIs. On Linux x86-64, the CLI defaults to
-the bytecode VM, `mimalloc`, and stackful fibers backed by `corosensei`.
-The standalone engine defaults to the JIT and builds with only the Rust standard library.
+that adds an event loop and host APIs. Both the standalone engine and the CLI
+default to the JIT where supported. On Linux x86-64, the CLI also uses
+`mimalloc` and stackful fibers backed by `corosensei` by default.
+The standalone engine builds with only the Rust standard library.
 
 ## The engine (`crates/lumen`)
 
@@ -22,10 +23,9 @@ A lexer, parser, and **three execution tiers**:
   object fields in registers. Other architectures use the bytecode VM.
 
 Select a tier with `--tier=interp|bytecode|jit` before the script name or set
-`LUMEN_TIER`. A command-line choice takes precedence. The standalone engine
-and the CLI on other platforms default to JIT where supported. Functions
-tier up after a call-count threshold, or immediately for bodies with loops.
-For long-running, CPU-intensive programs, try `lumen-cli --tier=jit file.js`.
+`LUMEN_TIER`. A command-line choice takes precedence. Functions tier up
+after a call-count threshold, or immediately for bodies with loops.
+To use the bytecode VM for one run, try `lumen-cli --tier=bytecode file.js`.
 
 The language surface: generators and `async`/`await` running on stackful coroutines (async
 bodies suspend on the bytecode VM itself), full `RegExp` (including `\p{…}` and inline
@@ -235,8 +235,8 @@ stack and captures until process exit. The allocator can also use more
 resident memory, particularly with Linux transparent huge pages.
 
 Use `cargo build --release -p lumen-cli --no-default-features` to restore the
-standard-library allocator, pooled worker threads and JIT default.
-The standalone engine and other platforms keep their previous defaults.
+standard-library allocator and pooled worker threads. To build a Linux
+x86-64 CLI that defaults to bytecode, use `--features bytecode-default`.
 
 See the [locked Vite comparison](docs/benchmarks/vite-profiled-2026-11-20/README.md)
 for measured build times, memory costs, validation limits, and reproduction commands.
