@@ -11,7 +11,7 @@ pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Resu
 macro_rules! unary_intrinsics {
     ($($name:ident => $op:ident),* $(,)?) => {
         $(
-            fn $name(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, Value> {
+            pub(crate) fn $name(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, Value> {
                 Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.$op()))
             }
         )*
