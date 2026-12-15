@@ -34,6 +34,8 @@ pub(crate) mod graph;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
+#[path = "jit/x64/numeric_store.rs"]
+mod numeric_store;
 #[path = "jit/x64/ssa.rs"]
 mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
@@ -1632,6 +1634,7 @@ fn emit_code(
     let mut field_run_end = 0;
     let mut string_call_end = 0;
     let mut indexed_end = 0;
+    let mut numeric_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1741,6 +1744,11 @@ fn emit_code(
         {
             if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
                 string_call_end = end;
+            }
+        }
+        if pc >= numeric_end {
+            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc) {
+                numeric_end = end;
             }
         }
         // A declined region leaves every original bytecode entry available.
