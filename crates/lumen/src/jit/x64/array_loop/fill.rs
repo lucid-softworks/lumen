@@ -271,9 +271,9 @@ unsafe fn run(ctx: &JitCtx, p: &Fill, kernel: Kernel) -> Option<()> {
     // The kernel writes one complete row per iteration. Its only calls
     // are non-throwing unary numeric functions. No JS state changes until
     // all rows have been initialized.
-    kernel(args.as_ptr(), start, len);
+    split(start, len, |lo, hi| kernel(args.as_ptr(), lo, hi));
     data.set_len(len * width);
-    let data = Rc::new(data);
+    let data = std::sync::Arc::new(data);
     for (offset, (obj, _)) in outputs.into_iter().enumerate() {
         obj.borrow_mut()
             .props
@@ -285,6 +285,39 @@ unsafe fn run(ctx: &JitCtx, p: &Fill, kernel: Kernel) -> Option<()> {
     #[cfg(test)]
     TRIPS.set(TRIPS.get() + len - start);
     Some(())
+}
+
+/// Split only large collections of independent rows. A worker creation
+/// failure leaves its interval with the caller. No worker sees the VM.
+fn split(start: usize, end: usize, f: impl Fn(usize, usize) + Sync) {
+    let workers = ((end - start) / 32768).clamp(1, 6);
+    if workers == 1 {
+        f(start, end);
+        return;
+    }
+    // Claim ranges on demand. A descheduled worker can hold up only
+    // one chunk, and the caller also drains the queue on spawn failure.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(start);
+    let run = || loop {
+        let lo = next.fetch_add(8192, Ordering::Relaxed);
+        if lo >= end {
+            break;
+        }
+        f(lo, (lo + 8192).min(end));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, &run)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run();
+    });
 }
 
 pub(super) fn emit(

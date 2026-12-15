@@ -14,6 +14,9 @@ mod integer;
 #[path = "array_loop/jam.rs"]
 mod jam;
 #[cfg(target_os = "linux")]
+#[path = "array_loop/memo.rs"]
+mod memo;
+#[cfg(target_os = "linux")]
 #[path = "array_loop/nested.rs"]
 pub(super) mod nested;
 
@@ -78,6 +81,8 @@ pub(in crate::jit) struct Affine {
     scalars: Vec<u16>,
     scratch: Vec<u16>,
     streams: Vec<Stream>,
+    #[cfg(target_os = "linux")]
+    memo: Option<Box<memo::Memo>>,
 }
 
 impl Affine {
@@ -184,6 +189,8 @@ impl Plan {
             scalars: vec![],
             scratch: vec![],
             streams: vec![],
+            #[cfg(target_os = "linux")]
+            memo: None,
         };
         let mut advanced = Vec::new();
         let mut code = Vec::new();
@@ -403,6 +410,10 @@ impl Plan {
         if !stack.is_empty() || peak > 6 || guards.streams.len() > 16 {
             return None;
         }
+        #[cfg(target_os = "linux")]
+        {
+            guards.memo = memo::Memo::plan(&guards, &code, peak).map(Box::new);
+        }
         Some(Self { guards, code, peak })
     }
 }
@@ -579,6 +590,12 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
     for &s in &g.scratch {
         ctx.slots.add(s as usize).write(Value::Num(0.0));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(memo) = &g.memo {
+        if memo::probe(ctx, g, memo, views, count) {
+            return usize::MAX;
+        }
+    }
     count
 }
 
@@ -710,6 +727,14 @@ pub(super) fn emit(
     let repeat = a.label();
     if !countdown::emit(a, guard, layout, size, shadow, miss) {
         setup(a, &pin, size, miss);
+    }
+    #[cfg(target_os = "linux")]
+    let cached = a.label();
+    #[cfg(target_os = "linux")]
+    if guard.memo.is_some() {
+        // A trip count is at most 2^32. MAX indicates a complete hit.
+        a.bytes(&[0x49, 0x83, 0xf8, 0xff]); // cmp r8,-1
+        a.jcc(0x84, cached);
     }
     if guard.reverse {
         a.bytes(&[0x4d, 0x89, 0xc1])
@@ -862,6 +887,13 @@ pub(super) fn emit(
         // The last failed --n >= 0 also decrements the counter.
         super::numeric_loop::constant(a, 0, (-1.0f64).to_bits());
         store(a, 0, guard.counter);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(memo) = &guard.memo {
+            memo.emit_record(a, guard);
+        }
+        a.bind(cached);
     }
     pins.push(pin);
     a.bytes(&[0x48, 0x81, 0xc4]);

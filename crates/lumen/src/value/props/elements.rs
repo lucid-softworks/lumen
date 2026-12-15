@@ -37,7 +37,7 @@ impl Props {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn publish_fill(
         &mut self,
-        data: std::rc::Rc<Vec<f64>>,
+        data: std::sync::Arc<Vec<f64>>,
         offset: usize,
         width: usize,
     ) {
@@ -71,12 +71,15 @@ impl Props {
                 [
                     base.cast_mut().cast(),
                     std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    std::ptr::from_ref(&c.data).cast_mut().cast(),
                 ],
                 c.width,
             ));
         }
-        Some((self.jit_numeric_range(start, end, false)?, 1))
+        let mut view = self.jit_numeric_range(start, end, false)?;
+        // Read-only views use the last word for immutable backing identity.
+        view[2] = std::ptr::null_mut();
+        Some((view, 1))
     }
 
     /// Publish a complete numeric fill, preserving the existing length descriptor.

@@ -77,7 +77,7 @@ impl Drop for InlinePacked {
 // independently on its first write. No JS references are held by the data.
 #[derive(Clone)]
 pub(super) struct Column {
-    pub(super) data: Rc<Vec<f64>>,
+    pub(super) data: std::sync::Arc<Vec<f64>>,
     pub(super) offset: usize,
     pub(super) width: usize,
     pub(super) properties: OnceCell<Vec<Property>>,
@@ -244,7 +244,9 @@ impl DenseStorage {
         }
     }
     pub(in crate::value) fn packed_is_some(&self) -> bool {
-        self.column.is_some() || self.packed_ref().is_some()
+        self.0.as_deref().is_some_and(|dense| {
+            dense.packed.is_some() || dense.inline_packed.len != 0 || dense.column.is_some()
+        })
     }
     pub(in crate::value) fn set_index(
         &mut self,
