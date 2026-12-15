@@ -6074,6 +6074,14 @@ impl Chunk {
             _ => None,
         }
     }
+    /// A first-stage compile can run before the name sites are warm.
+    /// Permit the existing one-shot recompile to consume the observed
+    /// element kinds even if no JS call can be inlined.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn has_view_feedback(&self) -> bool {
+        self.name_feedback.iter().any(|f| matches!(f.get(), NameFeedback::View(_)))
+            && self.ops.iter().any(|op| matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop))
+    }
     /// Name-cache hit check (see [`NameIc`] for the validation story): a pointer compare, a
     /// generation compare, and a value clone. `None` = miss (including TDZ — the slow path
     /// throws the proper error).

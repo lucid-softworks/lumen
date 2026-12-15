@@ -5911,7 +5911,11 @@ impl Interp {
                     && crate::jit::x64::graph::local_inputs(chunk))))
         .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
-        if plan.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let specialize_views = chunk.has_view_feedback();
+        #[cfg(not(target_arch = "x86_64"))]
+        let specialize_views = false;
+        if plan.is_empty() && !specialize_views {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);
