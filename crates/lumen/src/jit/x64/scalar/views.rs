@@ -5,9 +5,29 @@
 use super::{owner, Asm};
 use crate::value::{JitLayout, TaKind};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Views(Vec<(u32, TaKind)>);
 impl Views {
+    pub(super) fn guard(
+        &mut self,
+        a: &mut Asm,
+        layout: &JitLayout,
+        name: u32,
+        binding: usize,
+        kind: TaKind,
+        borrow: usize,
+        miss: usize,
+    ) {
+        owner(a, binding, borrow, miss);
+        a.bytes(&[0x31, 0xc0]);
+        super::super::typed::probe(a, layout, miss, None);
+        a.bytes(&[0x83, 0xf9, kind as u8]);
+        a.jcc(0x85, miss);
+        if !cfg!(windows) && self.0.len() < 8 {
+            a.bytes(&[0x66, 0x4d, 0x0f, 0x6e, 0xc0 | (self.0.len() as u8) << 3]);
+            self.0.push((name, kind));
+        }
+    }
     pub(super) fn access(
         &mut self,
         a: &mut Asm,
@@ -28,15 +48,7 @@ impl Views {
         if let Some(i) = self.0.iter().position(|entry| *entry == (name, kind)) {
             a.bytes(&[0x66, 0x4d, 0x0f, 0x7e, 0xc0 | (i as u8) << 3]); // r8 = xmm8+i
         } else {
-            owner(a, binding, borrow, miss);
-            a.bytes(&[0x31, 0xc0]);
-            super::super::typed::probe(a, layout, miss, None);
-            a.bytes(&[0x83, 0xf9, kind as u8]);
-            a.jcc(0x85, miss);
-            if !cfg!(windows) && self.0.len() < 8 {
-                a.bytes(&[0x66, 0x4d, 0x0f, 0x6e, 0xc0 | (self.0.len() as u8) << 3]);
-                self.0.push((name, kind));
-            }
+            self.guard(a, layout, name, binding, kind, borrow, miss);
         }
         a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | index]); // rax = truncate(key)
         a.bytes(&[0x49, 0x3b, 0x40, 16]); // unsigned comparison rejects invalid conversion

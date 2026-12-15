@@ -1642,6 +1642,7 @@ fn emit_code(
     let mut field_run_end = 0;
     let mut string_call_end = 0;
     let mut scalar_end = 0;
+    let mut region_end = 0;
     let mut indexed_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
@@ -1767,6 +1768,7 @@ fn emit_code(
                     entries[6],
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
+                    None,
                 ) {
                     scalar_end = end;
                 }
@@ -2224,6 +2226,12 @@ fn emit_code(
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
                 ) {
+                    if *target as usize >= region_end && prop_probes.is_some_and(|p|scalar::region::emit(
+                        &mut a,chunk,&pcs,*target as usize,pc,layout,&leaders,ilayout,p[6],&mut scalar_read_stub,&mut typed_store_stub
+                    )) {
+                        region_end = pc + 1;
+                        continue;
+                    }
                     #[cfg(target_os = "linux")]
                     a.jmp(loop_resume[*target as usize]);
                     #[cfg(not(target_os = "linux"))]

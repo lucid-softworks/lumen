@@ -8,15 +8,7 @@ use crate::interpreter::InterpLayout;
 use crate::jit::{JitCode, JitCtx};
 use std::mem::offset_of;
 
-pub(super) fn invoke(
-    a: &mut Asm,
-    layout: &crate::value::JitLayout,
-    interp: &InterpLayout,
-    cache: usize,
-    dst: u8,
-    count: u8,
-    miss: usize,
-) {
+pub(super) fn resolve(a: &mut Asm, layout: &crate::value::JitLayout, cache: usize, miss: usize) {
     // r10 is the live borrowed callee. The first IC way must still
     // describe that function in this realm and code generation.
     a.bytes(&[0x49, 0x81, 0xc2]);
@@ -37,6 +29,23 @@ pub(super) fn invoke(
     a.bytes(&(offset_of!(JitCtx, genv) as i32).to_le_bytes());
     a.mem(&[0x49, 0x3b], 0x80, offset_of!(CallIc, global_env) as i32);
     a.jcc(0x85, miss);
+    a.mem(&[0x49, 0x8b], 0x80, offset_of!(CallIc, code) as i32);
+}
+
+pub(super) fn invoke(
+    a: &mut Asm,
+    layout: &crate::value::JitLayout,
+    interp: &InterpLayout,
+    cache: usize,
+    dst: u8,
+    count: u8,
+    cached: bool,
+    miss: usize,
+) {
+    if !cached {
+        resolve(a, layout, cache, miss);
+        a.bytes(&[0x49, 0x89, 0xc0]); // r8 = JitCode
+    }
     a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // interp
     a.mem(&[0x41, 0x81], 0xbb, interp.depth as i32);
     a.bytes(&crate::interpreter::MAX_EVAL_DEPTH.to_le_bytes());
@@ -49,7 +58,11 @@ pub(super) fn invoke(
         a.bytes(&[0x0f, 0x28, 0xf8]);
     } // preserve lhs in xmm7
     a.bytes(&[0x0f, 0x28, 0xf0 | dst]); // xmm6 = argument
-    a.mem(&[0x49, 0x8b], 0x80, offset_of!(CallIc, code) as i32);
+    if cached {
+        a.bytes(&[0x48, 0x89, 0xf0]);
+    } else {
+        a.bytes(&[0x4c, 0x89, 0xc0]);
+    }
     a.bytes(&[0xb9]);
     a.bytes(&super::super::numeric_call::REGISTER.to_le_bytes());
     a.bytes(&[0xff, 0x90]);

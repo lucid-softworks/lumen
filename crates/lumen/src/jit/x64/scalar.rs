@@ -4,6 +4,8 @@
 use super::{Asm, Op, Source};
 #[path = "scalar/calls.rs"]
 mod calls;
+#[path = "scalar/region.rs"]
+pub(super) mod region;
 #[path = "scalar/views.rs"]
 mod views;
 
@@ -157,11 +159,12 @@ pub(super) fn emit(
     borrow: usize,
     element_stub: &mut Option<(usize, usize)>,
     stores: &mut Option<(usize, usize, usize, usize)>,
+    region: Option<&region::Region>,
 ) -> Option<usize> {
     let ops = source.jit_ops();
     let mut start = pc;
     let mut view = None;
-    let mut known = views::Views::default();
+    let mut known = region.map(|r| r.views.clone()).unwrap_or_default();
     let mut numeric = Vec::new();
     let fallback = a.label();
     // Successful straight-line runs only touch trivial local slots and
@@ -181,7 +184,20 @@ pub(super) fn emit(
         if last + 1 >= pcs.len() {
             break;
         }
-        let miss = if start == pc { fallback } else { pcs[start] };
+        if region.is_some()
+            && (leaders[start + 1..=last].iter().any(|&v| v)
+                || !matches!(
+                    ops[last],
+                    Op::JumpIfFalse(_) | Op::SetElemDrop | Op::StoreLocal(_)
+                ))
+        {
+            break;
+        }
+        let miss = if start == pc && region.is_none() {
+            fallback
+        } else {
+            pcs[start]
+        };
         let mut names = Vec::new();
         let mut depth = 0u8;
         let mut count = 0;
@@ -192,8 +208,11 @@ pub(super) fn emit(
                     names.push((name, source.site(pos)))
                 }
                 Op::CallWithThis(1, _) => {
-                    let (_, site) = names.pop().unwrap();
-                    owner(a, site.cache, borrow, miss);
+                    let (name, site) = names.pop().unwrap();
+                    let cached = region.is_some_and(|r| r.callee == Some(name));
+                    if !cached {
+                        owner(a, site.cache, borrow, miss);
+                    }
                     count += 1;
                     calls::invoke(
                         a,
@@ -202,6 +221,7 @@ pub(super) fn emit(
                         source.site(pos).cache,
                         depth - 1,
                         count,
+                        cached,
                         miss,
                     );
                     view = None;
@@ -297,19 +317,15 @@ pub(super) fn emit(
         }
         match ops[last] {
             Op::JumpIfFalse(target) => {
+                let dest = region.map_or(pcs[target as usize], |r| r.target(target as usize, pcs));
                 calls::commit(a, ilayout, count);
                 if matches!(ops[last - 1], Op::Not) {
                     let next = a.label();
                     super::numeric_call::branches::branch(a, ops[last - 2], 2, next);
-                    a.jmp(pcs[target as usize]);
+                    a.jmp(dest);
                     a.bind(next);
                 } else {
-                    super::numeric_call::branches::branch(
-                        a,
-                        ops[last - 1],
-                        2,
-                        pcs[target as usize],
-                    );
+                    super::numeric_call::branches::branch(a, ops[last - 1], 2, dest);
                 }
             }
             Op::StoreLocal(slot) => {
@@ -361,7 +377,7 @@ pub(super) fn emit(
             break;
         }
     }
-    if start != pc {
+    if start != pc && region.is_none() {
         a.jmp(pcs[start]);
     }
     a.bind(fallback);
