@@ -499,3 +499,87 @@ fn expression(
     a.jmp(pcs[end]);
     true
 }
+
+// A local or this already owns the receiver. There is no need to
+// acquire a temporary owner just to release it in UpdateProp. Consume
+// an adjacent numeric comparison only when both operands are ordered.
+pub(super) fn update(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+) {
+    use super::UpdKind::*;
+    let ops = source.jit_ops();
+    let [receiver, Op::UpdateProp(_, _, kind), _, ..] = &ops[pc..] else {
+        return;
+    };
+    let recv = match receiver {
+        Op::LoadThis => PropRecv::This,
+        Op::LoadLocal(s) => PropRecv::Slot(*s),
+        _ => return,
+    };
+    let site = source.site(pc + 1);
+    let Some((_, slot)) = site.common_slot() else {
+        return;
+    };
+    let miss = a.label();
+    if !super::emit_site_word(a, layout, site, Some(recv), miss) {
+        a.bind(miss);
+        return;
+    }
+    let base = layout.entry_size * slot as usize;
+    a.mem(&[0xf6], 0x80, (base + layout.entry_writable) as i32);
+    a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+    a.jcc(0x84, miss);
+    packed(a, 0, miss);
+    // No NaN can result from adding or subtracting one here.
+    let post = matches!(kind, PostInc | PostDec);
+    if post {
+        a.bytes(&[0x66, 0x0f, 0x28, 0xd0]);
+    }
+    a.bytes(&[0xb9, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xc9]);
+    let code = if matches!(kind, PreInc | PostInc | IncDiscard) {
+        0x58
+    } else {
+        0x5c
+    };
+    a.bytes(&[0xf2, 0x0f, code, 0xc1]);
+    a.mem(
+        &[0xf2, 0x0f, 0x11],
+        0x80,
+        (base + layout.entry_value) as i32,
+    );
+    if !matches!(kind, IncDiscard | DecDiscard) {
+        let result = if post { 2 } else { 0 };
+        if let [Op::Const(k), op, Op::JumpIfFalse(t), _, ..] = &ops[pc + 2..] {
+            if let (Some(bits), Some(cc)) = (source.jit_const_num(*k), condition(*op)) {
+                if !f64::from_bits(bits).is_nan() {
+                    super::numeric_loop::constant(a, 1, bits);
+                    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1 | result << 3]);
+                    a.jcc(cc, pcs[pc + 5]);
+                    a.jmp(pcs[*t as usize]);
+                    a.bind(miss);
+                    return;
+                }
+            }
+        }
+        a.bytes(&[
+            0x41,
+            0xc6,
+            0x45,
+            0,
+            4,
+            0xf2,
+            0x41,
+            0x0f,
+            0x11,
+            0x45 | result << 3,
+            8,
+        ]);
+        a.add_sp(16);
+    }
+    a.jmp(pcs[pc + 2]);
+    a.bind(miss);
+}

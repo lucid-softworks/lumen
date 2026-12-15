@@ -1761,9 +1761,12 @@ fn emit_code(
                 loop_resume[pc] = resume;
             }
         }
-        if matches!(op, Op::LoadThis | Op::LoadLocal(_)) && matches!(ops.get(pc + 1), Some(Op::Dup))
-        {
-            field_math::compound(&mut a, chunk, layout, &pcs, pc);
+        if matches!(op, Op::LoadThis | Op::LoadLocal(_)) {
+            match ops.get(pc + 1) {
+                Some(Op::Dup) => field_math::compound(&mut a, chunk, layout, &pcs, pc),
+                Some(Op::UpdateProp(..)) => field_math::update(&mut a, chunk, layout, &pcs, pc),
+                _ => {}
+            }
         }
         if rc_ok
             && matches!(op, Op::LoadThis | Op::LoadLocal(_))

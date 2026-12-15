@@ -366,6 +366,9 @@ pub(super) fn update(
     slow: usize,
 ) -> bool {
     use super::UpdKind::*;
+    if cache == 0 {
+        return false;
+    }
     let Some(offsets) = prop_probe_offsets(layout) else {
         return false;
     };

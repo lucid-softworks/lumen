@@ -66,7 +66,7 @@ impl Site {
                     site.typeof_tag = chunk.jit_typeof_tag(*k);
                 }
             }
-            Op::InstanceOf(c) | Op::UpdateProp(_, c, _) => site.cache = chunk.jit_cache_ptr(c),
+            Op::InstanceOf(c) => site.cache = chunk.jit_cache_ptr(c),
             Op::Const(k) if chunk.jit_const_is_str(k) => {
                 site.cache = chunk.jit_const_ptr(k) as usize
             }
@@ -97,7 +97,8 @@ impl Site {
                     site.string = site.array && name != "length" && name != "description";
                 }
             }
-            Op::SetPropThisDrop(n, c)
+            Op::UpdateProp(n, c, _)
+            | Op::SetPropThisDrop(n, c)
             | Op::SetPropLocalDrop(_, n, c)
             | Op::SetProp(n, c)
             | Op::SetPropDrop(n, c)
