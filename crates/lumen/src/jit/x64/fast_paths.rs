@@ -3,13 +3,64 @@ use crate::{bytecode, value::JitLayout};
 
 /// The call probe left the matched way in r8 and the helper argument in r10.
 /// No operand is consumed until both decrements are known to be non-final.
-pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
+pub(super) fn unary_math(
+    a: &mut Asm,
+    strong: i32,
+    interp: &crate::interpreter::InterpLayout,
+    method: bool,
+    done: usize,
+) {
+    use super::scalar::calls;
+    if !interp.valid
+        || [interp.depth, interp.gc_tick, interp.pending_tail]
+            .iter()
+            .any(|&n| i32::try_from(n).is_err())
+    {
+        return;
+    }
     let miss = a.label();
-    a.bytes(&[0x41, 0x80, 0xb8]); // cmp byte [r8+intrinsic],sqrt
-    a.bytes(&(std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32).to_le_bytes());
-    a.bytes(&[bytecode::INTRINSIC_MATH_SQRT]);
+    let ready = a.label();
+    // The IC probe checked the live function, generation and realm.
+    // Select by actual native entry, including when called through an alias.
+    let native = std::mem::offset_of!(bytecode::CallIc, native) as i32;
+    a.mem(&[0x49, 0x8b], 0x80, native);
+    #[cfg(target_os = "linux")]
+    {
+        if std::is_x86_feature_detected!("sse4.1") {
+            let next = a.label();
+            a.bytes(&[0x48, 0xb9]);
+            a.bytes(&(crate::builtins::nf_math_floor as *const () as usize).to_le_bytes());
+            a.bytes(&[0x48, 0x39, 0xc8]);
+            a.jcc(0x85, next);
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, miss);
+            a.bytes(&[0x66, 0x41, 0x0f, 0x3a, 0x0b, 0x45, 0xf8, 9]); // roundsd down
+            a.jmp(ready);
+            a.bind(next);
+        }
+        let next = a.label();
+        a.bytes(&[0x48, 0xb9]);
+        a.bytes(&(crate::builtins::nf_math_abs as *const () as usize).to_le_bytes());
+        a.bytes(&[0x48, 0x39, 0xc8]);
+        a.jcc(0x85, next);
+        a.cmp_byte_r13(-16, 4);
+        a.jcc(0x85, miss);
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
+        a.bytes(&[0x66, 0x0f, 0x73, 0xf0, 1, 0x66, 0x0f, 0x73, 0xd0, 1]); // clear sign
+        a.jmp(ready);
+        a.bind(next);
+    }
+    a.bytes(&[0x48, 0xb9]);
+    a.bytes(&(crate::builtins::nf_math_sqrt as *const () as usize).to_le_bytes());
+    a.bytes(&[0x48, 0x39, 0xc8]);
     a.jcc(0x85, miss);
     a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd
+    a.bind(ready);
+    calls::poll(a, interp, 1, miss);
+    a.mem(&[0x49, 0x83], 0xbb, interp.pending_tail as i32);
+    a.bytes(&[0]);
     a.jcc(0x85, miss);
     a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx=callee RcBox
     a.bytes(&[0x48, 0x83, 0xba]);
@@ -17,6 +68,9 @@ pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
     a.bytes(&[1]);
     a.jcc(0x86, miss);
     if method {
+        let trivial = a.label();
+        a.cmp_byte_r13(-48, 0);
+        a.jcc(0x84, trivial);
         a.cmp_byte_r13(-48, 8);
         a.jcc(0x85, miss);
         a.bytes(&[0x49, 0x8b, 0x4d, 0xd8]); // rcx=receiver RcBox
@@ -28,10 +82,11 @@ pub(super) fn sqrt(a: &mut Asm, strong: i32, method: bool, done: usize) {
         a.jcc(0x86, miss);
         a.bytes(&[0x48, 0xff, 0x89]);
         a.bytes(&strong.to_le_bytes());
+        a.bind(trivial);
     }
+    calls::commit(a, interp, 1);
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd xmm0,[r13-8]
     a.add_sp(if method { -32 } else { -16 });
     a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
@@ -366,6 +421,9 @@ pub(super) fn update(
     slow: usize,
 ) -> bool {
     use super::UpdKind::*;
+    if cache == 0 {
+        return false;
+    }
     let Some(offsets) = prop_probe_offsets(layout) else {
         return false;
     };
@@ -509,7 +567,9 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&exotic.to_le_bytes());
     a.bytes(&[layout.exotic_array_tag]);
-    a.jcc(0x85, miss);
+    let typed = a.label();
+    let done = a.label();
+    a.jcc(0x85, typed);
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
@@ -528,6 +588,10 @@ pub(super) fn length_word(a: &mut Asm, layout: &JitLayout, miss: usize) {
     a.jcc(0x85, miss);
     a.bytes(&[0x48, 0x8b, 0x90]); // rdx = array length, always a number
     a.bytes(&value.to_le_bytes());
+    a.jmp(done);
+    a.bind(typed);
+    super::typed::length(a, layout, miss);
+    a.bind(done);
 }
 
 /// In-bounds Latin-1 indexing and single-unit construction. The
@@ -666,4 +730,44 @@ pub(super) fn code_unit_stub(
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+#[cfg(test)]
+mod unary_tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn unary_math_cache_checks_callable_and_numeric_argument() {
+        let source = r#"
+            var f=Math.floor, a={op:Math.abs}, count=0;
+            function call(x) {return f(x);}
+            function method(x) {return a.op(x);}
+            function check(ok){if(!ok)throw Error("math");}
+            for(var i=0;i<3000;++i){
+                check(call(-i-0.75)===-i-1);
+                check(method(-i)===i);
+            }
+            check(Object.is(call(-0),-0) && Object.is(method(-0),0));
+            check(Number.isNaN(call(NaN)) && method(-Infinity)===Infinity);
+            check(call({valueOf(){count++;return -1.2;}})===-2 && count===1);
+            try{method({valueOf(){throw 42;}});}catch(e){check(e===42);count++;}
+            check(count===2);
+            a.op=Math.sqrt;
+            check(method(9)===3 && Object.is(method(-0),-0));
+            a.op=function(x){return this===a ? x*7 : 0;};
+            check(method(6)===42);
+            f=new Proxy(Math.floor,{apply(t,r,args){return args[0]+12;}});
+            check(call(1.25)===13.25);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
 }

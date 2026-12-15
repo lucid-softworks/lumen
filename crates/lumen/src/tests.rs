@@ -167,6 +167,81 @@ fn instanceof_default_intrinsic_and_override() {
 }
 
 #[test]
+fn jit_borrowed_binding_fields_retry_before_observable_reads() {
+    let script = r#"
+        var owner = {inner: {value: 4}}, calls = 0, out = [];
+        function read() { return owner.inner.value; }
+        function capture(box) {
+            var root = box;
+            return [function() { return root.inner.value; },
+                    function(next) { root = next; }];
+        }
+        var pair = capture(owner);
+        for (var i = 0; i < 2000; i++) { read(); pair[0](); }
+        var original = owner, token = {};
+        owner = {inner: {value: token}};
+        out.push(read() === token, pair[0]());
+        Object.defineProperty(original.inner, "value", {
+            get: function() { calls++; pair[1](owner); return 9; }
+        });
+        out.push(pair[0](), pair[0]() === token);
+        owner.inner = new Proxy({}, {get: function(t, k) {
+            calls++; throw token;
+        }});
+        try { read(); } catch (e) { out.push(e === token); }
+        owner = {inner: {value: 15n}};
+        out.push(String(read()));
+        owner = null;
+        try { read(); } catch (e) { out.push(e.name); }
+        out.push(calls);
+        out.join(":")
+    "#;
+    let expected = "true:4:9:true:true:15:TypeError:2";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+    // Check delayed tiering as well as forced-immediate JIT.
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(1);
+    match engine.eval(script, false).unwrap() {
+        Completion::Value(value) => assert_eq!(value, expected),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
+fn shared_field_creation_rechecks_displaced_prototypes() {
+    let script = r#"
+        function fill(o, v) {
+            "use strict";
+            o.a=v; o.b=v; o.c=v; o.d=v; o.e=v; o.f=v;
+            o.g=v; o.h=v; o.i=v; o.j=v; o.k=v; o.l=v;
+        }
+        var ps=[], trace=[], token={};
+        for (var k=0;k<13;k++) ps.push({id:k});
+        for (var i=0;i<1300;i++) fill(Object.create(ps[i%13]), token);
+        var before=Object.create(ps[0]);
+        fill(before,token);
+        Object.defineProperty(ps[0],"j",{set:function(v){
+            trace.push(this.i===v,v===token,Object.hasOwn(this,"k"));
+            this.k=42;
+        }});
+        var changed=Object.create(ps[0]);
+        fill(changed,token);
+        trace.push(before.j===token,changed.k===token,Object.hasOwn(changed,"j"));
+        Object.setPrototypeOf(ps[1],Object.defineProperty({},"c",{value:1}));
+        var stopped=Object.create(ps[1]);
+        try { fill(stopped, token); } catch(e) { trace.push(e.name,Object.keys(stopped)); }
+        try { fill(Object.preventExtensions(Object.create(ps[2])),token); }
+        catch(e) { trace.push(e.name); }
+        trace.join(":")
+    "#;
+    let expected = "true:true:false:true:true:false:TypeError:a,b:TypeError";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -8318,6 +8393,36 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles("function f(x){ a: if (x) break a; }"));
     assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
 }
+#[test]
+fn loop_var_hoisting_preserves_existing_bindings() {
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for src in [
+            "function f(a){ for(var a; false;); return a } f(42) === 42",
+            "function f(a){ 'use strict'; for(var a=a+1; false;); return a } f(41) === 42",
+            "function f(a){ for(var a in {}); return a } f(42) === 42",
+            "function f(a){ for(var [a] of []); return a } f(42) === 42",
+            "function f(a=42){ for(var a; false;); return () => a } f()() === 42",
+            "function f(a){ var get=()=>a, before=get(); for(var a of [2,3]); return before+get() } f(39) === 42",
+            "function f(a){ for(var a=a+1; false;); return arguments[0] } f(41) === 42",
+            "function f(a){ eval('for(var a; false;);'); return a } f(42) === 42",
+            "function f(a){ try { for(var a=a.fail(); false;); } catch(e){ return a===e } }
+             f({ fail(){ throw this } })",
+            "function f(a){ for(var a; false;); return a } function call(x){ return f(x) }
+             for(var i=0; i<300; ++i) if(call(i)!==i) throw i;
+             var obj={}; call(obj)===obj && call('x')==='x' && call()===undefined",
+        ] {
+            let mut engine = Engine::new();
+            engine.interp.tier = tier;
+            engine.interp.tier_threshold = 0;
+            match engine.eval(src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}: {src}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {src}: {name}: {message}"),
+            }
+        }
+    }
+}
+
 
 #[test]
 fn bytecode_labelled_loops_match_interp() {
@@ -13892,6 +13997,60 @@ fn parse_float_infinity_and_prefix() {
 }
 
 #[test]
+fn parse_int_numeric_prefix_and_coercion_order() {
+    assert_eq!(
+        run("parseInt('425642754649743400px') === 425642754649743400"),
+        "true"
+    );
+    assert_eq!(
+        run("parseInt('-45276415650732820000.3') === -45276415650732820000"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+        function read(x, r) { return parseInt(x, r); }
+        for (let i = 0; i < 500; ++i) read(i + 0.5, 10);
+        let ok = true;
+        for (let x of [-0, 0, -0.1, -1e-6, 9.999999999999997e-7, 1e-7,
+                       1e21, -1.3e25, 9007199254740991, 9007199254740992,
+                       Infinity, -Infinity, NaN, 42.99, -42.99]) {
+            for (let r of [undefined, 0, -0, 10, 2, 16, 4294967306]) {
+                ok = ok && Object.is(read(x, r), parseInt(String(x), r));
+            }
+        }
+        let log = "";
+        const radix = {valueOf() { log += "r"; return 2; }};
+        const input = {toString() { log += "s"; return "101"; }};
+        let a = read(input, radix), b = read(11.5, radix);
+        try { read(10, {valueOf() { throw 7; }}); } catch (e) { log += e; }
+        [ok, a, b, log, Object.is(parseInt(-0), 0), Object.is(parseInt(-0.2), -0)].join()
+        "#),
+        "true,5,3,srr7,true,true"
+    );
+}
+
+#[test]
+fn unary_math_rechecks_inputs_and_callee_after_numeric_warmup() {
+    assert_eq!(
+        run(r#"
+        function read(x) { return Math.cos(x); }
+        for (let i = 0; i < 1000; ++i) read(i);
+        let log = [];
+        const input = {valueOf() {
+            log.push("coerce");
+            Math.cos = function(y) { return y === input ? 42 : 0; };
+            return 0;
+        }};
+        log.push(read(input), read(input));
+        try { Math.sin({valueOf() { throw 7; }}); } catch (e) { log.push(e); }
+        log.push(Object.is(Math.sin(-0), -0), Number.isNaN(Math.sin()));
+        log.join()
+        "#),
+        "coerce,1,42,7,true,true"
+    );
+}
+
+#[test]
 fn parse_int_radix_to_uint32() {
     // The radix goes through ToUint32: Infinity wraps to 0 (-> default 10), 2^32+2 wraps to 2.
     assert_eq!(run("String(parseInt('11', Infinity))"), "11");
@@ -17498,12 +17657,13 @@ fn interp_layout_probes() {
 
 #[test]
 fn gc_sparse_registry_reindexes_surviving_objects() {
-    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    use crate::value::{gc_registry_stats, gc_snapshot, Object};
+    let mut engine = Engine::new();
     let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
     let survivor = objects.last().unwrap().clone();
     drop(objects);
     let before = gc_registry_stats();
-    gc_restore_registry_slots();
+    engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
     assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
@@ -17711,4 +17871,33 @@ fn jit_completed_activations_keep_escaped_recursive_closures() {
         ),
         "501500/15/33/44"
     );
+}
+
+#[test]
+fn jit_computed_method_keeps_receiver_and_retries_before_arguments() {
+    let src = r#"
+        var hits = "", calls = 0;
+        function call(a, k) { return a[k](++calls); }
+        function f(v) { return this.x + v; }
+        var a = [f, f];
+        a.x = 7;
+        var sum = 0;
+        for (var j = 0; j < 1000; j++) sum += call(a, j & 1);
+        Object.setPrototypeOf(a, {0: f});
+        delete a[0];
+        var inherited = call(a, -0);
+        Object.defineProperty(a, 1, {get: function() { hits += 'g'; this.x++; return f }});
+        var accessor = call(a, 1);
+        var key = {toString: function() { hits += 'k'; return '1' }};
+        var keyed = call(a, key);
+        var proxy = new Proxy(a, {get: function(t,k,r) { hits += k; return Reflect.get(t,k,r) }});
+        var trapped = call(proxy, 0);
+        Object.defineProperty(a, 2, {get: function() { throw 37 }});
+        try { call(a, 2) } catch (e) { hits += e }
+        a[3] = 1;
+        try { call(a, 3) } catch (e) { hits += e.name }
+        var tmp = call([function() { return this.length }], 0);
+        [sum, inherited, accessor, keyed, trapped, hits, calls, tmp].join('/');
+    "#;
+    assert_eq!(run_jit(src), "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1");
 }

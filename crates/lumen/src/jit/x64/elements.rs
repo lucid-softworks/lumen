@@ -1,43 +1,63 @@
 //! Shared dense read for local and stack receivers. The leaf accepts an
-//! object in r10 and a double index in xmm0. It replaces the operands at
-//! r13 only after checking bounds, holes and descriptor flags.
-use super::{emit_cloned_prop, prop_probe_offsets, Asm};
+//! object in r10 and either a double in xmm0 or a checked index in rax.
+//! It replaces operands only after checking bounds, holes and descriptors.
+//! Without an integer entry it returns the borrowed packed word in rdx.
+use super::{prop_probe_offsets, Asm};
 use crate::value::JitLayout;
+
+pub(super) enum Key {
+    Stack { method: bool },
+    // Byte offset of the first operand consumed by the fused key.
+    Integer(i8),
+}
 
 pub(super) fn read(
     a: &mut Asm,
     stub: usize,
     slot: Option<u16>,
+    key: Key,
     strong: i32,
     slow: usize,
     done: usize,
 ) {
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, slow);
+    let (offset, method) = match key {
+        Key::Stack { method } => {
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, slow);
+            a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
+            (-16, method)
+        }
+        Key::Integer(offset) => (offset, false),
+    };
     if let Some(s) = slot {
         let off = i32::from(s) * 16;
-        a.load_byte_r15(off);
-        a.bytes(&[0x83, 0xf8, 8]);
+        a.mem(&[0x41, 0x80], 0xbf, off);
+        a.bytes(&[8]);
         a.jcc(0x85, slow);
         a.bytes(&[0x4d, 0x8b, 0x97]);
         a.bytes(&(off + 8).to_le_bytes());
     } else {
-        a.cmp_byte_r13(-32, 8);
+        a.cmp_byte_r13(i32::from(offset) - 16, 8);
         a.jcc(0x85, slow);
-        a.bytes(&[0x4d, 0x8b, 0x55, 0xe8, 0x49, 0x83, 0xba]);
+        a.mem(&[0x4d, 0x8b], 0x95, i32::from(offset) - 8);
+    }
+    // A computed method call keeps the receiver below the cloned callee.
+    // Only an ordinary stack read consumes an owner on a successful probe.
+    let consume = slot.is_none() && !method;
+    if consume {
+        a.bytes(&[0x49, 0x83, 0xba]);
         a.bytes(&strong.to_le_bytes());
         a.bytes(&[1]);
         a.jcc(0x86, slow);
     }
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    let width = if slot.is_some() { 16 } else { 32 };
+    let width = if consume { 16 - offset } else { -offset };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
     let miss = a.label();
     a.bytes(&[0x85, 0xc0]);
     a.jcc(0x84, miss);
-    if slot.is_none() {
+    if consume {
         a.bytes(&[0x49, 0xff, 0x8a]);
         a.bytes(&strong.to_le_bytes());
     }
@@ -46,7 +66,7 @@ pub(super) fn read(
     a.add_sp(width);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, views: usize) {
+pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: Option<usize>) {
     a.bind(stub);
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
@@ -64,6 +84,9 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, views: usize) {
     a.jcc(0x87, miss);
     a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0x66, 0x0f, 0x2e, 0xc1]);
     a.jcc(0x85, miss);
+    if let Some(integer) = integer {
+        a.bind(integer);
+    }
     a.bytes(&[0x4d, 0x8d, 0x9a]);
     a.bytes(&body.to_le_bytes());
     a.bytes(&[0x41, 0x80, 0xbb]);
@@ -126,198 +149,148 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, views: usize) {
     offset(a, layout.property_value + 6);
     a.bytes(&((crate::value::PACK_EMPTY >> 48) as u16).to_le_bytes());
     a.jcc(0x84, miss);
-    emit_cloned_prop(
+    super::load_packed(
         a,
         layout.property_meta as i32,
         layout.property_value as i32,
-        strong,
         miss,
     );
+    if integer.is_some() {
+        super::clone_packed(a, strong, miss);
+    }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(typed);
-    integer_address(a, views, miss);
-    // r9d is the width, rcx includes the selected entry offset.
-    let wide = a.label();
-    let dword = a.label();
-    let number = a.label();
-    a.bytes(&[0x41, 0x83, 0xf9, 1]);
-    a.jcc(0x85, wide);
-    a.bytes(&[0x0f, 0xb6, 0x04, 0x02]); // movzx eax,byte [rdx+rax]
-    signed_load(a, views, number, &[0x48, 0x0f, 0xbe, 0xc0]); // movsx rax,al
-    a.bind(wide);
-    a.bytes(&[0x41, 0x83, 0xf9, 2]);
-    a.jcc(0x85, dword);
-    a.bytes(&[0x0f, 0xb7, 0x04, 0x42]); // movzx eax,word [rdx+rax*2]
-    signed_load(a, views, number, &[0x48, 0x0f, 0xbf, 0xc0]); // movsx rax,ax
-    a.bind(dword);
-    a.bytes(&[0x8b, 0x04, 0x82]); // mov eax,[rdx+rax*4]
-    signed_load(a, views, number, &[0x48, 0x63, 0xc0]); // movsxd rax,eax
-    a.bind(number);
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,rax
-    a.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
-    a.store_pair_r13(0);
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
-    a.add_sp(16);
-    a.bytes(&[0xc3]);
+    // Typed reads push a wide value. The borrowed caller needs a packed
+    // word in rdx, so let its ordinary bytecode handle typed arrays.
+    if integer.is_some() {
+        super::typed::read(a, layout, miss);
+    }
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }
 
-/// r11 is the Object address and rax an exact unsigned element index.
-/// The view belongs to this interpreter. No call intervenes before access.
-pub(super) fn integer_address(a: &mut Asm, views: usize, miss: usize) {
-    use crate::interpreter::buffers::IntegerView;
-    use std::mem::{offset_of, size_of};
-    let view = views;
-    let hit = a.label();
-    a.bytes(&[0x49, 0x8b, 0x4c, 0x24, 0x48]); // rcx = interp
-    a.mem(
-        &[0x4c, 0x3b],
-        0x99,
-        (view + offset_of!(IntegerView, object)) as i32,
-    );
-    a.jcc(0x84, hit);
-    const _: () = assert!(size_of::<IntegerView>() < 128);
-    a.bytes(&[0x48, 0x83, 0xc1, size_of::<IntegerView>() as u8]);
-    a.mem(
-        &[0x4c, 0x3b],
-        0x99,
-        (view + offset_of!(IntegerView, object)) as i32,
-    );
-    a.jcc(0x85, miss);
-    a.bind(hit);
-    a.mem(
-        &[0x48, 0x3b],
-        0x81,
-        (view + offset_of!(IntegerView, len)) as i32,
-    );
-    a.jcc(0x83, miss);
-    a.mem(
-        &[0x44, 0x0f, 0xb6],
-        0x89,
-        (view + offset_of!(IntegerView, width)) as i32,
-    );
-    a.mem(
-        &[0x48, 0x8b],
-        0x91,
-        (view + offset_of!(IntegerView, data)) as i32,
-    );
-}
-
-fn signed_load(a: &mut Asm, views: usize, number: usize, extend: &[u8]) {
-    use crate::interpreter::buffers::IntegerView;
-    a.mem(
-        &[0x80],
-        0xb9,
-        (views + std::mem::offset_of!(IntegerView, signed)) as i32,
-    );
-    a.bytes(&[0]);
-    a.jcc(0x84, number);
-    a.bytes(extend);
-    a.jmp(number);
-}
-
-/// Stack receiver form of the local integer store. The receiver owner
-/// remains on the operand stack until all guards have succeeded.
-pub(super) fn stack_store(
+// Consume an object-valued data property and a pure index without
+// materializing either operand. The original owner keeps the receiver
+// rooted through the non-calling dense/typed probe. A computed method
+// acquires its receiver only once lookup has succeeded.
+pub(super) fn borrowed(
     a: &mut Asm,
-    stub: &mut Option<usize>,
+    source: &super::Source<'_>,
     layout: &JitLayout,
-    keep: bool,
-    slow: usize,
-) {
-    a.cmp_byte_r13(-48, 8);
-    a.jcc(0x85, slow);
-    a.cmp_byte_r13(-32, 4);
-    a.jcc(0x85, slow);
-    a.bytes(&[0x4d, 0x8b, 0x55, 0xd8]); // r10=receiver
-    a.mem(&[0x49, 0x83], 0xba, layout.rc_strong_off as i32);
-    a.bytes(&[1]);
-    a.jcc(0x86, slow);
-    a.mem(&[0x4d, 0x8d], 0x9a, layout.obj_from_rc as i32);
-    a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x45, 0xe8]); // rax=integer key
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]);
-    a.bytes(&[0x66, 0x41, 0x0f, 0x2e, 0x45, 0xe8]);
-    a.jcc(0x8a, slow);
-    a.jcc(0x85, slow);
-    // Unsigned comparison with the live length rejects negatives and
-    // conversion overflow. The stub preserves r10 and the original RHS.
-    call_store(a, stub, slow);
-    a.mem(&[0x49, 0xff], 0x8a, layout.rc_strong_off as i32);
-    if keep {
-        a.load_pair_r13(-16);
-        a.store_pair_r13(-48);
-        a.add_sp(-32);
-    } else {
-        a.add_sp(-48);
+    pcs: &[usize],
+    pc: usize,
+    stub: &mut Option<usize>,
+    retry: usize,
+) -> bool {
+    use super::{Op, PropRecv};
+    let [Op::GetPropThis(..) | Op::GetPropLocal(..), index, op @ (Op::GetElem | Op::GetMethodElem), _, ..] =
+        &source.jit_ops()[pc..]
+    else {
+        return false;
+    };
+    let Some([.., strong]) = prop_probe_offsets(layout) else {
+        return false;
+    };
+    match *index {
+        Op::LoadLocal(s) => {
+            let off = i32::from(s) * 16;
+            a.mem(&[0x41, 0x80], 0xbf, off);
+            a.bytes(&[4]);
+            a.jcc(0x85, retry);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87, off + 8);
+            super::predicates::unpack_object(a, retry);
+        }
+        Op::Const(k) => {
+            let Some(bits) = source.jit_const_num(k) else {
+                return false;
+            };
+            super::numeric_loop::constant(a, 0, bits);
+            super::predicates::unpack_object(a, retry);
+        }
+        Op::GetPropThis(..) | Op::GetPropLocal(..) => {
+            let site = source.site(pc + 1);
+            if site.preferred.is_none() && site.own_pair.is_none() {
+                return false;
+            }
+            let recv = match *index {
+                Op::GetPropLocal(s, ..) => PropRecv::Slot(s),
+                _ => PropRecv::This,
+            };
+            super::predicates::unpack_object(a, retry);
+            a.bytes(&[0x66, 0x49, 0x0f, 0x6e, 0xda]); // xmm3 = borrowed receiver
+            if !super::emit_site_word(a, layout, site, Some(recv), retry) {
+                a.jmp(retry);
+                return true;
+            }
+            a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2]); // xmm0 = packed key
+                                                      // Packed tags and numeric NaNs both fail the index check.
+            a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xda]);
+        }
+        _ => return false,
     }
-}
-
-pub(super) fn call_store(a: &mut Asm, stub: &mut Option<usize>, slow: usize) {
+    let method = matches!(op, Op::GetMethodElem);
+    if method {
+        a.add_sp(16);
+    }
     let entry = *stub.get_or_insert_with(|| a.label());
     a.bytes(&[0xe8]);
     a.rel32(entry);
-    a.jcc(0x82, slow);
+    a.bytes(&[0x85, 0xc0]);
+    if method {
+        let hit = a.label();
+        a.jcc(0x85, hit);
+        a.add_sp(-16);
+        a.jmp(retry);
+        a.bind(hit);
+        a.bytes(&[0x4c, 0x89, 0xd2, 0xb8, 8, 0, 0, 0]);
+        a.inc_strong_rdx(strong);
+        a.store_pair_r13(-32);
+    } else {
+        a.jcc(0x84, retry);
+    }
+    a.jmp(pcs[pc + 3]);
+    true
 }
 
-/// rax=index, r11=object. Return carry set without effects on failure.
-/// A successful store returns the unconverted assignment result in xmm1.
-pub(super) fn emit_store(a: &mut Asm, stub: usize, views: usize) {
-    use crate::interpreter::buffers::IntegerView;
-    let slow = a.label();
-    let stored = a.label();
-    let byte = a.label();
-    let normal = a.label();
-    a.bind(stub);
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, slow);
-    integer_address(a, views, slow);
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x4d, 0xf8]); // xmm1 = original RHS
-    a.mem(
-        &[0x80],
-        0xb9,
-        (views + std::mem::offset_of!(IntegerView, clamped)) as i32,
-    );
-    a.bytes(&[0]);
-    if std::is_x86_feature_detected!("sse4.1") {
-        a.jcc(0x84, normal);
-        // ToUint8Clamp selects zero on unordered comparison. Round ties
-        // to even explicitly, independently of the host rounding mode.
-        a.bytes(&[0x66, 0x0f, 0x28, 0xc1]); // movapd xmm0,xmm1
-        a.bytes(&[0x66, 0x0f, 0x57, 0xd2]); // xorpd xmm2,xmm2
-        a.bytes(&[0xf2, 0x0f, 0x5f, 0xc2]); // maxsd xmm0,xmm2
-        a.bytes(&[0xb9, 255, 0, 0, 0]);
-        a.bytes(&[0xf2, 0x0f, 0x2a, 0xd1]); // cvtsi2sd xmm2,ecx
-        a.bytes(&[0xf2, 0x0f, 0x5d, 0xc2]); // minsd xmm0,xmm2
-        a.bytes(&[0x66, 0x0f, 0x3a, 0x0b, 0xc0, 8]); // roundsd xmm0,xmm0,nearest
-        a.bytes(&[0xf2, 0x0f, 0x2c, 0xc8]);
-        a.jmp(byte);
-    } else {
-        a.jcc(0x85, slow);
+#[cfg(test)]
+mod tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn indexed_method_retains_receiver_before_evaluating_arguments() {
+        let source = r#"
+            function f(v){return this.x+v;}
+            function g(v){return this.x-v;}
+            function apply(a,k,b){return a[k](b());}
+            function one(){return 1;}
+            function check(ok){if(!ok)throw Error("method");}
+            var a=[f,g];a.x=41;
+            for(var i=0;i<800;++i)check(apply(a,i&1,one)===(i&1?40:42));
+            check(apply(a,-0,function(){a[0]=g;return 2;})===43);
+            check(apply(a,0,one)===40);
+            var trace="";
+            Object.setPrototypeOf(a,{get 1(){trace+="g";return f;}});
+            delete a[1];
+            function arg(){trace+="a";return 5;}
+            check(apply(a,1,arg)===46 && trace==="ga");
+            Object.defineProperty(a,"0",{get(){trace+="t";throw 19;}});
+            try{apply(a,0,arg);}catch(e){check(e===19);}
+            check(trace==="gat");
+            var p=new Proxy(a,{get(t,k){trace+=k;return k==="x"?17:g;}});
+            check(apply(p,{toString(){trace+="k";return "2";}},arg)===12);
+            check(trace==="gatk2ax");
+            function temporary(){return [function(){return this.length;}][0]();}
+            for(var j=0;j<200;++j)check(temporary()===1);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
     }
-    a.bind(normal);
-    // Signed and unsigned integer views store the same low bits.
-    // cvttsd2si returns i64::MIN for out-of-range inputs and NaN.
-    // They can have nonzero low bits after JS conversion, so retry.
-    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc9]); // cvttsd2si rcx,xmm1
-    a.bytes(&[0x49, 0x89, 0xc8, 0x49, 0xf7, 0xd8]); // neg detects i64::MIN
-    a.jcc(0x80, slow);
-    let wide = a.label();
-    let dword = a.label();
-    a.bytes(&[0x41, 0x83, 0xf9, 1]);
-    a.jcc(0x85, wide);
-    a.bind(byte);
-    a.bytes(&[0x88, 0x0c, 0x02]);
-    a.jmp(stored);
-    a.bind(wide);
-    a.bytes(&[0x41, 0x83, 0xf9, 2]);
-    a.jcc(0x85, dword);
-    a.bytes(&[0x66, 0x89, 0x0c, 0x42]);
-    a.jmp(stored);
-    a.bind(dword);
-    a.bytes(&[0x89, 0x0c, 0x82]);
-    a.bind(stored);
-    a.bytes(&[0xf8, 0xc3]);
-    a.bind(slow);
-    a.bytes(&[0xf9, 0xc3]);
 }

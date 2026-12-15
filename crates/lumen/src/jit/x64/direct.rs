@@ -72,9 +72,6 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     }
     #[cfg(target_os = "linux")]
     if ic.direct & (crate::bytecode::CALL_IC_GRAPH_PROBE | crate::bytecode::CALL_IC_ARRAY_LOOP) != 0
-        // A numeric trace can only run in the global environment. Check
-        // the live OnceCell here so an ordinary method avoids a second
-        // native call without caching a negative result across recompilation.
         || (method
             && ic.uses_this
             && ic.env == std::rc::Rc::as_ptr(&i.global_env)

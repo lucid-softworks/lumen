@@ -404,3 +404,13 @@ and e94e7688 respectively.
 The measured speedup over the original main was 2.58×. Bun still led
 by 13.36×. The latest Acorn, scan and Box2D results leave possible
 regressions open. No post-merge speedup is claimed.
+
+### Conflict resolution against cd1a7921
+
+The integrated branch uses main's TypedArray view cache, buffer invalidation,
+typed loop compiler and dense key cache. The earlier two-entry integer view
+cache and separate byte loop described above apply to the measured commits.
+The merged code also uses main's named parseInt entry point and retains
+primitive string borrowing and numeric radix wrapping. String.fromCharCode
+uses intrinsic ID 19 because argument forwarding now occupies ID 18.
+The performance results above predate this integration.

@@ -148,6 +148,9 @@ thread_local! {
     /// Interned key strings for small array indices — every dense array element key "0".."63"
     /// shares one allocation per thread instead of allocating per element.
     static INDEX_KEYS: Vec<Rc<str>> = (0..64).map(|i| Rc::from(i.to_string().as_str())).collect();
+    // Keep a bounded prefix for sequential growth. An isolated large
+    // index never forces allocation of preceding keys.
+    static DENSE_KEYS: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
     /// Interned keys for the properties every function object carries — closure creation in a
     /// hot loop would otherwise allocate each key string per closure.
     static FN_KEYS: [Rc<str>; 4] = [
@@ -165,20 +168,14 @@ thread_local! {
 pub(crate) fn index_key(n: usize) -> Rc<str> {
     if n < 64 {
         INDEX_KEYS.with(|k| k[n].clone())
-    } else if n < 4096 {
-        // Cache only the contiguous frontier. A sparse access must never
-        // allocate keys for the gap or retain an unbounded table.
-        thread_local! {
-            static SEQUENTIAL: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
-        }
-        SEQUENTIAL.with(|keys| {
+    } else if n < 1 << 14 {
+        DENSE_KEYS.with(|keys| {
             let mut keys = keys.borrow_mut();
-            let slot = n - 64;
-            if let Some(key) = keys.get(slot) {
+            if let Some(key) = keys.get(n - 64) {
                 return key.clone();
             }
             let key: Rc<str> = Rc::from(n.to_string().as_str());
-            if slot == keys.len() {
+            if keys.len() == n - 64 {
                 keys.push(key.clone());
             }
             key

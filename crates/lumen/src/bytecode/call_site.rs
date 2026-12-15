@@ -5,6 +5,12 @@ use std::rc::Rc;
 
 pub struct CallSite {
     pub entries: [std::cell::Cell<CallIc>; CALL_IC_WAYS],
+    // Only full sites allocate the secondary table. It receives incoming
+    // lifetime-pinned identities, never victims which might depend on the
+    // replaceable Weak in refresh(). The generated probe reads the nullable
+    // Box directly, with no pointer surviving a call.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) overflow: std::cell::Cell<Option<Box<[CallIc; Self::OVERFLOW]>>>,
     /// Round-robin fill cursor.
     pub next: std::cell::Cell<u8>,
 }
@@ -27,9 +33,41 @@ impl super::Chunk {
 }
 
 impl CallSite {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const SETS: usize = 64;
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const WAYS: usize = 4;
+    #[cfg(target_arch = "x86_64")]
+    const OVERFLOW: usize = Self::SETS * Self::WAYS;
+
+    #[cfg(target_arch = "x86_64")]
+    fn remember(&self, ic: CallIc) {
+        // Allocate directly on the heap, even on a deep JS stack. Keep
+        // each set in insertion order so a miss evicts its oldest entry.
+        let mut table = self.overflow.take().unwrap_or_else(|| {
+            vec![CallIc::EMPTY; Self::OVERFLOW]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap()
+        });
+        let key = ic.callee;
+        let base = (((key >> 4) ^ (key >> 13)) & (Self::SETS - 1)) * Self::WAYS;
+        let set = &mut table[base..base + Self::WAYS];
+        let last = set
+            .iter()
+            .position(|old| old.callee == key)
+            .unwrap_or(Self::WAYS - 1);
+        set.copy_within(..last, 1);
+        set[0] = ic;
+        self.overflow.set(Some(table));
+    }
+
     pub(super) fn seeded(entries: [CallIc; CALL_IC_WAYS], next: u8) -> Self {
         Self {
             entries: entries.map(std::cell::Cell::new),
+            #[cfg(target_arch = "x86_64")]
+            overflow: Default::default(),
             next: std::cell::Cell::new(next),
         }
     }
@@ -73,6 +111,8 @@ impl CallSite {
                 std::cell::Cell::new(CallIc::EMPTY),
                 std::cell::Cell::new(CallIc::EMPTY),
             ],
+            #[cfg(target_arch = "x86_64")]
+            overflow: Default::default(),
             next: std::cell::Cell::new(0),
         }
     }
@@ -87,6 +127,10 @@ impl CallSite {
             }
         }
         let k = self.next.get() as usize & 3;
+        #[cfg(target_arch = "x86_64")]
+        if self.entries[k].get().callee != 0 && ic.native == 0 && ic.direct & 8 != 0 {
+            self.remember(ic);
+        }
         self.entries[k].set(ic);
         self.next.set((k as u8 + 1) & 3);
     }
@@ -101,6 +145,31 @@ mod tests {
             callee: Rc::as_ptr(callee) as usize,
             ..CallIc::EMPTY
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn secondary_collisions_replace_only_the_oldest_distinct_identity() {
+        let site = CallSite::empty();
+        let insert = |id, epoch| {
+            site.remember(CallIc {
+                callee: id << 24,
+                epoch,
+                ..CallIc::EMPTY
+            })
+        };
+        for id in 1..=CallSite::WAYS {
+            insert(id, 1);
+        }
+        insert(1, 2);
+        insert(CallSite::WAYS + 1, 3);
+        let table = site.overflow.take().unwrap();
+        let keys: Vec<_> = table[..CallSite::WAYS]
+            .iter()
+            .map(|ic| (ic.callee >> 24, ic.epoch))
+            .collect();
+        assert_eq!(keys, [(5, 3), (1, 2), (4, 1), (3, 1)]);
+        assert!(table[CallSite::WAYS..].iter().all(|ic| ic.callee == 0));
     }
 
     #[test]

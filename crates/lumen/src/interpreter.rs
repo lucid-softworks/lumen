@@ -815,8 +815,6 @@ pub(crate) struct InterpLayout {
     pub latin1_units: usize,
     #[cfg(target_arch = "x86_64")]
     pub hot_units: usize,
-    #[cfg(target_arch = "x86_64")]
-    pub integer_views: usize,
     pub depth: usize,
     pub gc_tick: usize,
     pub gc_next: usize,
@@ -901,8 +899,6 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
         latin1_units: off(&i.jit_latin1_units as *const _ as usize),
         #[cfg(target_arch = "x86_64")]
         hot_units: off(&i.hot_units as *const _ as usize),
-        #[cfg(target_arch = "x86_64")]
-        integer_views: off(i.array_buffers.views.as_ptr() as usize),
         depth: off(&i.depth as *const _ as usize),
         gc_tick: off(&i.gc_tick as *const _ as usize),
         gc_next: off(&i.gc_next as *const _ as usize),
@@ -1000,6 +996,9 @@ pub struct Interp {
     /// shape probe as the per-site ways, so stale entries are misses, never wrong hits — the
     /// table needs no invalidation.
     pub(crate) stub_cache: Vec<std::cell::Cell<StubEntry>>,
+    // Overflow for shared initialization sites with many distinct prototypes.
+    // Own the name so recycled chunk addresses cannot alias a different key.
+    creation_cache: Vec<Option<(Rc<str>, crate::bytecode::IcState)>>,
     /// Freelist of fixed-size raw frame buffers ([`crate::jit::FRAME_BUF`] `Value`s each) for the
     /// JIT fast call's slots + operand stack — a pop and pointer math per call instead of `Vec`
     /// bookkeeping. Buffers hold no live values while pooled.
@@ -1145,7 +1144,7 @@ pub struct Interp {
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
     pub(crate) agent: Option<Box<AgentChannels>>,
     /// TypedArray view state, keyed by the typed-array object's pointer.
-    pub(crate) typed_arrays: crate::fasthash::FastMap<usize, TaInfo>,
+    pub(crate) typed_arrays: buffers::Views,
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
     /// The global environment's [[VarNames]]: names declared by `var`/function in global code, for
@@ -1158,9 +1157,6 @@ pub struct Interp {
     /// stale side-table entry — so the sweep can use pin membership to skip side-table probes
     /// for ordinary objects. The collection snapshot holds objects alive during eviction.
     pub(crate) gc_pins: crate::fasthash::FastMap<usize, Gc>,
-    /// The backing ArrayBuffer *object* for each TypedArray (so the `buffer` getter can return it
-    /// without storing it as an observable own property). Keyed by the TypedArray's pointer.
-    pub(crate) ta_buffer: crate::fasthash::FastMap<usize, Value>,
     /// Each `ShadowRealm` instance owns an isolated realm (a full sub-interpreter), keyed by the
     /// ShadowRealm object's pointer. Only primitive completion values cross the boundary.
     pub(crate) shadow_realms: crate::fasthash::FastMap<usize, Box<Interp>>,
@@ -1659,6 +1655,7 @@ impl Interp {
             stub_cache: vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_SIZE],
             frame_pool: FramePool(Vec::new()),
             creation_pins: Default::default(),
+            creation_cache: Vec::new(),
             global_env_pins: Vec::new(),
             cur_coro: 0,
             jit_helpers: crate::jit::helper_table(),
@@ -1690,7 +1687,6 @@ impl Interp {
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
             gc_pins: Default::default(),
-            ta_buffer: Default::default(),
             shadow_realms: Default::default(),
             data_views: Default::default(),
             regexps: Default::default(),
@@ -1812,11 +1808,11 @@ impl Interp {
 
     /// Read element `idx` of a TypedArray as a Number (or undefined if out of range / detached).
     pub(crate) fn ta_read(&self, info: &TaInfo, idx: usize) -> Value {
-        // Reuse the buffer lookup for the bounds check and the ordinary read.
-        let Some(buf) = self.array_buffers.get(&info.buffer) else {
+        // Validate against the same live allocation used for the access.
+        let Some(buffer) = self.array_buffers.get(&info.buffer) else {
             return Value::Undefined;
         };
-        if idx >= Self::view_length(info, buf.len()).unwrap_or(0) {
+        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
             return Value::Undefined;
         }
         let es = info.kind.elsize();
@@ -1839,7 +1835,7 @@ impl Interp {
             }
             return Value::Undefined;
         }
-        decode(buf)
+        decode(buffer)
     }
 
     /// The raw bytes of `nelems` elements starting at element `elem_start` (None when the view
@@ -1936,15 +1932,6 @@ impl Interp {
         }
     }
 
-    // [[Set]] rejects every canonical index on an immutable view before
-    // coercing the RHS, even out of bounds or with a foreign receiver.
-    fn reject_immutable_element(&self) -> Result<bool, Abrupt> {
-        if self.strict {
-            return self.type_err("Cannot write to a TypedArray over an immutable ArrayBuffer");
-        }
-        Ok(false)
-    }
-
     /// Store a JS value into a TypedArray element, coercing per the element type. BigInt arrays
     /// require a BigInt (TypeError otherwise); numeric arrays coerce with ToNumber.
     pub(crate) fn ta_store(&mut self, info: &TaInfo, idx: usize, v: &Value) -> Result<(), Abrupt> {
@@ -2000,10 +1987,11 @@ impl Interp {
 
     /// Write Number `n` into element `idx` of a TypedArray (out-of-range writes are ignored).
     pub(crate) fn ta_write(&mut self, info: &TaInfo, idx: usize, n: f64) {
-        let Some(buf) = self.array_buffers.get_mut(&info.buffer) else {
+        // Validate against the same live allocation used for the access.
+        let Some(buffer) = self.array_buffers.get_mut(&info.buffer) else {
             return;
         };
-        if idx >= Self::view_length(info, buf.len()).unwrap_or(0) {
+        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
             return;
         }
         let es = info.kind.elsize();
@@ -2019,7 +2007,7 @@ impl Interp {
             }
             return;
         }
-        buf[start..start + es].copy_from_slice(&bytes[..len]);
+        buffer[start..start + es].copy_from_slice(&bytes[..len]);
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2693,27 +2681,22 @@ impl Interp {
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
     #[inline]
     pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, mut v: Value) -> Result<(), Value> {
+        if let Value::Num(value) = v {
+            if !self.typed_arrays.is_empty() && self.fast_typed_array_set(o, n, value) {
+                return Ok(());
+            }
+        }
         if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
             return Err(v);
         }
-        let mut b = o.borrow_mut();
-        let n = n as u32;
-        // A Number stored into a numeric view has no observable coercion.
-        // Leave BigInt mismatches and immutable buffer errors to the generic path.
-        // ta_write rechecks live bounds and handles shared memory.
-        if !b.ic_plain.get() {
-            if let Value::Num(number) = v {
-                if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
-                    if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
-                        self.ta_write(&info, n as usize, number);
-                        #[cfg(target_arch = "x86_64")]
-                        self.remember_integer_view(o, &info);
-                        return Ok(());
-                    }
-                }
-            }
+        if (!self.module_ns.is_empty() || !self.deferred_ns.is_empty()) && {
+            let ptr = Rc::as_ptr(o) as usize;
+            self.module_ns.contains_key(&ptr) || self.deferred_ns.contains_key(&ptr)
+        } {
             return Err(v);
         }
+        let n = n as u32;
+        let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
@@ -3226,6 +3209,27 @@ impl Interp {
         Ok(())
     }
 
+    #[inline]
+    fn creation_slot(shape: u32, name: &str, proto: usize) -> usize {
+        (stub_slot(shape, name) ^ (proto >> 4) ^ (proto >> 12)) & (STUB_CACHE_SIZE - 1)
+    }
+
+    /// Only a candidate. The consumer must still validate prototype identity
+    /// and epoch exactly as for a site-local creation entry.
+    #[inline]
+    pub(crate) fn creation_candidate(
+        &self,
+        shape: u32,
+        name: &Rc<str>,
+        proto: usize,
+    ) -> Option<crate::bytecode::IcState> {
+        let (key, state) = self
+            .creation_cache
+            .get(Self::creation_slot(shape, name, proto))?
+            .as_ref()?;
+        (state.recv_shape == shape && Rc::ptr_eq(key, name)).then_some(*state)
+    }
+
     fn try_ic_set(
         &mut self,
         o: &Gc,
@@ -3261,6 +3265,14 @@ impl Interp {
                             .set_value(std::mem::take(v));
                         return true;
                     }
+                }
+            }
+        }
+        if !self.creation_cache.is_empty() && cache.get().depth == crate::bytecode::IC_CREATE {
+            let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
+            if let Some(st) = self.creation_candidate(b.props.shape(), name, proto) {
+                if st.try_create(&mut b, name, v) {
+                    return true;
                 }
             }
         }
@@ -3385,6 +3397,16 @@ impl Interp {
         }
         b.props
             .insert(name.clone(), Property::plain(std::mem::take(v)));
+        // Save the displaced proof, leaving monomorphic sites allocation-free.
+        let old = self.ic_way(cache, crate::bytecode::PROP_IC_WAYS - 1).get();
+        if old.depth == IC_CREATE && old.mid_shape == epoch {
+            let proto = ((u64::from(old.mid2_shape) << 32) | u64::from(old.slot)) as usize;
+            let slot = Self::creation_slot(old.recv_shape, name, proto);
+            if self.creation_cache.is_empty() {
+                self.creation_cache.resize(STUB_CACHE_SIZE, None);
+            }
+            self.creation_cache[slot] = Some((name.clone(), old));
+        }
         self.ic_insert(
             cache,
             IcState {
@@ -3584,12 +3606,19 @@ impl Interp {
                     }
                     // The meta keys live on %TypedArray.prototype% as accessors; an own property
                     // (defineProperty on the instance) shadows them.
-                    let cur = self.ta_len(&info);
                     if o.borrow().props.contains(key) {
                         return self.get_from_chain(&o, key, &receiver);
                     }
+                    if key == "length" {
+                        if matches!(&receiver, Value::Obj(r) if Rc::ptr_eq(r, &o)) {
+                            if let Some(len) = self.intrinsic_view_length(&o, &info) {
+                                return Ok(Value::Num(len as f64));
+                            }
+                        }
+                        return self.get_from_chain(&o, key, &receiver);
+                    }
+                    let cur = self.ta_len(&info);
                     match key {
-                        "length" => return Ok(Value::Num(cur.unwrap_or(0) as f64)),
                         "byteLength" => {
                             return Ok(Value::Num((cur.unwrap_or(0) * info.kind.elsize()) as f64))
                         }
@@ -3601,13 +3630,7 @@ impl Interp {
                             }))
                         }
                         "BYTES_PER_ELEMENT" => return Ok(Value::Num(info.kind.elsize() as f64)),
-                        "buffer" => {
-                            return Ok(self
-                                .ta_buffer
-                                .get(&ptr)
-                                .cloned()
-                                .unwrap_or(Value::Undefined))
-                        }
+                        "buffer" => return Ok(crate::builtins::view_buffer(self, ptr)),
                         _ => {}
                     }
                 }
@@ -3996,8 +4019,10 @@ impl Interp {
         if let Some(info) = self.typed_arrays.get(&ptr).copied() {
             match self.ta_index_kind(&info, key) {
                 TaIndex::Element(_) | TaIndex::Exotic => {
+                    // Immutable views reject canonical numeric keys before
+                    // coercing the RHS, even when the index is out of bounds.
                     if self.immutable_buffers.contains(&info.buffer) {
-                        return self.reject_immutable_element();
+                        return Ok(false);
                     }
                     // IntegerIndexedElementSet coerces the value first — the coercion can resize
                     // the underlying buffer, changing which indices are valid — then re-checks the
@@ -4060,7 +4085,7 @@ impl Interp {
                         TaIndex::Element(_) | TaIndex::Exotic
                             if self.immutable_buffers.contains(&info.buffer) =>
                         {
-                            return self.reject_immutable_element();
+                            return Ok(false);
                         }
                         TaIndex::Element(_) | TaIndex::Exotic if matches!(&receiver, Value::Obj(r) if Rc::ptr_eq(r, &o)) =>
                         {
@@ -4332,10 +4357,11 @@ impl Interp {
     /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
     /// view recomputes its length from the buffer's current size.
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
-        Self::view_length(info, self.array_buffers.get(&info.buffer)?.len())
+        Self::ta_view_len(info, self.array_buffers.get(&info.buffer)?.len())
     }
 
-    fn view_length(info: &TaInfo, buflen: usize) -> Option<usize> {
+    #[inline]
+    fn ta_view_len(info: &TaInfo, buflen: usize) -> Option<usize> {
         let es = info.kind.elsize();
         if info.track {
             if info.offset > buflen {
@@ -4466,14 +4492,27 @@ impl Interp {
         u
     }
 
+    pub(crate) fn char_code_at_number(&mut self, s: &crate::lstr::LStr, n: f64) -> Value {
+        let idx = if n.is_nan() { 0.0 } else { n.trunc() };
+        if idx < 0.0 || !idx.is_finite() {
+            return Value::Num(f64::NAN);
+        }
+        Value::Num(self.unit_at(s, idx as usize).map_or(f64::NAN, f64::from))
+    }
+
     /// Code unit `idx` of `s`, through the cache. `None` = out of range.
     pub(crate) fn unit_at(&mut self, s: &crate::lstr::LStr, idx: usize) -> Option<u16> {
         #[cfg(target_arch = "x86_64")]
-        if !s.ascii_hint() {
-            if let Some(hit) = &self.hot_units {
-                if crate::lstr::LStr::ptr_eq(s, &hit.source) {
-                    return hit.units.get(idx).copied();
-                }
+        if let Some(hit) = &self.hot_units {
+            if crate::lstr::LStr::ptr_eq(s, &hit.source) {
+                return hit.units.get(idx).copied();
+            }
+        }
+        // Sequential reads usually hit the MRU entry. Borrow the units
+        // in place and avoid a search and two reference count changes.
+        if let Some((key, StrUnits::Units(units))) = self.str_units.last() {
+            if crate::lstr::LStr::ptr_eq(key, s) {
+                return units.get(idx).copied();
             }
         }
         match self.units_of(s) {
@@ -4617,7 +4656,7 @@ impl Interp {
     pub(crate) fn gc_collect(&mut self) {
         let _inline_roots = self.inline_gc_roots();
         let mut scratch = std::mem::take(&mut self.gc_scratch);
-        crate::value::gc_snapshot_into(&mut scratch.live);
+        crate::value::gc_snapshot_into::<true>(&mut scratch.live);
         // Scopes are graph nodes too: a closure's captured environment references objects (its
         // bindings) and vice versa (`Callable::User`), so cycles routinely pass through them.
         scope_snapshot_into(&mut scratch.scopes);
@@ -4636,12 +4675,7 @@ impl Interp {
         let s_internal = &mut scratch.s_internal;
         let s_mark = &mut scratch.s_mark;
 
-        // Reset scratch, then count references between heap nodes (objects and scopes).
-        for o in live {
-            let b = o.borrow();
-            b.gc_mark.set(false);
-            b.gc_internal.set(0);
-        }
+        // The snapshot reset internal counts. Count edges between heap nodes.
         for o in live {
             crate::value::gc_edges::visit(o, |p| {
                 let pb = p.borrow();
@@ -4700,11 +4734,23 @@ impl Interp {
         let sstack = &mut scratch.sstack;
         stack.clear();
         sstack.clear();
-        for o in live {
-            let internal = o.borrow().gc_internal.get() as usize;
-            if Rc::strong_count(o) > internal + 1 {
-                o.borrow().gc_mark.set(true);
+        let dump = std::env::var_os("LUMEN_GC_DUMP").is_some();
+        let mut shown = 0;
+        for (slot, o) in live.iter().enumerate() {
+            let b = o.borrow();
+            // Each slot was checked to fit u32 at allocation. Compaction
+            // only decreases it. No object can drop during the snapshot.
+            let internal = b.gc_internal.replace(slot as u32) as usize;
+            let strong = Rc::strong_count(o);
+            let root = strong > internal + 1;
+            b.gc_mark.set(root);
+            if root {
                 stack.push(o.clone());
+                if dump && shown < 60 {
+                    let keys = b.props.diagnostic_keys();
+                    eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
+                    shown += 1;
+                }
             }
         }
         for (k, e) in scopes.iter().enumerate() {
@@ -4715,22 +4761,7 @@ impl Interp {
         }
         // Debug: `LUMEN_GC_DUMP=1` prints each external-rooted object's shape (its first prop
         // names) with strong/internal counts — the fastest way to see WHAT pins a leaked graph.
-        if std::env::var_os("LUMEN_GC_DUMP").is_some() {
-            let mut shown = 0;
-            for o in live {
-                let b = o.borrow();
-                if !b.gc_mark.get() {
-                    continue;
-                }
-                let internal = b.gc_internal.get() as usize;
-                let strong = Rc::strong_count(o);
-                let keys = b.props.diagnostic_keys();
-                eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
-                shown += 1;
-                if shown >= 60 {
-                    break;
-                }
-            }
+        if dump {
             let mut sshown = 0;
             for (k, e) in scopes.iter().enumerate() {
                 let internal = s_internal[k] as usize;
@@ -4803,11 +4834,6 @@ impl Interp {
             }
         }
 
-        // `gc_internal` doubles as the O(1) raw-registry slot outside collection. Restore it
-        // before the sweep clears any property/side-table edge that could drop an object.
-        crate::value::gc_restore_registry_slots();
-        self.array_buffers.forget_views();
-
         // Sweep: clear unmarked (garbage) objects to break their cycles; once `live` drops, their
         // refcounts hit zero and they are freed. Also evict them from pointer-keyed side tables so a
         // future object reusing the address can't inherit stale metadata.
@@ -4827,14 +4853,20 @@ impl Interp {
                 if self.gc_pins.remove(&ptr).is_some() {
                     self.class_info.remove(&ptr);
                     self.map_data.remove(&ptr);
-                    self.typed_arrays.remove(&ptr);
+                    if let Some((info, backing)) = self.typed_arrays.remove(&ptr) {
+                        self.array_buffers.invalidate();
+                        // Until publication the view owns the only reference.
+                        // Evict bytes before dropping that object.
+                        if matches!(backing, buffers::Backing::Private(_)) {
+                            self.array_buffers.remove(&info.buffer);
+                        }
+                    }
                     self.data_views.remove(&ptr);
                     self.regexps.remove(&ptr);
                     self.proxies.remove(&ptr);
                     self.promises.remove(&ptr);
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
-                    self.ta_buffer.remove(&ptr);
                     self.shared_buffers.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);
@@ -5427,6 +5459,26 @@ impl Interp {
         scope: &Env,
         fn_obj: &Gc,
     ) -> Gc {
+        self.make_arguments_with_iterator(func, args, scope, fn_obj, self.arguments_iterator())
+    }
+
+    pub(crate) fn arguments_iterator(&self) -> Option<Value> {
+        self.iterator_sym.as_ref()?;
+        self.array_proto
+            .borrow()
+            .props
+            .get("values")
+            .map(|p| p.value())
+    }
+
+    fn make_arguments_with_iterator(
+        &mut self,
+        func: &Rc<Function>,
+        args: &[Value],
+        scope: &Env,
+        fn_obj: &Gc,
+        iterator: Option<Value>,
+    ) -> Gc {
         let ao = Object::new(Some(self.object_proto.clone()));
         ao.borrow_mut().exotic = crate::value::Exotic::Arguments;
         for (idx, v) in args.iter().enumerate() {
@@ -5439,18 +5491,10 @@ impl Interp {
             "length",
             Property::data(Value::Num(args.len() as f64), true, false, true),
         );
-        if let Some(sym) = self.iterator_sym.clone() {
-            let values = self
-                .array_proto
-                .borrow()
+        if let (Some(sym), Some(v)) = (&self.iterator_sym, iterator) {
+            ao.borrow_mut()
                 .props
-                .get("values")
-                .map(|p| p.value());
-            if let Some(v) = values {
-                ao.borrow_mut()
-                    .props
-                    .insert(Self::sym_key(&sym), Property::builtin(v));
-            }
+                .insert(Self::sym_key(sym), Property::builtin(v));
         }
         let simple_params = func
             .params
@@ -5508,6 +5552,15 @@ impl Interp {
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
     pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
+        self.materialize_arguments(args, scope, self.arguments_iterator())
+    }
+
+    pub(crate) fn materialize_arguments(
+        &mut self,
+        args: &[Value],
+        scope: &Env,
+        iterator: Option<Value>,
+    ) -> Gc {
         let fn_obj = self
             .fn_frames
             .last()
@@ -5517,7 +5570,7 @@ impl Interp {
             Callable::User(user) => user.func.clone(),
             _ => unreachable!("compiled arguments object belongs to a user function"),
         };
-        self.make_arguments_object(&func, args, scope, &fn_obj)
+        self.make_arguments_with_iterator(&func, args, scope, &fn_obj, iterator)
     }
 
     /// OrdinaryCallBindThis for a compiled body, computed only when the body reads `this`. A
@@ -5582,6 +5635,8 @@ impl Interp {
                     let l = interp_layout(self);
                     self.interp_layout.set(l);
                 }
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                chunk.seed_entry_fields(&this_val, args);
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
                     &layout,
@@ -5770,6 +5825,20 @@ impl Interp {
             self.depth -= 1;
             drop_operands();
             return Err(e);
+        }
+        // A primitive string and Number index cannot run JS. The exact
+        // native identity keeps overridden methods and codePointAt on
+        // their ordinary paths. Depth and collection checks already ran.
+        if argc == 1
+            && std::ptr::fn_addr_eq(nf, crate::builtins::nf_char_code_at as crate::value::NativeFn)
+            && self.pending_tail.is_none()
+        {
+            if let (Value::Str(s), Value::Num(index)) = unsafe { (&*this_slot, &*args) } {
+                let value = self.char_code_at_number(s, *index);
+                self.depth -= 1;
+                drop_operands();
+                return Ok(value);
+            }
         }
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
@@ -5975,7 +6044,11 @@ impl Interp {
                     && crate::jit::x64::graph::local_inputs(chunk))))
         .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
-        if plan.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let specialize_views = chunk.has_view_feedback();
+        #[cfg(not(target_arch = "x86_64"))]
+        let specialize_views = false;
+        if plan.is_empty() && !specialize_views {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);
@@ -8284,12 +8357,6 @@ impl Interp {
                             .insert(name.clone(), undef_var_binding());
                     }
                 }
-                HoistOp::VarForce(name) => {
-                    scope
-                        .borrow_mut()
-                        .vars
-                        .insert(name.clone(), undef_var_binding());
-                }
                 HoistOp::Fn(name, func) => {
                     let f = self.make_function(func.clone(), scope.clone());
                     if name == "*default*" {
@@ -8387,8 +8454,8 @@ pub(crate) fn collect_hoist_ops(
 }
 
 /// Hoist `var` declarations from one statement (function declarations and Annex B promotions are
-/// collected by the later phases). `for`/`for-in/of` heads bind unconditionally (VarForce),
-/// matching the runtime behavior this replaced.
+/// collected by the later phases). Loop heads declare ordinary vars. Their initializers and
+/// iteration assignments run only when control reaches the loop.
 fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
     match stmt {
         Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => collect_hoist_stmt(inner, out),
@@ -8427,7 +8494,7 @@ fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
                     for (pat, _) in decls {
                         let mut names = Vec::new();
                         pattern_idents(pat, &mut names);
-                        out.extend(names.into_iter().map(HoistOp::VarForce));
+                        out.extend(names.into_iter().map(HoistOp::Var));
                     }
                 }
             }
@@ -8441,7 +8508,7 @@ fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
         } => {
             let mut names = Vec::new();
             pattern_idents(left, &mut names);
-            out.extend(names.into_iter().map(HoistOp::VarForce));
+            out.extend(names.into_iter().map(HoistOp::Var));
             collect_hoist_stmt(body, out);
         }
         Stmt::ForInOf { body, .. } => collect_hoist_stmt(body, out),

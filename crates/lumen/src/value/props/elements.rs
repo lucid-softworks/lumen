@@ -4,6 +4,51 @@ use super::{Props, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT};
 use crate::value::{index_key, Property, Value};
 
 impl Props {
+    /// A synchronous loop may borrow packed numeric data after proving
+    /// that every indexed read resolves to a plain own property.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_packed_input(&self, start: usize, end: usize) -> Option<*const Property> {
+        let input = self.elems.packed_ref()?.get(start..end)?;
+        input
+            .iter()
+            .all(|p| !p.accessor() && matches!(p.value(), Value::Num(_)))
+            .then(|| input.as_ptr())
+    }
+
+    /// Reserve initialized data properties for a proven full overwrite.
+    /// The compiled loop has no exits after this commit. No previous
+    /// element, prototype observer or descriptor may be displaced.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_new_numeric_output(&mut self, count: usize) -> Option<*mut Property> {
+        if count == 0
+            || count > crate::interpreter::MAX_ARRAY_OP_LEN
+            || !self.elem_mode.get()
+            || self.proto_flag.get()
+            || self.has_far.get()
+            || self.entries.len() != 1
+            || self.elems.len() != 0
+            || self.elems.mirror_len() != 0
+            || self.elems.index.get().is_some()
+            || self.elems.packed_ref().is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        let length = self.length_property()?;
+        if length.accessor()
+            || !length.writable()
+            || !matches!(length.value(), Value::Num(n) if n == 0.0 || n == count as f64)
+        {
+            return None;
+        }
+        let mut elements = Box::new(vec![Property::plain(Value::Num(0.0)); count]);
+        let data = elements.as_mut_ptr();
+        self.note_structural();
+        self.elems.set_packed(Some(elements));
+        self.mirror_flags = 0;
+        self.entries[0].1.set_value(Value::Num(count as f64));
+        Some(data)
+    }
+
     /// Publish a complete numeric fill, preserving the existing length descriptor.
     /// Caller checks extensibility, array identity and prototype semantics.
     pub(crate) fn fill_empty_numeric(&mut self, slots: &[usize], data: &[f64]) -> Option<()> {
@@ -56,6 +101,14 @@ impl Props {
     /// The caller proves extensibility and absence of inherited indexed setters.
     /// A decline must leave the array untouched.
     pub(crate) fn extend_packed_array(&mut self, values: Vec<Value>) -> Option<()> {
+        self.extend_packed_at(None, values.into_iter().map(Property::plain))
+    }
+
+    pub(crate) fn extend_packed_at(
+        &mut self,
+        start: Option<usize>,
+        values: impl ExactSizeIterator<Item = Property>,
+    ) -> Option<()> {
         if !self.elem_mode.get()
             || self.proto_flag.get()
             || self.has_far.get()
@@ -67,7 +120,8 @@ impl Props {
         }
         let length = self.length_property()?;
         let len = self.elems.packed_ref().map_or(0, |p| p.len());
-        if length.accessor()
+        if start.is_some_and(|s| s != len)
+            || length.accessor()
             || !length.writable()
             || !matches!(length.value(), Value::Num(n) if n == len as f64)
             || len + values.len() > crate::interpreter::MAX_ARRAY_OP_LEN
@@ -79,7 +133,7 @@ impl Props {
             self.reserve_dense_exact(values.len(), false);
         }
         let packed = self.elems.packed_mut().unwrap();
-        packed.extend(values.into_iter().map(Property::plain));
+        packed.extend(values);
         self.entries[0].1.set_value(Value::Num(packed.len() as f64));
         Some(())
     }
