@@ -21,7 +21,7 @@ fn bitwise(op: Op) -> bool {
 // Keep object operands as deferred probes. Only plain, initialized
 // bindings and unshared numeric views can hit, so there is no observable
 // effect until the final store. Never move a probe over a JS call.
-fn end(source: &Source<'_>, start: usize, allow_calls: bool) -> Option<usize> {
+fn end(source: &Source<'_>, start: usize, allow_calls: bool, copies: bool) -> Option<usize> {
     let mut depth = 0;
     let mut floor = 0;
     let mut names = Vec::new();
@@ -94,7 +94,7 @@ fn end(source: &Source<'_>, start: usize, allow_calls: bool) -> Option<usize> {
             {
                 return Some(pc)
             }
-            Op::StoreLocal(_) if names.is_empty() && depth == 1 && operators != 0 => {
+            Op::StoreLocal(_) if names.is_empty() && depth == 1 && (copies || operators != 0) => {
                 return Some(pc)
             }
             _ => break,
@@ -234,6 +234,7 @@ pub(super) fn emit(
                 && ilayout.valid
                 && ilayout.depth <= i32::MAX as usize
                 && ilayout.gc_tick <= i32::MAX as usize,
+            region.is_some(),
         ) else {
             break;
         };

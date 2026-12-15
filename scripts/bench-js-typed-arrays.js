@@ -60,3 +60,33 @@ function measure(name, fn, sizes, steps) {
 measure("diffusion", diffusion, [2049, 8191], 128);
 measure("scatter", scatter, [32771, 131072], 8);
 if (typeof fflate !== "undefined") measure("fflate", compress, [16381, 65536], 6);
+
+// A non-linear 1D diffusion step. Limit slopes at extrema, keep both
+// boundary points fixed and swap the views between sweeps.
+var field, output;
+function magnitude(x) { if (x < 0) return 0 - x; return x; }
+function sweep(n) {
+  var i = 1;
+  while (true) {
+    var x = field[i];
+    var left = x - field[i - 1];
+    var right = field[i + 1] - x;
+    var slope = right;
+    if (magnitude(left) < magnitude(right)) slope = left;
+    if (left * right <= 0) slope = 0;
+    output[i] = x + (right - left) * 0.1 - slope * 0.05;
+    i = (i + 1) | 0;
+    if (i >= n) break;
+  }
+}
+function limitedDiffusion(size, steps) {
+  field = new Float64Array(size);
+  output = new Float64Array(size);
+  for (var i = 1; i < size - 1; ++i) field[i] = (i * 139 % 269) / 128;
+  for (var t = 0; t < steps; ++t) {
+    sweep(size - 1);
+    var tmp = output; output = field; field = tmp;
+  }
+  return checksum(new Uint8Array(field.buffer));
+}
+measure("limited", limitedDiffusion, [1021, 4093], 256);
