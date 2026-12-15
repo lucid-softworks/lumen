@@ -11,6 +11,18 @@ pub(super) mod region;
 #[path = "scalar/views.rs"]
 mod views;
 
+// On a successful straight-line path, track an upper bound on the
+// number of magnitude bits of integral Numbers. Zero means unknown. The
+// values themselves stay in doubles, preserving signed zero and rounding.
+fn integer_width(bits: u64) -> u8 {
+    let x = f64::from_bits(bits);
+    if x.abs() <= (u32::MAX as f64) && x.trunc() == x {
+        32
+    } else {
+        0
+    }
+}
+
 fn bitwise(op: Op) -> bool {
     matches!(
         op,
@@ -222,6 +234,8 @@ pub(super) fn emit(
     let mut known = region.map(|r| r.views.clone()).unwrap_or_default();
     let mut numeric = region.map(|r| r.numbers.clone()).unwrap_or_default();
     let mut previous = None;
+    let mut widths = [0u8; 64];
+    let mut stack = [0u8; 4];
     let fallback = a.label();
     // Successful straight-line runs only touch trivial local slots and
     // unshared bytes. A separate entry at every original pc prevents other
@@ -287,11 +301,13 @@ pub(super) fn emit(
                     } else {
                         calls::invoke(a, layout, source.site(pos).cache, depth - 1, cached, miss);
                     }
+                    stack[depth as usize - 1] = 0;
                     view = None;
                 }
                 Op::GetElem => {
                     let (name, site) = names.pop().unwrap();
                     let binding = site.cache;
+                    stack[depth as usize - 1] = 0;
                     let in_rax = std::mem::take(&mut accumulator);
                     if site.view.is_some_and(|kind| {
                         known.access(
@@ -311,6 +327,10 @@ pub(super) fn emit(
                             },
                         )
                     }) {
+                        use crate::value::TaKind::*;
+                        if matches!(site.view, Some(I8 | U8 | U8Clamped | I16 | U16 | I32 | U32)) {
+                            stack[depth as usize - 1] = 32;
+                        }
                         view = Some(name);
                         pos += 1;
                         continue;
@@ -338,6 +358,7 @@ pub(super) fn emit(
                 | Op::SetElem
                 | Op::SetElemDrop => break,
                 Op::LoadLocal(slot) => {
+                    stack[depth as usize] = widths.get(slot as usize).copied().unwrap_or(0);
                     let off = i32::from(slot) * 16;
                     if !numeric.contains(&slot) {
                         numeric.push(slot);
@@ -366,8 +387,12 @@ pub(super) fn emit(
                         // The rhs is already a Number. Convert once at compile
                         // time and retain the normal large-value exit for lhs.
                         let dst = depth - 1;
-                        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | dst, 0x48, 0x83, 0xf8, 1]);
-                        a.jcc(0x80, miss);
+                        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | dst]);
+                        if stack[dst as usize] == 0 {
+                            a.bytes(&[0x48, 0x83, 0xf8, 1]);
+                            a.jcc(0x80, miss);
+                        }
+                        stack[dst as usize] = 32;
                         pos += 1;
                         let op = ops[pos];
                         immediate(a, op, bits);
@@ -395,12 +420,14 @@ pub(super) fn emit(
                             a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | dst << 3]);
                         }
                     } else {
+                        stack[depth as usize] = integer_width(bits);
                         super::numeric_loop::constant(a, depth, bits);
                         depth += 1;
                     }
                 }
                 op if bitwise(op) => {
                     depth -= 1;
+                    stack[depth as usize - 1] = 32;
                     a.checked_bitop(&op, depth - 1, depth, depth - 1, miss);
                 }
                 op => {
@@ -412,6 +439,17 @@ pub(super) fn emit(
                         _ => unreachable!(),
                     };
                     depth -= 1;
+                    let lhs = stack[depth as usize - 1];
+                    let rhs = stack[depth as usize];
+                    stack[depth as usize - 1] = if lhs != 0
+                        && rhs != 0
+                        && lhs.max(rhs) < 53
+                        && matches!(op, Op::Add | Op::Sub)
+                    {
+                        lhs.max(rhs) + 1
+                    } else {
+                        0
+                    };
                     a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
                 }
             }
@@ -432,6 +470,9 @@ pub(super) fn emit(
                 }
             }
             Op::StoreLocal(slot) => {
+                if let Some(width) = widths.get_mut(slot as usize) {
+                    *width = stack[0];
+                }
                 let off = i32::from(slot) * 16;
                 if !numeric.contains(&slot) {
                     numeric.push(slot);

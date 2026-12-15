@@ -36,3 +36,42 @@ fn integer_templates_match_to_int32_and_shift_boundaries() {
         }
     }
 }
+
+#[test]
+fn indexed_integer_results_lose_range_proofs_on_assignment_and_rebinding() {
+    let source = r#"
+        var a = new Uint32Array([4294967295, 2147483648, 0, 12345]);
+        function adjust(i, large) {
+            var x = a[i];
+            var y = (x + 5) >>> 0;
+            var z = (y - x) >> 1;
+            x = large * y;
+            var shifted = x >>> 1;
+            return [y, z, shifted].join(',');
+        }
+        var h = 0, out = [];
+        for (var i=0; i<500; ++i) h = (h + adjust(i & 3, i).length) | 0;
+        out.push(h);
+        for (var v of [0.25, 2**63 + 4096, -(2**62), NaN, Infinity]) {
+            for (var i=0; i<5; ++i) out.push(adjust(i, v));
+        }
+        a = new Float64Array([2**63 + 4096, -4.5, Infinity, -0]);
+        for (var i=0; i<4; ++i) out.push(adjust(i, 0.25));
+        var calls=0;
+        a = [{valueOf(){ ++calls; return 7; }}];
+        out.push(adjust(0, 1), calls);
+        out.join('|')
+    "#;
+    let run = |tier| {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(8);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    };
+    let expected = run(Tier::Interp);
+    assert!(expected.ends_with("|12,2,6|2"));
+    assert_eq!(run(Tier::Jit), expected);
+}
