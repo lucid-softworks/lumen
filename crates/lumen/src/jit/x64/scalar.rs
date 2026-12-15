@@ -77,6 +77,24 @@ fn end(source: &Source<'_>, start: usize, allow_calls: bool, copies: bool) -> Op
                 if matches!(ops.get(branch), Some(Op::JumpIfFalse(_))) {
                     return Some(branch);
                 }
+                // A Boolean consumed only by a constant bitwise operation
+                // can stay unboxed. Also propagate through a temporary if
+                // its very next definition kills it before any effect or
+                // possible exit. Other entries use the ordinary templates.
+                let (at, temp) = match ops.get(pc + 1..)? {
+                    [Op::StoreLocal(dst), Op::LoadLocal(src), ..] if dst == src => {
+                        (pc + 3, Some(*dst))
+                    }
+                    _ => (pc + 1, None),
+                };
+                if let [Op::Const(k), op, Op::StoreLocal(dst), ..] = ops.get(at..)? {
+                    if bitwise(*op)
+                        && temp.is_none_or(|s| s == *dst)
+                        && source.jit_const_num(*k).is_some()
+                    {
+                        return Some(at + 2);
+                    }
+                }
                 break;
             }
             Op::Add
@@ -349,17 +367,45 @@ pub(super) fn emit(
                     super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
                     a.bytes(&[0x66, 0x0f, 0x57, 0xc5 | (depth - 1) << 3]);
                 }
-                Op::Lt
+                op @ (Op::Lt
                 | Op::Le
                 | Op::Gt
                 | Op::Ge
                 | Op::EqEq
                 | Op::StrictEq
                 | Op::NotEq
-                | Op::StrictNotEq
-                | Op::StoreLocal(_)
-                | Op::SetElem
-                | Op::SetElemDrop => break,
+                | Op::StrictNotEq) => {
+                    if !matches!(ops[last], Op::StoreLocal(_)) {
+                        break;
+                    }
+                    // Ordered comparisons are oriented so unordered is
+                    // false. NaN sets both parity and zero on ucomisd.
+                    let swap = matches!(op, Op::Lt | Op::Le);
+                    a.bytes(&[0x31, 0xc0, 0x66, 0x0f, 0x2e, if swap { 0xc8 } else { 0xc1 }]);
+                    match op {
+                        Op::Lt | Op::Gt => a.bytes(&[0x0f, 0x97, 0xc0]),
+                        Op::Le | Op::Ge => a.bytes(&[0x0f, 0x93, 0xc0]),
+                        _ => {
+                            a.bytes(&[0x0f, 0x94, 0xc0, 0x0f, 0x9b, 0xc1, 0x20, 0xc8]);
+                            if matches!(op, Op::NotEq | Op::StrictNotEq) {
+                                a.bytes(&[0x34, 1]);
+                            }
+                        }
+                    }
+                    let Op::Const(k) = ops[last - 2] else {
+                        unreachable!()
+                    };
+                    let consumer = ops[last - 1];
+                    immediate(a, consumer, source.jit_const_num(k).unwrap());
+                    a.bytes(&[0xf2]);
+                    if matches!(consumer, Op::UShr) {
+                        a.bytes(&[0x48]);
+                    }
+                    a.bytes(&[0x0f, 0x2a, 0xc0]);
+                    stack[0] = 32;
+                    break;
+                }
+                Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
                 Op::LoadLocal(slot) => {
                     stack[depth as usize] = widths.get(slot as usize).copied().unwrap_or(0);
                     let off = i32::from(slot) * 16;
@@ -671,5 +717,39 @@ mod tests {
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
             }
         }
+    }
+
+    #[test]
+    fn comparison_coercion_preserves_nan_and_live_booleans() {
+        let source = r#"
+            function convert(x,y){
+                var a=x<y;
+                a=a<<31;
+                var b=(x===y)^1;
+                var c=x!=y;
+                c=c&7;
+                var d=x>=y;
+                var e=d|4;
+                return [a,b,c,d,e,typeof d].join(',');
+            }
+            for(var i=0;i<400;++i)convert(i,99);
+            var v=[-0,0,1.5,Infinity,NaN,'2',true,null],log=[];
+            for(var x of v)for(var y of v)log.push(convert(x,y));
+            log.push(convert({valueOf(){log.push("value");return 2;}},3));
+            try{convert({valueOf(){throw 19;}},1);}catch(e){log.push(e);}
+            log.join('|')
+        "#;
+        let run = |tier| {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(8);
+            match e.eval(source, false).unwrap() {
+                Completion::Value(v) => v,
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        };
+        let expected = run(Tier::Interp);
+        assert!(expected.ends_with("boolean|19"));
+        assert_eq!(run(Tier::Jit), expected);
     }
 }
