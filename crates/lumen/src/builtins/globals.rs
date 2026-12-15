@@ -264,20 +264,29 @@ pub(crate) fn decimal_prefix(x: f64) -> Option<f64> {
 
 pub(crate) fn nf_parse_int(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
     if let [Value::Num(x), rest @ ..] = a {
-        if matches!(
-            rest.first(),
-            None | Some(Value::Undefined | Value::Num(0.0 | 10.0))
-        ) {
+        let decimal = match rest.first() {
+            None | Some(Value::Undefined) => true,
+            Some(Value::Num(r)) => matches!(to_uint32(*r), 0 | 10),
+            _ => false,
+        };
+        if decimal {
             if let Some(n) = decimal_prefix(*x) {
                 return Ok(Value::Num(n));
             }
         }
     }
-    let s = ab(i.to_string(&arg(a, 0)))?;
+    // Primitive strings are immutable, including across radix coercion.
+    let owned;
+    let s = if let Some(Value::Str(s)) = a.first() {
+        s.as_str()
+    } else {
+        owned = ab(i.to_string(&arg(a, 0)))?;
+        &owned
+    };
     // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
     let radix = match arg(a, 1) {
         Value::Undefined => 0,
         v => ab(i.to_uint32(&v))?,
     };
-    Ok(Value::Num(parse_int(&s, radix)))
+    Ok(Value::Num(parse_int(s, radix)))
 }

@@ -2306,6 +2306,18 @@ fn emit_code(
                 cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
+            Op::Typeof if rc_ok && rc_strong == 0 => {
+                if let (
+                    Some(tag),
+                    [Op::Const(_), cmp @ (Op::EqEq | Op::NotEq | Op::StrictEq | Op::StrictNotEq), _, ..],
+                ) = (chunk.site(pc).typeof_tag, &ops[pc + 1..])
+                {
+                    let slow = a.label();
+                    predicates::typeof_stack(&mut a, tag, *cmp, pcs[pc + 3], slow);
+                    a.bind(slow);
+                }
+                a.helper_spflag(H_EXEC, pc as u32, unwind);
+            }
             Op::EqEq | Op::StrictEq | Op::NotEq | Op::StrictNotEq if rc_ok => {
                 let slow = a.label();
                 let done = a.label();

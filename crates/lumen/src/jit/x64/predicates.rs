@@ -153,14 +153,32 @@ fn equality(a: &mut Asm, layout: &JitLayout, strict: bool, slow: usize) {
     a.bind(both_strings);
     if strong == 0 {
         // LStr equality is byte equality. Check identity and length
-        // before asking the helper to compare distinct equal-size buffers.
+        // before comparing small equal-size buffers directly.
         let commit = a.label();
         shared_pair(a, strong, slow);
         a.bytes(&[0xb0, 1, 0x4d, 0x39, 0xc8]);
         a.jcc(0x84, commit);
         let len = crate::lstr::LEN_OFF as u8;
         a.bytes(&[0x41, 0x8b, 0x48, len, 0x41, 0x3b, 0x49, len]);
-        a.jcc(0x84, slow);
+        let unequal = a.label();
+        let compare = a.label();
+        a.jcc(0x85, unequal);
+        a.bytes(&[0x85, 0xc9]); // empty strings
+        a.jcc(0x84, commit);
+        a.bytes(&[0x83, 0xf9, 16]);
+        a.jcc(0x87, slow);
+        // Count backwards from the proven common length. Never read
+        // padding, even for a short string ending at a page boundary.
+        let data = crate::lstr::DATA_OFF as u8;
+        a.bind(compare);
+        a.bytes(&[0xff, 0xc9]); // dec ecx
+        a.bytes(&[0x41, 0x8a, 0x54, 0x08, data]); // dl = [r8+rcx+data]
+        a.bytes(&[0x41, 0x3a, 0x54, 0x09, data]); // cmp dl,[r9+rcx+data]
+        a.jcc(0x85, unequal);
+        a.bytes(&[0x85, 0xc9]);
+        a.jcc(0x85, compare);
+        a.jmp(commit);
+        a.bind(unequal);
         a.bytes(&[0x31, 0xc0]);
         a.bind(commit);
         drop_pair(a, strong);
@@ -356,6 +374,10 @@ pub(super) fn local_branch(
                 a.load_byte_r15(lhs);
                 a.bytes(&[0x3c, 1]);
                 a.jcc(0x84, slow); // TDZ
+                if tag == 0 {
+                    a.bytes(&[0x3c, 8]);
+                    a.jcc(0x84, slow); // HTMLDDA
+                }
                 a.bytes(&[0x3c, tag]);
                 let ne = matches!(op, Op::NotEq | Op::StrictNotEq);
                 if let Op::JumpIfFalse(t) = source.jit_ops()[pc + 4] {
@@ -788,4 +810,26 @@ fn borrowed_fields_retry_on_accessors_and_non_numeric_comparisons() {
         )
         .unwrap();
     assert!(matches!(result,Completion::Value(ref v) if v=="1000/2/1/4/3/-1"),);
+}
+
+/// A stack value can have any producer, including an observable getter.
+/// Consume only the resulting primitive and leave the original Typeof
+/// instruction as the fallback for objects, BigInts and last owners.
+pub(super) fn typeof_stack(a: &mut Asm, tag: u8, cmp: Op, next: usize, slow: usize) {
+    let scalar = a.label();
+    a.load_byte_r13(-16);
+    a.bytes(&[0x3c, 1]);
+    a.jcc(0x84, slow);
+    a.bytes(&[0x3c, 4]);
+    a.jcc(0x86, scalar);
+    a.bytes(&[0x3c, 6]);
+    a.jcc(0x85, slow);
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]);
+    a.guard_dec_strong_rdx(0, slow);
+    a.bind(scalar);
+    let ne = matches!(cmp, Op::NotEq | Op::StrictNotEq);
+    a.bytes(&[0x3c, tag, 0x0f, if ne { 0x95 } else { 0x94 }, 0xc0]);
+    a.bytes(&[0x0f, 0xb6, 0xc0, 0xc1, 0xe0, 8, 0x83, 0xc8, 3, 0x31, 0xd2]);
+    a.store_pair_r13(-16);
+    a.jmp(next);
 }
