@@ -3,7 +3,7 @@
 //! locals. Interior bytecode labels retain their normal, unfused entries.
 use super::{Asm, Op, Source};
 #[path = "scalar/calls.rs"]
-mod calls;
+pub(super) mod calls;
 #[path = "scalar/leaf.rs"]
 pub(super) mod leaf;
 #[path = "scalar/region.rs"]

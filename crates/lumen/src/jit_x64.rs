@@ -1506,7 +1506,7 @@ fn emit_call_stub(
     direct::dispatch(a, if method { receiver } else { plain }, argc);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
         if argc == 1 {
-            fast_paths::sqrt(a, strong, method, done);
+            fast_paths::unary_math(a, strong, ilayout, method, done);
             if method
                 && ilayout.valid
                 && i32::try_from(ilayout.depth).is_ok()

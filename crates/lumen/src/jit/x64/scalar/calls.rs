@@ -67,7 +67,7 @@ pub(super) fn invoke(
 // All callees in one arithmetic expression are pure numeric leaves.
 // Check the whole interval before entry so the first due poll, including
 // a wrapped counter, still runs through the regular call machinery.
-pub(super) fn poll(a: &mut Asm, interp: &InterpLayout, count: u8, miss: usize) {
+pub(in super::super) fn poll(a: &mut Asm, interp: &InterpLayout, count: u8, miss: usize) {
     if count == 0 {
         return;
     }
@@ -87,7 +87,7 @@ pub(super) fn poll(a: &mut Asm, interp: &InterpLayout, count: u8, miss: usize) {
     a.jcc(0x87, miss);
 }
 
-pub(super) fn commit(a: &mut Asm, interp: &InterpLayout, count: u8) {
+pub(in super::super) fn commit(a: &mut Asm, interp: &InterpLayout, count: u8) {
     if count != 0 {
         a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]);
         a.mem(&[0x41, 0x83], 0x83, interp.gc_tick as i32);
