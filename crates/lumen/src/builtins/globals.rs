@@ -10,13 +10,38 @@ pub(super) fn install_globals(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     global_fn(it, "parseInt", 2, |i, _t, a| {
-        let s = ab(i.to_string(&arg(a, 0)))?;
+        if let Some(Value::Num(n)) = a.first() {
+            // In the fixed-point range below 2^53 every integer prefix
+            // is exact. Outside it exponential notation or decimal rounding
+            // can change the result. Never elide an observable radix conversion.
+            let decimal = match a.get(1) {
+                None | Some(Value::Undefined) => true,
+                Some(Value::Num(r)) => matches!(to_uint32(*r), 0 | 10),
+                _ => false,
+            };
+            if decimal {
+                if *n == 0.0 {
+                    return Ok(Value::Num(0.0)); // ToString(-0) is "0"
+                }
+                if (1e-6..9007199254740992.0).contains(&n.abs()) {
+                    return Ok(Value::Num(n.trunc()));
+                }
+            }
+        }
+        // Primitive strings are immutable, including across radix coercion.
+        let owned;
+        let s = if let Some(Value::Str(s)) = a.first() {
+            s.as_str()
+        } else {
+            owned = ab(i.to_string(&arg(a, 0)))?;
+            &owned
+        };
         // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
         let radix = match arg(a, 1) {
             Value::Undefined => 0,
             v => ab(i.to_uint32(&v))?,
         };
-        Ok(Value::Num(parse_int(&s, radix)))
+        Ok(Value::Num(parse_int(s, radix)))
     });
     global_fn(it, "parseFloat", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
