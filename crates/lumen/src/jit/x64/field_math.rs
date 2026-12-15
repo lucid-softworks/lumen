@@ -65,7 +65,7 @@ pub(super) fn emit(
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
             Op::LoadName(..) if name_probe.is_some() => depth += 1,
             Op::GetPropThis(..) | Op::GetPropLocal(..)
-                if source.site(i).preferred.is_some_and(|s| s.depth == 0) =>
+                if source.site(i).common_slot().is_some() =>
             {
                 depth += 1
             }
@@ -115,13 +115,7 @@ pub(super) fn emit(
         } else {
             PropRecv::This
         };
-        if super::emit_prop_word(
-            a,
-            layout,
-            source.site(pc + 1).preferred.unwrap(),
-            Some(recv),
-            miss,
-        ) {
+        if super::emit_site_word(a, layout, source.site(pc + 1), Some(recv), miss) {
             a.bytes(&[0x49, 0x39, 0xd0]);
             a.jcc(
                 if matches!(op, Op::StrictEq) {
@@ -195,6 +189,21 @@ pub(super) fn compound(
                         } =>
             {
                 let miss = a.label();
+                let site = source.site(pc);
+                if let Some((_, slot)) = site.common_slot() {
+                    if super::emit_site_word(a, layout, site, Some(receiver), miss) {
+                        let base = slot as usize * layout.entry_size;
+                        a.mem(&[0xf6], 0x80, (base + layout.entry_writable) as i32);
+                        a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+                        a.jcc(0x84, miss);
+                        a.mem(&[0x4c, 0x8d], 0x80, (base + layout.entry_value) as i32);
+                        expression(a, source, layout, pcs, pc, i, None, miss, true);
+                        a.bind(miss);
+                        return;
+                    }
+                    a.bind(miss);
+                    return;
+                }
                 super::emit_prop_receiver(a, receiver, miss);
                 a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = receiver
                 super::numeric_call::own_entry(
@@ -233,27 +242,34 @@ struct Group {
 impl Group {
     fn plan(source: &Source<'_>, layout: &JitLayout, pc: usize, end: usize) -> Option<Self> {
         let ops = source.jit_ops();
-        let first = source.site(pc).preferred.filter(|st| st.depth == 0)?;
+        let (shapes, _) = source.site(pc).common_slot()?;
+        let receiver = match ops[pc] {
+            Op::GetProp(..) => ops[pc.checked_sub(2)?],
+            op => op,
+        };
         let slot = |i: usize| -> Option<u32> {
-            match (ops[pc], ops[i]) {
-                (Op::GetPropThis(..), Op::GetPropThis(..) | Op::SetPropThisDrop(..)) => {}
+            match (receiver, ops[i]) {
                 (
-                    Op::GetPropLocal(a, ..),
+                    Op::GetPropThis(..) | Op::LoadThis,
+                    Op::GetPropThis(..) | Op::SetPropThisDrop(..),
+                ) => {}
+                (
+                    Op::GetPropLocal(a, ..) | Op::LoadLocal(a),
                     Op::GetPropLocal(b, ..) | Op::SetPropLocalDrop(b, ..),
                 ) if a == b => {}
                 _ => return None,
             }
-            let s = source.site(i).preferred?;
-            if s.depth != 0 || first.recv_shape != s.recv_shape {
+            let (other, slot) = source.site(i).common_slot()?;
+            if shapes != other {
                 return None;
             }
             i32::try_from(
-                (s.slot as usize)
+                (slot as usize)
                     .checked_mul(layout.entry_size)?
                     .checked_add(layout.entry_accessor.max(layout.entry_value))?,
             )
             .ok()?;
-            Some(s.slot)
+            Some(slot)
         };
         let mut max = None;
         for i in pc + 1..end {
@@ -326,9 +342,7 @@ fn expression(
     append: bool,
 ) -> bool {
     let ops = source.jit_ops();
-    let group = (!append)
-        .then(|| Group::plan(source, layout, pc, end))
-        .flatten();
+    let group = Group::plan(source, layout, pc, end);
     if let Some(g) = &group {
         g.guard(a, layout, miss);
     }
@@ -370,9 +384,9 @@ fn expression(
                 };
                 let site = source.site(i);
                 if group.is_some() {
-                    Group::read(a, layout, site.preferred.unwrap().slot, dst, false, miss);
-                } else if let Some(st) = site.preferred {
-                    if !super::emit_prop_word(a, layout, st, Some(recv), miss) {
+                    Group::read(a, layout, site.common_slot().unwrap().1, dst, false, miss);
+                } else if site.preferred.is_some() || site.own_pair.is_some() {
+                    if !super::emit_site_word(a, layout, site, Some(recv), miss) {
                         a.jmp(miss);
                         return true;
                     }

@@ -651,6 +651,19 @@ fn emit_prop_word(
     recv: Option<PropRecv>,
     slow: usize,
 ) -> bool {
+    emit_shape_word(a, layout, st, None, recv, slow)
+}
+
+// Two own shapes with the same field location may share the entire
+// descriptor and load sequence. Prototype walks remain monomorphic.
+fn emit_shape_word(
+    a: &mut Asm,
+    layout: &crate::value::JitLayout,
+    st: crate::bytecode::IcState,
+    alternate: Option<u32>,
+    recv: Option<PropRecv>,
+    slow: usize,
+) -> bool {
     if !layout.valid
         || st.depth > 3
         || (st.depth >= 2 && st.mid_ok & 1 == 0)
@@ -703,7 +716,17 @@ fn emit_prop_word(
         a.ordinary(2, rcv + plain, rcv + exotic, layout.exotic_none_tag, slow);
         a.mem(&[0x41, 0x81], 0xba, rcv + shape);
         a.bytes(&expected.to_le_bytes());
-        a.jcc(0x85, slow);
+        if let Some(other) = alternate {
+            debug_assert_eq!(st.depth, 0);
+            let hit = a.label();
+            a.jcc(0x84, hit);
+            a.mem(&[0x41, 0x81], 0xba, rcv + shape);
+            a.bytes(&other.to_le_bytes());
+            a.jcc(0x85, slow);
+            a.bind(hit);
+        } else {
+            a.jcc(0x85, slow);
+        }
     };
     guard_object(a, st.recv_shape, slow);
     for hop in 1..=st.depth {
@@ -753,6 +776,9 @@ fn emit_site_word(
     let Some([first, second]) = site.own_pair else {
         return false;
     };
+    if first.slot == second.slot {
+        return emit_shape_word(a, layout, first, Some(second.recv_shape), recv, miss);
+    }
     let next = a.label();
     let hit = a.label();
     if !emit_prop_word(a, layout, first, recv, next) {

@@ -35,6 +35,22 @@ pub(super) struct Site {
 }
 
 impl Site {
+    // A consumer may reuse an earlier receiver proof only if every
+    // accepted shape maps this key to the same own data slot.
+    pub(super) fn common_slot(self) -> Option<([u32; 2], u32)> {
+        if let Some(s) = self.preferred {
+            return (s.depth == 0).then_some(([s.recv_shape; 2], s.slot));
+        }
+        let [a, b] = self.own_pair?;
+        (a.slot == b.slot).then_some((
+            [
+                a.recv_shape.min(b.recv_shape),
+                a.recv_shape.max(b.recv_shape),
+            ],
+            a.slot,
+        ))
+    }
+
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
@@ -95,6 +111,9 @@ impl Site {
                 {
                     site.cache = chunk.jit_cache_ptr(c);
                     site.preferred = chunk.jit_cache_preferred(c).filter(|s| s.depth == 0);
+                    if site.preferred.is_none() {
+                        site.own_pair = chunk.jit_own_pair(c);
+                    }
                 }
             }
             Op::Call(_, c) | Op::CallWithThis(_, c) if !chunk.dynamic_inline_location(pc) => {
