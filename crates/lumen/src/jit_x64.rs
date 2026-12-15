@@ -1886,6 +1886,9 @@ fn emit_code(
                             pcs[pc + 3],
                         );
                     }
+                    if rc_ok && !for_call {
+                        names::read_field(&mut a, chunk, layout, &pcs, pc, entries[6]);
+                    }
                     names::load(&mut a, chunk.site(pc).cache, entries[4], for_call, done);
                 }
                 // Even cold sites can acquire a deep path after compilation.
@@ -2396,7 +2399,8 @@ fn emit_code(
             Op::New(argc, _) => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
-            Op::GetElem | Op::GetElemLocal(_) => {
+            Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {
+                let method = matches!(op, Op::GetMethodElem);
                 let slow = a.label();
                 let done = a.label();
                 let slot = if let Op::GetElemLocal(slot) = op {
@@ -2413,10 +2417,11 @@ fn emit_code(
                 }
                 if prop_probe_offsets(layout).is_some() {
                     let stub = *element_stub.get_or_insert_with(|| a.label());
-                    elements::read(&mut a, stub, slot, rc_strong, slow, done);
+                    elements::read(&mut a, stub, slot, method, rc_strong, slow, done);
                 }
                 a.bind(slow);
-                a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
+                let helper = if method { H_EXEC } else { super::H_GET_ELEM };
+                a.helper_spflag(helper, pc as u32, unwind);
                 a.bind(done);
             }
             Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
