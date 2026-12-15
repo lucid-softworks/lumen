@@ -1120,7 +1120,15 @@ impl TaKind {
     }
     /// Encode a Number into a fixed-size scratch buffer without allocating.
     pub(crate) fn write_into(self, n: f64, out: &mut [u8; 8]) -> usize {
-        let int = |n: f64| if n.is_finite() { n.trunc() as i64 } else { 0 };
+        let int = |n: f64| {
+            // A saturating f64-to-i64 cast loses the low bits outside the signed
+            // range. Integer element stores require modulo conversion instead.
+            if n.abs() < -(i64::MIN as f64) {
+                n as i64
+            } else {
+                crate::eval::to_int32(n) as i64
+            }
+        };
         match self {
             TaKind::I8 => {
                 out[0] = int(n) as i8 as u8;

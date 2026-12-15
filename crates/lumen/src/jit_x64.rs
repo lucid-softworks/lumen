@@ -47,6 +47,8 @@ mod string_call;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/trace/mod.rs"]
 pub(crate) mod trace;
+#[path = "jit/x64/typed_elements.rs"]
+mod typed_elements;
 
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
@@ -1611,6 +1613,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
@@ -2351,19 +2354,29 @@ fn emit_code(
                 a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
-            Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
-                let slow = a.label();
+            Op::SetElem | Op::SetElemDrop | Op::SetElemLocal(_) | Op::SetElemLocalDrop(_) => {
+                let slot = match op {
+                    Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => Some(*s),
+                    _ => None,
+                };
+                let keep = matches!(op, Op::SetElem | Op::SetElemLocal(_));
                 let done = a.label();
-                let keep = matches!(op, Op::SetElemLocal(_));
-                if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
+                if let Some(s) = slot {
+                    let generic = a.label();
+                    if emit_set_elem_local_number(&mut a, layout, s, keep, generic) {
+                        a.jmp(done);
+                    }
+                    a.bind(generic);
+                }
+                if prop_probe_offsets(layout).is_some() {
+                    let slow = a.label();
+                    let stub = *store_stub.get_or_insert_with(|| a.label());
+                    typed_elements::store(&mut a, stub, slot, keep, rc_strong, slow);
                     a.jmp(done);
                     a.bind(slow);
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
                 }
+                a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
+                a.bind(done);
             }
             Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::GetMethod(..) => {
                 let site = chunk.site(pc);
@@ -2557,6 +2570,9 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if let Some(stub) = store_stub {
+        typed_elements::emit_store(&mut a, stub, layout.obj_from_rc as i32);
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);

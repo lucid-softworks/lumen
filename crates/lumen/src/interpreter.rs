@@ -6,6 +6,7 @@
 
 mod arrays;
 mod bindings;
+pub(crate) mod buffers;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
@@ -1104,7 +1105,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: crate::fasthash::FastMap<usize, Vec<u8>>,
+    pub(crate) array_buffers: buffers::ArrayBuffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
@@ -1981,11 +1982,8 @@ impl Interp {
             }
             return;
         }
-        if let Some(buf) = self.array_buffers.get_mut(&info.buffer) {
-            if start + es <= buf.len() {
-                buf[start..start + es].copy_from_slice(&bytes[..len]);
-            }
-        }
+        self.array_buffers
+            .write_bytes(info.buffer, start, &bytes[..len]);
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2665,7 +2663,7 @@ impl Interp {
         Some(p.value())
     }
 
-    /// `o[n] = v` write fast path: overwrite an existing own writable dense data element.
+    /// `o[n] = v` write fast path: numeric TypedArray stores or writable dense elements.
     /// Correct regardless of the prototype chain — an own writable data property always wins
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
     #[inline]
@@ -2681,6 +2679,22 @@ impl Interp {
         }
         let n = n as u32;
         let mut b = o.borrow_mut();
+        if !b.ic_plain.get() {
+            if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied() {
+                drop(b);
+                // Only a Number RHS on a numeric view is free of observable
+                // conversion. Generic stores handle coercion and strict errors.
+                if let Value::Num(value) = v {
+                    if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
+                        self.ta_write(&info, n as usize, value);
+                        #[cfg(target_arch = "x86_64")]
+                        self.remember_view(o, info);
+                        return Ok(());
+                    }
+                }
+                return Err(v);
+            }
+        }
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
