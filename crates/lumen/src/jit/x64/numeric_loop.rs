@@ -431,6 +431,23 @@ pub(super) fn emit(
     if head >= jump || jump + 1 >= pcs.len() || jump - head > 64 {
         return false;
     }
+    if chunk.site(jump).affine_loop {
+        // The bytecode plan is owned by the active chunk. Only the PC
+        // crosses the background compiler boundary.
+        #[cfg(not(windows))]
+        a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=jump
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xec, 32, 0x4c, 0x89, 0xe1, 0xba]);
+        a.bytes(&(jump as u32).to_le_bytes());
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&(crate::bytecode::Chunk::jit_affine_loop as *const () as usize).to_le_bytes());
+        a.bytes(&[0xff, 0xd0]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xc4, 32]);
+        a.bytes(&[0x84, 0xc0]); // test al,al
+        a.jcc(0x85, pcs[jump + 1]);
+        // Keep existing numeric lowering for unsupported entry values.
+    }
     let Some(plan) = Plan::build(chunk, head, jump) else {
         return false;
     };

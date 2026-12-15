@@ -18,6 +18,7 @@
 //! `--tier`, or `Engine::set_tier`.
 
 mod activation;
+mod affine_loop;
 pub(crate) mod array_destructure;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
@@ -771,6 +772,7 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    affine_loops: Box<[affine_loop::Plan]>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
@@ -2283,6 +2285,7 @@ fn compile_inner(
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
     Some(Rc::new(Chunk {
+        affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
         text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
@@ -5472,7 +5475,12 @@ fn run_vm(
                 pop!();
                 stack.push(Value::Undefined);
             }
-            Op::Jump(t) => *pc = t as usize,
+            Op::Jump(t) => {
+                if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
+                {
+                    *pc = t as usize;
+                }
+            }
             Op::InlineGuard(t, target) => {
                 let it = &chunk.inline_targets[t as usize];
                 let d = it.argc as usize + 1;

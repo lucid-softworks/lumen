@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(crate) fn nf_math_imul(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let x = to_uint32(ab(i.to_number(&arg(args, 0)))?) as i32;
+    let y = to_uint32(ab(i.to_number(&arg(args, 1)))?) as i32;
+    Ok(Value::Num(x.wrapping_mul(y) as f64))
+}
+
 pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let x = ab(i.to_number(&arg(args, 0)))?;
     Ok(Value::Num(x.sqrt()))
@@ -185,11 +191,7 @@ pub(super) fn install_math(it: &mut Interp) {
             sum.sqrt()
         }))
     });
-    it.def_method(&math, "imul", 2, |i, _t, a| {
-        let x = to_uint32(ab(i.to_number(&arg(a, 0)))?) as i32;
-        let y = to_uint32(ab(i.to_number(&arg(a, 1)))?) as i32;
-        Ok(Value::Num(x.wrapping_mul(y) as f64))
-    });
+    it.def_method(&math, "imul", 2, nf_math_imul);
     it.def_method(&math, "random", 0, nf_math_random);
     it.def_method(&math, "log", 1, nf_math_log);
     it.def_method(&math, "log2", 1, nf_math_log2);
