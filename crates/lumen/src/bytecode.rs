@@ -378,6 +378,7 @@ pub const INTRINSIC_CHAR_AT: u8 = 12;
 // IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
 pub const INTRINSIC_MATH_FLOOR: u8 = 18;
 pub const INTRINSIC_MATH_RANDOM: u8 = 19;
+pub const INTRINSIC_STRING_CONCAT: u8 = 20;
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
@@ -6933,6 +6934,67 @@ pub(crate) unsafe extern "C" fn jit_strict_eq(
     }
 }
 
+/// Enter only for a direct literal or a store/reload proven to be the
+/// last read of a private local. All declines leave the frame untouched.
+/// The first execution uses normal allocation to compile the expression.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) unsafe extern "C" fn jit_literal_test(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &mut *raw;
+    let chunk = &*ctx.chunk;
+    let i = &mut *ctx.interp;
+    let tick = i.gc_tick.wrapping_add(1);
+    if ctx.slots_packed
+        || tick & crate::interpreter::GC_CALL_POLL_MASK == 0
+        || i.depth >= crate::interpreter::MAX_EVAL_DEPTH
+        || !crate::builtins::literal_test_is_canonical(i)
+    {
+        return false;
+    }
+    let Some(re) = chunk.regexp_literals[pc].get() else {
+        return false;
+    };
+    let (method, destination) = match chunk.ops[pc + 1] {
+        Op::StoreLocal(slot) => (pc + 3, Some(slot)),
+        _ => (pc + 1, None),
+    };
+    let Op::GetMethod(n, _) = chunk.ops[method] else {
+        return false;
+    };
+    if &*chunk.names[n as usize] != "test" {
+        return false;
+    }
+    let value = match chunk.ops[method + 1] {
+        Op::Const(k) => chunk.consts[k as usize].clone(),
+        Op::LoadLocal(s) if Some(s) != destination => (*ctx.slots.add(s as usize)).clone(),
+        Op::LoadName(_, cache) => {
+            // Same pinned activation as jit_exec_inner. Only take an
+            // already validated plain binding, never a getter or proxy.
+            let env = std::mem::ManuallyDrop::new(Rc::from_raw(
+                ctx.env_raw
+                    .cast::<std::cell::RefCell<crate::interpreter::Scope>>(),
+            ));
+            let Some(v) = chunk.name_ic_hit(i, &env, cache) else {
+                return false;
+            };
+            v
+        }
+        _ => return false,
+    };
+    let Value::Str(input) = value else {
+        return false;
+    };
+    i.gc_tick = tick;
+    if let Some(slot) = destination {
+        *ctx.slots.add(slot as usize) = Value::Undefined;
+    }
+    sp.write(Value::Bool(crate::builtins::test_literal(i, re, &input)));
+    true
+}
+
 /// Allocate a fresh RegExp literal wrapper from the chunk's per-site compiled matcher.
 pub(crate) unsafe extern "C" fn jit_make_regexp(
     ctx: *mut crate::jit::JitCtx,
@@ -7007,6 +7069,7 @@ fn append_global_in_place(
     pc: usize,
     left: &mut crate::lstr::LStr,
     right: &str,
+    tail: &str,
 ) -> bool {
     let Some(&Op::StoreNameCached(_, c)) = chunk.ops.get(pc + 1) else {
         return false;
@@ -7015,8 +7078,9 @@ fn append_global_in_place(
     if env_raw != Rc::as_ptr(&i.global_env).cast()
         || ic.env != (env_raw as usize | 1)
         || i.global_env.borrow().vars.generation() != ic.gen
-        || left.len() + right.len() > crate::interpreter::MAX_STR_LEN
+        || left.len() + right.len() + tail.len() > crate::interpreter::MAX_STR_LEN
         || crate::jstr::needs_join_fixup(left, right)
+        || crate::jstr::needs_join_fixup(if right.is_empty() { left } else { right }, tail)
     {
         return false;
     }
@@ -7037,9 +7101,55 @@ fn append_global_in_place(
         return false;
     }
     drop(p.take_value());
-    let appended = left.append_in_place(right);
+    let appended = left.append_pair_in_place(right, tail);
     p.set_value(Value::Str(left.clone()));
     appended
+}
+
+/// Try a primitive string append, including `destination += a + b`.
+/// Emitted only on the nonnumeric edge of Add with an immediate store.
+/// Both addition boundaries are checked before transferring any owner.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) unsafe extern "C" fn jit_append_global(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &*raw;
+    let chunk = &*ctx.chunk;
+    let pair = matches!(chunk.ops[pc + 1], Op::Add);
+    let width = if pair { 3 } else { 2 };
+    let base = sp.sub(width);
+    let Value::Str(left) = &mut *base else {
+        return false;
+    };
+    if left.strong_count() != 2 {
+        return false;
+    }
+    let Value::Str(first) = &*base.add(1) else {
+        return false;
+    };
+    let tail = if pair {
+        let Value::Str(second) = &*base.add(2) else {
+            return false;
+        };
+        second.as_str()
+    } else {
+        ""
+    };
+    if !append_global_in_place(
+        &*ctx.interp,
+        chunk,
+        ctx.env_raw,
+        pc + usize::from(pair),
+        left,
+        first,
+        tail,
+    ) {
+        return false;
+    }
+    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(base, width));
+    true
 }
 
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
@@ -7074,8 +7184,20 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
+    if left.strong_count() == 1
+        && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN
+        && !crate::jstr::needs_join_fixup(&left, &right)
+        && left.append_in_place(&right)
+    {
+        base.write(Value::Str(left));
+        return crate::jit::SpFlag {
+            sp: base.add(1),
+            flag: 0,
+        };
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     if left.strong_count() == 2
-        && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right)
+        && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
     {
         unsafe { base.write(Value::Str(left)) };
         return crate::jit::SpFlag {
@@ -7083,8 +7205,12 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             flag: 0,
         };
     }
-    let cacheable =
-        left.strong_count() > 1 && right.strong_count() > 1 && left.len() + right.len() <= 128;
+    // Do not pin the first result in a character-at-a-time builder.
+    // Subsequent additions can then extend its allocation in place.
+    let cacheable = right.len() > 1
+        && left.strong_count() > 1
+        && right.strong_count() > 1
+        && left.len() + right.len() <= 128;
     let site = pc as usize % 4;
     if cacheable {
         if let Some(hit) = chunk
@@ -7163,15 +7289,33 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     let call_argc = (packed >> 24) as usize;
     let _pc = (packed & 0xffff) as usize;
     let width = match intrinsic {
-        INTRINSIC_CHAR_AT => 3,    // [receiver, callee, index]
-        INTRINSIC_ARRAY_PUSH => 3, // [receiver, callee, arg]
-        INTRINSIC_ARRAY_POP => 2,  // [receiver, callee]
+        INTRINSIC_CHAR_AT | INTRINSIC_STRING_CONCAT => 3, // [receiver, callee, index]
+        INTRINSIC_ARRAY_PUSH => 3,                        // [receiver, callee, arg]
+        INTRINSIC_ARRAY_POP => 2,                         // [receiver, callee]
         INTRINSIC_FUNCTION_CALL => call_argc + 2,
         INTRINSIC_REGEXP_EXEC_DISCARD => 3,
         INTRINSIC_STRING_SPLIT_DISCARD => 3,
         _ => 4, // [receiver, callee, arg0, arg1]
     };
     let base = sp.sub(width);
+    if intrinsic == INTRINSIC_STRING_CONCAT {
+        // The call probe established builtin identity and a string receiver.
+        // Integer conversion cannot run JS. Keep the result in the receiver
+        // slot, dropping only the function (the argument is a number).
+        let tick = i.gc_tick.wrapping_add(1);
+        if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+            && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+            && matches!(&*base.add(2), Value::Num(_))
+            && add_integer_string(&mut *base, &mut *base.add(2)).is_some()
+        {
+            i.gc_tick = tick;
+            std::ptr::drop_in_place(base.add(1));
+            return crate::jit::SpFlag {
+                sp: base.add(1),
+                flag: 0,
+            };
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -7186,6 +7330,17 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             let saved_ctor = std::mem::replace(&mut i.constructing, false);
             let saved_nt = std::mem::replace(&mut i.new_target, Value::Undefined);
             let r = match intrinsic {
+                INTRINSIC_STRING_CONCAT => {
+                    // The call cache checked builtin identity. Move the
+                    // receiver so a last-use string can grow in place.
+                    let receiver = base.replace(Value::Undefined);
+                    crate::builtins::nf_string_concat(
+                        i,
+                        receiver,
+                        std::slice::from_ref(&*base.add(2)),
+                    )
+                    .map_err(Abrupt::Throw)
+                }
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")
@@ -8656,6 +8811,12 @@ unsafe fn jit_call_inner(
                                             as usize =>
                                     {
                                         INTRINSIC_MATH_RANDOM
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_string_concat as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_STRING_CONCAT
                                     }
                                     p if p
                                         == crate::builtins::nf_array_push as *const () as usize =>

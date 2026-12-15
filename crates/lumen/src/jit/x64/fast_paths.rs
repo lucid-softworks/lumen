@@ -83,6 +83,33 @@ pub(super) fn math(
     a.bind(miss);
 }
 
+/// Fold a positive power-of-two divisor into a mask for nonnegative
+/// i32 dividends. A sign-bit check rejects negative zero as well. The
+/// round trip excludes fractions, nonfinite values and out-of-range inputs.
+pub(super) fn constant_remainder(a: &mut Asm, divisor: f64, done: usize) {
+    let d = divisor as u32;
+    if d as f64 != divisor || !d.is_power_of_two() {
+        return;
+    }
+    let miss = a.label();
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x41, 0x80, 0x7d, 0xff, 0]); // cmp byte [r13-1],0
+    a.jcc(0x88, miss); // js
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // movsd xmm0,[r13-8]
+    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0]); // cvttsd2si eax,xmm0
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,eax
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]);
+    a.jcc(0x8a, miss);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x25]);
+    a.bytes(&(d - 1).to_le_bytes());
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,eax
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
 /// Two one-byte UTF-8 strings are also single ASCII code units. Both
 /// operands must have surviving owners. Equal pointers and final releases
 /// stay with the helper so the two decrements are independent.
@@ -425,7 +452,10 @@ pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind
     }
     match argc {
         0 => emit(INTRINSIC_ARRAY_POP, &[(-32, 8)]),
-        1 => emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]),
+        1 => {
+            emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]);
+            emit(INTRINSIC_STRING_CONCAT, &[(-48, 6)]);
+        }
         _ => {}
     }
     if (1..=8).contains(&argc) {
@@ -687,4 +717,101 @@ pub(super) fn code_unit_stub(
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+/// A zero-argument builtin may borrow both receiver and callee directly.
+/// Nothing can run JS between probing the name and committing the call.
+/// Only the live function identity authorizes advancing the PRNG.
+#[cfg(target_os = "linux")]
+pub(super) fn borrowed_random(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    layout: &JitLayout,
+    interp: &crate::interpreter::InterpLayout,
+    pc: usize,
+    probe: usize,
+    done: usize,
+) -> Option<()> {
+    let method = source.site(pc + 1);
+    let call = source.site(pc + 2).cache;
+    if !interp.valid || !method.random || call == 0 {
+        return None;
+    }
+    let offsets = prop_probe_offsets(layout)?;
+    let depth = i32::try_from(interp.depth).ok()?;
+    let tick = i32::try_from(interp.gc_tick).ok()?;
+    let data = i32::try_from(layout.gc_data_off).ok()?;
+    let miss = a.label();
+    a.bytes(&[0x49, 0xb8]); // r8 = name cache
+    a.bytes(&source.site(pc).cache.to_le_bytes());
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&probe.to_le_bytes());
+    a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x49, 0x89, 0xc3]); // r11 = borrowed receiver
+    super::numeric_call::own_entry_tag::<1>(
+        a,
+        layout,
+        offsets,
+        method.cache,
+        layout.exotic_none_tag,
+        miss,
+    );
+    super::string_call::guard_builtin(
+        a,
+        offsets[9],
+        data,
+        call,
+        bytecode::INTRINSIC_MATH_RANDOM,
+        miss,
+    );
+    super::numeric_call::poll(a, depth, tick, miss);
+    a.mem(&[0x41, 0x89], 0x83, tick);
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+    a.bytes(&[0xff, 0xd0]);
+    a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x45, 8]);
+    a.add_sp(16);
+    a.jmp(done);
+    a.bind(miss);
+    Some(())
+}
+
+/// An owned accumulator can absorb one ASCII byte without calling Rust.
+/// Only non-final RHS decrements are allowed. The counts prove the two
+/// buffers cannot alias. One byte of valid UTF-8 preserves the ASCII hint
+/// and cannot form a surrogate pair with the existing suffix.
+pub(super) fn append_byte(a: &mut Asm, resume: usize) {
+    use crate::lstr::{ASCII_HINT, CAP_OFF, DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.cmp_byte_r13(-32, 6);
+    a.jcc(0x85, miss);
+    a.cmp_byte_r13(-16, 6);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x4d, 0xe8]); // rcx = left
+    a.bytes(&[0x49, 0x8b, 0x55, 0xf8]); // rdx = right
+    a.bytes(&[0x48, 0x83, 0x39, 1]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x48, 0x83, 0x3a, 1]);
+    a.jcc(0x86, miss);
+    a.mem(&[0x83], 0xba, LEN_OFF as i32);
+    a.bytes(&[1]);
+    a.jcc(0x85, miss);
+    a.mem(&[0x8b], 0x81, LEN_OFF as i32); // eax = len
+    a.bytes(&[0x3d]);
+    a.bytes(&(crate::interpreter::MAX_STR_LEN as u32).to_le_bytes());
+    a.jcc(0x83, miss);
+    a.mem(&[0x44, 0x8b], 0x81, CAP_OFF as i32);
+    a.bytes(&[0x41, 0x81, 0xe0]);
+    a.bytes(&(!ASCII_HINT).to_le_bytes());
+    a.bytes(&[0x44, 0x39, 0xc0]); // cmp eax,r8d
+    a.jcc(0x83, miss);
+    a.bytes(&[0x48, 0xff, 0x0a]); // dec [rdx]
+    a.mem(&[0x8a], 0x92, DATA_OFF as i32); // dl = right byte
+    a.bytes(&[0x88, 0x94, 0x01]); // [rcx+rax+data] = dl
+    a.bytes(&(DATA_OFF as i32).to_le_bytes());
+    a.mem(&[0xff], 0x81, LEN_OFF as i32);
+    a.add_sp(-16);
+    a.jmp(resume);
+    a.bind(miss);
 }

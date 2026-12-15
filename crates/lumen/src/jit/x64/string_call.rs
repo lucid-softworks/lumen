@@ -176,25 +176,7 @@ pub(super) fn emit(
         layout.exotic_strwrap_tag,
         miss,
     );
-    pointer(a, offsets[9], PACK_OBJ, miss);
-    a.bytes(&[0x48, 0x81, 0xc2]);
-    a.bytes(&data.to_le_bytes());
-    a.bytes(&[0x49, 0xb8]);
-    a.bytes(&call.to_le_bytes());
-    a.mem(&[0x49, 0x3b], 0x90, offset_of!(CallIc, callee) as i32);
-    a.jcc(0x85, miss);
-    a.mem(&[0x41, 0x80], 0xb8, offset_of!(CallIc, intrinsic) as i32);
-    a.bytes(&[INTRINSIC_ASCII_CODE_UNIT]);
-    a.jcc(0x85, miss);
-    a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
-    a.bytes(&[0x8b, 0x00]);
-    a.mem(&[0x41, 0x3b], 0x80, offset_of!(CallIc, epoch) as i32);
-    a.jcc(0x85, miss);
-    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
-    a.bytes(&(offset_of!(super::super::JitCtx, genv) as i32).to_le_bytes());
-    a.mem(&[0x49, 0x3b], 0x80, offset_of!(CallIc, global_env) as i32);
-    a.jcc(0x85, miss);
+    guard_builtin(a, offsets[9], data, call, INTRINSIC_ASCII_CODE_UNIT, miss);
     numeric_call::poll(a, depth, tick, miss);
     a.mem(&[0x41, 0x89], 0x83, tick);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x0a]); // ecx = byte [r10 + rcx + data]
@@ -205,4 +187,35 @@ pub(super) fn emit(
     a.jmp(pcs[at + 4]);
     a.bind(miss);
     Some(at + 4)
+}
+
+// The own-data probe left the live entry in rax. Check the first call
+// cache way against the current function, epoch, realm and intrinsic.
+pub(super) fn guard_builtin(
+    a: &mut Asm,
+    value: i32,
+    data: i32,
+    call: usize,
+    intrinsic: u8,
+    miss: usize,
+) {
+    pointer(a, value, PACK_OBJ, miss);
+    a.bytes(&[0x48, 0x81, 0xc2]);
+    a.bytes(&data.to_le_bytes());
+    a.bytes(&[0x49, 0xb8]);
+    a.bytes(&call.to_le_bytes());
+    a.mem(&[0x49, 0x3b], 0x90, offset_of!(CallIc, callee) as i32);
+    a.jcc(0x85, miss);
+    a.mem(&[0x41, 0x80], 0xb8, offset_of!(CallIc, intrinsic) as i32);
+    a.bytes(&[intrinsic]);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x48, 0xb8]);
+    a.bytes(&(&CALL_IC_EPOCH as *const _ as u64).to_le_bytes());
+    a.bytes(&[0x8b, 0x00]);
+    a.mem(&[0x41, 0x3b], 0x80, offset_of!(CallIc, epoch) as i32);
+    a.jcc(0x85, miss);
+    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+    a.bytes(&(offset_of!(super::super::JitCtx, genv) as i32).to_le_bytes());
+    a.mem(&[0x49, 0x3b], 0x80, offset_of!(CallIc, global_env) as i32);
+    a.jcc(0x85, miss);
 }

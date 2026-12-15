@@ -2251,6 +2251,46 @@ pub(crate) fn regexp_literal_exec_is_canonical(i: &Interp) -> bool {
         })
 }
 
+/// A fresh, nonescaping literal has lastIndex zero and no own methods.
+/// Read both descriptors live. Any accessor, replacement or realm switch
+/// needs the actual receiver and the ordinary RegExpExec protocol.
+pub(crate) fn literal_test_is_canonical(i: &Interp) -> bool {
+    if i.multi_realm() || i.constructing || !regexp_literal_exec_is_canonical(i) {
+        return false;
+    }
+    let proto = i.extra_protos["RegExp"].borrow();
+    proto.props.get("test").is_some_and(|p| {
+        !p.accessor()
+            && matches!(p.value(), Value::Obj(f)
+            if matches!(f.borrow().call, Callable::Native(n)
+                if n as usize == regexp::regexp_test as *const () as usize))
+    })
+}
+
+pub(crate) fn test_literal(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+) -> bool {
+    // For short ASCII text, element and UTF-16 indices coincide. Search
+    // the existing bytes without retaining every streaming input in the
+    // prepared-subject table. Legacy captures can be reconstructed lazily.
+    if input.ascii_hint() && input.len() <= 64 {
+        let text = crate::regex::ReText::new_rc(re.unicode, input);
+        if let Some(whole) = re.exec_text_shared(&text, 0).and_then(|caps| caps[0]) {
+            publish_legacy_match(i, re, whole, 0, None, input);
+            return true;
+        }
+    } else {
+        let text = i.re_text(re.unicode, input);
+        if let Some(whole) = re.find_text_shared(&text, 0) {
+            update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
+            return true;
+        }
+    }
+    false
+}
+
 /// Execute the matcher side of a fresh RegExp literal whose `exec` result and wrapper identity
 /// are both dead. The immutable program is still shared by source/flags, every subject is
 /// actually matched, and successful captures update the realm's legacy RegExp statics.
@@ -8469,6 +8509,44 @@ pub(crate) fn nf_char_at(
     })
 }
 
+pub(crate) fn nf_string_concat(
+    i: &mut Interp,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let mut s = match this {
+        Value::Str(s) => s,
+        _ => this_string(i, &this)?,
+    };
+    for a in args {
+        // Borrow primitive strings or format exact integers on the stack.
+        // Other arguments still undergo observable ToString in order.
+        let mut buf = [0; 11];
+        let converted;
+        let suffix = match a {
+            Value::Str(text) => Some(text.as_str()),
+            Value::Num(n) => crate::jstr::integer_digits(*n, &mut buf),
+            _ => None,
+        };
+        let suffix = match suffix {
+            Some(text) => text,
+            None => {
+                converted = ab(i.to_string(a))?;
+                converted.as_str()
+            }
+        };
+        if crate::jstr::needs_join_fixup(&s, suffix) {
+            s = crate::jstr::concat(&s, suffix).into();
+        } else if !s.append_in_place(suffix) {
+            s = s.concat_grown(suffix);
+        }
+        if s.len() > MAX_STR_LEN {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+    }
+    Ok(Value::Str(s))
+}
+
 fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value> {
     match this {
         Value::Str(s) => Ok(s.clone()),
@@ -9006,39 +9084,7 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "toLocaleString", 0, |i, this, _| {
         Ok(Value::Str(this_string(i, &this)?))
     });
-    it.def_method(&sp, "concat", 1, |i, this, args| {
-        let mut s = match this {
-            Value::Str(s) => s,
-            _ => this_string(i, &this)?,
-        };
-        for a in args {
-            // Borrow primitive strings or format exact integers on the stack.
-            // Other arguments still undergo observable ToString in order.
-            let mut buf = [0; 11];
-            let converted;
-            let suffix = match a {
-                Value::Str(text) => Some(text.as_str()),
-                Value::Num(n) => crate::jstr::integer_digits(*n, &mut buf),
-                _ => None,
-            };
-            let suffix = match suffix {
-                Some(text) => text,
-                None => {
-                    converted = ab(i.to_string(a))?;
-                    converted.as_str()
-                }
-            };
-            if crate::jstr::needs_join_fixup(&s, suffix) {
-                s = crate::jstr::concat(&s, suffix).into();
-            } else if !s.append_in_place(suffix) {
-                s = s.concat_grown(suffix);
-            }
-            if s.len() > MAX_STR_LEN {
-                return Err(i.make_error("RangeError", "Invalid string length"));
-            }
-        }
-        Ok(Value::Str(s))
-    });
+    it.def_method(&sp, "concat", 1, nf_string_concat);
     it.def_method(&sp, "repeat", 1, |i, this, args| {
         let s = this_string(i, &this)?;
         let n = ab(i.to_number(&arg(args, 0)))?;

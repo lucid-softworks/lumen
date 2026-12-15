@@ -252,7 +252,8 @@ pub(crate) fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
         pos -= 1;
         buf[pos] = b'-';
     }
-    std::str::from_utf8(&buf[pos..]).ok()
+    // Every byte written above is an ASCII digit or a leading minus.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) })
 }
 
 /// String concatenation with the canonical-form fix-up: a smuggled high surrogate at the end of

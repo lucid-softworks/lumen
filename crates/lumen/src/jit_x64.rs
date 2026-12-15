@@ -1749,6 +1749,47 @@ fn emit_code(
                 string_call_end = end;
             }
         }
+        #[cfg(target_os = "linux")]
+        if matches!(op, Op::MakeRegExp(..)) {
+            // LastUses excludes captured frames and catch edges. A failed
+            // guard resumes at the literal, before any observable operation.
+            let method = match &ops[pc + 1..] {
+                [Op::StoreLocal(x), Op::LoadLocal(y), ..]
+                    if x == y && last_uses.contains(pc + 2) =>
+                {
+                    pc + 3
+                }
+                _ => pc + 1,
+            };
+            if matches!(
+                &ops[method..],
+                [
+                    Op::GetMethod(..),
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..),
+                    Op::CallWithThis(1, _),
+                    _,
+                    ..
+                ]
+            ) {
+                a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=pc
+                a.bytes(&(pc as u32).to_le_bytes());
+                a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]); // rdx=sp
+                a.bytes(&(crate::bytecode::jit_literal_test as *const () as usize).to_le_bytes());
+                a.bytes(&[0xff, 0xd0, 0x84, 0xc0]);
+                let miss = a.label();
+                a.jcc(0x84, miss);
+                a.add_sp(16);
+                a.jmp(pcs[method + 3]);
+                a.bind(miss);
+            }
+        }
+        if let Op::Const(k) = op {
+            if matches!(ops.get(pc + 1), Some(Op::Mod)) && pc + 2 < pcs.len() {
+                if let Some(bits) = chunk.jit_const_num(*k) {
+                    fast_paths::constant_remainder(&mut a, f64::from_bits(bits), pcs[pc + 2]);
+                }
+            }
+        }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
             Op::LoadLocal(_) => {
@@ -1824,6 +1865,27 @@ fn emit_code(
                 let done = a.label();
                 let for_call = matches!(op, Op::LoadNameForCall(..));
                 if let Some(entries) = prop_probes {
+                    #[cfg(target_os = "linux")]
+                    if matches!(
+                        &ops[pc..],
+                        [
+                            Op::LoadName(..),
+                            Op::GetMethod(..),
+                            Op::CallWithThis(0, _),
+                            _,
+                            ..
+                        ]
+                    ) {
+                        fast_paths::borrowed_random(
+                            &mut a,
+                            chunk,
+                            layout,
+                            ilayout,
+                            pc,
+                            entries[6],
+                            pcs[pc + 3],
+                        );
+                    }
                     names::load(&mut a, chunk.site(pc).cache, entries[4], for_call, done);
                 }
                 // Even cold sites can acquire a deep path after compilation.
@@ -2550,6 +2612,29 @@ fn emit_code(
     }
     for (slow, resume, helper, pc) in cold {
         a.bind(slow);
+        #[cfg(target_os = "linux")]
+        if helper == H_ADD_STRINGS {
+            let width = match &ops[pc as usize + 1..] {
+                [Op::Add, Op::StoreNameCached(..), _, ..] => 3,
+                [Op::StoreNameCached(..), _, ..] => 2,
+                _ => 0,
+            };
+            if width != 0 {
+                let miss = a.label();
+                a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+                a.bytes(&pc.to_le_bytes());
+                a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+                a.bytes(&(crate::bytecode::jit_append_global as *const () as usize).to_le_bytes());
+                a.bytes(&[0xff, 0xd0, 0x84, 0xc0]);
+                a.jcc(0x84, miss);
+                a.add_sp(-16 * width);
+                a.jmp(pcs[pc as usize + width as usize]);
+                a.bind(miss);
+            }
+        }
+        if helper == H_ADD_STRINGS && matches!(ops.get(pc as usize + 1), Some(Op::StoreLocal(_))) {
+            fast_paths::append_byte(&mut a, resume);
+        }
         // Keep character comparisons off the hot numeric path.
         if helper == H_EXEC {
             let condition = match ops[pc as usize] {
