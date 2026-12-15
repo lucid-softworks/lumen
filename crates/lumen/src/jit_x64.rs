@@ -1696,7 +1696,7 @@ fn emit_code(
             if _emitted
                 && matches!(
                     array_guards.last().map(Box::as_ref),
-                    Some(array_loop::Guards::Nested(_))
+                    Some(array_loop::Guards::Nested(_) | array_loop::Guards::Dense(_))
                 )
             {
                 // External branches still enter through the transaction guards.

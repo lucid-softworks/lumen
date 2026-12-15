@@ -2,6 +2,11 @@
 
 use super::*;
 
+pub(crate) fn nf_math_abs(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let x = ab(i.to_number(&arg(args, 0)))?;
+    Ok(Value::Num(x.abs()))
+}
+
 pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let x = ab(i.to_number(&arg(args, 0)))?;
     Ok(Value::Num(x.sqrt()))
@@ -38,7 +43,7 @@ pub(super) fn install_math(it: &mut Interp) {
             });
         };
     }
-    unary!("abs", f64::abs);
+    it.def_method(&math, "abs", 1, nf_math_abs);
     it.def_method(&math, "floor", 1, nf_math_floor);
     unary!("ceil", f64::ceil);
     // Math.round ties toward +Inf and keeps a negative sign for [-0.5, 0). Computed from floor(x)

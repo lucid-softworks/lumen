@@ -3,6 +3,9 @@
 //! a precise side exit. Both keep loads and stores in source order.
 #[path = "array_loop/countdown.rs"]
 mod countdown;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/dense.rs"]
+mod dense;
 #[path = "array_loop/indexed.rs"]
 mod indexed;
 #[path = "array_loop/integer.rs"]
@@ -55,6 +58,8 @@ pub(in crate::jit) enum Guards {
     Jam(jam::Nest),
     #[cfg(target_os = "linux")]
     Nested(nested::Plan),
+    #[cfg(target_os = "linux")]
+    Dense(dense::Plan),
 }
 
 pub(in crate::jit) struct Affine {
@@ -367,7 +372,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         #[cfg(not(windows))]
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
         #[cfg(target_os = "linux")]
-        Guards::Nested(_) => return 0,
+        Guards::Nested(_) | Guards::Dense(_) => return 0,
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
@@ -626,6 +631,10 @@ pub(super) fn emit(
     }
     #[cfg(target_os = "linux")]
     if nested::emit(a, source, pcs, head, jump, pins) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if dense::emit(a, source, pcs, head, jump, pins) {
         return true;
     }
     let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
