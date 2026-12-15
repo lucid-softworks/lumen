@@ -6,6 +6,7 @@
 
 mod arrays;
 mod bindings;
+pub(crate) mod buffers;
 mod cached_call;
 pub(crate) mod call_entry;
 mod constructor_body;
@@ -1104,7 +1105,7 @@ pub struct Interp {
     /// native constructors can stamp the right `[[Prototype]]`.
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
-    pub(crate) array_buffers: crate::fasthash::FastMap<usize, Vec<u8>>,
+    pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
     /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
@@ -2689,6 +2690,8 @@ impl Interp {
                 (&v, self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied())
             {
                 if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
+                    #[cfg(target_arch = "x86_64")]
+                    self.cache_view(Rc::as_ptr(o) as usize, &info);
                     self.ta_write(&info, n as usize, *number);
                     return Ok(());
                 }
@@ -3565,12 +3568,19 @@ impl Interp {
                     }
                     // The meta keys live on %TypedArray.prototype% as accessors; an own property
                     // (defineProperty on the instance) shadows them.
-                    let cur = self.ta_len(&info);
                     if o.borrow().props.contains(key) {
                         return self.get_from_chain(&o, key, &receiver);
                     }
+                    if key == "length" {
+                        if matches!(&receiver, Value::Obj(r) if Rc::ptr_eq(r, &o)) {
+                            if let Some(len) = self.intrinsic_view_length(&o, &info) {
+                                return Ok(Value::Num(len as f64));
+                            }
+                        }
+                        return self.get_from_chain(&o, key, &receiver);
+                    }
+                    let cur = self.ta_len(&info);
                     match key {
-                        "length" => return Ok(Value::Num(cur.unwrap_or(0) as f64)),
                         "byteLength" => {
                             return Ok(Value::Num((cur.unwrap_or(0) * info.kind.elsize()) as f64))
                         }
@@ -4785,7 +4795,9 @@ impl Interp {
                 if self.gc_pins.remove(&ptr).is_some() {
                     self.class_info.remove(&ptr);
                     self.map_data.remove(&ptr);
-                    self.typed_arrays.remove(&ptr);
+                    if self.typed_arrays.remove(&ptr).is_some() {
+                        self.array_buffers.invalidate();
+                    }
                     self.data_views.remove(&ptr);
                     self.regexps.remove(&ptr);
                     self.proxies.remove(&ptr);

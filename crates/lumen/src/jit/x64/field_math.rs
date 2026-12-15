@@ -137,8 +137,100 @@ pub(super) fn emit(
         }
         a.bind(numeric);
     }
+    expression(a, source, layout, pcs, pc, end, name_probe, miss, false)
+}
+
+// Lower an unused compound assignment as a single checked read/modify/write.
+// Only pure numeric RHS instructions can run while r8 holds the destination.
+// If any guard fails the original receiver and both operands are evaluated
+// normally, with no writes or observable reads to replay.
+pub(super) fn compound(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    start: usize,
+) {
+    let ops = source.jit_ops();
+    let [receiver, Op::Dup, Op::GetProp(key, _), ..] = &ops[start..] else {
+        return;
+    };
+    let receiver = match receiver {
+        Op::LoadThis => PropRecv::This,
+        Op::LoadLocal(s) => PropRecv::Slot(*s),
+        _ => return,
+    };
+    let Some(offsets) = super::prop_probe_offsets(layout) else {
+        return;
+    };
+    let pc = start + 2;
+    let mut depth = 1;
+    for i in (pc + 1..ops.len().saturating_sub(1)).take(24) {
+        match ops[i] {
+            Op::LoadLocal(_) => depth += 1,
+            Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
+            Op::GetPropThis(..) | Op::GetPropLocal(..)
+                if source.site(i).preferred.is_some_and(|s| s.depth == 0) =>
+            {
+                depth += 1
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr
+                if depth >= 3 =>
+            {
+                depth -= 1
+            }
+            Op::AppendProp(k, _) if k == *key && depth == 2 && source.site(i).cache != 0 => {
+                let miss = a.label();
+                super::emit_prop_receiver(a, receiver, miss);
+                a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = receiver
+                super::numeric_call::own_entry(
+                    a,
+                    layout,
+                    offsets,
+                    source.site(pc).cache,
+                    None,
+                    miss,
+                );
+                a.mem(&[0xf6], 0x80, offsets[8]);
+                a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+                a.jcc(0x84, miss);
+                a.mem(&[0x4c, 0x8d], 0x80, offsets[9]); // r8 = writable packed field
+                a.bytes(&[0x49, 0x8b, 0x10]); // rdx = original value
+                expression(a, source, layout, pcs, pc, i, None, miss, true);
+                a.bind(miss);
+                return;
+            }
+            _ => return,
+        }
+        if depth > 5 {
+            return;
+        }
+    }
+}
+
+fn expression(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    pcs: &[usize],
+    pc: usize,
+    end: usize,
+    name_probe: Option<usize>,
+    miss: usize,
+    append: bool,
+) -> bool {
+    let ops = source.jit_ops();
     packed(a, 1, miss);
-    depth = 1;
+    let mut depth = 1;
     for i in pc + 1..end {
         let dst = depth + 1;
         let op = ops[i];
@@ -245,6 +337,13 @@ pub(super) fn emit(
                 return true;
             }
         }
+    }
+    if append {
+        a.bytes(&[0xf2, 0x0f, 0x58, 0xca, 0x66, 0x0f, 0x2e, 0xc9]); // lhs + rhs
+        a.jcc(0x8a, miss); // canonicalize NaN on the generic path
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x08]); // movsd [r8],xmm1
+        a.jmp(pcs[end + 1]);
+        return true;
     }
     a.bytes(&[0x41, 0xc6, 0x45, 0, 4, 0xf2, 0x41, 0x0f, 0x11, 0x4d, 8]);
     a.add_sp(16);

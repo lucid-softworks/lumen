@@ -7899,6 +7899,12 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
+    // A secondary x64 hit has no primary way. If its direct entry
+    // declined, repeat validation rather than reading an unrelated cell.
+    #[cfg(target_arch = "x86_64")]
+    if (pc >> 16) as usize == CALL_IC_WAYS {
+        return jit_call(ctx, pc & 0xffff, sp);
+    }
     let way = (pc >> 16) as usize & (CALL_IC_WAYS - 1);
     let pc = pc & 0xFFFF;
     jit_opstat(ctx, pc);

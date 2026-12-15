@@ -21,6 +21,8 @@ mod search;
 mod direct;
 #[path = "jit/x64/elements.rs"]
 mod elements;
+#[path = "jit/x64/typed.rs"]
+mod typed;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
 #[path = "jit/x64/field_math.rs"]
@@ -1457,6 +1459,28 @@ fn emit_call_stub(
     a.bytes(&[0x41, 0x81, 0xfa]);
     a.bytes(&((CALL_IC_WAYS as u32) << 16).to_le_bytes());
     a.jcc(0x82, probe);
+    // The primary cursor now points just beyond CallSite.entries. Probe
+    // a single additional identity, leaving way CALL_IC_WAYS in r10 so
+    // a declined direct call takes the fully checked path.
+    use crate::bytecode::CallSite;
+    let overflow = std::mem::offset_of!(CallSite, overflow) as i32
+        - std::mem::offset_of!(CallSite, entries) as i32
+        - CALL_IC_WAYS as i32 * stride;
+    a.mem(&[0x4d, 0x8b], 0x80, overflow); // r8 = optional table
+    a.bytes(&[0x4d, 0x85, 0xc0]);
+    a.jcc(0x84, slow);
+    a.bytes(&[0x44, 0x89, 0xc8, 0x44, 0x89, 0xca]); // eax = edx = identity low word
+    a.bytes(&[0xc1, 0xe8, 4, 0xc1, 0xea, 13, 0x31, 0xd0, 0x25]);
+    a.bytes(&((CallSite::OVERFLOW - 1) as u32).to_le_bytes());
+    a.bytes(&[0x69, 0xc0]);
+    a.bytes(&stride.to_le_bytes());
+    a.bytes(&[0x49, 0x01, 0xc0]); // r8 += offset
+    a.mem(&[0x4d, 0x3b], 0x88, callee);
+    a.jcc(0x85, slow);
+    a.mem(&[0x41, 0x3b], 0x88, epoch);
+    a.jcc(0x85, slow);
+    a.mem(&[0x4d, 0x3b], 0x98, realm);
+    a.jcc(0x84, hit);
     a.bind(slow);
     a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
     a.helper_spflag_r10(H_CALL, unwind);
@@ -1611,6 +1635,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut typed_store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
@@ -1696,6 +1721,10 @@ fn emit_code(
                 a.bind(resume);
                 loop_resume[pc] = resume;
             }
+        }
+        if matches!(op, Op::LoadThis | Op::LoadLocal(_)) && matches!(ops.get(pc + 1), Some(Op::Dup))
+        {
+            field_math::compound(&mut a, chunk, layout, &pcs, pc);
         }
         if rc_ok
             && matches!(op, Op::LoadThis | Op::LoadLocal(_))
@@ -2379,19 +2408,29 @@ fn emit_code(
                 );
                 a.bind(done);
             }
-            Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
-            Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
+            Op::SetElem | Op::SetElemDrop | Op::SetElemLocal(_) | Op::SetElemLocalDrop(_) => {
                 let slow = a.label();
                 let done = a.label();
-                let keep = matches!(op, Op::SetElemLocal(_));
-                if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
-                    a.jmp(done);
-                    a.bind(slow);
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
+                let keep = matches!(op, Op::SetElem | Op::SetElemLocal(_));
+                let slot = match op {
+                    Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => Some(*s),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    let generic = a.label();
+                    if emit_set_elem_local_number(&mut a, layout, slot, keep, generic) {
+                        a.jmp(done);
+                    }
+                    a.bind(generic);
                 }
+                if rc_ok {
+                    let stub = *typed_store_stub.get_or_insert_with(|| a.label());
+                    typed::store(&mut a, stub, slot, keep, rc_strong, slow);
+                    a.jmp(done);
+                }
+                a.bind(slow);
+                a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
+                a.bind(done);
             }
             Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::GetMethod(..) => {
                 let site = chunk.site(pc);
@@ -2585,6 +2624,9 @@ fn emit_code(
         a.bytes(&[0xf8, 0xc3]); // clc; ret
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    if let Some(stub) = typed_store_stub {
+        typed::store_stub(&mut a, layout, stub);
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout);

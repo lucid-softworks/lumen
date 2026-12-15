@@ -5,6 +5,12 @@ use std::rc::Rc;
 
 pub struct CallSite {
     pub entries: [std::cell::Cell<CallIc>; CALL_IC_WAYS],
+    // Only full sites allocate the secondary table. It receives incoming
+    // lifetime-pinned identities, never victims which might depend on the
+    // replaceable Weak in refresh(). The generated probe reads the nullable
+    // Box directly, with no pointer surviving a call.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) overflow: std::cell::Cell<Option<Box<[CallIc; Self::OVERFLOW]>>>,
     /// Round-robin fill cursor.
     pub next: std::cell::Cell<u8>,
 }
@@ -27,9 +33,14 @@ impl super::Chunk {
 }
 
 impl CallSite {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const OVERFLOW: usize = 64;
+
     pub(super) fn seeded(entries: [CallIc; CALL_IC_WAYS], next: u8) -> Self {
         Self {
             entries: entries.map(std::cell::Cell::new),
+            #[cfg(target_arch = "x86_64")]
+            overflow: Default::default(),
             next: std::cell::Cell::new(next),
         }
     }
@@ -73,6 +84,8 @@ impl CallSite {
                 std::cell::Cell::new(CallIc::EMPTY),
                 std::cell::Cell::new(CallIc::EMPTY),
             ],
+            #[cfg(target_arch = "x86_64")]
+            overflow: Default::default(),
             next: std::cell::Cell::new(0),
         }
     }
@@ -87,6 +100,16 @@ impl CallSite {
             }
         }
         let k = self.next.get() as usize & 3;
+        #[cfg(target_arch = "x86_64")]
+        if self.entries[k].get().callee != 0 && ic.native == 0 && ic.direct & 8 != 0 {
+            let mut table = self
+                .overflow
+                .take()
+                .unwrap_or_else(|| Box::new([CallIc::EMPTY; Self::OVERFLOW]));
+            let key = ic.callee;
+            table[((key >> 4) ^ (key >> 13)) & (Self::OVERFLOW - 1)] = ic;
+            self.overflow.set(Some(table));
+        }
         self.entries[k].set(ic);
         self.next.set((k as u8 + 1) & 3);
     }

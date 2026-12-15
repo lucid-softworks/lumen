@@ -1,0 +1,170 @@
+//! Keep native view lifetimes tied to the buffer registry. Ordinary byte writes
+//! can only borrow a slice. Any operation that can relocate or drop storage
+//! invalidates the x64 lookup table before changing it.
+use crate::fasthash::FastMap;
+
+#[derive(Default)]
+pub(crate) struct Buffers {
+    storage: FastMap<usize, Vec<u8>>,
+    pub(crate) length_getter: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) views: Option<Box<[View; SLOTS]>>,
+}
+
+impl std::ops::Deref for Buffers {
+    type Target = FastMap<usize, Vec<u8>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.storage
+    }
+}
+
+impl Buffers {
+    pub(crate) fn get_mut(&mut self, key: &usize) -> Option<&mut [u8]> {
+        self.storage.get_mut(key).map(Vec::as_mut_slice)
+    }
+
+    pub(crate) fn insert(&mut self, key: usize, bytes: Vec<u8>) {
+        // Growing the registry moves Vec headers but not their allocations.
+        if self.storage.contains_key(&key) {
+            self.invalidate();
+        }
+        self.storage.insert(key, bytes);
+    }
+
+    pub(crate) fn remove(&mut self, key: &usize) -> Option<Vec<u8>> {
+        let bytes = self.storage.remove(key)?;
+        self.invalidate();
+        Some(bytes)
+    }
+
+    pub(crate) fn resize(&mut self, key: usize, len: usize) {
+        self.invalidate();
+        if let Some(bytes) = self.storage.get_mut(&key) {
+            bytes.resize(len, 0);
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.views = None;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SLOTS: usize = 128;
+
+// Keep the byte-offset computation in jit/x64/typed.rs in sync.
+#[cfg(target_arch = "x86_64")]
+fn view_index(receiver: usize) -> usize {
+    ((receiver >> 5) ^ (receiver >> 13)) & (SLOTS - 1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct View {
+    pub(crate) receiver: usize,
+    pub(crate) data: usize,
+    pub(crate) len: usize,
+    pub(crate) kind: u32,
+    pub(crate) length_epoch: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl super::Interp {
+    // GC pins keep the receiver identity unique until sweep. The two places
+    // removing a typed array (sweep and subclass slot migration) flush views.
+    pub(super) fn cache_view(&mut self, receiver: usize, info: &crate::value::TaInfo) {
+        use crate::value::TaKind;
+        if !matches!(self.tier, crate::bytecode::Tier::Jit) {
+            return;
+        }
+        let index = view_index(receiver);
+        if self
+            .array_buffers
+            .views
+            .as_ref()
+            .is_some_and(|v| v[index].receiver == receiver)
+        {
+            return;
+        }
+        if matches!(
+            info.kind,
+            TaKind::I64 | TaKind::U64 | TaKind::F16 | TaKind::U8Clamped
+        ) || self.shared_buffers.contains_key(&info.buffer)
+            || self.immutable_buffers.contains(&info.buffer)
+        {
+            return;
+        }
+        let Some(buf) = self.array_buffers.storage.get_mut(&info.buffer) else {
+            return;
+        };
+        let Some(len) = Self::ta_view_len(info, buf.len()) else {
+            return;
+        };
+        let Some(bytes) = buf.get_mut(info.offset..) else {
+            return;
+        };
+        if len == 0 || len > bytes.len() / info.kind.elsize() {
+            return;
+        }
+        let view = View {
+            receiver,
+            data: bytes.as_mut_ptr() as usize,
+            len,
+            kind: info.kind as u32,
+            length_epoch: 0,
+        };
+        let views = self
+            .array_buffers
+            .views
+            .get_or_insert_with(|| Box::new([View::default(); SLOTS]));
+        views[index] = view;
+    }
+}
+
+// A length proof is separate from the integer-index proof. Check the
+// ordinary prototype chain and the getter's identity before recording it.
+// The JIT also checks for own properties at every use.
+impl super::Interp {
+    pub(super) fn intrinsic_view_length(
+        &mut self,
+        object: &crate::value::Gc,
+        info: &crate::value::TaInfo,
+    ) -> Option<usize> {
+        use std::rc::Rc;
+        let proto = object.borrow().proto.clone()?;
+        let proto = proto.borrow();
+        if !proto.ic_plain.get() || proto.props.contains("length") {
+            return None;
+        }
+        let owner = proto.proto.as_ref()?.borrow();
+        if !owner.ic_plain.get() {
+            return None;
+        }
+        let getter = owner.props.get("length")?.getter()?.as_obj()?;
+        if !Rc::ptr_eq(getter, &self.array_buffers.length_getter.upgrade()?) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let receiver = Rc::as_ptr(object) as usize;
+            self.cache_view(receiver, info);
+            if let Some(views) = self.array_buffers.views.as_mut() {
+                let view = &mut views[view_index(receiver)];
+                if view.receiver == receiver {
+                    proto.props.mark_proto();
+                    owner.props.mark_proto();
+                    let epoch = crate::value::proto_epoch();
+                    if epoch != u32::MAX {
+                        view.length_epoch = epoch;
+                    }
+                }
+            }
+        }
+        Some(self.ta_len(info).unwrap_or(0))
+    }
+}

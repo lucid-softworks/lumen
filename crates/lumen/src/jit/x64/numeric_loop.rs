@@ -12,6 +12,7 @@ struct Input {
     pc: usize,
     receiver: Option<u16>,
     end: usize,
+    indexed: bool,
 }
 
 enum Body {
@@ -132,6 +133,7 @@ impl Plan {
                         pc,
                         receiver: Some(slot),
                         end: pc,
+                        indexed: false,
                     });
                     depth += 1;
                 }
@@ -196,6 +198,7 @@ impl Plan {
                         pc,
                         receiver: None,
                         end: pc,
+                        indexed: false,
                     });
                     depth += 1;
                 }
@@ -204,6 +207,7 @@ impl Plan {
                         pc,
                         receiver: None,
                         end: pc,
+                        indexed: false,
                     });
                     write = true;
                     peak = peak.max(depth + 1);
@@ -223,6 +227,24 @@ impl Plan {
                 Op::StoreLocal(_) if tested => depth = depth.checked_sub(1)?,
                 Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
                     peak = peak.max(depth + 1);
+                }
+                Op::GetElem if depth >= 2 => {
+                    // Keep only borrowed field receivers. An index load with
+                    // no effects lets a miss resume at the original field read
+                    // without materializing a borrowed pointer on the JS stack.
+                    let input = inputs.last_mut()?;
+                    if input.receiver.is_none()
+                        || input.end + 2 != pc
+                        || !matches!(ops[pc - 1], Op::LoadLocal(_) | Op::Const(_))
+                    {
+                        return None;
+                    }
+                    input.indexed = true;
+                    depth -= 1;
+                }
+                Op::Mod if depth >= 2 => {
+                    peak = peak.max(depth + 1);
+                    depth -= 1;
                 }
                 Op::Add
                 | Op::Sub
@@ -266,7 +288,7 @@ impl Plan {
             || (call.is_some() && !inputs.is_empty())
             || !tested
             || depth != 0
-            || (write && inputs.len() != 1)
+            || (write && (inputs.len() != 1 || inputs[0].indexed))
             || peak as usize + slots.len() + inputs.len() + homes > regs as usize
             || objects.iter().any(|s| slots.contains(s))
             || inputs
@@ -414,6 +436,34 @@ pub(super) fn emit(
                 };
                 a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | dst << 3 | depth]);
             }
+            Op::GetElem => {
+                let receiver = plan
+                    .inputs
+                    .iter()
+                    .find(|i| i.indexed && i.end + 2 == pc)
+                    .unwrap();
+                let slow = a.label();
+                bailouts.push((slow, receiver.pc, depth - 2));
+                depth -= 1;
+                super::typed::expression(a, layout, depth - 1, slow);
+            }
+            Op::Mod => {
+                let slow = a.label();
+                bailouts.push((slow, pc, depth));
+                // Require two exact positive i32s. Keep both inputs for
+                // deoptimization on fractions, -0, overflow or zero divisor.
+                for (reg, src) in [(0, depth - 2), (1, depth - 1)] {
+                    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
+                    a.bytes(&[0x85, 0xc0 | reg << 3 | reg]);
+                    a.jcc(0x8e, slow);
+                    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | depth << 3 | reg]);
+                    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | depth << 3 | src]);
+                    a.jcc(0x85, slow);
+                }
+                a.bytes(&[0x31, 0xd2, 0xf7, 0xf1]); // edx:eax / ecx
+                depth -= 1;
+                a.bytes(&[0xf2, 0x0f, 0x2a, 0xc2 | (depth - 1) << 3]);
+            }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
                 let opcode = match op {
@@ -461,7 +511,7 @@ pub(super) fn emit(
     plan.flush(a);
     a.jmp(pcs[jump + 1]);
 
-    // Resume at the failing bit operation, preserving earlier writes and any
+    // Resume at the failing operation, preserving earlier writes and any
     // partially evaluated expression above the original operand stack.
     for (label, pc, depth) in bailouts {
         a.bind(label);

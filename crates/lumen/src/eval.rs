@@ -4838,6 +4838,7 @@ impl Interp {
                             self.map_data.insert(dp, v);
                         }
                         if let Some(v) = self.typed_arrays.remove(&sp) {
+                            self.array_buffers.invalidate();
                             dst.borrow().ic_plain.set(false);
                             self.typed_arrays.insert(dp, v);
                         }
@@ -7308,6 +7309,12 @@ pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
     }
     if a == 0.0 {
         return a;
+    }
+    // A positive integral dividend cannot produce negative zero.
+    let x = a as u32;
+    let y = b as u32;
+    if x as f64 == a && y != 0 && y as f64 == b {
+        return (x % y) as f64;
     }
     a % b
 }

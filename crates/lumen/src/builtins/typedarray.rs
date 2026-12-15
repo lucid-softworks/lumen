@@ -64,9 +64,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        if let Some(buf) = i.array_buffers.get_mut(&ptr) {
-            buf.resize(new_len as usize, 0);
-        }
+        i.array_buffers.resize(ptr, new_len as usize);
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
@@ -228,7 +226,7 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
         v => {
             let n = ab(i.to_number(&v))?;
             let n = if n.is_nan() { 0.0 } else { n.trunc() };
-            if n < 0.0 || !n.is_finite() || n as usize > MAX_ARRAY_OP_LEN {
+            if n < 0.0 || !n.is_finite() || n as usize > MAX_BUFFER_BYTES {
                 return Err(i.make_error("RangeError", "invalid transfer length"));
             }
             Some(n as usize)
@@ -461,9 +459,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         if i.immutable_buffers.contains(&(Rc::as_ptr(&o) as usize)) {
             return Err(i.make_error("TypeError", "ArrayBuffer is immutable"));
         }
-        if let Some(buf) = i.array_buffers.get_mut(&(Rc::as_ptr(&o) as usize)) {
-            buf.resize(n, 0);
-        }
+        i.array_buffers.resize(Rc::as_ptr(&o) as usize, n);
         // byteLength derives from the backing store length, which the resize above updated.
         Ok(Value::Undefined)
     });
@@ -1454,7 +1450,8 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
         // a Symbol/BigInt → TypeError via ToNumber.
         Some(v) if !matches!(v, Value::Obj(_)) => {
             let len = to_index(i, v)?;
-            if len > MAX_ARRAY_OP_LEN {
+            // This path allocates raw bytes, with no intermediate list of Values.
+            if len > MAX_BUFFER_BYTES / es {
                 return Err(i.make_error("RangeError", "Invalid typed array length"));
             }
             let (bv, bp) = make_array_buffer(i, len * es);
@@ -1469,6 +1466,9 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             })?;
             if source.kind.is_bigint() != kind.is_bigint() {
                 return Err(i.make_error("TypeError", "TypedArray content types differ"));
+            }
+            if len > MAX_BUFFER_BYTES / es {
+                return Err(i.make_error("RangeError", "Invalid typed array length"));
             }
             let (bv, bp) = make_array_buffer(i, len * es);
             let target = TaInfo { buffer: bp, offset: 0, len, kind, track: false };
@@ -1513,6 +1513,9 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 v
             };
             let len = items.len();
+            if len > MAX_BUFFER_BYTES / es {
+                return Err(i.make_error("RangeError", "Invalid typed array length"));
+            }
             let (bv, bp) = make_array_buffer(i, len * es);
             let info = TaInfo {
                 buffer: bp,
@@ -1776,6 +1779,9 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
         ("buffer", ta_buffer_get),
     ] {
         let g = it.make_native(&format!("get {name}"), 0, getter);
+        if name == "length" {
+            it.array_buffers.length_getter = Rc::downgrade(&g);
+        }
         ta_proto.borrow_mut().props.insert(
             name,
             Property::accessor_prop(Some(Value::Obj(g)), None, false, true),

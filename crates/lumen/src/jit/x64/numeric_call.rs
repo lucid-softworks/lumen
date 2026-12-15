@@ -59,7 +59,15 @@ pub(super) fn emit(
     let mut reads_this = false;
     let mut objects = 0u8;
     let mut numbers = 0u8;
-    for &op in body {
+    // Track direct field producers. Only a guarded own data field can
+    // supply a borrowed object to an indexed read. Arithmetic and element
+    // reads produce numbers and clear the corresponding producer.
+    let mut producers = [None; 6];
+    let mut view_fields = 0u32;
+    for (pc, &op) in body.iter().enumerate() {
+        if matches!(op, Op::GetElem) && depth >= 2 {
+            view_fields |= 1u32 << producers[depth as usize - 2]?;
+        }
         match op {
             Op::LoadName(..) if argc == 0 && body.len() == 1 => depth += 1,
             Op::LoadLocal(s) if (s as usize) < argc => {
@@ -75,7 +83,8 @@ pub(super) fn emit(
                 reads_this = true;
                 depth += 1;
             }
-            Op::Add
+            Op::GetElem
+            | Op::Add
             | Op::Sub
             | Op::Mul
             | Op::Div
@@ -94,6 +103,8 @@ pub(super) fn emit(
         if depth > 6 {
             return None;
         }
+        producers[depth as usize - 1] =
+            matches!(op, Op::GetPropLocal(..) | Op::GetPropThis(..)).then_some(pc);
     }
     if depth != 1 || objects & numbers != 0 {
         return None;
@@ -124,7 +135,7 @@ pub(super) fn emit(
         label
     });
     depth = 0;
-    for &op in body {
+    for (pc, &op) in body.iter().enumerate() {
         match op {
             Op::LoadName(..) => {
                 // The identity-checked callee keeps this exact environment alive.
@@ -155,19 +166,21 @@ pub(super) fn emit(
                 depth += 1;
             }
             Op::GetPropThis(_, cache) | Op::GetPropLocal(_, _, cache) => {
-                field(
-                    a,
-                    layout,
-                    offsets,
-                    chunk.jit_cache_ptr(cache),
-                    Some(match op {
-                        Op::GetPropLocal(slot, ..) => argument(slot as usize),
-                        _ => receiver,
-                    }),
-                    depth,
-                    miss,
-                );
+                let recv = Some(match op {
+                    Op::GetPropLocal(slot, ..) => argument(slot as usize),
+                    _ => receiver,
+                });
+                let cache = chunk.jit_cache_ptr(cache);
+                if view_fields & (1 << pc) != 0 {
+                    object_field(a, layout, offsets, cache, recv, depth, miss);
+                } else {
+                    field(a, layout, offsets, cache, recv, depth, miss);
+                }
                 depth += 1;
+            }
+            Op::GetElem => {
+                depth -= 1;
+                super::typed::expression(a, layout, depth - 1, miss);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 depth -= 1;
@@ -280,6 +293,25 @@ pub(super) fn poll(a: &mut Asm, depth_off: i32, tick: i32, miss: usize) {
     a.bytes(&[0xff, 0xc0, 0xa9]);
     a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
     a.jcc(0x84, miss);
+}
+
+// The owning object remains rooted and no JS can run until the
+// returned packed object word has been consumed or discarded.
+pub(super) fn object_field(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    recv: Option<i32>,
+    dst: u8,
+    miss: usize,
+) {
+    own_entry(a, layout, offsets, cache, recv, miss);
+    a.mem(&[0x48, 0x8b], 0x90, offsets[9]);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2 | dst << 3]); // borrowed packed word
+    a.bytes(&[0x48, 0xc1, 0xea, 48, 0x81, 0xfa]);
+    a.bytes(&((crate::value::PACK_OBJ >> 48) as u32).to_le_bytes());
+    a.jcc(0x85, miss);
 }
 
 // Own numeric field only. A cold or polymorphic miss lets the
