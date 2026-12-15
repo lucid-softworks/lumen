@@ -349,6 +349,32 @@ impl Props {
         Some(&self.entries[slot as usize].1)
     }
 
+    /// Check a prefix of own data properties without resolving the storage
+    /// mode at each index. A hole must fall back to prototype lookup.
+    #[inline]
+    pub(crate) fn all_indexed_data(
+        &self,
+        count: usize,
+        mut test: impl FnMut(usize, &Property) -> bool,
+    ) -> bool {
+        if let Some(packed) = self.elems.packed_ref() {
+            return packed.get(..count).is_some_and(|items| {
+                items
+                    .iter()
+                    .enumerate()
+                    .all(|(k, p)| !p.is_hole() && !p.accessor() && test(k, p))
+            });
+        }
+        self.elems.elems.get(..count).is_some_and(|slots| {
+            slots.iter().enumerate().all(|(k, &slot)| {
+                slot != NO_SLOT && {
+                    let p = &self.entries[slot as usize].1;
+                    !p.accessor() && test(k, p)
+                }
+            })
+        })
+    }
+
     /// Mutable [`get_index`].
     #[inline]
     pub(crate) fn get_index_mut(&mut self, n: u32) -> Option<&mut Property> {

@@ -68,6 +68,20 @@ enum Subject {
 }
 
 impl Subject {
+    fn matches_inputs<'a>(
+        &self,
+        count: usize,
+        mut input: impl FnMut(usize) -> Option<&'a LStr>,
+    ) -> bool {
+        match self {
+            Self::Fixed(s) => (0..count).all(|k| input(k).is_some_and(|v| LStr::ptr_eq(s, v))),
+            Self::Array(a) => a
+                .borrow()
+                .props
+                .all_indexed_data(count, |k, p| input(k).is_some_and(|v| p.holds_string(v))),
+        }
+    }
+
     fn get(&self, index: usize) -> Option<LStr> {
         match self {
             Self::Fixed(s) => Some(s.clone()),
@@ -220,18 +234,6 @@ impl Call {
                 Effect::Stateful(_) | Effect::Split => return None,
             };
             let program = Rc::as_ptr(&call.re);
-            let array = match &call.subject {
-                Subject::Array(a) => Some(a.borrow()),
-                Subject::Fixed(_) => None,
-            };
-            let same_input = |k: usize, input: &LStr| match (&array, &call.subject) {
-                (Some(a), _) => a
-                    .props
-                    .get_index(k as u32)
-                    .is_some_and(|p| !p.accessor() && p.holds_string(input)),
-                (_, Subject::Fixed(s)) => LStr::ptr_eq(s, input),
-                _ => false,
-            };
             if let Some(g) = guard {
                 // All rows were checked for an identical program and mode
                 // when constructing this column. Entries are immutable
@@ -240,28 +242,24 @@ impl Call {
                 if first.program.as_ptr() != program || first.global != global {
                     return None;
                 }
-                for (k, input) in g.inputs[col * count..(col + 1) * count].iter().enumerate() {
-                    if !same_input(k, input) {
-                        return None;
-                    }
+                let inputs = &g.inputs[col * count..(col + 1) * count];
+                if !call.subject.matches_inputs(count, |k| inputs.get(k)) {
+                    return None;
                 }
                 last = g.last;
-            } else {
-                for k in 0..count {
-                    let row = k * width + col;
-                    let hit = entries[row].as_ref()?;
-                    if hit.program.as_ptr() != program
-                        || hit.global != global
-                        || !same_input(k, &hit.input)
-                    {
-                        return None;
-                    }
-                    // The validation order is column-major, but the last
-                    // successful match is determined by JS execution order.
-                    if hit.span.is_some() && last.is_none_or(|previous| row > previous) {
-                        last = Some(row);
-                    }
+            } else if !call.subject.matches_inputs(count, |k| {
+                let row = k * width + col;
+                let hit = entries[row].as_ref()?;
+                if hit.program.as_ptr() != program || hit.global != global {
+                    return None;
                 }
+                // Validate by column, but publish the last success in JS execution order.
+                if hit.span.is_some() && last.is_none_or(|previous| row > previous) {
+                    last = Some(row);
+                }
+                Some(&hit.input)
+            }) {
+                return None;
             }
         }
         if guard.is_none() && total >= 16 {
@@ -517,12 +515,12 @@ pub(super) fn run(
     }
     for call in &calls {
         if let Subject::Array(a) = &call.subject {
-            let array = a.borrow();
-            for k in range.clone() {
-                let p = array.props.get_index(k as u32)?;
-                if p.accessor() || !p.is_string() {
-                    return None;
-                }
+            if !a
+                .borrow()
+                .props
+                .all_indexed_data(range.len(), |_, p| p.is_string())
+            {
+                return None;
             }
         }
     }
