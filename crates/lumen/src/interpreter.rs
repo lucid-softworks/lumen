@@ -4666,6 +4666,10 @@ impl Interp {
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
     /// object's aliased parameter scope, and a class constructor's field-initializer environment.
     fn visit_scope_edges(&self, o: &Gc, mut visit: impl FnMut(&Env)) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if let Some(factory) = o.borrow().props.arrow_factory() {
+            visit(&factory.parent);
+        }
         if let Callable::User(user) = &o.borrow().call {
             visit(&user.env);
         }
@@ -6969,6 +6973,12 @@ impl Interp {
                     #[cfg(target_arch = "x86_64")]
                     let entry = {
                         let mut entry = entry;
+                        #[cfg(target_os = "linux")]
+                        if needs_env && code.numeric_entry != 0 {
+                            // A closed reduction may eliminate the activation.
+                            // Keep NEEDS_ENV for the checked fallback on a miss.
+                            entry.direct |= crate::bytecode::CALL_IC_NUMERIC;
+                        }
                         entry.bind_reader(chunk, &env);
                         entry
                     };

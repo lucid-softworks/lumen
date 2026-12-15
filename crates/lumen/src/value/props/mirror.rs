@@ -176,6 +176,13 @@ impl Props {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 impl Props {
+    /// Borrow the complete hole-free mirror while the owning array is borrowed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn int_slice(&self) -> Option<&[f64]> {
+        let mask = MIRROR_OK | MIRROR_NO_HOLES | MIRROR_ALL_I32;
+        (self.mirror_flags & mask == mask).then_some(&self.elems.mirror)
+    }
+
     /// The caller must guard every load from this table. Missing
     /// elements have a nonnumeric NaN payload in the mirror.
     #[cfg(target_os = "linux")]

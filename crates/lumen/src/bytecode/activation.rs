@@ -5,7 +5,7 @@ use crate::value::Value;
 use std::rc::Rc;
 
 pub(super) struct ActivationLayout {
-    bindings: Rc<BindingLayout>,
+    pub(super) bindings: Rc<BindingLayout>,
     init_slots: Vec<usize>,
     name_slots: Vec<Option<usize>>,
     this_slot: Option<usize>,

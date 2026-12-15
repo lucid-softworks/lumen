@@ -23,6 +23,10 @@ pub(crate) mod array_destructure;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 mod call_site;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod closure_loop;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod closure_sum;
 mod call_spread;
 mod captured_objects;
 pub use call_site::CallSite;
@@ -402,8 +406,17 @@ impl CallIc {
         if self.direct & CALL_IC_NUMERIC == 0 {
             return;
         }
-        let [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] = chunk.ops.as_slice() else {
-            return;
+        let name = match chunk.ops.as_slice() {
+            [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] => &chunk.names[*n as usize],
+            #[cfg(target_os = "linux")]
+            _ => {
+                let Some(plan) = chunk.closure_loop() else {
+                    return;
+                };
+                &plan.input
+            }
+            #[cfg(not(target_os = "linux"))]
+            _ => return,
         };
         let Ok(scope) = env.try_borrow() else {
             return;
@@ -411,7 +424,7 @@ impl CallIc {
         if scope.with_obj.is_some() {
             return;
         }
-        if let Some(b) = scope.vars.get(&chunk.names[*n as usize]) {
+        if let Some(b) = scope.vars.get(name) {
             if b.initialized && b.import_ref.is_none() {
                 self.binding = b;
                 self.binding_gen = scope.vars.generation();
@@ -851,6 +864,8 @@ pub struct Chunk {
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
     #[cfg(target_arch = "x86_64")]
     literal_program: literal_factory::Cache,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    closure_loop: std::cell::OnceCell<Option<Box<closure_loop::Plan>>>,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) private_graph: std::cell::OnceCell<Option<Box<crate::jit::x64::graph::private::Code>>>,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -2327,6 +2342,8 @@ fn compile_inner(
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
         literal_program: Default::default(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        closure_loop: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         private_graph: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

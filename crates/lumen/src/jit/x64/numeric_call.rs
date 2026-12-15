@@ -6,6 +6,9 @@
 pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
+#[cfg(target_os = "linux")]
+#[path = "numeric_call/closure_sum.rs"]
+mod closure_sum;
 #[path = "numeric_call/effects.rs"]
 mod effects;
 #[path = "numeric_call/flow.rs"]
@@ -92,6 +95,12 @@ pub(super) fn emit(
     layout: &JitLayout,
     ilayout: &InterpLayout,
 ) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    if ilayout.valid {
+        if let Some(start) = closure_sum::emit(a, source) {
+            return Some(start);
+        }
+    }
     let argc = source.numeric_arity()?;
     let ops = source.jit_ops();
     if argc > 4 || !ilayout.valid {
