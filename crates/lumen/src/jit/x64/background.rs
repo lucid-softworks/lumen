@@ -35,6 +35,7 @@ pub(super) struct Site {
     pub code_unit: bool,
     pub char_at: bool,
     pub math: Option<u8>,
+    pub affine_loop: bool,
     pub length: bool,
     pub typeof_tag: Option<u8>,
     pub view: Option<crate::value::TaKind>,
@@ -60,6 +61,7 @@ impl Site {
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
+            Op::Jump(_) => site.affine_loop = chunk.has_affine_loop(pc),
             #[cfg(target_os = "linux")]
             Op::LoadLocal(s) => site.forward_args = chunk.virtual_arguments() == Some(s),
             Op::LoadCap(n) | Op::StoreCap(n) | Op::StoreCapInit(n) => {

@@ -4587,6 +4587,22 @@ impl Interp {
         }
     }
 
+    /// Account for a sequence of non-allocating native calls. If a poll
+    /// could do work, leave the tick untouched and use ordinary dispatch.
+    pub(crate) fn try_batch_calls(&mut self, count: u32) -> bool {
+        if self.depth >= MAX_EVAL_DEPTH || self.pending_tail.is_some() {
+            return false;
+        }
+        if count > GC_CALL_POLL_MASK - (self.gc_tick & GC_CALL_POLL_MASK)
+            && (crate::value::live_objects() > self.gc_next
+                || scope_registry_len() > self.scope_gc_next)
+        {
+            return false;
+        }
+        self.gc_tick = self.gc_tick.wrapping_add(count);
+        true
+    }
+
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
