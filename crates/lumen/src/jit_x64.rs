@@ -34,6 +34,8 @@ pub(crate) mod graph;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
+#[path = "jit/x64/numeric_expr.rs"]
+mod numeric_expr;
 #[path = "jit/x64/ssa.rs"]
 mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
@@ -312,6 +314,10 @@ impl Asm {
         self.bitop_result(op, dst);
     }
     fn bitop_result(&mut self, op: &Op, dst: u8) {
+        self.bitop_integer(op);
+        self.bitop_double(op, dst);
+    }
+    fn bitop_integer(&mut self, op: &Op) {
         match op {
             Op::BitAnd => self.bytes(&[0x21, 0xc8]),
             Op::BitOr => self.bytes(&[0x09, 0xc8]),
@@ -321,6 +327,8 @@ impl Asm {
             Op::UShr => self.bytes(&[0xd3, 0xe8]),
             _ => unreachable!(),
         }
+    }
+    fn bitop_double(&mut self, op: &Op, dst: u8) {
         if matches!(op, Op::UShr) {
             // The 32-bit shift zero-extends eax, so the 64-bit signed conversion is uint32.
             self.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0 | dst << 3]);
@@ -1613,6 +1621,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
     let mut store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
@@ -1633,6 +1642,7 @@ fn emit_code(
     let mut switch_end = 0;
     #[cfg(target_os = "linux")]
     let mut field_run_end = 0;
+    let mut expr_end = 0;
     let mut string_call_end = 0;
     let mut indexed_end = 0;
     for (pc, op) in ops.iter().enumerate() {
@@ -1745,6 +1755,9 @@ fn emit_code(
             if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
                 string_call_end = end;
             }
+        }
+        if pc >= expr_end {
+            expr_end = numeric_expr::emit(&mut a, chunk, &pcs, pc, integer_entry);
         }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
@@ -2348,7 +2361,7 @@ fn emit_code(
                 }
                 if prop_probe_offsets(layout).is_some() {
                     let stub = *element_stub.get_or_insert_with(|| a.label());
-                    elements::read(&mut a, stub, slot, rc_strong, slow, done);
+                    elements::read(&mut a, stub, slot, rc_strong, slow, done, None);
                 }
                 a.bind(slow);
                 a.helper_spflag(super::H_GET_ELEM, pc as u32, unwind);
@@ -2575,7 +2588,7 @@ fn emit_code(
         typed_elements::emit_store(&mut a, stub, layout.obj_from_rc as i32);
     }
     if let Some(stub) = element_stub {
-        elements::emit(&mut a, stub, layout);
+        elements::emit(&mut a, stub, layout, integer_entry.unwrap().0);
     }
     call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {
