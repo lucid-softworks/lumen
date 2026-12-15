@@ -1491,7 +1491,7 @@ fn emit_call_stub(
     a.bytes(&((CALL_IC_WAYS as u32) << 16).to_le_bytes());
     a.jcc(0x82, probe);
     // The primary cursor now points just beyond CallSite.entries. Probe
-    // a single additional identity, leaving way CALL_IC_WAYS in r10 so
+    // one bounded set of identities, leaving way CALL_IC_WAYS in r10 so
     // a declined direct call takes the fully checked path.
     use crate::bytecode::CallSite;
     let overflow = std::mem::offset_of!(CallSite, overflow) as i32
@@ -1502,12 +1502,22 @@ fn emit_call_stub(
     a.jcc(0x84, slow);
     a.bytes(&[0x44, 0x89, 0xc8, 0x44, 0x89, 0xca]); // eax = edx = identity low word
     a.bytes(&[0xc1, 0xe8, 4, 0xc1, 0xea, 13, 0x31, 0xd0, 0x25]);
-    a.bytes(&((CallSite::OVERFLOW - 1) as u32).to_le_bytes());
+    a.bytes(&((CallSite::SETS - 1) as u32).to_le_bytes());
     a.bytes(&[0x69, 0xc0]);
-    a.bytes(&stride.to_le_bytes());
-    a.bytes(&[0x49, 0x01, 0xc0]); // r8 += offset
-    a.mem(&[0x4d, 0x3b], 0x88, callee);
-    a.jcc(0x85, slow);
+    a.bytes(&(stride * CallSite::WAYS as i32).to_le_bytes());
+    a.bytes(&[0x49, 0x01, 0xc0]); // r8 += set offset
+    let validate = a.label();
+    for way in 0..CallSite::WAYS {
+        a.mem(&[0x4d, 0x3b], 0x88, callee);
+        if way + 1 == CallSite::WAYS {
+            a.jcc(0x85, slow);
+        } else {
+            a.jcc(0x84, validate);
+            a.bytes(&[0x49, 0x81, 0xc0]);
+            a.bytes(&stride.to_le_bytes());
+        }
+    }
+    a.bind(validate);
     a.mem(&[0x41, 0x3b], 0x88, epoch);
     a.jcc(0x85, slow);
     a.mem(&[0x4d, 0x3b], 0x98, realm);
