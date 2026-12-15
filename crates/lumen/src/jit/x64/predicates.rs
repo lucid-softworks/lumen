@@ -705,7 +705,7 @@ pub(super) fn consume_field(
     if end == pc + 1 {
         return false;
     }
-    super::clone_packed(a, layout.rc_strong_off as i32, retry);
+    super::clone_packed(a, layout.rc_strong_off as i32);
     a.jmp(pcs[end]);
     true
 }

@@ -5891,6 +5891,25 @@ impl Interp {
             drop_operands();
             return Err(e);
         }
+        // Conversions of primitives by the original constructors cannot reenter
+        // JS. Keep error creation and observable coercions on the normal path.
+        if argc == 1 && self.pending_tail.is_none() {
+            use crate::value::NativeFn;
+            let converted = match unsafe { &*args } {
+                Value::Num(x) if std::ptr::fn_addr_eq(nf, crate::builtins::nf_bigint as NativeFn) => {
+                    crate::bigint::JsBigInt::from_f64(*x).map(Value::BigInt)
+                }
+                Value::BigInt(x) if std::ptr::fn_addr_eq(nf, crate::builtins::nf_number as NativeFn) => {
+                    Some(Value::Num(x.to_f64()))
+                }
+                _ => None,
+            };
+            if let Some(value) = converted {
+                self.depth -= 1;
+                drop_operands();
+                return Ok(value);
+            }
+        }
         // A primitive string and Number index cannot run JS. The exact
         // native identity keeps overridden methods and codePointAt on
         // their ordinary paths. Depth and collection checks already ran.

@@ -156,7 +156,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: Option
         miss,
     );
     if integer.is_some() {
-        super::clone_packed(a, strong, miss);
+        super::clone_packed(a, strong);
     }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(typed);

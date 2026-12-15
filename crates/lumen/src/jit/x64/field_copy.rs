@@ -124,13 +124,13 @@ pub(super) fn emit(
         a.bytes(&[1]);
         a.jcc(0x86, miss);
         a.bind(ready);
-        super::decode_packed(a, offsets[10], miss);
+        super::decode_packed(a, offsets[10]);
         a.store_pair_r15(off);
         a.bytes(&[0x4d, 0x85, 0xc0]);
         a.jcc(0x84, done);
         a.mem(&[0x49, 0xff], 0x88, offsets[10]);
     } else {
-        super::clone_packed(a, offsets[10], miss);
+        super::clone_packed(a, offsets[10]);
     }
     a.jmp(done);
     a.bind(miss);

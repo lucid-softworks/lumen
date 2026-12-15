@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 #[derive(Clone, Debug)]
+#[repr(transparent)]
 pub struct JsBigInt(Rc<BigIntData>);
 
 #[derive(Debug)]
@@ -130,6 +131,14 @@ fn mag_divmod(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
 }
 
 impl JsBigInt {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_rc_layout(data_offset: usize) -> bool {
+        let n = Self::zero();
+        let stored = unsafe { *(&n as *const Self as *const usize) };
+        stored.checked_add(data_offset) == Some(Rc::as_ptr(&n.0) as usize)
+            && unsafe { *(stored as *const usize) } == Rc::strong_count(&n.0)
+    }
+
     pub fn zero() -> Self {
         JsBigInt(Rc::new(BigIntData {
             neg: false,
@@ -148,6 +157,16 @@ impl JsBigInt {
         let u = v.unsigned_abs();
         Self::make(neg, vec![u as u64, (u >> 64) as u64])
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn unsigned_digits(&self) -> Option<&[u64]> {
+        (!self.0.neg).then_some(&self.0.mag)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn from_digits(digits: &[u64]) -> Self {
+        Self::make(false, digits.to_vec())
+    }
+
     pub fn from_u64(v: u64) -> Self {
         Self::make(false, vec![v])
     }
@@ -196,6 +215,33 @@ impl JsBigInt {
         }
     }
 
+    // Reuse uniquely held temporaries without modifying any observable alias.
+    pub(crate) fn into_neg(mut self) -> Self {
+        if let Some(data) = Rc::get_mut(&mut self.0) {
+            data.neg = !data.neg && !data.mag.is_empty();
+            self
+        } else {
+            self.neg()
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn assign_i128(&mut self, value: i128) {
+        let Some(data) = Rc::get_mut(&mut self.0) else {
+            *self = Self::from_i128(value);
+            return;
+        };
+        let n = value.unsigned_abs();
+        data.neg = value < 0;
+        data.mag.clear();
+        if n != 0 {
+            data.mag.push(n as u64);
+            if n >> 64 != 0 {
+                data.mag.push((n >> 64) as u64);
+            }
+        }
+    }
+
     pub fn neg(&self) -> Self {
         Self::make(!self.0.neg, self.0.mag.clone())
     }
@@ -228,6 +274,10 @@ impl JsBigInt {
     pub fn rem(&self, o: &Self) -> Option<Self> {
         if o.is_zero() {
             return None;
+        }
+        // A single digit needs no quotient or long division scratch space.
+        if let ([n], [d]) = (&self.0.mag[..], &o.0.mag[..]) {
+            return Some(Self::make(self.0.neg, vec![n % d]));
         }
         let (_, r) = mag_divmod(&self.0.mag, &o.0.mag);
         Some(Self::make(self.0.neg, r))
@@ -408,11 +458,21 @@ impl JsBigInt {
     }
     /// Exact conversion from an integral finite f64.
     pub fn from_f64(n: f64) -> Option<Self> {
+        // A round trip proves integrality without computing a floating remainder.
+        let small = n as i32;
+        if small as f64 == n {
+            return Some(if small == 0 {
+                Self::zero()
+            } else {
+                Self::make(small < 0, vec![small.unsigned_abs() as u64])
+            });
+        }
         if !n.is_finite() || n.fract() != 0.0 {
             return None;
         }
-        if n == 0.0 {
-            return Some(Self::zero());
+        // The upper bound is exclusive since u64::MAX rounds up to 2^64.
+        if n.abs() < u64::MAX as f64 {
+            return Some(Self::make(n < 0.0, vec![n.abs() as u64]));
         }
         let neg = n < 0.0;
         let a = n.abs();
@@ -659,6 +719,22 @@ mod tests {
             big("2").pow(&big("200")).unwrap().cmp_f64(1e61),
             Some(Ordering::Less)
         );
+    }
+
+    #[test]
+    fn single_limb_boundaries() {
+        let limit = 1i128 << 64;
+        for n in [limit - 2048, limit, -limit + 2048, -limit] {
+            assert_eq!(JsBigInt::from_f64(n as f64), Some(JsBigInt::from_i128(n)));
+        }
+        for n in [limit - 1, 1 - limit, 0] {
+            for d in [-17, -1, 1, 17, limit - 1] {
+                assert_eq!(
+                    JsBigInt::from_i128(n).rem(&JsBigInt::from_i128(d)),
+                    Some(JsBigInt::from_i128(n % d))
+                );
+            }
+        }
     }
 
     #[test]
