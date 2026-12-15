@@ -68,6 +68,7 @@ pub(in super::super) fn emit(
     let mut count = 0;
     let mut branches = 0;
     let mut callee = None;
+    let mut inline = None;
     let mut uses = Vec::<(u16, usize, bool)>::new();
     for pc in head..jump {
         match ops[pc] {
@@ -80,7 +81,7 @@ pub(in super::super) fn emit(
                     }
                 }
             }
-            Op::LoadNameForCall(name, _) if callee.is_none() => {
+            Op::LoadNameForCall(name, _) if inline.is_none() => {
                 // A single argument with no embedded calls lets us identify
                 // its call site without inferring anything about its result.
                 if let Some([Op::LoadLocal(_) | Op::Const(_), Op::CallWithThis(1, _)]) =
@@ -88,7 +89,14 @@ pub(in super::super) fn emit(
                 {
                     let cache = source.site(pc + 2).cache;
                     if cache != 0 {
-                        callee = Some((name, source.site(pc).cache, cache, pc + 2));
+                        // The first syntactic call can be cold. Prefer a site
+                        // with a pinned numeric body. The preheader still
+                        // checks the current binding and the exact IC way.
+                        let leaf = source.leaf(pc + 2);
+                        if callee.is_none() || leaf.is_some() {
+                            callee = Some((name, source.site(pc).cache, cache));
+                            inline = leaf;
+                        }
                     }
                 }
             }
@@ -144,11 +152,11 @@ pub(in super::super) fn emit(
             .views
             .guard(a, layout, name, binding, kind, borrow, pcs[head]);
     }
-    if let Some((name, binding, cache, site)) = callee {
+    if let Some((name, binding, cache)) = callee {
         owner(a, binding, borrow, pcs[head]);
         calls::resolve(a, layout, cache, pcs[head]);
         a.bytes(&[0x48, 0x89, 0xc6]); // rsi = JitCode, preserved by the register convention
-        if let Some(leaf) = source.leaf(site) {
+        if let Some(leaf) = inline {
             leaf.guard(a, pcs[head]);
             region.inline = Some(leaf);
         }
@@ -404,5 +412,53 @@ mod tests {
         );
         assert_eq!(nested[1], 0);
         assert_eq!(nested[3], (1 << 2) | (1 << 3));
+    }
+
+    #[test]
+    fn cold_call_preceding_guarded_leaf_preserves_effects() {
+        let source = r#"
+            var src=new Uint16Array(64), dst=new Int32Array(64), effects=[];
+            function first(x){effects.push(x);return -x;}
+            function second(x){if(x>=0)return x;return 0-x;}
+            function walk(n,m) {
+                var i=1,acc=0;
+                while(true) {
+                    var x=src[i],y=src[i-1];
+                    if(i===m){
+                        if(first(x)<first(y))acc=(acc+52)|0;
+                    }
+                    if(second(x)>second(y))acc=(acc+x)|0;
+                    else acc=(acc-y)|0;
+                    dst[i]=acc^x;
+                    src[i]=x+y;
+                    i=(i+1)|0;
+                    if(i>=n)break;
+                }
+                return acc;
+            }
+            for(var i=0;i<src.length;i++)src[i]=i*60113;
+            for(var i=0;i<500;++i)walk(62,100);
+            walk(63,7);
+            var orig=second;
+            second=function(x){effects.push(x);if(effects.length===12)throw 55;return 0-x;};
+            try{walk(48,128);}catch(e){effects.push(e);}
+            second=orig;
+            first=new Proxy(second,{apply(f,r,args){
+                effects.push(args[0]);src=new Int16Array(src.buffer);return f(args[0]);
+            }});
+            [walk(63,7),dst.join(),src.join(),effects.join()].join('|')
+        "#;
+        let run = |tier| {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(8);
+            match e.eval(source, false).unwrap() {
+                Completion::Value(v) => v,
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        };
+        let expected = run(Tier::Interp);
+        assert!(expected.contains(",55,"));
+        assert_eq!(run(Tier::Jit), expected);
     }
 }
