@@ -10,7 +10,7 @@ use std::mem::{offset_of, size_of};
 
 /// r10 = owned or borrowed receiver, rax = exact non-negative index.
 /// Return rdx = first byte and ecx = kind, preserving rax and r10.
-fn probe(a: &mut Asm, layout: &JitLayout, miss: usize, reuse: Option<usize>) {
+pub(super) fn probe(a: &mut Asm, layout: &JitLayout, miss: usize, reuse: Option<usize>) {
     const {
         assert!(size_of::<View>() == 32 && VIEW_COUNT == 64);
         assert!(offset_of!(View, receiver) == 0 && offset_of!(View, data) == 8);

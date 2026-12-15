@@ -66,7 +66,7 @@ fn end(source: &Source<'_>, start: usize) -> Option<usize> {
     read
 }
 
-fn owner(a: &mut Asm, binding: usize, borrow: usize, miss: usize) {
+pub(super) fn owner(a: &mut Asm, binding: usize, borrow: usize, miss: usize) {
     a.bytes(&[0x49, 0xb8]);
     a.bytes(&binding.to_le_bytes());
     a.bytes(&[0x48, 0xb8]);
@@ -74,6 +74,40 @@ fn owner(a: &mut Asm, binding: usize, borrow: usize, miss: usize) {
     a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
     a.jcc(0x84, miss);
     a.bytes(&[0x49, 0x89, 0xc2]);
+}
+
+pub(super) fn read(
+    a: &mut Asm,
+    element_stub: &mut Option<(usize, usize)>,
+    reuse: bool,
+    dst: u8,
+    miss: usize,
+) {
+    if dst != 0 {
+        a.bytes(&[0x0f, 0x28, 0xe0, 0x0f, 0x28, 0xc0 | dst]); // save xmm0 in xmm4
+    }
+    a.bytes(&[0xe8]);
+    let (first, next) = *element_stub.get_or_insert_with(|| (a.label(), a.label()));
+    a.rel32(if reuse { next } else { first });
+    a.bytes(&[0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    if dst != 0 {
+        a.bytes(&[0x0f, 0x28, 0xc0 | dst << 3, 0x0f, 0x28, 0xc4]);
+    }
+}
+
+pub(super) fn store(
+    a: &mut Asm,
+    stores: &mut Option<(usize, usize, usize, usize)>,
+    reuse: bool,
+    miss: usize,
+) {
+    let (_, _, first, next) =
+        *stores.get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
+    a.bytes(&[0x0f, 0x28, 0xd1, 0xe8]); // xmm2 = value, preserve xmm1 for assignment
+    a.rel32(if reuse { next } else { first });
+    a.bytes(&[0x85, 0xc0]);
+    a.jcc(0x84, miss);
 }
 
 pub(super) fn emit(
@@ -114,18 +148,7 @@ pub(super) fn emit(
                         owner(a, binding, borrow, miss);
                         view = Some(name);
                     }
-                    let dst = depth - 1;
-                    if dst != 0 {
-                        a.bytes(&[0x0f, 0x28, 0xe0, 0x0f, 0x28, 0xc0 | dst]); // save xmm0 in xmm4
-                    }
-                    a.bytes(&[0xe8]);
-                    let (first, next) = *element_stub.get_or_insert_with(|| (a.label(), a.label()));
-                    a.rel32(if reuse { next } else { first });
-                    a.bytes(&[0x85, 0xc0]);
-                    a.jcc(0x84, miss);
-                    if dst != 0 {
-                        a.bytes(&[0x0f, 0x28, 0xc0 | dst << 3, 0x0f, 0x28, 0xc4]);
-                    }
+                    read(a, element_stub, reuse, depth - 1, miss);
                 }
                 Op::Neg => {
                     super::numeric_loop::constant(a, 5, (-0.0f64).to_bits());
@@ -203,12 +226,7 @@ pub(super) fn emit(
                     owner(a, binding, borrow, miss);
                     view = Some(name);
                 }
-                let (_, _, first, next) =
-                    *stores.get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
-                a.bytes(&[0x0f, 0x28, 0xd1, 0xe8]); // xmm2 = value, preserve xmm1 for assignment
-                a.rel32(if reuse { next } else { first });
-                a.bytes(&[0x85, 0xc0]);
-                a.jcc(0x84, miss);
+                store(a, stores, reuse, miss);
                 if matches!(ops[last], Op::SetElem) {
                     a.bytes(&[0xb8, 4, 0, 0, 0, 0x66, 0x48, 0x0f, 0x7e, 0xca]);
                     a.store_pair_r13(0);

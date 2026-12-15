@@ -2213,6 +2213,9 @@ fn emit_code(
                     *target as usize,
                     pc,
                     prop_probes.map(|p| p[5]),
+                    prop_probes.map(|p| p[6]),
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
                 ) {
                     #[cfg(target_os = "linux")]
                     a.jmp(loop_resume[*target as usize]);
