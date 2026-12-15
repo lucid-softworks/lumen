@@ -83,6 +83,55 @@ pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
     Some(outputs)
 }
 
+/// Share the realm checks across a non-reentrant walk of ordinary array pairs.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) struct PairReader<'a> {
+    proto: &'a Gc,
+    key: String,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+impl<'a> PairReader<'a> {
+    pub(crate) fn new(i: &'a Interp) -> Option<Self> {
+        let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+        let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+        if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)
+            || !identity(plain_lookup(proto, "next")??, original_next(i)?)
+            || !matches!(
+                plain_lookup(proto, "return")?,
+                None | Some(Value::Undefined | Value::Null)
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            proto: &i.array_proto,
+            key,
+        })
+    }
+
+    pub(crate) fn read(&self, input: &Value) -> Option<[Value; 2]> {
+        let Value::Obj(array) = input else {
+            return None;
+        };
+        let b = array.try_borrow().ok()?;
+        if !matches!(b.exotic, Exotic::Array)
+            || !b.ic_plain.get()
+            || !Rc::ptr_eq(b.proto.as_ref()?, self.proto)
+            || b.props.get(&self.key).is_some()
+        {
+            return None;
+        }
+        // An ordinary Array with its own element 1 has length >= 2.
+        let first = b.props.get_index(0)?;
+        let second = b.props.get_index(1)?;
+        if first.accessor() || second.accessor() {
+            return None;
+        }
+        Some([first.value(), second.value()])
+    }
+}
+
 fn array_length(array: &Gc) -> Option<usize> {
     let b = array.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {

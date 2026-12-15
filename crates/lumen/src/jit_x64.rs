@@ -19,7 +19,7 @@ mod call_sites;
 mod closure_read;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/bigint_loop.rs"]
-mod bigint_loop;
+pub(crate) mod bigint_loop;
 #[cfg(target_os = "linux")]
 #[path = "jit/x64/range_fill.rs"]
 mod range_fill;
@@ -643,7 +643,7 @@ fn emit_prop_receiver(a: &mut Asm, recv: PropRecv, slow: usize) {
 // precede the refcount increment and stack append, so the slow path sees untouched owners.
 fn emit_cloned_prop(a: &mut Asm, accessor_off: i32, value_off: i32, strong: i32, slow: usize) {
     load_packed(a, accessor_off, value_off, slow);
-    clone_packed(a, strong, slow);
+    clone_packed(a, strong);
 }
 
 fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
@@ -653,7 +653,7 @@ fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
     a.mem(&[0x48, 0x8b], 0x90, value_off);
 }
 
-fn decode_packed(a: &mut Asm, strong: i32, slow: usize) {
+fn decode_packed(a: &mut Asm, strong: i32) {
     use crate::value::{
         PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
     };
@@ -684,9 +684,8 @@ fn decode_packed(a: &mut Asm, strong: i32, slow: usize) {
     a.bytes(&[0x3c, 3]);
     a.jcc(0x82, decoded);
     a.jcc(0x84, boolean);
-    a.bytes(&[0x3c, 4]);
-    a.jcc(0x84, slow); // BigInt
-    a.bytes(&[0xff, 0xc0]); // string and symbol map to 6 and 7
+    // BigInt, string and symbol all own one Rc with the probed header.
+    a.bytes(&[0xff, 0xc0]); // packed offsets 4..6 map to tags 5..7
     a.jmp(clone_rc);
     a.bind(boolean);
     a.bytes(&[0x88, 0xd4]); // mov ah,dl (packed boolean payload)
@@ -702,8 +701,8 @@ fn decode_packed(a: &mut Asm, strong: i32, slow: usize) {
     a.bind(decoded);
 }
 
-fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
-    decode_packed(a, strong, slow);
+fn clone_packed(a: &mut Asm, strong: i32) {
+    decode_packed(a, strong);
     // GetMethod keeps the original receiver below the cloned callee. Its existing
     // stack slot and reference count stay untouched, including on every guard miss.
     a.store_pair_r13(0);
@@ -1125,7 +1124,7 @@ fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: 
         a.store_pair_r13(0);
         a.add_sp(16);
     } else {
-        clone_packed(a, strong, slow);
+        clone_packed(a, strong);
     }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(retry);
@@ -2185,7 +2184,6 @@ fn emit_code(
                 } else if rc_ok {
                     a.bytes(&[0x3c, 5]);
                     a.jcc(0x82, copy);
-                    a.jcc(0x84, slow);
                     a.inc_strong_rdx(rc_strong);
                 } else {
                     a.bytes(&[0x3c, 5]);
@@ -2771,7 +2769,6 @@ fn emit_code(
                                 let stub = *decode_stub.get_or_insert_with(|| a.label());
                                 a.bytes(&[0xe8]);
                                 a.rel32(stub);
-                                a.jcc(0x82, retry); // carry means no owner was taken
                             }
                         }
                         retries.push((retry, site.cache, recv, slow, done));
@@ -2947,14 +2944,11 @@ fn emit_code(
     }
     predicates.emit(&mut a, layout, ilayout);
     // Share the packed-value decoder across ordinary field reads in this
-    // chunk. This leaf touches no frame state on a miss and returns carry.
+    // chunk. All guards ran before calling this leaf.
     if let Some(stub) = decode_stub {
         a.bind(stub);
-        let miss = a.label();
-        clone_packed(&mut a, rc_strong, miss);
-        a.bytes(&[0xf8, 0xc3]); // clc; ret
-        a.bind(miss);
-        a.bytes(&[0xf9, 0xc3]); // stc; ret
+        clone_packed(&mut a, rc_strong);
+        a.bytes(&[0xc3]); // ret
     }
     if !primitive_edges.is_empty() {
         let pair = a.label();

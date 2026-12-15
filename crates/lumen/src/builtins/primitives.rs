@@ -113,15 +113,7 @@ pub(super) fn install_number(it: &mut Interp) {
         }))
     });
 
-    let ctor = it.make_native("Number", 1, |i, _this, args| {
-        let n = match args.first() {
-            None => 0.0,
-            // Number(bigint) explicitly converts (only *implicit* ToNumber of a BigInt throws).
-            Some(Value::BigInt(n)) => n.to_f64(),
-            Some(v) => ab(i.to_number(v))?,
-        };
-        maybe_box(i, Value::Num(n))
-    });
+    let ctor = it.make_native("Number", 1, nf_number);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(np.clone()), false, false, false),
@@ -527,28 +519,7 @@ pub(super) fn install_bigint(it: &mut Interp) {
             &[Value::BigInt(b)],
         )
     });
-    let ctor = it.make_native("BigInt", 1, |i, _t, a| {
-        if i.constructing {
-            return Err(i.make_error("TypeError", "BigInt is not a constructor"));
-        }
-        // ToPrimitive(value, number) first; a Number primitive then goes through
-        // NumberToBigInt (RangeError for NaN/Infinity/non-integral), unlike plain ToBigInt.
-        let prim = match arg(a, 0) {
-            v @ Value::Obj(_) => ab(i.to_primitive(&v, crate::eval::Hint::Number))?,
-            v => v,
-        };
-        match prim {
-            Value::BigInt(n) => Ok(Value::BigInt(n)),
-            Value::Num(n) => crate::bigint::JsBigInt::from_f64(n)
-                .map(Value::BigInt)
-                .ok_or_else(|| {
-                    i.make_error("RangeError", "The number cannot be converted to a BigInt")
-                }),
-            Value::Bool(b) => Ok(Value::BigInt(crate::bigint::JsBigInt::from_u64(b as u64))),
-            Value::Str(s) => ab(i.to_bigint(&Value::Str(s))).map(Value::BigInt),
-            _ => Err(i.make_error("TypeError", "Cannot convert value to a BigInt")),
-        }
-    });
+    let ctor = it.make_native("BigInt", 1, nf_bigint);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(proto.clone()), false, false, false),
@@ -606,5 +577,38 @@ pub(super) fn install_bigint(it: &mut Interp) {
             key,
             Property::data(Value::from_string("BigInt".to_string()), false, false, true),
         );
+    }
+}
+
+pub(crate) fn nf_number(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let n = match args.first() {
+        None => 0.0,
+        // Number(bigint) explicitly converts (only *implicit* ToNumber of a BigInt throws).
+        Some(Value::BigInt(n)) => n.to_f64(),
+        Some(v) => ab(i.to_number(v))?,
+    };
+    maybe_box(i, Value::Num(n))
+}
+
+pub(crate) fn nf_bigint(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, Value> {
+    if i.constructing {
+        return Err(i.make_error("TypeError", "BigInt is not a constructor"));
+    }
+    // ToPrimitive(value, number) first; a Number primitive then goes through
+    // NumberToBigInt (RangeError for NaN/Infinity/non-integral), unlike plain ToBigInt.
+    let prim = match arg(a, 0) {
+        v @ Value::Obj(_) => ab(i.to_primitive(&v, crate::eval::Hint::Number))?,
+        v => v,
+    };
+    match prim {
+        Value::BigInt(n) => Ok(Value::BigInt(n)),
+        Value::Num(n) => crate::bigint::JsBigInt::from_f64(n)
+            .map(Value::BigInt)
+            .ok_or_else(|| {
+                i.make_error("RangeError", "The number cannot be converted to a BigInt")
+            }),
+        Value::Bool(b) => Ok(Value::BigInt(crate::bigint::JsBigInt::from_u64(b as u64))),
+        Value::Str(s) => ab(i.to_bigint(&Value::Str(s))).map(Value::BigInt),
+        _ => Err(i.make_error("TypeError", "Cannot convert value to a BigInt")),
     }
 }

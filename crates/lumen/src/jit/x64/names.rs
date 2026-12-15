@@ -207,7 +207,7 @@ pub(super) fn read_field(
     if super::emit_site_word(a, layout, field, None, miss)
         && !super::predicates::consume_field(a, source, layout, pcs, pc + 1, miss)
     {
-        super::clone_packed(a, layout.rc_strong_off as i32, miss);
+        super::clone_packed(a, layout.rc_strong_off as i32);
         a.jmp(pcs[pc + 2]);
     }
     a.bind(miss);

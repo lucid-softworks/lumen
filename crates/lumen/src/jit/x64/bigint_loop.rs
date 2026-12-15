@@ -1,29 +1,68 @@
-//! Collapse counted loops over nonnegative BigInts by composing affine maps.
+//! Guarded unboxed BigInt loops.
 //! Evaluate invariant operands once at entry. On any miss the original header
 //! sees untouched slots, and backedges bypass the probe.
+#[path = "bigint_loop/euclid.rs"]
+mod euclid;
+#[path = "bigint_loop/modular.rs"]
+mod modular;
+pub(crate) use modular::Plan;
+#[path = "bigint_loop/words.rs"]
+mod words;
 use super::{Asm, Op, Source, UpdKind};
 use crate::{bigint::JsBigInt, jit::JitCtx, value::Value};
 
 pub(super) fn emit(a: &mut Asm, source: &Source<'_>, head: usize, jump: usize) -> bool {
-    let ops = source.jit_ops();
-    let [Op::LoadLocal(i), Op::Const(_) | Op::LoadLocal(_), Op::Lt | Op::Le, Op::JumpIfFalse(exit), expr @ .., Op::StoreLocal(acc), Op::UpdateLocal(j, UpdKind::IncDiscard)] =
-        &ops[head..jump]
-    else {
-        return false;
+    let ops = &source.jit_ops()[head..jump];
+    let counted = match ops {
+        [Op::LoadLocal(i), bound @ (Op::Const(_) | Op::LoadLocal(_)), Op::Lt | Op::Le, Op::JumpIfFalse(exit), expr @ .., Op::UpdateLocal(j, UpdKind::IncDiscard)] =>
+        {
+            i == j
+                // A numeric limit can be overwritten with a BigInt in the body.
+                && !matches!(bound, Op::LoadLocal(s) if s == i || expr.iter().any(
+                    |op| matches!(op, Op::StoreLocal(t) | Op::Tdz(t) if s == t)
+                ))
+                && *exit as usize == jump + 1
+                && expr.iter().any(|op| {
+                    matches!(op, Op::Mod | Op::BitXor | Op::BitAnd | Op::BitOr)
+                        || matches!(op, Op::Const(k) if source.constant(*k).is_none())
+                })
+                && expr.iter().all(|op| {
+                    matches!(
+                        op,
+                        Op::LoadLocal(_)
+                            | Op::StoreLocal(_)
+                            | Op::Const(_)
+                            | Op::Add
+                            | Op::Sub
+                            | Op::Mul
+                            | Op::Mod
+                            | Op::Neg
+                            | Op::Div
+                            | Op::LoadName(..)
+                            | Op::Tdz(_)
+                            | Op::BitXor
+                            | Op::BitAnd
+                            | Op::BitOr
+                            | Op::Shl
+                            | Op::Shr
+                    )
+                })
+        }
+        _ => false,
     };
-    if i != j
-        || i == acc
-        || *exit as usize != jump + 1
-        || !expr
-            .iter()
-            .any(|op| matches!(op, Op::Const(k) if source.constant(*k).is_none()))
-        || !expr.iter().all(|op| {
-            matches!(
-                op,
-                Op::LoadLocal(_) | Op::Const(_) | Op::Add | Op::Mul | Op::Mod
-            )
-        })
-    {
+    let pairs = matches!(
+        ops,
+        [
+            Op::LoadLocal(_),
+            _,
+            Op::GetProp(..),
+            Op::Lt,
+            Op::JumpIfFalse(_),
+            ..
+        ]
+    ) && ops.iter().any(|op| matches!(op, Op::DestructureArr(2)))
+        && ops.iter().any(|op| matches!(op, Op::Mod));
+    if !counted && !pairs && euclid::slots(ops, jump + 1).is_none() {
         return false;
     }
     a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi = context, esi = header
@@ -34,37 +73,6 @@ pub(super) fn emit(a: &mut Asm, source: &Source<'_>, head: usize, jump: usize) -
     a.bytes(&(run as *const () as usize).to_le_bytes());
     a.bytes(&[0xff, 0xd0]);
     true
-}
-
-#[derive(Clone, Copy, Default)]
-struct Affine {
-    scale: u64,
-    offset: u64,
-}
-
-impl Affine {
-    // Apply powers of the map directly to the input. Products of two u64s
-    // plus one u64 always fit u128. Without a modulus, decline wider results.
-    fn repeat(mut self, mut n: u32, mut x: u64, modulus: Option<u64>) -> Option<u64> {
-        let reduce = |a: u64, b: u64, c: u64| {
-            let v = a as u128 * b as u128 + c as u128;
-            match modulus {
-                Some(d) => Some((v % d as u128) as u64),
-                None => u64::try_from(v).ok(),
-            }
-        };
-        while n != 0 {
-            if n & 1 != 0 {
-                x = reduce(self.scale, x, self.offset)?;
-            }
-            n >>= 1;
-            if n != 0 {
-                self.offset = reduce(self.scale, self.offset, self.offset)?;
-                self.scale = reduce(self.scale, self.scale, 0)?;
-            }
-        }
-        Some(x)
-    }
 }
 
 fn limb(v: &Value) -> Option<u64> {
@@ -84,16 +92,28 @@ unsafe extern "C" fn run(ctx: &JitCtx, head: u32, jump: u32) {
     }
     let chunk = &*ctx.chunk;
     let ops = &chunk.jit_ops()[head as usize..jump as usize];
-    let [Op::LoadLocal(i), bound, cmp, _, expr @ .., Op::StoreLocal(acc), _] = ops else {
+    let locals = std::slice::from_raw_parts_mut(ctx.slots, ctx.n_slots);
+    if matches!(ops.get(2), Some(Op::GetProp(..))) {
+        euclid::reduce(ctx, locals, head as usize, jump as usize);
+        return;
+    }
+    if let Some(plan) = euclid::slots(ops, jump as usize + 1) {
+        if limb(chunk.graph_const(plan.3)) == Some(0) {
+            euclid::run(locals, plan);
+        }
+        return;
+    }
+    let [Op::LoadLocal(i), bound, cmp, _, body @ .., _] = ops else {
         return;
     };
-    let slot = |s: u16| &*ctx.slots.add(s as usize);
     let operand = |op: &Op| match *op {
         Op::Const(k) => Some(chunk.graph_const(k)),
-        Op::LoadLocal(s) if s != *i && s != *acc => Some(slot(s)),
+        Op::LoadLocal(s) => locals.get(s as usize),
         _ => None,
     };
-    let Some(start) = index(slot(*i)) else { return };
+    let Some(start) = index(&locals[*i as usize]) else {
+        return;
+    };
     let Some(end) = operand(bound)
         .and_then(index)
         .and_then(|b| b.checked_add(matches!(cmp, Op::Le) as u32))
@@ -103,71 +123,137 @@ unsafe extern "C" fn run(ctx: &JitCtx, head: u32, jump: u32) {
     if start >= end {
         return;
     }
-    let Some(input) = limb(slot(*acc)) else {
+    if body
+        .iter()
+        .any(|op| matches!(op, Op::BitAnd | Op::BitXor | Op::BitOr))
+    {
+        let resolve = |op| match op {
+            Op::Const(k) => Some(chunk.graph_const(k).clone()),
+            Op::LoadName(_, cache) => name(ctx, cache),
+            _ => None,
+        };
+        if words::run(body, locals, *i, end - start, resolve).is_some() {
+            locals[*i as usize] = Value::Num(end as f64);
+        }
         return;
-    };
-    let Some(result) = evaluate(expr, *acc, |op| limb(operand(op)?), end - start, input) else {
-        return;
-    };
-    #[cfg(test)]
-    HITS.set(HITS.get() + 1);
-    // No coercions, calls or observable writes between these two slot updates.
-    *ctx.slots.add(*acc as usize) = Value::BigInt(JsBigInt::from_u64(result));
-    *ctx.slots.add(*i as usize) = Value::Num(end as f64);
+    }
+    if let Some((acc, result, sum)) =
+        polynomial(chunk, head as usize, body, *i, operand, end - start)
+    {
+        #[cfg(test)]
+        HITS.set(HITS.get() + 1);
+        if let Value::BigInt(n) = &mut locals[acc as usize] {
+            n.assign_i128(result);
+        }
+        if let Some((slot, value)) = sum {
+            if let Value::BigInt(n) = &mut locals[slot as usize] {
+                n.assign_i128(value);
+            }
+        }
+        locals[*i as usize] = Value::Num(end as f64);
+    }
 }
 
-fn evaluate(
-    expr: &[Op],
-    acc: u16,
-    operand: impl Fn(&Op) -> Option<u64>,
+// The active frame pins its environment. Cache misses and observable reads
+// always resume at the ordinary header before any writes have taken place.
+unsafe fn name(ctx: &JitCtx, cache: u32) -> Option<Value> {
+    let env = std::mem::ManuallyDrop::new(std::rc::Rc::from_raw(ctx.env_raw.cast()));
+    (*ctx.chunk).name_ic_hit(&*ctx.interp, &env, cache)
+}
+
+fn integer(value: &Value) -> Option<i128> {
+    let Value::BigInt(x) = value else { return None };
+    x.to_i128()
+}
+
+// Literal coefficients and divisors never change within a chunk. Compile
+// them once. Dynamic local operands are always read from the active frame.
+// No input/output pairs or JS references are retained.
+fn polynomial<'a>(
+    chunk: &crate::bytecode::Chunk,
+    head: usize,
+    body: &[Op],
+    counter: u16,
+    operand: impl Fn(&Op) -> Option<&'a Value>,
     count: u32,
-    input: u64,
-) -> Option<u64> {
-    // For nonnegative operands JS remainder agrees with modular reduction.
-    // Only a final, invariant, nonzero divisor can be carried across iterations.
-    let (expr, modulus) = match expr {
-        [body @ .., divisor, Op::Mod] => (body, Some(operand(divisor).filter(|d| *d != 0)?)),
-        _ => (expr, None),
-    };
-    let mut stack = [Affine::default(); 8];
-    let mut depth: usize = 0;
-    for op in expr {
-        let value = match *op {
-            Op::LoadLocal(s) if s == acc => Affine {
-                scale: 1,
-                offset: 0,
-            },
-            Op::Add | Op::Mul => {
-                depth = depth.checked_sub(2)?;
-                let (a, b) = (stack[depth], stack[depth + 1]);
-                if matches!(op, Op::Add) {
-                    Affine {
-                        scale: a.scale.checked_add(b.scale)?,
-                        offset: a.offset.checked_add(b.offset)?,
-                    }
-                } else {
-                    let (a, b) = if a.scale == 0 { (b, a) } else { (a, b) };
-                    if b.scale != 0 {
-                        return None;
-                    }
-                    Affine {
-                        scale: a.scale.checked_mul(b.offset)?,
-                        offset: a.offset.checked_mul(b.offset)?,
-                    }
+) -> Option<(u16, i128, Option<(u16, i128)>)> {
+    let plans = chunk.bigint_plans.get_or_init(|| {
+        let ops = chunk.jit_ops();
+        ops.iter()
+            .enumerate()
+            .filter_map(|(jump, op)| {
+                let Op::Jump(start) = *op else { return None };
+                let start = start as usize;
+                let [Op::LoadLocal(i), _, _, Op::JumpIfFalse(exit), expr @ .., Op::UpdateLocal(j, UpdKind::IncDiscard)] =
+                    ops.get(start..jump)?
+                else { return None };
+                if i != j || *exit as usize != jump + 1 || expr.len() > 64 {
+                    return None;
                 }
-            }
-            _ => Affine {
-                scale: 0,
-                offset: operand(op)?,
-            },
-        };
-        *stack.get_mut(depth)? = value;
-        depth += 1;
-    }
-    if depth != 1 {
+                parse(start, expr, *i, |op| match *op {
+                    Op::Const(k) => Some(chunk.graph_const(k)),
+                    _ => None,
+                })
+            })
+            .collect()
+    });
+    let dynamic;
+    let plan = if let Some(p) = plans.iter().find(|p| p.head == head) {
+        p
+    } else {
+        dynamic = parse(head, body, counter, &operand)?;
+        &dynamic
+    };
+    let acc = plan.acc;
+    let input = integer(operand(&Op::LoadLocal(acc))?)?;
+    let (result, delta) = plan.evaluate(input, count)?;
+    let total = if let Some(s) = plan.sum {
+        let init = integer(operand(&Op::LoadLocal(s))?)?;
+        Some((s, init.checked_add(delta)?))
+    } else {
+        None
+    };
+    Some((acc, result, total))
+}
+
+fn parse<'a>(
+    head: usize,
+    body: &[Op],
+    counter: u16,
+    operand: impl Fn(&Op) -> Option<&'a Value>,
+) -> Option<Plan> {
+    let store = body.iter().position(|op| matches!(op, Op::StoreLocal(_)))?;
+    let Op::StoreLocal(acc) = body[store] else {
+        return None;
+    };
+    if acc == counter {
         return None;
     }
-    stack[0].repeat(count, input, modulus)
+    let sum = match &body[store + 1..] {
+        [] => None,
+        [Op::LoadLocal(s), Op::LoadLocal(x), d, neg @ .., Op::Div, Op::Add, Op::StoreLocal(t)]
+            if s == t && *x == acc && *s != acc && *s != counter =>
+        {
+            let mut divisor = i64::try_from(integer(operand(d)?)?).ok()?;
+            if divisor == 0 || matches!(d,Op::LoadLocal(v) if v==s || *v==acc) {
+                return None;
+            }
+            match neg {
+                [Op::Neg] => divisor = divisor.checked_neg()?,
+                [] => (),
+                _ => return None,
+            }
+            Some((*s, divisor))
+        }
+        _ => return None,
+    };
+    let invariant = |op: &Op| {
+        if matches!(op,Op::LoadLocal(s) if *s==acc || sum.is_some_and(|(t,_)|t==*s)) {
+            return None;
+        }
+        integer(operand(op)?)
+    };
+    Plan::parse(head, &body[..store], acc, invariant, sum)
 }
 
 #[cfg(test)]

@@ -171,7 +171,7 @@ pub(super) fn emit(
         }
     }
     match plan.result {
-        ResultKind::Field => super::clone_packed(a, layout.rc_strong_off as i32, miss),
+        ResultKind::Field => super::clone_packed(a, layout.rc_strong_off as i32),
         ResultKind::Selected {
             binding,
             key,
@@ -205,7 +205,7 @@ pub(super) fn emit(
                 a.bind(miss);
                 return;
             }
-            super::clone_packed(a, layout.rc_strong_off as i32, miss);
+            super::clone_packed(a, layout.rc_strong_off as i32);
         }
         ResultKind::Length => {
             super::predicates::unpack_object(a, miss);

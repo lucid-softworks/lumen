@@ -858,6 +858,8 @@ pub struct Chunk {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) output_traces: std::cell::RefCell<crate::jit::x64::trace::Cache>,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) bigint_plans: std::cell::OnceCell<Box<[crate::jit::x64::bigint_loop::Plan]>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub(crate) numeric_trace: std::cell::OnceCell<Option<Box<crate::jit::x64::trace::Code>>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
@@ -2333,6 +2335,8 @@ fn compile_inner(
         graph_code: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         output_traces: Default::default(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        bigint_plans: Default::default(),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
@@ -5433,6 +5437,7 @@ fn run_vm(
                 let a = pop!();
                 match a {
                     Value::Num(n) => stack.push(Value::Num(-n)),
+                    Value::BigInt(n) => stack.push(Value::BigInt(n.into_neg())),
                     other => {
                         let v = i.eval_unary_vm("-", other)?;
                         stack.push(v);
@@ -9802,6 +9807,7 @@ unsafe fn jit_exec_inner(
             let a = pop!();
             match a {
                 Value::Num(n) => push!(Value::Num(-n)),
+                Value::BigInt(n) => push!(Value::BigInt(n.into_neg())),
                 other => {
                     let v = i.eval_unary_vm("-", other)?;
                     push!(v);

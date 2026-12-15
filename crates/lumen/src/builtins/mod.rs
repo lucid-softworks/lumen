@@ -30,6 +30,7 @@ mod math;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub(crate) use math::scalar;
 mod primitives;
+pub(crate) use primitives::{nf_bigint, nf_number};
 mod promise;
 mod proxy;
 mod reflect;

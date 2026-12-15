@@ -554,6 +554,8 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let binding_mutable = offset_of!(crate::interpreter::Binding, mutable);
     let binding_init = offset_of!(crate::interpreter::Binding, initialized);
 
+    #[cfg(target_arch = "x86_64")]
+    let strong_ok = strong_ok && crate::bigint::JsBigInt::jit_rc_layout(rcbox_data);
     let valid = strong_ok
         && niche_ok
         && vec_ptr_off.is_some()
