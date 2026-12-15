@@ -316,9 +316,9 @@ pub(crate) fn nf_math_floor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Va
 // definition. The cache records a scalar tag only for a known native
 // function, independent of its property name or current receiver.
 macro_rules! scalar_methods {
-    ($($entry:ident => $op:ident,)+) => {
+    ($($vis:vis $entry:ident => $op:ident,)+) => {
         $(
-            fn $entry(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+            $vis fn $entry(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
                 let n = match args.first() {
                     Some(Value::Num(n)) => *n,
                     _ => ab(i.to_number(&arg(args, 0)))?,
@@ -368,7 +368,7 @@ macro_rules! scalar_methods {
     }
 }
 scalar_methods! {
-    nf_math_abs => abs,
+    pub(crate) nf_math_abs => abs,
     nf_math_ceil => ceil,
     nf_math_trunc => trunc,
     nf_math_sin => sin,
