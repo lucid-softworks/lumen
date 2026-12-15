@@ -75,6 +75,16 @@ pub(in crate::jit) struct Affine {
 }
 
 impl Affine {
+    // Each increment advances its slot once per complete body. The
+    // countdown counter is handled separately and always steps by one.
+    fn stride(&self, slot: u16) -> usize {
+        self.increments
+            .iter()
+            .filter(|&&s| s == slot)
+            .count()
+            .max(1)
+    }
+
     // Packed input validation scans the range once. After a miss,
     // retrying every suffix could make a single late hole quadratic.
     // Named bounds can still warm their binding on the first iteration.
@@ -129,6 +139,11 @@ struct Plan {
 
 impl Plan {
     fn build(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
+        Self::plan(source, head, jump, false)
+    }
+
+    // Outer loop transforms currently require unit-stride streams.
+    fn plan(source: &Source<'_>, head: usize, jump: usize, strided: bool) -> Option<Self> {
         let ops = source.jit_ops();
         let [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] = ops.get(head..jump)? else {
             return None;
@@ -210,7 +225,7 @@ impl Plan {
         for op in body {
             if let Op::UpdateLocal(s, UpdKind::IncDiscard | UpdKind::PreInc | UpdKind::PostInc) = op
             {
-                if increments.contains(s) {
+                if increments.contains(s) && (!strided || matches!(bound, Bound::Countdown)) {
                     return None;
                 }
                 increments.push(*s);
@@ -252,7 +267,7 @@ impl Plan {
                     stack.push(Operand::Index(Index {
                         slot: s,
                         offset: None,
-                        delta: i32::from(advanced.contains(&s)),
+                        delta: advanced.iter().filter(|&&v| v == s).count() as i32,
                     }));
                 }
                 Op::UpdateLocal(
@@ -264,7 +279,8 @@ impl Plan {
                         stack.push(Operand::Index(Index {
                             slot: s,
                             offset: None,
-                            delta: i32::from(matches!(kind, UpdKind::PreInc)),
+                            delta: advanced.iter().filter(|&&v| v == s).count() as i32
+                                - i32::from(matches!(kind, UpdKind::PostInc)),
                         }));
                     }
                 }
@@ -502,6 +518,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         } else {
             (natural(limit)? + usize::from(g.inclusive))
                 .checked_sub(natural(number(g.counter)?)?)?
+                .div_ceil(g.stride(g.counter))
         };
         if count == 0 {
             return None;
@@ -534,9 +551,14 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 start += if sub { -offset } else { offset };
             }
             let start = natural(start + f64::from(stream.index.delta))?;
+            // Validate through the very last element even if the last
+            // body overshoots the loop bound. Stride and count are
+            // bounded by the bytecode limit and a uint32 respectively.
+            let stride = g.stride(stream.index.slot);
+            let span = (count - 1) * stride + 1;
             let mut obj = o.try_borrow_mut().ok()?;
             if !obj.ic_plain.get() || !matches!(obj.exotic, Exotic::Array) {
-                let (data, kind) = (*ctx.interp).typed_loop_range(o, start, count, stream.write)?;
+                let (data, kind) = (*ctx.interp).typed_loop_range(o, start, span, stream.write)?;
                 views.add(i).write([
                     data,
                     std::ptr::null_mut(),
@@ -544,11 +566,11 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 ]);
             } else if let Some(view) =
                 obj.props
-                    .jit_numeric_range(start, start + count, stream.write)
+                    .jit_numeric_range(start, start + span, stream.write)
             {
                 views.add(i).write(view);
             } else if !stream.write && g.probe_once() {
-                let data = obj.props.jit_packed_input(start, start + count)?;
+                let data = obj.props.jit_packed_input(start, start + span)?;
                 views.add(i).write([
                     data.cast_mut().cast(),
                     std::ptr::null_mut(),
@@ -561,6 +583,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
                 if output.is_some()
                     || !stream.write
                     || stream.read
+                    || stride != 1
                     || start != 0
                     || g.reverse
                     || !obj.extensible
@@ -781,7 +804,7 @@ pub(super) fn emit(
     if dense::emit(a, source, pcs, head, jump, pins) {
         return true;
     }
-    let Some(Plan { guards, code, peak }) = Plan::build(source, head, jump) else {
+    let Some(Plan { guards, code, peak }) = Plan::plan(source, head, jump, true) else {
         return indexed::emit(a, source, layout, pcs, head, jump, pins);
     };
     let shadow = if cfg!(windows) { 32 } else { 0 };
@@ -804,7 +827,12 @@ pub(super) fn emit(
     } // r9=iteration
 
     let finished = a.label();
-    if !guard.reverse {
+    if !guard.reverse
+        && guard
+            .streams
+            .iter()
+            .all(|s| guard.stride(s.index.slot) == 1)
+    {
         integer::emit(a, guard, &code, peak, shadow, layout, finished, dense_only);
     }
     // Keep frequently used locals in the volatile XMM registers above the expression stack.
@@ -826,6 +854,15 @@ pub(super) fn emit(
         a.bytes(&[0x49, 0xff, 0xc9]);
     }
     for inst in &code {
+        let stride = match *inst {
+            Inst::Read(_, i) | Inst::Write(_, i) => guard.stride(guard.streams[i].index.slot),
+            _ => 1,
+        };
+        if stride != 1 {
+            // The leaf read/write sequences use rax, rcx, rdx and r10.
+            // Keep the original iteration in r11 and scale only the index.
+            a.bytes(&[0x4d, 0x89, 0xcb, 0x4d, 0x6b, 0xc9, stride as u8]);
+        }
         match *inst {
             Inst::Constant(dst, bits) => super::numeric_loop::constant(a, dst, bits),
             Inst::Load(dst, s) => {
@@ -909,6 +946,9 @@ pub(super) fn emit(
                 a.bind(done);
             }
         }
+        if stride != 1 {
+            a.bytes(&[0x4d, 0x89, 0xd9]); // r9 = iteration
+        }
     }
     if guard.reverse {
         a.bytes(&[0x4d, 0x85, 0xc9]);
@@ -926,8 +966,8 @@ pub(super) fn emit(
         }
     }
     a.bind(finished);
-    // Both the starting indices and count are bounded by uint32 range,
-    // so adding the trip count is exact even when the final index exceeds it.
+    // Add one trip count for every increment in the body. Even with
+    // 96 increments, uint32 inputs keep every result exactly representable.
     a.bytes(&[0xf2, 0x49, 0x0f, 0x2a, 0xc8]); // cvtsi2sd xmm1,r8
     for &s in &guard.increments {
         load(a, 0, s);
@@ -1121,4 +1161,34 @@ fn packed_inputs_and_narrowing_stores_run_in_source_order() {
         .unwrap();
     assert!(matches!(result,Completion::Value(s) if s=="passed"));
     assert!(TRIPS.get() >= 3072, "{} native iterations", TRIPS.get());
+}
+
+#[test]
+fn strided_streams_run_complete_bodies() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        function convert(a,b,n) {
+            var i=0,j=0;
+            while (i<n) {
+                b[i++]=a[j]+1;
+                b[i++]=a[j++]+2;
+                i++;
+            }
+            return [i,j,b[i-3],b[i-2],b[i-1]].join(",");
+        }
+        var a=new Uint8Array(200),b=new Int16Array(600);
+        a[199]=17;
+        convert(a,b,598);
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(ref v) if v=="600,200,18,19,0"));
+    assert_eq!(TRIPS.get(), 200);
 }
