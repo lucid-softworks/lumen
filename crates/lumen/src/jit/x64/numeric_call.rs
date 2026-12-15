@@ -4,9 +4,25 @@
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
 #[path = "numeric_call/classify.rs"]
 mod classify;
+#[path = "numeric_call/flow.rs"]
+mod flow;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
+
+// Condition for the false edge of an ordered UCOMISD comparison.
+// Both users must route unordered operands to their own side exit.
+pub(super) fn false_cc(op: Op) -> u8 {
+    match op {
+        Op::Lt => 0x83,
+        Op::Le => 0x87,
+        Op::Gt => 0x86,
+        Op::Ge => 0x82,
+        Op::EqEq | Op::StrictEq => 0x85,
+        Op::NotEq | Op::StrictNotEq => 0x84,
+        _ => unreachable!(),
+    }
+}
 
 pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
     let normal = a.label();
@@ -46,8 +62,13 @@ pub(super) fn emit(
         return None;
     }
     let table = (argc != 0).then(|| classify::table(chunk)).flatten();
+    let flow = if table.is_none() {
+        flow::analyze(chunk, argc)
+    } else {
+        None
+    };
     let body = match ops {
-        _ if table.is_some() => &ops[..0],
+        _ if table.is_some() || flow.is_some() => &ops[..0],
         [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
         _ => return None,
     };
@@ -55,9 +76,9 @@ pub(super) fn emit(
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some());
-    let mut reads_this = false;
-    let mut objects = 0u8;
+    let mut depth = u8::from(table.is_some() || flow.is_some());
+    let mut reads_this = flow.as_ref().is_some_and(|p| p.reads_this);
+    let mut objects = flow.as_ref().map_or(0, |p| p.objects);
     let mut numbers = 0u8;
     for &op in body {
         match op {
@@ -186,6 +207,9 @@ pub(super) fn emit(
                 a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
             }
         }
+    }
+    if let Some(plan) = flow {
+        plan.emit(a, argc, layout, offsets, miss);
     }
     poll(a, depth_off, tick, miss);
     a.bytes(&[0x49, 0x8b, 0x95]);

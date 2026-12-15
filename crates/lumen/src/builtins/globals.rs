@@ -9,32 +9,7 @@ pub(super) fn install_globals(it: &mut Interp) {
         i.console.push(s.to_string());
         Ok(Value::Undefined)
     });
-    global_fn(it, "parseInt", 2, |i, _t, a| {
-        // Decimal Number::toString uses fixed notation in [1e-6, 1e21).
-        // Above the safe integer range the number is already integral,
-        // and its decimal representation round-trips to the same double.
-        // -0 stringifies as "0", but a negative fraction parses to -0.
-        if let [Value::Num(x), rest @ ..] = a {
-            if matches!(
-                rest.first(),
-                None | Some(Value::Undefined | Value::Num(0.0 | 10.0))
-            ) {
-                if *x == 0.0 {
-                    return Ok(Value::Num(0.0));
-                }
-                if (1e-6..1e21).contains(&x.abs()) {
-                    return Ok(Value::Num(x.trunc()));
-                }
-            }
-        }
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
-        let radix = match arg(a, 1) {
-            Value::Undefined => 0,
-            v => ab(i.to_uint32(&v))?,
-        };
-        Ok(Value::Num(parse_int(&s, radix)))
-    });
+    global_fn(it, "parseInt", 2, nf_parse_int);
     global_fn(it, "parseFloat", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
         Ok(Value::Num(parse_float(&s)))
@@ -273,4 +248,36 @@ fn parse_float(s: &str) -> f64 {
         }
     }
     t[..pos].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+pub(crate) fn decimal_prefix(x: f64) -> Option<f64> {
+    // Fixed notation round-trips integral doubles. Negative zero alone
+    // stringifies as "0", whereas a negative fraction retains its sign.
+    if x == 0.0 {
+        Some(0.0)
+    } else if (1e-6..1e21).contains(&x.abs()) {
+        Some(x.trunc())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn nf_parse_int(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
+    if let [Value::Num(x), rest @ ..] = a {
+        if matches!(
+            rest.first(),
+            None | Some(Value::Undefined | Value::Num(0.0 | 10.0))
+        ) {
+            if let Some(n) = decimal_prefix(*x) {
+                return Ok(Value::Num(n));
+            }
+        }
+    }
+    let s = ab(i.to_string(&arg(a, 0)))?;
+    // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
+    let radix = match arg(a, 1) {
+        Value::Undefined => 0,
+        v => ab(i.to_uint32(&v))?,
+    };
+    Ok(Value::Num(parse_int(&s, radix)))
 }

@@ -4,6 +4,9 @@
 //! dispatch, while individual operations enter the existing checked helpers. Hot inline templates
 //! can then be ported without duplicating runtime semantics or compromising deoptimization.
 
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/arguments.rs"]
+pub(crate) mod arguments;
 #[path = "jit/x64/background.rs"]
 pub(crate) mod background;
 use crate::jit_ir::liveness::LastUses;
@@ -23,6 +26,8 @@ mod direct;
 mod elements;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
+#[path = "jit/x64/field_copy.rs"]
+mod field_copy;
 #[path = "jit/x64/field_math.rs"]
 mod field_math;
 #[path = "jit/x64/getter.rs"]
@@ -36,6 +41,9 @@ mod names;
 mod numeric_call;
 #[path = "jit/x64/numeric_store.rs"]
 mod numeric_store;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/scalar.rs"]
+mod scalar;
 #[path = "jit/x64/ssa.rs"]
 mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
@@ -586,7 +594,7 @@ fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
     a.mem(&[0x48, 0x8b], 0x90, value_off);
 }
 
-fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
+fn decode_packed(a: &mut Asm, strong: i32, slow: usize) {
     use crate::value::{
         PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
     };
@@ -633,6 +641,10 @@ fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]); // remove packed tag
     a.inc_strong_rdx(strong);
     a.bind(decoded);
+}
+
+fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
+    decode_packed(a, strong, slow);
     // GetMethod keeps the original receiver below the cloned callee. Its existing
     // stack slot and reference count stay untouched, including on every guard miss.
     a.store_pair_r13(0);
@@ -1470,6 +1482,8 @@ fn emit_call_stub(
     direct::dispatch(a, if method { receiver } else { plain }, argc);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
         if argc == 1 {
+            #[cfg(target_os = "linux")]
+            scalar::emit(a, method, checked, done);
             fast_paths::sqrt(a, strong, method, done);
             if method
                 && ilayout.valid
@@ -1634,7 +1648,7 @@ fn emit_code(
     let mut field_run_end = 0;
     let mut string_call_end = 0;
     let mut indexed_end = 0;
-    let mut numeric_end = 0;
+    let mut assignment_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1746,9 +1760,11 @@ fn emit_code(
                 string_call_end = end;
             }
         }
-        if pc >= numeric_end {
-            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc) {
-                numeric_end = end;
+        if pc >= assignment_end {
+            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc)
+                .or_else(|| field_copy::emit(&mut a, chunk, layout, &pcs, pc))
+            {
+                assignment_end = end;
             }
         }
         // A declined region leaves every original bytecode entry available.
@@ -1903,6 +1919,10 @@ fn emit_code(
                 a.bind(done);
             }
             Op::LoadLocal(slot) => {
+                #[cfg(target_os = "linux")]
+                if chunk.site(pc).forward_args {
+                    arguments::emit(&mut a, &pcs, pc, unwind);
+                }
                 let slow = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;

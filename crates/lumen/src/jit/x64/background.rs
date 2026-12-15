@@ -27,6 +27,8 @@ pub(super) struct Site {
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
+    #[cfg(target_os = "linux")]
+    pub forward_args: bool,
     pub array: bool,
     pub string: bool,
     pub code_unit: bool,
@@ -38,6 +40,8 @@ impl Site {
     fn read(chunk: &Chunk, pc: usize) -> Self {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
+            #[cfg(target_os = "linux")]
+            Op::LoadLocal(s) => site.forward_args = chunk.virtual_arguments() == Some(s),
             Op::LoadCap(n) | Op::StoreCap(n) | Op::StoreCapInit(n) => {
                 let limit = i32::MAX as usize - std::mem::size_of::<crate::interpreter::Binding>();
                 site.capture = chunk
