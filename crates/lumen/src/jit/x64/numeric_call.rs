@@ -47,7 +47,6 @@ pub(super) fn emit(
     if argc > 4
         || !ilayout.valid
         || !chunk.jit_no_activation()
-        || !chunk.jit_var_force_resets().is_empty()
     {
         return None;
     }

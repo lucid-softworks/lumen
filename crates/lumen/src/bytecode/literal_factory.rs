@@ -390,7 +390,6 @@ pub(crate) unsafe extern "C" fn enter(raw: *mut JitCtx) -> usize {
         || chunk.n_params > 6
         || chunk.n_params > ctx.n_slots
         || ctx.slots.is_null()
-        || !chunk.var_force_resets.is_empty()
         || chunk.uses_this()
     {
         return 0;
@@ -503,12 +502,7 @@ impl Recipe {
     // The caller verifies all free function references against the global
     // binding on every entry. No name cache or JS frame is needed here.
     pub(crate) fn build(c: &Chunk, i: &Interp, n: i32) -> Option<Self> {
-        if c.n_params != 2
-            || !c.jit_no_activation()
-            || c.uses_this()
-            || !c.var_force_resets.is_empty()
-            || !candidate(c.jit_ops())
-        {
+        if c.n_params != 2 || !c.jit_no_activation() || c.uses_this() || !candidate(c.jit_ops()) {
             return None;
         }
         let mut eval = Eval {

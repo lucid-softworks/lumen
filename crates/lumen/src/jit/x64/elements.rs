@@ -1,31 +1,44 @@
 //! Shared dense read for local and stack receivers. The leaf accepts an
-//! object in r10 and a double index in xmm0. It replaces the operands at
-//! r13 only after checking bounds, holes and descriptor flags.
+//! object in r10 and either a double in xmm0 or a checked index in rax.
+//! It replaces operands only after checking bounds, holes and descriptors.
 use super::{emit_cloned_prop, prop_probe_offsets, Asm};
 use crate::value::JitLayout;
+
+pub(super) enum Key {
+    Stack { method: bool },
+    // Byte offset of the first operand consumed by the fused key.
+    Integer(i8),
+}
 
 pub(super) fn read(
     a: &mut Asm,
     stub: usize,
     slot: Option<u16>,
-    method: bool,
+    key: Key,
     strong: i32,
     slow: usize,
     done: usize,
 ) {
-    a.cmp_byte_r13(-16, 4);
-    a.jcc(0x85, slow);
+    let (offset, method) = match key {
+        Key::Stack { method } => {
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, slow);
+            a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
+            (-16, method)
+        }
+        Key::Integer(offset) => (offset, false),
+    };
     if let Some(s) = slot {
         let off = i32::from(s) * 16;
-        a.load_byte_r15(off);
-        a.bytes(&[0x83, 0xf8, 8]);
+        a.mem(&[0x41, 0x80], 0xbf, off);
+        a.bytes(&[8]);
         a.jcc(0x85, slow);
         a.bytes(&[0x4d, 0x8b, 0x97]);
         a.bytes(&(off + 8).to_le_bytes());
     } else {
-        a.cmp_byte_r13(-32, 8);
+        a.cmp_byte_r13(i32::from(offset) - 16, 8);
         a.jcc(0x85, slow);
-        a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]);
+        a.mem(&[0x4d, 0x8b], 0x95, i32::from(offset) - 8);
     }
     // A computed method call keeps the receiver below the cloned callee.
     // Only an ordinary stack read consumes an owner on a successful probe.
@@ -36,8 +49,7 @@ pub(super) fn read(
         a.bytes(&[1]);
         a.jcc(0x86, slow);
     }
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    let width = if consume { 32 } else { 16 };
+    let width = if consume { 16 - offset } else { -offset };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
@@ -53,7 +65,7 @@ pub(super) fn read(
     a.add_sp(width);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
+pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize) {
     a.bind(stub);
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
@@ -70,6 +82,7 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout) {
     a.jcc(0x87, miss);
     a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0x66, 0x0f, 0x2e, 0xc1]);
     a.jcc(0x85, miss);
+    a.bind(integer);
     a.bytes(&[0x4d, 0x8d, 0x9a]);
     a.bytes(&body.to_le_bytes());
     a.bytes(&[0x41, 0x80, 0xbb]);
