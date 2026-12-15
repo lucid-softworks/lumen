@@ -26,6 +26,8 @@ mod direct;
 mod elements;
 #[path = "jit/x64/typed.rs"]
 mod typed;
+#[path = "jit/x64/scalar.rs"]
+mod scalar;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
 #[path = "jit/x64/field_math.rs"]
@@ -39,6 +41,8 @@ pub(crate) mod graph;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
+#[path = "jit/x64/numeric_expr.rs"]
+mod numeric_expr;
 #[path = "jit/x64/ssa.rs"]
 mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
@@ -286,20 +290,54 @@ impl Asm {
     fn to_int32(&mut self, disp: i32, rhs: bool, slow: usize) {
         self.bytes(&[0xf2, 0x49, 0x0f, 0x2c, if rhs { 0x8d } else { 0x85 }]); // cvttsd2si rax/rcx,[r13+disp]
         self.bytes(&disp.to_le_bytes());
-        self.bytes(&[0x49, 0xba]);
-        self.bytes(&(i64::MIN as u64).to_le_bytes()); // r10=invalid conversion sentinel
-        self.bytes(&[0x4c, 0x39, if rhs { 0xd1 } else { 0xd0 }]);
-        self.jcc(0x84, slow);
+        // Subtracting one overflows only for the indefinite sentinel.
+        self.bytes(&[0x48, 0x83, if rhs { 0xf9 } else { 0xf8 }, 1]);
+        self.jcc(0x80, slow);
     }
-    fn numeric_bitop(&mut self, op: &Op, slow: usize) {
+    /// Shared secondary entry for mixed primitive operands. Read both
+    /// without mutating the stack. Fall back before observable coercion.
+    fn primitive_pair(&mut self) {
+        let miss = self.label();
+        for (offset, reg) in [(-32, 0u8), (-16, 1u8)] {
+            let number = self.label();
+            let ready = self.label();
+            self.cmp_byte_r13(offset, 4);
+            self.jcc(0x84, number);
+            self.jcc(0x87, miss);
+            // Undefined and null truncate to zero. A Boolean carries its
+            // exact 0/1 payload in byte one. Empty isn't a JS value.
+            self.bytes(&[0x31, 0xc0 | reg << 3 | reg]);
+            self.cmp_byte_r13(offset, 0);
+            self.jcc(0x84, ready);
+            self.cmp_byte_r13(offset, 2);
+            self.jcc(0x84, ready);
+            self.jcc(0x82, miss);
+            self.bytes(&[0x41, 0x0f, 0xb6, 0x45 | reg << 3, (offset + 1) as u8]);
+            self.jmp(ready);
+            self.bind(number);
+            self.to_int32(offset + 8, reg == 1, miss);
+            self.bind(ready);
+        }
+        self.bytes(&[0xf8, 0xc3]); // clc; ret
+        self.bind(miss);
+        self.bytes(&[0xf9, 0xc3]); // stc; ret
+    }
+    fn numeric_bitop(&mut self, op: &Op, slow: usize, convert: usize) -> usize {
+        self.cmp_byte_r13(-32, 4);
+        self.jcc(0x85, convert);
+        self.cmp_byte_r13(-16, 4);
+        self.jcc(0x85, convert);
         self.to_int32(-24, false, slow);
         self.to_int32(-8, true, slow);
+        let apply = self.label();
+        self.bind(apply);
         self.bitop_result(op, 0);
         self.bytes(&[0xb8, 4, 0, 0, 0, 0x31, 0xd2]);
         self.store_pair_r13(-32);
         self.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x85]);
         self.bytes(&(-24i32).to_le_bytes());
         self.add_sp(-16);
+        apply
     }
     /// Truncate both doubles before touching the destination. Invalid
     /// conversions (including the ambiguous -2^63) resume ordinary JS.
@@ -315,6 +353,10 @@ impl Asm {
         self.bitop_result(op, dst);
     }
     fn bitop_result(&mut self, op: &Op, dst: u8) {
+        self.bitop_integer(op);
+        self.bitop_double(op, dst);
+    }
+    fn bitop_integer(&mut self, op: &Op) {
         match op {
             Op::BitAnd => self.bytes(&[0x21, 0xc8]),
             Op::BitOr => self.bytes(&[0x09, 0xc8]),
@@ -324,6 +366,8 @@ impl Asm {
             Op::UShr => self.bytes(&[0xd3, 0xe8]),
             _ => unreachable!(),
         }
+    }
+    fn bitop_double(&mut self, op: &Op, dst: u8) {
         if matches!(op, Op::UShr) {
             // The 32-bit shift zero-extends eax, so the 64-bit signed conversion is uint32.
             self.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0 | dst << 3]);
@@ -1533,7 +1577,7 @@ fn emit_call_stub(
     direct::dispatch(a, if method { receiver } else { plain }, argc);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
         if argc == 1 {
-            fast_paths::sqrt(a, strong, method, done);
+            fast_paths::unary_math(a, strong, ilayout, method, done);
             if method
                 && ilayout.valid
                 && i32::try_from(ilayout.depth).is_ok()
@@ -1677,13 +1721,20 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
+    let mut primitive_edges = Vec::new();
+    let mut scalar_read_stub = None;
     let mut typed_store_stub = None;
     let mut code_unit_stub = None;
     let mut predicates = predicates::Stubs::default();
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
+    let mut leaders = vec![false; ops.len()];
     let mut loop_resume = pcs.clone();
     for (pc, op) in ops.iter().enumerate() {
+        if let Op::Jump(head) | Op::JumpIfFalse(head) = *op {
+            leaders[head as usize] = true;
+        }
         if let Op::Jump(head) = *op {
             if (head as usize) < pc {
                 back_edges[head as usize] = Some(pc);
@@ -1697,6 +1748,9 @@ fn emit_code(
     #[cfg(target_os = "linux")]
     let mut field_run_end = 0;
     let mut string_call_end = 0;
+    let mut scalar_end = 0;
+    let mut expr_end = 0;
+    let mut region_end = 0;
     let mut indexed_end = 0;
     let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
@@ -1828,6 +1882,7 @@ fn emit_code(
                 string_call_end = end;
             }
         }
+        // Give whole regions first refusal before fusing their condition.
         // A declined region leaves every original bytecode entry available.
         let region = match op {
             Op::LoadLocal(_) => {
@@ -1851,6 +1906,40 @@ fn emit_code(
             a.jcc(0x84, pcs[exit]);
             a.bytes(&[0x83, 0xf8, 2]);
             a.jcc(0x84, unwind);
+        }
+        if pc >= scalar_end
+            && matches!(
+                op,
+                Op::LoadName(..) | Op::LoadNameForCall(..) | Op::LoadLocal(_) | Op::Const(_)
+            )
+        {
+            if let Some(entries) = prop_probes {
+                if let Some(end) = scalar::emit(
+                    &mut a,
+                    chunk,
+                    &pcs,
+                    pc,
+                    layout,
+                    &leaders,
+                    ilayout,
+                    entries[6],
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
+                    None,
+                ) {
+                    scalar_end = end;
+                }
+            }
+        }
+        if pc >= expr_end {
+            expr_end = numeric_expr::emit(
+                &mut a,
+                chunk,
+                &pcs,
+                pc,
+                integer_entry,
+                prop_probes.map(|p| p[6]),
+            );
         }
         match op {
             Op::MakeObject(..) => a.helper_spflag(super::H_MAKE_OBJECT, pc as u32, unwind),
@@ -2271,13 +2360,9 @@ fn emit_code(
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 let slow = a.label();
                 let done = a.label();
-                a.load_byte_r13(-32);
-                a.bytes(&[0x83, 0xf8, 0x04]);
-                a.jcc(0x85, slow);
-                a.load_byte_r13(-16);
-                a.bytes(&[0x83, 0xf8, 0x04]);
-                a.jcc(0x85, slow);
-                a.numeric_bitop(op, slow);
+                let convert = a.label();
+                let apply = a.numeric_bitop(op, slow, convert);
+                primitive_edges.push((convert, apply, slow));
                 cold.push((slow, done, H_EXEC, pc as u32));
                 a.bind(done);
             }
@@ -2302,7 +2387,30 @@ fn emit_code(
                     *target as usize,
                     pc,
                     prop_probes.map(|p| p[5]),
+                    prop_probes.map(|p| p[6]),
+                    &mut scalar_read_stub,
+                    &mut typed_store_stub,
                 ) {
+                    if *target as usize >= region_end
+                        && prop_probes.is_some_and(|p| {
+                            scalar::region::emit(
+                                &mut a,
+                                chunk,
+                                &pcs,
+                                *target as usize,
+                                pc,
+                                layout,
+                                &leaders,
+                                ilayout,
+                                p[6],
+                                &mut scalar_read_stub,
+                                &mut typed_store_stub,
+                            )
+                        })
+                    {
+                        region_end = pc + 1;
+                        continue;
+                    }
                     a.jmp(loop_resume[*target as usize]);
                 }
             }
@@ -2454,7 +2562,15 @@ fn emit_code(
                 }
                 if prop_probe_offsets(layout).is_some() {
                     let stub = *element_stub.get_or_insert_with(|| a.label());
-                    elements::read(&mut a, stub, slot, method, rc_strong, slow, done);
+                    elements::read(
+                        &mut a,
+                        stub,
+                        slot,
+                        elements::Key::Stack { method },
+                        rc_strong,
+                        slow,
+                        done,
+                    );
                 }
                 a.bind(slow);
                 let helper = if method { H_EXEC } else { super::H_GET_ELEM };
@@ -2481,9 +2597,10 @@ fn emit_code(
                 }
                 a.bind(nonplain);
                 if rc_ok {
-                    let (stack, local) = *typed_store_stub.get_or_insert_with(|| (a.label(), a.label()));
+                    let (stack, local, _, _) = *typed_store_stub
+                        .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
                     let stub = if slot.is_some() { local } else { stack };
-                    typed::store(&mut a, stub, slot.is_some(), keep, rc_strong, slow);
+                    typed::element_store(&mut a, stub, slot.is_some(), keep, rc_strong, slow);
                     a.jmp(done);
                 }
                 a.bind(slow);
@@ -2699,11 +2816,26 @@ fn emit_code(
         a.bind(miss);
         a.bytes(&[0xf9, 0xc3]); // stc; ret
     }
-    if let Some((stack, local)) = typed_store_stub {
-        typed::store_stub(&mut a, layout, stack, local);
+    if !primitive_edges.is_empty() {
+        let pair = a.label();
+        a.bind(pair);
+        a.primitive_pair();
+        for (convert, apply, slow) in primitive_edges {
+            a.bind(convert);
+            a.bytes(&[0xe8]);
+            a.rel32(pair);
+            a.jcc(0x82, slow);
+            a.jmp(apply);
+        }
+    }
+    if let Some(stub) = scalar_read_stub {
+        typed::scalar_read(&mut a, stub, layout);
+    }
+    if let Some(stub) = typed_store_stub {
+        typed::store(&mut a, stub, layout, rc_strong);
     }
     if let Some(stub) = element_stub {
-        elements::emit(&mut a, stub, layout);
+        elements::emit(&mut a, stub, layout, integer_entry.unwrap().0);
     }
     call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {

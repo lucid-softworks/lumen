@@ -139,11 +139,11 @@ mod tests {
                  stop: if (read() === 2) break outer;
                  break;
              } } return read(); }
-             function reset(i) { for (var i; false;) {} return () => i; }",
+             function retain(i) { for (var i; false;) {} return () => i; }",
             false,
         )
         .unwrap_or_else(|e| panic!("{}", e.message));
-        let [Stmt::FuncDecl(run), Stmt::FuncDecl(reset)] = script.as_slice() else {
+        let [Stmt::FuncDecl(run), Stmt::FuncDecl(retain)] = script.as_slice() else {
             panic!("expected two functions");
         };
         let chunk = compile(run).expect("captured loop counter should compile");
@@ -151,7 +151,7 @@ mod tests {
             .jit_ops()
             .iter()
             .any(|op| matches!(op, Op::StoreCap(_))));
-        assert!(compile(reset).is_none(), "captured parameter reset");
+        compile(retain).expect("captured parameter shared with loop head");
     }
 
     #[test]

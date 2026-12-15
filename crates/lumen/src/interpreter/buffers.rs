@@ -1,7 +1,7 @@
 //! Keep native view lifetimes tied to the buffer registry. Ordinary byte writes
 //! can only borrow a slice. Any operation that can relocate or drop storage
 //! invalidates the x64 lookup table before changing it.
-use crate::fasthash::FastMap;
+use crate::{fasthash::FastMap, value::TaInfo};
 
 /// A length-constructed view owns its fresh fixed buffer until the
 /// buffer is exposed. Keep its object and original realm prototype
@@ -84,6 +84,7 @@ impl std::ops::Deref for Buffers {
 
 impl Buffers {
     pub(crate) fn get_mut(&mut self, key: &usize) -> Option<&mut [u8]> {
+        self.invalidate();
         self.storage.get_mut(key).map(Vec::as_mut_slice)
     }
 
@@ -98,6 +99,26 @@ impl Buffers {
         let bytes = self.storage.remove(key)?;
         self.invalidate();
         Some(bytes)
+    }
+
+    // A checked overwrite never changes the allocation. As with the generated
+    // leaf, write through Vec::as_mut_ptr without creating an exclusive slice
+    // that could invalidate pointers cached for overlapping views.
+    pub(super) fn overwrite(&mut self, info: &TaInfo, index: usize, value: f64) {
+        let Some(buf) = self.storage.get_mut(&info.buffer) else {
+            return;
+        };
+        let Some(range) = super::element_access::element_range(info, index, buf.len()) else {
+            return;
+        };
+        let mut bytes = [0; 8];
+        let len = info.kind.write_into(value, &mut bytes);
+        assert_eq!(len, range.len());
+        // SAFETY: element_range checked the live length, the source is separate
+        // scratch storage and this unshared allocation cannot change during the copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().add(range.start), len);
+        }
     }
 
     pub(crate) fn resize(&mut self, key: usize, len: usize) {
@@ -121,7 +142,7 @@ pub(crate) const SLOTS: usize = 128;
 // Keep the byte-offset computation in jit/x64/typed.rs in sync.
 #[cfg(target_arch = "x86_64")]
 fn view_index(receiver: usize) -> usize {
-    ((receiver >> 5) ^ (receiver >> 13)) & (SLOTS - 1)
+    (((receiver >> 4) ^ (receiver >> 12)) & (SLOTS / 2 - 1)) * 2
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -153,10 +174,8 @@ impl super::Interp {
         {
             return;
         }
-        if matches!(
-            info.kind,
-            TaKind::I64 | TaKind::U64 | TaKind::F16 | TaKind::U8Clamped
-        ) || self.shared_buffers.contains_key(&info.buffer)
+        if matches!(info.kind, TaKind::I64 | TaKind::U64 | TaKind::F16)
+            || self.shared_buffers.contains_key(&info.buffer)
             || self.immutable_buffers.contains(&info.buffer)
         {
             return;
@@ -167,15 +186,15 @@ impl super::Interp {
         let Some(len) = Self::ta_view_len(info, buf.len()) else {
             return;
         };
-        let Some(bytes) = buf.get_mut(info.offset..) else {
+        let Some(bytes) = buf.len().checked_sub(info.offset) else {
             return;
         };
-        if len == 0 || len > bytes.len() / info.kind.elsize() {
+        if len == 0 || len > bytes / info.kind.elsize() {
             return;
         }
         let view = View {
             receiver,
-            data: bytes.as_mut_ptr() as usize,
+            data: buf.as_mut_ptr().wrapping_add(info.offset) as usize,
             len,
             kind: info.kind as u32,
             length_epoch: 0,
@@ -184,6 +203,7 @@ impl super::Interp {
             .array_buffers
             .views
             .get_or_insert_with(|| Box::new([View::default(); SLOTS]));
+        views[index + 1] = views[index];
         views[index] = view;
     }
 }

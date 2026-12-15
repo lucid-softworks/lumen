@@ -2672,6 +2672,11 @@ impl Interp {
     /// OrdinarySet. Returns the value back on miss so the caller runs the generic path.
     #[inline]
     pub(crate) fn fast_set_elem(&mut self, o: &Gc, n: f64, mut v: Value) -> Result<(), Value> {
+        if let Value::Num(value) = v {
+            if !self.typed_arrays.is_empty() && self.fast_typed_array_set(o, n, value) {
+                return Ok(());
+            }
+        }
         if n.trunc() != n || !(0.0..u32::MAX as f64).contains(&n) {
             return Err(v);
         }
@@ -2682,21 +2687,6 @@ impl Interp {
             return Err(v);
         }
         let n = n as u32;
-        // TypedArray creation clears ic_plain. Only skip IntegerIndexedElementSet's
-        // coercion for Number -> numeric views. Immutable buffers need the strict
-        // error path, and BigInt or object operands can throw or run user code.
-        if !o.borrow().ic_plain.get() {
-            if let (Value::Num(number), Some(info)) =
-                (&v, self.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied())
-            {
-                if !info.kind.is_bigint() && !self.immutable_buffers.contains(&info.buffer) {
-                    #[cfg(target_arch = "x86_64")]
-                    self.cache_view(Rc::as_ptr(o) as usize, &info);
-                    self.ta_write(&info, n as usize, *number);
-                    return Ok(());
-                }
-            }
-        }
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
@@ -6001,7 +5991,11 @@ impl Interp {
                     && crate::jit::x64::graph::local_inputs(chunk))))
         .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
-        if plan.is_empty() {
+        #[cfg(target_arch = "x86_64")]
+        let specialize_views = chunk.has_view_feedback();
+        #[cfg(not(target_arch = "x86_64"))]
+        let specialize_views = false;
+        if plan.is_empty() && !specialize_views {
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);
@@ -8310,12 +8304,6 @@ impl Interp {
                             .insert(name.clone(), undef_var_binding());
                     }
                 }
-                HoistOp::VarForce(name) => {
-                    scope
-                        .borrow_mut()
-                        .vars
-                        .insert(name.clone(), undef_var_binding());
-                }
                 HoistOp::Fn(name, func) => {
                     let f = self.make_function(func.clone(), scope.clone());
                     if name == "*default*" {
@@ -8413,8 +8401,8 @@ pub(crate) fn collect_hoist_ops(
 }
 
 /// Hoist `var` declarations from one statement (function declarations and Annex B promotions are
-/// collected by the later phases). `for`/`for-in/of` heads bind unconditionally (VarForce),
-/// matching the runtime behavior this replaced.
+/// collected by the later phases). Loop heads declare ordinary vars. Their initializers and
+/// iteration assignments run only when control reaches the loop.
 fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
     match stmt {
         Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => collect_hoist_stmt(inner, out),
@@ -8453,7 +8441,7 @@ fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
                     for (pat, _) in decls {
                         let mut names = Vec::new();
                         pattern_idents(pat, &mut names);
-                        out.extend(names.into_iter().map(HoistOp::VarForce));
+                        out.extend(names.into_iter().map(HoistOp::Var));
                     }
                 }
             }
@@ -8467,7 +8455,7 @@ fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
         } => {
             let mut names = Vec::new();
             pattern_idents(left, &mut names);
-            out.extend(names.into_iter().map(HoistOp::VarForce));
+            out.extend(names.into_iter().map(HoistOp::Var));
             collect_hoist_stmt(body, out);
         }
         Stmt::ForInOf { body, .. } => collect_hoist_stmt(body, out),

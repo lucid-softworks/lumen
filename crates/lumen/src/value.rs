@@ -1110,10 +1110,10 @@ impl TaKind {
     }
     /// Encode a Number into a fixed-size scratch buffer without allocating.
     pub(crate) fn write_into(self, n: f64, out: &mut [u8; 8]) -> usize {
-        // An out-of-range float-to-integer cast saturates. Integer views
-        // instead need the low bits of the truncated mathematical integer.
+        // Float-to-integer casts already truncate. Outside the signed range they
+        // saturate, so use JS modulo conversion there before narrowing.
         let int = |n: f64| {
-            if n.abs() < i64::MAX as f64 {
+            if (i64::MIN as f64..-(i64::MIN as f64)).contains(&n) {
                 n as i64
             } else {
                 crate::eval::to_int32(n) as i64

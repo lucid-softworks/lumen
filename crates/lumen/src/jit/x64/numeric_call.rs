@@ -2,6 +2,8 @@
 //! the caller's operand stack. A guarded numeric result may replace one
 //! writable own number at commit. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
+#[path = "numeric_call/branches.rs"]
+pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
 #[path = "numeric_call/effects.rs"]
@@ -12,6 +14,10 @@ mod forward;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
+
+// The ordinary entry receives (argc << 1) | method. Setting the high bit
+// fails that arity check for all entries without a register-only convention.
+pub(super) const REGISTER: u32 = 1 << 31;
 
 pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
     let normal = a.label();
@@ -80,15 +86,21 @@ pub(super) fn emit(
         Source::Live(chunk) if argc != 0 => classify::table(chunk),
         _ => None,
     };
-    let early = table.is_none().then(|| early_exit(ops)).flatten();
+    let flow = match source {
+        Source::Live(chunk) if table.is_none() => branches::depths(chunk, argc),
+        _ => None,
+    };
+    let early = (flow.is_none() && table.is_none())
+        .then(|| early_exit(ops))
+        .flatten();
     let empty = matches!(ops, [Op::ReturnUndef]);
-    let arms = if early.is_none() && table.is_none() && argc > 0 {
+    let arms = if flow.is_none() && early.is_none() && table.is_none() && argc > 0 {
         forward::arms(source, argc)
     } else {
         Vec::new()
     };
     let nested = !arms.is_empty();
-    let effects = if early.is_none() && !nested && table.is_none() {
+    let effects = if flow.is_none() && early.is_none() && !nested && table.is_none() {
         effects::Plan::build(source, argc, layout)
     } else {
         None
@@ -107,6 +119,7 @@ pub(super) fn emit(
     let mut indexed = false;
     let tail = &ops[first..];
     let body = match tail {
+        _ if flow.is_some() => ops,
         _ if effects.is_some() => &ops[..0],
         [body @ .., Op::SetElemDrop, Op::ReturnUndef]
             if first + body.len() <= 26 && !nested && early.is_none() && table.is_none() =>
@@ -135,7 +148,7 @@ pub(super) fn emit(
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some());
+    let mut depth = u8::from(table.is_some() || flow.is_some());
     let mut reads_this = effects.is_some() && argc == 0;
     let mut objects = u8::from(effects.is_some() && argc == 1);
     let mut numbers = 0u8;
@@ -157,7 +170,7 @@ pub(super) fn emit(
     // reads produce numbers and clear the corresponding producer.
     let mut producers = [None; 6];
     let mut view_fields = 0u32;
-    for (pc, &op) in body.iter().enumerate() {
+    for (pc, &op) in (if flow.is_some() { &[] } else { body }).iter().enumerate() {
         if matches!(op, Op::GetElem) && depth >= 2 {
             view_fields |= 1u32 << producers[depth as usize - 2]?;
         }
@@ -219,6 +232,26 @@ pub(super) fn emit(
     if argc == 0 {
         forward::predicate(a, source, layout, offsets, early, miss);
     }
+    // SysV reserves xmm6 for the numeric argument and xmm7 for a caller
+    // temporary. The checked body uses xmm0..5 only. Both conventions share
+    // the same comparisons, coercion exits and arithmetic.
+    let registers = (!cfg!(windows)
+        && argc == 1
+        && !reads_this
+        && objects == 0
+        && table.is_none()
+        && !empty
+        && !nested
+        && !indexed
+        && setter.is_none()
+        && early.is_none()
+        && first == 0)
+        .then(|| a.label());
+    if let Some(entry) = registers {
+        a.bytes(&[0x81, 0xf9]);
+        a.bytes(&REGISTER.to_le_bytes());
+        a.jcc(0x84, entry);
+    }
     let callee = -16 * (argc as i32 + 1);
     let receiver = callee - 16;
     a.bytes(&[0x89, 0xc8, 0xd1, 0xe8, 0x83, 0xf8, argc as u8]); // eax=ecx>>1
@@ -241,6 +274,10 @@ pub(super) fn emit(
     for i in 0..argc {
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
+    }
+    if let Some(entry) = registers {
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x75, 0xf8]); // xmm6 = first argument
+        a.bind(entry);
     }
     let table_label = table.as_ref().map(|_| {
         let label = a.label();
@@ -267,8 +304,30 @@ pub(super) fn emit(
         a.jcc(0x85, miss);
     }
     depth = 0;
+    let labels: Vec<_> = flow.iter().flatten().map(|_| a.label()).collect();
+    let finish = a.label();
     for (pc, &op) in body.iter().enumerate() {
+        if let Some(depths) = &flow {
+            a.bind(labels[pc]);
+            let Some(d) = depths[pc] else { continue };
+            depth = d;
+        }
         match op {
+            Op::Jump(target) => a.jmp(labels[target as usize]),
+            Op::Return => a.jmp(finish),
+            Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::EqEq
+            | Op::NotEq
+            | Op::StrictEq
+            | Op::StrictNotEq => {
+                let Op::JumpIfFalse(target) = body[pc + 1] else {
+                    unreachable!()
+                };
+                branches::branch(a, op, depth, labels[target as usize]);
+            }
             Op::LoadName(..) => {
                 // The identity-checked callee keeps this exact environment alive.
                 // Test its generation before dereferencing the cached binding.
@@ -286,6 +345,10 @@ pub(super) fn emit(
                 a.bytes(&[4]);
                 a.jcc(0x85, miss);
                 a.mem(&[0xf2, 0x0f, 0x10], 0x82, (layout.binding_value + 8) as i32);
+                depth += 1;
+            }
+            Op::LoadLocal(_) if registers.is_some() => {
+                a.bytes(&[0x0f, 0x28, 0xc6 | depth << 3]);
                 depth += 1;
             }
             Op::LoadLocal(s) => {
@@ -362,6 +425,14 @@ pub(super) fn emit(
     }
     if nested {
         forward::emit(a, &arms, layout, offsets, miss);
+    }
+    a.bind(finish);
+    if registers.is_some() {
+        let ordinary = a.label();
+        a.bytes(&[0x85, 0xc9]);
+        a.jcc(0x89, ordinary); // jns
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]); // xmm0 is live, caller commits the tick
+        a.bind(ordinary);
     }
     poll(a, depth_off, tick, miss);
     if nested {
