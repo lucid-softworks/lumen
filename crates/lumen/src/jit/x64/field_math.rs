@@ -222,6 +222,98 @@ pub(super) fn compound(
     }
 }
 
+// The initial snapshot probe left the live entry base in rax and its
+// receiver in r10. Reuse that shape proof only for the same receiver
+// and a straight-line expression with no calls or local writes.
+struct Group {
+    max: u32,
+    store: Option<u32>,
+}
+
+impl Group {
+    fn plan(source: &Source<'_>, layout: &JitLayout, pc: usize, end: usize) -> Option<Self> {
+        let ops = source.jit_ops();
+        let first = source.site(pc).preferred.filter(|st| st.depth == 0)?;
+        let slot = |i: usize| -> Option<u32> {
+            match (ops[pc], ops[i]) {
+                (Op::GetPropThis(..), Op::GetPropThis(..) | Op::SetPropThisDrop(..)) => {}
+                (
+                    Op::GetPropLocal(a, ..),
+                    Op::GetPropLocal(b, ..) | Op::SetPropLocalDrop(b, ..),
+                ) if a == b => {}
+                _ => return None,
+            }
+            let s = source.site(i).preferred?;
+            if s.depth != 0 || first.recv_shape != s.recv_shape {
+                return None;
+            }
+            i32::try_from(
+                (s.slot as usize)
+                    .checked_mul(layout.entry_size)?
+                    .checked_add(layout.entry_accessor.max(layout.entry_value))?,
+            )
+            .ok()?;
+            Some(s.slot)
+        };
+        let mut max = None;
+        for i in pc + 1..end {
+            match ops[i] {
+                Op::GetPropThis(..) | Op::GetPropLocal(..) => {
+                    max = Some(max.unwrap_or(0u32).max(slot(i)?))
+                }
+                // The binding probe and object-identity comparison clobber rax.
+                Op::LoadName(..) | Op::StrictEq | Op::StrictNotEq => return None,
+                _ => {}
+            }
+        }
+        let store = if matches!(
+            ops.get(end),
+            Some(Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..))
+        ) && end + 1 < ops.len()
+            && condition(ops[end - 1]).is_none()
+        {
+            slot(end)
+        } else {
+            None
+        };
+        if let Some(s) = store {
+            max = Some(max.unwrap_or(0).max(s));
+        }
+        Some(Self { max: max?, store })
+    }
+
+    fn guard(&self, a: &mut Asm, layout: &JitLayout, miss: usize) {
+        a.mem(
+            &[0x49, 0x81],
+            0xba,
+            (layout.obj_from_rc + layout.obj_props + layout.props_entries) as i32,
+        );
+        a.bytes(&self.max.to_le_bytes());
+        a.jcc(0x86, miss);
+        a.bytes(&[0x49, 0x89, 0xc1]); // r9 = guarded entries
+    }
+
+    fn read(a: &mut Asm, layout: &JitLayout, slot: u32, dst: u8, write: bool, miss: usize) {
+        let offset = slot as usize * layout.entry_size;
+        let flags = (offset + layout.entry_accessor) as i32;
+        a.mem(&[0x41, 0xf6], 0x81, flags);
+        a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+        a.jcc(0x85, miss);
+        if write {
+            a.mem(&[0x41, 0xf6], 0x81, (offset + layout.entry_writable) as i32);
+            a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+            a.jcc(0x84, miss);
+        }
+        a.mem(
+            &[0xf2, 0x41, 0x0f, 0x10],
+            0x81 | dst << 3,
+            (offset + layout.entry_value) as i32,
+        );
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | dst << 3 | dst]);
+        a.jcc(0x8a, miss);
+    }
+}
+
 fn expression(
     a: &mut Asm,
     source: &Source<'_>,
@@ -234,6 +326,12 @@ fn expression(
     append: bool,
 ) -> bool {
     let ops = source.jit_ops();
+    let group = (!append)
+        .then(|| Group::plan(source, layout, pc, end))
+        .flatten();
+    if let Some(g) = &group {
+        g.guard(a, layout, miss);
+    }
     packed(a, 1, miss);
     let mut depth = 1;
     for i in pc + 1..end {
@@ -271,7 +369,9 @@ fn expression(
                     PropRecv::This
                 };
                 let site = source.site(i);
-                if let Some(st) = site.preferred {
+                if group.is_some() {
+                    Group::read(a, layout, site.preferred.unwrap().slot, dst, false, miss);
+                } else if let Some(st) = site.preferred {
                     if !super::emit_prop_word(a, layout, st, Some(recv), miss) {
                         a.jmp(miss);
                         return true;
@@ -353,6 +453,20 @@ fn expression(
                 return true;
             }
         }
+    }
+    if let Some(slot) = group.and_then(|g| g.store) {
+        // A numeric data property can be overwritten without releasing
+        // an owner. Leave NaN canonicalization to the ordinary path.
+        Group::read(a, layout, slot, 2, true, miss);
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
+        a.jcc(0x8a, miss);
+        a.mem(
+            &[0xf2, 0x41, 0x0f, 0x11],
+            0x89,
+            (slot as usize * layout.entry_size + layout.entry_value) as i32,
+        );
+        a.jmp(pcs[end + 1]);
+        return true;
     }
     if append {
         // AppendProp includes addition. With an explicit store the
