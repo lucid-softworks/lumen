@@ -252,6 +252,7 @@ pub(super) fn emit(
     let mut known = region.map(|r| r.views.clone()).unwrap_or_default();
     let mut numeric = region.map(|r| r.numbers.clone()).unwrap_or_default();
     let mut previous = None;
+    let mut word = None;
     let mut widths = [0u8; 64];
     let mut stack = [0u8; 4];
     let fallback = a.label();
@@ -259,7 +260,7 @@ pub(super) fn emit(
     // unshared bytes. A separate entry at every original pc prevents other
     // branches from consuming these proofs. No proof survives a helper.
     while start < pc + 192 && (start == pc || !leaders.get(start).copied().unwrap_or(true)) {
-        let Some(last) = end(
+        let Some(mut last) = end(
             source,
             start,
             !cfg!(windows)
@@ -417,11 +418,32 @@ pub(super) fn emit(
                     }
                     // StoreLocal leaves its unboxed result in xmm0. Only
                     // forward on immediate fallthrough with no other entry.
-                    if pos != start || previous != Some(slot) {
+                    // Deferred names have emitted no instructions yet. The
+                    // GC poll for a call can clobber eax, so never forward
+                    // an integer key across a call boundary.
+                    let forwarded =
+                        previous == Some(slot) && pos == start + names.len() && depth == 0;
+                    if !forwarded {
                         if let Some(reg) = region.and_then(|r| r.register(slot)) {
                             a.bytes(&[0x41, 0x0f, 0x28, 0xc0 | depth << 3 | reg]);
                         } else {
                             a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x87 | depth << 3, off + 8);
+                        }
+                    }
+                    if forwarded
+                        && count == 0
+                        && matches!(ops[pos + 1], Op::GetElem)
+                        && names.last().is_some_and(|(n, site)| {
+                            site.view.is_some_and(|k| known.ready(*n, k, false))
+                        })
+                    {
+                        if let Some(unsigned) = word {
+                            if unsigned {
+                                a.bytes(&[0x89, 0xc0]);
+                            } else {
+                                a.bytes(&[0x48, 0x98]);
+                            }
+                            accumulator = true;
                         }
                     }
                     depth += 1;
@@ -529,6 +551,42 @@ pub(super) fn emit(
                 }
             }
             pos += 1;
+        }
+        word = None;
+        if let Op::StoreLocal(slot) = ops[last] {
+            if bitwise(ops[last - 1]) {
+                // All bitwise emitters leave the low 32 bits in eax. Fold
+                // successive infallible updates of that same local before
+                // materializing it. A guard on the old owner still resumes
+                // at the original expression, with no intermediate writes.
+                let first = last;
+                while let Some([Op::LoadLocal(input), Op::Const(k), op, Op::StoreLocal(dst)]) =
+                    ops.get(last + 1..last + 5)
+                {
+                    if *input != slot
+                        || *dst != slot
+                        || !bitwise(*op)
+                        || last + 5 >= pcs.len()
+                        || leaders[last + 1..last + 5].iter().any(|&b| b)
+                    {
+                        break;
+                    }
+                    let Some(bits) = source.jit_const_num(*k) else {
+                        break;
+                    };
+                    immediate(a, *op, bits);
+                    last += 4;
+                }
+                let unsigned = matches!(ops[last - 1], Op::UShr);
+                if first != last {
+                    a.bytes(&[0xf2]);
+                    if unsigned {
+                        a.bytes(&[0x48]);
+                    }
+                    a.bytes(&[0x0f, 0x2a, 0xc0]);
+                }
+                word = Some(unsigned);
+            }
         }
         match ops[last] {
             Op::JumpIfFalse(target) => {
@@ -751,5 +809,42 @@ mod tests {
         let expected = run(Tier::Interp);
         assert!(expected.ends_with("boolean|19"));
         assert_eq!(run(Tier::Jit), expected);
+    }
+
+    #[test]
+    fn word_forwarding_reconstructs_indices_on_failed_access() {
+        let source = r#"
+            var a=new Int32Array([0,1,2,3,4,5,6,7]);
+            function probe(i,seed){
+                var v=a[0];
+                seed=(i+v)|0;
+                seed=seed<<2;
+                seed=seed>>1;
+                seed=seed>>>0;
+                var x=a[seed];
+                seed=seed^2;
+                seed=seed>>1;
+                var y=a[seed];
+                return [x,y,seed].join(',');
+            }
+            for(var i=0;i<500;++i)probe(i&3,0);
+            var log=[];
+            for(var n of [-1,0,3,4,5,NaN,2147483647,2**65,'2']){
+                log.push(probe(n,{}),probe(n,1));
+            }
+            a=new Proxy(a,{get(t,k){log.push(k);return t[k];}});
+            log.push(probe(-1,3));
+            log.join('|')
+        "#;
+        let run = |tier| {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(8);
+            match e.eval(source, false).unwrap() {
+                Completion::Value(v) => v,
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        };
+        assert_eq!(run(Tier::Jit), run(Tier::Interp));
     }
 }
