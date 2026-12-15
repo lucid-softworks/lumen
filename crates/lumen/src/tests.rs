@@ -17986,3 +17986,81 @@ fn jit_borrowed_char_at_checks_actual_method_and_index_effects() {
         "ok"
     );
 }
+
+#[test]
+fn jit_script_numeric_loops_preserve_order_and_completion() {
+    assert_eq!(
+        run_jit("var x=4294967297.25,i;for(i=0;i<4;i++){ x = (x << 1) | i; x += 0.5; }"),
+        "23.5"
+    );
+    assert_eq!(run_jit("var i=0; for(;i<=5;i++) i += 1;"), "5");
+    assert_eq!(run_jit("var i=3; for(;i<2;i++) i += 1;"), "undefined");
+    assert_eq!(
+        run_jit(
+            r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        if(!Object.is(c,-0) || i!==0) throw "sign";
+        [a,b,c,d,i].join();
+    "#
+        ),
+        run(r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        [a,b,c,d,i].join();
+    "#)
+    );
+}
+
+#[test]
+fn jit_script_numeric_loop_guards_run_after_initializer() {
+    assert_eq!(
+        run_jit(
+            r#"
+        var count=0,i,obs=1;
+        globalThis.x=42;
+        function change() {
+            Object.defineProperty(globalThis,"x",{get(){count++;return obs},set(v){count++;obs=v}});
+            return 0;
+        }
+        for(i=change();i<4;i++) x += i;
+        if(count!==8 || obs!==7) throw "accessor";
+        globalThis.y=100;
+        let y=2;
+        for(i=0;i<3;i++) y *= 2;
+        if(y!==16 || globalThis.y!==100) throw "shadow";
+        Object.defineProperty(globalThis,"z",{value:2,writable:false});
+        for(i=0;i<2;i++) z += i;
+        if(z!==2) throw "readonly";
+        var obj={valueOf(){throw 21}}, caught=false;
+        try {for(i=0;i<3;i++) obj &= i;} catch(e){caught=e===21}
+        if(!caught || i!==0) throw "conversion";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_positional_constructor_defaults_and_invalidation() {
+    assert_eq!(
+        run_jit(
+            r#"
+        function Row(a,b){ this.a=a?a:42; this.b=b?b:"missing"; }
+        var o={valueOf(){ throw "conversion"; }};
+        for(var i=0;i<500;i++) {
+            var r=new Row(o,o), s=new Row(-0,NaN);
+            if(r.a!==o || r.b!==o || s.a!==42 || s.b!=="missing") throw "default";
+        }
+        if(new Row(false).b!=="missing" || new Row("",null,o).a!==42) throw "arity";
+        var seen;
+        Object.defineProperty(Row.prototype,"a",{set(v){seen=v}});
+        var changed=new Row(0,o);
+        if(seen!==42 || changed.hasOwnProperty("a") || changed.b!==o) throw "prototype";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}

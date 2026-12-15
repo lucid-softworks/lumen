@@ -2,6 +2,7 @@
 //! of `interpreter.rs` to keep each file readable; this is the same `impl Interp`.
 
 mod enumeration;
+mod numeric_for;
 
 use crate::ast::*;
 use crate::interpreter::*;
@@ -938,6 +939,11 @@ impl Interp {
                         self.bind_pattern(pat, v, loop_env, mode)?;
                     }
                 }
+            }
+        }
+        if let (Some(test), Some(update)) = (test.as_deref(), update.as_deref()) {
+            if let Some(outcome) = numeric_for::run(self, loop_env, test, update, body) {
+                return outcome;
             }
         }
         // CreatePerIterationEnvironment: a `let` head re-binds its names each round, copying the
@@ -7326,6 +7332,9 @@ pub(crate) fn js_mod(a: f64, b: f64) -> f64 {
 }
 
 pub(crate) fn to_int32(n: f64) -> i32 {
+    if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
+        return n as i32;
+    }
     if !n.is_finite() || n == 0.0 {
         return 0;
     }

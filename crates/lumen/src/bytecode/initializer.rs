@@ -83,7 +83,16 @@ impl InitializerPlan {
             // relinquishes the entire range, so no placeholders or drop pass
             // are needed. Missing and surplus arguments take the general path.
             let mut append = |field: &Field, arg: &mut Value| {
-                let value = unsafe { std::ptr::read(arg) };
+                let mut value = unsafe { std::ptr::read(arg) };
+                if let Source::Parameter {
+                    fallback: Some(default),
+                    ..
+                } = &field.source
+                {
+                    if !interp.to_boolean(&value) {
+                        value = default.clone();
+                    }
+                }
                 object
                     .props
                     .append_proven_plain(field.name.clone(), Property::plain(value));
@@ -295,7 +304,7 @@ impl Chunk {
             }
         }
         let positional = fields.iter().enumerate().all(|(index, field)| {
-            matches!(field.source, Source::Parameter { slot, fallback: None, last_use: true } if slot as usize == index)
+            matches!(field.source, Source::Parameter { slot, last_use: true, .. } if slot as usize == index)
         });
         Some(InitializerPlan {
             positional,
