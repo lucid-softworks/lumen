@@ -2,6 +2,8 @@
 //! the caller's operand stack. Only expressions with no calls, coercions
 //! or observable frame inspection can finish here. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
+#[path = "numeric_call/branches.rs"]
+pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
 #[path = "numeric_call/flow.rs"]
@@ -23,6 +25,9 @@ pub(super) fn false_cc(op: Op) -> u8 {
         _ => unreachable!(),
     }
 }
+// The ordinary entry receives (argc << 1) | method. Setting the high bit
+// fails that arity check for all entries without a register-only convention.
+pub(super) const REGISTER: u32 = 1 << 31;
 
 pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
     let normal = a.label();
@@ -62,28 +67,30 @@ pub(super) fn emit(
         return None;
     }
     let table = (argc != 0).then(|| classify::table(chunk)).flatten();
-    let flow = if table.is_none() {
+    let flow = branches::depths(chunk, argc);
+    let extended = if table.is_none() && flow.is_none() {
         flow::analyze(chunk, argc)
     } else {
         None
     };
     let body = match ops {
-        _ if table.is_some() || flow.is_some() => &ops[..0],
+        _ if table.is_some() || extended.is_some() => &ops[..0],
+        _ if flow.is_some() => ops,
         [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
         _ => return None,
     };
     let offsets = prop_probe_offsets(layout)?;
-    if flow.is_some() && layout.entry_accessor != layout.entry_writable {
+    if extended.is_some() && layout.entry_accessor != layout.entry_writable {
         return None;
     }
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some() || flow.is_some());
-    let mut reads_this = flow.as_ref().is_some_and(|p| p.reads_this);
-    let mut objects = flow.as_ref().map_or(0, |p| p.objects);
+    let mut depth = u8::from(table.is_some() || flow.is_some() || extended.is_some());
+    let mut reads_this = extended.as_ref().is_some_and(|p| p.reads_this);
+    let mut objects = extended.as_ref().map_or(0, |p| p.objects);
     let mut numbers = 0u8;
-    for &op in body {
+    for &op in if flow.is_some() { &[] } else { body } {
         match op {
             Op::LoadName(..) if argc == 0 && body.len() == 1 => depth += 1,
             Op::LoadLocal(s) if (s as usize) < argc => {
@@ -124,6 +131,21 @@ pub(super) fn emit(
     }
     let start = a.code.len();
     let miss = a.label();
+    // SysV reserves xmm6 for the numeric argument and xmm7 for a caller
+    // temporary. The checked body uses xmm0..5 only. Both conventions share
+    // the same comparisons, coercion exits and arithmetic.
+    let registers = (!cfg!(windows)
+        && argc == 1
+        && !reads_this
+        && objects == 0
+        && table.is_none()
+        && extended.is_none())
+    .then(|| a.label());
+    if let Some(entry) = registers {
+        a.bytes(&[0x81, 0xf9]);
+        a.bytes(&REGISTER.to_le_bytes());
+        a.jcc(0x84, entry);
+    }
     let callee = -16 * (argc as i32 + 1);
     let receiver = callee - 16;
     a.bytes(&[0x89, 0xc8, 0xd1, 0xe8, 0x83, 0xf8, argc as u8]); // eax=ecx>>1
@@ -142,14 +164,40 @@ pub(super) fn emit(
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
     }
+    if let Some(entry) = registers {
+        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x75, 0xf8]); // xmm6 = first argument
+        a.bind(entry);
+    }
     let table_label = table.as_ref().map(|_| {
         let label = a.label();
         classify::lookup(a, argument(0), label, miss);
         label
     });
     depth = 0;
-    for &op in body {
+    let labels: Vec<_> = flow.iter().flatten().map(|_| a.label()).collect();
+    let finish = a.label();
+    for (pc, &op) in body.iter().enumerate() {
+        if let Some(depths) = &flow {
+            a.bind(labels[pc]);
+            let Some(d) = depths[pc] else { continue };
+            depth = d;
+        }
         match op {
+            Op::Jump(target) => a.jmp(labels[target as usize]),
+            Op::Return => a.jmp(finish),
+            Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::EqEq
+            | Op::NotEq
+            | Op::StrictEq
+            | Op::StrictNotEq => {
+                let Op::JumpIfFalse(target) = body[pc + 1] else {
+                    unreachable!()
+                };
+                branches::branch(a, op, depth, labels[target as usize]);
+            }
             Op::LoadName(..) => {
                 // The identity-checked callee keeps this exact environment alive.
                 // Test its generation before dereferencing the cached binding.
@@ -167,6 +215,10 @@ pub(super) fn emit(
                 a.bytes(&[4]);
                 a.jcc(0x85, miss);
                 a.mem(&[0xf2, 0x0f, 0x10], 0x82, (layout.binding_value + 8) as i32);
+                depth += 1;
+            }
+            Op::LoadLocal(_) if registers.is_some() => {
+                a.bytes(&[0x0f, 0x28, 0xc6 | depth << 3]);
                 depth += 1;
             }
             Op::LoadLocal(s) => {
@@ -211,8 +263,16 @@ pub(super) fn emit(
             }
         }
     }
-    if let Some(plan) = &flow {
+    if let Some(plan) = &extended {
         plan.emit(a, argc, layout, offsets, miss);
+    }
+    a.bind(finish);
+    if registers.is_some() {
+        let ordinary = a.label();
+        a.bytes(&[0x85, 0xc9]);
+        a.jcc(0x89, ordinary); // jns
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]); // xmm0 is live, caller commits the tick
+        a.bind(ordinary);
     }
     poll(a, depth_off, tick, miss);
     a.bytes(&[0x49, 0x8b, 0x95]);
@@ -273,10 +333,10 @@ pub(super) fn emit(
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
     a.add_sp(-16 * (argc as i8));
-    if let Some(plan) = &flow {
+    if let Some(plan) = &extended {
         plan.commit(a, offsets[9]);
     }
-    if flow.as_ref().is_some_and(|p| p.undefined) {
+    if extended.as_ref().is_some_and(|p| p.undefined) {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]);
     } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.

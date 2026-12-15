@@ -470,7 +470,7 @@ impl Chunk {
             }
         }
         *self.name_paths[cache as usize].borrow_mut() = Some(CachedPath::Outer(path));
-        self.record_name_number(cache as usize, &value);
+        self.record_name(interp, cache as usize, &value);
         Some(value)
     }
 }

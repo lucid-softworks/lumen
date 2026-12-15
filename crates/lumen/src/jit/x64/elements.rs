@@ -9,6 +9,7 @@ pub(super) fn read(
     a: &mut Asm,
     stub: usize,
     slot: Option<u16>,
+    method: bool,
     strong: i32,
     slow: usize,
     done: usize,
@@ -25,20 +26,26 @@ pub(super) fn read(
     } else {
         a.cmp_byte_r13(-32, 8);
         a.jcc(0x85, slow);
-        a.bytes(&[0x4d, 0x8b, 0x55, 0xe8, 0x49, 0x83, 0xba]);
+        a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]);
+    }
+    // A computed method call keeps the receiver below the cloned callee.
+    // Only an ordinary stack read consumes an owner on a successful probe.
+    let consume = slot.is_none() && !method;
+    if consume {
+        a.bytes(&[0x49, 0x83, 0xba]);
         a.bytes(&strong.to_le_bytes());
         a.bytes(&[1]);
         a.jcc(0x86, slow);
     }
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    let width = if slot.is_some() { 16 } else { 32 };
+    let width = if consume { 32 } else { 16 };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
     let miss = a.label();
     a.bytes(&[0x85, 0xc0]);
     a.jcc(0x84, miss);
-    if slot.is_none() {
+    if consume {
         a.bytes(&[0x49, 0xff, 0x8a]);
         a.bytes(&strong.to_le_bytes());
     }
@@ -69,7 +76,8 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, borrow: bool) {
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, miss);
+    let typed = a.label();
+    a.jcc(0x84, typed);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&exotic.to_le_bytes());
     let ordinary = a.label();
@@ -136,6 +144,51 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, borrow: bool) {
         super::clone_packed(a, strong, miss);
     }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    a.bind(typed);
+    super::typed::read(a, layout, miss);
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn indexed_method_retains_receiver_before_evaluating_arguments() {
+        let source = r#"
+            function f(v){return this.x+v;}
+            function g(v){return this.x-v;}
+            function apply(a,k,b){return a[k](b());}
+            function one(){return 1;}
+            function check(ok){if(!ok)throw Error("method");}
+            var a=[f,g];a.x=41;
+            for(var i=0;i<800;++i)check(apply(a,i&1,one)===(i&1?40:42));
+            check(apply(a,-0,function(){a[0]=g;return 2;})===43);
+            check(apply(a,0,one)===40);
+            var trace="";
+            Object.setPrototypeOf(a,{get 1(){trace+="g";return f;}});
+            delete a[1];
+            function arg(){trace+="a";return 5;}
+            check(apply(a,1,arg)===46 && trace==="ga");
+            Object.defineProperty(a,"0",{get(){trace+="t";throw 19;}});
+            try{apply(a,0,arg);}catch(e){check(e===19);}
+            check(trace==="gat");
+            var p=new Proxy(a,{get(t,k){trace+=k;return k==="x"?17:g;}});
+            check(apply(p,{toString(){trace+="k";return "2";}},arg)===12);
+            check(trace==="gatk2ax");
+            function temporary(){return [function(){return this.length;}][0]();}
+            for(var j=0;j<200;++j)check(temporary()===1);
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
+    }
 }
