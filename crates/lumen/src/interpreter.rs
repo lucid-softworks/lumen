@@ -5427,6 +5427,26 @@ impl Interp {
         scope: &Env,
         fn_obj: &Gc,
     ) -> Gc {
+        self.make_arguments_with_iterator(func, args, scope, fn_obj, self.arguments_iterator())
+    }
+
+    pub(crate) fn arguments_iterator(&self) -> Option<Value> {
+        self.iterator_sym.as_ref()?;
+        self.array_proto
+            .borrow()
+            .props
+            .get("values")
+            .map(|p| p.value())
+    }
+
+    fn make_arguments_with_iterator(
+        &mut self,
+        func: &Rc<Function>,
+        args: &[Value],
+        scope: &Env,
+        fn_obj: &Gc,
+        iterator: Option<Value>,
+    ) -> Gc {
         let ao = Object::new(Some(self.object_proto.clone()));
         ao.borrow_mut().exotic = crate::value::Exotic::Arguments;
         for (idx, v) in args.iter().enumerate() {
@@ -5439,18 +5459,10 @@ impl Interp {
             "length",
             Property::data(Value::Num(args.len() as f64), true, false, true),
         );
-        if let Some(sym) = self.iterator_sym.clone() {
-            let values = self
-                .array_proto
-                .borrow()
+        if let (Some(sym), Some(v)) = (&self.iterator_sym, iterator) {
+            ao.borrow_mut()
                 .props
-                .get("values")
-                .map(|p| p.value());
-            if let Some(v) = values {
-                ao.borrow_mut()
-                    .props
-                    .insert(Self::sym_key(&sym), Property::builtin(v));
-            }
+                .insert(Self::sym_key(sym), Property::builtin(v));
         }
         let simple_params = func
             .params
@@ -5508,6 +5520,15 @@ impl Interp {
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
     pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
+        self.materialize_arguments(args, scope, self.arguments_iterator())
+    }
+
+    pub(crate) fn materialize_arguments(
+        &mut self,
+        args: &[Value],
+        scope: &Env,
+        iterator: Option<Value>,
+    ) -> Gc {
         let fn_obj = self
             .fn_frames
             .last()
@@ -5517,7 +5538,7 @@ impl Interp {
             Callable::User(user) => user.func.clone(),
             _ => unreachable!("compiled arguments object belongs to a user function"),
         };
-        self.make_arguments_object(&func, args, scope, &fn_obj)
+        self.make_arguments_with_iterator(&func, args, scope, &fn_obj, iterator)
     }
 
     /// OrdinaryCallBindThis for a compiled body, computed only when the body reads `this`. A

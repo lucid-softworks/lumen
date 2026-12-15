@@ -13997,6 +13997,60 @@ fn parse_float_infinity_and_prefix() {
 }
 
 #[test]
+fn parse_int_numeric_prefix_and_coercion_order() {
+    assert_eq!(
+        run("parseInt('425642754649743400px') === 425642754649743400"),
+        "true"
+    );
+    assert_eq!(
+        run("parseInt('-45276415650732820000.3') === -45276415650732820000"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+        function read(x, r) { return parseInt(x, r); }
+        for (let i = 0; i < 500; ++i) read(i + 0.5, 10);
+        let ok = true;
+        for (let x of [-0, 0, -0.1, -1e-6, 9.999999999999997e-7, 1e-7,
+                       1e21, -1.3e25, 9007199254740991, 9007199254740992,
+                       Infinity, -Infinity, NaN, 42.99, -42.99]) {
+            for (let r of [undefined, 0, -0, 10, 2, 16, 4294967306]) {
+                ok = ok && Object.is(read(x, r), parseInt(String(x), r));
+            }
+        }
+        let log = "";
+        const radix = {valueOf() { log += "r"; return 2; }};
+        const input = {toString() { log += "s"; return "101"; }};
+        let a = read(input, radix), b = read(11.5, radix);
+        try { read(10, {valueOf() { throw 7; }}); } catch (e) { log += e; }
+        [ok, a, b, log, Object.is(parseInt(-0), 0), Object.is(parseInt(-0.2), -0)].join()
+        "#),
+        "true,5,3,srr7,true,true"
+    );
+}
+
+#[test]
+fn unary_math_rechecks_inputs_and_callee_after_numeric_warmup() {
+    assert_eq!(
+        run(r#"
+        function read(x) { return Math.cos(x); }
+        for (let i = 0; i < 1000; ++i) read(i);
+        let log = [];
+        const input = {valueOf() {
+            log.push("coerce");
+            Math.cos = function(y) { return y === input ? 42 : 0; };
+            return 0;
+        }};
+        log.push(read(input), read(input));
+        try { Math.sin({valueOf() { throw 7; }}); } catch (e) { log.push(e); }
+        log.push(Object.is(Math.sin(-0), -0), Number.isNaN(Math.sin()));
+        log.join()
+        "#),
+        "coerce,1,42,7,true,true"
+    );
+}
+
+#[test]
 fn parse_int_radix_to_uint32() {
     // The radix goes through ToUint32: Infinity wraps to 0 (-> default 10), 2^32+2 wraps to 2.
     assert_eq!(run("String(parseInt('11', Infinity))"), "11");

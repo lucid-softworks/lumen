@@ -1,6 +1,6 @@
 //! A second, internal entry for small numeric functions. Arguments stay in
-//! the caller's operand stack. A guarded numeric result may replace one
-//! writable own number at commit. A failed guard leaves r8
+//! the caller's operand stack. Numeric writes to own data properties take
+//! effect only at commit. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
 #[path = "numeric_call/branches.rs"]
 pub(super) mod branches;
@@ -8,6 +8,8 @@ pub(super) mod branches;
 mod classify;
 #[path = "numeric_call/effects.rs"]
 mod effects;
+#[path = "numeric_call/flow.rs"]
+mod flow;
 pub(super) use effects::block;
 #[path = "numeric_call/forward.rs"]
 mod forward;
@@ -15,6 +17,19 @@ use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
 
+// Condition for the false edge of an ordered UCOMISD comparison.
+// Both users must route unordered operands to their own side exit.
+pub(super) fn false_cc(op: Op) -> u8 {
+    match op {
+        Op::Lt => 0x83,
+        Op::Le => 0x87,
+        Op::Gt => 0x86,
+        Op::Ge => 0x82,
+        Op::EqEq | Op::StrictEq => 0x85,
+        Op::NotEq | Op::StrictNotEq => 0x84,
+        _ => unreachable!(),
+    }
+}
 // The ordinary entry receives (argc << 1) | method. Setting the high bit
 // fails that arity check for all entries without a register-only convention.
 pub(super) const REGISTER: u32 = 1 << 31;
@@ -105,6 +120,18 @@ pub(super) fn emit(
     } else {
         None
     };
+    let extended = match source {
+        Source::Live(chunk)
+            if flow.is_none()
+                && early.is_none()
+                && !nested
+                && table.is_none()
+                && effects.is_none() =>
+        {
+            flow::analyze(chunk, argc)
+        }
+        _ => None,
+    };
     let mut setter = None;
     // On a true own boolean the RHS of || is unreachable. A false
     // value, getter, or any other type resumes at the original call.
@@ -120,7 +147,7 @@ pub(super) fn emit(
     let tail = &ops[first..];
     let body = match tail {
         _ if flow.is_some() => ops,
-        _ if effects.is_some() => &ops[..0],
+        _ if effects.is_some() || extended.is_some() => &ops[..0],
         [body @ .., Op::SetElemDrop, Op::ReturnUndef]
             if first + body.len() <= 26 && !nested && early.is_none() && table.is_none() =>
         {
@@ -145,12 +172,18 @@ pub(super) fn emit(
         _ => return None,
     };
     let offsets = prop_probe_offsets(layout)?;
+    if extended.is_some() && layout.entry_accessor != layout.entry_writable {
+        return None;
+    }
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some() || flow.is_some());
-    let mut reads_this = effects.is_some() && argc == 0;
-    let mut objects = u8::from(effects.is_some() && argc == 1);
+    let mut depth = u8::from(table.is_some() || flow.is_some() || extended.is_some());
+    let mut reads_this =
+        (effects.is_some() && argc == 0) || extended.as_ref().is_some_and(|p| p.reads_this);
+    let mut objects = extended
+        .as_ref()
+        .map_or(u8::from(effects.is_some() && argc == 1), |p| p.objects);
     let mut numbers = 0u8;
     if first != 0 {
         match ops[0] {
@@ -240,6 +273,7 @@ pub(super) fn emit(
         && !reads_this
         && objects == 0
         && table.is_none()
+        && extended.is_none()
         && !empty
         && !nested
         && !indexed
@@ -395,6 +429,9 @@ pub(super) fn emit(
             }
         }
     }
+    if let Some(plan) = &extended {
+        plan.emit(a, argc, layout, offsets, miss);
+    }
     if let Some((_, cc)) = early {
         a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
         a.jcc(0x8a, miss); // unordered comparisons must use JS semantics
@@ -520,6 +557,9 @@ pub(super) fn emit(
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
     a.add_sp(-16 * (argc as i8));
+    if let Some(plan) = &extended {
+        plan.commit(a, offsets[9]);
+    }
     if setter.is_some() {
         // All guards passed. The owner checks leave the receiver alive
         // and no code can run or move its entries before this write.
@@ -529,7 +569,14 @@ pub(super) fn emit(
     if let Some(plan) = &effects {
         plan.commit(a, layout);
     }
-    if effects.is_some() || indexed || empty || nested || early.is_some() || setter.is_some() {
+    if extended.as_ref().is_some_and(|p| p.undefined)
+        || effects.is_some()
+        || indexed
+        || empty
+        || nested
+        || early.is_some()
+        || setter.is_some()
+    {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
     } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.

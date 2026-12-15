@@ -27,6 +27,8 @@ mod globals;
 mod host;
 mod json;
 mod math;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) use math::scalar;
 mod primitives;
 mod promise;
 mod proxy;

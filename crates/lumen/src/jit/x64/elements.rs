@@ -1,7 +1,8 @@
 //! Shared dense read for local and stack receivers. The leaf accepts an
 //! object in r10 and either a double in xmm0 or a checked index in rax.
 //! It replaces operands only after checking bounds, holes and descriptors.
-use super::{emit_cloned_prop, prop_probe_offsets, Asm};
+//! Without an integer entry it returns the borrowed packed word in rdx.
+use super::{prop_probe_offsets, Asm};
 use crate::value::JitLayout;
 
 pub(super) enum Key {
@@ -65,7 +66,7 @@ pub(super) fn read(
     a.add_sp(width);
 }
 
-pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize) {
+pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: Option<usize>) {
     a.bind(stub);
     let [body, exotic, plain, _, _, entries, len, size, _, value, strong] =
         prop_probe_offsets(layout).unwrap();
@@ -83,7 +84,9 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize)
     a.jcc(0x87, miss);
     a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0x66, 0x0f, 0x2e, 0xc1]);
     a.jcc(0x85, miss);
-    a.bind(integer);
+    if let Some(integer) = integer {
+        a.bind(integer);
+    }
     a.bytes(&[0x4d, 0x8d, 0x9a]);
     a.bytes(&body.to_le_bytes());
     a.bytes(&[0x41, 0x80, 0xbb]);
@@ -146,16 +149,22 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: usize)
     offset(a, layout.property_value + 6);
     a.bytes(&((crate::value::PACK_EMPTY >> 48) as u16).to_le_bytes());
     a.jcc(0x84, miss);
-    emit_cloned_prop(
+    super::load_packed(
         a,
         layout.property_meta as i32,
         layout.property_value as i32,
-        strong,
         miss,
     );
+    if integer.is_some() {
+        super::clone_packed(a, strong, miss);
+    }
     a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
     a.bind(typed);
-    super::typed::read(a, layout, miss);
+    // Typed reads push a wide value. The borrowed caller needs a packed
+    // word in rdx, so let its ordinary bytecode handle typed arrays.
+    if integer.is_some() {
+        super::typed::read(a, layout, miss);
+    }
     a.bind(miss);
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }

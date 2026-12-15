@@ -4,6 +4,9 @@
 //! dispatch, while individual operations enter the existing checked helpers. Hot inline templates
 //! can then be ported without duplicating runtime semantics or compromising deoptimization.
 
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/arguments.rs"]
+pub(crate) mod arguments;
 #[path = "jit/x64/background.rs"]
 pub(crate) mod background;
 use crate::jit_ir::liveness::LastUses;
@@ -30,6 +33,8 @@ mod typed;
 mod scalar;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
+#[path = "jit/x64/field_copy.rs"]
+mod field_copy;
 #[path = "jit/x64/field_math.rs"]
 mod field_math;
 #[path = "jit/x64/getter.rs"]
@@ -41,6 +46,11 @@ pub(crate) mod graph;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
+#[path = "jit/x64/numeric_store.rs"]
+mod numeric_store;
+#[cfg(target_os = "linux")]
+#[path = "jit/x64/scalar_builtin.rs"]
+mod scalar_builtin;
 #[path = "jit/x64/numeric_expr.rs"]
 mod numeric_expr;
 #[path = "jit/x64/ssa.rs"]
@@ -633,7 +643,7 @@ fn load_packed(a: &mut Asm, accessor_off: i32, value_off: i32, slow: usize) {
     a.mem(&[0x48, 0x8b], 0x90, value_off);
 }
 
-fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
+fn decode_packed(a: &mut Asm, strong: i32, slow: usize) {
     use crate::value::{
         PACK_BIGINT, PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
     };
@@ -680,6 +690,10 @@ fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
     a.bytes(&[0x48, 0xc1, 0xe2, 16, 0x48, 0xc1, 0xea, 16]); // remove packed tag
     a.inc_strong_rdx(strong);
     a.bind(decoded);
+}
+
+fn clone_packed(a: &mut Asm, strong: i32, slow: usize) {
+    decode_packed(a, strong, slow);
     // GetMethod keeps the original receiver below the cloned callee. Its existing
     // stack slot and reference count stay untouched, including on every guard miss.
     a.store_pair_r13(0);
@@ -1577,6 +1591,8 @@ fn emit_call_stub(
     direct::dispatch(a, if method { receiver } else { plain }, argc);
     if let Ok(strong) = i32::try_from(layout.rc_strong_off) {
         if argc == 1 {
+            #[cfg(target_os = "linux")]
+            scalar_builtin::emit(a, method, checked, done);
             fast_paths::unary_math(a, strong, ilayout, method, done);
             if method
                 && ilayout.valid
@@ -1721,6 +1737,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut borrowed_element_stub = None;
     let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
     let mut primitive_edges = Vec::new();
     let mut scalar_read_stub = None;
@@ -1752,6 +1769,7 @@ fn emit_code(
     let mut expr_end = 0;
     let mut region_end = 0;
     let mut indexed_end = 0;
+    let mut assignment_end = 0;
     let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
@@ -1880,6 +1898,15 @@ fn emit_code(
         {
             if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
                 string_call_end = end;
+            }
+        }
+        if pc >= assignment_end {
+            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc)
+                .or_else(|| {
+                    field_copy::emit(&mut a, chunk, layout, &pcs, pc, &mut borrowed_element_stub)
+                })
+            {
+                assignment_end = end;
             }
         }
         // Give whole regions first refusal before fusing their condition.
@@ -2072,6 +2099,10 @@ fn emit_code(
                 a.bind(done);
             }
             Op::LoadLocal(slot) => {
+                #[cfg(target_os = "linux")]
+                if chunk.site(pc).forward_args {
+                    arguments::emit(&mut a, &pcs, pc, unwind);
+                }
                 let slow = a.label();
                 let copy = a.label();
                 let off = i32::from(*slot) * 16;
@@ -2835,7 +2866,10 @@ fn emit_code(
         typed::store(&mut a, stub, layout, rc_strong);
     }
     if let Some(stub) = element_stub {
-        elements::emit(&mut a, stub, layout, integer_entry.unwrap().0);
+        elements::emit(&mut a, stub, layout, Some(integer_entry.unwrap().0));
+    }
+    if let Some(stub) = borrowed_element_stub {
+        elements::emit(&mut a, stub, layout, None);
     }
     call_sites::emit(&mut a, layout, ilayout, calls, &mut code_unit_stub);
     if let Some(stub) = code_unit_stub {

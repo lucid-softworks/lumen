@@ -469,6 +469,8 @@ pub struct JitCtx {
     /// calls may reuse its unused suffix for locals and their operand stack.
     #[cfg(target_arch = "x86_64")]
     pub stack_limit: *mut Value,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) arguments: Option<Box<x64::arguments::Pending>>,
 }
 
 impl JitCtx {
@@ -3814,6 +3816,19 @@ pub(crate) fn compile_hot(
     ilayout: &crate::interpreter::InterpLayout,
     _allow_background: bool,
 ) -> Option<Option<JitCode>> {
+    // The tree walker has no bytecode ICs. On a hot transition give
+    // field reads one chance to collect a shape before lowering. Do not
+    // delay forced compilation or a cold function entered for its loop.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if _allow_background
+        && !chunk.field_warmup.replace(true)
+        && chunk.jit_ops().iter().any(|op| {
+            use crate::bytecode::Op;
+            matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..))
+        })
+    {
+        return None;
+    }
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "macos", target_os = "linux", target_os = "windows")
@@ -22216,8 +22231,18 @@ pub fn run(
     let seed = n_params.min(args.len());
     slots.extend_from_slice(&args[..seed]);
     slots.resize(n_slots, Value::Undefined);
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let arguments = chunk
+        .virtual_arguments()
+        .map(|_| x64::arguments::Pending::new(i, args, &env));
     if let Some(s) = chunk.jit_arguments_slot() {
-        slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let eager = arguments.is_none();
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let eager = true;
+        if eager {
+            slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
+        }
     }
     drop(params);
     stack.clear();
@@ -22250,6 +22275,8 @@ pub fn run(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots.as_mut_ptr(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        arguments,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22550,6 +22577,13 @@ pub(crate) unsafe fn run_moved_env(
     frame: (usize, usize),
 ) -> Result<Value, Abrupt> {
     let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if chunk.virtual_arguments().is_some() {
+        // The borrowed entry clones the list into its own activation.
+        let result = run(i, chunk, code, unsafe { &*definition_env }, this_val, args_ref);
+        unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(args, argc)) };
+        return result;
+    }
     let (activation, materialized) =
         chunk.jit_prepare_moved_entry(i, unsafe { &*definition_env }, &this_val, args_ref);
     // Only owned activation/materialized values survive here; the borrowed actual arguments
@@ -22653,6 +22687,8 @@ unsafe fn run_moved_inner(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots_ptr,
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        arguments: None,
         #[cfg(target_arch = "x86_64")]
         stack_limit: if legacy.is_none() {
             slots_ptr.wrapping_add(FRAME_BUF)

@@ -375,7 +375,15 @@ pub const INTRINSIC_REGEXP_EXEC_DISCARD: u8 = 9;
 pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
-// IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
+// IDs 13..=17 are collection operations. Linux x64 also reserves 18
+// for virtual arguments and 32 and above for scalar built-ins.
+fn other_intrinsic(native: usize) -> u8 {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Some(tag) = crate::builtins::scalar::identify(native) {
+        return tag;
+    }
+    crate::builtins::collection_intrinsic(native)
+}
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
@@ -830,6 +838,8 @@ pub struct Chunk {
     regions: std::cell::RefCell<Vec<region::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    virtual_arguments: std::cell::OnceCell<Option<u16>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
@@ -861,6 +871,10 @@ pub struct Chunk {
     /// Guard data for speculatively inlined call sites (`Op::InlineGuard` indexes this).
     inline_targets: Vec<InlineTarget>,
     inline_frames: Option<inline_frames::Locations>,
+    /// Allow one bytecode invocation to populate field feedback before
+    /// the x64 compiler snapshots inline caches.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) field_warmup: std::cell::Cell<bool>,
     /// Machine-code runs of this chunk (the [`plan_inlines`] trigger counts these).
     pub(crate) jit_runs: std::cell::Cell<u32>,
     /// Whether the one-shot inline recompile has been attempted for this chunk.
@@ -2301,6 +2315,8 @@ fn compile_inner(
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         regions: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        virtual_arguments: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
         #[cfg(target_arch = "x86_64")]
         literal_program: Default::default(),
@@ -2319,6 +2335,8 @@ fn compile_inner(
         call_pins: std::cell::RefCell::new(c.call_pins),
         inline_frames: c.inline_frames.finish(&c.inline_targets),
         inline_targets: c.inline_targets,
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        field_warmup: Default::default(),
         jit_runs: std::cell::Cell::new(0),
         inline_attempted: std::cell::Cell::new(false),
         #[cfg(all(
@@ -6444,6 +6462,22 @@ impl Chunk {
     pub(crate) fn jit_frame(&self) -> (usize, usize) {
         (self.n_params, self.n_slots)
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn virtual_arguments(&self) -> Option<u16> {
+        let slot = self.arguments_slot?;
+        *self.virtual_arguments.get_or_init(|| {
+            // The call helper packs its bytecode PC in the low 16 bits.
+            if self.n_params != 0
+                || self.rest_slot.is_some()
+                || self.makes_env()
+                || self.ops.len() > u16::MAX as usize
+            {
+                return None;
+            }
+            crate::jit::x64::arguments::analyze(&self.ops, slot)
+        })
+    }
+
     pub(crate) fn jit_arguments_slot(&self) -> Option<u16> {
         self.arguments_slot
     }
@@ -7296,6 +7330,11 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         )
                         .map_err(Abrupt::Throw),
                     }
+                }
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                crate::jit::x64::arguments::FORWARD => {
+                    let list = ctx.arguments.as_ref().expect("guarded virtual arguments");
+                    i.call((*base).clone(), (*base.add(2)).clone(), &list.args)
                 }
                 INTRINSIC_FUNCTION_APPLY => {
                     // The dominant `initialize.apply(this, arguments)` shape has an unmapped,
@@ -8765,7 +8804,7 @@ unsafe fn jit_call_inner(
                                     {
                                         INTRINSIC_STRING_SPLIT_DISCARD
                                     }
-                                    p => crate::builtins::collection_intrinsic(p),
+                                    p => other_intrinsic(p),
                                 },
                             });
                         }
