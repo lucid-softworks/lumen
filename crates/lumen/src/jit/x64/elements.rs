@@ -27,24 +27,24 @@ pub(super) fn read(
         a.jcc(0x85, slow);
         a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]);
     }
-    // Computed calls keep the original receiver below the callee, even
-    // when the stack owns its last reference. Only replace the numeric key.
-    let consume_receiver = slot.is_none() && !method;
-    if consume_receiver {
+    // A computed method call keeps the receiver below the cloned callee.
+    // Only an ordinary stack read consumes an owner on a successful probe.
+    let consume = slot.is_none() && !method;
+    if consume {
         a.bytes(&[0x49, 0x83, 0xba]);
         a.bytes(&strong.to_le_bytes());
         a.bytes(&[1]);
         a.jcc(0x86, slow);
     }
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    let width = if consume_receiver { 32 } else { 16 };
+    let width = if consume { 32 } else { 16 };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
     let miss = a.label();
     a.bytes(&[0x85, 0xc0]);
     a.jcc(0x84, miss);
-    if consume_receiver {
+    if consume {
         a.bytes(&[0x49, 0xff, 0x8a]);
         a.bytes(&strong.to_le_bytes());
     }
