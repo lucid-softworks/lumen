@@ -15,6 +15,9 @@ mod call_sites;
 #[path = "jit/x64/closure_read.rs"]
 mod closure_read;
 #[cfg(target_os = "linux")]
+#[path = "jit/x64/range_fill.rs"]
+mod range_fill;
+#[cfg(target_os = "linux")]
 #[path = "jit/x64/search.rs"]
 mod search;
 #[path = "jit/x64/direct.rs"]
@@ -692,6 +695,19 @@ fn emit_prop_word(
     recv: Option<PropRecv>,
     slow: usize,
 ) -> bool {
+    emit_shape_word(a, layout, st, None, recv, slow)
+}
+
+// Two own shapes with the same field location may share the entire
+// descriptor and load sequence. Prototype walks remain monomorphic.
+fn emit_shape_word(
+    a: &mut Asm,
+    layout: &crate::value::JitLayout,
+    st: crate::bytecode::IcState,
+    alternate: Option<u32>,
+    recv: Option<PropRecv>,
+    slow: usize,
+) -> bool {
     if !layout.valid
         || st.depth > 3
         || (st.depth >= 2 && st.mid_ok & 1 == 0)
@@ -744,7 +760,17 @@ fn emit_prop_word(
         a.ordinary(2, rcv + plain, rcv + exotic, layout.exotic_none_tag, slow);
         a.mem(&[0x41, 0x81], 0xba, rcv + shape);
         a.bytes(&expected.to_le_bytes());
-        a.jcc(0x85, slow);
+        if let Some(other) = alternate {
+            debug_assert_eq!(st.depth, 0);
+            let hit = a.label();
+            a.jcc(0x84, hit);
+            a.mem(&[0x41, 0x81], 0xba, rcv + shape);
+            a.bytes(&other.to_le_bytes());
+            a.jcc(0x85, slow);
+            a.bind(hit);
+        } else {
+            a.jcc(0x85, slow);
+        }
     };
     guard_object(a, st.recv_shape, slow);
     for hop in 1..=st.depth {
@@ -794,6 +820,9 @@ fn emit_site_word(
     let Some([first, second]) = site.own_pair else {
         return false;
     };
+    if first.slot == second.slot {
+        return emit_shape_word(a, layout, first, Some(second.recv_shape), recv, miss);
+    }
     let next = a.label();
     let hit = a.label();
     if !emit_prop_word(a, layout, first, recv, next) {
@@ -1280,6 +1309,7 @@ fn emit_elem_local_guard(
     layout: &crate::value::JitLayout,
     slot: u16,
     key_offset: i32,
+    nonplain: usize,
     slow: usize,
 ) -> bool {
     let offsets = [
@@ -1328,7 +1358,7 @@ fn emit_elem_local_guard(
     a.bytes(&[0x41, 0x80, 0xbb]);
     a.bytes(&plain.to_le_bytes());
     a.bytes(&[0]);
-    a.jcc(0x84, slow);
+    a.jcc(0x84, nonplain);
     let mask = crate::value::MIRROR_OK | crate::value::MIRROR_NO_HOLES;
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8b]);
     a.bytes(&flags.to_le_bytes());
@@ -1350,7 +1380,7 @@ fn emit_elem_local_number(
     slot: u16,
     slow: usize,
 ) -> bool {
-    if !emit_elem_local_guard(a, layout, slot, -16, slow) {
+    if !emit_elem_local_guard(a, layout, slot, -16, slow, slow) {
         return false;
     }
     let mirror_ptr = (layout.dense_mirror + layout.vec_ptr_off) as i32;
@@ -1369,6 +1399,7 @@ fn emit_set_elem_local_number(
     layout: &crate::value::JitLayout,
     slot: u16,
     keep: bool,
+    nonplain: usize,
     slow: usize,
 ) -> bool {
     let offsets = [
@@ -1390,7 +1421,7 @@ fn emit_set_elem_local_number(
     }
     let [elements, elements_len, entries, entries_len, stride, value, flags, mirror] =
         offsets.map(|v| v as i32);
-    if !emit_elem_local_guard(a, layout, slot, -32, slow) {
+    if !emit_elem_local_guard(a, layout, slot, -32, nonplain, slow) {
         return false;
     }
     a.cmp_byte_r13(-16, 4);
@@ -1503,6 +1534,38 @@ fn emit_call_stub(
     a.bytes(&[0x41, 0x81, 0xfa]);
     a.bytes(&((CALL_IC_WAYS as u32) << 16).to_le_bytes());
     a.jcc(0x82, probe);
+    // The primary cursor now points just beyond CallSite.entries. Probe
+    // one bounded set of identities, leaving way CALL_IC_WAYS in r10 so
+    // a declined direct call takes the fully checked path.
+    use crate::bytecode::CallSite;
+    let overflow = std::mem::offset_of!(CallSite, overflow) as i32
+        - std::mem::offset_of!(CallSite, entries) as i32
+        - CALL_IC_WAYS as i32 * stride;
+    a.mem(&[0x4d, 0x8b], 0x80, overflow); // r8 = optional table
+    a.bytes(&[0x4d, 0x85, 0xc0]);
+    a.jcc(0x84, slow);
+    a.bytes(&[0x44, 0x89, 0xc8, 0x44, 0x89, 0xca]); // eax = edx = identity low word
+    a.bytes(&[0xc1, 0xe8, 4, 0xc1, 0xea, 13, 0x31, 0xd0, 0x25]);
+    a.bytes(&((CallSite::SETS - 1) as u32).to_le_bytes());
+    a.bytes(&[0x69, 0xc0]);
+    a.bytes(&(stride * CallSite::WAYS as i32).to_le_bytes());
+    a.bytes(&[0x49, 0x01, 0xc0]); // r8 += set offset
+    let validate = a.label();
+    for way in 0..CallSite::WAYS {
+        a.mem(&[0x4d, 0x3b], 0x88, callee);
+        if way + 1 == CallSite::WAYS {
+            a.jcc(0x85, slow);
+        } else {
+            a.jcc(0x84, validate);
+            a.bytes(&[0x49, 0x81, 0xc0]);
+            a.bytes(&stride.to_le_bytes());
+        }
+    }
+    a.bind(validate);
+    a.mem(&[0x41, 0x3b], 0x88, epoch);
+    a.jcc(0x85, slow);
+    a.mem(&[0x4d, 0x3b], 0x98, realm);
+    a.jcc(0x84, hit);
     a.bind(slow);
     a.bytes(&[0x45, 0x0f, 0xb7, 0xd2]); // movzx r10d,r10w
     a.helper_spflag_r10(H_CALL, unwind);
@@ -1575,6 +1638,7 @@ fn prepare(
                     | Op::GetMethod(..)
                     | Op::SetPropThisDrop(..)
                     | Op::SetPropLocalDrop(..)
+                    | Op::SetProp(..)
                     | Op::SetPropDrop(..)
                     | Op::AppendProp(..)
                     | Op::GetProp(..)
@@ -1666,7 +1730,6 @@ fn emit_code(
     let mut array_guards = Vec::new();
     let mut back_edges = vec![None; ops.len()];
     let mut leaders = vec![false; ops.len()];
-    #[cfg(target_os = "linux")]
     let mut loop_resume = pcs.clone();
     for (pc, op) in ops.iter().enumerate() {
         if let Op::Jump(head) | Op::JumpIfFalse(head) = *op {
@@ -1689,6 +1752,7 @@ fn emit_code(
     let mut expr_end = 0;
     let mut region_end = 0;
     let mut indexed_end = 0;
+    let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
         #[cfg(target_os = "linux")]
@@ -1721,13 +1785,21 @@ fn emit_code(
         }
         if let Some(jump) = back_edges[pc] {
             #[cfg(target_os = "linux")]
-            if search::emit(&mut a, chunk, pc) {
+            if search::emit(&mut a, chunk, pc) || range_fill::emit(&mut a, chunk, pc, jump) {
                 let resume = a.label();
                 a.bind(resume);
                 loop_resume[pc] = resume;
             }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
+            if _emitted && matches!(
+                array_guards.last().map(Box::as_ref),
+                Some(array_loop::Guards::Affine(g)) if g.probe_once()
+            ) {
+                let resume = a.label();
+                a.bind(resume);
+                loop_resume[pc] = resume;
+            }
             if _emitted
                 && matches!(
                     array_guards.last().map(Box::as_ref),
@@ -1752,6 +1824,16 @@ fn emit_code(
                 let resume = a.label();
                 a.bind(resume);
                 loop_resume[pc] = resume;
+            }
+        }
+        if pc >= effects_end && matches!(op, Op::LoadThis | Op::GetPropThis(..)) {
+            effects_end = numeric_call::block(&mut a, chunk, layout, &pcs, pc);
+        }
+        if matches!(op, Op::LoadThis | Op::LoadLocal(_)) {
+            match ops.get(pc + 1) {
+                Some(Op::Dup) => field_math::compound(&mut a, chunk, layout, &pcs, pc),
+                Some(Op::UpdateProp(..)) => field_math::update(&mut a, chunk, layout, &pcs, pc),
+                _ => {}
             }
         }
         if rc_ok
@@ -2094,6 +2176,29 @@ fn emit_code(
                 cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }
+            Op::Mod if std::env::var_os("LUMEN_JIT_NO_MOD_FAST").is_none() => {
+                let slow = a.label();
+                let done = a.label();
+                for offset in [-32, -16] {
+                    a.cmp_byte_r13(offset, 4);
+                    a.jcc(0x85, slow);
+                }
+                // Both ABIs pass the two doubles in xmm0/xmm1. Only the
+                // Number case can bypass ToNumeric and the generic decoder.
+                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x85, -24);
+                a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x8d, -8);
+                a.bytes(&[0x48, 0xb8]);
+                a.bytes(&(crate::bytecode::jit_mod_num as *const () as usize).to_le_bytes());
+                #[cfg(target_os = "windows")]
+                a.bytes(&[0x48, 0x83, 0xec, 0x20]); // shadow space
+                a.bytes(&[0xff, 0xd0]); // call rax
+                #[cfg(target_os = "windows")]
+                a.bytes(&[0x48, 0x83, 0xc4, 0x20]);
+                a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x85, -24);
+                a.add_sp(-16);
+                cold.push((slow, done, H_EXEC, pc as u32));
+                a.bind(done);
+            }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 let slow = a.label();
                 let done = a.label();
@@ -2306,10 +2411,7 @@ fn emit_code(
                         region_end = pc + 1;
                         continue;
                     }
-                    #[cfg(target_os = "linux")]
                     a.jmp(loop_resume[*target as usize]);
-                    #[cfg(not(target_os = "linux"))]
-                    a.jmp(pcs[*target as usize]);
                 }
             }
             Op::JumpIfFalse(target) => {
@@ -2475,66 +2577,35 @@ fn emit_code(
                 a.helper_spflag(helper, pc as u32, unwind);
                 a.bind(done);
             }
-            Op::SetElem | Op::SetElemDrop if rc_ok => {
-                let (stub, _, _, _) = *typed_store_stub
-                    .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
+            Op::SetElem | Op::SetElemDrop | Op::SetElemLocal(_) | Op::SetElemLocalDrop(_) => {
                 let slow = a.label();
                 let done = a.label();
-                a.bytes(&[0xe8]);
-                a.rel32(stub);
-                a.bytes(&[0x85, 0xc0]);
-                a.jcc(0x84, slow);
-                // The stack receiver was checked for a second strong owner.
-                a.bytes(&[0x49, 0xff, 0x8a]);
-                a.bytes(&rc_strong.to_le_bytes());
-                if matches!(op, Op::SetElem) {
-                    a.load_pair_r13(-16);
-                    a.store_pair_r13(-48);
-                    a.add_sp(-32);
-                } else {
-                    a.add_sp(-48);
+                let keep = matches!(op, Op::SetElem | Op::SetElemLocal(_));
+                let slot = match op {
+                    Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => Some(*s),
+                    _ => None,
+                };
+                // Only the non-plain edge can be a typed array. A dense
+                // miss (e.g. array growth) should not probe a view cache.
+                let nonplain = a.label();
+                if let Some(slot) = slot {
+                    if emit_set_elem_local_number(&mut a, layout, slot, keep, nonplain, slow) {
+                        a.jmp(done);
+                    } else {
+                        a.jmp(slow);
+                    }
                 }
-                a.jmp(done);
+                a.bind(nonplain);
+                if rc_ok {
+                    let (stack, local, _, _) = *typed_store_stub
+                        .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
+                    let stub = if slot.is_some() { local } else { stack };
+                    typed::element_store(&mut a, stub, slot.is_some(), keep, rc_strong, slow);
+                    a.jmp(done);
+                }
                 a.bind(slow);
                 a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
                 a.bind(done);
-            }
-            Op::SetElem | Op::SetElemDrop => a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind),
-            Op::SetElemLocal(slot) | Op::SetElemLocalDrop(slot) => {
-                let slow = a.label();
-                let done = a.label();
-                let keep = matches!(op, Op::SetElemLocal(_));
-                if emit_set_elem_local_number(&mut a, layout, *slot, keep, slow) {
-                    a.jmp(done);
-                    a.bind(slow);
-                    let generic = a.label();
-                    let (_, borrowed, _, _) = *typed_store_stub
-                        .get_or_insert_with(|| (a.label(), a.label(), a.label(), a.label()));
-                    // A local owns its receiver throughout the leaf.
-                    let off = i32::from(*slot) * 16;
-                    a.load_byte_r15(off);
-                    a.bytes(&[0x83, 0xf8, 8]);
-                    a.jcc(0x85, generic);
-                    a.bytes(&[0x4d, 0x8b, 0x97]);
-                    a.bytes(&(off + 8).to_le_bytes());
-                    a.bytes(&[0xe8]);
-                    a.rel32(borrowed);
-                    a.bytes(&[0x85, 0xc0]);
-                    a.jcc(0x84, generic);
-                    if keep {
-                        a.load_pair_r13(-16);
-                        a.store_pair_r13(-32);
-                        a.add_sp(-16);
-                    } else {
-                        a.add_sp(-32);
-                    }
-                    a.jmp(done);
-                    a.bind(generic);
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
-                    a.bind(done);
-                } else {
-                    a.helper_spflag(super::H_SET_ELEM, pc as u32, unwind);
-                }
             }
             Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::GetMethod(..) => {
                 let site = chunk.site(pc);
@@ -2579,6 +2650,9 @@ fn emit_code(
                                 retry,
                             );
                         if !numeric
+                            && !elements::borrowed(
+                                &mut a, chunk, layout, &pcs, pc, &mut element_stub, retry,
+                            )
                             && !predicates::consume_field(&mut a, chunk, layout, &pcs, pc, retry)
                         {
                             if matches!(op, Op::GetMethod(..)) {
@@ -2648,10 +2722,12 @@ fn emit_code(
             Op::SetPropThisDrop(..)
             | Op::SetPropLocalDrop(..)
             | Op::SetPropDrop(..)
+            | Op::SetProp(..)
             | Op::AppendProp(..) => {
+                let keep = matches!(op, Op::SetProp(..));
                 let recv = match op {
                     Op::SetPropLocalDrop(slot, ..) => PropRecv::Slot(*slot),
-                    Op::SetPropDrop(..) => PropRecv::StackStore,
+                    Op::SetPropDrop(..) | Op::SetProp(..) => PropRecv::StackStore,
                     Op::AppendProp(..) => PropRecv::StackAppend,
                     _ => PropRecv::This,
                 };
@@ -2662,6 +2738,12 @@ fn emit_code(
                 } else {
                     H_SET_PROP
                 };
+                if keep {
+                    // Only copy owner-free scalars after the shared stub
+                    // consumes the receiver and moves the RHS into the heap.
+                    a.cmp_byte_r13(-16, 4);
+                    a.jcc(0x87, slow);
+                }
                 if fast_paths::store(
                     &mut a,
                     layout,
@@ -2670,6 +2752,12 @@ fn emit_code(
                     prop_probes,
                     slow,
                 ) {
+                    if keep {
+                        // The successful store left the input bytes intact.
+                        a.load_pair_r13(16);
+                        a.store_pair_r13(0);
+                        a.add_sp(16);
+                    }
                     cold.push((slow, done, helper, pc as u32));
                 } else {
                     a.bind(slow);
@@ -2677,7 +2765,6 @@ fn emit_code(
                 }
                 a.bind(done);
             }
-            Op::SetProp(..) => a.helper_spflag(H_SET_PROP, pc as u32, unwind),
             _ => a.helper_spflag(H_EXEC, pc as u32, unwind),
         }
     }
@@ -2805,6 +2892,7 @@ fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) 
         numeric_entry: numeric_offset.map_or(0, |offset| mem as usize + offset),
         _prop_probes: prop_probes,
         _array_guards: array_guards,
+        scalar_shape: std::sync::atomic::AtomicU32::new(0),
         mem,
         len,
         pc_offsets,

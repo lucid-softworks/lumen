@@ -1,11 +1,16 @@
 //! A second, internal entry for small numeric functions. Arguments stay in
-//! the caller's operand stack. Only expressions with no calls, writes, coercions
-//! or observable frame inspection can finish here. A failed guard leaves r8
+//! the caller's operand stack. A guarded numeric result may replace one
+//! writable own number at commit. A failed guard leaves r8
 //! (the matched CallIc), r10 (helper argument) and all owners untouched.
 #[path = "numeric_call/branches.rs"]
 pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
+#[path = "numeric_call/effects.rs"]
+mod effects;
+pub(super) use effects::block;
+#[path = "numeric_call/forward.rs"]
+mod forward;
 use super::{prop_probe_offsets, Asm, JitCode, Op, Source};
 use crate::{bytecode::CallIc, interpreter::InterpLayout, value::JitLayout};
 use std::mem::offset_of;
@@ -32,29 +37,110 @@ pub(super) fn dispatch(a: &mut Asm, argc: u16, method: bool, done: usize) {
     a.bind(normal);
 }
 
+// A pure prefix can finish before frame setup even if another path in
+// the function is effectful. Accept only a direct undefined return on
+// one successor of the first test. Never speculate past that test.
+fn early_exit(ops: &[Op]) -> Option<(&[Op], u8)> {
+    let branch = ops
+        .iter()
+        .take(20)
+        .position(|op| matches!(op, Op::JumpIfFalse(_)))?;
+    let Op::JumpIfFalse(target) = ops[branch] else {
+        return None;
+    };
+    let (test, body) = ops[..branch].split_last()?;
+    let cc = condition(test)?;
+    if matches!(ops.get(target as usize), Some(Op::ReturnUndef)) {
+        Some((body, cc))
+    } else if matches!(ops.get(branch + 1), Some(Op::ReturnUndef)) {
+        Some((body, cc ^ 1))
+    } else {
+        None
+    }
+}
+
+fn condition(test: &Op) -> Option<u8> {
+    Some(match test {
+        Op::Lt => 0x82,
+        Op::Le => 0x86,
+        Op::Gt => 0x87,
+        Op::Ge => 0x83,
+        Op::EqEq | Op::StrictEq => 0x84,
+        Op::NotEq | Op::StrictNotEq => 0x85,
+        _ => return None,
+    })
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
     layout: &JitLayout,
     ilayout: &InterpLayout,
 ) -> Option<usize> {
-    // The background queue handles bodies larger than the leaf budget.
-    let Source::Live(chunk) = source else {
-        return None;
-    };
-    let (argc, _) = chunk.jit_frame();
-    let ops = chunk.jit_ops();
-    if argc > 4
-        || !ilayout.valid
-        || !chunk.jit_no_activation()
-    {
+    let argc = source.numeric_arity()?;
+    let ops = source.jit_ops();
+    if argc > 4 || !ilayout.valid {
         return None;
     }
-    let table = (argc != 0).then(|| classify::table(chunk)).flatten();
-    let flow = branches::depths(chunk, argc);
-    let body = match ops {
-        _ if table.is_some() => &ops[..0],
+    let table = match source {
+        Source::Live(chunk) if argc != 0 => classify::table(chunk),
+        _ => None,
+    };
+    let flow = match source {
+        Source::Live(chunk) if table.is_none() => branches::depths(chunk, argc),
+        _ => None,
+    };
+    let early = (flow.is_none() && table.is_none())
+        .then(|| early_exit(ops))
+        .flatten();
+    let empty = matches!(ops, [Op::ReturnUndef]);
+    let arms = if flow.is_none() && early.is_none() && table.is_none() && argc > 0 {
+        forward::arms(source, argc)
+    } else {
+        Vec::new()
+    };
+    let nested = !arms.is_empty();
+    let effects = if flow.is_none() && early.is_none() && !nested && table.is_none() {
+        effects::Plan::build(source, argc, layout)
+    } else {
+        None
+    };
+    let mut setter = None;
+    // On a true own boolean the RHS of || is unreachable. A false
+    // value, getter, or any other type resumes at the original call.
+    let mut first = 0;
+    if effects.is_none() && !nested && table.is_none() && early.is_none() {
+        if let [Op::GetPropLocal(..) | Op::GetPropThis(..), Op::JumpIfTruePeek(t), ..] = ops {
+            if *t > 1 && matches!(ops.get(*t as usize), Some(Op::JumpIfFalse(_))) {
+                first = *t as usize + 1;
+            }
+        }
+    }
+    let mut indexed = false;
+    let tail = &ops[first..];
+    let body = match tail {
         _ if flow.is_some() => ops,
+        _ if effects.is_some() => &ops[..0],
+        [body @ .., Op::SetElemDrop, Op::ReturnUndef]
+            if first + body.len() <= 26 && !nested && early.is_none() && table.is_none() =>
+        {
+            indexed = true;
+            body
+        }
+        _ if first != 0 => {
+            &tail[..tail
+                .iter()
+                .take(21)
+                .position(|op| matches!(op, Op::Return))?]
+        }
+        _ if nested || empty || table.is_some() => &ops[..0],
+        _ if early.is_some() => early?.0,
+        [body @ .., store @ (Op::SetPropThisDrop(..) | Op::SetPropLocalDrop(..)), Op::ReturnUndef]
+            if ops.len() <= 26 && source.site(body.len()).cache != 0 =>
+        {
+            setter = Some(*store);
+            body
+        }
         [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
         _ => return None,
     };
@@ -63,12 +149,35 @@ pub(super) fn emit(
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
     let mut depth = u8::from(table.is_some() || flow.is_some());
-    let mut reads_this = false;
-    let mut objects = 0u8;
+    let mut reads_this = effects.is_some() && argc == 0;
+    let mut objects = u8::from(effects.is_some() && argc == 1);
     let mut numbers = 0u8;
-    for &op in if flow.is_some() { &[] } else { body } {
+    if first != 0 {
+        match ops[0] {
+            Op::GetPropLocal(s, ..) if (s as usize) < argc => objects |= 1 << s,
+            Op::GetPropThis(..) => reads_this = true,
+            _ => return None,
+        }
+    }
+    match setter {
+        Some(Op::SetPropLocalDrop(s, ..)) if (s as usize) < argc => objects |= 1 << s,
+        Some(Op::SetPropThisDrop(..)) => reads_this = true,
+        Some(_) => return None,
+        None => {}
+    }
+    // Track direct field producers. Only a guarded own data field can
+    // supply a borrowed object to an indexed read. Arithmetic and element
+    // reads produce numbers and clear the corresponding producer.
+    let mut producers = [None; 6];
+    let mut view_fields = 0u32;
+    for (pc, &op) in (if flow.is_some() { &[] } else { body }).iter().enumerate() {
+        if matches!(op, Op::GetElem) && depth >= 2 {
+            view_fields |= 1u32 << producers[depth as usize - 2]?;
+        }
         match op {
-            Op::LoadName(..) if argc == 0 && body.len() == 1 => depth += 1,
+            Op::LoadName(..) if first == 0 && argc == 0 && body.len() == 1 && setter.is_none() => {
+                depth += 1
+            }
             Op::LoadLocal(s) if (s as usize) < argc => {
                 numbers |= 1 << s;
                 depth += 1;
@@ -77,12 +186,13 @@ pub(super) fn emit(
                 objects |= 1 << s;
                 depth += 1;
             }
-            Op::Const(k) if chunk.jit_const_num(k).is_some() => depth += 1,
+            Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
             Op::GetPropThis(..) => {
                 reads_this = true;
                 depth += 1;
             }
-            Op::Add
+            Op::GetElem
+            | Op::Add
             | Op::Sub
             | Op::Mul
             | Op::Div
@@ -101,16 +211,41 @@ pub(super) fn emit(
         if depth > 6 {
             return None;
         }
+        producers[depth as usize - 1] =
+            matches!(op, Op::GetPropLocal(..) | Op::GetPropThis(..)).then_some(pc);
     }
-    if depth != 1 || objects & numbers != 0 {
+    let result_depth = if indexed {
+        view_fields |= 1u32 << producers[0]?;
+        3
+    } else if empty || nested || effects.is_some() {
+        0
+    } else if early.is_some() {
+        2
+    } else {
+        1
+    };
+    if depth != result_depth || objects & numbers != 0 {
         return None;
     }
     let start = a.code.len();
     let miss = a.label();
+    if argc == 0 {
+        forward::predicate(a, source, layout, offsets, early, miss);
+    }
     // SysV reserves xmm6 for the numeric argument and xmm7 for a caller
     // temporary. The checked body uses xmm0..5 only. Both conventions share
     // the same comparisons, coercion exits and arithmetic.
-    let registers = (!cfg!(windows) && argc == 1 && !reads_this && objects == 0 && table.is_none())
+    let registers = (!cfg!(windows)
+        && argc == 1
+        && !reads_this
+        && objects == 0
+        && table.is_none()
+        && !empty
+        && !nested
+        && !indexed
+        && setter.is_none()
+        && early.is_none()
+        && first == 0)
         .then(|| a.label());
     if let Some(entry) = registers {
         a.bytes(&[0x81, 0xf9]);
@@ -130,6 +265,11 @@ pub(super) fn emit(
     // Unused arguments must still be numbers. Object arguments stay
     // rooted in their slots until all data and ownership guards pass.
     let argument = |i: usize| callee + 16 * (i as i32 + 1);
+    // Empty functions also accept object arguments. A primitive-only
+    // invocation can still use the ordinary entry if this guard misses.
+    if empty || nested {
+        objects = (1 << argc) - 1;
+    }
     let borrowed = (0..argc).filter(|i| objects & (1 << i) != 0);
     for i in 0..argc {
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
@@ -144,6 +284,25 @@ pub(super) fn emit(
         classify::lookup(a, argument(0), label, miss);
         label
     });
+    if let Some(plan) = &effects {
+        plan.guard(
+            a,
+            layout,
+            if argc == 0 { receiver } else { argument(0) },
+            miss,
+        );
+    }
+    if first != 0 {
+        let offset = match ops[0] {
+            Op::GetPropLocal(s, ..) => argument(s as usize),
+            _ => receiver,
+        };
+        own_entry(a, layout, offsets, source.site(0).cache, Some(offset), miss);
+        a.bytes(&[0x48, 0xba]);
+        a.bytes(&(crate::value::PACK_BOOL | 1).to_le_bytes());
+        a.mem(&[0x48, 0x39], 0x90, offsets[9]);
+        a.jcc(0x85, miss);
+    }
     depth = 0;
     let labels: Vec<_> = flow.iter().flatten().map(|_| a.label()).collect();
     let finish = a.label();
@@ -198,23 +357,25 @@ pub(super) fn emit(
                 depth += 1;
             }
             Op::Const(k) => {
-                super::numeric_loop::constant(a, depth, chunk.jit_const_num(k).unwrap());
+                super::numeric_loop::constant(a, depth, source.jit_const_num(k).unwrap());
                 depth += 1;
             }
-            Op::GetPropThis(_, cache) | Op::GetPropLocal(_, _, cache) => {
-                field(
-                    a,
-                    layout,
-                    offsets,
-                    chunk.jit_cache_ptr(cache),
-                    Some(match op {
-                        Op::GetPropLocal(slot, ..) => argument(slot as usize),
-                        _ => receiver,
-                    }),
-                    depth,
-                    miss,
-                );
+            Op::GetPropThis(..) | Op::GetPropLocal(..) => {
+                let recv = Some(match op {
+                    Op::GetPropLocal(slot, ..) => argument(slot as usize),
+                    _ => receiver,
+                });
+                let cache = source.site(first + pc).cache;
+                if view_fields & (1 << pc) != 0 {
+                    object_field(a, layout, offsets, cache, recv, depth, miss);
+                } else {
+                    field(a, layout, offsets, cache, recv, depth, miss);
+                }
                 depth += 1;
+            }
+            Op::GetElem => {
+                depth -= 1;
+                super::typed::expression(a, layout, depth - 1, miss);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 depth -= 1;
@@ -234,6 +395,37 @@ pub(super) fn emit(
             }
         }
     }
+    if let Some((_, cc)) = early {
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
+        a.jcc(0x8a, miss); // unordered comparisons must use JS semantics
+        a.jcc(cc, miss);
+    }
+    if let Some(store) = setter {
+        let target = match store {
+            Op::SetPropLocalDrop(s, ..) => argument(s as usize),
+            _ => receiver,
+        };
+        // Never overwrite an owner or an accessor. Both the old and
+        // new values must be plain numbers, with NaNs left to packing.
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc0]);
+        a.jcc(0x8a, miss);
+        field(
+            a,
+            layout,
+            offsets,
+            source.site(body.len()).cache,
+            Some(target),
+            1,
+            miss,
+        );
+        a.mem(&[0xf6], 0x80, offsets[8]);
+        a.bytes(&[crate::value::PROP_WRITABLE as u8]);
+        a.jcc(0x84, miss);
+        a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc8]); // xmm1=guarded entry
+    }
+    if nested {
+        forward::emit(a, &arms, layout, offsets, miss);
+    }
     a.bind(finish);
     if registers.is_some() {
         let ordinary = a.label();
@@ -243,6 +435,15 @@ pub(super) fn emit(
         a.bind(ordinary);
     }
     poll(a, depth_off, tick, miss);
+    if nested {
+        // A forwarded leaf still consumes a second frame and poll.
+        a.mem(&[0x41, 0x81], 0xbb, depth_off);
+        a.bytes(&(crate::interpreter::MAX_EVAL_DEPTH - 1).to_le_bytes());
+        a.jcc(0x83, miss);
+        a.bytes(&[0xff, 0xc0, 0xa9]);
+        a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
+        a.jcc(0x84, miss);
+    }
     a.bytes(&[0x49, 0x8b, 0x95]);
     a.bytes(&(callee + 8).to_le_bytes()); // rdx=callee RcBox
     a.bytes(&[0x48, 0x83, 0xba]);
@@ -270,9 +471,12 @@ pub(super) fn emit(
     let plain = a.label();
     let pop_this = a.label();
     a.bytes(&[0xf6, 0xc1, 1]);
-    a.jcc(0x84, plain);
+    let no_receiver = a.label();
+    let undefined = a.label();
+    let commit = a.label();
+    a.jcc(0x84, if indexed { no_receiver } else { plain });
     a.cmp_byte_r13(receiver, 0);
-    a.jcc(0x84, pop_this);
+    a.jcc(0x84, if indexed { undefined } else { pop_this });
     a.cmp_byte_r13(receiver, 8);
     a.jcc(0x85, miss);
     a.bytes(&[0x49, 0x8b, 0x8d]);
@@ -286,6 +490,21 @@ pub(super) fn emit(
     for i in borrowed.clone() {
         a.mem(&[0x49, 0x39], 0x8d, argument(i) + 8); // compare with receiver
         a.jcc(0x84, miss);
+    }
+    if indexed {
+        // Encode a missing receiver as zero and undefined as one.
+        // A real RcBox is aligned. No fallible work follows the store.
+        a.jmp(commit);
+        a.bind(no_receiver);
+        a.bytes(&[0x31, 0xc9]);
+        a.jmp(commit);
+        a.bind(undefined);
+        a.bytes(&[0xb9, 1, 0, 0, 0]);
+        a.bind(commit);
+        super::typed::leaf_store(a, layout, miss);
+        a.bytes(&[0x48, 0x83, 0xf9, 1]);
+        a.jcc(0x82, plain);
+        a.jcc(0x84, pop_this);
     }
     a.bytes(&[0x48, 0xff, 0x89]);
     a.bytes(&strong.to_le_bytes());
@@ -301,7 +520,18 @@ pub(super) fn emit(
     a.bytes(&[0x48, 0xff, 0x8a]);
     a.bytes(&strong.to_le_bytes());
     a.add_sp(-16 * (argc as i8));
-    if table.is_some() {
+    if setter.is_some() {
+        // All guards passed. The owner checks leave the receiver alive
+        // and no code can run or move its entries before this write.
+        a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc8]);
+        a.mem(&[0xf2, 0x0f, 0x11], 0x80, offsets[9]);
+    }
+    if let Some(plan) = &effects {
+        plan.commit(a, layout);
+    }
+    if effects.is_some() || indexed || empty || nested || early.is_some() || setter.is_some() {
+        a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
+    } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.
         a.bytes(&[0x41, 0xc1, 0xe1, 8, 0x41, 0x83, 0xc9, 3]);
         a.bytes(&[0x4d, 0x89, 0x4d, 0xf0, 0x49, 0xc7, 0x45, 0xf8, 0, 0, 0, 0]);
@@ -335,6 +565,25 @@ pub(super) fn poll(a: &mut Asm, depth_off: i32, tick: i32, miss: usize) {
     a.bytes(&[0xff, 0xc0, 0xa9]);
     a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
     a.jcc(0x84, miss);
+}
+
+// The owning object remains rooted and no JS can run until the
+// returned packed object word has been consumed or discarded.
+pub(super) fn object_field(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    recv: Option<i32>,
+    dst: u8,
+    miss: usize,
+) {
+    own_entry(a, layout, offsets, cache, recv, miss);
+    a.mem(&[0x48, 0x8b], 0x90, offsets[9]);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc2 | dst << 3]); // borrowed packed word
+    a.bytes(&[0x48, 0xc1, 0xea, 48, 0x81, 0xfa]);
+    a.bytes(&((crate::value::PACK_OBJ >> 48) as u32).to_le_bytes());
+    a.jcc(0x85, miss);
 }
 
 // Own numeric field only. A cold or polymorphic miss lets the

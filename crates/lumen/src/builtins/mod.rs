@@ -571,9 +571,12 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
         if let Some(info) = ta_info(i, o) {
             let resizable = Rc::as_ptr(o) as usize;
             let resizable = i
-                .ta_buffer
-                .get(&resizable)
-                .and_then(|b| b.as_obj())
+                .typed_arrays
+                .backing(&resizable)
+                .and_then(|b| match b {
+                    crate::interpreter::buffers::Backing::Private(_) => None,
+                    crate::interpreter::buffers::Backing::Published(v) => Some(v),
+                })
                 .is_some_and(|b| {
                     matches!(
                         b.borrow().props.get("__abResizable").map(|p| p.value()),
@@ -640,7 +643,24 @@ fn ta_length_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Val
 fn ta_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let _ = ta_receiver(i, &this)?;
     let ptr = map_ptr(&this).unwrap();
-    Ok(i.ta_buffer.get(&ptr).cloned().unwrap_or(Value::Undefined))
+    Ok(view_buffer(i, ptr))
+}
+
+pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
+    use crate::interpreter::buffers::Backing;
+    let buffer = match i.typed_arrays.backing(&ptr) {
+        None => return Value::Undefined,
+        Some(Backing::Published(v)) => return Value::Obj(v.clone()),
+        Some(Backing::Private(o)) => o.clone(),
+    };
+    // No JS can access this object until the brand and independent
+    // lifetime are installed. Subarrays and later getters share it.
+    let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
+    i.gc_pin(&buffer);
+    set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
+    set_internal(&buffer, "__abResizable", Value::Bool(false));
+    i.typed_arrays.publish(ptr, buffer.clone());
+    Value::Obj(buffer)
 }
 
 /// If `v` is a Proxy, its (target, handler) pair.
@@ -1281,6 +1301,9 @@ fn reflect_ordinary_set(
         // non-index is an inert success.
         if let Some(info) = map_ptr(&current).and_then(|p| i.typed_arrays.get(&p).copied()) {
             if i.canonical_numeric_index(key).is_some() {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    return Ok(false);
+                }
                 let same = matches!((&current, receiver), (Value::Obj(a), Value::Obj(b)) if Rc::ptr_eq(a, b));
                 if same {
                     if info.kind.is_bigint() {
@@ -8441,14 +8464,7 @@ pub(crate) fn nf_char_code_at(
 ) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
     let n = ab(i.to_number(&arg(args, 0)))?;
-    let idx = if n.is_nan() { 0.0 } else { n.trunc() };
-    if idx < 0.0 || !idx.is_finite() {
-        return Ok(Value::Num(f64::NAN));
-    }
-    Ok(match i.unit_at(&s, idx as usize) {
-        Some(u) => Value::Num(u as f64),
-        None => Value::Num(f64::NAN),
-    })
+    Ok(i.char_code_at_number(&s, n))
 }
 
 /// `String.prototype.charAt` (named so the JIT call IC can prove and tag its exact identity).

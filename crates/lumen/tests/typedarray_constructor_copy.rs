@@ -48,7 +48,47 @@ fn typedarray_constructor_copies_internal_elements() {
         "#, false).unwrap();
         match result {
             Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
-            Completion::Throw {name,message} => panic!("{tier:?}: {name}: {message}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn fixed_buffer_publication_keeps_brand_aliases_and_transfer() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            function assert(b){if(!b)throw Error("buffer")}
+            class Words extends Uint16Array {}
+            const a=new Words(5);
+            a[2]=79; Object.preventExtensions(a);
+            const b=a.subarray(2);
+            const saved=b.buffer;
+            assert(a.buffer===saved && saved instanceof ArrayBuffer);
+            assert(saved.byteLength===10 && saved.maxByteLength===10 && !saved.resizable);
+            assert(a.buffer!==new Words(5).buffer && b[0]===79);
+            b[0]=81; assert(a[2]===81);
+            const c=saved.transfer();
+            assert(b.length===0 && a.length===0 && a.buffer===saved && saved.detached);
+            assert(new Uint16Array(c)[2]===81);
+            const empty=new Uint8Array(0);
+            assert(empty.buffer.byteLength===0 && empty.buffer===empty.buffer);
+            const r=new ArrayBuffer(4,{maxByteLength:12});
+            const tracking=new Uint8Array(r);
+            assert(!Reflect.preventExtensions(tracking) && tracking.buffer===r);
+            r.resize(9); assert(tracking.length===9);
+            "ok"
+        "#,
+                false,
+            )
+            .unwrap();
+        match result {
+            Completion::Value(v) => assert_eq!(v, "ok", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
 }

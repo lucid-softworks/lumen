@@ -11,12 +11,7 @@ impl Interp {
         let Some(&info) = self.typed_arrays.get(&receiver) else {
             return;
         };
-        if !info.kind.is_bigint()
-            && !self.shared_buffers.contains_key(&info.buffer)
-            && !self.immutable_buffers.contains(&info.buffer)
-        {
-            self.array_buffers.remember(receiver, info);
-        }
+        self.cache_view(receiver, &info);
     }
 
     /// Read a numeric TypedArray key without materializing its property-key string.

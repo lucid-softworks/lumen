@@ -354,6 +354,12 @@ pub struct JitCode {
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
     _array_guards: x64::array_loop::Pins,
+    /// Alternate receiver shape checked by a scalar effect entry.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    scalar_shape: std::sync::atomic::AtomicU32,
 }
 
 impl JitCode {
