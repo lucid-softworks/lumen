@@ -192,19 +192,23 @@ impl Call {
         let entries = i.regexp_spans.sites.get(&key)?.get(..count)?;
         let array = a.borrow();
         let mut last = None;
-        for (k, entry) in entries.iter().enumerate() {
-            let hit = entry.as_ref()?;
-            let p = array.props.get_index(k as u32)?;
-            if p.accessor()
-                || !p.holds_string(&hit.input)
+        let mut entries = entries.iter();
+        if !array.props.all_indexed_data(count, |p| {
+            let Some(Some(hit)) = entries.next() else {
+                return false;
+            };
+            if !p.holds_string(&hit.input)
                 || hit.program.as_ptr() != Rc::as_ptr(&self.re)
                 || hit.global != global
             {
-                return None;
+                return false;
             }
             if let Some((whole, start)) = hit.span {
                 last = Some((&hit.input, whole, start));
             }
+            true
+        }) {
+            return None;
         }
         drop(array);
         let last = last.map(|(s, whole, start)| (s.clone(), whole, start));
@@ -441,12 +445,12 @@ pub(super) fn run(
                 *slot = Value::Num(limit);
                 return Some(());
             }
-            let array = a.borrow();
-            for k in range.clone() {
-                let p = array.props.get_index(k as u32)?;
-                if p.accessor() || !p.is_string() {
-                    return None;
-                }
+            if !a
+                .borrow()
+                .props
+                .all_indexed_data(range.len(), |p| p.is_string())
+            {
+                return None;
             }
         }
         calls.push(call);
