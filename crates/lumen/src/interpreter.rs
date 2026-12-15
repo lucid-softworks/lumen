@@ -1123,7 +1123,7 @@ pub struct Interp {
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
     pub(crate) agent: Option<Box<AgentChannels>>,
     /// TypedArray view state, keyed by the typed-array object's pointer.
-    pub(crate) typed_arrays: crate::fasthash::FastMap<usize, TaInfo>,
+    pub(crate) typed_arrays: buffers::Views,
     /// Object pointers of async generator instances (the AsyncGenerator brand).
     pub(crate) async_gens: std::collections::HashSet<usize>,
     /// The global environment's [[VarNames]]: names declared by `var`/function in global code, for
@@ -1136,9 +1136,6 @@ pub struct Interp {
     /// stale side-table entry — so the sweep can use pin membership to skip side-table probes
     /// for ordinary objects. The collection snapshot holds objects alive during eviction.
     pub(crate) gc_pins: crate::fasthash::FastMap<usize, Gc>,
-    /// The backing ArrayBuffer *object* for each TypedArray (so the `buffer` getter can return it
-    /// without storing it as an observable own property). Keyed by the TypedArray's pointer.
-    pub(crate) ta_buffer: crate::fasthash::FastMap<usize, buffers::Backing>,
     /// Each `ShadowRealm` instance owns an isolated realm (a full sub-interpreter), keyed by the
     /// ShadowRealm object's pointer. Only primitive completion values cross the boundary.
     pub(crate) shadow_realms: crate::fasthash::FastMap<usize, Box<Interp>>,
@@ -1666,7 +1663,6 @@ impl Interp {
             async_gens: std::collections::HashSet::new(),
             global_var_names: std::collections::HashSet::new(),
             gc_pins: Default::default(),
-            ta_buffer: Default::default(),
             shadow_realms: Default::default(),
             data_views: Default::default(),
             regexps: Default::default(),
@@ -4804,8 +4800,13 @@ impl Interp {
                 if self.gc_pins.remove(&ptr).is_some() {
                     self.class_info.remove(&ptr);
                     self.map_data.remove(&ptr);
-                    if self.typed_arrays.remove(&ptr).is_some() {
+                    if let Some((info, backing)) = self.typed_arrays.remove(&ptr) {
                         self.array_buffers.invalidate();
+                        // Until publication the view owns the only reference.
+                        // Evict bytes before dropping that object.
+                        if matches!(backing, buffers::Backing::Private(_)) {
+                            self.array_buffers.remove(&info.buffer);
+                        }
                     }
                     self.data_views.remove(&ptr);
                     self.regexps.remove(&ptr);
@@ -4813,12 +4814,6 @@ impl Interp {
                     self.promises.remove(&ptr);
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
-                    // An unexposed backing is kept alive solely through
-                    // the view's side table. Evict its bytes with the view
-                    // before the backing address can be reused.
-                    if let Some(buffers::Backing::Private(buffer)) = self.ta_buffer.remove(&ptr) {
-                        self.array_buffers.remove(&(Rc::as_ptr(&buffer) as usize));
-                    }
                     self.shared_buffers.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);

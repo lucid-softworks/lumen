@@ -571,11 +571,11 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
         if let Some(info) = ta_info(i, o) {
             let resizable = Rc::as_ptr(o) as usize;
             let resizable = i
-                .ta_buffer
-                .get(&resizable)
+                .typed_arrays
+                .backing(&resizable)
                 .and_then(|b| match b {
                     crate::interpreter::buffers::Backing::Private(_) => None,
-                    crate::interpreter::buffers::Backing::Published(v) => v.as_obj(),
+                    crate::interpreter::buffers::Backing::Published(v) => Some(v),
                 })
                 .is_some_and(|b| {
                     matches!(
@@ -648,9 +648,9 @@ fn ta_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Val
 
 pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
     use crate::interpreter::buffers::Backing;
-    let buffer = match i.ta_buffer.get(&ptr) {
+    let buffer = match i.typed_arrays.backing(&ptr) {
         None => return Value::Undefined,
-        Some(Backing::Published(v)) => return v.clone(),
+        Some(Backing::Published(v)) => return Value::Obj(v.clone()),
         Some(Backing::Private(o)) => o.clone(),
     };
     // No JS can access this object until the brand and independent
@@ -659,9 +659,8 @@ pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
     i.gc_pin(&buffer);
     set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
     set_internal(&buffer, "__abResizable", Value::Bool(false));
-    let value = Value::Obj(buffer);
-    i.ta_buffer.insert(ptr, Backing::Published(value.clone()));
-    value
+    i.typed_arrays.publish(ptr, buffer.clone());
+    Value::Obj(buffer)
 }
 
 /// If `v` is a Proxy, its (target, handler) pair.

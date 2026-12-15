@@ -8,7 +8,62 @@ use crate::fasthash::FastMap;
 /// from construction, so the key in every copy of TaInfo stays stable.
 pub(crate) enum Backing {
     Private(crate::value::Gc),
-    Published(crate::value::Value),
+    Published(crate::value::Gc),
+}
+
+/// A view's metadata and buffer owner move and die together. Keeping
+/// them in one allocation also makes subclass migration a single move.
+#[derive(Default)]
+pub(crate) struct Views(FastMap<usize, (crate::value::TaInfo, Backing)>);
+
+impl Views {
+    pub(crate) fn get(&self, key: &usize) -> Option<&crate::value::TaInfo> {
+        self.0.get(key).map(|v| &v.0)
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &usize) -> Option<&mut crate::value::TaInfo> {
+        self.0.get_mut(key).map(|v| &mut v.0)
+    }
+
+    pub(crate) fn backing(&self, key: &usize) -> Option<&Backing> {
+        self.0.get(key).map(|v| &v.1)
+    }
+
+    pub(crate) fn publish(&mut self, key: usize, owner: crate::value::Gc) {
+        self.0.get_mut(&key).unwrap().1 = Backing::Published(owner);
+    }
+
+    pub(crate) fn contains_key(&self, key: &usize) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&usize, &crate::value::TaInfo)> {
+        self.0.iter().map(|(k, v)| (k, &v.0))
+    }
+
+    pub(crate) fn insert(&mut self, key: usize, view: (crate::value::TaInfo, Backing)) {
+        self.0.insert(key, view);
+    }
+
+    pub(crate) fn remove(&mut self, key: &usize) -> Option<(crate::value::TaInfo, Backing)> {
+        self.0.remove(key)
+    }
+}
+
+impl std::ops::Index<&usize> for Views {
+    type Output = crate::value::TaInfo;
+    fn index(&self, key: &usize) -> &Self::Output {
+        &self.0[key].0
+    }
 }
 
 #[derive(Default)]
@@ -34,10 +89,9 @@ impl Buffers {
 
     pub(crate) fn insert(&mut self, key: usize, bytes: Vec<u8>) {
         // Growing the registry moves Vec headers but not their allocations.
-        if self.storage.contains_key(&key) {
+        if self.storage.insert(key, bytes).is_some() {
             self.invalidate();
         }
-        self.storage.insert(key, bytes);
     }
 
     pub(crate) fn remove(&mut self, key: &usize) -> Option<Vec<u8>> {

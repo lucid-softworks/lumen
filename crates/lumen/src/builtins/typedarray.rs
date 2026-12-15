@@ -1550,29 +1550,28 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
     obj.borrow().ic_plain.set(false);
-    i.typed_arrays.insert(
-        p,
-        TaInfo {
-            buffer: buf_ptr,
-            offset,
-            len,
-            kind,
-            track,
-        },
-    );
+    let info = TaInfo {
+        buffer: buf_ptr,
+        offset,
+        len,
+        kind,
+        track,
+    };
     // length / byteLength / byteOffset / buffer / BYTES_PER_ELEMENT are inherited accessors+constants,
     // not own properties: length/byteLength/byteOffset are computed in get_member, the buffer object
     // is kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
     use crate::interpreter::buffers::Backing;
+    let Value::Obj(buffer) = buf_val else {
+        unreachable!()
+    };
     let backing = if private {
         // Do not register unpinned bytes across a throwing prototype read.
-        let Value::Obj(buffer) = buf_val else { unreachable!() };
         i.array_buffers.insert(buf_ptr, vec![0u8; len * es]);
         Backing::Private(buffer)
     } else {
-        Backing::Published(buf_val)
+        Backing::Published(buffer)
     };
-    i.ta_buffer.insert(p, backing);
+    i.typed_arrays.insert(p, (info, backing));
     Ok(Value::Obj(obj))
 }
 
