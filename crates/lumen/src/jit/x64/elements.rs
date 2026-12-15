@@ -26,24 +26,25 @@ pub(super) fn read(
         a.cmp_byte_r13(-32, 8);
         a.jcc(0x85, slow);
         a.bytes(&[0x4d, 0x8b, 0x55, 0xe8]);
-        // A computed method keeps the receiver in place. Even its last
-        // owner stays live through argument evaluation and the call.
-        if !method {
-            a.bytes(&[0x49, 0x83, 0xba]);
-            a.bytes(&strong.to_le_bytes());
-            a.bytes(&[1]);
-            a.jcc(0x86, slow);
-        }
+    }
+    // A computed method call keeps the receiver below the cloned callee.
+    // Only an ordinary stack read consumes an owner on a successful probe.
+    let consume = slot.is_none() && !method;
+    if consume {
+        a.bytes(&[0x49, 0x83, 0xba]);
+        a.bytes(&strong.to_le_bytes());
+        a.bytes(&[1]);
+        a.jcc(0x86, slow);
     }
     a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]);
-    let width = if method || slot.is_some() { 16 } else { 32 };
+    let width = if consume { 32 } else { 16 };
     a.add_sp(-width);
     a.bytes(&[0xe8]);
     a.rel32(stub);
     let miss = a.label();
     a.bytes(&[0x85, 0xc0]);
     a.jcc(0x84, miss);
-    if !method && slot.is_none() {
+    if consume {
         a.bytes(&[0x49, 0xff, 0x8a]);
         a.bytes(&strong.to_le_bytes());
     }
