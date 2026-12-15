@@ -349,6 +349,33 @@ pub(super) fn emit(
     let Some(groups) = plan(source, head, jump, leaders, region) else {
         return;
     };
+    let mut frequency = [0usize; 32];
+    for g in &groups {
+        for op in &g.actions {
+            if let Action::Load(s) | Action::Store(s) = *op {
+                frequency[s as usize] += 1;
+            }
+        }
+    }
+    // The checked integer leaves reserve r8d, r9d and r10d. Do not rely
+    // on their contents across an out-of-line call.
+    let mut slots: Vec<_> = (0..32).filter(|&s| frequency[s] >= 4).collect();
+    slots.sort_unstable_by_key(|&s| std::cmp::Reverse(frequency[s]));
+    slots.truncate(
+        if region.inline.is_none() && groups.iter().any(|g| g.calls != 0) {
+            0
+        } else {
+            3
+        },
+    );
+    let home = |s: usize| slots.iter().position(|&v| v == s).map(|r| r as u8);
+    let store = |a: &mut Asm, s: usize| {
+        if let Some(r) = home(s) {
+            a.bytes(&[0x41, 0x89, 0xc0 | r]);
+        } else {
+            a.bytes(&[0x89, 0x44, 0x24, (s * 4) as u8]);
+        }
+    };
     let mut inputs = 0u32;
     let mut written = 0u32;
     for g in &groups {
@@ -383,7 +410,7 @@ pub(super) fn emit(
             a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc1]);
             a.mem(&[0x49, 0x39], 0x8f, off + 8);
             a.jcc(0x85, reject); // also rejects -0
-            a.bytes(&[0x89, 0x44, 0x24, (s * 4) as u8]);
+            store(a, s as usize);
         } else if written & (1 << s) != 0 {
             a.mem(&[0x41, 0x80], 0xbf, off);
             a.bytes(&[5]);
@@ -392,9 +419,46 @@ pub(super) fn emit(
     }
     let labels: Vec<_> = (head..=jump).map(|_| a.label()).collect();
     let mut exits = Vec::new();
+    const ANY: (i32, i32) = (i32::MIN, i32::MAX);
+    let mut ranges = [ANY; 32];
+    let mut prev = None;
     for g in groups {
         let pc = g.start;
         a.bind(labels[pc - head]);
+        if leaders[pc] {
+            ranges.fill(ANY);
+            prev = None;
+        }
+        let prior = prev.take();
+        let forward = if g.calls != 0 {
+            region.inline.as_ref().is_some_and(|leaf| {
+                g.actions.iter().all(|op| match *op {
+                    Action::Load(s) => leaf.forwards(ranges[s as usize]),
+                    Action::Literal(n) => leaf.forwards((n, n)),
+                    _ => true,
+                })
+            })
+        } else {
+            false
+        };
+        if let [expr @ .., Action::Store(s)] = &g.actions[..] {
+            prev = Some(*s);
+            ranges[*s as usize] = match expr.last().unwrap() {
+                Action::Read(_, k) => match k {
+                    TaKind::U8 => (0, u8::MAX as i32),
+                    TaKind::U16 => (0, u16::MAX as i32),
+                    TaKind::U32 => (0, i32::MAX),
+                    TaKind::I8 => (-128, 127),
+                    TaKind::I16 => (-32768, 32767),
+                    _ => ANY,
+                },
+                Action::Immediate(Op::BitAnd, n, _) if *n >= 0 => (0, *n),
+                Action::Immediate(Op::UShr, _, _) => (0, i32::MAX),
+                Action::Load(slot) => ranges[*slot as usize],
+                Action::Literal(n) => (*n, *n),
+                _ => ANY,
+            };
+        }
         let miss = a.label();
         exits.push((miss, pcs[pc]));
         let proven = inputs | facts[pc - head] as u32;
@@ -408,7 +472,13 @@ pub(super) fn emit(
                         a.bytes(&[0x0f, 0xba, 0xe3, s as u8]);
                         a.jcc(0x83, miss);
                     }
-                    a.bytes(&[0x8b, 0x44 | REG[depth] << 3, 0x24, (s * 4) as u8]);
+                    if depth != 0 || prior != Some(s) || g.calls != 0 {
+                        if let Some(r) = home(s as usize) {
+                            a.bytes(&[0x44, 0x89, 0xc0 | r << 3 | REG[depth]]);
+                        } else {
+                            a.bytes(&[0x8b, 0x44 | REG[depth] << 3, 0x24, (s * 4) as u8]);
+                        }
+                    }
                     depth += 1;
                 }
                 Literal(n) => {
@@ -425,11 +495,12 @@ pub(super) fn emit(
                 Read(i, k) => element(a, i, k, REG[depth - 1], false, miss),
                 Write(i, k) => element(a, i, k, 0, true, miss),
                 Store(s) => {
-                    a.bytes(&[0x89, 0x44, 0x24, (s * 4) as u8]);
+                    store(a, s as usize);
                     if proven & (1 << s) == 0 {
                         a.bytes(&[0x0f, 0xba, 0xeb, s as u8]);
                     }
                 }
+                Call if forward => {}
                 Call => {
                     let d = depth as u8 - 1;
                     a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | d << 3 | REG[d as usize]]);
@@ -448,8 +519,8 @@ pub(super) fn emit(
                         label
                     };
                     if let Compare(op, neg, _) = action {
-                        if g.calls != 0 {
-                            calls::commit(a, interp, g.calls);
+                        calls::commit(a, interp, g.calls);
+                        if g.calls != 0 && !forward {
                             let to = if neg { a.label() } else { target };
                             super::super::super::numeric_call::branches::branch(a, op, 2, to);
                             if neg {
@@ -484,6 +555,11 @@ pub(super) fn emit(
         a.jmp(spill);
     }
     a.bind(spill);
+    for (r, &s) in slots.iter().enumerate() {
+        if written & (1 << s) != 0 {
+            a.bytes(&[0x44, 0x89, 0x44 | (r as u8) << 3, 0x24, (s * 4) as u8]);
+        }
+    }
     a.bytes(&[0x81, 0xe3]);
     a.bytes(&written.to_le_bytes());
     let done = a.label();
@@ -564,5 +640,49 @@ mod tests {
         let expected = run(Tier::Interp);
         assert!(expected.ends_with("|42"));
         assert_eq!(run(Tier::Jit), expected);
+    }
+
+    #[test]
+    fn call_ranges_depend_on_current_view_and_function() {
+        let source = r#"
+            var src=new Uint16Array([0,65535,42,9,7,4,20,6]), dst=new Uint32Array(8);
+            function nonnegative(x){ if(x>=0) return x; return 0-x; }
+            function apply(n){
+                var i=0,h=9;
+                while(true){
+                    var a=src[i],b=src[i^1];
+                    if(nonnegative(a)<nonnegative(b)) h=(h+a)|0;
+                    else h=(h-b)|0;
+                    dst[i]=h^i;
+                    i=(i+1)|0;
+                    if(i>=n)break;
+                }
+                return h;
+            }
+            for(var j=0;j<500;++j)apply(8);
+            function check(v){if(!v)throw Error("range");}
+            check(apply(8)===9);
+            var orig=src;
+            src=new Int16Array(src.buffer);
+            check(apply(8)===9 && dst[0]===9);
+            src=orig;
+            var log=[];
+            nonnegative=new Proxy(nonnegative,{apply(f,self,args){
+                log.push(args[0]); if(log.length===5)throw 11;
+                return -args[0];
+            }});
+            try {apply(8);throw Error("missing throw");}catch(e){check(e===11);}
+            check(log.join()==="0,65535,65535,0,42" && dst[0]===(9-65535>>>0));
+            true
+        "#;
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(8);
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+            }
+        }
     }
 }

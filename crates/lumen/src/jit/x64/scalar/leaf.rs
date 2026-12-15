@@ -61,6 +61,65 @@ impl Leaf {
         a.jcc(0x85, miss);
     }
 
+    // Follow only edges proven by the caller's integer bounds. A definite
+    // return of the argument allows register forwarding. The caller still
+    // guards this function and accounts for every call and due GC poll.
+    pub(super) fn forwards(&self, bounds: (i32, i32)) -> bool {
+        let argument = (bounds.0 as f64, bounds.1 as f64, true);
+        let mut stack = Vec::new();
+        let mut pc = 0;
+        loop {
+            match self.ops[pc] {
+                Op::LoadLocal(_) => stack.push(argument),
+                Op::Const(_) => {
+                    let n = f64::from_bits(self.constants[pc].unwrap());
+                    if n.is_nan() {
+                        return false;
+                    }
+                    stack.push((n, n, false));
+                }
+                Op::Jump(to) => {
+                    pc = to as usize;
+                    continue;
+                }
+                Op::Return => return stack[0].2,
+                op @ (Op::Lt
+                | Op::Gt
+                | Op::Ge
+                | Op::Le
+                | Op::EqEq
+                | Op::StrictEq
+                | Op::NotEq
+                | Op::StrictNotEq) => {
+                    let (c, d, _) = stack.pop().unwrap();
+                    let (a, b, _) = stack.pop().unwrap();
+                    let disjoint = b < c || a > d;
+                    let equal = a == b && b == c && c == d;
+                    let (yes, no) = match op {
+                        Op::Lt => (b < c, a >= d),
+                        Op::Gt => (a > d, b <= c),
+                        Op::Le => (b <= c, a > d),
+                        Op::Ge => (a >= d, b < c),
+                        Op::EqEq | Op::StrictEq => (equal, disjoint),
+                        _ => (disjoint, equal),
+                    };
+                    let Op::JumpIfFalse(to) = self.ops[pc + 1] else {
+                        unreachable!()
+                    };
+                    if yes {
+                        pc += 2;
+                    } else if no {
+                        pc = to as usize;
+                    } else {
+                        return false;
+                    }
+                    continue;
+                }
+                _ => return false,
+            }
+            pc += 1;
+        }
+    }
     pub(super) fn emit(&self, a: &mut Asm, base: u8, miss: usize) {
         // xmm6 holds the argument. Allocate the child expression stack above
         // the live caller operands, leaving the return value in xmm[base].
