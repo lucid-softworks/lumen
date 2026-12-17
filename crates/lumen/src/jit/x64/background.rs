@@ -11,8 +11,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct Guard {
-    #[cfg(target_os = "linux")]
+pub(in crate::jit) struct Guard {
     pub frame_slots: (usize, usize),
     pub expected: usize,
     pub env: usize,
@@ -21,14 +20,13 @@ pub(super) struct Guard {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Site {
+pub(in crate::jit) struct Site {
     pub cache: usize,
     pub capture: Option<i32>,
     pub caller_frame: usize,
     pub own_pair: Option<[IcState; 2]>,
     pub preferred: Option<IcState>,
     pub guard: Option<Guard>,
-    #[cfg(target_os = "linux")]
     pub forward_args: bool,
     pub array: bool,
     pub string: bool,
@@ -62,7 +60,6 @@ impl Site {
         let mut site = Self::default();
         match chunk.jit_ops()[pc] {
             Op::Jump(_) => site.affine_loop = chunk.has_affine_loop(pc),
-            #[cfg(target_os = "linux")]
             Op::LoadLocal(s) => site.forward_args = chunk.virtual_arguments() == Some(s),
             Op::LoadCap(n) | Op::StoreCap(n) | Op::StoreCapInit(n) => {
                 let limit = i32::MAX as usize - std::mem::size_of::<crate::interpreter::Binding>();
@@ -106,7 +103,6 @@ impl Site {
                     site.array = !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
                     site.math = match name {
                         "random" => Some(crate::bytecode::INTRINSIC_MATH_RANDOM),
-                        #[cfg(target_os = "linux")]
                         "floor" => Some(crate::builtins::scalar::FLOOR),
                         "sqrt" => Some(crate::bytecode::INTRINSIC_MATH_SQRT),
                         _ => None,
@@ -145,7 +141,6 @@ impl Site {
             Op::InlineGuard(t, _) if !chunk.inline_closure_target(t) => {
                 let target = chunk.jit_inline_target(t);
                 site.guard = Some(Guard {
-                    #[cfg(target_os = "linux")]
                     frame_slots: chunk.inline_slots(t),
                     expected: target.expected,
                     env: target.expected_env,
@@ -159,15 +154,13 @@ impl Site {
     }
 }
 
-pub(super) enum Source<'a> {
+pub(in crate::jit) enum Source<'a> {
     Live(&'a Chunk),
     Owned(Snapshot),
 }
 
-pub(super) struct Snapshot {
-    #[cfg(target_os = "linux")]
+pub(in crate::jit) struct Snapshot {
     pub(super) closure_loop: Option<usize>,
-    #[cfg(target_os = "linux")]
     pub(super) closure_sum: Option<crate::bytecode::closure_sum::Plan>,
     numeric_arity: Option<usize>,
     ops: Vec<Op>,
@@ -186,13 +179,13 @@ impl Source<'_> {
             Self::Owned(s) => s.numeric_arity,
         }
     }
-    pub(super) fn jit_ops(&self) -> &[Op] {
+    pub(in crate::jit) fn jit_ops(&self) -> &[Op] {
         match self {
             Self::Live(c) => c.jit_ops(),
             Self::Owned(s) => &s.ops,
         }
     }
-    pub(super) fn site(&self, pc: usize) -> Site {
+    pub(in crate::jit) fn site(&self, pc: usize) -> Site {
         match self {
             Self::Live(c) => Site::read(c, pc),
             Self::Owned(s) => s.sites[pc],
@@ -218,13 +211,13 @@ impl Source<'_> {
                 .map(|(_, read)| *read),
         }
     }
-    pub(super) fn constant(&self, k: u32) -> Option<(u64, u64)> {
+    pub(in crate::jit) fn constant(&self, k: u32) -> Option<(u64, u64)> {
         match self {
             Self::Live(c) => c.jit_const_copyable(k).then(|| c.jit_const_bits(k)),
             Self::Owned(s) => s.constants[k as usize],
         }
     }
-    pub(super) fn jit_const_num(&self, k: u32) -> Option<u64> {
+    pub(in crate::jit) fn jit_const_num(&self, k: u32) -> Option<u64> {
         match self.constant(k) {
             Some((4, bits)) => Some(bits),
             _ => None,
@@ -319,9 +312,7 @@ pub(crate) fn poll_or_start(
         Vec::new()
     };
     let source = Snapshot {
-        #[cfg(target_os = "linux")]
         closure_loop: chunk.closure_loop().map(|p| p as *const _ as usize),
-        #[cfg(target_os = "linux")]
         closure_sum: crate::bytecode::closure_sum::Plan::build(chunk),
         numeric_arity: live.numeric_arity(),
         leaves,

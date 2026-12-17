@@ -1,7 +1,7 @@
 //! A bounded UTF-16 matcher for acyclic, non-Unicode programs. Character
 //! predicates come from the normal compiler. No match or subject is cached.
 use super::*;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 mod native;
 
 const SLOTS: usize = 16;
@@ -30,7 +30,7 @@ enum Code {
 
 #[derive(Default)]
 pub(crate) struct Program {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     native: Option<native::Native>,
     ops: Vec<Code>,
     classes: Vec<Class>,
@@ -48,7 +48,7 @@ impl Program {
         }
         let mut p = Program::default();
         p.lower(re, &re.prog, 0)?;
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         {
             p.native = native::Native::compile(&p, re);
         }
@@ -222,7 +222,7 @@ impl Program {
         mut from: usize,
         caps: &mut Slots,
     ) -> Option<bool> {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if let Some(native) = &self.native {
             return native.find(s, from, caps, re.ngroups);
         }
@@ -294,7 +294,7 @@ mod tests {
             for flags in ["g", "y", "s"] {
                 let re = Regex::new(pattern, flags).unwrap();
                 let p = Program::compile(&re).unwrap_or_else(|| panic!("{pattern}"));
-                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                #[cfg(lumen_jit)]
                 assert!(p.native.is_some());
                 for n in 0..48 {
                     let s: Vec<_> = (0..n)

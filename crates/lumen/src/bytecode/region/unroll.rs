@@ -2,7 +2,11 @@
 //! only on constants and the call site's arity. Arguments remain unknown
 //! throughout compilation. Emit fresh record allocations at the call site.
 use super::{native::*, *};
-use crate::{bytecode::UpdKind, jit::x64::Asm};
+use crate::bytecode::UpdKind;
+#[cfg(lumen_arm64)]
+use crate::jit::kernels::integer::Asm;
+#[cfg(lumen_x64)]
+use crate::jit::x64::Asm;
 
 #[derive(Clone, Copy)]
 enum Source {

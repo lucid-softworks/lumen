@@ -12,9 +12,8 @@
 //! signal a throw, which routes through a shared unwind block that consults the try-handler
 //! stack recorded by `PushHandler` templates.
 //!
-//! The mature backend emits ARM64 on desktop operating systems. A correctness-first x86-64
-//! backend emits native control flow on Intel macOS, Linux, and Windows while its hot inline
-//! templates are filled in. Other targets retain the bytecode VM.
+//! Both ARM64 and x86-64 emit native code on macOS, Linux and Windows. Shared
+//! kernels specialize hot loops and calls. Other targets retain the bytecode VM.
 
 #![cfg_attr(
     not(all(
@@ -25,6 +24,8 @@
 )]
 
 pub(crate) mod iterator_entry;
+#[cfg(lumen_jit)]
+pub(crate) mod kernels;
 pub(crate) mod local_slot;
 
 #[cfg(all(
@@ -141,7 +142,7 @@ const PACKED_LOCAL_SLOTS: bool = false;
     any(target_arch = "aarch64", target_arch = "x86_64"),
     target_os = "macos"
 ))]
-mod sys {
+pub(crate) mod sys {
     extern "C" {
         pub fn mmap(
             addr: *mut u8,
@@ -220,7 +221,7 @@ pub(crate) mod sys {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod sys {
+pub(crate) mod sys {
     use core::arch::asm;
 
     extern "C" {
@@ -283,7 +284,7 @@ mod sys {
     any(target_arch = "aarch64", target_arch = "x86_64"),
     target_os = "windows"
 ))]
-mod sys {
+pub(crate) mod sys {
     #[link(name = "kernel32")]
     extern "system" {
         fn VirtualAlloc(addr: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
@@ -323,6 +324,14 @@ mod sys {
     }
 }
 
+// All x64 code images use the same register contract. On Windows the Rust
+// caller of a sysv64 function preserves RSI, RDI and XMM6-15. Helpers in
+// the shared C table still use the platform ABI (including Win64 shadow space).
+#[cfg(target_arch = "x86_64")]
+type Entry = extern "sysv64" fn(*mut JitCtx) -> u64;
+#[cfg(target_arch = "aarch64")]
+type Entry = extern "C" fn(*mut JitCtx) -> u64;
+
 /// A finished JIT compilation: executable code plus the pc→code-offset table the unwinder uses
 /// to land on catch handlers.
 #[repr(C)]
@@ -354,6 +363,10 @@ pub struct JitCode {
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
     _array_guards: x64::array_loop::Pins,
+    #[cfg(lumen_arm64)]
+    _pair_plans: kernels::pair::Pins,
+    #[cfg(lumen_arm64)]
+    _array_plans: kernels::arrays::Pins,
     /// Alternate receiver shape checked by a scalar effect entry.
     #[cfg(all(
         target_arch = "x86_64",
@@ -362,8 +375,17 @@ pub struct JitCode {
     scalar_shape: std::sync::atomic::AtomicU32,
 }
 
+#[cfg(lumen_arm64)]
+pub(crate) use kernels::arrays::nested::direct as direct_array;
+
 impl JitCode {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_arm64)]
+    pub(crate) fn has_direct_array(&self) -> bool {
+        matches!(self._array_plans.first().map(Box::as_ref),
+            Some(kernels::arrays::Guards::Nested(p)) if p.entry.is_some())
+    }
+
+    #[cfg(lumen_x64)]
     pub(crate) fn has_array_guards(&self) -> bool {
         !self._array_guards.is_empty()
     }
@@ -469,8 +491,8 @@ pub struct JitCtx {
     /// calls may reuse its unused suffix for locals and their operand stack.
     #[cfg(target_arch = "x86_64")]
     pub stack_limit: *mut Value,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) arguments: Option<Box<x64::arguments::Pending>>,
+    #[cfg(lumen_jit)]
+    pub(crate) arguments: Option<Box<kernels::arguments::Pending>>,
 }
 
 impl JitCtx {
@@ -1214,6 +1236,11 @@ mod asm {
             let imms = 63 - shift;
             self.emit(0xD340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
         }
+        /// Narrow a byte result before testing it. The caller cannot assume
+        /// the upper bits of a bool or u8 return value are zero.
+        pub fn uxtb(&mut self, rd: u32, rn: u32) {
+            self.emit(0x5300_1c00 | (rn << 5) | rd);
+        }
         /// mov wd, wm (ORR wd, wzr, wm — zero-extends into the x register)
         pub fn mov_w(&mut self, rd: u32, rm: u32) {
             self.emit(0x2A00_03E0 | (rm << 16) | rd);
@@ -1291,7 +1318,11 @@ mod asm {
         }
 
         /// Resolve all label patches. Panics on an unbound label (a compiler bug).
-        pub fn finish(mut self) -> Vec<u32> {
+        pub fn finish(self) -> Vec<u32> {
+            self.finish_with(|_| {})
+        }
+
+        pub fn finish_with(mut self, resolve: impl FnOnce(&[Option<usize>])) -> Vec<u32> {
             // Relax imm19 branches that cannot reach after final layout. Invert the local
             // condition over an imm26 B and update every later label/patch for the inserted word.
             // Iteration matters: one insertion can push another branch just over its limit.
@@ -1345,6 +1376,7 @@ mod asm {
                     }
                 }
             }
+            resolve(&self.labels);
             self.buf
         }
     }
@@ -1725,6 +1757,15 @@ pub fn compile(
     a.ldr_imm(20, 19, 8); // sp = stack_base
     a.ldr_imm(22, 19, 24); // local slots base
 
+    if crate::bytecode::literal_factory::candidate(ops) {
+        a.mov(0, 19);
+        a.mov_imm64(
+            16,
+            crate::bytecode::literal_factory::enter as *const () as u64,
+        );
+        a.blr(16);
+        a.cbnz(0, true, l_ret_ok);
+    }
     // Branch/catch targets: a fused compare+branch may only swallow a following JumpIfFalse if
     // nothing can land on the branch op itself.
     let mut targeted = vec![false; ops.len() + 1];
@@ -1746,7 +1787,45 @@ pub fn compile(
     // ---- op templates ----
     let mut pc_insn: Vec<u32> = Vec::with_capacity(ops.len());
     let mut skip = 0usize;
+    let mut pair_plans = Vec::new();
+    let mut array_plans = Vec::new();
+    kernels::arrays::nested::prefix(
+        &mut a,
+        &kernels::Source(chunk),
+        &pc_labels,
+        &mut array_plans,
+    );
+    let trace_head = kernels::trace::candidate(ops);
+    // A forwarded load must remain a bytecode boundary even when the
+    // preceding receiver and method form a fusible expression.
+    if let Some(slot) = chunk.virtual_arguments() {
+        for (pc, op) in ops.iter().enumerate() {
+            if matches!(*op, Op::LoadLocal(s) if s == slot) {
+                targeted[pc] = true;
+            }
+        }
+    }
+    let mut retry_labels = pc_labels.clone();
+    let mut latches = vec![None; ops.len()];
+    for (jump, op) in ops.iter().enumerate() {
+        if let Op::Jump(head) = *op {
+            if (head as usize) < jump {
+                latches[head as usize] = Some(jump);
+                if chunk.has_affine_loop(jump) {
+                    targeted[jump] = true;
+                }
+            }
+        }
+    }
     for (pc, op) in ops.iter().enumerate() {
+        if trace_head == Some(pc) && skip == 0 {
+            a.mov(0, 19);
+            a.movz(1, pc as u32, 0);
+            a.mov(2, 20);
+            a.mov_imm64(16, kernels::trace::enter as *const () as u64);
+            a.blr(16);
+            a.cbnz(0, false, l_ret_ok);
+        }
         a.bind(pc_labels[pc]);
         pc_insn.push(a.here() as u32);
         if skip > 0 {
@@ -1755,6 +1834,95 @@ pub fn compile(
             skip -= 1;
             a.bind(write_fallback_labels[pc]);
             continue;
+        }
+        if matches!(op, Op::LoadName(..)) && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
+            if let Some(end) =
+                kernels::math_expr::emit(&mut a, &kernels::Source(chunk), pc, &pc_labels)
+            {
+                targeted[end] = true;
+            }
+        }
+        if matches!(op, Op::MakeRegExp(..)) {
+            // LastUses excludes captured frames and catch edges. A failed
+            // guard resumes at the literal, before any observable operation.
+            let method = match &ops[pc + 1..] {
+                [Op::StoreLocal(x), Op::LoadLocal(y), ..]
+                    if x == y && last_uses.contains(pc + 2) =>
+                {
+                    pc + 3
+                }
+                _ => pc + 1,
+            };
+            if matches!(
+                &ops[method..],
+                [
+                    Op::GetMethod(..),
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..),
+                    Op::CallWithThis(1, _),
+                    _,
+                    ..
+                ]
+            ) {
+                targeted[method + 3] = true;
+                let miss = a.new_label();
+                a.mov(0, 19);
+                a.mov_imm64(1, pc as u64);
+                a.mov(2, 20);
+                a.mov_imm64(16, crate::bytecode::jit_literal_test as *const () as u64);
+                a.blr(16);
+                a.uxtb(0, 0);
+                a.cbz(0, false, miss);
+                a.add_imm(20, 20, 16);
+                a.b(pc_labels[method + 3]);
+                a.bind(miss);
+            }
+        }
+        // Probe once on entry. A failed guard must resume the original loop
+        // without retrying on each backedge after partial progress.
+        if let Some(jump) = latches[pc] {
+            let source = kernels::Source(chunk);
+            retry_labels[pc] = a.new_label();
+            if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
+                && !kernels::search::emit(&mut a, &source, pc)
+            {
+                kernels::range_fill::emit(&mut a, &source, pc, jump);
+            }
+            if kernels::arrays::emit(&mut a, &source, &pc_labels, pc, jump, &mut array_plans) {
+                targeted[jump + 1] = true;
+            }
+            a.bind(retry_labels[pc]);
+        }
+        if matches!(op, Op::LoadLocal(_) | Op::Const(_) | Op::Undef) {
+            if let Some(end) = crate::bytecode::field_run::candidate(ops, pc) {
+                targeted[end] = true;
+                a.mov(0, 19);
+                a.movz(1, pc as u32, 0);
+                a.movz(2, ((end - pc) / 2) as u32, 0);
+                a.mov_imm64(16, crate::bytecode::field_run::enter as *const () as u64);
+                a.blr(16);
+                a.cbnz(0, false, pc_labels[end]);
+            }
+        }
+        if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
+            let miss = a.new_label();
+            targeted[end] = true;
+            a.mov(0, 19);
+            a.movz(1, pc as u32, 0);
+            a.mov(2, 20);
+            a.mov_imm64(16, crate::bytecode::region::enter as *const () as u64);
+            a.blr(16);
+            a.cbz(0, false, miss);
+            a.add_imm(20, 20, 16);
+            a.b(pc_labels[end]);
+            a.bind(miss);
+        }
+        let source = kernels::Source(chunk);
+        if matches!(op, Op::GetIter) {
+            kernels::pair::emit(&mut a, &source, &pc_labels, pc, &mut pair_plans);
+        }
+        if matches!(op, Op::LoadLocal(s) if Some(*s) == chunk.virtual_arguments()) {
+            kernels::arguments::emit(&mut a, &pc_labels, pc, l_unwind);
+            targeted[pc + 2] = true;
         }
         if !chunk.has_inline_closures() {
             mixed_loop::try_emit(
@@ -2287,7 +2455,19 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
-                a.b(pc_labels[*t as usize]);
+                if (*t as usize) < pc && chunk.has_affine_loop(pc) {
+                    a.mov(0, 19);
+                    a.movz(1, pc as u32, 0);
+                    a.mov_imm64(16, Chunk::jit_affine_loop as *const () as u64);
+                    a.blr(16);
+                    a.uxtb(0, 0);
+                    a.cbnz(0, false, pc_labels[pc + 1]);
+                }
+                a.b(if (*t as usize) < pc {
+                    retry_labels[*t as usize]
+                } else {
+                    pc_labels[*t as usize]
+                });
             }
             Op::JumpIfFalse(t) if fast & 4 != 0 => {
                 let scalar_fast_path = scalar_condition_on
@@ -2681,6 +2861,25 @@ pub fn compile(
                 a.ldurb(9, 20, -16);
                 a.cmp_imm_w(9, 6);
                 a.b_cond(C_NE, slow);
+                let width = match &ops[pc + 1..] {
+                    [Op::Add, Op::StoreNameCached(..), _, ..] => 3,
+                    [Op::StoreNameCached(..), _, ..] => 2,
+                    _ => 0,
+                };
+                if width != 0 {
+                    targeted[pc + width] = true;
+                    let miss = a.new_label();
+                    a.mov(0, 19);
+                    a.mov_imm64(1, pc as u64);
+                    a.mov(2, 20);
+                    a.mov_imm64(16, crate::bytecode::jit_append_global as *const () as u64);
+                    a.blr(16);
+                    a.uxtb(0, 0);
+                    a.cbz(0, false, miss);
+                    a.sub_imm(20, 20, width as u32 * 16);
+                    a.b(pc_labels[pc + width]);
+                    a.bind(miss);
+                }
                 emit_op_helper(&mut a, H_ADD_STRINGS, pc as u32, l_unwind);
                 a.b(done);
                 a.bind(slow);
@@ -3727,7 +3926,15 @@ pub fn compile(
         emit_direct_finish_stub(&mut a, ilayout, rc_ok && layout.rc_strong_off == 0);
     }
 
-    let words = a.finish();
+    let words = a.finish_with(|labels| {
+        for pin in &mut array_plans {
+            if let kernels::arrays::Guards::Nested(plan) = pin.as_mut() {
+                if let Some(label) = plan.entry {
+                    plan.entry = Some(labels[label].expect("bound array kernel") * 4);
+                }
+            }
+        }
+    });
     // Debug: `LUMEN_JIT_CODEDUMP=<substr>` prints the finished code words (hex, one per line)
     // of chunks whose leading slot names contain the substring — round-trip them through
     // `clang -c` + `objdump -d` for a disassembly of exactly what runs. Any value also prints
@@ -3794,6 +4001,8 @@ pub fn compile(
                 .any(|o| matches!(o, Op::LoadName(..) | Op::LoadNameForCall(..))),
             mem,
             len,
+            _pair_plans: pair_plans,
+            _array_plans: array_plans,
             pc_offsets: pc_insn.iter().map(|i| i * 4).collect(),
             max_stack,
         })
@@ -3819,7 +4028,7 @@ pub(crate) fn compile_hot(
     // The tree walker has no bytecode ICs. On a hot transition give
     // field reads one chance to collect a shape before lowering. Do not
     // delay forced compilation or a cold function entered for its loop.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_x64)]
     if _allow_background
         && !chunk.field_warmup.replace(true)
         && chunk.jit_ops().iter().any(|op| {
@@ -12357,6 +12566,16 @@ fn build_chain(
             }
             Op::SetElemLocalDrop(x) if elem_ok && in_range(*x) && vdepth >= 2 => {
                 (ChainOp::SetElem(*x as u32 * 16, false), 0, 2)
+            }
+            // A generic chain bailout would replay the addition in the VM,
+            // bypassing the string accumulator's ownership checks.
+            Op::Add
+                if matches!(
+                    &ops[pc + 1..],
+                    [Op::StoreNameCached(..), ..] | [Op::Add, Op::StoreNameCached(..), ..]
+                ) =>
+            {
+                break
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div if vdepth >= 2 => {
                 let f = match ops[pc] {
@@ -22231,16 +22450,11 @@ pub fn run(
     let seed = n_params.min(args.len());
     slots.extend_from_slice(&args[..seed]);
     slots.resize(n_slots, Value::Undefined);
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let arguments = chunk
         .virtual_arguments()
-        .map(|_| x64::arguments::Pending::new(i, args, &env));
+        .map(|_| kernels::arguments::Pending::new(i, args, &env));
     if let Some(s) = chunk.jit_arguments_slot() {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let eager = arguments.is_none();
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        let eager = true;
-        if eager {
+        if arguments.is_none() {
             slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
         }
     }
@@ -22275,7 +22489,6 @@ pub fn run(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots.as_mut_ptr(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         arguments,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
@@ -22291,7 +22504,7 @@ pub fn run(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
     unsafe { ctx.unpack_slots() };
     // Drop any operands left on the raw stack (a throw can leave temporaries).
@@ -22466,7 +22679,7 @@ pub(crate) unsafe fn run_moved_shared(
         unsafe { caller.pack_slots() };
     }
 
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(caller);
     unsafe { caller.unpack_slots() };
     let callee_final_sp = caller.final_sp;
@@ -22577,10 +22790,17 @@ pub(crate) unsafe fn run_moved_env(
     frame: (usize, usize),
 ) -> Result<Value, Abrupt> {
     let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     if chunk.virtual_arguments().is_some() {
         // The borrowed entry clones the list into its own activation.
-        let result = run(i, chunk, code, unsafe { &*definition_env }, this_val, args_ref);
+        let result = run(
+            i,
+            chunk,
+            code,
+            unsafe { &*definition_env },
+            this_val,
+            args_ref,
+        );
         unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(args, argc)) };
         return result;
     }
@@ -22687,7 +22907,7 @@ unsafe fn run_moved_inner(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots_ptr,
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         arguments: None,
         #[cfg(target_arch = "x86_64")]
         stack_limit: if legacy.is_none() {
@@ -22709,7 +22929,7 @@ unsafe fn run_moved_inner(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
     unsafe { ctx.unpack_slots() };
     unsafe {

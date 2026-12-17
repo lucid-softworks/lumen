@@ -247,13 +247,11 @@ impl Values {
             return;
         }
         let Some(root) = root else { return };
-        if cfg!(windows)
-            || !rest.iter().any(|op| match *op {
-                Op::GetPropThis(..) => root.is_none(),
-                Op::GetPropLocal(s, ..) => root == Some(s),
-                _ => false,
-            })
-        {
+        if !rest.iter().any(|op| match *op {
+            Op::GetPropThis(..) => root.is_none(),
+            Op::GetPropLocal(s, ..) => root == Some(s),
+            _ => false,
+        }) {
             return;
         }
         if let Some(index) = self
@@ -283,9 +281,6 @@ impl Values {
     }
 
     fn remember(&mut self, a: &mut Asm, path: Path, src: u8, rest: &[Op]) {
-        if cfg!(windows) {
-            return;
-        }
         // Only allocate for values with another possible use. False
         // positives cost a move, never a skipped guard on a different path.
         if !rest.iter().any(|op| match *op {

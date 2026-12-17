@@ -74,9 +74,6 @@ impl Plan {
                 continue;
             }
             if memory {
-                if cfg!(windows) {
-                    return None;
-                }
                 match ops[pc] {
                     Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard)
                         if tested && depth == 0 =>
@@ -346,7 +343,7 @@ impl Plan {
         }
         // Only one externally visible location may be written. With no other
         // heap inputs, aliasing cannot make a hoisted read stale.
-        let regs = if (!memory && inputs.is_empty() && call.is_none()) || cfg!(windows) {
+        let regs = if !memory && inputs.is_empty() && call.is_none() {
             6
         } else {
             8

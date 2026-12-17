@@ -22,6 +22,18 @@ fn hash_tree(dir: &Path, hash: &mut DefaultHasher) {
 }
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    for (name, enabled) in [
+        ("lumen_jit", matches!(arch.as_str(), "x86_64" | "aarch64")),
+        ("lumen_x64", arch == "x86_64"),
+        ("lumen_arm64", arch == "aarch64"),
+    ] {
+        println!("cargo:rustc-check-cfg=cfg({name})");
+        if enabled && matches!(os.as_str(), "linux" | "macos" | "windows") {
+            println!("cargo:rustc-cfg={name}");
+        }
+    }
     let mut hash = DefaultHasher::new();
     hash_tree(Path::new("src"), &mut hash);
     println!(

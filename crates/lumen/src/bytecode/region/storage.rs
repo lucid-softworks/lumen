@@ -1,7 +1,11 @@
 //! Arena operations for lexical scopes, closures, and indexed storage.
 use super::native::*;
 use super::*;
-use crate::{bytecode::CapInit, jit::x64::Asm};
+use crate::bytecode::CapInit;
+#[cfg(lumen_arm64)]
+use crate::jit::kernels::integer::Asm;
+#[cfg(lumen_x64)]
+use crate::jit::x64::Asm;
 
 pub(super) fn reserve(a: &mut Asm, n: usize, fail: usize) {
     // eax is the old frontier. Commit only if the entire allocation fits.

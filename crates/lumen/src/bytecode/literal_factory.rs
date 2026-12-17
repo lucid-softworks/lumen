@@ -491,13 +491,13 @@ thread_local! {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(lumen_jit)]
 pub(crate) struct Recipe {
     template: Rc<LiteralObject>,
     strings: Rc<[Text]>,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(lumen_jit)]
 impl Recipe {
     // The caller verifies all free function references against the global
     // binding on every entry. No name cache or JS frame is needed here.

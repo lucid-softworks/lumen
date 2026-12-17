@@ -285,7 +285,8 @@ the same combined script on each engine with a 15-minute timeout. To use a
 local checkout instead, set `JS_ENGINE_BENCHMARK_DIR` to its root. Compare
 scores on the same machine. The public Ubuntu leaderboard uses its own hardware.
 
-On Linux x86-64 the graph JIT can trace a method loop over private objects.
+On x86-64 and ARM64 across Linux, macOS and Windows, the graph JIT can
+trace a method loop over private objects.
 It records branches and object addresses, then emits native code that runs
 the loop on a fresh graph for every call. A failed guard discards the private
 graph and falls back to ordinary execution. To isolate the cost of tracing,

@@ -6,7 +6,7 @@ use super::{
     Value, View,
 };
 
-const TEMP: u8 = if cfg!(windows) { 5 } else { 7 };
+const TEMP: u8 = 7;
 
 pub(in crate::jit) struct Data {
     counter: u16,
@@ -288,7 +288,7 @@ pub(super) fn emit(
     let Guards::Indexed(data) = &*pin else {
         unreachable!()
     };
-    let shadow = if cfg!(windows) { 32 } else { 0 };
+    let shadow = 0;
     let arrays = data.arrays.len() + data.fields.len();
     let size = (shadow + arrays * 32 + data.names.len() * 8).next_multiple_of(16) as u32;
     let miss = a.label();
@@ -301,7 +301,7 @@ pub(super) fn emit(
     // most frequently accessed mutable locals there across branches.
     // Initialize all homes before entry and flush even on a side exit.
     let mut homes = Vec::new();
-    if !cfg!(windows) {
+    {
         let body = &ops[start..jump];
         for &slot in &data.scalars {
             if body

@@ -490,12 +490,22 @@ impl Plan {
     /// Safety: the matched call IC is live, including its callee and environment.
     pub(crate) unsafe fn run(&self, i: &mut Interp, ic: &super::CallIc, arg: i32) -> Option<f64> {
         let scope = (*ic.env).try_borrow().ok()?;
-        // bind_reader resolved this exact lexical name in this environment.
-        // Generation guards preserve the address. Re-read the live value.
-        if ic.binding.is_null() || scope.vars.generation() != ic.binding_gen {
-            return None;
-        }
-        let input = &*ic.binding;
+        #[cfg(lumen_x64)]
+        let input = {
+            // bind_reader resolved this exact lexical name in this environment.
+            // Generation guards preserve the address. Re-read the live value.
+            if ic.binding.is_null() || scope.vars.generation() != ic.binding_gen {
+                return None;
+            }
+            &*ic.binding
+        };
+        #[cfg(lumen_arm64)]
+        let input = {
+            if scope.with_obj.is_some() {
+                return None;
+            }
+            scope.vars.get(&self.input)?
+        };
         if !input.initialized || input.import_ref.is_some() {
             return None;
         }

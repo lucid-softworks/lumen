@@ -1397,21 +1397,20 @@ impl Property {
 
     /// Compare a data property without creating a temporary string owner.
     #[inline]
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn string_equals(&self, other: &crate::lstr::LStr) -> bool {
         if !self.is_string() {
             return false;
         }
         // The tag proves this is an LStr word. The borrowed property owns
         // it throughout the comparison, so this view must never drop it.
-        let text = std::mem::ManuallyDrop::new(unsafe {
-            self.packed.read_word::<crate::lstr::LStr>()
-        });
+        let text =
+            std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<crate::lstr::LStr>() });
         *text == *other
     }
 
     #[inline]
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn object_identity(&self) -> Option<usize> {
         if self.packed.tag() != PACK_OBJ {
             return None;
@@ -1428,7 +1427,7 @@ impl Property {
         self.packed.unpack()
     }
     #[inline]
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn set_mirrored_int(&mut self, value: i32) {
         // The dense numeric mirror proves that the old value has no
         // owned payload, and every i32 has a non-tagged f64 encoding.
@@ -1501,14 +1500,14 @@ impl Property {
 pub(crate) mod gc_edges;
 mod props;
 pub use props::Props;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(lumen_jit)]
 pub(crate) use props::RecordGraph;
 pub(crate) use props::{
     bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr, MIRROR_ALL_I32,
     MIRROR_NO_HOLES, MIRROR_OK,
 };
 use props::{DenseBuffers, DenseStorage};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
 pub(crate) use props::{Literal, LiteralObject};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

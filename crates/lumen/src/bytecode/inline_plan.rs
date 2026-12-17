@@ -31,7 +31,7 @@ pub(crate) fn plan_inlines(
 ) -> crate::fasthash::FastMap<u32, InlinePlanEntry> {
     // Splicing ordinary calls over an active native region would discard
     // the guarded graph compiled for that site.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     if super::region::active(chunk) {
         return Default::default();
     }
@@ -48,7 +48,7 @@ pub(crate) fn plan_inlines(
         .and_then(|v| v.parse().ok())
         .unwrap_or(if pipeline {
             1024
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        } else if cfg!(lumen_x64)
             && chunk.ops.len() > INLINE_SOURCE_OP_BUDGET - 96
             && chunk
                 .ops
@@ -76,7 +76,7 @@ pub(crate) fn plan_inlines(
 // contain indexed loops. This makes consecutive loops visible together
 // without duplicating the whole pipeline at each of its callers.
 fn loop_pipeline(chunk: &Chunk) -> bool {
-    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    cfg!(lumen_jit)
         && chunk.ops.len() <= 48
         && chunk
             .call_caches
@@ -137,10 +137,19 @@ fn plan_inlines_at(
                 // including calls in its prologue and tail. All splices
                 // still share the pipeline's source-op budget.
                 96
-            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && depth > 0 {
+            } else if depth > 0
+                && (cfg!(lumen_x64)
+                    || (cfg!(lumen_arm64)
+                        && chunk.ops.iter().all(closure_op)
+                        && chunk
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, Op::LoadNameForCall(..)))))
+            {
                 // Nested splices duplicate the callee in every enclosing caller.
                 // Keep the full budget for direct calls, but limit expansion down
-                // a call chain where x64 guards and fallback code accumulate.
+                // a call chain where guards and fallback code accumulate. ARM64
+                // method regions need the full budget to recognize linked dispatch.
                 48
             } else {
                 96
@@ -162,7 +171,7 @@ fn plan_inlines_at(
     // Spend the shared budget on repeated calls before straight-line setup.
     let sites = chunk.call_caches.iter().enumerate();
     let mut repeated = Vec::new();
-    if cfg!(target_arch = "x86_64") && !chunk.call_caches.is_empty() {
+    if (cfg!(lumen_x64) || pipeline) && !chunk.call_caches.is_empty() {
         for c in chunk.loop_calls(usize::MAX) {
             repeated.resize(chunk.call_caches.len(), false);
             repeated[c as usize] = true;
@@ -171,7 +180,7 @@ fn plan_inlines_at(
     // The register entry is already guarded by callee identity and arity.
     // A bytecode splice splits the surrounding numeric expression with
     // InlineGuard and activation setup, forcing a loop exit on every call.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_x64)]
     let numeric_loop = depth == 0 && !repeated.is_empty() && chunk.has_view_feedback();
     let in_loop = |idx: usize| repeated.get(idx).copied().unwrap_or(false);
     for (idx, site) in sites
@@ -179,7 +188,7 @@ fn plan_inlines_at(
         .filter(|(idx, _)| in_loop(*idx))
         .chain(sites.filter(|(idx, _)| !in_loop(*idx)))
     {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_x64)]
         if numeric_loop && in_loop(idx) {
             if let [(0, ic)] = filled(site).as_slice() {
                 if ic.n_params == 1 && ic.direct & super::CALL_IC_NUMERIC != 0 {
@@ -242,9 +251,7 @@ impl Planner<'_> {
                 chunk,
                 ic,
                 max_ops,
-                cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                    && shared_closure
-                    && global_closure,
+                cfg!(lumen_jit) && shared_closure && global_closure,
             ) {
                 Ok(chunk) => chunk,
                 Err(why) => skip!(log, idx, why),
@@ -256,7 +263,7 @@ impl Planner<'_> {
             // Pipeline stages often run before their wrapper gets hot. Keep
             // them and their helpers eligible under the shared pipeline budget
             // even when their standalone machine code is already available.
-            if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            if cfg!(lumen_x64)
                 && !in_loop
                 && !self.pipeline
                 && callee_chunk.ops.len() > 12
@@ -355,9 +362,7 @@ impl Planner<'_> {
 // two read opcodes below can depend on a lexical environment. The compiler
 // checks the emitted body again before publishing the splice.
 fn closure_candidate(chunk: &Chunk) -> bool {
-    cfg!(all(target_arch = "x86_64", target_os = "linux"))
-        && chunk.ops.len() <= 24
-        && chunk.ops.iter().all(closure_op)
+    cfg!(lumen_jit) && chunk.ops.len() <= 24 && chunk.ops.iter().all(closure_op)
 }
 
 pub(super) fn closure_op(op: &Op) -> bool {
@@ -410,8 +415,8 @@ fn eligible<'a>(
     if std::ptr::eq(&**callee_chunk, chunk) {
         return Err("self-recursion");
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    if crate::jit::x64::trace::candidate(&callee_chunk.ops).is_some() {
+    #[cfg(lumen_jit)]
+    if crate::jit::kernels::trace::candidate(&callee_chunk.ops).is_some() {
         return Err("preserve numeric array loop entry");
     }
     if callee_chunk.ops.len() > max_ops

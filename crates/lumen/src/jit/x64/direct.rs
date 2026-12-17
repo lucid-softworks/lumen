@@ -70,7 +70,6 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     if let Some(caller) = i.fn_frames.last_mut() {
         caller.inline = caller_frame;
     }
-    #[cfg(target_os = "linux")]
     if ic.direct & (crate::bytecode::CALL_IC_GRAPH_PROBE | crate::bytecode::CALL_IC_ARRAY_LOOP) != 0
         || (method
             && ic.uses_this
@@ -155,7 +154,7 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
     };
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = std::mem::transmute(ic.code_mem);
+    let entry: crate::jit::Entry = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
     (*raw).this_raw = s.this;
     // Release the receiver before a pending tail call can re-enter JS.
@@ -199,7 +198,6 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     result.add(1) as usize
 }
 
-#[cfg(target_os = "linux")]
 #[inline(never)]
 unsafe fn specialized(
     i: &mut crate::interpreter::Interp,

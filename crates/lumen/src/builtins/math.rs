@@ -331,7 +331,7 @@ macro_rules! scalar_methods {
             }
         )+
 
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         pub(crate) mod scalar {
             use super::*;
 
@@ -364,10 +364,17 @@ macro_rules! scalar_methods {
 
             // Only pure unary Math operations can run in a numeric fill.
             // Other scalar tags can have different coercion or exit rules.
-            pub(crate) fn unary_intrinsic(native: usize) -> Option<extern "C" fn(f64) -> f64> {
+            #[cfg(lumen_arm64)]
+            type Unary = extern "C" fn(f64) -> f64;
+            #[cfg(lumen_x64)]
+            type Unary = extern "sysv64" fn(f64) -> f64;
+            pub(crate) fn unary_intrinsic(native: usize) -> Option<Unary> {
                 $(
                     if native == $entry as *const () as usize {
-                        extern "C" fn apply(n: f64) -> f64 {
+                        #[cfg(lumen_arm64)]
+                        extern "C" fn apply(n:f64)->f64 { n.$op() }
+                        #[cfg(lumen_x64)]
+                        extern "sysv64" fn apply(n: f64) -> f64 {
                             n.$op()
                         }
                         return Some(apply);

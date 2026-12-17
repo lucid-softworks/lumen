@@ -148,7 +148,7 @@ impl Plan {
                     steps.push(Step::Read(stack.len() as u8, f.offset));
                     stack.push(f.written.unwrap_or(Kind::Number));
                 }
-                Op::JumpIfFalse(t) if leaf && cfg!(target_os = "linux") => {
+                Op::JumpIfFalse(t) if leaf => {
                     if stack.pop()? != Kind::Boolean
                         || (t as usize) <= pc
                         || t as usize > body.len()

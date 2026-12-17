@@ -49,7 +49,7 @@ impl Views {
         super::super::typed::probe(a, layout, miss, None);
         a.bytes(&[0x83, 0xf9, kind as u8]);
         a.jcc(0x85, miss);
-        if !cfg!(windows) && self.0.len() + self.1 < 8 {
+        if self.0.len() + self.1 < 8 {
             a.bytes(&[0x66, 0x4d, 0x0f, 0x6e, 0xc0 | (self.0.len() as u8) << 3]);
             self.0.push((name, kind));
         }

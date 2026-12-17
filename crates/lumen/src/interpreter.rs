@@ -4680,7 +4680,7 @@ impl Interp {
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
     /// object's aliased parameter scope, and a class constructor's field-initializer environment.
     fn visit_scope_edges(&self, o: &Gc, mut visit: impl FnMut(&Env)) {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if let Some(factory) = o.borrow().props.arrow_factory() {
             visit(&factory.parent);
         }
@@ -5714,7 +5714,7 @@ impl Interp {
                     let l = interp_layout(self);
                     self.interp_layout.set(l);
                 }
-                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                #[cfg(lumen_x64)]
                 chunk.seed_entry_fields(&this_val, args);
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
@@ -5761,6 +5761,47 @@ impl Interp {
         r
     }
 
+    // The caller has checked callee identity and realm. A function-keyed
+    // hit can refer to a different closure, so use the live environment.
+    #[cfg(lumen_arm64)]
+    unsafe fn try_closure_reduction(
+        &mut self,
+        mut ic: crate::bytecode::CallIc,
+        env: *const RefCell<Scope>,
+        this_slot: *const Value,
+        args: *mut Value,
+        argc: usize,
+    ) -> Option<Value> {
+        if argc != 1
+            || self.constructing
+            || self.multi_realm()
+            || self.depth + 1 >= MAX_EVAL_DEPTH
+            || crate::bytecode::jit_opstat_enabled()
+            || crate::bytecode::jit_callstat_enabled()
+            || !matches!(*this_slot, Value::Undefined)
+        {
+            return None;
+        }
+        let chunk = &**ic.chunk;
+        let Value::Num(n) = *args else { return None };
+        let x = n as i32;
+        if (x as f64).to_bits() != n.to_bits() {
+            return None;
+        }
+        ic.env = env;
+        let result = if let Some(p) = chunk.closure_loop() {
+            Value::Num(p.run(self, &ic, x)?)
+        } else {
+            chunk
+                .closure_sum
+                .get_or_init(|| crate::bytecode::closure_sum::Plan::build(chunk))
+                .as_ref()?
+                .run(self, std::slice::from_ref(&*args))?
+        };
+        // Both inputs are unowned scalars (undefined and Number).
+        Some(result)
+    }
+
     /// A needs-env IC hit ([`crate::bytecode::CALL_IC_NEEDS_ENV`]): same guards and frame
     /// bookkeeping as [`Interp::call_jit_committed`]. The activation is built before the owned
     /// arguments move into a fixed JIT frame, so captured values are cloned only where required
@@ -5776,6 +5817,10 @@ impl Interp {
         args: *mut Value,
         argc: usize,
     ) -> Result<Value, Abrupt> {
+        #[cfg(lumen_arm64)]
+        if let Some(value) = self.try_closure_reduction(ic, env_ptr, this_slot, args, argc) {
+            return Ok(value);
+        }
         let drop_args = || unsafe {
             for k in 0..argc {
                 std::ptr::drop_in_place(args.add(k));
@@ -5809,14 +5854,16 @@ impl Interp {
         // belongs to whichever closure instance filled the entry).
         let env = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(env_ptr) });
         let chunk = unsafe { &*ic.chunk };
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         // The live callee keeps the original Function alive on both IC paths.
         // Try the original bytecode before creating an activation or moving args.
         if !saved_ctor && !ic.func.is_null() && chunk.jit_runs.get() >= 3 {
             let func = unsafe { &*ic.func };
-            if let Some(value) = crate::jit::x64::graph::private::run(self, func, &env, unsafe {
-                std::slice::from_raw_parts(args, argc)
-            }) {
+            if let Some(value) =
+                crate::jit::kernels::graph::private::run(self, func, &env, unsafe {
+                    std::slice::from_raw_parts(args, argc)
+                })
+            {
                 self.fn_frames.pop();
                 self.constructing = saved_ctor;
                 self.new_target = saved_nt;
@@ -5910,10 +5957,14 @@ impl Interp {
         if argc == 1 && self.pending_tail.is_none() {
             use crate::value::NativeFn;
             let converted = match unsafe { &*args } {
-                Value::Num(x) if std::ptr::fn_addr_eq(nf, crate::builtins::nf_bigint as NativeFn) => {
+                Value::Num(x)
+                    if std::ptr::fn_addr_eq(nf, crate::builtins::nf_bigint as NativeFn) =>
+                {
                     crate::bigint::JsBigInt::from_f64(*x).map(Value::BigInt)
                 }
-                Value::BigInt(x) if std::ptr::fn_addr_eq(nf, crate::builtins::nf_number as NativeFn) => {
+                Value::BigInt(x)
+                    if std::ptr::fn_addr_eq(nf, crate::builtins::nf_number as NativeFn) =>
+                {
                     Some(Value::Num(x.to_f64()))
                 }
                 _ => None,
@@ -5928,7 +5979,10 @@ impl Interp {
         // native identity keeps overridden methods and codePointAt on
         // their ordinary paths. Depth and collection checks already ran.
         if argc == 1
-            && std::ptr::fn_addr_eq(nf, crate::builtins::nf_char_code_at as crate::value::NativeFn)
+            && std::ptr::fn_addr_eq(
+                nf,
+                crate::builtins::nf_char_code_at as crate::value::NativeFn,
+            )
             && self.pending_tail.is_none()
         {
             if let (Value::Str(s), Value::Num(index)) = unsafe { (&*this_slot, &*args) } {
@@ -5980,6 +6034,10 @@ impl Interp {
         if ic.direct & crate::bytecode::CALL_IC_NEEDS_ENV != 0 {
             return unsafe { self.call_jit_env_committed(ic, ic.env, this_slot, args, argc) };
         }
+        #[cfg(lumen_arm64)]
+        if let Some(value) = self.try_closure_reduction(ic, ic.env, this_slot, args, argc) {
+            return Ok(value);
+        }
         // --- committed: identical to call_jit_fast's committed path ---
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -6002,13 +6060,31 @@ impl Interp {
             }
             return Err(e);
         }
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_arm64)]
+        if ic.direct & crate::bytecode::CALL_IC_ARRAY_LOOP != 0
+            && !self.constructing
+            && matches!(*this_slot, Value::Obj(_))
+            && !crate::bytecode::jit_opstat_enabled()
+            && !crate::bytecode::jit_callstat_enabled()
+            && crate::jit::direct_array(
+                self,
+                &ic,
+                &*this_slot,
+                std::slice::from_raw_parts_mut(args, argc.min(ic.n_params as usize)),
+            )
+        {
+            self.depth -= 1;
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(args, argc));
+            std::ptr::drop_in_place(this_slot.cast_mut());
+            return Ok(Value::Undefined);
+        }
+        #[cfg(lumen_jit)]
         if ic.env == Rc::as_ptr(&self.global_env) && !self.constructing {
             let chunk = unsafe { &*ic.chunk };
             if chunk.jit_runs.get() == 4 || chunk.numeric_trace.get().is_some() {
                 let inputs = unsafe { std::slice::from_raw_parts(args, argc) };
                 if let Some(value) =
-                    crate::jit::x64::trace::run(self, chunk, unsafe { &*this_slot }, inputs)
+                    crate::jit::kernels::trace::run(self, chunk, unsafe { &*this_slot }, inputs)
                 {
                     self.depth -= 1;
                     unsafe {
@@ -6021,7 +6097,7 @@ impl Interp {
                 }
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if !self.constructing {
             // The graph entry borrows the inputs. Consume the receiver and
             // every argument exactly once after successful publication.
@@ -6130,24 +6206,24 @@ impl Interp {
             return;
         }
         let global_env = self.global_env.clone();
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if matches!(chunk.numeric_trace.get(), Some(Some(_))) {
             return;
         }
         let plan = crate::bytecode::plan_inlines(chunk, func, &global_env, caller_env);
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         let graph = (!(func.is_arrow && chunk.uses_this())
             && (caller_env == Rc::as_ptr(&global_env)
                 || ((chunk.uses_this() || _args.iter().any(|v| matches!(v, Value::Obj(_))))
-                    && crate::jit::x64::graph::local_inputs(chunk))))
-        .then(|| crate::jit::x64::graph::compile_call(self, chunk, _receiver, _args))
+                    && crate::jit::kernels::graph::local_inputs(chunk))))
+        .then(|| crate::jit::kernels::graph::compile_call(self, chunk, _receiver, _args))
         .flatten();
         #[cfg(target_arch = "x86_64")]
         let specialize_views = chunk.has_view_feedback();
         #[cfg(not(target_arch = "x86_64"))]
         let specialize_views = false;
         if plan.is_empty() && !specialize_views {
-            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            #[cfg(lumen_jit)]
             if let Some(code) = graph {
                 let _ = chunk.graph_code.set(code);
             }
@@ -6169,7 +6245,7 @@ impl Interp {
                 );
             }
             chunk2.pin_inline_callees(self);
-            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            #[cfg(lumen_jit)]
             if let Some(code) = graph {
                 let _ = chunk2.graph_code.set(code);
             }
@@ -7006,7 +7082,6 @@ impl Interp {
                     #[cfg(target_arch = "x86_64")]
                     let entry = {
                         let mut entry = entry;
-                        #[cfg(target_os = "linux")]
                         if needs_env && code.numeric_entry != 0 {
                             // A closed reduction may eliminate the activation.
                             // Keep NEEDS_ENV for the checked fallback on a miss.

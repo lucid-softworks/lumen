@@ -77,7 +77,7 @@ impl Drop for InlinePacked {
 // independently on its first write. No JS references are held by the data.
 #[derive(Clone)]
 pub(super) struct Column {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(super) factory: Option<crate::bytecode::closure_loop::Factory>,
     pub(super) data: std::sync::Arc<Vec<f64>>,
     pub(super) offset: usize,
@@ -88,7 +88,7 @@ pub(super) struct Column {
 impl Column {
     fn properties(&self) -> &Vec<Property> {
         self.properties.get_or_init(|| {
-            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            #[cfg(lumen_jit)]
             if let Some(factory) = &self.factory {
                 return self.data.iter().map(|&n| factory.make(n)).collect();
             }
@@ -151,7 +151,7 @@ impl Clone for DenseStorage {
         // Generic clones can contain heap edges or writable JIT buffers.
         // Only compiler-proven primitive literals may share their slots.
         // A shallow copy must share the identities of retained functions.
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if let Some(column) = &self.column {
             if column.factory.is_some() {
                 column.properties();

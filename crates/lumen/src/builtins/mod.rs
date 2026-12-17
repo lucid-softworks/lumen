@@ -27,7 +27,7 @@ mod globals;
 mod host;
 mod json;
 mod math;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) use math::scalar;
 mod primitives;
 pub(crate) use primitives::{nf_bigint, nf_number};
@@ -43,9 +43,9 @@ mod typedarray;
 mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
-pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
+pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
@@ -9005,7 +9005,9 @@ fn install_string(it: &mut Interp) {
                     Some(limit.min(chars.len()))
                 } else {
                     let end = limit.saturating_add(units.len()).min(chars.len());
-                    chars[..end].windows(units.len()).rposition(|w| w == &*units)
+                    chars[..end]
+                        .windows(units.len())
+                        .rposition(|w| w == &*units)
                 }
             }
         };

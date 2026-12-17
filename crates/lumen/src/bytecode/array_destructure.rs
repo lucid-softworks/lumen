@@ -149,13 +149,13 @@ pub(super) fn assign_pair(
 }
 
 /// Share the realm checks across a non-reentrant walk of ordinary array pairs.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) struct PairReader<'a> {
     proto: &'a Gc,
     key: String,
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 impl<'a> PairReader<'a> {
     pub(crate) fn new(i: &'a Interp) -> Option<Self> {
         let key = literal_iterator(i)?;
