@@ -16,13 +16,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
-      - name: Use the OpenSSL installation shipped with Git for Windows
+      - name: Install OpenSSL 3.5 for Windows x64
         shell: pwsh
+        working-directory: ${{ runner.temp }}
         run: |
-          $root = Join-Path $env:ProgramFiles 'Git\mingw64'
+          $package = 'openssl-3.5.10-hcddeb53_0'
+          $sha256 = '9573f874b2873e225e42fff83afa3c37dadab6d4cdf7b511385dbcaef3248d61'
+          Invoke-WebRequest "https://conda.anaconda.org/conda-forge/win-64/$package.conda" -OutFile openssl.zip
+          if ((Get-FileHash openssl.zip -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'OpenSSL package checksum mismatch'
+          }
+          Expand-Archive openssl.zip -DestinationPath openssl
+          Set-Location openssl
+          7z x "pkg-$package.tar.zst"
+          tar -xf "pkg-$package.tar" Library/bin
+          $root = Join-Path $PWD 'Library'
           foreach ($file in 'libssl-3-x64.dll','libcrypto-3-x64.dll','openssl.exe') {
             Get-Item "$root\bin\$file" -ErrorAction Stop
           }
+          # The localhost TLS fixtures supply their own subject and SAN.
+          Set-Content "$root\openssl.cnf" "[req]`ndistinguished_name = dn`n[dn]"
+          "OPENSSL_CONF=$root\openssl.cnf" >> $env:GITHUB_ENV
           & "$root\bin\openssl.exe" version
           "OPENSSL_DIR=$root" >> $env:GITHUB_ENV
           "$root\bin" >> $env:GITHUB_PATH
