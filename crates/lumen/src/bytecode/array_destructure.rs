@@ -171,6 +171,21 @@ pub(super) fn assign_pair(
     Ok(())
 }
 
+/// Read an ordinary array of own, exact signed integers without invoking JS.
+#[cfg(lumen_jit)]
+pub(super) fn dense_integers<'a>(b: &'a crate::value::Object, proto: &Gc) -> Option<&'a [f64]> {
+    if !matches!(b.exotic, Exotic::Array)
+        || !b.ic_plain.get()
+        || !Rc::ptr_eq(b.proto.as_ref()?, proto)
+    {
+        return None;
+    }
+    let length = b.props.get("length")?;
+    let data = b.props.int_slice()?;
+    (!length.accessor() && matches!(length.value(), Value::Num(n) if n == data.len() as f64))
+        .then_some(data)
+}
+
 /// Share the realm checks across a non-reentrant walk of ordinary array pairs.
 #[cfg(lumen_jit)]
 pub(crate) struct PairReader<'a> {
@@ -189,17 +204,10 @@ impl<'a> PairReader<'a> {
     }
 
     pub(crate) fn integers<'b>(&self, b: &'b crate::value::Object) -> Option<&'b [f64]> {
-        if !matches!(b.exotic, Exotic::Array)
-            || !b.ic_plain.get()
-            || !Rc::ptr_eq(b.proto.as_ref()?, self.proto)
-            || b.props.get(&self.key).is_some()
-        {
+        if b.props.get(&self.key).is_some() {
             return None;
         }
-        let length = b.props.get("length")?;
-        let data = b.props.int_slice()?;
-        (!length.accessor() && matches!(length.value(), Value::Num(n) if n == data.len() as f64))
-            .then_some(data)
+        dense_integers(b, self.proto)
     }
 
     pub(crate) fn read(&self, input: &Value) -> Option<[Value; 2]> {
