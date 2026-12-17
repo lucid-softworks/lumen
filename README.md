@@ -82,9 +82,8 @@ On top of that:
   `crates/lumen-web/src/lib.rs` for what's implemented vs. deferred (streams, `Blob`/
   `FormData`, `URLPattern`, …).
 
-  `fetch` speaks HTTP/1.1 over `std::net`. **`https:` is not supported**: TLS cannot be
-  implemented on std alone and no third-party crate is permitted, so `https` URLs reject with
-  a clear error; plain `http` works.
+  `fetch` speaks HTTP/1.1 over `std::net`. HTTPS uses dynamically loaded OpenSSL
+  with peer and hostname verification.
 
   `Lumen.serve((request) => Response)` is the matching HTTP/1.1 **server** — not a WinterTC API,
   but the cross-runtime `serve(handler)` convention (Deno/Bun/Workers), so a Hono app runs with
@@ -158,8 +157,61 @@ Windows x86_64 builds publish the standalone engine only, as
 `lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
 [release assets](https://github.com/lucid-softworks/lumen/releases) and run it with
 `.\lumen-x86_64-pc-windows-msvc.exe file.js` in PowerShell. The engine has no runtime/host
-APIs; `lumen-cli` and the install script are not supported on Windows while the runtime
-depends on the Unix-only TLS backend.
+APIs. For embedding, build `lumen-runtime` from source with the Windows x64 MSVC toolchain.
+
+Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. Install it under
+`C:\Program Files\OpenSSL-Win64` or set `OPENSSL_DIR` to the absolute installation
+directory containing `bin\libssl-3-x64.dll` and `bin\libcrypto-3-x64.dll`. The DLLs
+are loaded on demand. Verified clients use OpenSSL's [Windows ROOT store loader](https://docs.openssl.org/3.4/man7/OSSL_STORE-winstore/).
+The PowerShell build and test commands are
+
+```powershell
+cargo build -p lumen-runtime
+cargo test -p lumen-runtime --test embedding
+cargo test -p lumen-tls
+```
+
+## Embedding JavaScript in Rust
+
+`Runtime::new()` exposes all built-ins. The builder starts with no public Node modules.
+Select exact names for ESM imports, CommonJS `require`, and `process.getBuiltinModule`.
+Bare and `node:` names are equivalent. Add subpaths like `fs/promises` separately.
+
+```rust
+use lumen_runtime::{Runtime, Value};
+
+fn profiles() -> Result<(), String> {
+    let mut runtime = Runtime::builder()
+        .with_console()
+        .with_builtins(["fs", "os", "path"])
+        .build()?;
+    let mut module = runtime.eval_module(r#"
+        import * as fs from "fs";
+        import * as os from "node:os";
+        import * as path from "path";
+        export const packages = path.join(os.homedir(), "AppData", "Local", "Packages");
+        export default fs.readdirSync(packages)
+            .filter(name => name.startsWith("Microsoft.WindowsTerminal"));
+    "#, "profiles.mjs")?;
+    let entries = module.get("default")?;
+    let dir = module.get("packages")?;
+    if let Value::Str(path) = dir {
+        println!("Searched {path}");
+    }
+    let count = runtime.engine().ctx().get_member(&entries, "length")
+        .map_err(|_| "missing array length")?;
+    println!("Found {} packages", count.as_num_opt().unwrap_or_default());
+    Ok(())
+}
+```
+
+`eval_module` drains the event loop and returns a live namespace. Use a distinct key
+for each module. The key also determines how relative imports resolve. Missing exports
+yield `Value::Undefined`. A rejected or still-pending top-level await returns an error.
+
+The allowlist controls module resolution in this runtime. Host globals (including
+`console`, `process`, and `fetch`), internal dependencies, and separate worker runtimes
+remain available. Use it for trusted scripts only.
 
 ## Usage
 

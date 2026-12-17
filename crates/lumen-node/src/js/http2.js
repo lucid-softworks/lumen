@@ -174,8 +174,8 @@ class ClientHttp2Session extends EventEmitter {
   _connected() {
     if (this.destroyed) return;
     this.socket.write(Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
-    this._writeFrame(4, 0, 0, getPackedSettings(this.localSettings));
     this.connecting = false;
+    this._writeFrame(4, 0, 0, getPackedSettings(this.localSettings));
     const pending = this._pending;
     this._pending = [];
     for (const send of pending) send();
@@ -225,7 +225,12 @@ class ClientHttp2Session extends EventEmitter {
   }
 
   _writeFrame(type, flags, streamId, payload) {
-    if (!this.destroyed) this.socket.write(codec.encodeFrame(type, flags, streamId, payload));
+    if (this.destroyed) return;
+    const frame = codec.encodeFrame(type, flags, streamId, payload);
+    // request.end() can run before secureConnect. Preserve its position after
+    // the pending HEADERS and send nothing until the preface and SETTINGS.
+    if (this.connecting) this._pending.push(() => this.socket.write(frame));
+    else this.socket.write(frame);
   }
 
   _receive(chunk) {

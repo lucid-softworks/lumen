@@ -54,9 +54,14 @@ fn secure_client_negotiates_h2_with_node_server() {
     let server_source = format!(
         r#"
         const fs = require("node:fs"), http2 = require("node:http2");
+        setTimeout(() => {{
+          console.error("Timed out waiting for the HTTP/2 client");
+          process.exit(1);
+        }}, 30000).unref();
         const server = http2.createSecureServer({{
           cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?})
         }});
+        server.on("tlsClientError", error => console.error(error));
         server.on("stream", stream => {{ stream.respond({{ ":status": 200 }}); stream.end("secure"); }});
         server.listen({port}, "127.0.0.1", () => console.log("ready"));
         server.on("session", session => session.on("close", () => server.close()));
@@ -65,7 +70,7 @@ fn secure_client_negotiates_h2_with_node_server() {
     let mut child = Command::new("node")
         .args(["-e", &server_source])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     let mut ready = String::new();
@@ -78,12 +83,13 @@ fn secure_client_negotiates_h2_with_node_server() {
     let out = Captured::default();
     runtime.engine().ctx().op_state().put(ConsoleOut {
         out: Box::new(out.clone()),
-        err: Box::new(Captured::default()),
+        err: Box::new(std::io::stderr()),
     });
     let source = format!(
         r#"
         const http2 = require("node:http2");
         const client = http2.connect("https://localhost:{port}", {{ rejectUnauthorized: false }});
+        client.on("error", error => console.error(error.message));
         client.on("connect", (session, socket) => console.log("connected", session.encrypted, socket.alpnProtocol, socket.authorized));
         const request = client.request({{ ":path": "/" }});
         let body = "";

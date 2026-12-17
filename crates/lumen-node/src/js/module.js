@@ -7,14 +7,21 @@
 // does.
 
 const path = __builtins.get("path");
-const CORE = new Set([...__builtins.keys()]);
+const CORE = new Set([...__builtins.keys()].filter(__allowsBuiltin));
 const cache = new Map(); // resolved filename -> module
 
 const EXTENSIONS = [".js", ".json", ".cjs", ".ts", ".cts", ".node"];
 
+function checkedBuiltinName(spec) {
+  const name = spec.startsWith("node:") ? spec.slice(5) : spec;
+  if (!__allowsBuiltin(name) && (__builtins.has(name) || spec.startsWith("node:"))) {
+    throw Object.assign(new Error("Builtin disabled: " + spec), { code: "MODULE_NOT_FOUND" });
+  }
+  return name;
+}
+
 function isCoreSpecifier(spec) {
-  if (spec === "bun" || spec.startsWith("bun:")) return CORE.has(spec) ? spec : null;
-  const bare = spec.startsWith("node:") ? spec.slice(5) : spec;
+  const bare = checkedBuiltinName(spec);
   return CORE.has(bare) ? bare : null;
 }
 
@@ -249,7 +256,7 @@ function loadViaHooks(module, filename) {
 
 function loadModule(filename, parent) {
   if (filename.startsWith("node:")) {
-    return { exports: __builtins.get(filename.slice(5)), filename, loaded: true };
+    return { exports: __builtins.get(checkedBuiltinName(filename)), filename, loaded: true };
   }
   const cached = cache.get(filename);
   if (cached) return cached;
@@ -341,7 +348,7 @@ function createRequire(fromPath) {
 // now — otherwise require('module') and require('node:module') would throw MODULE_NOT_FOUND, and
 // isBuiltin('module') would be wrong. Only the bare name is a core specifier; "node:module" stays
 // a __builtins alias key, not a member of CORE.
-CORE.add("module");
+if (__allowsBuiltin("module")) CORE.add("module");
 
 // The frozen list of core module names, mirroring node:module's `builtinModules` (bare names,
 // no "node:" prefix), which now includes "module" itself.
@@ -654,7 +661,7 @@ globalThis.__runMain = runMain;
 // --- ESM interop: synthetic re-export modules for the builtins ---
 // Capture enumerable export names while the builtins are assembled. The runtime loader
 // generates synthetic module source without executing a JS loop for every exported key.
-globalThis.__esmBuiltin = (name) => __builtins.get(name);
+globalThis.__esmBuiltin = (name) => __allowsBuiltin(name) ? __builtins.get(name) : undefined;
 
 // `process` is populated (env/argv/…) by the runtime *after* this glue runs, so enumerating its
 // keys here would miss them. Emit a fixed superset of its named exports instead; each reads the
@@ -667,22 +674,16 @@ const PROCESS_EXPORTS = [
   "allowedNodeEnvironmentFlags", "setSourceMapsEnabled",
 ];
 
-// The clean builtin base names (skip the "node:module" alias key). Order is cosmetic here.
-const __BUILTIN_NAMES = [
-  "buffer", "path", "os", "fs", "module",
-  "events", "util", "sys", "console", "timers", "timers/promises",
-  "crypto", "querystring", "url", "net", "assert", "assert/strict",
-  "string_decoder", "tty", "async_hooks", "zlib", "stream", "stream/web",
-  "stream/promises", "stream/consumers", "http", "https", "http2",
-  "perf_hooks", "fs/promises", "path/posix", "path/win32", "child_process",
-  "dns", "dns/promises",
-  "v8", "inspector", "inspector/promises", "worker_threads", "readline",
-  "readline/promises", "test", "tls", "process",
-  "diagnostics_channel", "domain", "trace_events",
-  "vm", "repl", "cluster", "dgram", "wasi",
-];
+// Derive the Node names from the same registry as require(), excluding Bun
+// modules and the duplicate node:module alias.
+const __BUILTIN_NAMES = [...__builtins.keys()].filter(name => name !== "bun" && !name.includes(":"));
 const __esmBuiltinExports = {};
 for (const name of __BUILTIN_NAMES) {
+  // Reserve disabled names so the ESM resolver cannot fall back to node_modules.
+  if (!__allowsBuiltin(name)) {
+    __esmBuiltinExports["node:" + name] = null;
+    continue;
+  }
   const m = __builtins.get(name);
   __esmBuiltinExports["node:" + name] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
 }

@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 
 /// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export const …`),
 /// generated from the enumerable export names captured during builtin installation.
-pub struct BuiltinModules(pub HashMap<String, String>);
+// A disabled core name must never fall through to a package of the same name.
+pub struct BuiltinModules(pub HashMap<String, Option<String>>);
 
 pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> String {
     let mut source = format!(
@@ -70,7 +71,7 @@ fn resolve(
     // Builtins: `node:fs` or a bare `fs`/`path`/… name.
     let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
     if let Some(src) = builtins.0.get(&format!("node:{bare}")) {
-        return Some((format!("node:{bare}"), src.clone()));
+        return Some((format!("node:{bare}"), src.clone()?));
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a

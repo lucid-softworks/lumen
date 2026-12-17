@@ -137,6 +137,18 @@ impl Interp {
         Ok(self.module_recs[key].ns.clone())
     }
 
+    /// Inspect the entry again after the host has driven timers and I/O.
+    #[cfg(feature = "embed")]
+    pub(crate) fn settled_namespace(&self, key: &str) -> Result<Option<Value>, Value> {
+        let Some(rec) = self.module_recs.get(key) else {
+            return Ok(None);
+        };
+        if let Some(error) = &rec.eval_error {
+            return Err(error.clone());
+        }
+        Ok(rec.evaluated.then(|| rec.ns.clone()))
+    }
+
     /// Every module in `key`'s dependency graph (including itself), depth-first.
     fn collect_graph(&self, key: &str, out: &mut Vec<String>) {
         if out.iter().any(|k| k == key) {
@@ -1345,6 +1357,11 @@ impl Interp {
         }
         if let Some(t) = self.module_recs[key].top_promise.clone() {
             self.reject_promise(&t, err.clone());
+            // This internal promise is observed by the module loader. The host receives
+            // the error directly, or through the separate user-facing import() promise.
+            if let Value::Obj(o) = &t {
+                self.unhandled_rejections.remove(&(Rc::as_ptr(o) as usize));
+            }
         }
         for parent in self.module_recs[key].async_parents.clone() {
             self.async_module_rejected(&parent, err.clone());

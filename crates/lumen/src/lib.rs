@@ -392,6 +392,12 @@ pub mod embed {
 /// `&mut Ctx` argument.
 #[cfg(feature = "embed")]
 impl Engine {
+    /// The live namespace after evaluation, None for a missing or pending module,
+    /// or the rejection reason if top-level await failed.
+    pub fn module_namespace(&self, key: &str) -> Result<Option<embed::Value>, embed::Value> {
+        self.interp.settled_namespace(key)
+    }
+
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via
     /// [`embed::Ctx::op_state`]).
     pub fn ctx(&mut self) -> &mut embed::Ctx {

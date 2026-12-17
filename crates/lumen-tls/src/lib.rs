@@ -1,16 +1,20 @@
 //! Dependency-free TLS client transport loaded from the operating system's OpenSSL installation.
 //!
-//! OpenSSL is discovered at runtime with `dlopen`; it is not linked and is not a Cargo dependency.
+//! OpenSSL is discovered at runtime with `dlopen` or `LoadLibraryExW`; it is not linked and is not a Cargo dependency.
 //! The backend verifies the platform trust store and hostname and refuses to connect if either
 //! verification facility is unavailable.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+use std::os::raw::c_ulong;
 use std::os::raw::{c_char, c_int, c_long, c_void};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
 type SslMethod = c_void;
@@ -22,6 +26,9 @@ type ClientMethod = unsafe extern "C" fn() -> *const SslMethod;
 type ServerMethod = unsafe extern "C" fn() -> *const SslMethod;
 type CtxNew = unsafe extern "C" fn(*const SslMethod) -> *mut SslCtx;
 type CtxFree = unsafe extern "C" fn(*mut SslCtx);
+#[cfg(windows)]
+type CtxDefaultPaths = unsafe extern "C" fn(*mut SslCtx, *const c_char) -> c_int;
+#[cfg(unix)]
 type CtxDefaultPaths = unsafe extern "C" fn(*mut SslCtx) -> c_int;
 type CtxSetVerify = unsafe extern "C" fn(*mut SslCtx, c_int, *const c_void);
 type SslNew = unsafe extern "C" fn(*mut SslCtx) -> *mut Ssl;
@@ -51,8 +58,8 @@ type SslGetAlpn = unsafe extern "C" fn(*const Ssl, *mut *const u8, *mut u32);
 type AlpnSelectCallback =
     unsafe extern "C" fn(*mut Ssl, *mut *const u8, *mut u8, *const u8, u32, *mut c_void) -> c_int;
 type CtxSetAlpnSelect = unsafe extern "C" fn(*mut SslCtx, Option<AlpnSelectCallback>, *mut c_void);
-type ErrGetError = unsafe extern "C" fn() -> u64;
-type ErrErrorString = unsafe extern "C" fn(u64, *mut c_char, usize);
+type ErrGetError = unsafe extern "C" fn() -> c_ulong;
+type ErrErrorString = unsafe extern "C" fn(c_ulong, *mut c_char, usize);
 
 struct Api {
     _ssl_lib: Library,
@@ -93,6 +100,18 @@ struct Api {
 }
 
 impl Api {
+    fn load_roots(&self, context: *mut SslCtx) -> bool {
+        #[cfg(windows)]
+        // OpenSSL 3.2+ exposes the Windows ROOT store through this URI.
+        unsafe {
+            (self.ctx_default_paths)(context, c"org.openssl.winstore:".as_ptr()) == 1
+        }
+        #[cfg(unix)]
+        unsafe {
+            (self.ctx_default_paths)(context) == 1
+        }
+    }
+
     fn load() -> Result<Self, String> {
         let crypto = Library::open_candidates(crypto_candidates())?;
         let ssl = Library::open_candidates(ssl_candidates())?;
@@ -110,6 +129,9 @@ impl Api {
             Ok(Self {
                 ctx_new,
                 ctx_free: ssl.function("SSL_CTX_free")?,
+                #[cfg(windows)]
+                ctx_default_paths: ssl.function("SSL_CTX_load_verify_store")?,
+                #[cfg(unix)]
                 ctx_default_paths: ssl.function("SSL_CTX_set_default_verify_paths")?,
                 ctx_set_verify: ssl.function("SSL_CTX_set_verify")?,
                 ssl_new: ssl.function("SSL_new")?,
@@ -215,6 +237,7 @@ impl TlsStream {
         protocols: &[String],
         verify_peer: bool,
     ) -> Result<Self, String> {
+        let fd = socket_fd(&stream)?;
         let api = Api::load()?;
         let method: ClientMethod = unsafe { api._ssl_lib.function("TLS_client_method")? };
         let context = unsafe { (api.ctx_new)(method()) };
@@ -222,9 +245,9 @@ impl TlsStream {
             return Err("SSL_CTX_new failed".into());
         }
         unsafe { (api.ctx_set_verify)(context, if verify_peer { 1 } else { 0 }, std::ptr::null()) };
-        if verify_peer && unsafe { (api.ctx_default_paths)(context) } != 1 {
+        if verify_peer && !api.load_roots(context) {
             unsafe { (api.ctx_free)(context) };
-            return Err("OpenSSL could not load default CA paths".into());
+            return Err("OpenSSL could not load the system trust store".into());
         }
         let ssl = unsafe { (api.ssl_new)(context) };
         if ssl.is_null() {
@@ -257,7 +280,7 @@ impl TlsStream {
                 )
             } != 1
             || (verify_peer && unsafe { (api.ssl_set_host)(ssl, host.as_ptr()) } != 1)
-            || unsafe { (api.ssl_set_fd)(ssl, stream.as_raw_fd()) } != 1
+            || unsafe { (api.ssl_set_fd)(ssl, fd) } != 1
         {
             unsafe {
                 (api.ssl_free)(ssl);
@@ -306,6 +329,7 @@ impl TlsStream {
         private_key_pem: &[u8],
         protocols: &[String],
     ) -> Result<Self, String> {
+        let fd = socket_fd(&stream)?;
         let api = Api::load()?;
         let method: ServerMethod = unsafe { api._ssl_lib.function("TLS_server_method")? };
         let context = unsafe { (api.ctx_new)(method()) };
@@ -373,7 +397,7 @@ impl TlsStream {
             unsafe { (api.ctx_free)(context) };
             return Err("SSL_new failed".into());
         }
-        if unsafe { (api.ssl_set_fd)(ssl, stream.as_raw_fd()) } != 1 {
+        if unsafe { (api.ssl_set_fd)(ssl, fd) } != 1 {
             unsafe {
                 (api.ssl_free)(ssl);
                 (api.ctx_free)(context);
@@ -399,6 +423,15 @@ impl TlsStream {
             ssl,
             _alpn_config: alpn_config,
         })
+    }
+
+    /// Attempt one read without waiting for the peer. Restore blocking mode
+    /// before returning so concurrent writers can use their normal timeout.
+    pub fn try_read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let result = self.read(buffer);
+        self.stream.set_nonblocking(false)?;
+        result
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
@@ -444,7 +477,9 @@ impl TlsStream {
 
     fn io_error(&self, result: c_int) -> std::io::Error {
         let code = unsafe { (self.api.ssl_get_error)(self.ssl, result) };
-        if matches!(code, 2 | 3 | 5) {
+        // Only SSL_ERROR_WANT_READ and SSL_ERROR_WANT_WRITE are retryable.
+        // Retrying SSL_ERROR_SYSCALL forever can strand a disconnected socket.
+        if matches!(code, 2 | 3) {
             return std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "TLS operation should retry",
@@ -556,7 +591,24 @@ impl Drop for TlsStream {
     }
 }
 
+fn socket_fd(stream: &TcpStream) -> Result<c_int, String> {
+    #[cfg(unix)]
+    {
+        Ok(stream.as_raw_fd())
+    }
+    #[cfg(windows)]
+    // SSL_set_fd takes an int even on Win64. Never silently truncate a handle.
+    {
+        c_int::try_from(stream.as_raw_socket())
+            .map_err(|_| "socket exceeds OpenSSL fd range".into())
+    }
+}
+
 fn ssl_candidates() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["libssl-3-x64.dll"]
+    }
     #[cfg(target_os = "macos")]
     {
         &[
@@ -571,6 +623,10 @@ fn ssl_candidates() -> &'static [&'static str] {
     }
 }
 fn crypto_candidates() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["libcrypto-3-x64.dll"]
+    }
     #[cfg(target_os = "macos")]
     {
         &[
@@ -602,6 +658,38 @@ impl Library {
             errors.join("; ")
         ))
     }
+    #[cfg(windows)]
+    fn open(path: &str) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::PathBuf;
+        // Never search the working directory for OpenSSL or its dependencies.
+        let root = std::env::var_os("OPENSSL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\OpenSSL-Win64"));
+        if !root.is_absolute() {
+            return Err("OPENSSL_DIR must be absolute".into());
+        }
+        let file = root.join("bin").join(path);
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+        let handle = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if handle.is_null() {
+            return Err(format!(
+                "cannot load {}: {}",
+                file.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { handle })
+    }
+    #[cfg(unix)]
     fn open(path: &str) -> Result<Self, String> {
         let path = CString::new(path).map_err(|_| "library path contains NUL".to_string())?;
         let handle = unsafe { dlopen(path.as_ptr(), 2) };
@@ -613,6 +701,9 @@ impl Library {
     }
     unsafe fn function<T: Copy>(&self, name: &str) -> Result<T, String> {
         let name = CString::new(name).map_err(|_| "symbol contains NUL".to_string())?;
+        #[cfg(windows)]
+        let symbol = GetProcAddress(self.handle, name.as_ptr());
+        #[cfg(unix)]
         let symbol = dlsym(self.handle, name.as_ptr());
         if symbol.is_null() {
             return Err(format!("missing OpenSSL symbol {}", name.to_string_lossy()));
@@ -623,11 +714,23 @@ impl Library {
 impl Drop for Library {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(windows)]
+            FreeLibrary(self.handle);
+            #[cfg(unix)]
             dlclose(self.handle);
         }
     }
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn FreeLibrary(handle: *mut c_void) -> i32;
+}
+
+#[cfg(unix)]
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -678,6 +781,20 @@ mod tests {
         assert!(generated.status.success());
         let cert_bytes = std::fs::read(&certificate).unwrap();
         let key_bytes = std::fs::read(&key).unwrap();
+        // Exercise the native client as well as the server. The temporary certificate
+        // must be rejected by the system store, even though the hostname matches.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (tcp, _) = listener.accept().unwrap();
+                assert!(TlsStream::accept(tcp, &cert_bytes, &key_bytes).is_err());
+            });
+            let tcp = TcpStream::connect(address).unwrap();
+            let error = TlsStream::connect(tcp, "localhost").err().unwrap();
+            assert!(error.contains("certificate verify failed"), "{error}");
+            server.join().unwrap();
+        });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {

@@ -701,7 +701,7 @@ __builtins.set("sys", __builtins.get("util"));
   // Real: bridge to the builtin-module registry (getBuiltinModule('fs') === require('fs')).
   proc.getBuiltinModule = function (id) {
     const name = typeof id === "string" && id.startsWith("node:") ? id.slice(5) : id;
-    return __builtins.has(name) ? __builtins.get(name) : undefined;
+    return __allowsBuiltin(name) && __builtins.has(name) ? __builtins.get(name) : undefined;
   };
 
   // Real: parse a .env file (default ".env") and assign into process.env. Throws if unreadable.

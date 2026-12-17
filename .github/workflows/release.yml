@@ -4,7 +4,7 @@ name: Release
 # lumen in release mode for each supported platform and publishes a GitHub release with the binaries
 # attached, named by target triple: lumen-<target-triple> (the bare engine shell) and
 # lumen-cli-<target-triple> (the Node/Deno-style runtime users run programs with).
-# Windows ships only the engine; lumen-cli depends on the Unix-only TLS backend.
+# Windows release assets contain only the standalone engine.
 #
 # Also dispatchable at a tag ref: tags created with the default GITHUB_TOKEN (release-plz's) do not
 # fire `push` events, so release-plz.yml dispatches this workflow explicitly after tagging.

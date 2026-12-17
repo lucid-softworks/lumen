@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 use lumen_host::{
     CallbackQueue, CompletionSender, Engine, TaskCompletion, TaskDecoder, TaskRegistry, ThreadPool,
-    Value,
 };
 
 #[cfg(test)]
@@ -33,10 +32,66 @@ mod process;
 mod worker;
 
 pub use console::{describe_error, render_value, ConsoleOut};
-pub use lumen_host::{Completion, Ctx};
+pub use lumen_host::{Completion, Ctx, Value};
 
 /// Workers for blocking work. libuv's default; revisit when async fs lands and has numbers.
 const POOL_SIZE: usize = 4;
+
+/// Select public Node modules. Host globals and private dependencies remain installed.
+/// This controls module resolution and is not a security boundary.
+#[derive(Default)]
+pub struct RuntimeBuilder {
+    names: Vec<String>,
+}
+
+impl RuntimeBuilder {
+    /// Add exact names, with or without the node: prefix. Subpaths are separate names.
+    pub fn with_builtins(mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        for name in names {
+            let name = name.as_ref();
+            self.names
+                .push(name.strip_prefix("node:").unwrap_or(name).to_owned());
+        }
+        self
+    }
+
+    /// Make the global console importable as a module too.
+    pub fn with_console(self) -> Self {
+        self.with_builtins(["console"])
+    }
+
+    pub fn build(self) -> Result<Runtime, String> {
+        let mut runtime = Runtime::configured(None, Some(&self.names));
+        let available = runtime.builtin_names();
+        for name in &self.names {
+            if !available.split(',').any(|n| n == name) {
+                return Err(format!("unknown Node builtin: {name}"));
+            }
+        }
+        let loader = esm::make_loader(runtime.builtin_modules());
+        runtime.engine.set_module_loader_attrs(loader);
+        Ok(runtime)
+    }
+}
+
+/// A live module namespace borrowed from its runtime.
+pub struct Module<'a> {
+    ctx: &'a mut Ctx,
+    namespace: Value,
+}
+
+impl Module<'_> {
+    /// Read a named export (including "default"). Missing names yield undefined.
+    pub fn get(&mut self, name: &str) -> Result<Value, String> {
+        self.ctx
+            .get_member(&self.namespace, name)
+            .map_err(|_| format!("cannot read export {name}"))
+    }
+
+    pub fn namespace(&self) -> Value {
+        self.namespace.clone()
+    }
+}
 
 pub struct Runtime {
     engine: Engine,
@@ -55,6 +110,11 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Start with no public Node modules. Runtime::new enables all of them.
+    pub fn builder() -> RuntimeBuilder {
+        RuntimeBuilder::default()
+    }
+
     /// An engine with the runtime globals installed: timers, streaming `console`, minimal
     /// `process`, `queueMicrotask`.
     pub fn new() -> Runtime {
@@ -63,6 +123,10 @@ impl Runtime {
 
     /// Apply a CLI override before running any extension initialization scripts.
     pub fn with_tier(tier: Option<lumen_host::Tier>) -> Runtime {
+        Self::configured(tier, None)
+    }
+
+    fn configured(tier: Option<lumen_host::Tier>, allowed: Option<&[String]>) -> Runtime {
         let (tx, rx) = mpsc::channel();
         let pool = ThreadPool::new(POOL_SIZE, tx.clone());
         let mut engine = Engine::new();
@@ -84,6 +148,17 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
+        if let Some(names) = allowed {
+            let global = engine.global_this();
+            engine
+                .ctx()
+                .set_member(
+                    &global,
+                    "__lumenAllowedBuiltins",
+                    Value::from_string(names.join(",")),
+                )
+                .unwrap_or_else(|_| panic!("cannot configure builtin registry"));
+        }
         lumen_host::install_indexed(
             &mut engine,
             &[
@@ -100,7 +175,9 @@ impl Runtime {
             &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX],
         );
         process::install_data_props(&mut engine);
-        if std::env::var_os("NODE_COMPILE_CACHE").is_some() {
+        if std::env::var_os("NODE_COMPILE_CACHE").is_some()
+            && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
+        {
             engine
                 .eval("require('node:module').enableCompileCache()", false)
                 .expect("compile cache initialization parses");
@@ -258,11 +335,27 @@ impl Runtime {
             .unwrap_or_else(|_| std::path::PathBuf::from(path))
             .to_string_lossy()
             .into_owned();
+        self.eval_module(&source, &key).map(|_| ())
+    }
+
+    /// Evaluate in-memory ESM and drain the event loop before reading exports.
+    /// The key is the module cache identity and the base for relative imports.
+    pub fn eval_module(&mut self, source: &str, key: &str) -> Result<Module<'_>, String> {
         let loader = esm::make_loader(self.builtin_modules());
-        let result = self.engine.eval_module_attrs(&source, &key, loader);
+        let result = self.engine.eval_module_attrs(source, key, loader);
         self.run_to_completion();
         match result {
-            Ok(Completion::Value(_)) => Ok(()),
+            Ok(Completion::Value(_)) => {
+                let namespace = self
+                    .engine
+                    .module_namespace(key)
+                    .map_err(|e| describe_error(self.engine.ctx(), &e))?
+                    .ok_or_else(|| format!("module evaluation still pending: {key}"))?;
+                Ok(Module {
+                    ctx: self.engine.ctx(),
+                    namespace,
+                })
+            }
             Ok(Completion::Throw { name, message }) => Err(if name.is_empty() {
                 message
             } else {
@@ -358,22 +451,31 @@ impl Runtime {
         }
     }
 
-    /// Build synthetic ESM source from the export names captured during builtin installation.
-    fn builtin_modules(&mut self) -> esm::BuiltinModules {
+    fn builtin_names(&mut self) -> String {
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
-        let mut map = std::collections::HashMap::new();
-        let names = ctx
-            .get_member(&global, "__builtinNames")
+        ctx.get_member(&global, "__builtinNames")
             .ok()
             .and_then(|v| ctx.coerce_string(&v).ok())
             .map(|s| s.to_string())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Build synthetic ESM source from the export names captured during builtin installation.
+    fn builtin_modules(&mut self) -> esm::BuiltinModules {
+        let names = self.builtin_names();
+        let global = self.engine.global_this();
+        let ctx = self.engine.ctx();
+        let mut map = std::collections::HashMap::new();
         let exports = ctx.get_member(&global, "__esmBuiltinExports").ok();
         if let Some(exports) = exports {
             for name in names.split(',').filter(|s| !s.is_empty()) {
                 let key = format!("node:{name}");
                 if let Ok(keys) = ctx.get_member(&exports, &key) {
+                    if matches!(keys, Value::Null) {
+                        map.insert(key, None);
+                        continue;
+                    }
                     let len = ctx
                         .get_member(&keys, "length")
                         .ok()
@@ -386,7 +488,7 @@ impl Runtime {
                             names.push(name.to_string());
                         }
                     }
-                    map.insert(key, esm::builtin_source(name, names));
+                    map.insert(key, Some(esm::builtin_source(name, names)));
                 }
             }
         }

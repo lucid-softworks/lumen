@@ -35,6 +35,57 @@ pub mod brotli;
 /// Zstandard (RFC 8878) codec (std-only), for node:zlib zstd* and Bun.zstd* APIs.
 pub mod zstd;
 
+/// OS cryptographic random source. Unix opens the device lazily and reuses it.
+#[derive(Default)]
+pub struct OsRandom {
+    #[cfg(not(windows))]
+    device: Option<std::fs::File>,
+}
+
+impl OsRandom {
+    #[cfg(not(windows))]
+    pub fn fill(&mut self, bytes: &mut [u8]) -> std::io::Result<()> {
+        use std::io::Read;
+        let device = match &mut self.device {
+            Some(file) => file,
+            slot => slot.insert(std::fs::File::open("/dev/urandom")?),
+        };
+        device.read_exact(bytes)
+    }
+
+    #[cfg(windows)]
+    pub fn fill(&mut self, bytes: &mut [u8]) -> std::io::Result<()> {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                length: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+        for chunk in bytes.chunks_mut(u32::MAX as usize) {
+            // SAFETY: the system RNG takes a null algorithm handle. Each writable
+            // slice lives through the synchronous call and its length fits ULONG.
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status < 0 {
+                return Err(std::io::Error::other(format!(
+                    "BCryptGenRandom failed with NTSTATUS {status:#x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One native op: a named native function with its JS arity.
 #[derive(Clone, Copy)]
 pub struct OpDecl {
