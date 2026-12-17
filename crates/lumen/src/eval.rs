@@ -1545,6 +1545,9 @@ impl Interp {
     /// Drive the iterator protocol on `v` using an already-resolved `@@iterator` method `itfn`
     /// (so callers that fetched it via GetMethod don't re-read the property).
     pub(crate) fn iterate_with(&mut self, v: &Value, itfn: Value) -> Result<Vec<Value>, Abrupt> {
+        if let Some(items) = crate::bytecode::array_destructure::try_collect(self, v, &itfn) {
+            return Ok(items);
+        }
         let iter = self.call(itfn, v.clone(), &[])?;
         let next = self.get_member(&iter, "next")?;
         if !next.is_callable() {

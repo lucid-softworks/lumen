@@ -10,6 +10,7 @@ use std::{mem::ManuallyDrop, rc::Rc};
 mod dense;
 mod fill;
 pub(in crate::jit) mod nested;
+mod rect;
 
 #[allow(clippy::vec_box)]
 pub(in crate::jit) type Pins = Vec<Box<Guards>>;
@@ -18,6 +19,7 @@ pub(in crate::jit) enum Guards {
     Nested(nested::Plan),
     Dense(dense::Plan),
     Fill(fill::Fill),
+    Rect(rect::Rect),
 }
 
 pub(in crate::jit) fn emit(
@@ -29,7 +31,8 @@ pub(in crate::jit) fn emit(
     pins: &mut Pins,
 ) -> bool {
     end + 1 < pcs.len()
-        && (nested::emit(a, s, pcs, head, end, pins)
+        && (rect::emit(a, s, pcs, head, end, pins)
+            || nested::emit(a, s, pcs, head, end, pins)
             || dense::emit(a, s, pcs, head, end, pins)
             || fill::emit(a, s, pcs, head, end, pins)
             || scaled::emit(a, s, pcs, head, end, pins))
