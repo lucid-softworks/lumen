@@ -66,3 +66,9 @@ Error.captureStackTrace = function (target, _ctorOpt) {
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+
+// Internal dependencies still use the full registry. Filter public lookups only.
+const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
+  ? null : new Set(globalThis.__lumenAllowedBuiltins.split(","));
+delete globalThis.__lumenAllowedBuiltins;
+const __allowsBuiltin = name => __allowedBuiltins === null || __allowedBuiltins.has(name);
