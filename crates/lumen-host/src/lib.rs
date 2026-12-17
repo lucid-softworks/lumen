@@ -24,7 +24,7 @@ pub use lumen::embed::string_utf16_units;
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
-pub use lumen::{Completion, Engine, ParseError};
+pub use lumen::{Completion, EmbeddedIndex, Engine, ParseError};
 
 /// DEFLATE/zlib/gzip codec (std-only), shared by web CompressionStream and node:zlib.
 pub mod deflate;
@@ -67,7 +67,7 @@ pub struct Extension {
     /// public API is JS wrapping raw callback ops (e.g. `fs.promises` over `__fs_async`).
     /// A parse/throw here is a bug in the extension: `install` panics with its name.
     pub js_init: Option<&'static str>,
-    /// A build-time snapshot of `js_init`'s parsed AST (see `Engine::eval_snapshot`). When
+    /// A build-time snapshot of `js_init`'s parsed AST (see `Engine::eval_static_snapshot`). When
     /// present, `install` decodes it instead of re-lexing/parsing `js_init` every boot — the
     /// dominant cold-start cost. A decode failure (version skew) falls back to `js_init`, so it
     /// is a pure optimization. `js_init` must still be set (the fallback source).
@@ -91,6 +91,16 @@ impl Extension {
 /// Install extensions into an engine: state first (an op may fire during install), then ops,
 /// then JS glue.
 pub fn install(engine: &mut Engine, extensions: &[Extension]) {
+    install_indexed(engine, extensions, &[]);
+}
+
+/// Install extensions with optional build-generated indexes. Only matching
+/// embedded slices may use the supplied function boundaries and scan flags.
+pub fn install_indexed(
+    engine: &mut Engine,
+    extensions: &[Extension],
+    indexes: &[(&'static [u8], EmbeddedIndex)],
+) {
     for ext in extensions {
         if let Some(init) = ext.state_init {
             init(engine.ctx().op_state());
@@ -108,7 +118,13 @@ pub fn install(engine: &mut Engine, extensions: &[Extension]) {
             // parsing the source, so the snapshot can never change behavior — only speed.
             let completion = ext
                 .js_init_snapshot
-                .and_then(|bytes| engine.eval_snapshot(bytes, false).ok())
+                .and_then(|bytes| {
+                    match indexes.iter().find(|(blob, _)| std::ptr::eq(*blob, bytes)) {
+                        Some((_, index)) => engine.eval_embedded_snapshot(bytes, *index, false),
+                        None => engine.eval_static_snapshot(bytes, false),
+                    }
+                    .ok()
+                })
                 .map(Ok)
                 .unwrap_or_else(|| engine.eval(src, false));
             match completion {

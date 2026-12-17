@@ -54,6 +54,7 @@ mod regex;
 mod regex_emoji;
 mod regex_fold;
 mod snapshot;
+pub use snapshot::{embedded_index, EmbeddedIndex};
 mod temporal;
 mod token;
 mod tz;
@@ -153,6 +154,7 @@ impl Default for Engine {
 impl Engine {
     pub fn new() -> Engine {
         interpreter::sym_for_reset();
+        value::Props::reserve_builtin_shapes();
         Engine {
             interp: Box::new(Interp::new()),
         }
@@ -211,7 +213,38 @@ impl Engine {
     /// original source; the resulting AST is otherwise identical to a parsed one, so execution
     /// is byte-for-byte the same.
     pub fn eval_snapshot(&mut self, bytes: &[u8], strict: bool) -> Result<Completion, ParseError> {
-        let body = snapshot::decode_eager(bytes).map_err(|message| ParseError {
+        self.run_snapshot(snapshot::decode_eager(bytes), strict)
+    }
+
+    /// Execute embedded glue with the same validation and script semantics as
+    /// [`Self::eval_snapshot`]. Unused functions keep views into the static blob
+    /// until their bodies are needed by execution or analysis.
+    pub fn eval_static_snapshot(
+        &mut self,
+        bytes: &'static [u8],
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        let decoded = snapshot::decode_shared(std::borrow::Cow::Borrowed(bytes));
+        self.run_snapshot(decoded, strict)
+    }
+
+    /// Run trusted, compiled-in glue with the Rust index produced by [`embedded_index`].
+    /// Never supply metadata derived from an external cache or an untrusted script.
+    pub fn eval_embedded_snapshot(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        self.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+    }
+
+    fn run_snapshot(
+        &mut self,
+        decoded: Result<Vec<ast::Stmt>, String>,
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        let body = decoded.map_err(|message| ParseError {
             message,
             line: 0,
             at_eof: false,

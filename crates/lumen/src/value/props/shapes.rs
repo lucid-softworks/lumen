@@ -74,6 +74,19 @@ thread_local! {
     });
 }
 
+impl super::Props {
+    /// Realm initialization installs thousands of builtin properties. Reserve once
+    /// per realm thread, leaving threads that only resume coroutines small.
+    pub(crate) fn reserve_builtin_shapes() {
+        SHAPES.with(|table| {
+            let mut table = table.borrow_mut();
+            if table.transitions.is_empty() {
+                table.transitions.reserve(4096);
+            }
+        });
+    }
+}
+
 impl ShapeTable {
     fn fresh(&mut self) -> u32 {
         let id = self.next;

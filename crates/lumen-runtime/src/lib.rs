@@ -19,9 +19,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lumen_host::{
-    install, CallbackQueue, CompletionSender, Engine, TaskCompletion, TaskDecoder, TaskRegistry,
-    ThreadPool, Value,
+    CallbackQueue, CompletionSender, Engine, TaskCompletion, TaskDecoder, TaskRegistry, ThreadPool,
+    Value,
 };
+
+#[cfg(test)]
+use lumen_host::install;
 
 mod console;
 mod esm;
@@ -81,7 +84,7 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
-        install(
+        lumen_host::install_indexed(
             &mut engine,
             &[
                 lumen_timers::extension(),
@@ -94,6 +97,7 @@ impl Runtime {
                 lumen_node::extension(),
                 worker::extension(),
             ],
+            &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX],
         );
         process::install_data_props(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some() {
