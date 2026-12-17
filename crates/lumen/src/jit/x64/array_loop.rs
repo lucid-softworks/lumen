@@ -17,7 +17,7 @@ mod jam;
 mod memo;
 #[path = "../kernels/arrays/nested.rs"]
 pub(super) mod nested;
-#[path = "array_loop/rect.rs"]
+#[path = "../kernels/arrays/rect.rs"]
 mod rect;
 pub(super) use crate::jit::kernels::pair;
 

@@ -295,7 +295,7 @@ impl super::Interp {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(lumen_jit)]
 impl super::Interp {
     /// Borrow a synchronous range for a call-free compiled loop. No cache
     /// entry is required. The frame holds the view and collection cannot run.
