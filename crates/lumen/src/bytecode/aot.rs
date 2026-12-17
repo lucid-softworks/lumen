@@ -128,7 +128,7 @@ pub(crate) fn load(f: &Function, mut image: &[u8], tier: Tier) -> Result<Rc<Chun
     #[cfg(not(lumen_jit))]
     let _ = tier;
     c.ops.extend([Op::Return, Op::ReturnUndef]);
-    let chunk = finish_chunk(c, 0);
+    let chunk = finish_chunk(c, 0, f);
     #[cfg(lumen_jit)]
     let chunk = Chunk {
         aot_native: native,

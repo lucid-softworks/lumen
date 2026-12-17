@@ -2310,10 +2310,10 @@ fn compile_inner(
                 .any(|entry| entry.get().callee == *callee)
         })
     });
-    Some(Rc::new(finish_chunk(c, instance_capacity_hint)))
+    Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
 }
 
-fn finish_chunk(c: Compiler, instance_capacity_hint: u8) -> Chunk {
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
@@ -2363,7 +2363,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8) -> Chunk {
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(func).map(Box::new),
+        array_fold: array_fold::Plan::build(_func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
         #[cfg(lumen_arm64)]
