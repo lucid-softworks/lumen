@@ -31,14 +31,15 @@ pub enum NsBinding {
 /// A parsed + linked module: its body, scope, namespace object, resolved export tables, and
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
-    body: Rc<Vec<Stmt>>,
+    pub(crate) native: Option<crate::snapshot::aot::Body>,
+    pub(crate) body: Rc<Vec<Stmt>>,
     env: Env,
     pub ns: Value,
     meta: Value,
     /// Dependency keys in source order (drives depth-first evaluation).
-    dep_keys: Vec<String>,
+    pub(crate) dep_keys: Vec<String>,
     /// Specifier → resolved canonical key, for this module's own import/export-from clauses.
-    resolved: HashMap<String, String>,
+    pub(crate) resolved: HashMap<String, String>,
     /// `export name → local name` for names declared/defined in this module.
     local_exports: HashMap<String, String>,
     /// Local names that are themselves imports, so a re-export resolves through to the origin
@@ -101,6 +102,21 @@ enum Resolution {
 }
 
 impl Interp {
+    /// The runtime exposes already-installed builtins through synthetic leaf
+    /// modules. Initialize their export bindings before a cyclic dependency
+    /// can call back into the importing module.
+    pub(crate) fn builtin_leaves<'a>(
+        &'a self,
+        graph: &'a [String],
+    ) -> impl Iterator<Item = &'a str> {
+        graph
+            .iter()
+            .filter(|key| {
+                key.starts_with("node:") && self.module_recs[key.as_str()].dep_keys.is_empty()
+            })
+            .map(String::as_str)
+    }
+
     /// Load, link, and evaluate the module identified by canonical `key` (with initial `src`),
     /// returning its namespace object.
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
@@ -124,7 +140,12 @@ impl Interp {
         }
         let top = self.module_recs[key].top_promise.clone().unwrap();
         let mut stack = Vec::new();
-        self.inner_module_evaluation_async(key, &mut stack, &mut 0);
+        let mut index = 0;
+        let builtins: Vec<_> = self.builtin_leaves(&graph).map(str::to_owned).collect();
+        for builtin in builtins {
+            self.inner_module_evaluation_async(&builtin, &mut stack, &mut index);
+        }
+        self.inner_module_evaluation_async(key, &mut stack, &mut index);
         self.run_agent_event_loop();
         if let Value::Obj(o) = &top {
             if let Some(ps) = self.promises.get(&(Rc::as_ptr(o) as usize)) {
@@ -150,7 +171,7 @@ impl Interp {
     }
 
     /// Every module in `key`'s dependency graph (including itself), depth-first.
-    fn collect_graph(&self, key: &str, out: &mut Vec<String>) {
+    pub(crate) fn collect_graph(&self, key: &str, out: &mut Vec<String>) {
         if out.iter().any(|k| k == key) {
             return;
         }
@@ -224,7 +245,11 @@ impl Interp {
     /// Parse `key` and, transitively, every dependency — registering each module's environment,
     /// namespace object, and export tables. No user code runs and no linking happens yet, so a later
     /// ResolveExport can see the whole graph. Idempotent per key.
-    fn parse_and_register(&mut self, key: &str, src: Option<String>) -> Result<(), Abrupt> {
+    pub(crate) fn parse_and_register(
+        &mut self,
+        key: &str,
+        src: Option<String>,
+    ) -> Result<(), Abrupt> {
         if self.module_recs.contains_key(key) {
             return Ok(());
         }
@@ -242,27 +267,6 @@ impl Interp {
         let mut resolved: HashMap<String, String> = HashMap::new();
         let mut dep_keys: Vec<String> = Vec::new();
         let mut dep_srcs: Vec<(String, String)> = Vec::new();
-        // A dependency evaluates lazily only if *every* clause naming it is an `import defer`.
-        let mut defer_specs: HashMap<String, bool> = HashMap::new();
-        for stmt in body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    decl.source.to_string(),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
-            };
-            let e = defer_specs.entry(spec).or_insert(true);
-            *e = *e && defers;
-        }
         for (spec, attr_type) in module_dependency_specifiers(&body) {
             // The map key carries the attribute: the same specifier imported plainly AND with
             // `with { type: ... }` is two different dependencies.
@@ -293,6 +297,42 @@ impl Interp {
             }
         }
 
+        self.register_body(key, body, resolved, dep_keys);
+        // Recurse: parse each dependency (fetched during specifier resolution above).
+        for (canon, dsrc) in dep_srcs {
+            self.parse_and_register(&canon, Some(dsrc))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register_body(
+        &mut self,
+        key: &str,
+        body: Rc<Vec<Stmt>>,
+        resolved: HashMap<String, String>,
+        dep_keys: Vec<String>,
+    ) {
+        // A dependency evaluates lazily only if *every* clause naming it is an `import defer`.
+        let mut defer_specs: HashMap<String, bool> = HashMap::new();
+        for stmt in body.iter() {
+            let (spec, defers) = match stmt {
+                Stmt::Import(decl) => (
+                    decl.source.to_string(),
+                    !decl.specs.is_empty()
+                        && decl
+                            .specs
+                            .iter()
+                            .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
+                ),
+                Stmt::ExportNamed {
+                    source: Some(src), ..
+                }
+                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
+                _ => continue,
+            };
+            let e = defer_specs.entry(spec).or_insert(true);
+            *e = *e && defers;
+        }
         // Create the scope + namespace object, then build the export tables. This record must exist
         // before we recurse into dependencies so an import cycle resolves back to it.
         let env = new_scope(Some(self.global_env.clone()));
@@ -318,6 +358,7 @@ impl Interp {
         self.module_recs.insert(
             key.to_string(),
             ModuleRec {
+                native: None,
                 body: body.clone(),
                 env: env.clone(),
                 ns,
@@ -345,12 +386,6 @@ impl Interp {
                 cycle_root: None,
             },
         );
-
-        // Recurse: parse each dependency (fetched during specifier resolution above).
-        for (canon, dsrc) in dep_srcs {
-            self.parse_and_register(&canon, Some(dsrc))?;
-        }
-        Ok(())
     }
 
     // --- Link phase ---------------------------------------------------------------------------
@@ -432,7 +467,7 @@ impl Interp {
     /// prototype). For a file-backed module the `url` is a `file://` URL (as Node's is, so
     /// `new URL(rel, import.meta.url)` resolves), and `filename`/`dirname` (Node 20.11+) are the
     /// plain paths.
-    fn build_import_meta(&mut self, key: &str) -> Value {
+    pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
         let is_path = key.starts_with('/');
         let url = if is_path {
@@ -600,6 +635,19 @@ impl Interp {
     }
 
     // --- Export resolution (spec ResolveExport / GetExportedNames) -----------------------------
+
+    /// Native builds need a stable module key in place of a realm-local scope handle.
+    #[cfg(feature = "embed")]
+    pub(crate) fn native_binding(&self, key: &str, name: &str) -> Option<(&str, String)> {
+        let Resolution::Local(scope, local) = self.resolve_export(key, name, &mut Vec::new())
+        else {
+            return None;
+        };
+        self.module_recs
+            .iter()
+            .find(|(_, rec)| Rc::ptr_eq(&rec.env, &scope))
+            .map(|(key, _)| (key.as_str(), local))
+    }
 
     /// Resolve `name` exported by module `key` to a concrete binding, following indirect and star
     /// re-exports. `seen` guards against cyclic re-export chains.
@@ -938,15 +986,20 @@ impl Interp {
             }
         }
 
-        let (body, env, meta) = {
+        let (body, env, meta, native) = {
             let rec = &self.module_recs[key];
-            (rec.body.clone(), rec.env.clone(), rec.meta.clone())
+            (
+                rec.body.clone(),
+                rec.env.clone(),
+                rec.meta.clone(),
+                rec.native,
+            )
         };
         let saved_meta = self.import_meta.take();
         let saved_strict = self.strict;
         self.import_meta = Some(meta);
         self.strict = true;
-        let result = self.run_stmt_list(&body, &env);
+        let result = self.run_list_with_entry(&body, &env, native);
         self.import_meta = saved_meta;
         self.strict = saved_strict;
 
@@ -1221,9 +1274,14 @@ impl Interp {
     /// completion runs the ancestor cascade; a synchronous body runs now.
     fn module_execute_async(&mut self, key: &str) {
         let top = self.module_recs[key].top_promise.clone();
-        let (body, env, meta) = {
+        let (body, env, meta, native) = {
             let rec = &self.module_recs[key];
-            (rec.body.clone(), rec.env.clone(), rec.meta.clone())
+            (
+                rec.body.clone(),
+                rec.env.clone(),
+                rec.meta.clone(),
+                rec.native,
+            )
         };
         if body_has_tla(&body) {
             self.module_recs.get_mut(key).unwrap().evaluating = true;
@@ -1234,7 +1292,7 @@ impl Interp {
                     let saved_strict = i.strict;
                     i.import_meta = Some(meta);
                     i.strict = true;
-                    let result = i.run_stmt_list(&body, &env);
+                    let result = i.run_list_with_entry(&body, &env, native);
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
                     match result {
@@ -1283,7 +1341,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.run_stmt_list(&body, &env);
+        let result = self.run_list_with_entry(&body, &env, native);
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;
@@ -1595,7 +1653,7 @@ pub(crate) fn dep_map_key(spec: &str, attr: Option<&str>) -> String {
 }
 
 /// Every module specifier this body imports/re-exports from (with duplicates).
-fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option<String>)> {
+pub(crate) fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     for stmt in body {
         match stmt {

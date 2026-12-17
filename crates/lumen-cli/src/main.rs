@@ -5,8 +5,11 @@
 //!   lumen-cli repl                     repl explicitly (even when piped — for scripting it)
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
 //!   lumen-cli -e '<code>'              evaluate a string
+//!   lumen-cli build --compile <entry> [--outfile <path>]
 //!   lumen-cli -v | --version           print the version
 //!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
+
+mod standalone;
 
 use std::io::{IsTerminal, Read};
 
@@ -42,6 +45,16 @@ static GLOBAL_ALLOC: lumen_host::ClassAlloc = lumen_host::ClassAlloc;
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    match standalone::embedded() {
+        Ok(Some(image)) => {
+            if let Err(e) = Runtime::new().run_aot(&image) {
+                die(1, &format!("Uncaught {e}"));
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => die(1, &format!("cannot read launcher: {e}")),
+    }
     let mut tier = None;
     let mut threshold = None;
     let mut eval_source = None;
@@ -64,11 +77,16 @@ fn main() {
                 Some(code) => eval_source = Some(code),
                 None => die(2, "-e expects code"),
             }
+        } else if a == "build" {
+            if let Err(e) = standalone::build(args) {
+                die(2, &format!("build failed: {e}"));
+            }
+            return;
         } else if a == "repl" && file.is_none() {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]"
+                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}", standalone::USAGE
             );
             return;
         } else if a == "-v" || a == "--version" {

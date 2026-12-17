@@ -88,7 +88,12 @@ function loadNodeModules(name, start) {
   }
 }
 
+let bundledPaths;
+let bundledBodies;
+
 function defaultResolveFilename(specifier, fromDir) {
+  const bundled = bundledPaths?.get(fromDir)?.get(specifier);
+  if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
   if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
@@ -277,7 +282,11 @@ function loadModule(filename, parent) {
   // hooks leave alone (addons) — dispatch on file extension through Module._extensions, exactly
   // as Node does: `.js`/`.cjs` run the module wrapper, `.json` is parsed, `.node` is dlopen'd for
   // its N-API registration. An unknown extension falls back to the `.js` loader, like Node.
-  if (!(hasHook("load") && loadViaHooks(module, filename))) {
+  const body = bundledBodies?.get(filename);
+  if (body) {
+    const dir = path.dirname(filename);
+    body.call(module.exports, module.exports, makeRequire(dir, module), module, filename, dir);
+  } else if (!(hasHook("load") && loadViaHooks(module, filename))) {
     const ext = path.extname(filename);
     const handler = Module._extensions[ext] || Module._extensions[".js"];
     handler(module, filename);
@@ -310,8 +319,16 @@ function makeRequire(fromDir, parentModule) {
 let mainModule = null;
 
 // Run `filename` as the program entry (require.main === module), returning its exports.
-function runMain(filename) {
-  const resolved = __node.realpath(filename);
+function runMain(filename, compiled, paths, bodies) {
+  if (compiled) {
+    bundledBodies = new Map(bodies);
+    bundledPaths = new Map();
+    for (const [from, specifier, target] of paths) {
+      if (!bundledPaths.has(from)) bundledPaths.set(from, new Map());
+      bundledPaths.get(from).set(specifier, target);
+    }
+  }
+  const resolved = compiled ? filename : __node.realpath(filename);
   const module = {
     id: ".",
     filename: resolved,
@@ -323,9 +340,14 @@ function runMain(filename) {
   };
   mainModule = module;
   cache.set(resolved, module);
-  const ext = path.extname(resolved);
-  const handler = Module._extensions[ext] || Module._extensions[".js"];
-  handler(module, resolved);
+  if (compiled) {
+    const dir = path.dirname(resolved);
+    compiled.call(module.exports, module.exports, makeRequire(dir, module), module, resolved, dir);
+  } else {
+    const ext = path.extname(resolved);
+    const handler = Module._extensions[ext] || Module._extensions[".js"];
+    handler(module, resolved);
+  }
   module.loaded = true;
   return module.exports;
 }
@@ -657,6 +679,7 @@ __builtins.set("node:module", Module);
 
 // Exposed to the CLI (via a tiny bootstrap) to run a file as the main module.
 globalThis.__runMain = runMain;
+globalThis.__resolveCommonJS = defaultResolveFilename;
 
 // --- ESM interop: synthetic re-export modules for the builtins ---
 // Capture enumerable export names while the builtins are assembled. The runtime loader
