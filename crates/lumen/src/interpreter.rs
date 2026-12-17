@@ -6039,6 +6039,17 @@ impl Interp {
         args: *mut Value,
         argc: usize,
     ) -> Result<Value, Abrupt> {
+        #[cfg(lumen_jit)]
+        if let Some(plan) = &(*ic.chunk_raw).array_fold {
+            // Only undefined and a single Number can be consumed on success.
+            if argc == 1 && matches!(*this_slot, Value::Undefined) {
+                if let Value::Num(arg) = *args {
+                    if let Some(value) = plan.run(self, &*ic.env, arg) {
+                        return Ok(Value::Num(value));
+                    }
+                }
+            }
+        }
         if ic.direct & crate::bytecode::CALL_IC_NEEDS_ENV != 0 {
             return unsafe { self.call_jit_env_committed(ic, ic.env, this_slot, args, argc) };
         }

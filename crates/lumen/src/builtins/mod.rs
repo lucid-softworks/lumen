@@ -4904,6 +4904,8 @@ fn install_array(it: &mut Interp) {
     it.def_method(&ap, "push", 1, nf_array_push);
     it.def_method(&ap, "pop", 0, nf_array_pop);
     install_array_rest(it, &ap);
+    #[cfg(lumen_jit)]
+    crate::bytecode::array_fold::remember(it, &ap);
 }
 
 /// Join dense own string elements directly. A hole, accessor or value

@@ -1,0 +1,67 @@
+use crate::{bytecode::Tier, Completion, Engine};
+
+thread_local! {pub(super) static HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+fn eval(source: &str, tier: Tier) -> String {
+    let mut engine = Engine::new();
+    engine.set_tier(tier);
+    engine.set_tier_threshold(0);
+    HITS.set(0);
+    match engine
+        .eval(source, false)
+        .unwrap_or_else(|e| panic!("{}", e.message))
+    {
+        Completion::Value(v) => v,
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
+fn private_arrays_match_interpreter() {
+    for body in [
+        "return input.map(t=>t+n).filter(t=>t%7===0).reduce((a,b)=>a+b,4)",
+        "return input.map(t=>t*5+n).filter(t=>t%9!==0).reduce((a,b)=>a+b,n)",
+        "function f(v){return n+4*v} return input.filter(v=>f(v)%7!==0).map(f).reduceRight((a,b)=>b+a,n)",
+        "const a=[]; for(const t of input)a.push(t+n); let z=7; while(a.length)z+=a.pop();return z",
+        "const a=[]; for(const t of input)a.push(t*5-n); let z=n; while(a.length)z=(z*13+a.pop())|0;return z",
+        "const a=[]; for(let j=0;j<input.length;j++) a.push(5*input[j]-n); let z=n; for(let j=a.length;j>0;j--){const t=a.pop();z=(t+13*z)|0}return z",
+        "const a=input.map(x=>x^n).sort((x,y)=>x-y);return a[1]+a[9]",
+        "const a=input.map(x=>(x*n)%11);a.sort((x,y)=>y-x);let z=n;for(const t of a)z=(z*13+t)|0;return z",
+        "const a=[];for(const t of input)a.push((t*n)%11);function cmp(x,y){if(x===y)return 0;return x<y?1:-1} a.sort(cmp);return a.reduce((z,t)=>(z*13+t)|0,n)",
+    ]{
+        let source=format!(r#"
+            const input=Array.from({{length:49}},(_,i)=>i*19-431);
+            function compute(n){{{body}}}
+            function drive(){{let out=[];for(let i=-8;i<12;i++){{
+                input[3]=i; out.push(compute(i));
+            }}return out.join()}}
+            drive()
+        "#);
+        assert_eq!(eval(&source,Tier::Interp),eval(&source,Tier::Jit),"{body}");
+        assert!(HITS.get()>0,"missed {body}");
+    }
+}
+
+#[test]
+fn observable_changes_after_warmup() {
+    let source = r#"
+        const input=Array.from({length:43},(_,i)=>i);
+        function map(n){return input.map(x=>x+n).reduce((a,b)=>a+b,3)}
+        function stack(n){const a=[];for(const x of input)a.push(x-n);let z=n;while(a.length)z+=a.pop();return z}
+        function drive(n){return map(n)+":"+stack(n)}
+        let log=[];
+        for(let j=0;j<25;j++)log.push(drive(j));
+        log.push(drive(0.5));
+        input.constructor={get [Symbol.species](){log.push("species");return Array}};
+        log.push(drive(1));
+        input[Symbol.iterator]=function*(){log.push("iterator");yield 14};
+        log.push(drive(2));
+        Object.defineProperty(input,1,{get(){log.push("get");delete input[2];return 9}});
+        log.push(drive(3));
+        input.map=cb=>[cb(10)];
+        log.push(drive(4));
+        log.join("|")
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() > 0);
+}
