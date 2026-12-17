@@ -20,6 +20,8 @@
 mod activation;
 mod affine_loop;
 pub(crate) mod array_destructure;
+#[cfg(lumen_jit)]
+pub(crate) mod array_fold;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 mod call_site;
@@ -866,6 +868,8 @@ pub struct Chunk {
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
     #[cfg(any(target_arch = "x86_64", lumen_arm64))]
     literal_program: literal_factory::Cache,
+    #[cfg(lumen_jit)]
+    pub(crate) array_fold: Option<Box<array_fold::Plan>>,
     #[cfg(lumen_jit)]
     closure_loop: std::cell::OnceCell<Option<Box<closure_loop::Plan>>>,
     #[cfg(lumen_arm64)]
@@ -2349,6 +2353,8 @@ fn compile_inner(
         arguments_forwarder_runtime: Default::default(),
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
+        #[cfg(lumen_jit)]
+        array_fold: array_fold::Plan::build(func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
         #[cfg(lumen_arm64)]
@@ -6684,6 +6690,10 @@ impl Chunk {
     }
     /// [`CallIc::direct`] gates for this chunk (see its docs).
     pub(crate) fn jit_direct_flags(&self, code: &crate::jit::JitCode) -> u8 {
+        #[cfg(lumen_jit)]
+        if self.array_fold.is_some() {
+            return 0;
+        }
         if self.rest_slot.is_some() {
             return 0;
         }
