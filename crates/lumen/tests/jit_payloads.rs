@@ -132,21 +132,32 @@ const PRIVATE: &str = r#"
     var first=run(1);
 "#;
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 #[test]
 fn private_graph_enters_native_reduction() {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
-    let mut shell = Command::new(env!("CARGO_BIN_EXE_lumen"))
+    // Nextest remaps the CLI path when it unpacks an archive on another runner.
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_lumen")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_lumen").into());
+    let mut command = match std::env::var_os("LUMEN_TEST_RUNNER") {
+        Some(runner) => {
+            let mut command = Command::new(runner);
+            command.arg(executable);
+            command
+        }
+        None => Command::new(executable),
+    };
+    let mut shell = command
         .args(["--tier=jit", "--tier-threshold=0"])
         .env_remove("LUMEN_JIT_NO_GRAPH")
         .env("LUMEN_JIT_GRAPH_LOG", "1")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("launch the Lumen CLI for the graph JIT test");
     shell
         .stdin
         .take()

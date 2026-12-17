@@ -9,7 +9,11 @@ use crate::{
     value::Value,
 };
 
-unsafe extern "C" fn invoke<const METHOD: bool>(ctx: *mut JitCtx, tag: u8, sp: *mut Value) -> u32 {
+unsafe extern "sysv64" fn invoke<const METHOD: bool>(
+    ctx: *mut JitCtx,
+    tag: u8,
+    sp: *mut Value,
+) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
     let tick = i.gc_tick.wrapping_add(1);

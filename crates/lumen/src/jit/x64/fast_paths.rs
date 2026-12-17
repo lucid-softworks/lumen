@@ -24,7 +24,6 @@ pub(super) fn unary_math(
     // Select by actual native entry, including when called through an alias.
     let native = std::mem::offset_of!(bytecode::CallIc, native) as i32;
     a.mem(&[0x49, 0x8b], 0x80, native);
-    #[cfg(target_os = "linux")]
     {
         if std::is_x86_feature_detected!("sse4.1") {
             let next = a.label();
@@ -104,10 +103,6 @@ pub(super) fn random(
     let (Ok(depth), Ok(tick)) = (i32::try_from(interp.depth), i32::try_from(interp.gc_tick)) else {
         return;
     };
-    // The zero-argument entry calls the engine PRNG using the SysV ABI.
-    if cfg!(target_os = "windows") {
-        return;
-    }
     let miss = a.label();
     let intrinsic = std::mem::offset_of!(bytecode::CallIc, intrinsic) as i32;
     a.mem(&[0x41, 0x0f, 0xb6], 0x80, intrinsic);
@@ -135,7 +130,7 @@ pub(super) fn random(
     }
     a.mem(&[0x48, 0xff], 0x8a, strong);
     a.bytes(&[0x48, 0xb8]);
-    a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+    a.bytes(&(super::next_random as *const () as u64).to_le_bytes());
     a.bytes(&[0xff, 0xd0]); // call rax, one state transition
     if method {
         a.add_sp(-16);
@@ -753,7 +748,7 @@ pub(super) fn code_unit_stub(
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0x4d, 0x8b, 0x4d, 0xd8]); // r9 = string
-    // Unsigned bounds reject negatives, NaN and conversion overflow.
+                                        // Unsigned bounds reject negatives, NaN and conversion overflow.
     a.bytes(&[0xf2, 0x49, 0x0f, 0x2c, 0x4d, 0xf8]); // rcx = truncated index
     a.mem(&[0x41, 0xf7], 0x81, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());
@@ -777,8 +772,8 @@ pub(super) fn code_unit_stub(
     a.jcc(0x83, miss);
     a.mem(&[0x48, 0x8b], 0x80, offset_of!(HotUnits, data) as i32);
     a.bytes(&[0x0f, 0xb7, 0x0c, 0x48]); // movzx ecx,word [rax+rcx*2]
-    // All three methods agree in this range. Larger units may require
-    // surrogate pairing for codePointAt or allocation for charAt.
+                                        // All three methods agree in this range. Larger units may require
+                                        // surrogate pairing for codePointAt or allocation for charAt.
     a.bytes(&[0x81, 0xf9, 0xff, 0, 0, 0]);
     a.jcc(0x87, miss);
     a.bind(loaded);

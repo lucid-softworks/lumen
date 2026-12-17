@@ -6,13 +6,15 @@ pub(in crate::value) use storage::DenseStorage;
 mod access;
 mod array_builder;
 mod elements;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
 mod entries;
+#[cfg(lumen_arm64)]
+use entries::ArmEntries as Entries;
 #[cfg(target_arch = "x86_64")]
 use entries::Entries;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
 pub(crate) use entries::{Literal, LiteralObject, RecordGraph};
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
 type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
 mod mirror;
@@ -119,7 +121,7 @@ impl Props {
     /// The collector temporarily owns the registry. Even diagnostic
     /// logging must not force allocations while traversing the graph.
     pub(crate) fn diagnostic_keys(&self) -> Vec<&str> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         if let Some(keys) = self.pending_keys() {
             return keys;
         }
@@ -132,7 +134,7 @@ impl Props {
 
     /// Existing objects can share the fresh-object append path only if
     /// no structural notifications or secondary index updates are due.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn can_append_plain_run(&self, count: usize) -> bool {
         !self.proto_flag.get()
             && self.elems.0.is_none()

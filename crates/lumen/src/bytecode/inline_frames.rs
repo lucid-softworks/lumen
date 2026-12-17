@@ -79,7 +79,7 @@ pub(super) struct Locations {
 }
 
 impl Chunk {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn inline_slots(&self, target: u32) -> (usize, usize) {
         self.inline_frames
             .as_ref()
@@ -319,7 +319,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     #[test]
     fn nested_calls_keep_large_bodies_in_the_direct_caller() {
         // A straight-line body between the nested and direct size limits.

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 // The ordinary numeric ABI proved the callee identity, epoch and realm.
 // Reject the register and predicate conventions before touching operands.
-unsafe extern "C" fn reduce(
+unsafe extern "sysv64" fn reduce(
     raw: *mut JitCtx,
     top: *mut Value,
     encoding: u32,
@@ -40,7 +40,7 @@ unsafe extern "C" fn reduce(
 
 // The identity-checked callee keeps both its environment and the immutable
 // plan in its Chunk alive. No call-out can invalidate the IC during entry.
-unsafe extern "C" fn run_loop(
+unsafe extern "sysv64" fn run_loop(
     raw: *mut JitCtx,
     top: *mut Value,
     encoding: u32,

@@ -10,14 +10,10 @@ use std::collections::BTreeMap;
 const MAX_ARGS: u16 = 4;
 const ORDINARY: usize = (MAX_ARGS as usize + 1) * 2;
 // Only one- and two-argument methods have result-discarding intrinsics.
-pub(super) const COUNT: usize = if cfg!(target_os = "linux") {
-    ORDINARY + 2
-} else {
-    0
-};
+pub(super) const COUNT: usize = ORDINARY + 2;
 
 pub(super) fn target(probes: Option<ProbeAddresses>, shape: CallShape) -> Option<usize> {
-    if COUNT == 0 || shape.argc > MAX_ARGS {
+    if shape.argc > MAX_ARGS {
         return None;
     }
     let index = if shape.discard {

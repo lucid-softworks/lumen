@@ -101,8 +101,7 @@ pub(super) fn analyze(chunk: &Chunk, argc: usize) -> Option<Plan> {
         }
         match op {
             SetPropThisDrop(name, cache) | SetPropLocalDrop(_, name, cache) => {
-                if cfg!(windows)
-                    || writes == 4
+                if writes == 4
                     || result.is_some()
                     || chunk
                         .jit_name(name)
@@ -412,7 +411,7 @@ fn conditional_fields_do_not_speculate_getters_or_receiver_coercions() {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 #[test]
 fn staged_stores_check_all_destinations_before_commit() {
     use crate::{bytecode::Tier, Completion, Engine};

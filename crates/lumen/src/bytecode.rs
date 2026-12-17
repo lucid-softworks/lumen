@@ -23,27 +23,27 @@ pub(crate) mod array_destructure;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 mod call_site;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) mod closure_loop;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) mod closure_sum;
 mod call_spread;
 mod captured_objects;
+#[cfg(lumen_jit)]
+pub(crate) mod closure_loop;
+#[cfg(lumen_jit)]
+pub(crate) mod closure_sum;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) mod field_run;
 mod for_in;
 mod initializer;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) mod region;
 pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
 mod inlining;
 mod iterator_entry;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
 pub(crate) mod literal_factory;
 #[cfg(test)]
 mod logical_assignment;
@@ -361,9 +361,9 @@ pub const CALL_IC_NEEDS_ENV: u8 = 16;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 pub(crate) const CALL_IC_ARRAY_LOOP: u8 = 64;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_x64)]
 pub(crate) const CALL_IC_GRAPH_PROBE: u8 = 128;
 
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
@@ -384,10 +384,10 @@ pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
 pub const INTRINSIC_STRING_CONCAT: u8 = 20;
 pub const INTRINSIC_MATH_RANDOM: u8 = 21;
 
-// IDs 13..=17 are collection operations. Linux x64 also reserves 18
+// IDs 13..=17 are collection operations. The JIT also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
 fn other_intrinsic(native: usize) -> u8 {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     if let Some(tag) = crate::builtins::scalar::identify(native) {
         return tag;
     }
@@ -408,15 +408,15 @@ impl CallIc {
         }
         let name = match chunk.ops.as_slice() {
             [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] => &chunk.names[*n as usize],
-            #[cfg(target_os = "linux")]
+            #[cfg(not(lumen_jit))]
+            _ => return,
+            #[cfg(lumen_jit)]
             _ => {
                 let Some(plan) = chunk.closure_loop() else {
                     return;
                 };
                 &plan.input
             }
-            #[cfg(not(target_os = "linux"))]
-            _ => return,
         };
         let Ok(scope) = env.try_borrow() else {
             return;
@@ -855,29 +855,32 @@ pub struct Chunk {
     >,
     /// Complete field initialization plan, shared by direct and forwarded construction.
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     regions: std::cell::RefCell<Vec<region::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     virtual_arguments: std::cell::OnceCell<Option<u16>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
     arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", lumen_arm64))]
     literal_program: literal_factory::Cache,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     closure_loop: std::cell::OnceCell<Option<Box<closure_loop::Plan>>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) private_graph: std::cell::OnceCell<Option<Box<crate::jit::x64::graph::private::Code>>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::x64::graph::Code>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) output_traces: std::cell::RefCell<crate::jit::x64::trace::Cache>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) bigint_plans: std::cell::OnceCell<Box<[crate::jit::x64::bigint_loop::Plan]>>,
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) numeric_trace: std::cell::OnceCell<Option<Box<crate::jit::x64::trace::Code>>>,
+    #[cfg(lumen_arm64)]
+    pub(crate) closure_sum: std::cell::OnceCell<Option<closure_sum::Plan>>,
+    #[cfg(lumen_jit)]
+    pub(crate) private_graph:
+        std::cell::OnceCell<Option<Box<crate::jit::kernels::graph::private::Code>>>,
+    #[cfg(lumen_jit)]
+    pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::kernels::graph::Code>>,
+    #[cfg(lumen_jit)]
+    pub(crate) output_traces: std::cell::RefCell<crate::jit::kernels::trace::Cache>,
+    #[cfg(lumen_jit)]
+    pub(crate) bigint_plans: std::cell::OnceCell<Box<[crate::jit::kernels::bigint_loop::Plan]>>,
+    #[cfg(lumen_jit)]
+    pub(crate) numeric_trace: std::cell::OnceCell<Option<Box<crate::jit::kernels::trace::Code>>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -898,7 +901,7 @@ pub struct Chunk {
     inline_frames: Option<inline_frames::Locations>,
     /// Allow one bytecode invocation to populate field feedback before
     /// the x64 compiler snapshots inline caches.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_x64)]
     pub(crate) field_warmup: std::cell::Cell<bool>,
     /// Machine-code runs of this chunk (the [`plan_inlines`] trigger counts these).
     pub(crate) jit_runs: std::cell::Cell<u32>,
@@ -2338,25 +2341,27 @@ fn compile_inner(
         cap_caches: vec![std::cell::Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: std::cell::RefCell::new(vec![None; cap_cache_len]),
         initializer_plan: std::cell::OnceCell::new(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         regions: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         virtual_arguments: std::cell::OnceCell::new(),
         arguments_forwarder_runtime: Default::default(),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         closure_loop: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_arm64)]
+        closure_sum: Default::default(),
+        #[cfg(lumen_jit)]
         private_graph: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         graph_code: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         output_traces: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         bigint_plans: Default::default(),
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
@@ -2365,7 +2370,7 @@ fn compile_inner(
         call_pins: std::cell::RefCell::new(c.call_pins),
         inline_frames: c.inline_frames.finish(&c.inline_targets),
         inline_targets: c.inline_targets,
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_x64)]
         field_warmup: Default::default(),
         jit_runs: std::cell::Cell::new(0),
         inline_attempted: std::cell::Cell::new(false),
@@ -2402,7 +2407,7 @@ impl Chunk {
         let runs = self.jit_runs.get().wrapping_add(1);
         self.jit_runs.set(runs);
         runs == threshold
-            || (cfg!(target_arch = "x86_64")
+            || (cfg!(lumen_x64)
                 && runs == 8
                 && inline_override().is_none()
                 && self.has_monomorphic_loop_call())
@@ -2428,7 +2433,7 @@ impl Chunk {
                 return false;
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_jit)]
         if !found
             && self.n_params == 0
             && !self.uses_this()
@@ -5998,7 +6003,7 @@ impl Chunk {
     /// sites from entry values without performing a JS property read. The
     /// receiver is only a hint, even for a parameter reassigned in the body.
     /// Generated probes still check the actual shape, slot and descriptor.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_x64)]
     pub(crate) fn seed_entry_fields(&self, this: &Value, args: &[Value]) {
         if self.caches.is_empty() || self.pending_jit.borrow().is_some() {
             return;
@@ -6025,14 +6030,19 @@ impl Chunk {
         };
         for (pc, &op) in self.ops.iter().enumerate() {
             let (base, name, cache) = match op {
-                Op::GetProp(n, c) | Op::SetProp(n, c) | Op::SetPropDrop(n, c)
-                | Op::AppendProp(n, c) | Op::UpdateProp(n, c, _) => {
+                Op::GetProp(n, c)
+                | Op::SetProp(n, c)
+                | Op::SetPropDrop(n, c)
+                | Op::AppendProp(n, c)
+                | Op::UpdateProp(n, c, _) => {
                     let depth = match op {
                         Op::AppendProp(..) => 2,
                         Op::SetProp(..) | Op::SetPropDrop(..) => 1,
                         _ => 0,
                     };
-                    let Some(base) = stacked(pc, depth) else { continue };
+                    let Some(base) = stacked(pc, depth) else {
+                        continue;
+                    };
                     (base, n, c)
                 }
                 Op::GetPropThis(n, c) | Op::SetPropThisDrop(n, c) => (this, n, c),
@@ -6194,8 +6204,13 @@ impl Chunk {
     /// element kinds even if no JS call can be inlined.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn has_view_feedback(&self) -> bool {
-        self.name_feedback.iter().any(|f| matches!(f.get(), NameFeedback::View(_)))
-            && self.ops.iter().any(|op| matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop))
+        self.name_feedback
+            .iter()
+            .any(|f| matches!(f.get(), NameFeedback::View(_)))
+            && self
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop))
     }
     /// Name-cache hit check (see [`NameIc`] for the validation story): a pointer compare, a
     /// generation compare, and a value clone. `None` = miss (including TDZ — the slow path
@@ -6518,7 +6533,7 @@ impl Chunk {
     pub(crate) fn jit_frame(&self) -> (usize, usize) {
         (self.n_params, self.n_slots)
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn virtual_arguments(&self) -> Option<u16> {
         let slot = self.arguments_slot?;
         *self.virtual_arguments.get_or_init(|| {
@@ -6530,7 +6545,7 @@ impl Chunk {
             {
                 return None;
             }
-            crate::jit::x64::arguments::analyze(&self.ops, slot)
+            crate::jit::kernels::arguments::analyze(&self.ops, slot)
         })
     }
 
@@ -6672,6 +6687,19 @@ impl Chunk {
         if self.rest_slot.is_some() {
             return 0;
         }
+        #[cfg(lumen_arm64)]
+        if code.has_direct_array() {
+            return CALL_IC_ARRAY_LOOP;
+        }
+        #[cfg(lumen_arm64)]
+        if self.closure_loop().is_some()
+            || self
+                .closure_sum
+                .get_or_init(|| closure_sum::Plan::build(self))
+                .is_some()
+        {
+            return 0;
+        }
         let mut f = 1u8;
         #[cfg(all(
             any(target_arch = "aarch64", target_arch = "x86_64"),
@@ -6701,7 +6729,7 @@ impl Chunk {
         if code.numeric_entry != 0 {
             f |= CALL_IC_NUMERIC;
         }
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(lumen_x64)]
         {
             if code.has_array_guards() {
                 f |= CALL_IC_ARRAY_LOOP;
@@ -6743,14 +6771,12 @@ impl Chunk {
             _ => None,
         }
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn private_inputs(&self) -> Option<(&[CapInit], &[Rc<Function>])> {
-        (!self.env_this
-            && self.arguments_slot.is_none()
-            && self.rest_slot.is_none())
-        .then_some((&self.cap_inits, &self.funcs))
+        (!self.env_this && self.arguments_slot.is_none() && self.rest_slot.is_none())
+            .then_some((&self.cap_inits, &self.funcs))
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn graph_array(&self, idx: u32) -> Option<Vec<Value>> {
         let props = self
             .array_templates
@@ -6763,7 +6789,7 @@ impl Chunk {
             .map(|i| Some(props.get_index(i)?.value()))
             .collect()
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn graph_const(&self, k: u32) -> &Value {
         &self.consts[k as usize]
     }
@@ -7082,11 +7108,12 @@ pub(crate) unsafe extern "C" fn jit_strict_eq(
     }
 }
 
-/// Enter only for a direct literal or a store/reload proven to be the
-/// last read of a private local. All declines leave the frame untouched.
-/// The first execution uses normal allocation to compile the expression.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) unsafe extern "C" fn jit_literal_test(
+// Enter only for a direct literal or a store/reload proven to be the
+// last read of a private local. All declines leave the frame untouched.
+// The first execution uses normal allocation to compile the expression.
+#[cfg(lumen_jit)]
+crate::jit::kernels::kernel! {
+pub(crate) unsafe fn jit_literal_test(
     raw: *mut crate::jit::JitCtx,
     pc: usize,
     sp: *mut Value,
@@ -7141,6 +7168,7 @@ pub(crate) unsafe extern "C" fn jit_literal_test(
     }
     sp.write(Value::Bool(crate::builtins::test_literal(i, re, &input)));
     true
+}
 }
 
 /// Allocate a fresh RegExp literal wrapper from the chunk's per-site compiled matcher.
@@ -7254,11 +7282,12 @@ fn append_global_in_place(
     appended
 }
 
-/// Try a primitive string append, including `destination += a + b`.
-/// Emitted only on the nonnumeric edge of Add with an immediate store.
-/// Both addition boundaries are checked before transferring any owner.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub(crate) unsafe extern "C" fn jit_append_global(
+// Try a primitive string append, including `destination += a + b`.
+// Emitted only on the nonnumeric edge of Add with an immediate store.
+// Both addition boundaries are checked before transferring any owner.
+#[cfg(lumen_jit)]
+crate::jit::kernels::kernel! {
+pub(crate) unsafe fn jit_append_global(
     raw: *mut crate::jit::JitCtx,
     pc: usize,
     sp: *mut Value,
@@ -7298,6 +7327,7 @@ pub(crate) unsafe extern "C" fn jit_append_global(
     }
     std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(base, width));
     true
+}
 }
 
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
@@ -7343,7 +7373,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             flag: 0,
         };
     }
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(not(lumen_x64))]
     if left.strong_count() == 2
         && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
     {
@@ -7592,8 +7622,8 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         .map_err(Abrupt::Throw),
                     }
                 }
-                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-                crate::jit::x64::arguments::FORWARD => {
+                #[cfg(lumen_jit)]
+                crate::jit::kernels::arguments::FORWARD => {
                     let list = ctx.arguments.as_ref().expect("guarded virtual arguments");
                     i.call((*base).clone(), (*base.add(2)).clone(), &list.args)
                 }
@@ -8276,6 +8306,35 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     };
     let ic = chunk.call_caches[c as usize].entries[way].get();
     jit_callstat(i, ctx, &ic, argc, with_this, sp);
+    // ARM reaches this helper after validating the call identity and epoch.
+    // Keep observable coercions and collection polls on the ordinary path.
+    #[cfg(lumen_arm64)]
+    if argc == 1
+        && ic.native != 0
+        && ic.intrinsic >= crate::builtins::scalar::BASE
+        && !ctx.opstat_enabled
+        && !ctx.callstat_enabled
+        && i.pending_tail.is_none()
+        && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+        && i.gc_tick.wrapping_add(1) & crate::interpreter::GC_CALL_POLL_MASK != 0
+    {
+        let tick = i.gc_tick.wrapping_add(1);
+        if let Value::Num(x) = &*sp.sub(1) {
+            if let Some(result) = crate::builtins::scalar::evaluate(ic.intrinsic, *x) {
+                i.gc_tick = tick;
+                let base = sp.sub(2 + usize::from(with_this));
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                    base,
+                    1 + usize::from(with_this),
+                ));
+                base.write(Value::Num(result));
+                return crate::jit::SpFlag {
+                    sp: base.add(1),
+                    flag: 0,
+                };
+            }
+        }
+    }
     if ic.native == 0 {
         let chunk_ref = &*ic.chunk;
         if chunk_ref.should_inline(ctx.inline_recompile_at) {
@@ -8475,7 +8534,8 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
             let local = unsafe { &*ctx.slots.add(slot as usize) };
             if let (Value::Obj(o), Value::Num(n)) = (local, &key) {
                 match i.fast_set_elem(o, *n, value) {
-                    Ok(()) => {
+                    Ok(()) =>
+                    {
                         #[cfg(target_arch = "x86_64")]
                         if !i.typed_arrays.is_empty() && !o.borrow().ic_plain.get() {
                             i.remember_view(o);
@@ -8662,7 +8722,7 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     let chunk = &*ctx.chunk;
     // A cached creation cannot call JS or depend on strictness. Borrow
     // the receiver directly, before setting up a possibly reentrant write.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     if let Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) = chunk.ops[pc as usize] {
         let st = chunk.caches[c as usize].get();
         if st.depth == IC_CREATE && !ctx.slots_packed {
@@ -8761,7 +8821,8 @@ fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt
         return Err(i.throw("TypeError", "cannot read property of null or undefined"));
     }
     if let Value::Str(name) = key {
-        if matches!(obj, Value::Obj(_)) && !name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        if matches!(obj, Value::Obj(_)) && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
             return i.get_prop_keyed(obj, name);
         }
         return i.get_member(obj, name);
@@ -10386,7 +10447,7 @@ mod jit_string_add_tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     fn global_append_reuses_unaliased_storage() {
         let mut engine = Engine::new();
         engine.set_tier(Tier::Jit);

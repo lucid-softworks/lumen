@@ -216,7 +216,7 @@ mod tests {
         assert!(chunk.has_inline_closures());
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     fn assert_read(engine: &Engine, call: bool) {
         use crate::{bytecode::Op, value::Callable};
         let drive = engine
@@ -244,7 +244,7 @@ mod tests {
             .any(|op| matches!(op, Op::LoadClosureName(_, _, _, c) if *c == call)));
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     #[test]
     fn inserted_binding_shadows_the_original_inline_read() {
         let mut engine = Engine::new();
@@ -273,7 +273,7 @@ mod tests {
         assert_read(&engine, false);
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     #[test]
     fn inlined_free_reads_follow_the_callee_and_observe_getters() {
         let mut engine = Engine::new();

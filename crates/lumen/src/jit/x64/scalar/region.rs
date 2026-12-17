@@ -58,7 +58,7 @@ pub(in super::super) fn emit(
     reads: &mut Option<(usize, usize)>,
     stores: &mut Option<(usize, usize, usize, usize)>,
 ) -> bool {
-    if cfg!(windows) || jump <= head || jump - head > 1024 || !interp.valid {
+    if jump <= head || jump - head > 1024 || !interp.valid {
         return false;
     }
     let ops = source.jit_ops();

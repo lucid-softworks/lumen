@@ -128,15 +128,12 @@ pub(super) fn emit(
     #[cfg(test)]
     {
         // Mirror the checked preparation path's trip counter in tests.
-        // Only r8 is live. The stack already includes ABI shadow space.
-        extern "C" fn record(count: usize) -> usize {
+        // Only r8 is live. Use the same private ABI as prepare.
+        extern "sysv64" fn record(count: usize) -> usize {
             super::TRIPS.set(super::TRIPS.get() + count);
             count
         }
-        #[cfg(not(windows))]
         a.bytes(&[0x4c, 0x89, 0xc7]);
-        #[cfg(windows)]
-        a.bytes(&[0x4c, 0x89, 0xc1]);
         a.bytes(&[0x48, 0xb8]);
         a.bytes(&(record as *const () as usize).to_le_bytes());
         a.bytes(&[0xff, 0xd0, 0x49, 0x89, 0xc0]);

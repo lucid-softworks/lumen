@@ -6,7 +6,6 @@
 pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
 mod classify;
-#[cfg(target_os = "linux")]
 #[path = "numeric_call/closure_sum.rs"]
 mod closure_sum;
 #[path = "numeric_call/effects.rs"]
@@ -95,7 +94,6 @@ pub(super) fn emit(
     layout: &JitLayout,
     ilayout: &InterpLayout,
 ) -> Option<usize> {
-    #[cfg(target_os = "linux")]
     if ilayout.valid {
         if let Some(start) = closure_sum::emit(a, source) {
             return Some(start);
@@ -277,8 +275,7 @@ pub(super) fn emit(
     // SysV reserves xmm6 for the numeric argument and xmm7 for a caller
     // temporary. The checked body uses xmm0..5 only. Both conventions share
     // the same comparisons, coercion exits and arithmetic.
-    let registers = (!cfg!(windows)
-        && argc == 1
+    let registers = (argc == 1
         && !reads_this
         && objects == 0
         && table.is_none()

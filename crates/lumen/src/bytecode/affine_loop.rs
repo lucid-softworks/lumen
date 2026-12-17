@@ -241,13 +241,13 @@ pub(super) fn run(
     true
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(lumen_jit)]
 impl Chunk {
     pub(crate) fn has_affine_loop(&self, jump: usize) -> bool {
         self.affine_loops.iter().any(|p| p.jump == jump)
     }
 
-    /// Safety: the active x64 frame owns the environment and wide local
+    /// Safety: the active JIT frame owns the environment and wide local
     /// slots. No JS runs and no values are published on a guard miss.
     pub(crate) unsafe extern "C" fn jit_affine_loop(
         raw: *mut crate::jit::JitCtx,
@@ -314,7 +314,7 @@ mod tests {
         let expected = evaluate(source, Tier::Interp);
         for tier in [Tier::Bytecode, Tier::Jit] {
             assert_eq!(evaluate(source, tier), expected);
-            if !cfg!(target_arch = "x86_64") && matches!(tier, Tier::Jit) {
+            if !cfg!(lumen_jit) && matches!(tier, Tier::Jit) {
                 continue;
             }
             BATCHED.with(|n| assert!(n.get() >= 1500, "only {} steps batched", n.get()));
@@ -344,7 +344,7 @@ mod tests {
         let expected = evaluate(source, Tier::Interp);
         for tier in [Tier::Bytecode, Tier::Jit] {
             assert_eq!(evaluate(source, tier), expected);
-            if !cfg!(target_arch = "x86_64") && matches!(tier, Tier::Jit) {
+            if !cfg!(lumen_jit) && matches!(tier, Tier::Jit) {
                 continue;
             }
             BATCHED.with(|n| assert_eq!(n.get(), 20));

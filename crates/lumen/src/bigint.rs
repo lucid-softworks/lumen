@@ -157,12 +157,12 @@ impl JsBigInt {
         let u = v.unsigned_abs();
         Self::make(neg, vec![u as u64, (u >> 64) as u64])
     }
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn unsigned_digits(&self) -> Option<&[u64]> {
         (!self.0.neg).then_some(&self.0.mag)
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn from_digits(digits: &[u64]) -> Self {
         Self::make(false, digits.to_vec())
     }
@@ -225,7 +225,7 @@ impl JsBigInt {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn assign_i128(&mut self, value: i128) {
         let Some(data) = Rc::get_mut(&mut self.0) else {
             *self = Self::from_i128(value);

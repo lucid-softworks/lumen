@@ -1,76 +1,12 @@
 //! Inline numeric expressions containing calls to guarded math intrinsics.
 //! All lookups must be ordinary data reads. Prove every operand, target and
 //! poll before the first PRNG transition so a miss can re-enter at LoadName.
-use super::{numeric_call, prop_probe_offsets, string_call, Asm, Op, Source};
+use super::{numeric_call, prop_probe_offsets, string_call, Asm, Source};
 use crate::builtins::scalar::FLOOR;
 use crate::bytecode::{INTRINSIC_MATH_RANDOM as RANDOM, INTRINSIC_MATH_SQRT as SQRT};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
-enum Step {
-    Local(i32),
-    Number(u64),
-    Binary(u8),
-    Call { start: usize, at: usize, id: u8 },
-}
-
-// Track nested argument boundaries separately from the number stack.
-// Reject control flow, captured bindings and any possible user code.
-fn parse(source: &Source<'_>, start: usize) -> Option<(Vec<Step>, usize)> {
-    let mut steps = Vec::new();
-    let mut open = Vec::new();
-    let mut depth = 0usize;
-    let mut at = start;
-    let ops = source.jit_ops();
-    while at - start < 32 {
-        match *ops.get(at)? {
-            Op::LoadName(..) if matches!(ops.get(at + 1), Some(Op::GetMethod(..))) => {
-                let id = source.site(at + 1).math?;
-                if id == FLOOR && !std::is_x86_feature_detected!("sse4.1") {
-                    return None;
-                }
-                open.push((at, depth, id));
-                at += 1;
-            }
-            Op::Const(k) => {
-                steps.push(Step::Number(source.jit_const_num(k)?));
-                depth += 1;
-            }
-            Op::LoadLocal(n) => {
-                steps.push(Step::Local(i32::from(n) * 16));
-                depth += 1;
-            }
-            op @ (Op::Add | Op::Sub | Op::Mul | Op::Div) => {
-                if depth < open.last()?.1 + 2 {
-                    return None;
-                }
-                steps.push(Step::Binary(match op {
-                    Op::Add => 0x58,
-                    Op::Sub => 0x5c,
-                    Op::Mul => 0x59,
-                    _ => 0x5e,
-                }));
-                depth -= 1;
-            }
-            Op::CallWithThis(n, _) => {
-                let (start, base, id) = open.pop()?;
-                if n != u16::from(id != RANDOM)
-                    || depth != base + usize::from(n)
-                    || source.site(at).cache == 0
-                {
-                    return None;
-                }
-                steps.push(Step::Call { start, at, id });
-                depth = base + 1;
-                if open.is_empty() {
-                    return Some((steps, at + 1));
-                }
-            }
-            _ => return None,
-        }
-        at += 1;
-    }
-    None
-}
+use crate::jit::kernels::math_expr::{parse, Step};
 
 pub(super) fn emit(
     a: &mut Asm,
@@ -156,7 +92,7 @@ pub(super) fn emit(
             }
             Step::Call { id: RANDOM, .. } => {
                 a.bytes(&[0x48, 0xb8]);
-                a.bytes(&(crate::builtins::next_random as *const () as u64).to_le_bytes());
+                a.bytes(&(super::next_random as *const () as u64).to_le_bytes());
                 a.bytes(&[0xff, 0xd0]);
             }
             Step::Call { id: FLOOR, .. } => a.bytes(&[0x66, 0x0f, 0x3a, 0x0b, 0xc0, 9]),

@@ -2723,17 +2723,27 @@ fn jit_scheduler_graph_active_device_packet_fallback_parity_case() {
     );
 }
 
+// Preserve the configured cross-runner when a parity test re-executes
+// this binary. A native host can always start the test executable directly.
+fn scheduler_test_command() -> std::process::Command {
+    let executable = std::env::current_exe().expect("current test executable");
+    #[cfg(target_os = "linux")]
+    if let Some(runner) = std::env::var_os("LUMEN_TEST_RUNNER") {
+        let mut command = std::process::Command::new(runner);
+        command.arg(executable);
+        return command;
+    }
+    std::process::Command::new(executable)
+}
+
 #[cfg(all(
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[test]
 fn jit_scheduler_graph_active_packet_role_router_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for router_disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_active_device_packet_fallback_parity_case")
@@ -3621,11 +3631,8 @@ fn jit_scheduler_graph_core_epoch_soft_rejects_foreign_task_scheduler_once() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_core_suspend_parity_case")
@@ -3816,11 +3823,8 @@ fn jit_scheduler_graph_core_incoming_suspend_parity_case() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_incoming_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_core_incoming_suspend_parity_case")
@@ -3864,10 +3868,7 @@ fn jit_scheduler_graph_core_incoming_suspend_enabled_disabled_parity() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_incoming_suspend_uses_saved_record_under_trace() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
-    let output = Command::new(&executable)
+    let output = scheduler_test_command()
         .arg("--exact")
         .arg("tests::jit_scheduler_graph_core_incoming_suspend_parity_case")
         .arg("--nocapture")
@@ -6270,11 +6271,8 @@ fn jit_scheduler_active_handler_incoming_work_delivery_parity_case() {
 ))]
 #[test]
 fn jit_scheduler_active_handler_incoming_work_delivery_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_active_handler_incoming_work_delivery_parity_case")
@@ -6552,11 +6550,8 @@ fn jit_scheduler_active_handler_incoming_suspend_parity_case() {
 
 #[test]
 fn jit_scheduler_active_handler_incoming_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_active_handler_incoming_suspend_parity_case")
@@ -8416,7 +8411,9 @@ fn bytecode_compiles_labelled_loops() {
     ));
     assert!(compiles("function f(){ a: { break a; } }"));
     assert!(compiles("function f(x){ a: if (x) break a; }"));
-    assert!(compiles("function f(xs){ a: for (const x of xs) break a; }"));
+    assert!(compiles(
+        "function f(xs){ a: for (const x of xs) break a; }"
+    ));
 }
 #[test]
 fn loop_var_hoisting_preserves_existing_bindings() {
@@ -8447,7 +8444,6 @@ fn loop_var_hoisting_preserves_existing_bindings() {
         }
     }
 }
-
 
 #[test]
 fn bytecode_labelled_loops_match_interp() {
@@ -17647,7 +17643,7 @@ fn jit_function_call_intrinsic_preserves_target_and_receiver_guards() {
     );
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(lumen_x64)]
 #[test]
 fn jit_reuses_deep_frames_and_bounds_the_pool_after_unwind() {
     std::thread::Builder::new()
@@ -17739,7 +17735,9 @@ fn gc_sparse_registry_reindexes_surviving_objects() {
     engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
-    assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
+    assert!(gc_snapshot()
+        .iter()
+        .any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
     drop(survivor);
     assert_eq!(gc_registry_stats(), (after.0, 1));
 }
@@ -17911,8 +17909,13 @@ fn ordinary_function_properties_survive_collection_and_redefinition() {
             false,
         )
         .unwrap();
-    let Completion::Value(value) = result else { panic!("function reflection failed") };
-    assert_eq!(value, "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype");
+    let Completion::Value(value) = result else {
+        panic!("function reflection failed")
+    };
+    assert_eq!(
+        value,
+        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype"
+    );
 }
 
 #[test]
@@ -18355,7 +18358,10 @@ fn jit_computed_method_keeps_receiver_and_retries_before_arguments() {
         var tmp = call([function() { return this.length }], 0);
         [sum, inherited, accessor, keyed, trapped, hits, calls, tmp].join('/');
     "#;
-    assert_eq!(run_jit(src), "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1");
+    assert_eq!(
+        run_jit(src),
+        "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1"
+    );
 }
 
 #[test]

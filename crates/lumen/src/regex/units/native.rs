@@ -1,9 +1,13 @@
-//! SysV leaf matcher. rdi = UTF-16 buffer, esi = length, edx = current
+//! Native matcher using the shared register templates. rdi = UTF-16 buffer, esi = length, edx = current
 //! position, rcx = capture slots. r8d bounds backtracking, r9d marks groups
 //! on the current path. Internal calls return zero on failure, a positive
 //! capture mask on success, or -1 to abandon speculative execution.
 use super::*;
-use crate::jit::{sys, x64::Asm};
+#[cfg(lumen_arm64)]
+use crate::jit::kernels::integer::Asm;
+use crate::jit::sys;
+#[cfg(lumen_x64)]
+use crate::jit::x64::Asm;
 
 type Table = Box<[u32; 2048]>;
 pub(super) struct Native {
@@ -84,6 +88,25 @@ fn class_table(re: &Regex, c: &Class) -> Option<Table> {
 
 // SSE2 is part of the x86-64 baseline. Only eliminate positions where all
 // possible first literal units are absent. The matcher checks the full path.
+#[cfg(lumen_arm64)]
+fn candidate(s: &[u16], a: u16, b: u16) -> usize {
+    use std::arch::aarch64::*;
+    let mut at = 0;
+    // SAFETY: each load covers eight in-bounds UTF-16 units.
+    unsafe {
+        let x = vdupq_n_u16(a);
+        let y = vdupq_n_u16(b);
+        while at + 8 <= s.len() {
+            let v = vld1q_u16(s.as_ptr().add(at));
+            if vmaxvq_u16(vorrq_u16(vceqq_u16(x, v), vceqq_u16(y, v))) != 0 {
+                break;
+            }
+            at += 8;
+        }
+    }
+    at
+}
+#[cfg(lumen_x64)]
 fn candidate(s: &[u16], a: u16, b: u16) -> usize {
     use std::arch::x86_64::*;
     let mut at = 0;
@@ -348,6 +371,9 @@ impl Native {
                 }
             }
         }
+        #[cfg(lumen_arm64)]
+        let bytes = a.finish()?;
+        #[cfg(lumen_x64)]
         let bytes = a.finish(&mut [], &mut []);
         // SAFETY: allocate from this complete instruction buffer, never
         // modify the executable mapping, retain all embedded table owners.
@@ -384,7 +410,11 @@ impl Native {
         // SAFETY: every unit load is bounds checked against esi. Group
         // stores use checked static offsets into Slots. All call edges go
         // forward, with depth bounded by the lowered program size.
+        #[cfg(lumen_arm64)]
         let run: unsafe extern "C" fn(*const u16, u32, u32, *mut u32) -> i32 =
+            unsafe { std::mem::transmute(self.mem) };
+        #[cfg(lumen_x64)]
+        let run: unsafe extern "sysv64" fn(*const u16, u32, u32, *mut u32) -> i32 =
             unsafe { std::mem::transmute(self.mem) };
         let mask = unsafe { run(s.as_ptr(), s.len() as u32, start as u32, caps.as_mut_ptr()) };
         if mask < 0 {

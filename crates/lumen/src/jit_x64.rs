@@ -1,12 +1,5 @@
-//! Baseline x86-64 template backend (Intel macOS, x64 Linux, and x64 Windows).
-//!
-//! This deliberately starts below the mature ARM64 backend: native branches remove bytecode
-//! dispatch, while individual operations enter the existing checked helpers. Hot inline templates
-//! can then be ported without duplicating runtime semantics or compromising deoptimization.
-
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/arguments.rs"]
-pub(crate) mod arguments;
+//! Native x86-64 template backend for macOS, Linux and Windows.
+use super::kernels::{arguments, bigint_loop, range_fill, search, trace};
 #[path = "jit/x64/background.rs"]
 pub(crate) mod background;
 use crate::jit_ir::liveness::LastUses;
@@ -17,61 +10,44 @@ pub(super) mod array_loop;
 mod call_sites;
 #[path = "jit/x64/closure_read.rs"]
 mod closure_read;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/bigint_loop.rs"]
-pub(crate) mod bigint_loop;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/range_fill.rs"]
-mod range_fill;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/search.rs"]
-mod search;
 #[path = "jit/x64/direct.rs"]
 mod direct;
 #[path = "jit/x64/elements.rs"]
 mod elements;
-#[path = "jit/x64/typed.rs"]
-mod typed;
-#[path = "jit/x64/scalar.rs"]
-mod scalar;
 #[path = "jit/x64/fast_paths.rs"]
 mod fast_paths;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/math_expr.rs"]
-mod math_expr;
 #[path = "jit/x64/field_copy.rs"]
 mod field_copy;
 #[path = "jit/x64/field_math.rs"]
 mod field_math;
 #[path = "jit/x64/getter.rs"]
 mod getter;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/graph/mod.rs"]
-pub(crate) mod graph;
+#[path = "jit/x64/math_expr.rs"]
+mod math_expr;
 #[path = "jit/x64/names.rs"]
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
-#[path = "jit/x64/numeric_store.rs"]
-mod numeric_store;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/scalar_builtin.rs"]
-mod scalar_builtin;
 #[path = "jit/x64/numeric_expr.rs"]
 mod numeric_expr;
-#[path = "jit/x64/ssa.rs"]
-mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
 mod numeric_loop;
+#[path = "jit/x64/numeric_store.rs"]
+mod numeric_store;
 #[path = "jit/x64/predicates.rs"]
 mod predicates;
-#[path = "jit/x64/switch.rs"]
-mod switch;
+#[path = "jit/x64/scalar.rs"]
+mod scalar;
+#[path = "jit/x64/scalar_builtin.rs"]
+mod scalar_builtin;
+#[path = "jit/x64/ssa.rs"]
+mod ssa;
 #[path = "jit/x64/string_call.rs"]
 mod string_call;
-#[cfg(target_os = "linux")]
-#[path = "jit/x64/trace/mod.rs"]
-pub(crate) mod trace;
+#[path = "jit/x64/switch.rs"]
+mod switch;
+#[path = "jit/x64/typed.rs"]
+mod typed;
 
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
@@ -94,7 +70,7 @@ enum PropRecv {
 }
 
 pub(crate) struct Asm {
-    code: Vec<u8>,
+    pub(super) code: Vec<u8>,
     labels: Vec<Option<usize>>,
     patches: Vec<(usize, usize)>,
 }
@@ -256,7 +232,7 @@ impl Asm {
         self.mem(&[0x49, 0x89], 0x87, disp);
         self.mem(&[0x49, 0x89], 0x97, disp + 8);
     }
-    fn add_sp(&mut self, amount: i8) {
+    pub(super) fn add_sp(&mut self, amount: i8) {
         self.bytes(&[
             0x49,
             0x83,
@@ -475,7 +451,7 @@ impl Asm {
         self.bytes(&[0x49, 0x89, 0xc5]); // r13=returned sp
         self.bind(done);
     }
-    fn helper_spflag(&mut self, helper: usize, imm: u32, unwind: usize) {
+    pub(super) fn helper_spflag(&mut self, helper: usize, imm: u32, unwind: usize) {
         self.call_helper_pair(helper, imm);
         self.bytes(&[0x49, 0x89, 0xc5]); // r13 = rax (new sp)
         self.bytes(&[0x48, 0x85, 0xd2]); // test rdx, rdx (throw flag)
@@ -897,7 +873,13 @@ pub(super) struct PropProbes {
     mem: *mut u8,
     len: usize,
     entries: ProbeAddresses,
-    layout_key: ([i32; 11], [u8; 3], [i32; 6], Option<[i32; 3]>, (usize, bool, usize, usize)),
+    layout_key: (
+        [i32; 11],
+        [u8; 3],
+        [i32; 6],
+        Option<[i32; 3]>,
+        (usize, bool, usize, usize),
+    ),
 }
 
 thread_local! {
@@ -1082,7 +1064,6 @@ fn check_array_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
     a.bind(ok);
 }
 
-#[cfg(target_os = "linux")]
 // First-way probes keep the common own-field and immediate-prototype
 // method cases straight-line. r10 and r8 stay intact for the full PIC.
 // Do not speculate about primitive receivers or accessor descriptors.
@@ -1144,7 +1125,6 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     let probe = a.label();
     let miss = a.label();
     let done = a.label();
-    #[cfg(target_os = "linux")]
     first_way(
         a,
         layout,
@@ -1465,8 +1445,8 @@ fn emit_set_elem_local_number(
     a.bytes(&stride.to_le_bytes());
     a.entries(layout, entries, 3, 2);
     a.bytes(&[0x4d, 0x01, 0xc2]); // r10=entry
-    // MIRROR_OK|NO_HOLES proves every covered property is writable numeric data.
-    // No allocation, JS call or fallible guard occurs between this point and commit.
+                                  // MIRROR_OK|NO_HOLES proves every covered property is writable numeric data.
+                                  // No allocation, JS call or fallible guard occurs between this point and commit.
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x8a]);
     a.bytes(&value.to_le_bytes());
     a.bytes(&[0x48, 0x8b, 0x92]); // rdx=mirror.data
@@ -1603,7 +1583,6 @@ fn emit_call_stub(
             fast_paths::random(a, strong, method, ilayout, done);
         }
         if argc == 1 {
-            #[cfg(target_os = "linux")]
             scalar_builtin::emit(a, method, checked, done);
             fast_paths::unary_math(a, strong, ilayout, method, done);
             if method
@@ -1716,10 +1695,7 @@ fn emit_code(
         0x41, 0x56, // push r14
         0x41, 0x57, // push r15
     ]);
-    #[cfg(not(target_os = "windows"))]
     a.bytes(&[0x49, 0x89, 0xfc]); // r12 = rdi (ctx)
-    #[cfg(target_os = "windows")]
-    a.bytes(&[0x49, 0x89, 0xcc]); // r12 = rcx (ctx)
     a.bytes(&[
         0x4d, 0x8b, 0x34, 0x24, // r14 = [r12] (helpers)
         0x4d, 0x8b, 0x6c, 0x24, 0x08, // r13 = [r12+8] (sp)
@@ -1770,11 +1746,9 @@ fn emit_code(
             }
         }
     }
-    #[cfg(target_os = "linux")]
     let output_head = trace::candidate(ops);
     let mut pc_offsets = Vec::with_capacity(ops.len());
     let mut switch_end = 0;
-    #[cfg(target_os = "linux")]
     let mut field_run_end = 0;
     let mut string_call_end = 0;
     let mut scalar_end = 0;
@@ -1785,7 +1759,6 @@ fn emit_code(
     let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
-        #[cfg(target_os = "linux")]
         if output_head == Some(pc) {
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
             a.bytes(&(pc as u32).to_le_bytes());
@@ -1796,7 +1769,6 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
-        #[cfg(target_os = "linux")]
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
@@ -1809,16 +1781,13 @@ fn emit_code(
             a.jmp(pcs[end]);
             a.bind(miss);
         }
-        #[cfg(target_os = "linux")]
         if pc == 0 {
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
-        #[cfg(target_os = "linux")]
         if matches!(op, Op::GetIter) {
             array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
         }
         if let Some(jump) = back_edges[pc] {
-            #[cfg(target_os = "linux")]
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
@@ -1829,10 +1798,12 @@ fn emit_code(
             }
             let _emitted =
                 array_loop::emit(&mut a, chunk, layout, &pcs, pc, jump, &mut array_guards);
-            if _emitted && matches!(
-                array_guards.last().map(Box::as_ref),
-                Some(array_loop::Guards::Affine(g)) if g.probe_once()
-            ) {
+            if _emitted
+                && matches!(
+                    array_guards.last().map(Box::as_ref),
+                    Some(array_loop::Guards::Affine(g)) if g.probe_once()
+                )
+            {
                 let resume = a.label();
                 a.bind(resume);
                 loop_resume[pc] = resume;
@@ -1849,7 +1820,6 @@ fn emit_code(
                 // would clear the slot and defeat every subsequent entry.
                 indexed_end = jump;
             }
-            #[cfg(target_os = "linux")]
             if _emitted
                 && matches!(
                     array_guards.last().map(Box::as_ref),
@@ -1887,7 +1857,6 @@ fn emit_code(
                 prop_probes.map(|p| p[6]),
             );
         }
-        #[cfg(target_os = "linux")]
         if pc >= field_run_end && matches!(op, Op::LoadLocal(_) | Op::Const(_) | Op::Undef) {
             if let Some(end) = crate::bytecode::field_run::candidate(ops, pc) {
                 field_run_end = end;
@@ -1905,7 +1874,7 @@ fn emit_code(
                     a.bytes(&[0xba]);
                     a.bytes(&(((end - pc) / 2) as u32).to_le_bytes());
                     a.bytes(&[0x48, 0xb8]);
-                    a.bytes(&(crate::bytecode::field_run::enter as *const () as usize).to_le_bytes());
+                    a.bytes(&(enter_fields as *const () as usize).to_le_bytes());
                     a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
                     a.jcc(0x85, pcs[end]);
                     a.bind(miss);
@@ -1913,13 +1882,15 @@ fn emit_code(
             }
         }
         if pc >= string_call_end
-            && matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_))
+            && matches!(
+                op,
+                Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_)
+            )
         {
             if let Some(end) = string_call::emit(&mut a, chunk, layout, ilayout, &pcs, pc) {
                 string_call_end = end;
             }
         }
-        #[cfg(target_os = "linux")]
         if matches!(op, Op::MakeRegExp(..)) {
             // LastUses excludes captured frames and catch edges. A failed
             // guard resumes at the literal, before any observable operation.
@@ -1961,11 +1932,9 @@ fn emit_code(
             }
         }
         if pc >= assignment_end {
-            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc)
-                .or_else(|| {
-                    field_copy::emit(&mut a, chunk, layout, &pcs, pc, &mut borrowed_element_stub)
-                })
-            {
+            if let Some(end) = numeric_store::emit(&mut a, chunk, layout, &pcs, pc).or_else(|| {
+                field_copy::emit(&mut a, chunk, layout, &pcs, pc, &mut borrowed_element_stub)
+            }) {
                 assignment_end = end;
             }
         }
@@ -2079,7 +2048,6 @@ fn emit_code(
                 let done = a.label();
                 let for_call = matches!(op, Op::LoadNameForCall(..));
                 if let Some(entries) = prop_probes {
-                    #[cfg(target_os = "linux")]
                     if !for_call && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
                         math_expr::emit(&mut a, chunk, layout, ilayout, pc, entries[6], &pcs);
                     }
@@ -2163,7 +2131,6 @@ fn emit_code(
                 a.bind(done);
             }
             Op::LoadLocal(slot) => {
-                #[cfg(target_os = "linux")]
                 if chunk.site(pc).forward_args {
                     arguments::emit(&mut a, &pcs, pc, unwind);
                 }
@@ -2757,7 +2724,13 @@ fn emit_code(
                             );
                         if !numeric
                             && !elements::borrowed(
-                                &mut a, chunk, layout, &pcs, pc, &mut element_stub, retry,
+                                &mut a,
+                                chunk,
+                                layout,
+                                &pcs,
+                                pc,
+                                &mut element_stub,
+                                retry,
                             )
                             && !predicates::consume_field(&mut a, chunk, layout, &pcs, pc, retry)
                         {
@@ -2907,7 +2880,6 @@ fn emit_code(
     }
     for (slow, resume, helper, pc) in cold {
         a.bind(slow);
-        #[cfg(target_os = "linux")]
         if helper == H_ADD_STRINGS {
             let width = match &ops[pc as usize + 1..] {
                 [Op::Add, Op::StoreNameCached(..), _, ..] => 3,
@@ -2983,7 +2955,6 @@ fn emit_code(
         fast_paths::code_unit_stub(&mut a, stub, rc_strong, ilayout);
     }
     let mut numeric_offset = numeric_call::emit(&mut a, chunk, layout, ilayout);
-    #[cfg(target_os = "linux")]
     let code = if let Some(array_loop::Guards::Nested(plan)) = array_guards
         .first_mut()
         .map(Box::as_mut)
@@ -2997,8 +2968,6 @@ fn emit_code(
     } else {
         a.finish(&mut pc_offsets, numeric_offset.as_mut_slice())
     };
-    #[cfg(not(target_os = "linux"))]
-    let code = a.finish(&mut pc_offsets, numeric_offset.as_mut_slice());
     Image {
         numeric_offset,
         array_guards,
@@ -3040,4 +3009,12 @@ fn install(image: Image, max_stack: usize, prop_probes: Option<Rc<PropProbes>>) 
         max_stack,
         needs_global,
     })
+}
+
+extern "sysv64" fn next_random() -> f64 {
+    crate::builtins::next_random()
+}
+
+unsafe extern "sysv64" fn enter_fields(ctx: *mut crate::jit::JitCtx, pc: u32, count: u32) -> u32 {
+    unsafe { crate::bytecode::field_run::enter(ctx, pc, count) }
 }

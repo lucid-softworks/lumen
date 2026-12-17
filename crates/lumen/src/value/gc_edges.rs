@@ -11,14 +11,14 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     }
     // Unobserved literal templates contain no JS edges other than
     // their realm prototypes. Do not allocate children during tracing.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", lumen_arm64))]
     if object.props.visit_pending(&mut edge) {
         debug_assert!(matches!(object.call, Callable::None | Callable::User(_)));
         return;
     }
     // Never instantiate lazy closures while walking the GC snapshot.
     // The scope edge is accounted for by Interp::visit_scope_edges.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     if let Some(factory) = object.props.arrow_factory() {
         edge(&factory.proto);
         if object.props.arrows_pending() {
@@ -48,7 +48,7 @@ impl super::Props {
     /// Bounded, non-materializing scan of named properties. Each visited
     /// edge is owned by exactly one property, just as in the full GC walk.
     pub(crate) fn visit_local_objects(&self, mut edge: impl FnMut(&Gc)) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         if !self.has_eager_entries() {
             return;
         }

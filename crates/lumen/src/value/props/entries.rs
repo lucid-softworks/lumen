@@ -6,15 +6,15 @@ use super::{Property, Props, Rc};
 use crate::bytecode::literal_factory::Strings;
 use crate::value::{Exotic, Gc, Object, Value};
 use std::cell::OnceCell;
-use std::{
-    mem::MaybeUninit,
-    ops::{Deref, DerefMut},
-    ptr, slice,
-};
+use std::ops::{Deref, DerefMut};
+#[cfg(target_arch = "x86_64")]
+use std::{mem::MaybeUninit, ptr, slice};
 
 type Entry = (Rc<str>, Property);
+#[cfg(target_arch = "x86_64")]
 const N: usize = 2;
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C, u8)]
 enum Storage {
     Inline([MaybeUninit<Entry>; N]),
@@ -24,12 +24,14 @@ enum Storage {
     Graph(Box<DeferredGraph>),
 }
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 pub(in crate::value) struct Entries {
     len: usize,
     storage: Storage,
 }
 
+#[cfg(target_arch = "x86_64")]
 const _: () = {
     assert!(std::mem::offset_of!(Entries, len) == 0);
     assert!(std::mem::offset_of!(Entries, storage) == 8);
@@ -92,6 +94,7 @@ struct Pending {
 
 // An unobserved ordinary function owns no prototype cycle. The weak
 // backlink becomes a real constructor property on first observation.
+#[cfg(target_arch = "x86_64")]
 struct FunctionEntries {
     owner: std::rc::Weak<std::cell::RefCell<Object>>,
     function: Rc<crate::ast::Function>,
@@ -100,6 +103,7 @@ struct FunctionEntries {
     ready: OnceCell<Vec<Entry>>,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl FunctionEntries {
     fn materialize(&self) -> &[Entry] {
         self.ready.get_or_init(|| {
@@ -132,13 +136,21 @@ impl LiteralObject {
         // reads use a stable OnceCell, preserving repeated child identity.
         let mut props = Props::new();
         props.shape = self.shape;
-        props.entries.storage = Storage::Pending(Pending {
+        let pending = Pending {
             template: self.clone(),
             object_proto: object_proto.clone(),
             array_proto: array_proto.clone(),
             ready: OnceCell::new(),
             strings: strings.clone(),
-        });
+        };
+        #[cfg(target_arch = "x86_64")]
+        {
+            props.entries.storage = Storage::Pending(pending);
+        }
+        #[cfg(lumen_arm64)]
+        {
+            props.entries.deferred = Some(Box::new(Deferred::Literal(pending)));
+        }
         Object::new_with_parts(Some(object_proto.clone()), props, Exotic::None)
     }
 }
@@ -172,12 +184,13 @@ impl Pending {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Props {
     pub(in crate::value) fn has_eager_entries(&self) -> bool {
         matches!(self.entries.storage, Storage::Inline(_) | Storage::Heap(_))
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn defer_graph(&mut self, keys: Vec<Rc<str>>, graph: Box<dyn RecordGraph>) {
         self.entries = Entries {
             len: 0,
@@ -188,14 +201,14 @@ impl Props {
             })),
         };
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn private_graph<T: 'static>(&mut self) -> Option<&mut T> {
         let Storage::Graph(g) = &mut self.entries.storage else {
             return None;
         };
         g.graph.get_mut().as_mut()?.as_any_mut().downcast_mut()
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn record_candidate(&self) -> bool {
         !self.proto_flag.get()
             && self.elems.packed_ref().is_none()
@@ -260,6 +273,7 @@ impl Props {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Entries {
     /// The template fixes the final length. Choose storage once, instead
     /// of checking the storage tag and growth path on every field.
@@ -483,6 +497,7 @@ impl Entries {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Clone for Entries {
     fn clone(&self) -> Self {
         let mut copy = Self::with_capacity(self.len());
@@ -493,6 +508,7 @@ impl Clone for Entries {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Deref for Entries {
     type Target = [Entry];
     #[inline]
@@ -506,6 +522,7 @@ impl Deref for Entries {
         }
     }
 }
+#[cfg(target_arch = "x86_64")]
 impl DerefMut for Entries {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -525,6 +542,7 @@ impl DerefMut for Entries {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Drop for Entries {
     fn drop(&mut self) {
         if let Storage::Inline(a) = &mut self.storage {
@@ -538,7 +556,7 @@ impl Drop for Entries {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use crate::value::Value;
@@ -581,5 +599,146 @@ mod tests {
             assert_eq!(tag.wrapping_add(8), payload);
             assert_eq!(unsafe { *tag }, u8::from(n > N));
         }
+    }
+}
+
+// ARM64 templates probe the Vec fields directly. Keep the authoritative
+// Vec first and empty (including capacity) until a deferred map is resolved.
+// This forces both native reads and appends through the checked path.
+#[cfg(lumen_arm64)]
+#[repr(C)]
+pub(in crate::value) struct ArmEntries {
+    items: Vec<Entry>,
+    deferred: Option<Box<Deferred>>,
+}
+#[cfg(lumen_arm64)]
+enum Deferred {
+    Literal(Pending),
+    Graph(DeferredGraph),
+}
+#[cfg(lumen_arm64)]
+impl ArmEntries {
+    pub(super) fn with_capacity(n: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(n),
+            deferred: None,
+        }
+    }
+    pub(super) fn len(&self) -> usize {
+        match self.deferred.as_deref() {
+            None => self.items.len(),
+            Some(Deferred::Literal(p)) => p.template.fields.len(),
+            Some(Deferred::Graph(g)) => g.keys.len(),
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        self.deferred = None;
+        self.items.clear();
+    }
+}
+#[cfg(lumen_arm64)]
+impl Clone for ArmEntries {
+    fn clone(&self) -> Self {
+        self.iter().cloned().collect()
+    }
+}
+#[cfg(lumen_arm64)]
+impl FromIterator<Entry> for ArmEntries {
+    fn from_iter<I: IntoIterator<Item = Entry>>(it: I) -> Self {
+        Self {
+            items: it.into_iter().collect(),
+            deferred: None,
+        }
+    }
+}
+#[cfg(lumen_arm64)]
+impl Deref for ArmEntries {
+    type Target = Vec<Entry>;
+    fn deref(&self) -> &Self::Target {
+        match self.deferred.as_deref() {
+            None => &self.items,
+            Some(Deferred::Literal(p)) => {
+                p.materialize();
+                p.ready.get().unwrap()
+            }
+            Some(Deferred::Graph(g)) => {
+                g.materialize();
+                g.ready.get().unwrap()
+            }
+        }
+    }
+}
+#[cfg(lumen_arm64)]
+impl DerefMut for ArmEntries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if let Some(d) = self.deferred.take() {
+            self.items = match *d {
+                Deferred::Literal(p) => {
+                    p.materialize();
+                    p.ready.into_inner().unwrap()
+                }
+                Deferred::Graph(g) => {
+                    g.materialize();
+                    g.ready.into_inner().unwrap()
+                }
+            };
+        }
+        &mut self.items
+    }
+}
+#[cfg(lumen_arm64)]
+impl Props {
+    pub(in crate::value) fn has_eager_entries(&self) -> bool {
+        self.entries.deferred.is_none()
+    }
+    pub(crate) fn record_candidate(&self) -> bool {
+        !self.proto_flag.get()
+            && self.elems.packed_ref().is_none()
+            && !matches!(self.entries.deferred.as_deref(), Some(Deferred::Graph(_)))
+    }
+    pub(crate) fn defer_graph(&mut self, keys: Vec<Rc<str>>, graph: Box<dyn RecordGraph>) {
+        self.entries = ArmEntries {
+            items: Vec::new(),
+            deferred: Some(Box::new(Deferred::Graph(DeferredGraph {
+                keys,
+                graph: std::cell::RefCell::new(Some(graph)),
+                ready: Default::default(),
+            }))),
+        };
+    }
+    pub(crate) fn private_graph<T: 'static>(&mut self) -> Option<&mut T> {
+        let Deferred::Graph(g) = self.entries.deferred.as_deref_mut()? else {
+            return None;
+        };
+        g.graph.get_mut().as_mut()?.as_any_mut().downcast_mut()
+    }
+    pub(super) fn pending_keys(&self) -> Option<Vec<&str>> {
+        Some(match self.entries.deferred.as_deref()? {
+            Deferred::Graph(g) => g.keys.iter().map(|k| &**k).collect(),
+            Deferred::Literal(p) => p
+                .template
+                .fields
+                .iter()
+                .take(4)
+                .map(|(k, _)| &**k)
+                .collect(),
+        })
+    }
+    pub(in crate::value) fn visit_pending(&self, edge: &mut impl FnMut(&Gc)) -> bool {
+        match self.entries.deferred.as_deref() {
+            Some(Deferred::Graph(g)) => {
+                if let Some(graph) = g.graph.borrow().as_ref() {
+                    graph.visit(edge);
+                    return true;
+                }
+            }
+            Some(Deferred::Literal(p)) => {
+                edge(&p.object_proto);
+                edge(&p.array_proto);
+                return p.ready.get().is_none();
+            }
+            _ => {}
+        }
+        false
     }
 }

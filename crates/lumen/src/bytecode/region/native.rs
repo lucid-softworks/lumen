@@ -3,7 +3,11 @@
 //! r11 = saved native stack pointer for a non-local speculative exit.
 //! Only eax and ecx are temporaries. Native calls push one return address.
 use super::*;
-use crate::{bytecode::UpdKind, jit::x64::Asm};
+use crate::bytecode::UpdKind;
+#[cfg(lumen_arm64)]
+use crate::jit::kernels::integer::Asm;
+#[cfg(lumen_x64)]
+use crate::jit::x64::Asm;
 
 pub(super) fn load(a: &mut Asm, slot: usize) {
     a.mem(&[0x8b], 0x82, (4 * slot) as i32)
@@ -915,7 +919,10 @@ pub(super) fn compile(g: &mut Graph, extra: &[u32]) -> Option<Vec<u8>> {
         a.bind(pcs[c.ops.len()]);
         a.jmp(fail);
     }
-    Some(a.finish(&mut [], &mut []))
+    #[cfg(lumen_x64)]
+    return Some(a.finish(&mut [], &mut []));
+    #[cfg(lumen_arm64)]
+    a.finish()
 }
 
 fn integer(a: &mut Asm, fail: usize) {

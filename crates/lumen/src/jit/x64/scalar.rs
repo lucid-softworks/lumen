@@ -183,7 +183,7 @@ pub(super) fn store(
 // Walk just the value expression backwards to find the instruction
 // producing the key. The enclosing expression was already validated.
 fn store_index(ops: &[Op], start: usize, last: usize) -> Option<usize> {
-    if cfg!(windows) || !matches!(ops[last], Op::SetElem | Op::SetElemDrop) {
+    if !matches!(ops[last], Op::SetElem | Op::SetElemDrop) {
         return None;
     }
     let mut needed = 1;
@@ -263,8 +263,7 @@ pub(super) fn emit(
         let Some(mut last) = end(
             source,
             start,
-            !cfg!(windows)
-                && ilayout.valid
+            ilayout.valid
                 && ilayout.depth <= i32::MAX as usize
                 && ilayout.gc_tick <= i32::MAX as usize,
             region.is_some(),

@@ -65,6 +65,8 @@ mod tests {
         let mem = unsafe { sys::alloc_exec(words.as_ptr().cast(), len) };
         assert!(!mem.is_null());
         let code = JitCode {
+            _pair_plans: Vec::new(),
+            _array_plans: Vec::new(),
             mem,
             len,
             pc_offsets: Vec::new(),

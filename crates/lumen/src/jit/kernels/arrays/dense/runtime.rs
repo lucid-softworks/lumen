@@ -1,0 +1,205 @@
+use super::*;
+use crate::value::{Callable, Exotic, Gc};
+use std::{mem::ManuallyDrop, rc::Rc};
+fn integer(n: f64) -> Option<i32> {
+    let x = n as i32;
+    ((x as f64).to_bits() == n.to_bits()).then_some(x)
+}
+
+fn object(v: &Value) -> Option<&Gc> {
+    if let Value::Obj(o) = v {
+        Some(o)
+    } else {
+        None
+    }
+}
+fn length(o: &Gc) -> Option<usize> {
+    let b = o.try_borrow().ok()?;
+    if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
+        return None;
+    }
+    let Value::Num(n) = b.props.length_property()?.value() else {
+        return None;
+    };
+    super::super::natural(n)
+}
+
+#[derive(Default)]
+struct Buffers {
+    arrays: Vec<(Gc, Vec<f64>, bool)>,
+    tables: Vec<Vec<*const f64>>,
+    elements: usize,
+}
+impl Buffers {
+    fn snapshot(&mut self, o: &Gc, write: bool) -> Option<*const f64> {
+        // Reuse read-only rows. Reject writable aliases across distinct
+        // roots. Reads and writes via one root use the same backing store.
+        if let Some((_, data, w)) = self.arrays.iter().find(|(v, ..)| Rc::ptr_eq(v, o)) {
+            return (!*w && !write).then_some(data.as_ptr());
+        }
+        let len = length(o)?;
+        self.elements += len;
+        if self.elements > 1 << 23 || self.arrays.len() >= 4096 {
+            return None;
+        }
+        let mut b = o.try_borrow_mut().ok()?;
+        let data = if let Some(view) = b.props.jit_numeric_range(0, len, false) {
+            // The mirror contains only own, writable numeric data properties.
+            unsafe { std::slice::from_raw_parts(view[0].cast::<f64>(), len) }.to_vec()
+        } else {
+            let mut data = Vec::with_capacity(len);
+            for k in 0..len {
+                let p = b.props.get_index(k as u32)?;
+                if p.accessor() || (write && !p.writable()) {
+                    return None;
+                }
+                let Value::Num(n) = p.value() else {
+                    return None;
+                };
+                data.push(n);
+            }
+            data
+        };
+        self.arrays.push((o.clone(), data, write));
+        Some(self.arrays.last_mut()?.1.as_mut_ptr())
+    }
+    fn rows(&mut self, o: &Gc, slot: &mut Slot) -> Option<()> {
+        let len = length(o)?;
+        if len > 4096 {
+            return None;
+        }
+        let b = o.try_borrow().ok()?;
+        let mut table = Vec::with_capacity(len);
+        for k in 0..len {
+            let p = b.props.get_index(k as u32)?;
+            if p.accessor() {
+                return None;
+            }
+            let v = p.value();
+            let row = object(&v)?;
+            let cols = length(row)? as u32;
+            if k > 0 && cols != slot.columns {
+                return None;
+            }
+            slot.columns = cols;
+            table.push(self.snapshot(row, false)?);
+        }
+        slot.payload = table.as_ptr() as u64;
+        slot.len = len as u32;
+        self.tables.push(table);
+        Some(())
+    }
+}
+#[cfg(lumen_x64)]
+type Kernel = extern "sysv64" fn(*mut Slot) -> u8;
+#[cfg(lumen_arm64)]
+type Kernel = extern "C" fn(*mut Slot) -> u8;
+#[cfg(lumen_arm64)]
+pub(super) unsafe extern "C" fn run(raw: *mut JitCtx, p: *const Guards, kernel: Kernel) -> u32 {
+    let Guards::Dense(plan) = &*p else { return 0 };
+    u32::from(execute(&mut *raw, plan, kernel).is_some())
+}
+#[cfg(lumen_x64)]
+pub(super) unsafe extern "sysv64" fn run(raw: *mut JitCtx, p: *const Guards, kernel: Kernel) -> u8 {
+    let Guards::Dense(plan) = &*p else { return 0 };
+    execute(&mut *raw, plan, kernel).is_some() as u8
+}
+fn execute(ctx: &mut JitCtx, plan: &Plan, kernel: Kernel) -> Option<()> {
+    let i = unsafe { &*ctx.interp };
+    if ctx.opstat_enabled
+        || ctx.callstat_enabled
+        || ctx.env_raw.is_null()
+        || i.multi_realm()
+        || !i.proxies.is_empty()
+    {
+        return None;
+    }
+    let c = unsafe { &*ctx.chunk };
+    let locals = unsafe { std::slice::from_raw_parts_mut(ctx.slots, ctx.n_slots) };
+    let env = ManuallyDrop::new(unsafe { Rc::from_raw(ctx.env_raw.cast()) });
+    let mut buffers = Buffers::default();
+    let mut frame = Vec::with_capacity(plan.0.len());
+    for input in &plan.0 {
+        let v = match input.root {
+            Root::Local(k) => locals.get(k as usize)?.clone(),
+            Root::Name(key, n) => c
+                .name_ic_hit(i, &env, n)
+                .or_else(|| c.name_ic_fill(i, &env, key, n))?,
+        };
+        let mut slot = Slot::default();
+        match input.kind {
+            Kind::Unknown => return None,
+            Kind::Abs(key) => {
+                let o = object(&v)?;
+                let b = o.try_borrow().ok()?;
+                if !i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
+                    || !matches!(b.exotic, Exotic::None)
+                    || !b.ic_plain.get()
+                {
+                    return None;
+                }
+                let p = b.props.get(c.jit_name(key))?;
+                if p.accessor() {
+                    return None;
+                }
+                let f = p.value();
+                if !matches!(object(&f)?.try_borrow().ok()?.call,Callable::Native(fnptr) if fnptr as usize==crate::builtins::nf_math_abs as *const () as usize)
+                {
+                    return None;
+                }
+            }
+            Kind::Int | Kind::Float => {
+                if !input.output || input.required {
+                    let Value::Num(n) = v else { return None };
+                    slot.payload = if input.kind == Kind::Int {
+                        integer(n)? as u32 as u64
+                    } else {
+                        n.to_bits()
+                    };
+                    slot.assigned = 1;
+                }
+            }
+            Kind::Array(write) => {
+                let o = object(&v)?;
+                slot.len = length(o)? as u32;
+                slot.payload = buffers.snapshot(o, write)? as u64;
+            }
+            Kind::Rows => buffers.rows(object(&v)?, &mut slot)?,
+        }
+        slot.vector_len = if input.kind == Kind::Rows {
+            slot.columns
+        } else {
+            slot.len
+        }
+        .saturating_sub(3);
+        frame.push(slot);
+    }
+    if kernel(frame.as_mut_ptr()) == 0 {
+        return None;
+    }
+    #[cfg(test)]
+    HITS.set(HITS.get() + 1);
+    // No user code or structural mutation can intervene between validation
+    // and commit. Use the normal setter to maintain packed and mirror state.
+    for (o, data, write) in buffers.arrays {
+        if write {
+            let mut b = o.borrow_mut();
+            for (k, n) in data.into_iter().enumerate() {
+                assert!(b.props.set_index_value(k as u32, Value::Num(n)).is_ok());
+            }
+        }
+    }
+    for (input, slot) in plan.0.iter().zip(frame) {
+        if input.output && slot.assigned != 0 {
+            let Root::Local(k) = input.root else {
+                unreachable!()
+            };
+            locals[k as usize] = Value::Num(if input.kind == Kind::Int {
+                slot.payload as i32 as f64
+            } else {
+                f64::from_bits(slot.payload)
+            });
+        }
+    }
+    Some(())
+}

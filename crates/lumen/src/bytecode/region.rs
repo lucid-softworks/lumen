@@ -142,16 +142,18 @@ fn code(i: &Interp, o: &Gc) -> Option<Rc<Chunk>> {
     eligible(c).then(|| c.clone())
 }
 fn eligible(c: &Chunk) -> bool {
-    if c.n_params > c.n_slots || c.cap_inits.iter().enumerate().any(|(j, init)| {
-        let name = match init {
-            super::CapInit::Param(k, n) if (*k as usize) < c.n_params => n,
-            super::CapInit::Var(n) => n,
-            _ => return true,
-        };
-        c.cap_inits[..j].iter().any(
+    if c.n_params > c.n_slots
+        || c.cap_inits.iter().enumerate().any(|(j, init)| {
+            let name = match init {
+                super::CapInit::Param(k, n) if (*k as usize) < c.n_params => n,
+                super::CapInit::Var(n) => n,
+                _ => return true,
+            };
+            c.cap_inits[..j].iter().any(
             |prior| matches!(prior,super::CapInit::Param(_,n)|super::CapInit::Var(n) if n==name),
         )
-    }) {
+        })
+    {
         return false;
     }
     c.rest_slot.is_none()
@@ -578,8 +580,11 @@ impl Program {
         }
         // Only the prefix populated above is readable. Generated allocation
         // writes both fields before exposing an index. No JS callbacks.
-        let entry: unsafe extern "C" fn(*mut [u32; 2], *mut u32, *mut u32, u32) -> u32 =
-            unsafe { std::mem::transmute(self.code) };
+        #[cfg(lumen_arm64)]
+        type Entry = unsafe extern "C" fn(*mut [u32; 2], *mut u32, *mut u32, u32) -> u32;
+        #[cfg(lumen_x64)]
+        type Entry = unsafe extern "sysv64" fn(*mut [u32; 2], *mut u32, *mut u32, u32) -> u32;
+        let entry: Entry = unsafe { std::mem::transmute(self.code) };
         let result = unsafe {
             entry(
                 heap.as_mut_ptr(),
@@ -610,7 +615,15 @@ impl Program {
 
 /// The x64 caller has an initialized slot frame and room for one result.
 /// A miss leaves the operand stack and all observable JS state untouched.
+#[cfg(lumen_arm64)]
 pub(crate) unsafe extern "C" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut Value) -> u32 {
+    try_enter(ctx, pc, sp)
+}
+#[cfg(lumen_x64)]
+pub(crate) unsafe extern "sysv64" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut Value) -> u32 {
+    try_enter(ctx, pc, sp)
+}
+unsafe fn try_enter(ctx: *mut JitCtx, pc: u32, sp: *mut Value) -> u32 {
     let ctx = &*ctx;
     let i = &*ctx.interp;
     let c = &*ctx.chunk;

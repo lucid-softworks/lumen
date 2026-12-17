@@ -6,7 +6,7 @@ use crate::value::{index_key, Property, Value};
 impl Props {
     // A loop may tier up after an ordinary prefix. Only convert consecutive
     // default numeric properties, leaving the length descriptor in place.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn fill_prefix(&self, start: usize, len: usize) -> Option<Vec<f64>> {
         if self.proto_flag.get()
             || self.has_far.get()
@@ -34,7 +34,7 @@ impl Props {
         Some(data)
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn publish_fill(
         &mut self,
         data: std::sync::Arc<Vec<f64>>,
@@ -56,7 +56,7 @@ impl Props {
         }));
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(lumen_jit)]
     pub(crate) fn affine_read(
         &mut self,
         start: usize,
@@ -64,7 +64,6 @@ impl Props {
         scaled: bool,
     ) -> Option<([*mut u8; 3], usize)> {
         if let Some(c) = &self.elems.column {
-            #[cfg(target_os = "linux")]
             if c.factory.is_some() {
                 return None;
             }
@@ -448,17 +447,17 @@ impl Props {
 
     /// Commit a validated, contiguous integer prefix into a fresh array.
     /// No key index or preexisting dense storage may need updating.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn jit_init_integers(&mut self, words: &[i32]) -> bool {
         self.jit_init_words(words, false)
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     pub(crate) fn jit_init_sparse(&mut self, words: &[i32]) -> bool {
         self.jit_init_words(words, true)
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(lumen_jit)]
     fn jit_init_words(&mut self, words: &[i32], sparse: bool) -> bool {
         if self.has_far.get()
             || !self.elem_mode.get()
@@ -677,7 +676,7 @@ impl Props {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(lumen_jit)]
 impl Props {
     pub(crate) fn arrow_factory(&self) -> Option<&crate::bytecode::closure_loop::Factory> {
         self.elems.column.as_ref()?.factory.as_ref()
