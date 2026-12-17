@@ -83,6 +83,71 @@ pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
     Some(outputs)
 }
 
+fn literal_iterator(i: &Interp) -> Option<String> {
+    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)
+        || !identity(plain_lookup(proto, "next")??, original_next(i)?)
+        || !matches!(
+            plain_lookup(proto, "return")?,
+            None | Some(Value::Undefined | Value::Null)
+        )
+    {
+        return None;
+    }
+    Some(key)
+}
+
+pub(super) fn assign_pair(
+    i: &mut Interp,
+    chunk: &super::Chunk,
+    slots: &mut [Value],
+    targets: [u16; 2],
+    values: [Value; 2],
+) -> Result<(), crate::interpreter::Abrupt> {
+    if targets
+        .iter()
+        .all(|&s| !matches!(slots[s as usize], Value::Empty))
+        && literal_iterator(i).is_some()
+    {
+        for (s, v) in targets.into_iter().zip(values) {
+            slots[s as usize] = v;
+        }
+        return Ok(());
+    }
+    // A replacement iterator can retain the literal, stop early or throw after
+    // the first store. Only a failed store closes in throw mode.
+    let array = i.make_array(Vec::from(values));
+    let (iter, next) = i.get_iterator(&array)?;
+    let mut done = false;
+    for s in targets.map(usize::from) {
+        let value = if done {
+            None
+        } else {
+            i.iterator_step(&iter, &next)?
+        };
+        done = value.is_none();
+        if matches!(slots[s], Value::Empty) {
+            let err = i.throw(
+                "ReferenceError",
+                format!(
+                    "cannot access '{}' before initialization",
+                    chunk.slot_names[s]
+                ),
+            );
+            if !done {
+                i.iterator_close(&iter);
+            }
+            return Err(err);
+        }
+        slots[s] = value.unwrap_or(Value::Undefined);
+    }
+    if !done {
+        i.iterator_close_normal(&iter)?;
+    }
+    Ok(())
+}
+
 /// Share the realm checks across a non-reentrant walk of ordinary array pairs.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub(crate) struct PairReader<'a> {
@@ -93,21 +158,25 @@ pub(crate) struct PairReader<'a> {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 impl<'a> PairReader<'a> {
     pub(crate) fn new(i: &'a Interp) -> Option<Self> {
-        let key = Interp::sym_key(i.iterator_sym.as_ref()?);
-        let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
-        if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)
-            || !identity(plain_lookup(proto, "next")??, original_next(i)?)
-            || !matches!(
-                plain_lookup(proto, "return")?,
-                None | Some(Value::Undefined | Value::Null)
-            )
-        {
-            return None;
-        }
+        let key = literal_iterator(i)?;
         Some(Self {
             proto: &i.array_proto,
             key,
         })
+    }
+
+    pub(crate) fn integers<'b>(&self, b: &'b crate::value::Object) -> Option<&'b [f64]> {
+        if !matches!(b.exotic, Exotic::Array)
+            || !b.ic_plain.get()
+            || !Rc::ptr_eq(b.proto.as_ref()?, self.proto)
+            || b.props.get(&self.key).is_some()
+        {
+            return None;
+        }
+        let length = b.props.get("length")?;
+        let data = b.props.int_slice()?;
+        (!length.accessor() && matches!(length.value(), Value::Num(n) if n == data.len() as f64))
+            .then_some(data)
     }
 
     pub(crate) fn read(&self, input: &Value) -> Option<[Value; 2]> {
@@ -185,6 +254,90 @@ thread_local! { static SUCCESSES: std::cell::Cell<usize> = const { std::cell::Ce
 #[cfg(test)]
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn pair_assignment_order_and_abrupt_completions() {
+        check(
+            r#"
+            function swap(a,b){[a,b]=[b,a];return a*10+b}
+            function duplicate(a){[a,a]=[a+1,a+2];return a}
+            function partial(){
+                let a=1,b=2;
+                try {[a,b]=[3,4]} catch(e) {return a*10+b}
+                return 0
+            }
+            function tdz(){
+                let a=1;
+                try {[a,b]=[3,4]} catch(e) {return e instanceof ReferenceError && a===3}
+                let b;
+            }
+            assert(swap(4,8)===84 && duplicate(1)===3 && tdz());
+            function fail(){throw 9}
+            function rhs(a,b){
+                try {[a,b]=[a++,fail()]} catch(e) {return a*10+b}
+            }
+            assert(rhs(1,4)===24);
+            let log='';
+            function left(){log+='L';return 3}
+            function right(){
+                log+='R';
+                Array.prototype[Symbol.iterator]=function(){
+                    log+='I'+this[0]+this[1];
+                    let k=0;
+                    return {next(){log+='N';return {value:++k}},return(){log+='C';return {}}}
+                };
+                return 4
+            }
+            function order(){let a,b;[a,b]=[left(),right()];return a*10+b}
+            assert(order()===12 && log==='LRI34NNC');
+            let closed=0;
+            Array.prototype[Symbol.iterator]=function(){
+                let k=0;
+                return {next(){if(k++)throw 9;return {value:7}},return(){closed++;return {}}}
+            };
+            assert(partial()===72 && closed===0);
+            Array.prototype[Symbol.iterator]=function(){
+                return {next(){return {value:5}},return(){closed++;throw 8}}
+            };
+            assert(partial()===55 && closed===1);
+            Array.prototype[Symbol.iterator]=function(){
+                let k=0;
+                return {next(){return {value:++k,done:k>1}},return(){closed++;return {}}}
+            };
+            assert(duplicate(2)===undefined && closed===1);
+            "#,
+            0,
+        );
+    }
+
+    #[test]
+    fn pair_assignment_closes_inner_then_outer_on_abrupt_exit() {
+        check(
+            r#"
+            let log='';
+            const proto=Object.getPrototypeOf([].values());
+            proto.return=function(){
+                log+='I';
+                throw 7
+            };
+            const source={
+                [Symbol.iterator](){
+                    return {
+                        next(){return {value:4}},
+                        return(){log+='O';throw 9}
+                    }
+                }
+            };
+            function run(xs){
+                let a=2,b=3;
+                try {for (const x of xs) [a,b]=[b,(a+x)%17]}
+                catch(e){return 100*a+10*b+e}
+            }
+            assert(run(source)===367 && log==='IO');
+            "#,
+            0,
+        );
+    }
 
     fn check(source: &str, expected: usize) {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

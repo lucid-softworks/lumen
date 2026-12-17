@@ -142,6 +142,7 @@ fn effect(op: &Op) -> (u128, u128) {
         | ToPropKeyLocal(s)
         | IterCloseL(s)
         | IterAbortL(s) => (bit(s), 0),
+        AssignPair(a, b) => (bit(a) | bit(b), bit(a) | bit(b)),
         IterStepL(a, b) => (bit(a) | bit(b), 0),
         UpdateLocal(s, _) => (bit(s), bit(s)),
         StoreLocal(s) | Tdz(s) => (0, bit(s)),

@@ -1813,6 +1813,10 @@ fn emit_code(
         if pc == 0 {
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
+        #[cfg(target_os = "linux")]
+        if matches!(op, Op::GetIter) {
+            array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
+        }
         if let Some(jump) = back_edges[pc] {
             #[cfg(target_os = "linux")]
             if bigint_loop::emit(&mut a, chunk, pc, jump)
