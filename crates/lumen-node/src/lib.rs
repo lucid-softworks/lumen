@@ -190,7 +190,13 @@ pub fn extension() -> Extension {
 // Assembled by build.rs from src/js/*.js (single source of truth). JS_GLUE is the fallback
 // source; JS_GLUE_SNAPSHOT is its precompiled AST, decoded at boot to skip re-parsing.
 const JS_GLUE: &str = include_str!(concat!(env!("OUT_DIR"), "/node_glue.js"));
-const JS_GLUE_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/node_glue.snap"));
+static JS_GLUE_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/node_glue.snap"));
+
+/// Build-validated function boundaries for this extension's static glue.
+pub const GLUE_INDEX: (&[u8], lumen_host::EmbeddedIndex) = (
+    JS_GLUE_SNAPSHOT,
+    include!(concat!(env!("OUT_DIR"), "/glue_index.rs")),
+);
 
 fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
     Ok(ctx

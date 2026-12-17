@@ -2472,35 +2472,49 @@ impl Interp {
                 .take_while(|p| p.default.is_none() && !p.rest)
                 .count();
             let name = func.name.clone().unwrap_or_default();
-            let mut p = crate::value::Props::new();
-            p.insert(
-                crate::value::fn_key(0), // "length"
-                Property::data(Value::Num(arity as f64), false, false, true),
-            );
-            p.insert(
-                crate::value::fn_key(1), // "name"
-                Property::data(Value::from_string(name), false, false, true),
-            );
-            if has_prototype {
-                p.insert(
-                    crate::value::fn_key(2), // "prototype" (placeholder value; patched per clone)
-                    Property::data(Value::Undefined, true, false, false),
-                );
+            // Distinct functions have the same initial descriptors. Share only
+            // primitive placeholders across realms, never names or object edges.
+            use crate::value::{fn_key, Props};
+            thread_local! {
+                static BASE: Props = {
+                    let mut map = Props::new();
+                    for key in [fn_key(0), fn_key(1)] {
+                        map.insert(key, Property::data(Value::Undefined, false, false, true));
+                    }
+                    map
+                };
+                static WITH_PROTOTYPE: Props = {
+                    let mut map = BASE.with(Clone::clone);
+                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                    map
+                };
+                static PROTOTYPE: Props = {
+                    let mut map = Props::new();
+                    map.insert(fn_key(3), Property::builtin(Value::Undefined));
+                    map
+                };
             }
-            let pp = if has_prototype {
-                let mut q = crate::value::Props::new();
-                // A generator's `.prototype` has no own `constructor` (the methods live on the
-                // intrinsic).
-                if !is_generator {
-                    q.insert(
-                        crate::value::fn_key(3), // "constructor" (placeholder; patched per clone)
-                        Property::builtin(Value::Undefined),
-                    );
-                }
-                Some(q)
+            let mut p = if has_prototype {
+                WITH_PROTOTYPE.with(Clone::clone)
             } else {
-                None
+                BASE.with(Clone::clone)
             };
+            p.entry_at_mut(0)
+                .unwrap()
+                .1
+                .set_value(Value::Num(arity as f64));
+            p.entry_at_mut(1)
+                .unwrap()
+                .1
+                .set_value(Value::from_string(name));
+            // Generator prototypes inherit their methods and have no own constructor.
+            let pp = has_prototype.then(|| {
+                if is_generator {
+                    Props::new()
+                } else {
+                    PROTOTYPE.with(Clone::clone)
+                }
+            });
             (p, pp)
         });
         #[cfg(target_arch = "x86_64")]

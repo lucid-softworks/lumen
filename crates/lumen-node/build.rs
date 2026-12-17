@@ -233,6 +233,11 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out.join("node_glue.js"), &glue).unwrap();
     std::fs::write(out.join("node_glue.snap"), &snapshot).unwrap();
+    std::fs::write(
+        out.join("glue_index.rs"),
+        lumen::embedded_index(&snapshot).expect("validate embedded glue"),
+    )
+    .unwrap();
 
     std::fs::write(out.join("ffi_trampolines.rs"), generate_ffi_trampolines()).unwrap();
     println!("cargo:rerun-if-changed=build.rs");

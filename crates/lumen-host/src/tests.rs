@@ -166,3 +166,82 @@ fn threadpool_completions_arrive() {
     assert!((0..16).all(|id| seen[&id] == id * 2));
     drop(pool); // joins workers; must not deadlock
 }
+
+#[test]
+fn static_glue_runs_once_and_keeps_nested_functions_alive_across_turns() {
+    const GLUE: &str = r#"
+        globalThis.boots++;
+        (function () {
+            let count = 40;
+            globalThis.next = function next() { return ++count; };
+            Promise.resolve().then(() => next());
+        })();
+    "#;
+    static SNAPSHOT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = SNAPSHOT.get_or_init(|| lumen::compile_snapshot(GLUE).unwrap());
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        eval_str(&mut engine, "globalThis.boots = 0");
+        install(
+            &mut engine,
+            &[Extension {
+                js_init: Some(GLUE),
+                js_init_snapshot: Some(bytes),
+                ..Extension::new("static")
+            }],
+        );
+        assert_eq!(eval_str(&mut engine, "[boots, next()].join(',')"), "1,42");
+        assert_eq!(
+            eval_str(&mut engine, "next.toString()"),
+            "function next() { return ++count; }"
+        );
+    }
+}
+
+#[test]
+fn invalid_deferred_body_falls_back_before_any_glue_runs() {
+    const GLUE: &str = "globalThis.boots++; function later() { return 'saved'; }";
+    static DAMAGED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = DAMAGED.get_or_init(|| {
+        let mut bytes = lumen::compile_snapshot(GLUE).unwrap();
+        // The first occurrence is the encoded literal, before the source table.
+        let offset = bytes.windows(5).position(|s| s == b"saved").unwrap();
+        bytes[offset] = 0xff;
+        bytes
+    });
+    let mut engine = Engine::new();
+    eval_str(&mut engine, "globalThis.boots = 0");
+    assert!(engine.eval_static_snapshot(bytes, false).is_err());
+    install(
+        &mut engine,
+        &[Extension {
+            js_init: Some(GLUE),
+            js_init_snapshot: Some(bytes),
+            ..Extension::new("damaged")
+        }],
+    );
+    assert_eq!(eval_str(&mut engine, "boots + later()"), "1saved");
+}
+
+#[test]
+fn function_templates_keep_names_and_prototypes_local_to_each_function() {
+    for _ in 0..2 {
+        let mut engine = Engine::new();
+        let result = eval_str(
+            &mut engine,
+            r#"
+            function first(a, b) {}
+            Object.defineProperty(first, "length", { value: 99 });
+            first.prototype.marker = 1;
+            function second(a, b = 1) {}
+            const arrow = x => x;
+            function* gen() {}
+            [second.name, second.length, second.prototype.constructor === second,
+             "marker" in second.prototype, arrow.name, arrow.length,
+             "prototype" in arrow, gen.prototype.hasOwnProperty("constructor")].join(",");
+            "#,
+        );
+        assert_eq!(result, "second,1,true,false,arrow,1,false,false");
+    }
+}

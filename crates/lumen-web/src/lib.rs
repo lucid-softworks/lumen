@@ -153,7 +153,13 @@ pub fn extension() -> Extension {
 /// of truth. `JS_GLUE` is the fallback source; `JS_GLUE_SNAPSHOT` is its precompiled AST, decoded
 /// at boot to skip re-parsing (see `lumen_host::install` / `Engine::eval_snapshot`).
 const JS_GLUE: &str = include_str!(concat!(env!("OUT_DIR"), "/web_glue.js"));
-const JS_GLUE_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_glue.snap"));
+static JS_GLUE_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_glue.snap"));
+
+/// Build-validated function boundaries for this extension's static glue.
+pub const GLUE_INDEX: (&[u8], lumen_host::EmbeddedIndex) = (
+    JS_GLUE_SNAPSHOT,
+    include!(concat!(env!("OUT_DIR"), "/glue_index.rs")),
+);
 
 #[derive(Default)]
 struct WebState {
