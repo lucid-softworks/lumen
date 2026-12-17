@@ -622,6 +622,8 @@ pub enum Op {
     /// ident/hole elements only: a nested pattern's own reads would interleave with the
     /// iterator steps in the wrong order.
     DestructureArr(u16),
+    /// Discarded [a,b] = [left,right]. Both operands are evaluated before any store.
+    AssignPair(u16, u16),
     /// `delete obj.name` (pops obj, pushes the bool result). Operands: name index and the
     /// *function's* strictness — the oracle's `self.strict` is not maintained across direct
     /// JIT→JIT call sequences, so it travels in the op.
@@ -3952,6 +3954,21 @@ impl Compiler {
         if matches!(op, "&&=" | "||=" | "??=") {
             return Ok(false);
         }
+        if let ("=", Expr::Array(lhs), Expr::Array(rhs)) = (op, target, value) {
+            use ArrayElem::Item;
+            if let ([Item(Expr::Ident(a)), Item(Expr::Ident(b))], [Item(x), Item(y)]) =
+                (lhs.as_slice(), rhs.as_slice())
+            {
+                if let (Some(Home::Slot(a, false)), Some(Home::Slot(b, false))) =
+                    (self.home(a), self.home(b))
+                {
+                    self.expr(x)?;
+                    self.expr(y)?;
+                    self.emit(Op::AssignPair(a, b));
+                    return Ok(true);
+                }
+            }
+        }
         match target {
             Expr::Ident(name) => match self.home(name) {
                 Some(Home::Slot(slot, is_const)) => {
@@ -5159,6 +5176,11 @@ fn run_vm(
                 ) {
                     return Err(i.throw("TypeError", "cannot destructure null or undefined"));
                 }
+            }
+            Op::AssignPair(a, b) => {
+                let right = pop!();
+                let left = pop!();
+                array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
             }
             Op::DestructureArr(n) => {
                 let v = pop!();
@@ -6854,6 +6876,7 @@ impl Chunk {
             Op::AppendProp(..) => (3, 0),
             Op::DestructureGuard => (1, 1),
             Op::DestructureArr(n) => (1, *n as usize),
+            Op::AssignPair(..) => (2, 0),
             Op::DeleteProp(..) => (1, 1),
             Op::DeleteElem(_) => (2, 1),
             Op::CallSpread(argc) => (*argc as usize + 1, 1),
@@ -9542,6 +9565,11 @@ unsafe fn jit_exec_inner(
             if matches!(&*sp.sub(1), Value::Undefined | Value::Null) {
                 return Err(i.throw("TypeError", "cannot destructure null or undefined"));
             }
+        }
+        Op::AssignPair(a, b) => {
+            let right = pop!();
+            let left = pop!();
+            array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
         }
         Op::DestructureArr(n) => {
             let v = pop!();

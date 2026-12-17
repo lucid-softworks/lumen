@@ -22,6 +22,9 @@ mod memo;
 #[cfg(target_os = "linux")]
 #[path = "array_loop/nested.rs"]
 pub(super) mod nested;
+#[cfg(target_os = "linux")]
+#[path = "array_loop/pair.rs"]
+pub(super) mod pair;
 
 use super::{Asm, Op, Source, UpdKind};
 use crate::{
@@ -76,6 +79,8 @@ pub(in crate::jit) enum Guards {
     Dense(dense::Plan),
     #[cfg(target_os = "linux")]
     Fill(fill::Fill),
+    #[cfg(target_os = "linux")]
+    Pair(pair::Plan),
 }
 
 pub(in crate::jit) struct Affine {
@@ -523,7 +528,7 @@ unsafe extern "C" fn prepare(ctx: *const JitCtx, guards: *const Guards, views: *
         #[cfg(not(windows))]
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
         #[cfg(target_os = "linux")]
-        Guards::Nested(_) | Guards::Fill(_) | Guards::Dense(_) => return 0,
+        Guards::Nested(_) | Guards::Fill(_) | Guards::Dense(_) | Guards::Pair(_) => return 0,
     };
     let slots = std::slice::from_raw_parts(ctx.slots, ctx.n_slots);
     let number = |s: u16| match slots[s as usize] {
