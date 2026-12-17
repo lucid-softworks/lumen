@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,7 @@ fn op_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     let peer = tcp
         .peer_addr()
         .map_err(|error| ctx.make_error("Error", error.to_string()))?;
-    tcp.set_read_timeout(Some(Duration::from_millis(100))).ok();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let task = ctx
         .host_mut::<TaskRegistry>()
@@ -148,7 +148,7 @@ fn op_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
             for address in addresses {
                 match TcpStream::connect_timeout(&address, Duration::from_secs(30)) {
                     Ok(tcp) => {
-                        tcp.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                        tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
                         tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
                         let local = tcp.local_addr().map_err(|error| error.to_string())?;
                         let peer = tcp.peer_addr().map_err(|error| error.to_string())?;
@@ -310,7 +310,7 @@ fn op_accept(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
                 let local = tcp
                     .local_addr()
                     .unwrap_or_else(|_| listener.local_addr().unwrap());
-                tcp.set_read_timeout(Some(Duration::from_millis(100))).ok();
+                tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
                 match lumen_tls::TlsStream::accept_with_alpn(tcp, &certificate, &private_key, &alpn)
                 {
                     Ok(stream) => {
@@ -390,19 +390,22 @@ fn op_read(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
         .expect("task registry")
         .register(resolve, Some(reject), decode_read);
     completions(ctx).run_blocking(task, move || {
+        let mut bytes = vec![0u8; 65536];
         let result = loop {
             if closed.load(Ordering::SeqCst) {
                 break Ok(Vec::new());
             }
-            let mut bytes = vec![0u8; 65536];
-            match stream.lock().unwrap().read(&mut bytes) {
+            // The peer may be waiting for us to write first. Release the
+            // shared TLS lock before waiting to retry an incomplete read.
+            let read = stream.lock().unwrap().try_read(&mut bytes);
+            match read {
                 Ok(0) => break Ok(Vec::new()),
                 Ok(length) => {
                     bytes.truncate(length);
                     break Ok(bytes);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    std::thread::yield_now()
+                    std::thread::sleep(Duration::from_millis(5))
                 }
                 Err(error) => break Err(error.to_string()),
             }

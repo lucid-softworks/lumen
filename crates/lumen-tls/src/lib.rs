@@ -425,6 +425,15 @@ impl TlsStream {
         })
     }
 
+    /// Attempt one read without waiting for the peer. Restore blocking mode
+    /// before returning so concurrent writers can use their normal timeout.
+    pub fn try_read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let result = self.read(buffer);
+        self.stream.set_nonblocking(false)?;
+        result
+    }
+
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.stream.set_read_timeout(timeout)
     }
@@ -468,7 +477,9 @@ impl TlsStream {
 
     fn io_error(&self, result: c_int) -> std::io::Error {
         let code = unsafe { (self.api.ssl_get_error)(self.ssl, result) };
-        if matches!(code, 2 | 3 | 5) {
+        // Only SSL_ERROR_WANT_READ and SSL_ERROR_WANT_WRITE are retryable.
+        // Retrying SSL_ERROR_SYSCALL forever can strand a disconnected socket.
+        if matches!(code, 2 | 3) {
             return std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "TLS operation should retry",
