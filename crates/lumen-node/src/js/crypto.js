@@ -1,5 +1,5 @@
 // node:crypto — the subset that has a real, verifiable backing in lumen. Randomness bridges to the
-// native web-crypto source (/dev/urandom); hashing (md5/sha1/sha256/sha384/sha512), HMAC, PBKDF2
+// native web-crypto source; hashing (md5/sha1/sha256/sha384/sha512), HMAC, PBKDF2
 // and HKDF are pure-JS but bit-exact with Node (cross-checked against Node). Asymmetric crypto is
 // pure-JS over BigInt: Ed25519/X25519 sign/verify + key generation, and ASN.1 DER/PEM/JWK key
 // plumbing (createPublicKey/createPrivateKey, KeyObject.export as pkcs1/sec1/pkcs8/spki ×
@@ -347,7 +347,7 @@ function hkdf(digest, ikm, salt, info, keylen, cb) {
   queueMicrotask(() => (err ? cb(err) : cb(null, result)));
 }
 
-// ---- randomness (native /dev/urandom via web crypto) ------------------------------------------
+// ---- randomness (OS randomness via web crypto) ------------------------------------------
 
 function fillRandom(view) {
   const CHUNK = 65536; // getRandomValues quota

@@ -639,18 +639,16 @@ extern "C" {
 
 /// Node appends six random characters. Atomic creation handles collisions.
 fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    use std::io::Read;
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
-    let mut random =
-        std::fs::File::open("/dev/urandom").map_err(|e| fs_error(ctx, "mkdtemp", &prefix, &e))?;
+    let mut random = lumen_host::OsRandom::default();
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     for _ in 0..1000 {
         let mut bytes = [0u8; 6];
         random
-            .read_exact(&mut bytes)
+            .fill(&mut bytes)
             .map_err(|e| fs_error(ctx, "mkdtemp", &prefix, &e))?;
         let mut candidate = prefix.clone();
         candidate.extend(bytes.map(|b| ALPHABET[b as usize % ALPHABET.len()] as char));

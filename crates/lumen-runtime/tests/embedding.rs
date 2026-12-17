@@ -99,3 +99,24 @@ fn namespace_keeps_live_bindings_and_cache_identity() {
         .unwrap();
     assert_eq!(cached.get("count").unwrap().as_num_opt(), Some(2.0));
 }
+
+#[test]
+fn web_and_node_crypto_use_system_randomness() {
+    let mut runtime = Runtime::builder()
+        .with_builtins(["crypto"])
+        .build()
+        .unwrap();
+    let mut module = runtime
+        .eval_module(
+            r#"
+            import { randomBytes } from 'node:crypto';
+            const bytes = crypto.getRandomValues(new Uint8Array(32));
+            const other = randomBytes(32);
+            export default bytes.some(b => b !== 0) && other.some(b => b !== 0)
+                && bytes.some((b, i) => b !== other[i]);
+            "#,
+            "random.mjs",
+        )
+        .unwrap();
+    assert!(matches!(module.get("default").unwrap(), Value::Bool(true)));
+}

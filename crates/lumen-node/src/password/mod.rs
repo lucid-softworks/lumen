@@ -15,8 +15,6 @@
 //!   accepted as bcrypt aliases (Bun verifies every minor identically). Errors carry
 //!   Bun's exact "Password verification failed with error \"...\"" messages.
 
-use std::io::Read;
-
 use lumen_host::{ops, Ctx, OpDecl, TaskRegistry, Value};
 
 mod constants;
@@ -844,9 +842,9 @@ pub fn verify_password(password: &[u8], hash: &str) -> Result<bool, PasswordErro
 }
 
 fn fill_random(buf: &mut [u8]) -> Result<(), String> {
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(buf))
-        .map_err(|e| format!("read /dev/urandom: {e}"))
+    lumen_host::OsRandom::default()
+        .fill(buf)
+        .map_err(|e| format!("random salt generation failed: {e}"))
 }
 
 /// Hash with a fresh random salt. `algorithm` is one of bcrypt/argon2id/argon2i/argon2d;
