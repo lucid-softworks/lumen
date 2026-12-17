@@ -239,6 +239,100 @@ cargo build --release -p lumen-cli
 ./target/release/lumen-cli -e 'code'       # evaluate a string
 ```
 
+### Standalone executables and ahead-of-time compilation
+
+```sh
+./target/release/lumen-cli build --compile app.mjs --outfile my-app
+./my-app --help
+```
+
+The default output includes the running CLI and a pre-parsed application. It targets the
+same OS and CPU as the builder. Omit `--outfile` to use the entry's stem in the
+current directory. Builds refuse to overwrite existing files. Arguments go
+straight to the application, with the original entry path in `process.argv[1]`.
+
+The builder follows static ES imports, re-exports and resolvable literal
+`import("./module.mjs")` calls. Dynamic modules stay lazy. For CommonJS entries it
+bundles resolvable literal `require("…")` calls, including CommonJS TypeScript
+and JSON dependencies. It parses the program without running it. Computed imports,
+imports with runtime options, computed or unresolved requires, CommonJS bridges from ESM, native addons and
+files opened through filesystem APIs can still need files at runtime. The
+executable can contain source text and absolute build paths.
+
+Small functions that return arithmetic expressions over parameters and numeric
+constants can ship with VM bytecode and position-independent x86-64 or ARM64
+machine code. For example, `const scale = (x, y) => (x + 3) * y` qualifies.
+Native calls check for numeric arguments. Other inputs use the VM's JavaScript
+semantics. Other functions use the normal tiering policy. Run with
+`LUMEN_TIER=bytecode` or `LUMEN_TIER=interp` to disable native execution.
+The default build appends a payload to the launcher. It does not handle signing.
+
+#### Whole-program native builds
+
+```sh
+./target/release/lumen-cli build --compile --native app.mjs -o app
+```
+
+With `--native`, Lumen generates Rust functions for application bodies and
+uses Cargo to compile and link a release executable. The executable can run
+without Cargo or the Lumen source tree.
+
+This mode is experimental. For every statement and expression in the bundled
+program, the compiler emits Rust code or selects a native JavaScript operation
+at build time. Simple programs use direct Rust control flow. Programs that
+need full JavaScript activation records also embed syntax and binding metadata.
+The module linker, closures and coroutines use that metadata to preserve
+JavaScript semantics. Runtime operations such as iterator cleanup and class
+initialization call the compiled functions for nested expressions through a
+link table. These indirect calls and dynamic JavaScript operations have a cost.
+
+Eligible functions use Rust locals for uncaptured bindings. For simple
+numeric functions, an argument check selects unboxed doubles. Masked loops
+can also use integers when the compiler proves the arithmetic stays exact.
+Named property accesses cache object shapes, and simple field methods check
+the receiver and property descriptor before accessing an own field directly.
+If a check fails, the compiled program uses the general JavaScript operations.
+
+Both ES modules and CommonJS entries can use async functions, generators,
+classes, destructuring, default and rest parameters, spread, optional chains,
+and dynamic imports. ES modules also support top-level `await`. Code supplied
+to `eval` or `Function` and dependencies first discovered at runtime use
+the normal engine tiers. The parser and platform limits of regular Lumen apply.
+
+To compare startup and warmed execution with Node and Bun, build the CLI with
+`cargo build --release -p lumen-cli`, then run `node scripts/bench-aot.mjs`.
+The driver checks each workload’s results, rotates execution order, and writes
+raw samples and medians to stdout as JSON. Set `BUN` to the Bun executable if
+it is outside your PATH.
+
+#### Cross-compilation
+
+```sh
+./target/release/lumen-cli build --compile app.mjs \
+  --target aarch64-unknown-linux-musl -o app-arm64
+./target/release/lumen-cli build --compile --native app.mjs \
+  --target aarch64-unknown-linux-musl -o app-arm64-native
+```
+
+`--target` builds a launcher and runtime for the requested Rust target. Without
+`--native`, the target executable embeds the parsed graph and portable VM
+instructions and can tier up on the destination CPU. Build-time module
+resolution and absolute paths still refer to the build machine.
+
+Both flags require Cargo, a matching Lumen source checkout, and the standard
+library and linker for the selected target. Use Cargo's normal target linker
+configuration. For example, a GNU Linux ARM64 cross build can use
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`.
+Linux GNU and musl and macOS accept x86-64 and ARM64 triples. Windows accepts
+x86-64 GNU and MSVC triples. Platform SDK and signing requirements still apply.
+
+The CLI locates `crates/lumen-runtime` in its original checkout. Set
+`LUMEN_RUNTIME_DIR` to that directory in a matching checkout for a relocated
+CLI. Set `LUMEN_BUILD_DIR` to override the Cargo cache under `target/standalone`.
+The first build compiles the runtime dependencies and can take several minutes.
+
+### Engine shell
+
 The engine also ships a minimal standalone shell (the test262 host, no runtime/host APIs):
 
 ```sh

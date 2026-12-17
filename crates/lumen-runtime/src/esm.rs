@@ -116,7 +116,7 @@ fn resolve(
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
-fn js_string_literal(text: &str) -> String {
+pub(crate) fn js_string_literal(text: &str) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {

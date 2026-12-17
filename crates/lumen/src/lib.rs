@@ -47,6 +47,9 @@ mod jstr;
 mod lexer;
 mod lstr;
 mod modules;
+#[cfg(feature = "embed")]
+#[doc(hidden)]
+pub mod native;
 #[cfg(feature = "intl")]
 mod numbering;
 mod parser;
@@ -374,12 +377,12 @@ impl Engine {
 /// published crate; it stabilizes together with the `lumen-host`/`lumen-runtime` crates.
 #[cfg(feature = "embed")]
 pub mod embed {
-    /// Decode the engine's internal string representation into JavaScript UTF-16 units.
-    pub use crate::jstr::units as string_utf16_units;
     pub use crate::host::{OpState, ResourceId, ResourceTable};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
     pub use crate::interpreter::Interp as Ctx;
+    /// Decode the engine's internal string representation into JavaScript UTF-16 units.
+    pub use crate::jstr::units as string_utf16_units;
     /// JS values. Matching/constructing the primitive variants is supported API; object
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with

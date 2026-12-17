@@ -19,6 +19,7 @@
 
 mod activation;
 mod affine_loop;
+pub(crate) mod aot;
 pub(crate) mod array_destructure;
 #[cfg(lumen_jit)]
 pub(crate) mod array_fold;
@@ -789,6 +790,8 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    #[cfg(lumen_jit)]
+    pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
@@ -2307,10 +2310,16 @@ fn compile_inner(
                 .any(|entry| entry.get().callee == *callee)
         })
     });
+    Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
+}
+
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
     let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
-    Some(Rc::new(Chunk {
+    Chunk {
+        #[cfg(lumen_jit)]
+        aot_native: None,
         affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
         text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
@@ -2354,7 +2363,7 @@ fn compile_inner(
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(func).map(Box::new),
+        array_fold: array_fold::Plan::build(_func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
         #[cfg(lumen_arm64)]
@@ -2386,7 +2395,7 @@ fn compile_inner(
         ))]
         pending_jit: Default::default(),
         jit: std::cell::OnceCell::new(),
-    }))
+    }
 }
 
 /// How many machine-code runs of a chunk trigger the one-shot inline recompile

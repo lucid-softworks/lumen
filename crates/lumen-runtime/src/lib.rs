@@ -29,9 +29,11 @@ mod console;
 mod esm;
 mod jsx;
 mod process;
+mod standalone;
 mod worker;
 
 pub use console::{describe_error, render_value, ConsoleOut};
+pub use lumen_host::native;
 pub use lumen_host::{Completion, Ctx, Value};
 
 /// Workers for blocking work. libuv's default; revisit when async fs lands and has numbers.
@@ -336,6 +338,108 @@ impl Runtime {
             .to_string_lossy()
             .into_owned();
         self.eval_module(&source, &key).map(|_| ())
+    }
+
+    /// Compile the entry without executing application code.
+    fn prepare_build(&mut self, path: &str, esm: bool) -> Result<(String, String), String> {
+        let key = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        let key = key.to_str().ok_or("non-UTF-8 entry path")?;
+        let source = if esm {
+            let loader = esm::make_loader(self.builtin_modules());
+            self.engine.set_module_loader_attrs(loader);
+            let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
+            if key.ends_with(".jsx") {
+                jsx::transform(&source)?
+            } else {
+                source
+            }
+        } else {
+            self.bundle_commonjs(key)?
+        };
+        Ok((key.to_owned(), source))
+    }
+
+    pub fn compile_aot(
+        &mut self,
+        path: &str,
+        esm: bool,
+        portable: bool,
+    ) -> Result<Vec<u8>, String> {
+        let (key, source) = self.prepare_build(path, esm)?;
+        self.engine.compile_aot(&key, &source, esm, portable)
+    }
+
+    pub fn compile_native(
+        &mut self,
+        path: &str,
+        esm: bool,
+    ) -> Result<(String, Option<Vec<u8>>), String> {
+        let (key, source) = self.prepare_build(path, esm)?;
+        self.engine.native_source(&key, &source, esm)
+    }
+
+    /// Native applications enter directly through a linked function.
+    pub fn run_native(
+        &mut self,
+        entry: &str,
+        esm: bool,
+        code: fn(&mut Ctx) -> native::Js,
+    ) -> Result<(), String> {
+        self.prepare_app(entry)?;
+        let result = native::enter(self.engine.ctx(), esm, code);
+        self.engine.run_microtasks();
+        self.run_to_completion();
+        result
+            .map(|_| ())
+            .map_err(|e| describe_error(self.engine.ctx(), &e))
+    }
+
+    /// All arguments after argv[0] belong to the app, including CLI-looking flags.
+    fn prepare_app(&mut self, entry: &str) -> Result<(), String> {
+        let mut args = std::env::args();
+        let argv = args
+            .next()
+            .into_iter()
+            .chain(std::iter::once(entry.to_owned()))
+            .chain(args)
+            .map(Value::from_string)
+            .collect();
+        let global = self.engine.global_this();
+        let ctx = self.engine.ctx();
+        let process = ctx
+            .get_member(&global, "process")
+            .map_err(|_| "missing process")?;
+        let argv = ctx.make_array(argv);
+        ctx.set_member(&process, "argv", argv)
+            .map_err(|_| "cannot set process.argv")?;
+        let loader = esm::make_loader(self.builtin_modules());
+        self.engine.set_module_loader_attrs(loader);
+        Ok(())
+    }
+
+    pub fn run_aot(&mut self, image: &[u8]) -> Result<(), String> {
+        self.run_graph(image, None)
+    }
+
+    pub fn run_linked(&mut self, image: &[u8], code: &native::linked::Code) -> Result<(), String> {
+        self.run_graph(image, Some(code))
+    }
+
+    fn run_graph(
+        &mut self,
+        image: &[u8],
+        code: Option<&native::linked::Code>,
+    ) -> Result<(), String> {
+        self.prepare_app(Engine::aot_entry(image)?)?;
+        let result = self.engine.eval_graph(image, code);
+        self.run_to_completion();
+        if let Some(key) = result? {
+            self.engine
+                .module_namespace(&key)
+                .map_err(|e| describe_error(self.engine.ctx(), &e))?
+                .ok_or_else(|| format!("module evaluation still pending: {key}"))?;
+        }
+        Ok(())
     }
 
     /// Evaluate in-memory ESM and drain the event loop before reading exports.

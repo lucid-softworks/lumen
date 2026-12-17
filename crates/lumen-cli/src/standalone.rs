@@ -1,0 +1,134 @@
+//! Default executable layout: unchanged launcher | image | length | checksum | magic.
+mod link;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
+const MAGIC: &[u8; 16] = b"LUMEN-AOT-v0002!";
+const FOOTER: usize = 32;
+pub const USAGE: &str =
+    "lumen-cli build --compile <entry> [--native] [--target <triple>] [--outfile <path>]";
+
+fn launcher() -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    return File::open("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    File::open(std::env::current_exe()?)
+}
+
+// Accidental damage detection only. The image is part of the trusted executable.
+fn checksum(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+pub fn embedded() -> io::Result<Option<Vec<u8>>> {
+    let mut file = launcher()?;
+    let end = file.seek(SeekFrom::End(-(FOOTER as i64)))?;
+    let mut footer = [0; FOOTER];
+    file.read_exact(&mut footer)?;
+    if &footer[16..] != MAGIC {
+        return Ok(None);
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid standalone image");
+    let len = u64::from_le_bytes(footer[..8].try_into().unwrap());
+    let start = end.checked_sub(len).ok_or_else(invalid)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut image = vec![0; usize::try_from(len).map_err(|_| invalid())?];
+    file.read_exact(&mut image)?;
+    if checksum(&image).to_le_bytes() != footer[8..16] {
+        return Err(invalid());
+    }
+    Ok(Some(image))
+}
+
+pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut output = None;
+    let mut entry = None;
+    let mut compile = false;
+    let mut native = false;
+    let mut target = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("usage: {USAGE}");
+                return Ok(());
+            }
+            "--compile" if !compile => compile = true,
+            "--native" if !native => native = true,
+            "--target" if target.is_none() => target = Some(args.next().ok_or(USAGE)?),
+            _ if arg.starts_with("--target=") && target.is_none() => {
+                target = Some(arg[9..].to_string())
+            }
+            "--outfile" | "-o" if output.is_none() => output = Some(args.next().ok_or(USAGE)?),
+            _ if arg.starts_with("--outfile=") && output.is_none() => {
+                output = Some(arg[10..].into())
+            }
+            _ if !arg.starts_with('-') && entry.is_none() => entry = Some(arg),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let entry = entry.filter(|_| compile).ok_or(USAGE)?;
+    let target = target.as_deref();
+    if let Some(triple) = target {
+        link::validate(triple)?;
+    }
+    let path = fs::canonicalize(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    let output = match output {
+        Some(name) => PathBuf::from(name),
+        None => {
+            let mut name = path.file_stem().ok_or(USAGE)?.to_owned();
+            name.push(link::suffix(target));
+            PathBuf::from(name)
+        }
+    };
+    let path = path.to_str().ok_or("non-UTF-8 entry path")?;
+    if output.exists() {
+        return Err(format!("{} already exists", output.display()));
+    }
+    let esm = super::is_esm_entry(path);
+    let mut runtime = lumen_runtime::Runtime::new();
+    if native {
+        let (rust, image) = runtime
+            .compile_native(path, esm)
+            .map_err(|e| format!("cannot compile whole program: {e}"))?;
+        return link::build(&output, target, &rust, image.as_deref());
+    }
+    let image = runtime.compile_aot(path, esm, target.is_some())?;
+    if target.is_some() {
+        return link::build(&output, target, link::RUN_IMAGE, Some(&image));
+    }
+    write_executable(&output, &image).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+fn write_executable(path: &std::path::Path, image: &[u8]) -> io::Result<()> {
+    publish(path, launcher()?, Some(image))
+}
+
+fn publish(path: &std::path::Path, mut source: File, image: Option<&[u8]>) -> io::Result<()> {
+    let mut file = File::create_new(path)?;
+    let result = (|| {
+        io::copy(&mut source, &mut file)?;
+        if let Some(image) = image {
+            file.write_all(image)?;
+            file.write_all(&(image.len() as u64).to_le_bytes())?;
+            file.write_all(&checksum(image).to_le_bytes())?;
+            file.write_all(MAGIC)?;
+        }
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode();
+            file.set_permissions(fs::Permissions::from_mode(mode | ((mode & 0o444) >> 2)))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}

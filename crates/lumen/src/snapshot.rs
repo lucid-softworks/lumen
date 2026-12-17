@@ -5,9 +5,10 @@
 //! - **Optimization, not source of truth.** [`decode_owned`] can fail (version skew, truncation); the
 //!   caller falls back to re-parsing the original source, so a codec bug can never miscompile —
 //!   at worst it costs a parse. A `MAGIC`+`VERSION` header makes skew a clean decode error.
-//! - **Only parser output is encoded.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
+//! - **Ordinary snapshots encode only parser output.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
 //!   runtime caches (`Cell`/`OnceCell`); decode initializes them empty, exactly as the parser
-//!   leaves them, so a decoded tree is indistinguishable from a freshly parsed one.
+//!   leaves them. The separate executable image format in `aot` opts into compiled functions
+//!   with its own reader and writer mode.
 //! - Function bodies are validated on load but materialized only when execution or analysis
 //!   needs them. Nested body boundaries share an immutable byte buffer, avoiding repeated scans.
 //!   Immediately called function expressions decode eagerly to avoid an extra validation pass.
@@ -26,6 +27,7 @@ use crate::ast::*;
 use crate::bigint::JsBigInt;
 use crate::token::{keyword_ref, punctuation_ref};
 
+pub(crate) mod aot;
 mod validate;
 
 struct DecodedSource {
@@ -48,6 +50,8 @@ pub(crate) struct DeferredBody {
 impl DeferredBody {
     pub(crate) fn decode(&self) -> Vec<Stmt> {
         let mut reader = Reader {
+            native: None,
+            aot: None,
             buf: &self.source.bytes[..self.source.body_end],
             pos: self.start,
             depth: self.depth,
@@ -67,6 +71,12 @@ const VERSION: u32 = 2;
 // ---- writer / reader --------------------------------------------------------------------------
 
 struct Writer {
+    operands: Option<aot::Operands>,
+    native: Option<aot::Generator>,
+    aot: bool,
+    portable: bool,
+    imports: Vec<String>,
+    requires: Option<Vec<String>>,
     buf: Vec<u8>,
     limit: Option<usize>,
     depth: usize,
@@ -79,6 +89,12 @@ struct Writer {
 impl Writer {
     fn new(limit: Option<usize>) -> Self {
         Self {
+            operands: None,
+            native: None,
+            aot: false,
+            portable: false,
+            imports: Vec::new(),
+            requires: None,
             buf: Vec::new(),
             limit,
             depth: 0,
@@ -89,7 +105,7 @@ impl Writer {
         }
     }
     fn bytes(&mut self, bytes: &[u8]) {
-        if self.failed {
+        if self.failed || self.operands.is_some() {
             return;
         }
         if self
@@ -103,6 +119,8 @@ impl Writer {
     }
     fn enter(&mut self) -> bool {
         if self.failed || (self.limit.is_some() && self.depth >= 128) {
+            // A parent must never look up a child that was skipped at the limit.
+            self.native = None;
             self.failed = true;
             return false;
         }
@@ -137,6 +155,8 @@ impl Writer {
 }
 
 struct Reader<'a> {
+    native: Option<&'static [aot::Body]>,
+    aot: Option<crate::bytecode::Tier>,
     buf: &'a [u8],
     pos: usize,
     depth: usize,
@@ -323,6 +343,8 @@ fn decode_header(
     backing: Option<&Rc<Cow<'static, [u8]>>>,
 ) -> R<(usize, usize, Vec<SharedSource>)> {
     let mut r = Reader {
+        native: None,
+        aot: None,
         buf: bytes,
         pos: 0,
         depth: 0,
@@ -405,6 +427,8 @@ fn decode_indexed(bytes: Cow<'static, [u8]>, index: &'static [(u32, u32, u8)]) -
         body_ends: RefCell::new(Default::default()),
     });
     decode_reader(Reader {
+        native: None,
+        aot: None,
         buf: &source.bytes[..body_end],
         pos: body_start,
         depth: 0,
@@ -417,6 +441,8 @@ fn decode_indexed(bytes: Cow<'static, [u8]>, index: &'static [(u32, u32, u8)]) -
 pub(crate) fn decode_eager(bytes: &[u8]) -> R<Vec<Stmt>> {
     let (body_start, body_end, roots) = decode_header(bytes, None)?;
     decode_reader(Reader {
+        native: None,
+        aot: None,
         buf: &bytes[..body_end],
         pos: body_start,
         depth: 0,
@@ -513,7 +539,7 @@ fn dec_opt_rcstr(r: &mut Reader) -> R<Option<Rc<str>>> {
 }
 
 fn enc_opt_source(w: &mut Writer, source: &Option<FunctionSource>) {
-    if w.failed {
+    if w.failed || w.operands.is_some() {
         return;
     }
     if let Some(source) = source {
@@ -557,6 +583,12 @@ fn enc_stmt(w: &mut Writer, s: &Stmt) {
         return;
     }
     enc_stmt_inner(w, s);
+    if let Some(gen) = &mut w.native {
+        gen.stmt(s);
+    }
+    if let Some(nodes) = &mut w.operands {
+        nodes.statements.push(std::ptr::from_ref(s));
+    }
     w.depth -= 1;
 }
 fn enc_stmt_inner(w: &mut Writer, s: &Stmt) {
@@ -949,6 +981,12 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
         return;
     }
     enc_expr_inner(w, e);
+    if let Some(gen) = &mut w.native {
+        gen.expr(e);
+    }
+    if let Some(nodes) = &mut w.operands {
+        nodes.expressions.push(std::ptr::from_ref(e));
+    }
     w.depth -= 1;
 }
 fn enc_expr_inner(w: &mut Writer, e: &Expr) {
@@ -1064,6 +1102,13 @@ fn enc_expr_inner(w: &mut Writer, e: &Expr) {
             args,
             optional,
         } => {
+            if let (Some(specs), Expr::Ident(name), [ArrayElem::Item(Expr::Str(spec))]) =
+                (&mut w.requires, &**callee, &args[..])
+            {
+                if name == "require" {
+                    specs.push(spec.to_string());
+                }
+            }
             w.u8(24);
             enc_expr(w, callee);
             enc_array_elems(w, args);
@@ -1122,6 +1167,11 @@ fn enc_expr_inner(w: &mut Writer, e: &Expr) {
             phase,
             options,
         } => {
+            if w.aot && options.is_none() && !matches!(phase, ImportPhase::Source) {
+                if let Expr::Str(literal) = &**spec {
+                    w.imports.push(literal.to_string());
+                }
+            }
             w.u8(32);
             enc_expr(w, spec);
             w.u8(match phase {
@@ -1588,6 +1638,14 @@ fn enc_function_inner(w: &mut Writer, f: &Function) {
         | (f.is_fn_expr as u8) << 6;
     w.u8(flags);
     enc_opt_source(w, &f.source);
+    if let Some(gen) = &mut w.native {
+        let id = gen.add_function(f);
+        w.uv(id as u64);
+    } else if w.aot {
+        let image = crate::bytecode::aot::compile(f, w.portable).unwrap_or_default();
+        w.uv(image.len() as u64);
+        w.bytes(&image);
+    }
 }
 fn dec_function(r: &mut Reader) -> R<Function> {
     r.nested(|r| dec_function_inner(r, true))
@@ -1638,7 +1696,7 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
     };
     let flags = r.u8()?;
     let source = dec_opt_source(r)?;
-    Ok(Function {
+    let mut function = Function {
         name,
         params,
         body,
@@ -1657,7 +1715,22 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
         code: OnceCell::new(),
         code2: OnceCell::new(),
         fn_maps: OnceCell::new(),
-    })
+    };
+    if let Some(table) = r.native {
+        function.body.native = Some(
+            *table
+                .get(usize::try_from(r.uv()?).map_err(|_| "invalid native index")?)
+                .ok_or("invalid native function index")?,
+        );
+        let _ = function.code.set(None);
+    } else if let Some(tier) = r.aot {
+        let bytes = r.string_bytes()?;
+        if !bytes.is_empty() && tier != crate::bytecode::Tier::Interp {
+            let chunk = crate::bytecode::aot::load(&function, bytes, tier)?;
+            let _ = function.code.set(Some(chunk));
+        }
+    }
+    Ok(function)
 }
 
 fn enc_class(w: &mut Writer, c: &Class) {
@@ -1669,8 +1742,22 @@ fn enc_class(w: &mut Writer, c: &Class) {
         }
         None => w.u8(0),
     }
-    w.uv(c.members.len() as u64);
-    for m in &c.members {
+    // Materialize implicit constructors during lowering, including the
+    // derived super(...args) call. Runtime class creation needs no new JS body.
+    let implicit = (w.native.is_some()
+        && !c.members.iter().any(|m| m.kind == MemberKind::Constructor))
+    .then(|| ClassMember {
+        key: PropKey::Ident("constructor".into()),
+        kind: MemberKind::Constructor,
+        is_static: false,
+        func: Some(Rc::new(crate::eval::default_constructor(
+            c.superclass.is_some(),
+        ))),
+        value: None,
+        decorators: Vec::new(),
+    });
+    w.uv((c.members.len() + usize::from(implicit.is_some())) as u64);
+    for m in c.members.iter().chain(implicit.iter()) {
         enc_propkey(w, &m.key);
         w.u8(match m.kind {
             MemberKind::Constructor => 0,
@@ -1731,12 +1818,25 @@ fn dec_class(r: &mut Reader) -> R<Class> {
             decorators: dec_exprs(r)?,
         });
     }
+    let decorators = dec_exprs(r)?;
+    let source = dec_opt_source(r)?;
+    if r.native.is_some() {
+        // Install the class's toString source before linking. Cloning an
+        // explicit constructor later would lose the identity of its operands.
+        for member in &mut members {
+            if member.kind == MemberKind::Constructor {
+                if let Some(func) = member.func.as_mut() {
+                    Rc::make_mut(func).source = source.clone();
+                }
+            }
+        }
+    }
     Ok(Class {
         name,
         superclass,
         members,
-        decorators: dec_exprs(r)?,
-        source: dec_opt_source(r)?,
+        decorators,
+        source,
     })
 }
 
@@ -1857,7 +1957,6 @@ mod tests {
         let other = crate::compile_snapshot("function outer() {}").unwrap();
         assert!(super::decode_embedded(other.leak(), index).is_err());
     }
-
 
     #[test]
     fn source_table_stores_one_root_for_nested_functions_and_classes() {

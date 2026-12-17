@@ -961,6 +961,10 @@ impl GcScratch {
 }
 
 pub struct Interp {
+    #[cfg(feature = "embed")]
+    pub(crate) native_properties:
+        crate::fasthash::FastMap<&'static str, Rc<crate::native::properties::Site>>,
+    pub(crate) linked_program: Option<Box<crate::snapshot::aot::LinkedProgram>>,
     pub(crate) global: Gc,
     pub(crate) global_env: Env,
     pub(crate) object_proto: Gc,
@@ -1342,7 +1346,8 @@ pub struct ClassInfo {
 /// initializer functions (each maps the current value to a new one during construction).
 pub struct FieldInit {
     pub key: String,
-    pub init: Option<Expr>,
+    // Keep the compiled initializer at its original address across constructions.
+    pub init: Option<(Rc<Class>, usize)>,
     pub transforms: Vec<Value>,
 }
 
@@ -1643,6 +1648,9 @@ impl Interp {
             module_recs: Default::default(),
             module_loader: None,
             module_ns: Default::default(),
+            #[cfg(feature = "embed")]
+            native_properties: Default::default(),
+            linked_program: None,
             tier: match std::env::var("LUMEN_TIER").as_deref() {
                 Ok("interp") => crate::bytecode::Tier::Interp,
                 Ok("bytecode") => crate::bytecode::Tier::Bytecode,
@@ -7197,6 +7205,14 @@ impl Interp {
         is_construct: bool,
         fn_obj: &Gc,
     ) -> Result<Value, Abrupt> {
+        #[cfg(feature = "embed")]
+        if !is_construct && func.body.native.is_some() && func.is_method {
+            if let Some(result) =
+                crate::native::properties::field_method(self, func, &closure, &this, args)
+            {
+                return Ok(result);
+            }
+        }
         // Eligible synchronous bodies use compiled slots, with a real activation only when
         // capture analysis requires one. Compiler refusals retain the tree-walker fallback.
         // Plain and base-class constructor bodies qualify: run_constructor_on has already
@@ -7228,6 +7244,12 @@ impl Interp {
                 }
             }
             if let Some(Some(chunk)) = func.code2.get().or_else(|| func.code.get()) {
+                #[cfg(lumen_jit)]
+                if self.tier == crate::bytecode::Tier::Jit && !is_construct {
+                    if let Some(value) = chunk.aot_native.as_ref().and_then(|code| code.run(args)) {
+                        return Ok(value);
+                    }
+                }
                 let chunk = chunk.clone();
                 let this_val = self.bind_compiled_this(func, &chunk, this, is_construct);
                 // A construct consumes the pending new.target exactly like the slow path, so a
@@ -7510,22 +7532,10 @@ impl Interp {
             &mut self.tco_ok,
             func.is_strict && !func.is_generator && !func.is_async && !is_construct,
         );
-        // (The bytecode tier intercepted eligible calls at the top of this function; anything
-        // reaching here — construct calls, uncompilable bodies — runs on the tree-walker.)
-        let mut result = Ok(Value::Undefined);
-        for stmt in &func.body {
-            match self.exec_stmt(stmt, &body) {
-                Ok(_) => {}
-                Err(Abrupt::Return(v)) => {
-                    result = Ok(v);
-                    break;
-                }
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
-        }
+        let mut result = match self.execute_body(&func.body, &body) {
+            Err(Abrupt::Return(v)) => Ok(v),
+            other => other,
+        };
         self.tco_ok = saved_tco;
         if has_using {
             let frame = self.using_stack.pop().unwrap_or_default();
@@ -7613,17 +7623,8 @@ impl Interp {
             if has_using {
                 i.using_stack.push(Vec::new());
             }
-            let mut result: Result<Value, Abrupt> = Ok(Value::Undefined);
-            for stmt in &func.body {
-                i.tco_ok = false;
-                match i.exec_stmt(stmt, &scope) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
-            }
+            i.tco_ok = false;
+            let mut result = i.execute_body(&func.body, &scope);
             if has_using {
                 let frame = i.using_stack.pop().unwrap_or_default();
                 result = i.dispose_frame(frame, result);
@@ -7749,17 +7750,8 @@ impl Interp {
             if has_using {
                 i.using_stack.push(Vec::new());
             }
-            let mut result: Result<Value, Abrupt> = Ok(Value::Undefined);
-            for stmt in &func.body {
-                i.tco_ok = false;
-                match i.exec_stmt(stmt, &scope) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                }
-            }
+            i.tco_ok = false;
+            let mut result = i.execute_body(&func.body, &scope);
             if has_using {
                 let frame = i.using_stack.pop().unwrap_or_default();
                 result = i.dispose_frame(frame, result);
@@ -8356,7 +8348,29 @@ impl Interp {
         Ok(())
     }
 
+    pub(crate) fn execute_body(
+        &mut self,
+        body: &crate::ast::FunctionBody,
+        env: &Env,
+    ) -> Result<Value, Abrupt> {
+        if let Some(code) = body.native {
+            return code(self, env, body);
+        }
+        for stmt in body {
+            self.exec_stmt(stmt, env)?;
+        }
+        Ok(Value::Undefined)
+    }
+
     pub(crate) fn run_program(&mut self, body: &[Stmt]) -> Result<Value, Value> {
+        self.run_program_with_entry(body, None)
+    }
+
+    pub(crate) fn run_program_with_entry(
+        &mut self,
+        body: &[Stmt],
+        entry: Option<crate::snapshot::aot::Body>,
+    ) -> Result<Value, Value> {
         // GlobalDeclarationInstantiation early checks, before any binding is created. A probe
         // hoist into a throwaway scope yields this script's VarDeclaredNames.
         let probe = new_scope(None);
@@ -8479,6 +8493,9 @@ impl Interp {
         // Top-level `let`/`const` are pre-declared in their temporal dead zone.
         self.declare_block_lexicals(body, &self.global_env.clone(), false);
         let env = self.global_env.clone();
+        if let Some(code) = entry {
+            return code(self, &env, body).map_err(abrupt_value);
+        }
         let mut last = Value::Undefined;
         for stmt in body {
             match self.exec_stmt(stmt, &env) {

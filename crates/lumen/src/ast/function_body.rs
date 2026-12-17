@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 
 #[derive(Clone, Default)]
 pub struct FunctionBody {
+    pub(crate) native: Option<crate::snapshot::aot::Body>,
     parsed: OnceCell<Vec<Stmt>>,
     // Keep the ordinary parsed-body representation small; only cached bodies need this metadata.
     deferred: Option<Box<crate::snapshot::DeferredBody>>,
@@ -13,6 +14,7 @@ pub struct FunctionBody {
 impl FunctionBody {
     pub(crate) fn deferred(body: crate::snapshot::DeferredBody) -> Self {
         Self {
+            native: None,
             parsed: OnceCell::new(),
             deferred: Some(Box::new(body)),
         }
@@ -35,6 +37,7 @@ impl FunctionBody {
 impl From<Vec<Stmt>> for FunctionBody {
     fn from(body: Vec<Stmt>) -> Self {
         Self {
+            native: None,
             parsed: OnceCell::from(body),
             deferred: None,
         }
@@ -56,6 +59,7 @@ impl Deref for FunctionBody {
 
 impl DerefMut for FunctionBody {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.native = None;
         self.materialize();
         self.parsed.get_mut().expect("body materialized")
     }
