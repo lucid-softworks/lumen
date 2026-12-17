@@ -83,6 +83,29 @@ pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
     Some(outputs)
 }
 
+/// Collect an intrinsic values iterator to exhaustion. GetMethod already
+/// ran and may have changed the array or the iterator prototype. Check
+/// both now, without reading @@iterator again. No IteratorClose is needed
+/// because dense_range only accepts own data properties and consumes all
+/// of them before the caller starts coercing values.
+pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<Vec<Value>> {
+    let array = input.as_obj()?;
+    if !Rc::ptr_eq(method.as_obj()?, original_values(i)?)
+        || i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
+        || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+    {
+        return None;
+    }
+    let len = array_length(array)?;
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    if len > crate::interpreter::MAX_ARRAY_OP_LEN
+        || !identity(plain_lookup(proto, "next")??, original_next(i)?)
+    {
+        return None;
+    }
+    array.borrow().props.dense_range(0, len)
+}
+
 fn literal_iterator(i: &Interp) -> Option<String> {
     let key = Interp::sym_key(i.iterator_sym.as_ref()?);
     let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;

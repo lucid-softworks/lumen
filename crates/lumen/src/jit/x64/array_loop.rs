@@ -17,6 +17,8 @@ mod jam;
 mod memo;
 #[path = "../kernels/arrays/nested.rs"]
 pub(super) mod nested;
+#[path = "array_loop/rect.rs"]
+mod rect;
 pub(super) use crate::jit::kernels::pair;
 
 use super::{Asm, Op, Source, UpdKind};
@@ -35,6 +37,7 @@ pub(in crate::jit) enum Guards {
     Affine(Affine),
     Indexed(indexed::Data),
     Jam(jam::Nest),
+    Rect(rect::Rect),
     Nested(nested::Plan),
     Dense(dense::Plan),
     Fill(fill::Fill),
@@ -202,6 +205,9 @@ pub(super) fn emit(
         || layout.entry_accessor != layout.entry_value + 8
     {
         return false;
+    }
+    if rect::emit(a, source, pcs, head, jump, pins) {
+        return true;
     }
     if let Some(nest) = jam::Nest::plan(source, head, jump) {
         nest.emit(a, layout, pcs[head], pins);

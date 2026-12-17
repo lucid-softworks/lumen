@@ -479,7 +479,11 @@ unsafe extern "sysv64" fn prepare(
         Guards::Affine(g) => g,
         Guards::Indexed(data) => return data.prepare(ctx, views).unwrap_or(0),
         Guards::Jam(data) => return data.prepare(ctx, views).unwrap_or(0),
-        Guards::Nested(_) | Guards::Fill(_) | Guards::Dense(_) | Guards::Pair(_) => return 0,
+        Guards::Nested(_)
+        | Guards::Fill(_)
+        | Guards::Dense(_)
+        | Guards::Pair(_)
+        | Guards::Rect(_) => return 0,
     };
     prepare_affine(ctx, g, views)
 }

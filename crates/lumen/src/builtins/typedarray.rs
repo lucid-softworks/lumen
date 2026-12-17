@@ -795,6 +795,69 @@ fn rel_index(n: f64, len: usize) -> usize {
     }
 }
 
+/// A synchronous arrow with two plain parameters and a single addition
+/// cannot observe the index, receiver or intermediate accumulator.
+fn byte_sum(i: &Interp, info: &TaInfo, len: usize, args: &[Value]) -> Option<Value> {
+    use crate::ast::{Expr, Pattern, Stmt};
+    if len == 0
+        || !matches!(info.kind, TaKind::U8 | TaKind::U8Clamped)
+        || i.shared_buffers.contains_key(&info.buffer)
+        || i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
+        || i.multi_realm()
+    {
+        return None;
+    }
+    let initial = match args.get(1) {
+        None => 0.0,
+        Some(Value::Num(n)) if n.fract() == 0.0 => *n,
+        _ => return None,
+    };
+    // Only combine terms while *every* intermediate sum is exact.
+    let bound = (1u64 << 53).checked_sub((len as u64).checked_mul(255)?)?;
+    if initial.abs() > bound as f64 {
+        return None;
+    }
+    let obj = args.first()?.as_obj()?.try_borrow().ok()?;
+    let Callable::User(user) = &obj.call else {
+        return None;
+    };
+    let f = &user.func;
+    let [a, b] = f.params.as_slice() else {
+        return None;
+    };
+    if !f.is_arrow
+        || f.is_async
+        || f.is_generator
+        || a.rest
+        || b.rest
+        || a.default.is_some()
+        || b.default.is_some()
+    {
+        return None;
+    }
+    let (Pattern::Ident(a), Pattern::Ident(b)) = (&a.pattern, &b.pattern) else {
+        return None;
+    };
+    let [Stmt::Return(Some(Expr::Binary { op, left, right }))] = f.body.as_slice() else {
+        return None;
+    };
+    if **op != "+"
+        || a == b
+        || !matches!((&**left,&**right),
+        (Expr::Ident(l),Expr::Ident(r)) if l.as_str()==a && r.as_str()==b)
+    {
+        return None;
+    }
+    let bytes = i
+        .array_buffers
+        .get(&info.buffer)?
+        .get(info.offset..)?
+        .get(..len)?;
+    Some(Value::Num(
+        initial + bytes.iter().map(|&v| u64::from(v)).sum::<u64>() as f64,
+    ))
+}
+
 /// TypedArray-specific implementations of the iteration/search/mutation prototype methods. Returns
 /// `None` for methods handled by the generic Array delegation. `len` semantics: captured once here,
 /// so out-of-bounds element reads (after a detach/shrink during a callback) surface as `undefined`.
@@ -943,6 +1006,9 @@ fn ta_native(
         })()),
         "reduce" | "reduceRight" => Some((|| {
             require_cb(i)?;
+            if let Some(sum) = byte_sum(i, &info, len, args) {
+                return Ok(sum);
+            }
             let right = method == "reduceRight";
             let order: Vec<usize> = if right {
                 (0..len).rev().collect()
@@ -1566,6 +1632,7 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     };
     let backing = if private {
         // Do not register unpinned bytes across a throwing prototype read.
+        i.track_private_view(p);
         i.array_buffers.insert(buf_ptr, vec![0u8; len * es]);
         Backing::Private(buffer)
     } else {

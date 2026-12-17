@@ -14,55 +14,99 @@ pub(crate) enum Backing {
 /// A view's metadata and buffer owner move and die together. Keeping
 /// them in one allocation also makes subclass migration a single move.
 #[derive(Default)]
-pub(crate) struct Views(FastMap<usize, (crate::value::TaInfo, Backing)>);
+pub(crate) struct Views {
+    entries: FastMap<usize, (crate::value::TaInfo, Backing)>,
+    recent_private: Option<usize>,
+}
 
 impl Views {
     pub(crate) fn get(&self, key: &usize) -> Option<&crate::value::TaInfo> {
-        self.0.get(key).map(|v| &v.0)
+        self.entries.get(key).map(|v| &v.0)
     }
 
     pub(crate) fn get_mut(&mut self, key: &usize) -> Option<&mut crate::value::TaInfo> {
-        self.0.get_mut(key).map(|v| &mut v.0)
+        self.entries.get_mut(key).map(|v| &mut v.0)
     }
 
     pub(crate) fn backing(&self, key: &usize) -> Option<&Backing> {
-        self.0.get(key).map(|v| &v.1)
+        self.entries.get(key).map(|v| &v.1)
     }
 
     pub(crate) fn publish(&mut self, key: usize, owner: crate::value::Gc) {
-        self.0.get_mut(&key).unwrap().1 = Backing::Published(owner);
+        self.entries.get_mut(&key).unwrap().1 = Backing::Published(owner);
     }
 
     pub(crate) fn contains_key(&self, key: &usize) -> bool {
-        self.0.contains_key(key)
+        self.entries.contains_key(key)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&usize, &crate::value::TaInfo)> {
-        self.0.iter().map(|(k, v)| (k, &v.0))
+        self.entries.iter().map(|(k, v)| (k, &v.0))
     }
 
     pub(crate) fn insert(&mut self, key: usize, view: (crate::value::TaInfo, Backing)) {
-        self.0.insert(key, view);
+        self.entries.insert(key, view);
     }
 
     pub(crate) fn remove(&mut self, key: &usize) -> Option<(crate::value::TaInfo, Backing)> {
-        self.0.remove(key)
+        if self.recent_private == Some(*key) {
+            self.recent_private = None;
+        }
+        self.entries.remove(key)
+    }
+}
+
+impl super::Interp {
+    /// Check just the last length-constructed view. When its GC pin is the
+    /// sole owner, a temporary can die here instead of growing three tables
+    /// until the next cycle collection. Published buffers, subclass moves
+    /// and any retained references stay on the normal collection path.
+    pub(crate) fn track_private_view(&mut self, key: usize) {
+        use std::rc::Rc;
+        let Some(old) = self.typed_arrays.recent_private.replace(key) else {
+            return;
+        };
+        let Some(pin) = self.gc_pins.get(&old) else {
+            return;
+        };
+        if Rc::strong_count(pin) != 1 || Rc::weak_count(pin) != 0 {
+            return;
+        }
+        let Some(Backing::Private(buffer)) = self.typed_arrays.backing(&old) else {
+            return;
+        };
+        // No other view can alias a private backing. Evict cached pointers
+        // before either allocation can be reused, leaving other views hot.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(views) = self.array_buffers.views.as_mut() {
+            let start = view_index(old);
+            for view in &mut views[start..start + 2] {
+                if view.receiver == old {
+                    *view = View::default();
+                }
+            }
+        }
+        self.array_buffers
+            .storage
+            .remove(&(Rc::as_ptr(buffer) as usize));
+        self.typed_arrays.remove(&old);
+        self.gc_pins.remove(&old);
     }
 }
 
 impl std::ops::Index<&usize> for Views {
     type Output = crate::value::TaInfo;
     fn index(&self, key: &usize) -> &Self::Output {
-        &self.0[key].0
+        &self.entries[key].0
     }
 }
 
@@ -158,8 +202,8 @@ pub(crate) struct View {
 
 #[cfg(target_arch = "x86_64")]
 impl super::Interp {
-    // GC pins keep the receiver identity unique until sweep. The two places
-    // removing a typed array (sweep and subclass slot migration) flush views.
+    // Sweep and subclass migration flush all views. Early private-view
+    // eviction clears this receiver's cache entries before unpinning it.
     pub(super) fn cache_view(&mut self, receiver: usize, info: &crate::value::TaInfo) {
         use crate::value::TaKind;
         if !matches!(self.tier, crate::bytecode::Tier::Jit) {
@@ -307,10 +351,12 @@ fn private_and_exposed_buffers_have_independent_lifetimes() {
         r#"
         var held = new Uint16Array(4);
         held[0] = 427;
-        for (var i = 0; i < 300; i++) new Float32Array(i);
+        for (var i = 0; i < 300; i++) void new Float32Array(i);
         'ok'
     "#,
     );
+    // Only the retained view and the last temporary need pins.
+    assert!(engine.interp.array_buffers.len() <= initial + 2);
     engine.interp.gc_collect();
     assert_eq!(engine.interp.array_buffers.len(), initial + 1);
     eval(
