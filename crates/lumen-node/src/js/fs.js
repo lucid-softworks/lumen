@@ -53,6 +53,7 @@ const encOf = (options) => (typeof options === "string" ? options : options && o
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
 function toPath(p) {
+  if (typeof p === "string" && !p.startsWith("file://")) return p;
   if (p instanceof URL) return __builtins.get("url").fileURLToPath(p);
   const s = p instanceof Uint8Array ? Buffer.from(p).toString("utf8") : String(p);
   return s.startsWith("file://") ? __builtins.get("url").fileURLToPath(s) : s;
@@ -159,11 +160,13 @@ const nodeFs = {
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
   },
-  statSync(path) {
-    return makeStats(__node.stat(toPath(path)));
+  statSync(path, options = undefined) {
+    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false);
+    return raw === undefined ? undefined : makeStats(raw);
   },
-  lstatSync(path) {
-    return makeStats(__node.lstat(toPath(path)));
+  lstatSync(path, options = undefined) {
+    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false);
+    return raw === undefined ? undefined : makeStats(raw);
   },
   readlinkSync(path) {
     return __node.readlink(toPath(path));
@@ -341,7 +344,9 @@ nodeFs.rename = callbackify(nodeFs.renameSync);
 nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
-nodeFs.lstat = callbackify(nodeFs.lstatSync);
+// Only synchronous lstat supports throwIfNoEntry.
+const lstatRequired = (path) => makeStats(__node.lstat(toPath(path)));
+nodeFs.lstat = callbackify(lstatRequired);
 nodeFs.fstat = callbackify(nodeFs.fstatSync);
 nodeFs.statfs = callbackify(nodeFs.statfsSync);
 nodeFs.readlink = callbackify(nodeFs.readlinkSync);
@@ -975,7 +980,7 @@ const fsPromises = {
   link: promised(nodeFs.linkSync),
   cp: promised(nodeFs.cpSync),
   stat: promised(nodeFs.statSync),
-  lstat: promised(nodeFs.lstatSync),
+  lstat: promised(lstatRequired),
   statfs: promised(nodeFs.statfsSync),
   readlink: promised(nodeFs.readlinkSync),
   symlink: promised(nodeFs.symlinkSync),

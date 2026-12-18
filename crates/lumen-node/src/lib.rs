@@ -399,6 +399,14 @@ fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     let p = arg_path(ctx, args)?;
     match std::fs::metadata(&p) {
         Ok(m) => Ok(stat_object(ctx, &m)),
+        // A failed optional lookup should not allocate an Error and capture a stack.
+        Err(e)
+            if matches!(args.get(1), Some(Value::Bool(true)))
+                && (e.kind() == std::io::ErrorKind::NotFound
+                    || (cfg!(unix) && e.raw_os_error() == Some(20))) =>
+        {
+            Ok(Value::Undefined)
+        }
         Err(e) => Err(fs_error(ctx, "stat", &p, &e)),
     }
 }
@@ -408,6 +416,12 @@ fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     let p = arg_path(ctx, args)?;
     match std::fs::symlink_metadata(&p) {
         Ok(m) => Ok(stat_object(ctx, &m)),
+        Err(e)
+            if matches!(args.get(1), Some(Value::Bool(true)))
+                && e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(Value::Undefined)
+        }
         Err(e) => Err(fs_error(ctx, "lstat", &p, &e)),
     }
 }

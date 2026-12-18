@@ -1984,6 +1984,34 @@ fn node_run_main_dirname_and_module() {
 }
 
 #[test]
+fn optional_stat_observes_creation_and_removal() {
+    let dir = TempDir::new("optional-stat");
+    let path = dir.path("entry");
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+            const f = require("node:fs"), path = {path:?};
+            const optional = {{ throwIfNoEntry: false }};
+            for (const lookup of [f.statSync, f.lstatSync]) {{
+                console.log(lookup(path, optional) === undefined);
+                try {{ lookup(path); }} catch (e) {{ console.log(e.code); }}
+                f.writeFileSync(path, "file");
+                console.log(lookup(path, optional).isFile());
+                f.unlinkSync(path);
+                console.log(lookup(path, optional) === undefined);
+            }}
+            "#,
+        ),
+    );
+    assert_eq!(
+        out.lines(),
+        ["true", "ENOENT", "true", "true", "true", "ENOENT", "true", "true"]
+    );
+}
+
+#[test]
 fn node_fs_module_over_global_fs() {
     use std::fs;
     let dir = TempDir::new("nodefs");
