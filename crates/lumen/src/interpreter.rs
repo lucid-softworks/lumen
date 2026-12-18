@@ -1820,16 +1820,12 @@ impl Interp {
         let mut out = String::new();
         for frame in self.reflected_frames().iter().rev() {
             let callee = frame.callee();
-            let name = {
-                let b = callee.borrow();
-                match b.props.get("name").map(|p| p.value()) {
-                    Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
-                    _ => None,
-                }
-            }
-            .unwrap_or_else(|| "<anonymous>".to_string());
             out.push_str("\n    at ");
-            out.push_str(&name);
+            let b = callee.borrow();
+            match b.props.get("name").map(|p| p.value()) {
+                Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
+                _ => out.push_str("<anonymous>"),
+            }
         }
         Rc::from(out.as_str())
     }
@@ -2344,10 +2340,8 @@ impl Interp {
                 "length",
                 Property::data(Value::Num(len as f64), false, false, true),
             );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
+            b.props
+                .insert("name", Property::data(Value::str(name), false, false, true));
         }
         obj
     }
@@ -2361,10 +2355,8 @@ impl Interp {
                 "length",
                 Property::data(Value::Num(len as f64), false, false, true),
             );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
+            b.props
+                .insert("name", Property::data(Value::str(name), false, false, true));
         }
         obj
     }
@@ -7418,7 +7410,7 @@ impl Interp {
             // would only shadow an (equally unread) outer one.
             if scan & crate::ast::SCAN_NEW_TARGET != 0 {
                 scope.borrow_mut().vars.insert(
-                    "%newtarget%".to_string(),
+                    "%newtarget%",
                     Binding {
                         value: self.new_target.clone(),
                         mutable: false,
@@ -7454,7 +7446,7 @@ impl Interp {
                     }
                 };
                 scope.borrow_mut().vars.insert(
-                    "this".to_string(),
+                    "this",
                     Binding {
                         value: this_val,
                         mutable: false,
@@ -7475,7 +7467,7 @@ impl Interp {
                         Value::Obj(ao.clone());
                 }
                 scope.borrow_mut().vars.insert(
-                    "arguments".to_string(),
+                    "arguments",
                     Binding {
                         value: Value::Obj(ao),
                         mutable: true,
@@ -7495,7 +7487,7 @@ impl Interp {
             // eval in a nested arrow, which resolves this marker lexically long after the call.
             if func.is_method || self.class_info.contains_key(&(Rc::as_ptr(fn_obj) as usize)) {
                 scope.borrow_mut().vars.insert(
-                    "%superpropok%".to_string(),
+                    "%superpropok%",
                     Binding::data(Value::Bool(true), false, true),
                 );
             }
