@@ -11193,6 +11193,42 @@ fn object_assign_semantics() {
 }
 
 #[test]
+fn descriptors_observe_mutation_and_inherited_fields_in_order() {
+    assert_eq!(
+        run(r#"
+        const proto = { value: 1, writable: true };
+        const desc = { get enumerable() { proto.value = 2; return true; } };
+        Object.setPrototypeOf(desc, proto);
+        const out = Object.defineProperty({}, "x", desc);
+        const log = [];
+        const observed = new Proxy({value: 3}, {
+            has(t,k) { log.push("?" + k); return k in t },
+            get(t,k) { log.push(k); return t[k] }
+        });
+        Object.defineProperty(out, "y", observed);
+        [out.x, out.y, Object.keys(out), ...log].join()
+    "#),
+        "2,3,x,?enumerable,?configurable,?value,value,?writable,?get,?set"
+    );
+}
+
+#[test]
+fn spread_copies_plain_data_without_sharing_writes() {
+    assert_eq!(
+        run(r#"
+        const src = {first: 1, second: 2, third: 3};
+        const a = {...src};
+        const b = {...src, first: 4};
+        a.second = 8;
+        delete src.third;
+        const c = {...src, ...{second: 9}};
+        [Object.keys(a), a.second, b.first, b.second, b.third, c.second, src.second].join()
+    "#),
+        "first,second,third,8,4,2,3,9,2"
+    );
+}
+
+#[test]
 fn object_descriptors_coercion() {
     // getOwnPropertyDescriptors / getOwnPropertySymbols coerce primitives via ToObject.
     assert_eq!(run("Object.getOwnPropertyDescriptors('ab')[0].value"), "a");

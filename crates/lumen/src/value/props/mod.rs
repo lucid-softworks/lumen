@@ -165,6 +165,29 @@ impl Props {
         }
     }
 
+    /// A fresh spread target can share the source shape when every key is
+    /// an ordinary enumerable string and there are no observable reads.
+    pub(crate) fn spread_into_empty(&self, target: &mut Props) -> bool {
+        if !target.entries.is_empty()
+            || target.proto_flag.get()
+            || target.elems.0.is_some()
+            || self.elems.0.is_some()
+            || self.entries.iter().any(|(key, prop)| {
+                prop.accessor()
+                    || !prop.enumerable()
+                    || !prop.configurable()
+                    || !prop.writable()
+                    || crate::interpreter::Interp::is_private_key(key)
+                    || crate::interpreter::Interp::is_sym_key(key)
+                    || crate::value::canonical_index(key).is_some()
+            })
+        {
+            return false;
+        }
+        *target = self.instantiate_plain(self.entries.iter().map(|(_, p)| p.value()));
+        true
+    }
+
     /// Instantiate a compiler-proved plain-data object template with its final values.
     ///
     /// Cloning the whole template would clone every placeholder [`crate::value::PackedValue`] and then drop it

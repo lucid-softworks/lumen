@@ -4377,33 +4377,23 @@ fn build_partial(i: &mut Interp, desc: &Value) -> Result<PartialDesc, Abrupt> {
     // ToPropertyDescriptor reads each field with HasProperty/Get (both trap-aware — the
     // descriptor may itself be a proxy), in the spec's field order: enumerable, configurable,
     // value, writable, get, set.
-    let base = Value::Obj(o.clone());
-    let bool_field = |i: &mut Interp, k: &str| -> Result<Option<bool>, Abrupt> {
-        if i.js_has_property(&base, k)? {
-            let v = i.get_member(&base, k)?;
-            Ok(Some(i.to_boolean(&v)))
-        } else {
-            Ok(None)
+    // A plain data lookup proves both presence and value. Check each field only
+    // when its turn arrives, since a preceding getter can change the prototype.
+    let field = |i: &mut Interp, key: &str| -> Result<Option<Value>, Abrupt> {
+        if let Some(result) = crate::bytecode::array_destructure::plain_lookup(&o, key) {
+            return Ok(result);
         }
+        if i.js_has_property(desc, key)? {
+            return i.get_member(desc, key).map(Some);
+        }
+        Ok(None)
     };
-    let enumerable = bool_field(i, "enumerable")?;
-    let configurable = bool_field(i, "configurable")?;
-    let value = if i.js_has_property(&base, "value")? {
-        Some(i.get_member(&base, "value")?)
-    } else {
-        None
-    };
-    let writable = bool_field(i, "writable")?;
-    let get = if i.js_has_property(&base, "get")? {
-        Some(i.get_member(&base, "get")?)
-    } else {
-        None
-    };
-    let set = if i.js_has_property(&base, "set")? {
-        Some(i.get_member(&base, "set")?)
-    } else {
-        None
-    };
+    let enumerable = field(i, "enumerable")?.map(|v| i.to_boolean(&v));
+    let configurable = field(i, "configurable")?.map(|v| i.to_boolean(&v));
+    let value = field(i, "value")?;
+    let writable = field(i, "writable")?.map(|v| i.to_boolean(&v));
+    let get = field(i, "get")?;
+    let set = field(i, "set")?;
     if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
         return Err(i.throw(
             "TypeError",

@@ -4994,6 +4994,15 @@ impl Interp {
         }
         match value {
             Value::Obj(src) => {
+                if excluded.is_empty() && !Rc::ptr_eq(src, rest) {
+                    let source = src.borrow();
+                    if source.ic_plain.get()
+                        && matches!(source.exotic, Exotic::None)
+                        && source.props.spread_into_empty(&mut rest.borrow_mut().props)
+                    {
+                        return Ok(());
+                    }
+                }
                 let keys = src.borrow().props.ordered_keys();
                 for k in keys {
                     if is_excluded(&k) {
