@@ -337,7 +337,9 @@ pub struct Binding {
     /// `false` while a `let`/`const` is in its temporal dead zone.
     pub initialized: bool,
     /// A live module import: reads/writes redirect to `(exporter scope, local name)`.
-    pub import_ref: Option<(Env, String)>,
+    /// Keep this uncommon payload out of every local slot. The box owns
+    /// exactly one environment edge per binding for the cycle collector.
+    pub import_ref: Option<Box<(Env, Rc<str>)>>,
     /// `true` for a `var`/function binding created by a sloppy `eval` (CreateMutableBinding with
     /// `deletable` set): `delete <name>` may remove it, unlike ordinary declarations.
     pub deletable: bool,
@@ -4794,7 +4796,7 @@ impl Interp {
                     let ob = o.borrow();
                     ob.gc_internal.set(ob.gc_internal.get() + 1);
                 }
-                if let Some((ie, _)) = &bind.import_ref {
+                if let Some((ie, _)) = bind.import_ref.as_deref() {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(ie) as usize)) {
                         s_internal[k] += 1;
                     }
@@ -4943,7 +4945,7 @@ impl Interp {
                         stack.push(o.clone());
                     }
                 }
-                if let Some((ie, _)) = &bind.import_ref {
+                if let Some((ie, _)) = bind.import_ref.as_deref() {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(ie) as usize)) {
                         if !s_mark[k] {
                             s_mark[k] = true;

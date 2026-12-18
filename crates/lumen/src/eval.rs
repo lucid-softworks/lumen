@@ -2166,7 +2166,11 @@ impl Interp {
             let (import_ref, uninit, found) = {
                 let b = s.borrow();
                 match b.vars.get(name) {
-                    Some(binding) => (binding.import_ref.clone(), !binding.initialized, true),
+                    Some(binding) => (
+                        binding.import_ref.as_deref().cloned(),
+                        !binding.initialized,
+                        true,
+                    ),
                     None => (None, false, false),
                 }
             };
@@ -2237,7 +2241,7 @@ impl Interp {
                     ));
                 }
                 // A live module import reads through to the exporter's binding.
-                if let Some((src_env, local)) = &binding.import_ref {
+                if let Some((src_env, local)) = binding.import_ref.as_deref() {
                     let (src_env, local) = (src_env.clone(), local.clone());
                     drop(b);
                     return Ok((self.get_var(&local, &src_env)?, None));
@@ -7806,7 +7810,11 @@ impl Interp {
                     let (initialized, value, import) = {
                         let b = s.borrow();
                         match b.vars.get(name.as_str()) {
-                            Some(bd) => (bd.initialized, bd.value.clone(), bd.import_ref.clone()),
+                            Some(bd) => (
+                                bd.initialized,
+                                bd.value.clone(),
+                                bd.import_ref.as_deref().cloned(),
+                            ),
                             None => return self.get_var(name, s),
                         }
                     };

@@ -77,7 +77,7 @@ impl Scope {
 
     pub fn import(&self, local: &str, other: &Self, name: &str) {
         let mut binding = Binding::data(Value::Undefined, false, true);
-        binding.import_ref = Some((other.0.clone(), name.to_owned()));
+        binding.import_ref = Some(Box::new((other.0.clone(), name.into())));
         self.0.borrow_mut().vars.insert(local.to_owned(), binding);
     }
 
