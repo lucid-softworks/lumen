@@ -117,6 +117,24 @@ impl Interp {
             .map(String::as_str)
     }
 
+    /// Compile a CommonJS wrapper with a lexical import referrer. Nested functions
+    /// can outlive module evaluation, so a process-wide base path is insufficient.
+    #[cfg(feature = "embed")]
+    pub fn compile_commonjs(&mut self, filename: &str, source: &str) -> Result<Value, Value> {
+        let wrapper = format!(
+            "function anonymous(exports,require,module,__filename,__dirname\n) {{\n{source}\n}}"
+        );
+        let program = self
+            .parse_cached(&wrapper, false)
+            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        let Some(Stmt::FuncDecl(function)) = program.into_iter().next() else {
+            return Err(self.make_error("SyntaxError", "Invalid CommonJS wrapper"));
+        };
+        let env = new_scope(Some(self.global_env.clone()));
+        crate::eval::bind(&env, "%importmeta%", self.build_import_meta(filename));
+        Ok(self.make_function(function, env))
+    }
+
     /// Evaluate a synchronous module graph without driving the event loop.
     #[cfg(feature = "embed")]
     pub fn require_module(&mut self, key: &str, src: String) -> Result<Value, Value> {

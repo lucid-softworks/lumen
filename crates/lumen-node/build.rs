@@ -166,6 +166,10 @@ const JS_FILES: &[GlueFile] = &[
         wrap: true,
     },
     GlueFile {
+        name: "sqlite.js",
+        wrap: true,
+    },
+    GlueFile {
         name: "bun_postgres.js",
         wrap: true,
     },

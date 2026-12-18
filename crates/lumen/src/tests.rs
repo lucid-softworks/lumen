@@ -18802,3 +18802,30 @@ fn direct_await_single_job_stepping() {
     }
     assert!(!e.run_one_job());
 }
+
+#[test]
+fn super_calls_in_arrows_capture_the_method_receiver() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(1);
+        let result = engine
+            .eval(
+                r#"
+            class Parent { receiver() { return this; } }
+            class Child extends Parent {
+                read() { return () => super.receiver(); }
+            }
+            for (let i = 0; i < 32; ++i) {
+                const child = new Child();
+                const read = child.read();
+                if (read() !== child) throw "lost receiver";
+            }
+            "ok"
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "ok"));
+    }
+}

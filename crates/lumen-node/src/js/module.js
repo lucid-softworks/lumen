@@ -3,8 +3,7 @@
 // Resolution follows Node's algorithm (the practical core of it): core modules, then
 // relative/absolute via LOAD_AS_FILE + LOAD_AS_DIRECTORY, then the node_modules walk.
 // package.json "main" and a subset of "exports" are honored. The module body runs inside a
-// `new Function(exports, require, module, __filename, __dirname)` wrapper, exactly as Node's
-// does.
+// wrapper with a file-specific lexical referrer for dynamic imports.
 
 const path = __builtins.get("path");
 const CORE = new Set([...__builtins.keys()].filter(__allowsBuiltin));
@@ -21,6 +20,7 @@ function checkedBuiltinName(spec) {
 }
 
 function isCoreSpecifier(spec) {
+  if (spec === "sqlite") return null;
   const bare = checkedBuiltinName(spec);
   return CORE.has(bare) ? bare : null;
 }
@@ -36,19 +36,14 @@ function loadAsFile(p) {
   return null;
 }
 
-// A subset of package.json "exports": string, or the "." entry, resolving the
-// require/node/default conditions. Subpath patterns and deep conditional trees are not handled
-// yet (they fall through to "main").
-function resolveExports(exports) {
-  if (typeof exports === "string") return exports;
-  if (exports && typeof exports === "object") {
-    const dot = "." in exports ? exports["."] : exports;
-    if (typeof dot === "string") return dot;
-    if (dot && typeof dot === "object") {
-      for (const cond of ["require", "node", "default"]) {
-        if (typeof dot[cond] === "string") return dot[cond];
-      }
-    }
+// Resolve nested require conditions before legacy package entry points.
+function resolveExports(target) {
+  if (typeof target === "string") return target;
+  if (!target || typeof target !== "object") return null;
+  for (const key of [".", "require", "node", "default"]) {
+    if (!Object.hasOwn(target, key)) continue;
+    const entry = resolveExports(target[key]);
+    if (entry) return entry;
   }
   return null;
 }
@@ -75,9 +70,24 @@ function loadAsDirectory(dir) {
 
 // LOAD_NODE_MODULES: walk node_modules from `start` up to the filesystem root.
 function loadNodeModules(name, start) {
+  const parts = name.split("/");
+  const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
+  const subpath = "./" + parts.join("/");
   let dir = start;
   while (true) {
     if (path.basename(dir) !== "node_modules") {
+      // A package may ship legacy files at the same path as an exports key.
+      // Prefer its explicit CommonJS target over those files.
+      const root = path.join(dir, "node_modules", pkg);
+      const manifest = path.join(root, "package.json");
+      if (parts.length && __node.isFile(manifest)) {
+        const map = JSON.parse(__node.readText(manifest)).exports;
+        if (map && Object.hasOwn(map, subpath)) {
+          const entry = resolveExports(map[subpath]);
+          if (entry && entry.startsWith("./") && !entry.split("/").includes(".."))
+            return readIfFile(path.join(root, entry));
+        }
+      }
       const candidate = path.join(dir, "node_modules", name);
       const found = loadAsFile(candidate) || loadAsDirectory(candidate);
       if (found) return found;
@@ -209,7 +219,7 @@ function compileCommonJS(module, filename, source) {
   // A leading #! shebang line is stripped, as Node does, before wrapping.
   source = String(source).replace(/^#!.*/, "");
   const require = makeRequire(dirname, module);
-  const compiled = new Function("exports", "require", "module", "__filename", "__dirname", source);
+  const compiled = __compileCommonJS(filename, source);
   compiled.call(module.exports, module.exports, require, module, filename, dirname);
 }
 
@@ -381,10 +391,11 @@ if (__allowsBuiltin("module")) CORE.add("module");
 
 // The frozen list of core module names, mirroring node:module's `builtinModules` (bare names,
 // no "node:" prefix), which now includes "module" itself.
-const builtinModules = Object.freeze([...CORE]);
+const builtinModules = Object.freeze([...CORE].map(name => name === "sqlite" ? "node:sqlite" : name));
 
 // isBuiltin(spec): true when `spec` — with an optional "node:" prefix — names a core module.
 function isBuiltin(spec) {
+  if (spec === "sqlite") return false;
   if (typeof spec !== "string") return false;
   return CORE.has(spec.startsWith("node:") ? spec.slice(5) : spec);
 }

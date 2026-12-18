@@ -26,7 +26,7 @@ const __servers = new Map(); // serverId -> { handler, onError, resolveFinished 
 const __conn = Symbol("lumen.serve.connection");
 
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
-async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort) {
+async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
   if (connId < 0) {
     if (entry) {
@@ -47,6 +47,13 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
     conn = { connId, upgraded: false, remoteAddress: remoteHost };
     request[__conn] = conn;
     const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
+    if (request.headers.has("upgrade")) {
+      info.takeUpgrade = () => {
+        if (conn.upgraded) throw new Error("Connection already upgraded");
+        conn.upgraded = true;
+        return { connId, head };
+      };
+    }
     response = await entry.handler(request, info);
     // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
     // to respond with (the 101 already went out in the upgrade op).

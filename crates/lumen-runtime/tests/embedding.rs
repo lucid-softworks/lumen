@@ -15,7 +15,7 @@ fn selected_modules_and_exports() {
         if (isBuiltin('tls') || builtinModules.includes('tls')) throw Error('listed');
         if (process.getBuiltinModule('node:tls') !== undefined) throw Error('process');
         if (require('node:fs') !== fs.default || require('console') !== console) throw Error('identity');
-        for (const name of ['tls', 'node:tls', 'fs/promises', 'bun:sqlite']) {
+        for (const name of ['tls', 'node:tls', 'fs/promises', 'bun:sqlite', 'node:sqlite']) {
             let denied = false;
             try { require(name); } catch (e) { denied = e.code === 'MODULE_NOT_FOUND'; }
             if (!denied) throw Error(name);
@@ -39,6 +39,7 @@ fn disabled_modules_and_unknown_names() {
     for (i, source) in [
         "import 'fs'",
         "import 'node:fs'",
+        "import 'node:sqlite'",
         "await import('node:path')",
     ]
     .iter()

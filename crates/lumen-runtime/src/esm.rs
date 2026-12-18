@@ -88,7 +88,11 @@ fn resolve(
 ) -> Option<(String, String)> {
     // Builtins: `node:fs` or a bare `fs`/`path`/… name.
     let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
-    if let Some(src) = builtins.0.get(&format!("node:{bare}")) {
+    if let Some(src) = builtins
+        .0
+        .get(&format!("node:{bare}"))
+        .filter(|_| specifier != "sqlite")
+    {
         return Some((format!("node:{bare}"), src.clone()?));
     }
 

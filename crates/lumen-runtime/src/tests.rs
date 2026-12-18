@@ -2662,3 +2662,108 @@ fn node_utf8_stream_flush_rotate_and_end() {
         ["0 0", "drop discard", "héllo! last", "finish", "last line"]
     );
 }
+
+#[test]
+fn commonjs_nested_exports_and_lexical_imports() {
+    use std::fs;
+    let dir = TempDir::new("cjs-exports");
+    let pkg = dir.0.join("node_modules/@test/lib");
+    fs::create_dir_all(pkg.join("dist")).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"type":"module","exports":{".":{"require":{"default":"./dist/main.cjs"}},"./decode":{"require":{"default":"./dist/decoder.cjs"}}}}"#).unwrap();
+    fs::write(pkg.join("decode.js"), "throw Error('wrong entry')").unwrap();
+    fs::write(pkg.join("dist/decoder.cjs"), "module.exports = 40").unwrap();
+    fs::write(pkg.join("dist/value.mjs"), "export default 2").unwrap();
+    fs::write(
+        pkg.join("dist/main.cjs"),
+        "module.exports = async () => { await 0; return (await import('./value.mjs')).default; }",
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    let path = dir.path("entry.cjs");
+    fs::write(
+        &path,
+        r#"require("@test/lib")().then(n => console.log(n + require("@test/lib/decode")));"#,
+    )
+    .unwrap();
+    rt.run_main(&path).unwrap();
+    assert_eq!(out.lines(), ["42"]);
+}
+
+#[test]
+fn node_sqlite_sync_statements() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { DatabaseSync, StatementSync } = require("node:sqlite");
+        if (process.getBuiltinModule("sqlite") !== undefined ||
+            process.getBuiltinModule("node:sqlite").DatabaseSync !== DatabaseSync) throw Error("prefix");
+        const db = new DatabaseSync(":memory:");
+        db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, price INTEGER)");
+        const insert = db.prepare("INSERT INTO items VALUES (?, ?)");
+        for (let i=0; i<16; ++i) insert.run(i, i+1);
+        const query = db.prepare("SELECT price FROM items WHERE id=?");
+        console.log(query instanceof StatementSync, query.get(4).price, query.get(30) === undefined);
+        console.log(Object.getPrototypeOf(query.get(1)) === null, db.prepare("SELECT sum(price) AS total FROM items").get().total);
+        db.close();
+        console.log(db.isOpen, require("module").isBuiltin("sqlite"));
+    "#,
+    );
+    assert_eq!(out.lines(), ["true 5 true", "true 136", "false false"]);
+}
+
+#[test]
+fn concurrent_loopback_fetches_leave_capacity_for_server() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const server = require("http").createServer((req,res) => res.end(req.url.slice(1)));
+        server.listen(0,"127.0.0.1", async () => {
+            try {
+                const url = "http://127.0.0.1:"+server.address().port+"/";
+                const results = await Promise.all(Array.from({length:16},async (_,i) => (await fetch(url+i)).json()));
+                // The non-upgrade ClientRequest path must still use ordinary HTTP.
+                const last = await new Promise((resolve,reject) => {
+                    require("http").get(url+"16", res => {
+                        let body = "";
+                        res.on("data", chunk => { body += chunk.toString(); });
+                        res.on("end", () => resolve(Number(body)));
+                    }).on("error",reject);
+                });
+                console.log(results.reduce((a,b) => a+b,0), last);
+            } finally { server.close(); }
+        });
+    "#,
+    );
+    assert_eq!(out.lines(), ["120 16"]);
+}
+
+#[test]
+fn http_upgrade_transfers_live_sockets() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const http = require("node:http");
+        const server = http.createServer();
+        server.on("upgrade",(req,socket,head)=>{
+            socket.on("data",chunk=>socket.end(chunk));
+            socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n");
+        });
+        server.listen(0,"127.0.0.1",()=>{
+            const req=http.request({host:"127.0.0.1",port:server.address().port,headers:{Connection:"Upgrade", Upgrade:"echo"}});
+            req.on("upgrade",(res,socket,head)=>{
+                socket.on("data",chunk=>{
+                    console.log(res.statusCode,res.headers.upgrade,chunk.toString());
+                    socket.destroy();
+                    server.close();
+                });
+                socket.write("hello");
+            });
+            req.end();
+        });
+    "#,
+    );
+    assert_eq!(out.lines(), ["101 echo hello"]);
+}

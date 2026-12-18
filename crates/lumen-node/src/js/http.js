@@ -8,7 +8,7 @@
 // until end(), then hands one web Response back to Lumen.serve. The client side (http.request/get,
 // + the https twins) is implemented too, buffered over the global fetch() — see the ClientRequest
 // section below. Not supported (throws honestly): keep-alive/socket tuning (http.Agent is a no-op),
-// trailers, Expect: 100-continue, protocol upgrade, raw socket access, incremental streaming.
+// trailers, Expect: 100-continue, HTTPS upgrades, incremental streaming.
 
 const EventEmitter = __builtins.get("events");
 const stream = __builtins.get("stream");
@@ -204,6 +204,21 @@ class Server extends EventEmitter {
       req.rawHeaders.push(k, v);
     }
 
+    if (info.takeUpgrade && this.listenerCount("upgrade") &&
+        /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection || "")) {
+      const { connId, head } = info.takeUpgrade();
+      const raw = new (__builtins.get("net").Socket)();
+      raw._adopt(__net.adoptHttp(connId));
+      req.socket = req.connection = raw;
+      req.complete = true;
+      try {
+        this.emit("upgrade", req, raw, head ? Buffer.from(head) : Buffer.alloc(0));
+      } catch (error) {
+        raw.destroy();
+        throw error;
+      }
+      return;
+    }
     const res = new ServerResponse(req);
 
     // Feed the (already buffered) request body into the Readable, then EOF.
@@ -244,7 +259,7 @@ function createServer(opts, handler) {
 // Outbound client (http.request/get): buffered end-to-end over the global fetch(), mirroring the
 // server side which is buffered too. ClientRequest is a Writable that collects the body until
 // end(), issues one fetch(), and surfaces the reply as an IncomingMessage (Readable). Features
-// fetch cannot express (trailers, Expect: 100-continue, protocol upgrade, raw socket access) throw
+// fetch cannot express (trailers, Expect: 100-continue) throw
 // honestly; http.Agent is accepted as connection-pool metadata but drives no real pool.
 function notSupportedOverFetch(what) {
   throw new Error(`node:http ${what} is not supported in lumen (the client runs over fetch(), which cannot express it)`);
@@ -387,9 +402,77 @@ class ClientRequest extends OutgoingMessage {
   }
   _final(cb) { this._send(); cb(); }
 
+  // fetch consumes the transport. An Upgrade request instead hands the open
+  // socket and any bytes following the 101 headers directly to the caller.
+  _sendUpgrade() {
+    if (this._bodyChunks.length) throw new Error("Upgrade requests with a body are unsupported");
+    if (!HTTP_TOKEN.test(this.method) || /[^\x21-\x7e]/.test(this.path))
+      throw new TypeError("Invalid HTTP request line");
+    if (!this.hasHeader("host")) this.setHeader("Host", this.host + ":" + this.port);
+    let request = this.method + " " + this.path + " HTTP/1.1\r\n";
+    for (const {name, value} of this._headers.values()) {
+      for (const v of Array.isArray(value) ? value : [value]) {
+        const text = String(v);
+        validateHeaderValue(name, text);
+        request += name + ": " + text + "\r\n";
+      }
+    }
+    const socket = this._opts.createConnection
+      ? this._opts.createConnection({ ...this._opts, host: this.host, port: this.port })
+      : __builtins.get("net").connect(this.port, this.host);
+    this.socket = this.connection = this._upgradeSocket = socket;
+    const fail = error => this.destroy(error);
+    const ended = () => fail(new Error("Socket closed before upgrade"));
+    socket.once("error", fail);
+    socket.once("end", ended);
+    let bytes = Buffer.alloc(0);
+    const receive = chunk => {
+      bytes = Buffer.concat([bytes, chunk]);
+      const header = bytes.subarray(0, 16388).toString("latin1");
+      const end = header.indexOf("\r\n\r\n");
+      if (end > 16384 || (end < 0 && bytes.length > 16384))
+        return fail(new Error("HTTP upgrade headers too large"));
+      if (end < 0) return;
+      const lines = header.slice(0, end).split("\r\n");
+      const status = /^HTTP\/1\.[01] (\d{3})\b(.*)$/.exec(lines.shift());
+      if (!status) return fail(new Error("Invalid HTTP response"));
+      const res = new IncomingMessage(socket);
+      res.statusCode = Number(status[1]);
+      res.statusMessage = status[2].trim();
+      for (const line of lines) {
+        const colon = line.indexOf(":");
+        if (colon < 1) return fail(new Error("Invalid HTTP header"));
+        const name = line.slice(0, colon), value = line.slice(colon + 1).trim();
+        res.rawHeaders.push(name, value);
+        res.headers[name.toLowerCase()] = value;
+      }
+      this._clearTimer();
+      socket.removeListener("data", receive);
+      socket.removeListener("end", ended);
+      socket.removeListener("error", fail);
+      this._upgradeSocket = null;
+      const head = bytes.subarray(end + 4);
+      if (res.statusCode === 101) {
+        if (!this.emit("upgrade", res, socket, head)) socket.destroy();
+      } else {
+        socket.on("error", error => res.destroy(error));
+        this.emit("response", res);
+        if (head.length) res.push(head);
+        socket.on("data", chunk => res.push(chunk));
+        socket.on("end", () => res.push(null));
+      }
+    };
+    socket.on("data", receive);
+    socket.once("connect", () => socket.write(request + "\r\n"));
+  }
+
   async _send() {
     if (this.aborted || this.destroyed) return;
     this.headersSent = true;
+    if (this.hasHeader("upgrade") && this.protocol === "http:") {
+      try { this._sendUpgrade(); } catch (error) { this.destroy(error); }
+      return;
+    }
     const url = `${this.protocol}//${this.host}${this.port ? ":" + this.port : ""}${this.path}`;
     const headers = new Headers();
     for (const { name, value } of this._headers.values()) {
@@ -447,6 +530,7 @@ class ClientRequest extends OutgoingMessage {
     this.aborted = true;
     this._clearTimer();
     try { this._controller.abort(); } catch {}
+    if (this._upgradeSocket) this._upgradeSocket.destroy();
     this.socket.destroyed = true;
     this.emit("abort");
     process.nextTick(() => this.destroy());
@@ -454,6 +538,7 @@ class ClientRequest extends OutgoingMessage {
   destroy(err) {
     if (this.destroyed) return this;
     this.destroyed = true;
+    if (this._upgradeSocket) this._upgradeSocket.destroy();
     this._clearTimer();
     try { this._controller.abort(); } catch {}
     this.socket.destroyed = true;

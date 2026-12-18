@@ -1,0 +1,54 @@
+// Synchronous Node API over the same native SQLite handles as bun:sqlite.
+// Keep Node's result shapes and statement lifetime separate from Bun's API.
+const { Database } = __builtins.get("bun:sqlite");
+const token = Symbol("statement");
+function row(value) {
+  return value === null ? undefined : Object.assign(Object.create(null), value);
+}
+
+class StatementSync {
+  #statement;
+  constructor(key, statement) {
+    if (key !== token) throw new TypeError("Illegal constructor");
+    this.#statement = statement;
+  }
+  get sourceSQL() { return this.#statement._sql; }
+  run(...params) { return this.#statement.run(...params); }
+  get(...params) { return row(this.#statement.get(...params)); }
+  all(...params) { return this.#statement.all(...params).map(row); }
+  *iterate(...params) {
+    for (const value of this.#statement.iterate(...params)) yield row(value);
+  }
+  setReadBigInts(enabled) { this.#statement.safeIntegers(enabled); }
+}
+
+class DatabaseSync {
+  #db;
+  #path;
+  #options;
+  constructor(path, options = {}) {
+    if (typeof path !== "string") throw new TypeError("Expected a SQLite path");
+    this.#path = path;
+    this.#options = options;
+    if (options.open !== false) this.open();
+  }
+  get isOpen() { return !!this.#db; }
+  #connection() {
+    if (!this.#db) throw new Error("database is not open");
+    return this.#db;
+  }
+  open() {
+    if (this.#db) throw new Error("database is already open");
+    const opts = this.#options;
+    const db = new Database(this.#path, opts.readOnly ? { readonly: true } : undefined);
+    if (opts.enableForeignKeyConstraints !== false) db.exec("PRAGMA foreign_keys = ON");
+    this.#db = db;
+  }
+  exec(sql) { this.#connection().exec(sql); }
+  prepare(sql) { return new StatementSync(token, this.#connection().prepare(sql)); }
+  close() {
+    this.#connection().close();
+    this.#db = undefined;
+  }
+}
+__builtins.set("sqlite", { DatabaseSync, StatementSync });
