@@ -18,7 +18,7 @@ pub(crate) fn install(i: &mut Interp) {
 
 /// Some is a yielded owned value, including Undefined. None has no visible effects:
 /// execute the original iterator_step. Exhaustion deliberately remains on that path.
-pub(super) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
+pub(crate) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
     let expected = i.extra_protos.get(ENABLED_NEXT)?;
     if !matches!(captured_next, Value::Obj(actual) if Rc::ptr_eq(actual, expected)) {
         return None;
@@ -121,9 +121,7 @@ mod tests {
                 Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
             }
-            let expected = if tier == Tier::Interp
-                || std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_some()
-            {
+            let expected = if std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_some() {
                 0
             } else {
                 hits

@@ -6,7 +6,8 @@ use std::rc::Rc;
 impl Compiler {
     pub(super) fn object_literal(&mut self, props: &[PropDef]) -> CResult {
         if props.iter().any(|prop| {
-            matches!(prop,
+            matches!(prop, PropDef::Spread(_))
+                || matches!(prop,
             PropDef::KeyValue { key: PropKey::Computed(expr), .. }
                 if !matches!(unparen(expr), Expr::Str(_)))
         }) {
@@ -41,6 +42,11 @@ impl Compiler {
     fn dynamic_object_literal(&mut self, props: &[PropDef]) -> CResult {
         self.emit(Op::MakeObject(0, 0, u32::MAX));
         for prop in props {
+            if let PropDef::Spread(source) = prop {
+                self.expr(source)?;
+                self.emit(Op::SpreadLiteral);
+                continue;
+            }
             let PropDef::KeyValue { key, value } = prop else {
                 return Err(Bail);
             };
@@ -105,9 +111,52 @@ mod tests {
     use crate::bytecode::{compile, Op};
 
     #[test]
+    fn spread_literal_preserves_order_symbols_and_abrupt_completion() {
+        let source = r#"
+            function copy(x, y) { return {a: 0, ...x, ...y, b: 4}; }
+            const key = Symbol();
+            let reads = 0;
+            const src = {get a() { reads++; delete this.b; return 2 }, b: 3, [key]: 5};
+            Object.defineProperty(src, "hidden", {value: 9});
+            for (let i = 0; i < 50; ++i) {
+                const out = copy(src, null);
+                if (out.a !== 2 || out.b !== 4 || out[key] !== 5 || "hidden" in out ||
+                    Object.keys(out).join() !== "a,b" || reads !== i + 1) throw "copy";
+            }
+            try {
+                copy({get a(){ throw 42 }}, src);
+                throw "missed";
+            } catch (e) { if (e !== 42 || reads !== 50) throw "order"; }
+            "passed"
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let Stmt::FuncDecl(f) = &stmts[0] else {
+            panic!("function expected")
+        };
+        assert!(compile(f)
+            .expect("spread should compile")
+            .jit_ops()
+            .iter()
+            .any(|op| matches!(op, Op::SpreadLiteral)));
+        for tier in [
+            super::super::Tier::Interp,
+            super::super::Tier::Bytecode,
+            super::super::Tier::Jit,
+        ] {
+            let mut engine = crate::Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(source, false)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(matches!(result, crate::Completion::Value(v) if v == "passed"));
+        }
+    }
+
+    #[test]
     fn unsupported_literals_in_nested_closures_keep_outer_compilation() {
         for literal in [
-            "{...x}",
             "{get value(){return x.value}}",
             "{set value(v){x.value=v}}",
             "{method(){return x.value}}",

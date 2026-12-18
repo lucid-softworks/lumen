@@ -197,6 +197,7 @@ fn effect(op: &Op) -> (u128, u128) {
         | MakeArray(_)
         | MakeObject(..)
         | DefineLiteralData(_)
+        | SpreadLiteral
         | Throw
         | Return
         | ReturnUndef => (0, 0),

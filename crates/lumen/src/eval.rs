@@ -1464,7 +1464,11 @@ impl Interp {
             let mut step_failed = false;
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
-                let v = match me.iterator_step(&iter, &next)? {
+                let step = match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
+                    Some(value) => Some(value),
+                    None => me.iterator_step(&iter, &next)?,
+                };
+                let v = match step {
                     Some(x) => x,
                     None => {
                         exhausted = true;
@@ -4937,7 +4941,7 @@ impl Interp {
         Ok(rest)
     }
 
-    fn copy_data_properties_into(
+    pub(crate) fn copy_data_properties_into(
         &mut self,
         rest: &Gc,
         value: &Value,

@@ -756,6 +756,8 @@ pub enum Op {
     /// Consume a fresh literal object, a pre-coerced key, and a value. Define an own data
     /// property without invoking setters; the flag requests anonymous-function name inference.
     DefineLiteralData(bool),
+    /// Copy enumerable own properties into a fresh literal, leaving it on the stack.
+    SpreadLiteral,
     Throw,
     Return,
     ReturnUndef,
@@ -1825,7 +1827,9 @@ impl CaptureScan {
                 // that work during lowering. Inner functions still need the full capture
                 // walk: the enclosing function can compile while those bodies interpret.
                 if self.fn_depth == 0
-                    && props.iter().any(|p| !matches!(p, PropDef::KeyValue { .. }))
+                    && props
+                        .iter()
+                        .any(|p| !matches!(p, PropDef::KeyValue { .. } | PropDef::Spread(_)))
                 {
                     return None;
                 }
@@ -5660,6 +5664,15 @@ fn run_vm(
                 };
                 stack.push(v);
             }
+            Op::SpreadLiteral => {
+                let source = pop!();
+                let target = pop!();
+                let Value::Obj(ref obj) = target else {
+                    unreachable!()
+                };
+                i.copy_data_properties_into(obj, &source, &[])?;
+                stack.push(target);
+            }
             Op::DefineLiteralData(infer_name) => {
                 let value = pop!();
                 let key = pop!();
@@ -6980,6 +6993,7 @@ impl Chunk {
             Op::ArrayLiteralItems(n) => (*n as usize + 1, 1),
             Op::MakeObject(_, count, _) => (*count as usize, 1),
             Op::DefineLiteralData(_) => (3, 0),
+            Op::SpreadLiteral => (2, 1),
             Op::Throw | Op::Return => (1, 0),
             Op::ReturnUndef => (0, 0),
             Op::Await => (1, 1),
@@ -10115,6 +10129,15 @@ unsafe fn jit_exec_inner(
                 i.make_plain_object_vm(keys, values)
             };
             push!(v);
+        }
+        Op::SpreadLiteral => {
+            let source = pop!();
+            let target = pop!();
+            let Value::Obj(ref obj) = target else {
+                unreachable!()
+            };
+            i.copy_data_properties_into(obj, &source, &[])?;
+            push!(target);
         }
         Op::DefineLiteralData(infer_name) => {
             let value = pop!();
