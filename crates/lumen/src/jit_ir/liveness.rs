@@ -170,6 +170,7 @@ fn effect(op: &Op) -> (u128, u128) {
         | ToStr
         | GetIter
         | DestructureGuard
+        | ObjectRest(_)
         | DestructureArr(_)
         | DeleteProp(..)
         | DeleteElem(_)

@@ -620,6 +620,8 @@ pub enum Op {
     /// stack (peeked, not popped) is null/undefined — GetProp's own nullish error has a
     /// different message, and the check must run before any property read.
     DestructureGuard,
+    /// Copy remaining own enumerable properties after the named bindings.
+    ObjectRest(u16),
     /// Array-destructuring prologue: pops the iterable and walks the iterator protocol for `n`
     /// pattern elements (undefined once exhausted; IteratorClose when the pattern didn't drain
     /// it), pushing the `n` element values (last element on top — the stores emit in reverse,
@@ -804,6 +806,7 @@ pub struct Chunk {
     ops: Vec<Op>,
     consts: Vec<Value>,
     array_templates: Vec<crate::value::Props>,
+    rest_exclusions: Vec<Box<[String]>>,
     string_adds: std::cell::RefCell<Option<Box<[Option<StringAdd>; 4]>>>,
     names: Vec<Rc<str>>,
     n_slots: usize,
@@ -2417,6 +2420,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         ops: c.ops,
         consts: c.consts,
         array_templates: c.array_templates,
+        rest_exclusions: c.rest_exclusions,
         string_adds: Default::default(),
         names: c.names,
         n_slots: c.slot_names.len(),
@@ -2608,6 +2612,7 @@ struct Compiler {
     ops: Vec<Op>,
     consts: Vec<Value>,
     array_templates: Vec<crate::value::Props>,
+    rest_exclusions: Vec<Box<[String]>>,
     names: Vec<Rc<str>>,
     /// Lexical scopes for slot resolution: (name, slot, is_const), innermost last.
     scopes: Vec<Vec<(String, u16, bool)>>,
@@ -2972,9 +2977,6 @@ impl Compiler {
                 Ok(())
             }
             Pattern::Object(o) => {
-                if o.rest.is_some() {
-                    return Err(Bail);
-                }
                 for prop in &o.props {
                     if prop.default.is_some()
                         || !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_))
@@ -2982,6 +2984,9 @@ impl Compiler {
                         return Err(Bail);
                     }
                     self.declare_lexical_pattern(&prop.value, is_const)?;
+                }
+                if let Some(name) = &o.rest {
+                    self.declare_lexical_pattern(&Pattern::Ident(name.clone()), is_const)?;
                 }
                 Ok(())
             }
@@ -3003,7 +3008,7 @@ impl Compiler {
     }
 
     /// Lower a declaration destructuring against the value on the stack (consumed): the
-    /// KeyedBindingInitialization subset with plain (non-computed) keys, no defaults, no rest —
+    /// KeyedBindingInitialization subset with plain (non-computed) keys, no defaults, optional rest —
     /// per property: Dup + GetProp (the oracle's GetV), recursing into nested object patterns.
     /// The nullish guard throws the oracle's exact TypeError before any read.
     fn destructure_store(&mut self, pat: &Pattern, kind: DeclKind) -> CResult {
@@ -3026,10 +3031,8 @@ impl Compiler {
                 Ok(())
             }
             Pattern::Object(o) => {
-                if o.rest.is_some() {
-                    return Err(Bail);
-                }
                 self.emit(Op::DestructureGuard);
+                let mut excluded = Vec::new();
                 for prop in &o.props {
                     if prop.default.is_some() {
                         return Err(Bail);
@@ -3040,12 +3043,22 @@ impl Compiler {
                         _ => return Err(Bail),
                     };
                     let ki = self.name_idx(&key);
+                    if o.rest.is_some() {
+                        excluded.push(key);
+                    }
                     self.emit(Op::Dup);
                     let c = self.new_cache(ki);
                     self.emit(Op::GetProp(ki, c));
                     self.destructure_store(&prop.value, kind)?;
                 }
-                self.emit(Op::Pop);
+                if let Some(name) = &o.rest {
+                    let index = u16::try_from(self.rest_exclusions.len()).map_err(|_| Bail)?;
+                    self.rest_exclusions.push(excluded.into_boxed_slice());
+                    self.emit(Op::ObjectRest(index));
+                    self.destructure_store(&Pattern::Ident(name.clone()), kind)?;
+                } else {
+                    self.emit(Op::Pop);
+                }
                 Ok(())
             }
             Pattern::Array(elems) => {
@@ -5316,6 +5329,12 @@ fn run_vm(
                 let left = pop!();
                 array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
             }
+            Op::ObjectRest(index) => {
+                let source = pop!();
+                let rest =
+                    i.copy_data_properties(&source, &chunk.rest_exclusions[index as usize])?;
+                stack.push(Value::Obj(rest));
+            }
             Op::DestructureArr(n) => {
                 let v = pop!();
                 if let Some(values) = array_destructure::try_dense(i, &v, n) {
@@ -7048,7 +7067,7 @@ impl Chunk {
             Op::SetElem => (3, 1),
             Op::SetElemDrop => (3, 0),
             Op::AppendProp(..) => (3, 0),
-            Op::DestructureGuard => (1, 1),
+            Op::DestructureGuard | Op::ObjectRest(_) => (1, 1),
             Op::DestructureArr(n) => (1, *n as usize),
             Op::AssignPair(..) => (2, 0),
             Op::DeleteProp(..) => (1, 1),
@@ -9785,6 +9804,11 @@ unsafe fn jit_exec_inner(
             let right = pop!();
             let left = pop!();
             array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
+        }
+        Op::ObjectRest(index) => {
+            let source = pop!();
+            let rest = i.copy_data_properties(&source, &chunk.rest_exclusions[index as usize])?;
+            push!(Value::Obj(rest));
         }
         Op::DestructureArr(n) => {
             let v = pop!();
