@@ -150,17 +150,20 @@ unsafe fn value_of(v: napi_value) -> Value {
     }
 }
 
-/// Read a possibly-NUL-terminated (`NAPI_AUTO_LENGTH`) or length-counted UTF-8 C string.
-unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
+/// Read addon memory only during the conversion. No borrowed bytes escape
+/// the callback, including when the result is stored in the handle arena.
+unsafe fn with_bytes<T>(s: *const c_char, len: usize, convert: impl FnOnce(&[u8]) -> T) -> T {
     if s.is_null() {
-        return String::new();
-    }
-    let bytes: &[u8] = if len == NAPI_AUTO_LENGTH {
-        std::ffi::CStr::from_ptr(s).to_bytes()
+        convert(&[])
+    } else if len == NAPI_AUTO_LENGTH {
+        convert(std::ffi::CStr::from_ptr(s).to_bytes())
     } else {
-        std::slice::from_raw_parts(s as *const u8, len)
-    };
-    String::from_utf8_lossy(bytes).into_owned()
+        convert(std::slice::from_raw_parts(s.cast::<u8>(), len))
+    }
+}
+
+unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
+    with_bytes(s, len, |bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// ECMAScript ToInt32 — the coercion `napi_get_value_int32` applies to a non-integral number.
@@ -449,8 +452,10 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     result: *mut napi_value,
 ) -> napi_status {
     let env = &mut *env;
-    let string = read_utf8(s, len);
-    *result = env.handle(Value::from_string(string));
+    let value = with_bytes(s, len, |bytes| {
+        Value::str(String::from_utf8_lossy(bytes).as_ref())
+    });
+    *result = env.handle(value);
     NAPI_OK
 }
 
@@ -600,14 +605,21 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
 ) -> napi_status {
     let env = &mut *env;
     let v = value_of(value);
-    let s = match env.interp().coerce_string(&v) {
-        Ok(s) => s,
-        Err(e) => {
-            env.pending = Some(e);
-            return NAPI_PENDING_EXCEPTION;
-        }
+    // Addons often measure and then copy the same string. Borrow its
+    // existing UTF-8 buffer for both calls instead of allocating two Rc<str>s.
+    let coerced;
+    let bytes = if let Value::Str(s) = &v {
+        s.as_bytes()
+    } else {
+        coerced = match env.interp().coerce_string(&v) {
+            Ok(s) => s,
+            Err(e) => {
+                env.pending = Some(e);
+                return NAPI_PENDING_EXCEPTION;
+            }
+        };
+        coerced.as_bytes()
     };
-    let bytes = s.as_bytes();
     if buf.is_null() {
         // Measurement mode: report the byte length (excluding the NUL).
         if !result.is_null() {
@@ -1250,14 +1262,17 @@ pub unsafe extern "C" fn napi_create_string_latin1(
     if env.is_null() || s.is_null() || result.is_null() {
         return NAPI_INVALID_ARG;
     }
-    let bytes = if len == NAPI_AUTO_LENGTH {
-        std::ffi::CStr::from_ptr(s).to_bytes()
-    } else {
-        std::slice::from_raw_parts(s.cast::<u8>(), len)
-    };
-    *result = (*env).handle(Value::from_string(
-        bytes.iter().copied().map(char::from).collect(),
-    ));
+    let value = with_bytes(s, len, |bytes| {
+        // UTF-8 and Latin-1 coincide only for ASCII. Copy common source text
+        // directly into the engine string without an intermediate String.
+        if bytes.is_ascii() {
+            // SAFETY: every ASCII byte is a complete UTF-8 scalar.
+            Value::str(std::str::from_utf8_unchecked(bytes))
+        } else {
+            Value::from_string(bytes.iter().copied().map(char::from).collect())
+        }
+    });
+    *result = (*env).handle(value);
     NAPI_OK
 }
 
@@ -2245,6 +2260,59 @@ mod tests {
         assert_eq!(to_int32(2147483648.0), i32::MIN); // 2^31 wraps to negative
         assert_eq!(to_int32(f64::INFINITY), 0);
         assert_eq!(to_int32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn utf8_handles_own_input_and_support_measure_then_copy() {
+        let mut env = Env::new(std::ptr::null_mut());
+        let mut handle = std::ptr::null_mut();
+        let mut input = *b"ok\0\xc3\xa9\xff";
+        let expected = "ok\0é\u{fffd}".as_bytes();
+        unsafe {
+            assert_eq!(
+                napi_create_string_utf8(&mut env, input.as_ptr().cast(), input.len(), &mut handle),
+                NAPI_OK
+            );
+            input.fill(0);
+            let mut size = 0;
+            assert_eq!(
+                napi_get_value_string_utf8(&mut env, handle, std::ptr::null_mut(), 0, &mut size),
+                NAPI_OK
+            );
+            assert_eq!(size, expected.len());
+            let mut output = vec![0xffu8; size + 1];
+            assert_eq!(
+                napi_get_value_string_utf8(
+                    &mut env,
+                    handle,
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                    &mut size
+                ),
+                NAPI_OK
+            );
+            assert_eq!(&output[..size], expected);
+            assert_eq!(output[size], 0);
+        }
+    }
+
+    #[test]
+    fn latin1_handles_ascii_nul_and_multibyte_lookalikes() {
+        let mut env = Env::new(std::ptr::null_mut());
+        for (bytes, len, expected) in [
+            (&b"abc\0def"[..], 7, "abc\0def"),
+            (&b"abc\0def"[..], NAPI_AUTO_LENGTH, "abc"),
+            (&b"\xc3\xa9\xff"[..], 3, "\u{c3}\u{a9}\u{ff}"),
+        ] {
+            let mut result = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(
+                    napi_create_string_latin1(&mut env, bytes.as_ptr().cast(), len, &mut result),
+                    NAPI_OK
+                );
+                assert!(matches!(value_of(result), Value::Str(s) if s.as_str() == expected));
+            }
+        }
     }
 
     #[test]

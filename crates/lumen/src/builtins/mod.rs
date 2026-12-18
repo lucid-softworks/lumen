@@ -9041,12 +9041,21 @@ fn install_string(it: &mut Interp) {
         let out = crate::unicode_norm_impl::normalize(&cps, &form);
         Ok(Value::from_string(crate::jstr::from_code_points(&out)))
     });
+    // For these three searches an ASCII needle at the default boundary can
+    // use UTF-8 directly even in mixed text. It cannot split a multibyte scalar.
     it.def_method(&sp, "includes", 1, |i, this, args| {
         let s = this_string(i, &this)?;
         if arg_is_regexp(i, &arg(args, 0))? {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.contains(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].contains(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -9061,6 +9070,13 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.starts_with(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].starts_with(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -9075,13 +9091,19 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
-        let chars = i.units_full(&s);
-        let len = chars.len() as i64;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.ends_with(&*needle)));
+        }
+        let len = i.str_len(&s) as i64;
         // endsWith's optional argument is the END position (default = length).
         let end = match args.get(1) {
             Some(v) if !matches!(v, Value::Undefined) => str_clamp_pos(i, Some(v), len)?,
             _ => len as usize,
         };
+        if s.ascii_hint() {
+            return Ok(Value::Bool(s[..end].ends_with(&*needle)));
+        }
+        let chars = i.units_full(&s);
         let nchars = i.units_full(&needle);
         Ok(Value::Bool(
             end >= nchars.len() && chars[end - nchars.len()..end] == nchars[..],

@@ -10648,6 +10648,29 @@ fn string_search_position_and_regexp() {
 }
 
 #[test]
+fn string_search_ascii_boundaries() {
+    assert_eq!(
+        run(r#"
+          const s = "start😀middle\uD800end";
+          [s.startsWith("start"), s.includes("middle"), s.endsWith("end", undefined),
+           s.includes("\uDE00"), s.startsWith("middle", 7), s.endsWith("middle", 13),
+           s.includes("middle", 8), "abc".endsWith("é"), "abc".includes("", Infinity),
+           "abc".startsWith("", Infinity)].join(",")
+        "#),
+        "true,true,true,true,true,true,false,false,true,true"
+    );
+    assert_eq!(
+        run(r#"
+          let calls = 0;
+          const pos = { valueOf() { calls++; return 1; } };
+          "abc".startsWith("b", pos) && "abc".endsWith("a", pos) &&
+              "abc".includes("b", pos) && calls
+        "#),
+        "3"
+    );
+}
+
+#[test]
 fn string_trim_feff() {
     // U+FEFF (ZWNBSP) is whitespace for trim and ToNumber.
     assert_eq!(run("'\\uFEFF abc \\uFEFF'.trim()"), "abc");
