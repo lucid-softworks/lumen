@@ -935,22 +935,25 @@ impl Interp {
                     decls,
                 } => {
                     for (pat, _) in decls {
-                        let mut names = Vec::new();
-                        pattern_idents(pat, &mut names);
-                        for name in names {
-                            let mut b = scope.borrow_mut();
-                            b.lexical_names.push(name.clone());
-                            b.vars.insert(
-                                name,
-                                Binding {
-                                    value: Value::Undefined,
-                                    mutable: true,
-                                    strict_immutable: false,
-                                    initialized: false,
-                                    import_ref: None,
-                                    deletable: false,
-                                },
-                            );
+                        let mut scope = scope.borrow_mut();
+                        let mut declare = |name: &str| {
+                            // Sloppy eval tests intervening blocks directly through vars.
+                            // Only its variable environment needs a separate lexical list.
+                            if scope.var_boundary {
+                                scope.lexical_names.push(name.to_owned());
+                            }
+                            scope
+                                .vars
+                                .insert(name, Binding::data(Value::Undefined, true, false));
+                        };
+                        if let Pattern::Ident(name) = pat {
+                            declare(name);
+                        } else {
+                            let mut names = Vec::new();
+                            pattern_idents(pat, &mut names);
+                            for name in names {
+                                declare(&name);
+                            }
                         }
                     }
                 }
@@ -2073,17 +2076,14 @@ impl Interp {
     // ----- variable binding -------------------------------------------------------------------
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
-        env.borrow_mut().vars.insert(
-            name,
-            Binding {
-                value,
-                mutable: !is_const,
-                strict_immutable: is_const,
-                initialized: true,
-                import_ref: None,
-                deletable: false,
-            },
-        );
+        let mut scope = env.borrow_mut();
+        let binding = Binding::data(value, !is_const, true);
+        // Initializing a TDZ binding leaves its slot and name resolution intact.
+        if let Some(slot) = scope.vars.get_mut(name) {
+            *slot = binding;
+        } else {
+            scope.vars.insert(name, binding);
+        }
     }
 
     /// Whether `name` resolves to a declared-but-uninitialized (TDZ) lexical binding — following a
@@ -3420,7 +3420,7 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     self.microtasks.push_back(crate::interpreter::Job {
-                        handler: runner,
+                        handler: Some(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
@@ -3467,14 +3467,9 @@ impl Interp {
             self.unhandled_rejections
                 .insert(ptr, (promise.clone(), value.clone()));
         }
-        for (on_f, on_r, result) in reactions {
-            let handler = if fulfilled { on_f } else { on_r };
-            self.microtasks.push_back(Job {
-                handler,
-                result,
-                value: value.clone(),
-                fulfilled,
-            });
+        for reaction in reactions {
+            self.microtasks
+                .push_back(reaction.job(value.clone(), fulfilled));
         }
     }
 
@@ -3494,36 +3489,19 @@ impl Interp {
         on_r: Value,
         result: Value,
     ) {
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        let status = self.promises.get(&ptr).map(|s| s.status).unwrap_or(0);
-        // Attaching a handler marks the rejection handled (HostPromiseRejectionTracker "handle").
+        self.attach_reaction(promise, Reaction::Then { on_f, on_r, result });
+    }
+
+    pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
+        let Value::Obj(obj) = promise else { return };
+        let ptr = Rc::as_ptr(obj) as usize;
         self.unhandled_rejections.remove(&ptr);
-        match status {
-            0 => {
-                if let Some(s) = self.promises.get_mut(&ptr) {
-                    s.reactions.push((on_f, on_r, result.clone()));
-                }
-            }
-            1 => {
-                let v = self.promises[&ptr].value.clone();
-                self.microtasks.push_back(Job {
-                    handler: on_f,
-                    result: result.clone(),
-                    value: v,
-                    fulfilled: true,
-                });
-            }
-            _ => {
-                let v = self.promises[&ptr].value.clone();
-                self.microtasks.push_back(Job {
-                    handler: on_r,
-                    result: result.clone(),
-                    value: v,
-                    fulfilled: false,
-                });
+        if let Some(state) = self.promises.get_mut(&ptr) {
+            if state.status == 0 {
+                state.reactions.push(reaction);
+            } else {
+                self.microtasks
+                    .push_back(reaction.job(state.value.clone(), state.status == 1));
             }
         }
     }
@@ -3584,12 +3562,20 @@ impl Interp {
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job) {
-        if job.handler.is_callable() {
-            match self.call(
-                job.handler.clone(),
-                Value::Undefined,
-                std::slice::from_ref(&job.value),
-            ) {
+        let Some(handler) = job.handler else {
+            if let Value::Obj(obj) = &job.result {
+                use crate::coroutine::Resume;
+                let signal = if job.fulfilled {
+                    Resume::Next(job.value)
+                } else {
+                    Resume::Throw(job.value)
+                };
+                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal);
+            }
+            return;
+        };
+        if handler.is_callable() {
+            match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
                 Ok(r) => self.resolve_promise(&job.result, r),
                 Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
                 Err(_) => {}

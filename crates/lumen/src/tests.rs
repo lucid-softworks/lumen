@@ -803,16 +803,17 @@ fn generators() {
     );
 }
 
+fn after(setup: &str, read: &str) -> String {
+    let mut e = Engine::new();
+    e.eval(setup, false).expect("setup");
+    match e.eval(read, false).expect("read") {
+        Completion::Value(v) => v,
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
 #[test]
 fn async_functions() {
-    fn after(setup: &str, read: &str) -> String {
-        let mut e = Engine::new();
-        e.eval(setup, false).expect("setup");
-        match e.eval(read, false).expect("read") {
-            Completion::Value(v) => v,
-            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
-        }
-    }
     assert_eq!(
         run("async function f(){ return 5; } typeof f().then"),
         "function"
@@ -832,6 +833,47 @@ fn async_functions() {
         "9"
     );
     assert_eq!(after("var r; async function f(){ try { await Promise.reject('e'); } catch(x){ return 'caught'; } } f().then(v=>{r=v;});", "r"), "caught");
+}
+
+#[test]
+fn await_resumes_in_reaction_order_and_forwards_failures() {
+    assert_eq!(
+        after(
+            r#"
+        var order = [], resolve;
+        var pending = new Promise(r => { resolve = r; });
+        pending.then(() => order.push("before"));
+        async function run() {
+            order.push(await pending);
+            try { await Promise.reject("caught"); } catch (e) { order.push(e); }
+            order.push(await 42);
+            return "done";
+        }
+        run().then().then(x => order.push(x));
+        pending.then(() => order.push("after"));
+        resolve("resume");
+        order.push("sync");
+        Promise.resolve().then(() => order.push("tick"));
+    "#,
+            "order.join()"
+        ),
+        "sync,before,resume,after,tick,caught,42,done"
+    );
+}
+
+#[test]
+fn direct_eval_checks_both_function_and_nested_block_bindings() {
+    for declaration in ["const x = 1", "let [x] = [1]", "let {x} = {x:1}"] {
+        for block in [
+            format!("{declaration}; eval('var x')"),
+            format!("{{{declaration}; eval('var x')}}"),
+        ] {
+            assert_eq!(
+                throws(&format!("function f(){{{block}}} f()")),
+                "SyntaxError"
+            );
+        }
+    }
 }
 
 #[test]

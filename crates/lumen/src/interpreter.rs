@@ -1308,9 +1308,37 @@ pub struct Disposable {
     pub method_is_async: bool,
 }
 
+/// Internal awaits need neither JavaScript callbacks nor a derived promise.
+pub enum Reaction {
+    Then {
+        on_f: Value,
+        on_r: Value,
+        result: Value,
+    },
+    Await(Value),
+}
+
+impl Reaction {
+    pub fn job(self, value: Value, fulfilled: bool) -> Job {
+        let (handler, result) = match self {
+            Self::Then { on_f, on_r, result } => {
+                (Some(if fulfilled { on_f } else { on_r }), result)
+            }
+            Self::Await(promise) => (None, promise),
+        };
+        Job {
+            handler,
+            result,
+            value,
+            fulfilled,
+        }
+    }
+}
+
 /// A queued microtask: running one promise reaction.
 pub struct Job {
-    pub handler: Value,
+    /// None resumes an async function. Some(undefined) is an ordinary forwarding reaction.
+    pub handler: Option<Value>,
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,
@@ -1322,8 +1350,7 @@ pub struct PromiseState {
     pub status: u8,
 
     pub value: Value,
-    /// Pending reactions: `(onFulfilled, onRejected, resultPromise)`.
-    pub reactions: Vec<(Value, Value, Value)>,
+    pub reactions: Vec<Reaction>,
 }
 
 /// Engine-side metadata for a class constructor (see [`Interp::class_info`]).
@@ -7826,18 +7853,22 @@ impl Interp {
         let suspend = coro.resume(self, signal);
         match suspend {
             Suspend::Await(awaited) => {
-                self.generators.insert(key, coro); // still running
-                                                   // Await → PromiseResolve(%Promise%, value); its abrupt (a poisoned `constructor`
-                                                   // getter) throws at the `await` itself.
+                self.generators.insert(key, coro);
+                // A primitive cannot be a thenable. Its internal wrapper would
+                // already be fulfilled, so queue the same reaction directly.
+                if !matches!(awaited, Value::Obj(_)) {
+                    self.microtasks
+                        .push_back(Reaction::Await(promise).job(awaited, true));
+                    return;
+                }
+                // PromiseResolve can throw at the await via a constructor getter.
                 let px = match self.promise_resolve_checked(awaited) {
                     Ok(p) => p,
                     Err(e) => {
                         return self.drive_async(key, promise, crate::coroutine::Resume::Throw(e))
                     }
                 };
-                let on_f = self.make_async_reaction(&promise, true);
-                let on_r = self.make_async_reaction(&promise, false);
-                self.promise_then(&px, on_f, on_r);
+                self.attach_reaction(&px, Reaction::Await(promise));
             }
             Suspend::Yield(v) => self.resolve_promise(&promise, v),
             Suspend::Done(v) => self.resolve_promise(&promise, v),
@@ -8026,22 +8057,6 @@ impl Interp {
         let p = self.new_promise();
         self.resolve_promise(&p, v);
         Ok(p)
-    }
-
-    /// A bound reaction that re-drives the async coroutine when the awaited promise settles.
-    fn make_async_reaction(&mut self, promise: &Value, fulfil: bool) -> Value {
-        let target = self.make_native(
-            "",
-            1,
-            if fulfil {
-                crate::builtins::async_react_fulfil
-            } else {
-                crate::builtins::async_react_reject
-            },
-        );
-        let bound = Object::new(Some(self.function_proto.clone()));
-        bound.borrow_mut().call = Callable::bound(target, promise.clone(), vec![promise.clone()]);
-        Value::Obj(bound)
     }
 
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &Env) -> Result<(), Abrupt> {
