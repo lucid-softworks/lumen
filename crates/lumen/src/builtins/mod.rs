@@ -7017,6 +7017,7 @@ fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, V
             key,
             promise.clone(),
             crate::coroutine::Resume::Next(Value::Undefined),
+            false,
         );
     }
     Ok(promise)

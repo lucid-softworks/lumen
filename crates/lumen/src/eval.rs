@@ -3732,13 +3732,13 @@ impl Interp {
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
         while let Some(job) = self.microtasks.pop_front() {
-            self.run_job(job);
+            self.run_job(job, true);
         }
     }
 
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
-    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job) {
+    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
         let Some(handler) = job.handler else {
             if let Value::Obj(obj) = &job.result {
                 use crate::coroutine::Resume;
@@ -3747,7 +3747,7 @@ impl Interp {
                 } else {
                     Resume::Throw(job.value)
                 };
-                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal);
+                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
             }
             return;
         };

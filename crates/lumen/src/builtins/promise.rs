@@ -540,5 +540,10 @@ pub(super) fn install_promise(it: &mut Interp) {
         Ok(promise)
     });
     install_species(it, &ctor);
+    let resolve = ctor.borrow().props.get("resolve").unwrap().value();
+    it.promise_intrinsics = [
+        Rc::downgrade(&ctor),
+        Rc::downgrade(resolve.as_obj().unwrap()),
+    ];
     set_builtin(&it.global, "Promise", Value::Obj(ctor));
 }

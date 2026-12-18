@@ -1200,6 +1200,8 @@ pub struct Interp {
     /// Each holds its own intrinsics; the shared side tables (proxies, buffers, …) and well-known
     /// symbols are common, so objects cross realm boundaries freely.
     pub(crate) realms: crate::fasthash::FastMap<usize, RealmState>,
+    /// Original Promise constructor and resolve method for direct-await guards.
+    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
     /// Promise state keyed by the promise object's pointer.
     pub(crate) promises: crate::fasthash::FastMap<usize, PromiseState>,
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
@@ -1738,6 +1740,7 @@ impl Interp {
             htmldda: Vec::new(),
             ctor_caller_realm: None,
             realms: Default::default(),
+            promise_intrinsics: Default::default(),
             promises: Default::default(),
             unhandled_rejections: Default::default(),
             temporal: Default::default(),
@@ -5730,7 +5733,7 @@ impl Interp {
     /// [`call_user_inner`] path and the [`call_compiled_fast`] shortcut so they can't diverge.
     /// `this_val` is already OrdinaryCallBindThis-bound; `new_target`/`constructing`/frame
     /// bookkeeping is the caller's job.
-    fn run_compiled_chunk(
+    pub(crate) fn run_compiled_chunk(
         &mut self,
         func: &Rc<Function>,
         chunk: &Rc<crate::bytecode::Chunk>,
@@ -7325,6 +7328,30 @@ impl Interp {
                 }
                 return r;
             }
+            // Coercing an object can invoke user code that observes the strict
+            // method frame via Function.caller. Keep those calls interpreted.
+            if !is_construct
+                && matches!(func.code.get(), Some(None))
+                && matches!(func.body.first(), Some(Stmt::ClassDecl(_)))
+                && args
+                    .iter()
+                    .all(|v| !matches!(v, Value::Obj(_) | Value::Sym(_)))
+            {
+                if let Some(chunk) = func
+                    .body
+                    .guarded
+                    .get_or_init(|| crate::bytecode::local_class::compile(func))
+                {
+                    return self.run_compiled_chunk(
+                        func,
+                        chunk,
+                        &closure,
+                        Value::Undefined,
+                        args,
+                        false,
+                    );
+                }
+            }
         }
         // Debug: `LUMEN_AST_HOT=1` reports functions whose bodies keep executing on the
         // tree-walker (each time the per-function call count crosses a power of ten).
@@ -7773,6 +7800,7 @@ impl Interp {
             key,
             promise.clone(),
             crate::coroutine::Resume::Next(Value::Undefined),
+            false,
         );
         Ok(promise)
     }
@@ -7838,13 +7866,17 @@ impl Interp {
         key: usize,
         promise: Value,
         signal: crate::coroutine::Resume,
+        draining: bool,
     ) {
         use crate::coroutine::Suspend;
         let mut coro = match self.generators.remove(&key) {
             Some(c) => c,
             None => return,
         };
-        let suspend = coro.resume(self, signal);
+        let suspend = match &mut coro {
+            crate::coroutine::Coroutine::Vm(vm) if draining => vm.resume_vm(self, signal, true),
+            _ => coro.resume(self, signal),
+        };
         match suspend {
             Suspend::Await(awaited) => {
                 self.generators.insert(key, coro);
@@ -7859,7 +7891,12 @@ impl Interp {
                 let px = match self.promise_resolve_checked(awaited) {
                     Ok(p) => p,
                     Err(e) => {
-                        return self.drive_async(key, promise, crate::coroutine::Resume::Throw(e))
+                        return self.drive_async(
+                            key,
+                            promise,
+                            crate::coroutine::Resume::Throw(e),
+                            draining,
+                        )
                     }
                 };
                 self.attach_reaction(&px, Reaction::Await(promise));
