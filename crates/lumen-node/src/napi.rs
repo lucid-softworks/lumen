@@ -16,8 +16,8 @@
 //! # The handle model
 //!
 //! - [`napi_env`] is a pointer to an [`Env`], which carries a raw pointer back to the engine
-//!   ([`Ctx`]) plus a handle-scope arena of boxed [`Value`]s.
-//! - [`napi_value`] is a pointer to one of those boxed `Value`s. Boxing gives each value a stable
+//!   ([`Ctx`]) plus a handle-scope arena of [`Value`]s.
+//! - [`napi_value`] is a pointer to one of those `Value`s. Fixed-capacity blocks give each value a stable
 //!   address even as the arena grows; the arena keeps it alive for the duration of the call.
 //! - [`napi_callback_info`] is a pointer to a [`CbInfo`] holding a native call's `this`, args, and
 //!   `data`.
@@ -77,13 +77,12 @@ const NAPI_AUTO_LENGTH: usize = usize::MAX;
 // ---- env / handle machinery ------------------------------------------------------------------
 
 /// The concrete backing of an [`napi_env`]: a pointer to the engine plus a per-call arena of
-/// boxed values that keeps every [`napi_value`] alive for the duration of the call.
+/// values that keeps every [`napi_value`] alive for the duration of the call.
 pub struct Env {
     interp: *mut Ctx,
-    // The `Box` is load-bearing, not redundant: a napi_value is a raw pointer into this arena, so
-    // each value needs a stable heap address that survives the Vec growing. (clippy::vec_box.)
-    #[allow(clippy::vec_box)]
-    handles: Vec<Box<Value>>,
+    // Never push into a full block. Moving Vec headers during growth or nested calls
+    // leaves the backing allocations (and all handles already given to the addon) fixed.
+    handles: Vec<Vec<Value>>,
     /// An exception raised by the addon (`napi_throw*`), surfaced to JS once the call returns.
     pending: Option<Value>,
 }
@@ -97,12 +96,17 @@ impl Env {
         }
     }
 
-    /// Box a value into the arena and return a stable `napi_value` handle to it.
     fn handle(&mut self, v: Value) -> napi_value {
-        let boxed = Box::new(v);
-        let ptr = (&*boxed as *const Value) as *mut c_void;
-        self.handles.push(boxed);
-        ptr
+        let block = match self.handles.last_mut() {
+            Some(block) if block.len() < block.capacity() => block,
+            _ => {
+                let capacity = if self.handles.is_empty() { 8 } else { 128 };
+                self.handles.push(Vec::with_capacity(capacity));
+                self.handles.last_mut().unwrap()
+            }
+        };
+        block.push(v);
+        block.as_mut_ptr().wrapping_add(block.len() - 1).cast()
     }
 
     /// Recover `&mut Ctx`. Unsafe: relies on the call happening on the engine's loop thread.
@@ -2260,6 +2264,20 @@ mod tests {
         assert_eq!(to_int32(2147483648.0), i32::MIN); // 2^31 wraps to negative
         assert_eq!(to_int32(f64::INFINITY), 0);
         assert_eq!(to_int32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn handles_survive_block_growth_and_frame_moves() {
+        let mut env = Env::new(std::ptr::null_mut());
+        let handles: Vec<_> = (0..4096)
+            .map(|n| env.handle(Value::Num(n as f64)))
+            .collect();
+        let saved = std::mem::replace(&mut env, Env::new(std::ptr::null_mut()));
+        env.handle(Value::Null);
+        for (n, handle) in handles.into_iter().enumerate() {
+            assert!(matches!(unsafe { value_of(handle) }, Value::Num(x) if x == n as f64));
+        }
+        drop(saved);
     }
 
     #[test]
