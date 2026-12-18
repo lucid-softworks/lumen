@@ -183,6 +183,13 @@ impl Runtime {
             ],
             &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX],
         );
+        engine.define_global("__compileCommonJS", 2, |ctx, _, args| {
+            let [lumen_host::Value::Str(filename), lumen_host::Value::Str(source), ..] = args
+            else {
+                return Err(ctx.make_error("TypeError", "Expected filename and source"));
+            };
+            ctx.compile_commonjs(filename.as_str(), source.as_str())
+        });
         engine.define_global("__requireEsm", 1, esm::require_esm);
         process::install_data_props(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()

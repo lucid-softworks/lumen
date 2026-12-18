@@ -700,6 +700,7 @@ __builtins.set("sys", __builtins.get("util"));
 
   // Real: bridge to the builtin-module registry (getBuiltinModule('fs') === require('fs')).
   proc.getBuiltinModule = function (id) {
+    if (id === "sqlite") return undefined; // Node exposes this builtin only with the node: prefix.
     const name = typeof id === "string" && id.startsWith("node:") ? id.slice(5) : id;
     return __allowsBuiltin(name) && __builtins.has(name) ? __builtins.get(name) : undefined;
   };

@@ -7,19 +7,11 @@
 //!
 //! ## How it runs on the loop
 //! The engine is single-threaded and `!Send`, so the JS handler must run on the loop thread.
-//! We reuse the runtime's only async primitive — `spawn_blocking` + a `TaskRegistry`
-//! completion — with a **re-arm** pattern: one accept task runs on a pool thread, blocks in
-//! `accept()`, reads+parses one request, and comes back to the loop as a completion. The
-//! completion decoder ([`decode_accept`]) hands the request to JS *and* arms the next accept,
-//! so the listener keeps running for the life of the process (an always-registered task is
-//! also what keeps the event loop from going idle). Responses are written back on the pool
-//! (blocking `write`), settled through the registry like any other async op.
+//! Accept and response tasks use dedicated threads, so concurrent fetches waiting for
+//! this same server cannot exhaust the workers needed to answer them. One accept is
+//! armed per listener. Its completion re-arms the listener before dispatching to JS.
 //!
-//! ## What's intentionally missing (v1 — cold-start / low-concurrency focus)
-//! - **Concurrency**: exactly one `accept()` is in flight at a time, and it holds one of the
-//!   pool's worker threads while blocked. Fine for cold-start latency and light load; a real
-//!   readiness reactor (epoll/kqueue) or a dedicated listener thread is future work and would
-//!   need raw syscalls (out of scope under the zero-dep policy) or a new host primitive.
+//! ## Limitations
 //! - **Keep-alive**: every response is `Connection: close`; one request per connection.
 //! - **Streaming**: request and response bodies are fully buffered (no chunked *response*
 //!   output, no backpressure) — same limitation the fetch client / body streams have today.
@@ -34,12 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumen_host::{Ctx, SpawnHandle, TaskRegistry, Value};
+use lumen_host::{CompletionSender, Ctx, TaskRegistry, ThreadPool, Value};
 
 use crate::http::read_chunked;
 use crate::read_header_pairs;
 
-/// A slow or idle client must not pin a pool worker forever: bound the header/body read.
+/// A slow or idle client must not pin a reader thread forever: bound the header/body read.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request-line + headers size cap (a hostile client can't balloon the worker).
 const MAX_HEADER_BYTES: usize = 64 << 10;
@@ -51,6 +43,7 @@ const MAX_BODY: u64 = 32 << 20;
 /// so only ever touched on the loop thread — never moved into a pool closure.
 #[derive(Default)]
 pub(crate) struct ServerRegistry {
+    writers: Option<ThreadPool>,
     next: u64,
     servers: HashMap<u64, ServerEntry>,
 }
@@ -86,6 +79,7 @@ struct Accepted {
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    head: Vec<u8>,
 }
 
 // ---- native ops -------------------------------------------------------------------------------
@@ -144,7 +138,7 @@ pub(crate) fn op_server_listen(
 }
 
 /// `__http_server.respond(connId, status, statusText, headers, body, resolve, reject)`.
-/// Serializes the response and writes it on the pool; the promise settles when the write
+/// Serializes the response and writes it off the loop thread; the promise settles when the write
 /// finishes (or the client hung up). The socket is taken out of the resource table here, so a
 /// second respond on the same connection rejects.
 pub(crate) fn op_server_respond(
@@ -197,10 +191,17 @@ pub(crate) fn op_server_respond(
         .register(resolve, Some(reject), decode_write);
     let spawn = ctx
         .op_state()
-        .get::<SpawnHandle>()
-        .expect("runtime installs the spawn handle")
+        .get::<CompletionSender>()
+        .expect("runtime installs the completion sender")
         .clone();
-    spawn.spawn_blocking(id, move || Box::new(write_all_and_close(stream, &bytes)));
+    // Never queue writes behind fetches waiting for these responses. Lazily
+    // share a bounded set of writers across all listeners in the realm.
+    let writers = ctx
+        .host_mut::<ServerRegistry>()
+        .expect("server registry")
+        .writers
+        .get_or_insert_with(|| spawn.worker_pool(2));
+    writers.spawn_blocking(id, move || Box::new(write_all_and_close(stream, &bytes)));
 
     Ok(Value::Undefined)
 }
@@ -302,6 +303,11 @@ fn decode_accept(
         body_val,
         Value::from_string(peer.ip().to_string()),
         Value::Num(peer.port() as f64),
+        if accepted.head.is_empty() {
+            Value::Undefined
+        } else {
+            ctx.make_uint8array(&accepted.head)?
+        },
     ])
 }
 
@@ -322,7 +328,7 @@ fn decode_write(
 
 // ---- helpers ----------------------------------------------------------------------------------
 
-/// Register a fresh accept task (its `on_ok` is `dispatch`) and spawn it on the pool.
+/// Register a fresh accept task (its `on_ok` is `dispatch`) and spawn it off the loop thread.
 fn arm_accept(
     ctx: &mut Ctx,
     server_id: u64,
@@ -337,11 +343,11 @@ fn arm_accept(
         .register(dispatch, None, decode_accept);
     let spawn = ctx
         .op_state()
-        .get::<SpawnHandle>()
-        .expect("runtime installs the spawn handle")
+        .get::<CompletionSender>()
+        .expect("runtime installs the completion sender")
         .clone();
     let fallback_host = local_addr.to_string();
-    spawn.spawn_blocking(id, move || {
+    spawn.run_blocking(id, move || {
         Box::new(AcceptTaskResult {
             server_id,
             outcome: accept_one(&listener, &closed, &fallback_host),
@@ -362,7 +368,7 @@ fn accept_one(listener: &TcpListener, closed: &AtomicBool, fallback_host: &str) 
         }
         stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
         match read_request(&stream, fallback_host) {
-            Ok((method, url, headers, body)) => {
+            Ok((method, url, headers, body, head)) => {
                 return AcceptOutcome::Request(Accepted {
                     stream,
                     peer,
@@ -370,6 +376,7 @@ fn accept_one(listener: &TcpListener, closed: &AtomicBool, fallback_host: &str) 
                     url,
                     headers,
                     body,
+                    head,
                 })
             }
             Err(msg) => {
@@ -381,12 +388,12 @@ fn accept_one(listener: &TcpListener, closed: &AtomicBool, fallback_host: &str) 
 }
 
 /// Parse a request off the socket: request line, headers, and a Content-Length/chunked body.
-/// Returns `(METHOD, absolute-url, headers, body)`.
+/// Returns the method, URL, headers, body and buffered bytes after the request.
 #[allow(clippy::type_complexity)]
 fn read_request(
     stream: &TcpStream,
     fallback_host: &str,
-) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), String> {
+) -> Result<(String, String, Vec<(String, String)>, Vec<u8>, Vec<u8>), String> {
     let mut reader = BufReader::new(stream);
 
     let mut request_line = String::new();
@@ -438,7 +445,14 @@ fn read_request(
     };
 
     let body = read_request_body(&mut reader, &headers, &method)?;
-    Ok((method.to_ascii_uppercase(), url, headers, body))
+    // Preserve any bytes already read past the upgrade headers for the new protocol.
+    Ok((
+        method.to_ascii_uppercase(),
+        url,
+        headers,
+        body,
+        reader.buffer().to_vec(),
+    ))
 }
 
 fn read_request_body(
@@ -517,6 +531,9 @@ fn write_simple(stream: &TcpStream, status: u16, reason: &str, body: &[u8]) -> s
 }
 
 fn write_all_and_close(stream: TcpStream, bytes: &[u8]) -> Result<(), String> {
+    stream
+        .set_write_timeout(Some(READ_TIMEOUT))
+        .map_err(|e| e.to_string())?;
     let mut s = &stream;
     s.write_all(bytes)
         .map_err(|e| format!("response write: {e}"))?;

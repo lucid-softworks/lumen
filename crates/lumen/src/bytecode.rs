@@ -1840,10 +1840,10 @@ impl CaptureScan {
             | Expr::Null
             | Expr::Undefined
             | Expr::Regex { .. }
-            | Expr::Super
             | Expr::NewTarget
             | Expr::ImportMeta => Some(()),
-            Expr::This => {
+            Expr::This | Expr::Super => {
+                // A super property also uses the lexical receiver, even without explicit this.
                 // `this` read through an unbroken arrow chain from the outer function observes
                 // the outer `this` — the activation must carry it.
                 if self.fn_depth > 0 && self.arrow_path[1..].iter().all(|a| *a) {

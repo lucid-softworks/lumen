@@ -620,6 +620,8 @@ const WORKER_JS: &str = r#"
       this.dispatchEvent(event);
     }
     #onEvent(kind, args) {
+      // An inbox read can already be queued when terminate() stops the worker.
+      if (this.#terminated) return;
       if (kind === "message") {
         let data;
         try { data = deserialize(args[0]); }

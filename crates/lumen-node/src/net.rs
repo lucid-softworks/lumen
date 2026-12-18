@@ -49,6 +49,7 @@ const UDP_POLL: Duration = Duration::from_millis(200);
 // ---- op tables --------------------------------------------------------------------------------
 
 pub const NET_OPS: &[OpDecl] = ops![
+    "adoptHttp" (1) => op_adopt_http,
     "connect" (4) => op_connect,
     "connectPath" (3) => op_connect_path,
     "read" (3) => op_read,
@@ -387,6 +388,24 @@ fn register_stream(ctx: &mut Ctx, stream: NetStream) -> Result<Vec<Value>, Value
             Value::Undefined,
         ]),
     }
+}
+
+// Move an upgraded HTTP connection to the same socket registry as net.Server.
+fn op_adopt_http(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Num(id)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Missing HTTP connection"));
+    };
+    let stream = ctx
+        .resource_table()
+        .close(*id as u32)
+        .and_then(|rc| rc.downcast::<TcpStream>().ok())
+        .and_then(|rc| std::rc::Rc::try_unwrap(rc).ok())
+        .ok_or_else(|| ctx.make_error("Error", "HTTP connection already closed"))?;
+    stream
+        .set_read_timeout(None)
+        .map_err(|e| ctx.make_error("Error", e.to_string()))?;
+    let desc = register_stream(ctx, NetStream::Tcp(stream))?;
+    Ok(ctx.make_array(desc))
 }
 
 pub(crate) fn take_stream(ctx: &mut Ctx, id: u64) -> Result<TcpStream, Value> {

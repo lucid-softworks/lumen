@@ -335,6 +335,12 @@ pub struct TaskUpdate {
     pub run: Box<dyn FnOnce(&mut Ctx, Value) -> Result<(), Value> + Send>,
 }
 impl CompletionSender {
+    /// A separate bounded group of workers sharing this loop's completion queue.
+    /// Use when one class of jobs must make progress to unblock another pool.
+    pub fn worker_pool(&self, size: usize) -> ThreadPool {
+        ThreadPool::new(size, self.tx.clone())
+    }
+
     pub fn post(
         &self,
         task: TaskId,

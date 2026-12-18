@@ -161,6 +161,11 @@ It installs the `lumen` CLI to `~/.lumen/bin` from the rolling `nightly` release
 (`LUMEN_INSTALL` and `LUMEN_RELEASE` override the location and tag). Other platforms build from
 source — see below.
 
+The synchronous `node:sqlite` subset (`DatabaseSync` and `StatementSync`) shares
+the system SQLite library with `bun:sqlite`. On Linux, make sure the dynamic
+loader can find `libsqlite3.so.0`. On NixOS, include the SQLite library directory
+in `LD_LIBRARY_PATH` when running the CLI or SQLite tests.
+
 Windows x86_64 builds publish the standalone engine only, as
 `lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
 [release assets](https://github.com/lucid-softworks/lumen/releases) and run it with
