@@ -2437,7 +2437,9 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         #[cfg(lumen_x64)]
         field_warmup: Default::default(),
         jit_runs: std::cell::Cell::new(0),
-        inline_attempted: std::cell::Cell::new(false),
+        // With recompilation explicitly disabled, the first machine entry
+        // is already final. Direct-call guards need not wait for a second tier.
+        inline_attempted: std::cell::Cell::new(inline_override() == Some(0)),
         #[cfg(all(
             target_arch = "x86_64",
             any(target_os = "macos", target_os = "linux", target_os = "windows")
