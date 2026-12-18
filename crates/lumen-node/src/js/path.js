@@ -120,8 +120,13 @@ function makePath(sep, isWin) {
     },
     basename(p, ext) {
       p = String(p);
-      const parts = p.split(splitRe).filter((x) => x !== "");
-      let base = parts.length ? parts[parts.length - 1] : "";
+      let base;
+      if (isWin) {
+        const parts = p.split(splitRe).filter((x) => x !== "");
+        base = parts.length ? parts[parts.length - 1] : "";
+      } else {
+        base = __node.pathBasenamePosix(p);
+      }
       if (ext && base.endsWith(ext) && base !== ext) base = base.slice(0, -ext.length);
       return base;
     },
@@ -148,6 +153,8 @@ function makePath(sep, isWin) {
       from = path.resolve(from);
       to = path.resolve(to);
       if (from === to) return "";
+      if (!isWin && typeof from === "string" && typeof to === "string")
+        return __node.pathRelativePosix(from, to);
       const fromParts = from.split(splitRe).filter(Boolean);
       const toParts = to.split(splitRe).filter(Boolean);
       let i = 0;

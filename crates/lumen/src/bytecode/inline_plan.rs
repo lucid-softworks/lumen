@@ -434,7 +434,11 @@ fn eligible<'a>(
     if callee_chunk.ops.iter().any(|op| {
         matches!(
             op,
-            Op::PushHandler(_) | Op::MakeClosure(..) | Op::StoreName(_) | Op::UpdateName(..)
+            Op::PushHandler(_)
+                | Op::MakeClosure(..)
+                | Op::MakeLoopClosure(..)
+                | Op::StoreName(_)
+                | Op::UpdateName(..)
         ) || (!same_global && matches!(op, Op::StoreNameCached(..) | Op::UpdateNameCached(..)))
     }) {
         return Err("callee ops (handlers/closures/name writes)");

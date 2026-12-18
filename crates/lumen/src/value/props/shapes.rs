@@ -121,11 +121,15 @@ pub(super) fn named_transition(parent: u32, name: &str) -> (Rc<str>, u32) {
         child: u32,
     }
     thread_local! {
-        static RECENT: RefCell<[Option<Edge>; 64]> = const { RefCell::new([const { None }; 64]) };
+        static RECENT: RefCell<[Option<Edge>; 512]> = const { RefCell::new([const { None }; 512]) };
     }
     RECENT.with(|recent| {
         let mut recent = recent.borrow_mut();
-        let slot = &mut recent[parent as usize % 64];
+        // Empty objects all have the same parent. Mix in the name to avoid
+        // displacing every other first property on each miss.
+        let first = name.as_bytes().first().copied().unwrap_or(0);
+        let index = (parent as usize ^ (name.len() << 5) ^ first as usize) & 511;
+        let slot = &mut recent[index];
         if let Some(edge) = slot {
             if edge.parent == parent && &*edge.key == name {
                 return (edge.key.clone(), edge.child);

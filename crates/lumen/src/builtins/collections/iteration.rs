@@ -67,6 +67,45 @@ fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Valu
 /// `next()` for a Map/Set iterator: reads the live backing entries at the current index (so entries
 /// appended during iteration are observed). The `__ci_coll` slot is the brand.
 pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    let result = collection_step(i, &this)?;
+    Ok(match result {
+        Some((first, second)) => {
+            let value = match second {
+                Some(v) => i.make_array(vec![first, v]),
+                None => first,
+            };
+            iter_result(i, value, false)
+        }
+        None => iter_result(i, Value::Undefined, true),
+    })
+}
+
+impl Interp {
+    /// Only a captured intrinsic from this realm can skip the intermediate
+    /// result object. The real cursor still drives mutation and IteratorClose.
+    pub(crate) fn collection_next_intrinsic(&self, next: &Value) -> bool {
+        let Value::Obj(next) = next else {
+            return false;
+        };
+        ["%MapIteratorNext%", "%SetIteratorNext%"]
+            .iter()
+            .any(|key| {
+                self.extra_protos
+                    .get(*key)
+                    .is_some_and(|f| std::rc::Rc::ptr_eq(next, f))
+            })
+    }
+
+    /// A second value denotes a fresh entries() pair, still unobserved by JS.
+    pub(crate) fn collection_step(
+        &mut self,
+        iter: &Value,
+    ) -> Result<Option<(Value, Option<Value>)>, Value> {
+        collection_step(self, iter)
+    }
+}
+
+fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<(Value, Option<Value>)>, Value> {
     let coll = this
         .as_obj()
         .and_then(|o| o.borrow().props.get("__ci_coll").map(|p| p.value()));
@@ -86,7 +125,7 @@ pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Re
         obj.borrow().props.get("__ci_done").map(|p| p.value()),
         Some(Value::Bool(true))
     ) {
-        return Ok(iter_result(i, Value::Undefined, true));
+        return Ok(None);
     }
     let mut idx = num(obj, "__ci_index") as usize;
     let kind = num(obj, "__ci_kind") as u8;
@@ -99,16 +138,16 @@ pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Re
         Some((k, v)) => {
             set_internal(obj, "__ci_index", Value::Num(idx as f64));
             let val = match kind {
-                1 => k,
-                2 => i.make_array(vec![k, v]),
-                _ => v,
+                1 => (k, None),
+                2 => (k, Some(v)),
+                _ => (v, None),
             };
-            Ok(iter_result(i, val, false))
+            Ok(Some(val))
         }
         None => {
             set_internal(obj, "__ci_index", Value::Num(idx as f64));
             set_internal(obj, "__ci_done", Value::Bool(true));
-            Ok(iter_result(i, Value::Undefined, true))
+            Ok(None)
         }
     }
 }

@@ -16,8 +16,8 @@
 //! # The handle model
 //!
 //! - [`napi_env`] is a pointer to an [`Env`], which carries a raw pointer back to the engine
-//!   ([`Ctx`]) plus a handle-scope arena of boxed [`Value`]s.
-//! - [`napi_value`] is a pointer to one of those boxed `Value`s. Boxing gives each value a stable
+//!   ([`Ctx`]) plus a handle-scope arena of [`Value`]s.
+//! - [`napi_value`] is a pointer to one of those `Value`s. Fixed-capacity blocks give each value a stable
 //!   address even as the arena grows; the arena keeps it alive for the duration of the call.
 //! - [`napi_callback_info`] is a pointer to a [`CbInfo`] holding a native call's `this`, args, and
 //!   `data`.
@@ -45,7 +45,7 @@ pub type napi_env = *mut Env;
 /// `napi_value` — an opaque handle to a JS value (internally `*const Value` into the env arena).
 pub type napi_value = *mut c_void;
 /// `napi_callback_info` — opaque handle to an in-flight native call's arguments.
-pub type napi_callback_info = *mut CbInfo;
+pub type napi_callback_info = *mut c_void;
 /// `napi_status` — `0` (`napi_ok`) on success.
 pub type napi_status = c_int;
 /// `napi_handle_scope` — opaque; our arena makes scopes no-ops, so this is a non-null token.
@@ -77,13 +77,12 @@ const NAPI_AUTO_LENGTH: usize = usize::MAX;
 // ---- env / handle machinery ------------------------------------------------------------------
 
 /// The concrete backing of an [`napi_env`]: a pointer to the engine plus a per-call arena of
-/// boxed values that keeps every [`napi_value`] alive for the duration of the call.
+/// values that keeps every [`napi_value`] alive for the duration of the call.
 pub struct Env {
     interp: *mut Ctx,
-    // The `Box` is load-bearing, not redundant: a napi_value is a raw pointer into this arena, so
-    // each value needs a stable heap address that survives the Vec growing. (clippy::vec_box.)
-    #[allow(clippy::vec_box)]
-    handles: Vec<Box<Value>>,
+    // Never push into a full block. Moving Vec headers during growth or nested calls
+    // leaves the backing allocations (and all handles already given to the addon) fixed.
+    handles: Vec<Vec<Value>>,
     /// An exception raised by the addon (`napi_throw*`), surfaced to JS once the call returns.
     pending: Option<Value>,
 }
@@ -97,12 +96,17 @@ impl Env {
         }
     }
 
-    /// Box a value into the arena and return a stable `napi_value` handle to it.
     fn handle(&mut self, v: Value) -> napi_value {
-        let boxed = Box::new(v);
-        let ptr = (&*boxed as *const Value) as *mut c_void;
-        self.handles.push(boxed);
-        ptr
+        let block = match self.handles.last_mut() {
+            Some(block) if block.len() < block.capacity() => block,
+            _ => {
+                let capacity = if self.handles.is_empty() { 8 } else { 128 };
+                self.handles.push(Vec::with_capacity(capacity));
+                self.handles.last_mut().unwrap()
+            }
+        };
+        block.push(v);
+        block.as_mut_ptr().wrapping_add(block.len() - 1).cast()
     }
 
     /// Recover `&mut Ctx`. Unsafe: relies on the call happening on the engine's loop thread.
@@ -116,7 +120,7 @@ impl Env {
 // registration, nested JS calls and worker completions. Restore the previous
 // handle scope only after cloning any returned value.
 fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Value> {
-    let frame = Env::new(ctx);
+    let mut frame = Env::new(ctx);
     let state = ctx.op_state();
     if !state.has::<Box<Env>>() {
         state.put(Box::new(Env::new(std::ptr::null_mut())));
@@ -124,9 +128,22 @@ fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Valu
     let ptr: napi_env = &mut **state.get_mut::<Box<Env>>().unwrap();
     // SAFETY: the box belongs to this runtime and is only used on the JS thread.
     unsafe {
+        // When idle the environment can retain an empty starter block.
+        // Nested calls must leave every outer handle at its original address.
+        let outermost = (*ptr).interp.is_null();
+        if outermost {
+            frame.handles = std::mem::take(&mut (*ptr).handles);
+        }
         let saved = ptr.replace(frame);
         let result = run(ptr);
-        let current = ptr.replace(saved);
+        let mut current = ptr.replace(saved);
+        if outermost && current.handles.capacity() <= 16 {
+            current.handles.truncate(1);
+            if let Some(block) = current.handles.first_mut() {
+                block.clear();
+            }
+            (*ptr).handles = current.handles;
+        }
         match current.pending {
             Some(e) => Err(e),
             None => Ok(result),
@@ -135,9 +152,9 @@ fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Valu
 }
 
 /// A native call's arguments, behind an [`napi_callback_info`].
-pub struct CbInfo {
+struct CbInfo<'a> {
     this: Value,
-    args: Vec<Value>,
+    args: &'a [Value],
     data: *mut c_void,
 }
 
@@ -150,17 +167,33 @@ unsafe fn value_of(v: napi_value) -> Value {
     }
 }
 
-/// Read a possibly-NUL-terminated (`NAPI_AUTO_LENGTH`) or length-counted UTF-8 C string.
-unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
+/// Read addon memory only during the conversion. No borrowed bytes escape
+/// the callback, including when the result is stored in the handle arena.
+unsafe fn with_bytes<T>(s: *const c_char, len: usize, convert: impl FnOnce(&[u8]) -> T) -> T {
     if s.is_null() {
-        return String::new();
-    }
-    let bytes: &[u8] = if len == NAPI_AUTO_LENGTH {
-        std::ffi::CStr::from_ptr(s).to_bytes()
+        convert(&[])
+    } else if len == NAPI_AUTO_LENGTH {
+        convert(std::ffi::CStr::from_ptr(s).to_bytes())
     } else {
-        std::slice::from_raw_parts(s as *const u8, len)
-    };
-    String::from_utf8_lossy(bytes).into_owned()
+        convert(std::slice::from_raw_parts(s.cast::<u8>(), len))
+    }
+}
+
+unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
+    with_bytes(s, len, |bytes| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Copy short property keys before a getter or setter can reenter the addon
+/// and mutate its own name buffer. Only long or malformed keys need a String.
+unsafe fn property_name(s: *const c_char, scratch: &mut [u8; 64]) -> std::borrow::Cow<'_, str> {
+    with_bytes(s, NAPI_AUTO_LENGTH, |bytes| {
+        if bytes.len() > scratch.len() {
+            return std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned());
+        }
+        let local = &mut scratch[..bytes.len()];
+        local.copy_from_slice(bytes);
+        String::from_utf8_lossy(local)
+    })
 }
 
 /// ECMAScript ToInt32 — the coercion `napi_get_value_int32` applies to a non-integral number.
@@ -199,12 +232,12 @@ fn invoke_napi_callback(
         None => return Ok(Value::Undefined),
     };
 
-    let mut info = CbInfo {
-        this,
-        args: args.to_vec(),
-        data,
-    };
-    with_env(ip, |env| unsafe { value_of(cb(env, &mut info)) })
+    // Callback info is valid only during this synchronous call. Handles
+    // returned by napi_get_cb_info still own independent Value clones.
+    let mut info = CbInfo { this, args, data };
+    with_env(ip, |env| unsafe {
+        value_of(cb(env, (&raw mut info).cast()))
+    })
 }
 
 // ---- the loader op ---------------------------------------------------------------------------
@@ -449,8 +482,10 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     result: *mut napi_value,
 ) -> napi_status {
     let env = &mut *env;
-    let string = read_utf8(s, len);
-    *result = env.handle(Value::from_string(string));
+    let value = with_bytes(s, len, |bytes| {
+        Value::str(String::from_utf8_lossy(bytes).as_ref())
+    });
+    *result = env.handle(value);
     NAPI_OK
 }
 
@@ -600,14 +635,21 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
 ) -> napi_status {
     let env = &mut *env;
     let v = value_of(value);
-    let s = match env.interp().coerce_string(&v) {
-        Ok(s) => s,
-        Err(e) => {
-            env.pending = Some(e);
-            return NAPI_PENDING_EXCEPTION;
-        }
+    // Addons often measure and then copy the same string. Borrow its
+    // existing UTF-8 buffer for both calls instead of allocating two Rc<str>s.
+    let coerced;
+    let bytes = if let Value::Str(s) = &v {
+        s.as_bytes()
+    } else {
+        coerced = match env.interp().coerce_string(&v) {
+            Ok(s) => s,
+            Err(e) => {
+                env.pending = Some(e);
+                return NAPI_PENDING_EXCEPTION;
+            }
+        };
+        coerced.as_bytes()
     };
-    let bytes = s.as_bytes();
     if buf.is_null() {
         // Measurement mode: report the byte length (excluding the NUL).
         if !result.is_null() {
@@ -661,7 +703,8 @@ pub unsafe extern "C" fn napi_set_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_set(&obj, &name, value_of(value)) {
         Ok(()) => NAPI_OK,
         Err(e) => {
@@ -680,7 +723,8 @@ pub unsafe extern "C" fn napi_get_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_get(&obj, &name) {
         Ok(v) => {
             *result = env.handle(v);
@@ -702,7 +746,8 @@ pub unsafe extern "C" fn napi_has_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_get(&obj, &name) {
         Ok(v) => {
             *result = !matches!(v, Value::Undefined);
@@ -725,7 +770,7 @@ pub unsafe extern "C" fn napi_set_property(
     let env = &mut *env;
     let obj = value_of(object);
     let k = match env.interp().coerce_string(&value_of(key)) {
-        Ok(k) => k.to_string(),
+        Ok(k) => k,
         Err(e) => {
             env.pending = Some(e);
             return NAPI_PENDING_EXCEPTION;
@@ -750,7 +795,7 @@ pub unsafe extern "C" fn napi_get_property(
     let env = &mut *env;
     let obj = value_of(object);
     let k = match env.interp().coerce_string(&value_of(key)) {
-        Ok(k) => k.to_string(),
+        Ok(k) => k,
         Err(e) => {
             env.pending = Some(e);
             return NAPI_PENDING_EXCEPTION;
@@ -822,7 +867,7 @@ pub unsafe extern "C" fn napi_get_cb_info(
     data: *mut *mut c_void,
 ) -> napi_status {
     let env = &mut *env;
-    let info = &*cbinfo;
+    let info = &*cbinfo.cast::<CbInfo<'_>>();
     if !argc.is_null() {
         let cap = *argc;
         if !argv.is_null() {
@@ -1250,14 +1295,17 @@ pub unsafe extern "C" fn napi_create_string_latin1(
     if env.is_null() || s.is_null() || result.is_null() {
         return NAPI_INVALID_ARG;
     }
-    let bytes = if len == NAPI_AUTO_LENGTH {
-        std::ffi::CStr::from_ptr(s).to_bytes()
-    } else {
-        std::slice::from_raw_parts(s.cast::<u8>(), len)
-    };
-    *result = (*env).handle(Value::from_string(
-        bytes.iter().copied().map(char::from).collect(),
-    ));
+    let value = with_bytes(s, len, |bytes| {
+        // UTF-8 and Latin-1 coincide only for ASCII. Copy common source text
+        // directly into the engine string without an intermediate String.
+        if bytes.is_ascii() {
+            // SAFETY: every ASCII byte is a complete UTF-8 scalar.
+            Value::str(std::str::from_utf8_unchecked(bytes))
+        } else {
+            Value::from_string(bytes.iter().copied().map(char::from).collect())
+        }
+    });
+    *result = (*env).handle(value);
     NAPI_OK
 }
 
@@ -2245,6 +2293,113 @@ mod tests {
         assert_eq!(to_int32(2147483648.0), i32::MIN); // 2^31 wraps to negative
         assert_eq!(to_int32(f64::INFINITY), 0);
         assert_eq!(to_int32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn idle_handle_blocks_are_empty_and_nested_calls_are_isolated() {
+        let mut engine = lumen_host::Engine::new();
+        let first = with_env(engine.ctx(), |outer| unsafe {
+            let value = (*outer).handle(Value::Num(42.0));
+            with_env((*outer).interp(), |inner| {
+                assert_ne!((*inner).handle(Value::Null), value);
+            })
+            .ok()
+            .unwrap();
+            assert!(matches!(value_of(value), Value::Num(42.0)));
+            value
+        })
+        .ok()
+        .unwrap();
+        with_env(engine.ctx(), |env| unsafe {
+            assert!((*env).handles.first().unwrap().is_empty());
+            assert_eq!((*env).handle(Value::Null), first);
+        })
+        .ok()
+        .unwrap();
+    }
+
+    #[test]
+    fn handles_survive_block_growth_and_frame_moves() {
+        let mut env = Env::new(std::ptr::null_mut());
+        let handles: Vec<_> = (0..4096)
+            .map(|n| env.handle(Value::Num(n as f64)))
+            .collect();
+        let saved = std::mem::replace(&mut env, Env::new(std::ptr::null_mut()));
+        env.handle(Value::Null);
+        for (n, handle) in handles.into_iter().enumerate() {
+            assert!(matches!(unsafe { value_of(handle) }, Value::Num(x) if x == n as f64));
+        }
+        drop(saved);
+    }
+
+    #[test]
+    fn utf8_handles_own_input_and_support_measure_then_copy() {
+        let mut env = Env::new(std::ptr::null_mut());
+        let mut handle = std::ptr::null_mut();
+        let mut input = *b"ok\0\xc3\xa9\xff";
+        let expected = "ok\0é\u{fffd}".as_bytes();
+        unsafe {
+            assert_eq!(
+                napi_create_string_utf8(&mut env, input.as_ptr().cast(), input.len(), &mut handle),
+                NAPI_OK
+            );
+            input.fill(0);
+            let mut size = 0;
+            assert_eq!(
+                napi_get_value_string_utf8(&mut env, handle, std::ptr::null_mut(), 0, &mut size),
+                NAPI_OK
+            );
+            assert_eq!(size, expected.len());
+            let mut output = vec![0xffu8; size + 1];
+            assert_eq!(
+                napi_get_value_string_utf8(
+                    &mut env,
+                    handle,
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                    &mut size
+                ),
+                NAPI_OK
+            );
+            assert_eq!(&output[..size], expected);
+            assert_eq!(output[size], 0);
+        }
+    }
+
+    #[test]
+    fn latin1_handles_ascii_nul_and_multibyte_lookalikes() {
+        let mut env = Env::new(std::ptr::null_mut());
+        for (bytes, len, expected) in [
+            (&b"abc\0def"[..], 7, "abc\0def"),
+            (&b"abc\0def"[..], NAPI_AUTO_LENGTH, "abc"),
+            (&b"\xc3\xa9\xff"[..], 3, "\u{c3}\u{a9}\u{ff}"),
+        ] {
+            let mut result = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(
+                    napi_create_string_latin1(&mut env, bytes.as_ptr().cast(), len, &mut result),
+                    NAPI_OK
+                );
+                assert!(matches!(value_of(result), Value::Str(s) if s.as_str() == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn property_names_survive_addon_buffer_mutation() {
+        let mut scratch = [0; 64];
+        for len in [0, 1, 63, 64, 65, 128] {
+            let mut name = vec![b'x'; len];
+            name.push(0);
+            let key = unsafe { property_name(name.as_ptr().cast(), &mut scratch) };
+            name.fill(0);
+            assert_eq!(key, "x".repeat(len));
+        }
+        let malformed = [0xffu8, 0];
+        assert_eq!(
+            unsafe { property_name(malformed.as_ptr().cast(), &mut scratch) },
+            "�"
+        );
     }
 
     #[test]

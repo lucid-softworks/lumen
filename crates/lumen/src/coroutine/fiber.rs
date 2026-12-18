@@ -4,11 +4,15 @@ use super::{Interp, Resume, SendBody, Suspend, ASYNC_GEN, CORO_ID};
 use corosensei::{stack::DefaultStack, Coroutine, CoroutineResult, Yielder};
 use std::cell::{Cell, RefCell};
 
-type StackBody = Coroutine<Resume, Suspend, Suspend>;
+// Pass the current interpreter borrow across every stack switch. Both stacks
+// touch its scalar context. Capturing a pointer only at spawn hides those
+// writes from the optimizer when the driver later resumes a parked stack.
+type Input = (*mut Interp, Resume);
+type StackBody = Coroutine<Input, Suspend, Suspend>;
 thread_local! {
     // Only completed stacks are reusable. Bound retention on long-lived drivers.
     static IDLE: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
-    static ACTIVE: Cell<*const Yielder<Resume, Suspend>> = const { Cell::new(std::ptr::null()) };
+    static ACTIVE: Cell<*const Yielder<Input, Suspend>> = const { Cell::new(std::ptr::null()) };
 }
 
 pub(super) fn stack() -> std::io::Result<DefaultStack> {
@@ -22,7 +26,7 @@ pub(super) fn active() -> bool {
     !ACTIVE.get().is_null()
 }
 
-pub(super) fn park(msg: Suspend) -> Resume {
+pub(super) fn park(msg: Suspend) -> Input {
     let yielder = ACTIVE.get();
     assert!(!yielder.is_null());
     // SAFETY: installed by the running stack's entry point. resume restores
@@ -32,7 +36,7 @@ pub(super) fn park(msg: Suspend) -> Resume {
 
 pub struct Fiber {
     body: Option<StackBody>,
-    yielder: *const Yielder<Resume, Suspend>,
+    yielder: *const Yielder<Input, Suspend>,
     async_gen: bool,
     id: u32,
     pub(super) done: bool,
@@ -40,8 +44,8 @@ pub struct Fiber {
 }
 
 impl Fiber {
-    pub(super) fn new(interp: *mut Interp, body: SendBody, stack: DefaultStack) -> Self {
-        let body = Coroutine::with_stack(stack, move |y, first| {
+    pub(super) fn new(body: SendBody, stack: DefaultStack) -> Self {
+        let body = Coroutine::with_stack(stack, move |y, (interp, first): Input| {
             ACTIVE.set(y);
             match first {
                 // SAFETY: same address-stability contract as ThreadCoro. The
@@ -70,7 +74,8 @@ impl Fiber {
         i.cur_coro = self.id;
         let parent = ACTIVE.replace(self.yielder);
         let was_async = ASYNC_GEN.replace(self.async_gen);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.resume(signal)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.resume((i, signal))));
         self.yielder = ACTIVE.replace(parent);
         self.async_gen = ASYNC_GEN.replace(was_async);
         (i.strict, i.depth, i.tco_ok, i.cur_coro) = saved;

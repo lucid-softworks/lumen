@@ -337,7 +337,9 @@ pub struct Binding {
     /// `false` while a `let`/`const` is in its temporal dead zone.
     pub initialized: bool,
     /// A live module import: reads/writes redirect to `(exporter scope, local name)`.
-    pub import_ref: Option<(Env, String)>,
+    /// Keep this uncommon payload out of every local slot. The box owns
+    /// exactly one environment edge per binding for the cycle collector.
+    pub import_ref: Option<Box<(Env, Rc<str>)>>,
     /// `true` for a `var`/function binding created by a sloppy `eval` (CreateMutableBinding with
     /// `deletable` set): `delete <name>` may remove it, unlike ordinary declarations.
     pub deletable: bool,
@@ -1308,9 +1310,37 @@ pub struct Disposable {
     pub method_is_async: bool,
 }
 
+/// Internal awaits need neither JavaScript callbacks nor a derived promise.
+pub enum Reaction {
+    Then {
+        on_f: Value,
+        on_r: Value,
+        result: Value,
+    },
+    Await(Value),
+}
+
+impl Reaction {
+    pub fn job(self, value: Value, fulfilled: bool) -> Job {
+        let (handler, result) = match self {
+            Self::Then { on_f, on_r, result } => {
+                (Some(if fulfilled { on_f } else { on_r }), result)
+            }
+            Self::Await(promise) => (None, promise),
+        };
+        Job {
+            handler,
+            result,
+            value,
+            fulfilled,
+        }
+    }
+}
+
 /// A queued microtask: running one promise reaction.
 pub struct Job {
-    pub handler: Value,
+    /// None resumes an async function. Some(undefined) is an ordinary forwarding reaction.
+    pub handler: Option<Value>,
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,
@@ -1322,8 +1352,7 @@ pub struct PromiseState {
     pub status: u8,
 
     pub value: Value,
-    /// Pending reactions: `(onFulfilled, onRejected, resultPromise)`.
-    pub reactions: Vec<(Value, Value, Value)>,
+    pub reactions: Vec<Reaction>,
 }
 
 /// Engine-side metadata for a class constructor (see [`Interp::class_info`]).
@@ -1793,16 +1822,12 @@ impl Interp {
         let mut out = String::new();
         for frame in self.reflected_frames().iter().rev() {
             let callee = frame.callee();
-            let name = {
-                let b = callee.borrow();
-                match b.props.get("name").map(|p| p.value()) {
-                    Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
-                    _ => None,
-                }
-            }
-            .unwrap_or_else(|| "<anonymous>".to_string());
             out.push_str("\n    at ");
-            out.push_str(&name);
+            let b = callee.borrow();
+            match b.props.get("name").map(|p| p.value()) {
+                Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
+                _ => out.push_str("<anonymous>"),
+            }
         }
         Rc::from(out.as_str())
     }
@@ -2317,10 +2342,8 @@ impl Interp {
                 "length",
                 Property::data(Value::Num(len as f64), false, false, true),
             );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
+            b.props
+                .insert("name", Property::data(Value::str(name), false, false, true));
         }
         obj
     }
@@ -2334,10 +2357,8 @@ impl Interp {
                 "length",
                 Property::data(Value::Num(len as f64), false, false, true),
             );
-            b.props.insert(
-                "name",
-                Property::data(Value::from_string(name.to_string()), false, false, true),
-            );
+            b.props
+                .insert("name", Property::data(Value::str(name), false, false, true));
         }
         obj
     }
@@ -4775,7 +4796,7 @@ impl Interp {
                     let ob = o.borrow();
                     ob.gc_internal.set(ob.gc_internal.get() + 1);
                 }
-                if let Some((ie, _)) = &bind.import_ref {
+                if let Some((ie, _)) = bind.import_ref.as_deref() {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(ie) as usize)) {
                         s_internal[k] += 1;
                     }
@@ -4924,7 +4945,7 @@ impl Interp {
                         stack.push(o.clone());
                     }
                 }
-                if let Some((ie, _)) = &bind.import_ref {
+                if let Some((ie, _)) = bind.import_ref.as_deref() {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(ie) as usize)) {
                         if !s_mark[k] {
                             s_mark[k] = true;
@@ -7391,7 +7412,7 @@ impl Interp {
             // would only shadow an (equally unread) outer one.
             if scan & crate::ast::SCAN_NEW_TARGET != 0 {
                 scope.borrow_mut().vars.insert(
-                    "%newtarget%".to_string(),
+                    "%newtarget%",
                     Binding {
                         value: self.new_target.clone(),
                         mutable: false,
@@ -7427,7 +7448,7 @@ impl Interp {
                     }
                 };
                 scope.borrow_mut().vars.insert(
-                    "this".to_string(),
+                    "this",
                     Binding {
                         value: this_val,
                         mutable: false,
@@ -7448,7 +7469,7 @@ impl Interp {
                         Value::Obj(ao.clone());
                 }
                 scope.borrow_mut().vars.insert(
-                    "arguments".to_string(),
+                    "arguments",
                     Binding {
                         value: Value::Obj(ao),
                         mutable: true,
@@ -7468,7 +7489,7 @@ impl Interp {
             // eval in a nested arrow, which resolves this marker lexically long after the call.
             if func.is_method || self.class_info.contains_key(&(Rc::as_ptr(fn_obj) as usize)) {
                 scope.borrow_mut().vars.insert(
-                    "%superpropok%".to_string(),
+                    "%superpropok%",
                     Binding::data(Value::Bool(true), false, true),
                 );
             }
@@ -7826,18 +7847,22 @@ impl Interp {
         let suspend = coro.resume(self, signal);
         match suspend {
             Suspend::Await(awaited) => {
-                self.generators.insert(key, coro); // still running
-                                                   // Await → PromiseResolve(%Promise%, value); its abrupt (a poisoned `constructor`
-                                                   // getter) throws at the `await` itself.
+                self.generators.insert(key, coro);
+                // A primitive cannot be a thenable. Its internal wrapper would
+                // already be fulfilled, so queue the same reaction directly.
+                if !matches!(awaited, Value::Obj(_)) {
+                    self.microtasks
+                        .push_back(Reaction::Await(promise).job(awaited, true));
+                    return;
+                }
+                // PromiseResolve can throw at the await via a constructor getter.
                 let px = match self.promise_resolve_checked(awaited) {
                     Ok(p) => p,
                     Err(e) => {
                         return self.drive_async(key, promise, crate::coroutine::Resume::Throw(e))
                     }
                 };
-                let on_f = self.make_async_reaction(&promise, true);
-                let on_r = self.make_async_reaction(&promise, false);
-                self.promise_then(&px, on_f, on_r);
+                self.attach_reaction(&px, Reaction::Await(promise));
             }
             Suspend::Yield(v) => self.resolve_promise(&promise, v),
             Suspend::Done(v) => self.resolve_promise(&promise, v),
@@ -8026,22 +8051,6 @@ impl Interp {
         let p = self.new_promise();
         self.resolve_promise(&p, v);
         Ok(p)
-    }
-
-    /// A bound reaction that re-drives the async coroutine when the awaited promise settles.
-    fn make_async_reaction(&mut self, promise: &Value, fulfil: bool) -> Value {
-        let target = self.make_native(
-            "",
-            1,
-            if fulfil {
-                crate::builtins::async_react_fulfil
-            } else {
-                crate::builtins::async_react_reject
-            },
-        );
-        let bound = Object::new(Some(self.function_proto.clone()));
-        bound.borrow_mut().call = Callable::bound(target, promise.clone(), vec![promise.clone()]);
-        Value::Obj(bound)
     }
 
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &Env) -> Result<(), Abrupt> {

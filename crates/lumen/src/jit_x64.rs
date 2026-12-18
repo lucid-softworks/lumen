@@ -2176,7 +2176,7 @@ fn emit_code(
                 a.store_pair_r15(i32::from(*slot) * 16);
                 a.add_sp(-16);
             }
-            Op::StoreLocal(slot) => {
+            Op::StoreLocal(slot) | Op::Tdz(slot) => {
                 let slow = a.label();
                 let commit = a.label();
                 let exit = a.label();
@@ -2192,9 +2192,16 @@ fn emit_code(
                     a.jcc(0x83, slow);
                 }
                 a.bind(commit);
-                a.load_pair_r13(-16); // move, including refcounted values
-                a.store_pair_r15(off);
-                a.add_sp(-16);
+                if matches!(op, Op::Tdz(_)) {
+                    // The old slot has been released just as for StoreLocal.
+                    // Empty has no payload and consumes no stack operand.
+                    a.mem(&[0x41, 0xc6], 0x87, off);
+                    a.bytes(&[1]);
+                } else {
+                    a.load_pair_r13(-16); // move, including refcounted values
+                    a.store_pair_r15(off);
+                    a.add_sp(-16);
+                }
                 cold.push((slow, exit, H_EXEC, pc as u32));
                 a.bind(exit);
             }

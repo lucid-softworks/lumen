@@ -144,3 +144,29 @@ pub fn op_dirname(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     };
     Ok(Value::str(dirname))
 }
+
+pub fn op_basename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = path_arg(ctx, args, 0, "path")?.trim_end_matches('/');
+    Ok(Value::str(path.rsplit('/').next().unwrap_or_default()))
+}
+
+/// The JS wrapper resolves both arguments in order, including observable
+/// process.cwd() calls. Compare whole components without allocating JS arrays.
+pub fn op_relative(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let from = path_arg(ctx, args, 0, "from")?;
+    let to = path_arg(ctx, args, 1, "to")?;
+    let mut left = from.split('/').filter(|s| !s.is_empty()).peekable();
+    let mut right = to.split('/').filter(|s| !s.is_empty()).peekable();
+    while left.peek().is_some() && left.peek() == right.peek() {
+        left.next();
+        right.next();
+    }
+    let mut result = String::new();
+    for component in left.map(|_| "..").chain(right) {
+        if !result.is_empty() {
+            result.push('/');
+        }
+        result.push_str(component);
+    }
+    Ok(Value::from_string(result))
+}

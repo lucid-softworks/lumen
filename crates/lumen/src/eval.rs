@@ -437,19 +437,7 @@ operations! {
             return Ok(Value::Undefined);
         }
         let idx = self.eval(index, env)?;
-        // GetValue: ToObject(base) throws before ToPropertyKey coerces the key.
-        if matches!(base, Value::Undefined | Value::Null) {
-            return Err(
-                self.throw("TypeError", "cannot read property of null or undefined")
-            );
-        }
-        if let (Value::Obj(o), Value::Num(n)) = (&base, &idx) {
-            if let Some(v) = self.fast_get_elem(o, *n) {
-                return Ok(v);
-            }
-        }
-        let key = self.to_property_key(&idx)?;
-        self.get_member(&base, &key)
+        crate::bytecode::get_element(self, &base, &idx)
     },
     op_expr_call: Expr::Call {
         callee,
@@ -487,6 +475,28 @@ impl Interp {
                 Ok(())
             }
             Pattern::Array(elems) => {
+                // A lexical pair binds without calling user code. The same guarded dense
+                // walk as DestructureArr checks @@iterator, next, return and both reads.
+                if let (
+                    BindMode::Lexical(constant),
+                    [ArrayPatElem::Elem {
+                        pattern: Pattern::Ident(a),
+                        default: None,
+                    }, ArrayPatElem::Elem {
+                        pattern: Pattern::Ident(b),
+                        default: None,
+                    }],
+                ) = (mode, elems.as_slice())
+                {
+                    if let Some(mut pair) =
+                        crate::bytecode::array_destructure::try_dense(self, &value, 2)
+                    {
+                        let second = pair.pop().unwrap();
+                        self.init_lexical(a, pair.pop().unwrap(), constant, env);
+                        self.init_lexical(b, second, constant, env);
+                        return Ok(());
+                    }
+                }
                 // Iterate lazily, pulling only what the pattern needs and closing the iterator when
                 // we stop early (or on an abrupt completion).
                 let (iter, next) = self.get_iterator(&value)?;
@@ -689,8 +699,11 @@ impl Interp {
             }
             return Ok(v);
         }
-        let scope = new_scope(Some(parent.clone()));
-        self.declare_block_lexicals(stmts, &scope, true);
+        self.exec_lexical_block(stmts, &new_scope(Some(parent.clone())))
+    }
+
+    fn exec_lexical_block(&mut self, stmts: &[Stmt], scope: &Env) -> Completion {
+        self.declare_block_lexicals(stmts, scope, true);
         // A block is a disposal boundary only when it actually declares a `using` resource.
         let has_using = stmts.iter().any(stmt_declares_using);
         if has_using {
@@ -701,7 +714,7 @@ impl Interp {
         let mut v = Value::Empty;
         let mut result = Ok(Value::Empty);
         for s in stmts {
-            match self.exec_stmt(s, &scope) {
+            match self.exec_stmt(s, scope) {
                 Ok(sv) => {
                     if !matches!(sv, Value::Empty) {
                         v = sv;
@@ -913,22 +926,28 @@ impl Interp {
                     decls,
                 } => {
                     for (pat, _) in decls {
-                        let mut names = Vec::new();
-                        pattern_idents(pat, &mut names);
-                        for name in names {
-                            let mut b = scope.borrow_mut();
-                            b.lexical_names.push(name.clone());
-                            b.vars.insert(
-                                name,
-                                Binding {
-                                    value: Value::Undefined,
-                                    mutable: true,
-                                    strict_immutable: false,
-                                    initialized: false,
-                                    import_ref: None,
-                                    deletable: false,
-                                },
-                            );
+                        let mut scope = scope.borrow_mut();
+                        let mut declare = |name: &str| {
+                            // Sloppy eval tests intervening blocks directly through vars.
+                            // Only its variable environment needs a separate lexical list.
+                            if scope.var_boundary {
+                                scope.lexical_names.push(name.to_owned());
+                            }
+                            let tdz = Binding::data(Value::Undefined, true, false);
+                            if let Some(slot) = scope.vars.get_mut(name) {
+                                *slot = tdz;
+                            } else {
+                                scope.vars.insert(name, tdz);
+                            }
+                        };
+                        if let Pattern::Ident(name) = pat {
+                            declare(name);
+                        } else {
+                            let mut names = Vec::new();
+                            pattern_idents(pat, &mut names);
+                            for name in names {
+                                declare(&name);
+                            }
                         }
                     }
                 }
@@ -1462,9 +1481,86 @@ impl Interp {
             // A failure in the iteration step itself (next throwing, a non-object result, or a
             // `value` getter throwing) marks the iterator done: it is NOT closed.
             let mut step_failed = false;
+            let reuse = matches!(decl, Some(DeclKind::Let | DeclKind::Const))
+                && matches!(left, Pattern::Ident(_));
+            let collection = self.collection_next_intrinsic(&next);
+            let entry_names = match (left, mode) {
+                (Pattern::Array(elems), BindMode::Lexical(constant))
+                    if collection && dispose.is_none() =>
+                {
+                    match elems.as_slice() {
+                        [ArrayPatElem::Elem {
+                            pattern: Pattern::Ident(a),
+                            default: None,
+                        }, ArrayPatElem::Elem {
+                            pattern: Pattern::Ident(b),
+                            default: None,
+                        }] => Some((a, b, constant)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            // Both a plain identifier and a guarded collection pair bind
+            // without running user code. Share the body scope only when
+            // none of its lexical declarations shadow a head binding.
+            let heads = match (left, entry_names) {
+                (Pattern::Ident(name), _) if reuse => Some((name, name)),
+                (_, Some((a, b, _))) => Some((a, b)),
+                _ => None,
+            };
+            let shared_block = match (heads, body) {
+                (Some((a, b)), Stmt::Block(stmts))
+                    if stmts.iter().any(block_declares_lexical)
+                        && stmts.iter().all(|stmt| match stmt {
+                            Stmt::VarDecl {
+                                kind: DeclKind::Let | DeclKind::Const,
+                                decls,
+                            } => decls
+                                .iter()
+                                .all(|(p, _)| matches!(p, Pattern::Ident(n) if n != a && n != b)),
+                            _ => !block_declares_lexical(stmt),
+                        }) =>
+                {
+                    Some(stmts)
+                }
+                _ => None,
+            };
+            let mut spare: Option<Env> = None;
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
-                let v = match me.iterator_step(&iter, &next)? {
+                let step = if collection {
+                    match me.collection_step(&iter).map_err(Abrupt::Throw)? {
+                        Some((k, Some(v))) => {
+                            // An entries() array is fresh. Recheck its iterator and
+                            // close behavior each time, since the body may change them.
+                            if let Some((a, b, constant)) = entry_names {
+                                if crate::bytecode::array_destructure::literal_iterator(me)
+                                    .is_some()
+                                {
+                                    step_failed = false;
+                                    let scope = new_scope(Some(env.clone()));
+                                    me.init_lexical(a, k, constant, &scope);
+                                    me.init_lexical(b, v, constant, &scope);
+                                    let result = match shared_block {
+                                        Some(stmts) => me.exec_lexical_block(stmts, &scope),
+                                        None => me.exec_stmt(body, &scope),
+                                    };
+                                    return result.map(LoopStep::Continue);
+                                }
+                            }
+                            Some(me.make_array(vec![k, v]))
+                        }
+                        Some((v, None)) => Some(v),
+                        None => None,
+                    }
+                } else {
+                    match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
+                        Some(value) => Some(value),
+                        None => me.iterator_step(&iter, &next)?,
+                    }
+                };
+                let v = match step {
                     Some(x) => x,
                     None => {
                         exhausted = true;
@@ -1472,8 +1568,22 @@ impl Interp {
                     }
                 };
                 step_failed = false;
-                let iter_env = new_scope(Some(env.clone()));
-                let bv = me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?;
+                // A plain identifier is initialized before any user code can run.
+                // Reuse its slot only if the previous body left no closure or
+                // child environment referring to it. Patterns may run defaults
+                // during binding and must start with a fresh environment.
+                let iter_env = spare.take().unwrap_or_else(|| new_scope(Some(env.clone())));
+                // A customized iterator can fall back to destructuring
+                // with observable binding steps. Keep its body scope separate.
+                let bv = if let Some(stmts) = shared_block.filter(|_| reuse) {
+                    me.bind_pattern(left, v, &iter_env, mode)?;
+                    me.exec_lexical_block(stmts, &iter_env)?
+                } else {
+                    me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?
+                };
+                if reuse && Rc::strong_count(&iter_env) == 1 {
+                    spare = Some(iter_env);
+                }
                 Ok(LoopStep::Continue(bv))
             });
             if !(exhausted || step_failed && result.is_err()) {
@@ -2047,17 +2157,14 @@ impl Interp {
     // ----- variable binding -------------------------------------------------------------------
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
-        env.borrow_mut().vars.insert(
-            name.to_string(),
-            Binding {
-                value,
-                mutable: !is_const,
-                strict_immutable: is_const,
-                initialized: true,
-                import_ref: None,
-                deletable: false,
-            },
-        );
+        let mut scope = env.borrow_mut();
+        let binding = Binding::data(value, !is_const, true);
+        // Initializing a TDZ binding leaves its slot and name resolution intact.
+        if let Some(slot) = scope.vars.get_mut(name) {
+            *slot = binding;
+        } else {
+            scope.vars.insert(name, binding);
+        }
     }
 
     /// Whether `name` resolves to a declared-but-uninitialized (TDZ) lexical binding — following a
@@ -2069,7 +2176,11 @@ impl Interp {
             let (import_ref, uninit, found) = {
                 let b = s.borrow();
                 match b.vars.get(name) {
-                    Some(binding) => (binding.import_ref.clone(), !binding.initialized, true),
+                    Some(binding) => (
+                        binding.import_ref.as_deref().cloned(),
+                        !binding.initialized,
+                        true,
+                    ),
                     None => (None, false, false),
                 }
             };
@@ -2140,7 +2251,7 @@ impl Interp {
                     ));
                 }
                 // A live module import reads through to the exporter's binding.
-                if let Some((src_env, local)) = &binding.import_ref {
+                if let Some((src_env, local)) = binding.import_ref.as_deref() {
                     let (src_env, local) = (src_env.clone(), local.clone());
                     drop(b);
                     return Ok((self.get_var(&local, &src_env)?, None));
@@ -2622,6 +2733,16 @@ impl Interp {
     // ----- expressions ------------------------------------------------------------------------
 
     fn eval_array(&mut self, elems: &[ArrayElem], env: &Env) -> Result<Value, Abrupt> {
+        // String lists can go directly into packed storage. Keep numeric arrays
+        // on the indexed path that also maintains the JIT's numeric mirror.
+        if !elems.is_empty()
+            && elems
+                .iter()
+                .all(|e| matches!(e, ArrayElem::Item(Expr::Str(_))))
+        {
+            let values = self.eval_args(elems, env)?;
+            return Ok(self.make_array(values));
+        }
         // Holes leave the index absent (a real elision), not `undefined`.
         // Elements are created as own data properties (CreateDataProperty), so accessors on
         // Array.prototype are never consulted.
@@ -2693,46 +2814,103 @@ impl Interp {
         }
     }
 
+    pub(crate) fn define_literal_method(
+        &mut self,
+        object: Value,
+        key: Value,
+        func: &Rc<Function>,
+        kind: MemberKind,
+        env: &Env,
+    ) -> Result<(), Abrupt> {
+        let key = self.property_key_view(&key)?;
+        let Value::Obj(obj) = object else {
+            unreachable!("fresh object literal")
+        };
+        let scope = if func.scan_flags() & crate::ast::SCAN_HOME != 0 {
+            let scope = new_scope(Some(env.clone()));
+            bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+            scope
+        } else {
+            env.clone()
+        };
+        self.install_literal_method(&obj, &key, func, kind, scope);
+        Ok(())
+    }
+
+    fn install_literal_method(
+        &mut self,
+        obj: &Gc,
+        key: &str,
+        func: &Rc<Function>,
+        kind: MemberKind,
+        scope: Env,
+    ) {
+        let name = if func.name.is_none() {
+            let key = self.fn_name_for_key(key);
+            Some(Value::from_string(match kind {
+                MemberKind::Get => format!("get {key}"),
+                MemberKind::Set => format!("set {key}"),
+                _ => key,
+            }))
+        } else {
+            None
+        };
+        let f = self.make_named_function(func.clone(), scope, name.as_ref());
+        match kind {
+            MemberKind::Method => obj.borrow_mut().props.insert_data(key, f),
+            MemberKind::Get => self.define_accessor(obj, key, Some(f), None),
+            MemberKind::Set => self.define_accessor(obj, key, None, Some(f)),
+            _ => unreachable!("object literal method"),
+        }
+    }
+
     fn eval_object(&mut self, props: &[PropDef], env: &Env) -> Result<Value, Abrupt> {
-        let obj = self.new_object();
+        let obj = Object::new_with_capacity(Some(self.object_proto.clone()), props.len());
         // Methods/getters/setters carry a [[HomeObject]] (the literal itself) so `super.x` resolves
         // against the object's *current* prototype, evaluated dynamically at access time.
-        let home_env = new_scope(Some(env.clone()));
-        bind(&home_env, "%homeobject%", Value::Obj(obj.clone()));
+        let home = std::cell::OnceCell::new();
+        let home_env = |func: &Function| {
+            if func.scan_flags() & crate::ast::SCAN_HOME == 0 {
+                return env.clone();
+            }
+            home.get_or_init(|| {
+                let scope = new_scope(Some(env.clone()));
+                bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+                scope
+            })
+            .clone()
+        };
         for prop in props {
             match prop {
                 // A Cover reaching evaluation means the parse accepted it as part of a pattern
                 // that was then used as an expression — unreachable (the parser rejects it), but
                 // evaluate like a plain key/value for robustness.
                 PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
-                    let k = self.eval_prop_key(key, env)?;
+                    let k = self.literal_key(key, env)?;
                     let v = self.eval(value, env)?;
                     if is_anonymous_fn(value) {
                         let name = self.fn_name_for_key(&k);
                         self.set_fn_name(&v, &name);
                     }
-                    obj.borrow_mut().props.insert(k, Property::plain(v));
+                    obj.borrow_mut().props.insert_data(&k, v);
                 }
                 PropDef::Method { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &name);
-                    obj.borrow_mut().props.insert(k, Property::plain(f));
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(
+                        &obj,
+                        &key,
+                        func,
+                        MemberKind::Method,
+                        home_env(func),
+                    );
                 }
                 PropDef::Getter { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &format!("get {name}"));
-                    self.define_accessor(&obj, &k, Some(f), None);
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(&obj, &key, func, MemberKind::Get, home_env(func));
                 }
                 PropDef::Setter { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &format!("set {name}"));
-                    self.define_accessor(&obj, &k, None, Some(f));
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(&obj, &key, func, MemberKind::Set, home_env(func));
                 }
                 PropDef::Spread(e) => {
                     // CopyDataProperties (no excluded names) — proxy traps, symbols and string
@@ -2772,6 +2950,30 @@ impl Interp {
             .insert(key, Property::accessor_prop(get, set, true, true));
     }
 
+    /// Static names and computed string keys already have the right
+    /// representation. Keep the original owner alive through the operation.
+    fn literal_key<'a>(
+        &mut self,
+        key: &'a PropKey,
+        env: &Env,
+    ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
+        match key {
+            PropKey::Ident(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            PropKey::Str(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            _ => self.eval_prop_key(key, env).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn property_key_view<'a>(
+        &mut self,
+        key: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
+        match key {
+            Value::Str(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            _ => self.to_property_key(key).map(std::borrow::Cow::Owned),
+        }
+    }
+
     fn eval_prop_key(&mut self, key: &PropKey, env: &Env) -> Result<String, Abrupt> {
         match key {
             PropKey::Ident(s) => Ok(s.clone()),
@@ -2789,7 +2991,7 @@ impl Interp {
         args: &[ArrayElem],
         env: &Env,
     ) -> Result<Vec<Value>, Abrupt> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(args.len());
         for a in args {
             match a {
                 ArrayElem::Item(e) => out.push(self.eval(e, env)?),
@@ -3249,12 +3451,30 @@ impl Interp {
             self.short_circuit = true;
             return Ok(Value::Undefined);
         }
-        let argv = self.eval_args(args, env)?;
-        if !func.is_callable() {
-            let desc = describe_callee(callee);
-            return Err(self.throw("TypeError", format!("{desc} is not a function")));
+        // Evaluate the arguments even when the callee is invalid. Small
+        // ordinary calls can borrow a stack slice instead of allocating a Vec.
+        let call = |me: &mut Self, argv: &[Value]| {
+            if !func.is_callable() {
+                let desc = describe_callee(callee);
+                return Err(me.throw("TypeError", format!("{desc} is not a function")));
+            }
+            me.call(func, this, argv)
+        };
+        match args {
+            [] => call(self, &[]),
+            [ArrayElem::Item(a)] => {
+                let arg = self.eval(a, env)?;
+                call(self, std::slice::from_ref(&arg))
+            }
+            [ArrayElem::Item(a), ArrayElem::Item(b)] => {
+                let argv = [self.eval(a, env)?, self.eval(b, env)?];
+                call(self, &argv)
+            }
+            _ => {
+                let argv = self.eval_args(args, env)?;
+                call(self, &argv)
+            }
         }
-        self.call(func, this, &argv)
     }
 
     /// `await v`: if `v` is a promise, drain microtasks to settle it, then return its value (or
@@ -3377,7 +3597,7 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     self.microtasks.push_back(crate::interpreter::Job {
-                        handler: runner,
+                        handler: Some(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
@@ -3424,14 +3644,9 @@ impl Interp {
             self.unhandled_rejections
                 .insert(ptr, (promise.clone(), value.clone()));
         }
-        for (on_f, on_r, result) in reactions {
-            let handler = if fulfilled { on_f } else { on_r };
-            self.microtasks.push_back(Job {
-                handler,
-                result,
-                value: value.clone(),
-                fulfilled,
-            });
+        for reaction in reactions {
+            self.microtasks
+                .push_back(reaction.job(value.clone(), fulfilled));
         }
     }
 
@@ -3451,36 +3666,19 @@ impl Interp {
         on_r: Value,
         result: Value,
     ) {
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        let status = self.promises.get(&ptr).map(|s| s.status).unwrap_or(0);
-        // Attaching a handler marks the rejection handled (HostPromiseRejectionTracker "handle").
+        self.attach_reaction(promise, Reaction::Then { on_f, on_r, result });
+    }
+
+    pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
+        let Value::Obj(obj) = promise else { return };
+        let ptr = Rc::as_ptr(obj) as usize;
         self.unhandled_rejections.remove(&ptr);
-        match status {
-            0 => {
-                if let Some(s) = self.promises.get_mut(&ptr) {
-                    s.reactions.push((on_f, on_r, result.clone()));
-                }
-            }
-            1 => {
-                let v = self.promises[&ptr].value.clone();
-                self.microtasks.push_back(Job {
-                    handler: on_f,
-                    result: result.clone(),
-                    value: v,
-                    fulfilled: true,
-                });
-            }
-            _ => {
-                let v = self.promises[&ptr].value.clone();
-                self.microtasks.push_back(Job {
-                    handler: on_r,
-                    result: result.clone(),
-                    value: v,
-                    fulfilled: false,
-                });
+        if let Some(state) = self.promises.get_mut(&ptr) {
+            if state.status == 0 {
+                state.reactions.push(reaction);
+            } else {
+                self.microtasks
+                    .push_back(reaction.job(state.value.clone(), state.status == 1));
             }
         }
     }
@@ -3541,12 +3739,20 @@ impl Interp {
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job) {
-        if job.handler.is_callable() {
-            match self.call(
-                job.handler.clone(),
-                Value::Undefined,
-                std::slice::from_ref(&job.value),
-            ) {
+        let Some(handler) = job.handler else {
+            if let Value::Obj(obj) = &job.result {
+                use crate::coroutine::Resume;
+                let signal = if job.fulfilled {
+                    Resume::Next(job.value)
+                } else {
+                    Resume::Throw(job.value)
+                };
+                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal);
+            }
+            return;
+        };
+        if handler.is_callable() {
+            match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
                 Ok(r) => self.resolve_promise(&job.result, r),
                 Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
                 Err(_) => {}
@@ -4937,7 +5143,7 @@ impl Interp {
         Ok(rest)
     }
 
-    fn copy_data_properties_into(
+    pub(crate) fn copy_data_properties_into(
         &mut self,
         rest: &Gc,
         value: &Value,
@@ -4968,6 +5174,15 @@ impl Interp {
         }
         match value {
             Value::Obj(src) => {
+                if excluded.is_empty() && !Rc::ptr_eq(src, rest) {
+                    let source = src.borrow();
+                    if source.ic_plain.get()
+                        && matches!(source.exotic, Exotic::None)
+                        && source.props.spread_into_empty(&mut rest.borrow_mut().props)
+                    {
+                        return Ok(());
+                    }
+                }
                 let keys = src.borrow().props.ordered_keys();
                 for k in keys {
                     if is_excluded(&k) {
@@ -5183,7 +5398,7 @@ impl Interp {
         infer_name: bool,
     ) -> Result<(), Abrupt> {
         debug_assert!(matches!(key, Value::Num(_) | Value::Str(_)));
-        let key = self.to_property_key(&key)?;
+        let key = self.property_key_view(&key)?;
         if infer_name {
             let name = self.fn_name_for_key(&key);
             self.set_fn_name(&value, &name);
@@ -5191,10 +5406,7 @@ impl Interp {
         let Value::Obj(object) = object else {
             unreachable!("fresh object literal")
         };
-        object
-            .borrow_mut()
-            .props
-            .insert(key, Property::plain(value));
+        object.borrow_mut().props.insert_data(&key, value);
         Ok(())
     }
 
@@ -6916,7 +7128,7 @@ enum LoopStep {
 /// Insert an initialized, mutable binding into `env` (used for the hidden `%super*%`/`this` slots).
 pub(crate) fn bind(env: &Env, name: &str, value: Value) {
     env.borrow_mut().vars.insert(
-        name.to_string(),
+        name,
         Binding {
             value,
             mutable: true,
@@ -7622,7 +7834,11 @@ impl Interp {
                     let (initialized, value, import) = {
                         let b = s.borrow();
                         match b.vars.get(name.as_str()) {
-                            Some(bd) => (bd.initialized, bd.value.clone(), bd.import_ref.clone()),
+                            Some(bd) => (
+                                bd.initialized,
+                                bd.value.clone(),
+                                bd.import_ref.as_deref().cloned(),
+                            ),
                             None => return self.get_var(name, s),
                         }
                     };

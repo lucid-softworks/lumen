@@ -803,16 +803,17 @@ fn generators() {
     );
 }
 
+fn after(setup: &str, read: &str) -> String {
+    let mut e = Engine::new();
+    e.eval(setup, false).expect("setup");
+    match e.eval(read, false).expect("read") {
+        Completion::Value(v) => v,
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
 #[test]
 fn async_functions() {
-    fn after(setup: &str, read: &str) -> String {
-        let mut e = Engine::new();
-        e.eval(setup, false).expect("setup");
-        match e.eval(read, false).expect("read") {
-            Completion::Value(v) => v,
-            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
-        }
-    }
     assert_eq!(
         run("async function f(){ return 5; } typeof f().then"),
         "function"
@@ -832,6 +833,47 @@ fn async_functions() {
         "9"
     );
     assert_eq!(after("var r; async function f(){ try { await Promise.reject('e'); } catch(x){ return 'caught'; } } f().then(v=>{r=v;});", "r"), "caught");
+}
+
+#[test]
+fn await_resumes_in_reaction_order_and_forwards_failures() {
+    assert_eq!(
+        after(
+            r#"
+        var order = [], resolve;
+        var pending = new Promise(r => { resolve = r; });
+        pending.then(() => order.push("before"));
+        async function run() {
+            order.push(await pending);
+            try { await Promise.reject("caught"); } catch (e) { order.push(e); }
+            order.push(await 42);
+            return "done";
+        }
+        run().then().then(x => order.push(x));
+        pending.then(() => order.push("after"));
+        resolve("resume");
+        order.push("sync");
+        Promise.resolve().then(() => order.push("tick"));
+    "#,
+            "order.join()"
+        ),
+        "sync,before,resume,after,tick,caught,42,done"
+    );
+}
+
+#[test]
+fn direct_eval_checks_both_function_and_nested_block_bindings() {
+    for declaration in ["const x = 1", "let [x] = [1]", "let {x} = {x:1}"] {
+        for block in [
+            format!("{declaration}; eval('var x')"),
+            format!("{{{declaration}; eval('var x')}}"),
+        ] {
+            assert_eq!(
+                throws(&format!("function f(){{{block}}} f()")),
+                "SyntaxError"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1322,6 +1364,28 @@ fn destructuring_assignment() {
     );
     assert_eq!(run("var a,b; [a,,b]=[1,2,3]; a+','+b"), "1,3");
     assert_eq!(run("var a,b; [[a],{x:b}]=[[7],{x:8}]; a+','+b"), "7,8");
+}
+
+#[test]
+fn interpreted_literals_preserve_order_holes_and_home_object() {
+    assert_eq!(
+        run(r#"
+        const log = [];
+        const put = x => {log.push(x);return x};
+        const data = [put(1), put(2), put(3)];
+        const sparse = [, ...data];
+        function names(){return ["a","b","c"];}
+        const first = names();
+        first[0] = "changed";
+        if(names().join() !== "a,b,c") throw "shared";
+        const obj = {data, get value(){return super.x}, m(){return super.x+1}};
+        Object.setPrototypeOf(obj, {x: 4});
+        const before = obj.value;
+        Object.setPrototypeOf(obj, {x: 5});
+        [log.join(""), 0 in sparse, sparse[3], before, obj.value, obj.m()].join()
+    "#),
+        "123,false,3,4,5,6"
+    );
 }
 
 #[test]
@@ -8694,6 +8758,150 @@ fn template_octal_escape() {
     assert_eq!(run("`\\t`.length"), "1");
 }
 #[test]
+fn descriptor_inheritance_and_getter_order() {
+    assert_eq!(
+        run(r#"
+        const proto = {value: 4, configurable: true, writable: false};
+        const d = Object.create(proto);
+        d.enumerable=true; d.writable=true;
+        const obj=Object.defineProperty({}, "x", d);
+        obj.x++;
+        let seen="";
+        const dynamic = {get enumerable(){seen+="e"; this.value=9;return true},
+                         get configurable(){seen+="c";return false}};
+        Object.defineProperty(obj,"y",dynamic);
+        [obj.x,obj.y,seen,Object.keys(obj).join()].join("/")
+    "#),
+        "5/9/ec/x,y"
+    );
+}
+#[test]
+fn jit_resets_lexical_slots_on_every_loop_entry() {
+    let script = r#"
+        function visit(values) {
+            let caught = 0;
+            for (let i = 0; i < values.length; ++i) {
+                try { if (typeof local !== 'undefined') return -1; }
+                catch (e) { if (e.name === 'ReferenceError') ++caught; }
+                const local = values[i];
+                if (local !== values[i]) return -2;
+            }
+            return caught;
+        }
+        const values = [{}, 'text', Symbol(), 7n, 3, true, undefined, null];
+        let total = 0;
+        for (let i = 0; i < 200; ++i) total += visit(values);
+        total
+    "#;
+    assert_eq!(run_jit(script), "1600");
+}
+
+#[test]
+fn for_of_preserves_captured_iterations() {
+    assert_eq!(
+        run(r#"
+        let a=[];
+        for (const x of [1,2,3,4]) {
+            try { a.push(y); } catch(e) { a.push(e.name); }
+            const y=x+1;
+            if (x===2) a.push(()=>x+y);
+        }
+        [a[2](),a[1],a[4]].join()
+    "#),
+        "5,ReferenceError,ReferenceError"
+    );
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2]) { const x=7; a.push(x); } a.join()"),
+        "7,7"
+    );
+    assert_eq!(run("let a=[]; for(let x of [1,2,3,4,5]) { x++; if(x%2) a.push(()=>++x); } [a[0](),a[1](),a[0]()].join()"), "4,6,5");
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2,3,4]) { if(x===2) a.push(eval('()=>x')); } a[0]()"),
+        "2"
+    );
+}
+#[test]
+fn object_methods_keep_home_for_arrows_parameters_and_eval() {
+    let source = r#"
+        function factory(x) {
+            return {
+                simple() { return x; },
+                arrow() { return () => super.x; },
+                arg(v = super.x) { return v; },
+                dynamic() { return eval('super.x'); },
+                get prop() { return super.x; },
+                set prop(v) { super.x = v; }
+            };
+        }
+        let o = factory(7);
+        Object.setPrototypeOf(o, {x: 2});
+        let read = o.arrow();
+        let first = o.arg();
+        Object.setPrototypeOf(o, {x: 4});
+        let d = Object.getOwnPropertyDescriptor(o, 'prop');
+        let plain = { plain() { return this; } };
+        [first, read(), o.dynamic(), o.prop, o.simple(), o.simple.name,
+         d.get.name, d.set.name, plain.plain.name, plain.plain() === plain,
+         'prototype' in plain.plain].join()
+    "#;
+    let expected = "2,4,4,4,7,simple,get prop,set prop,plain,true,false";
+    assert_eq!(run(source), expected);
+    assert_eq!(run_jit(source), expected);
+}
+
+#[test]
+fn collection_pair_closures_keep_each_body_scope() {
+    let script = r#"
+        const getters = [];
+        const map = new Map([['a', 3], ['b', 8]]);
+        for (const [key, value] of map.entries()) {
+            let count = 0;
+            getters.push(() => key + (value + count++));
+        }
+        for (const [key, value] of map.entries()) {
+            const key = 'shadow';
+            getters.push(() => key + value);
+        }
+        [getters[0](), getters[1](), getters[0](), getters[2](), getters[3]()].join()
+    "#;
+    assert_eq!(run(script), "a3,b8,a4,shadow3,shadow8");
+    assert_eq!(run_jit(script), "a3,b8,a4,shadow3,shadow8");
+}
+
+#[test]
+fn collection_iteration_observes_mutations_next_and_close() {
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]);
+        const saved = Array.prototype[Symbol.iterator];
+        let seen="";
+        for (const [k,v] of map.entries()) {
+            seen += k+":"+v+";";
+            Array.prototype[Symbol.iterator] = function*(){yield 8;yield 9};
+        }
+        Array.prototype[Symbol.iterator] = saved;
+        seen
+    "#),
+        "1:2;8:9;"
+    );
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]), out = [];
+        const iter = map.entries();
+        iter.return = () => {out.push('closed'); return {}};
+        for (const [k,v] of iter) {
+            out.push(k,v);
+            if(k===1) {map.delete(3); map.set(5,6)} else break;
+        }
+        const custom = new Set([9]).values();
+        custom.next = () => ({value: 12, done: false});
+        for(const v of custom) {out.push(v); break}
+        out.join()
+    "#),
+        "1,2,5,6,closed,12"
+    );
+}
+#[test]
 fn for_of_member_target() {
     assert_eq!(run("var o={}; for (o.p of [1,2,3]); o.p"), "3");
     assert_eq!(run("var o={}; for (o['k'] of [9]); o.k"), "9");
@@ -10512,6 +10720,24 @@ fn async_coroutine() {
             Err(_) => "P".into(),
         }
     }
+    // The destructured parameter forces a stackful body. The second return
+    // must run its own call even if a strict caller started both functions.
+    assert_eq!(
+        two(
+            r#"
+        "use strict";
+        const calls = [];
+        function put(x) { calls.push(x); return x; }
+        async function task({x}) { await 0; return put(x); }
+        function launch(x) { const result = task({x}); return result; }
+        Promise.all([launch(1),launch(2)]).then(values => {
+            globalThis.r = values.join() + "/" + calls.join();
+        });
+    "#,
+            "r"
+        ),
+        "1,2/1,2"
+    );
     assert_eq!(
         two("globalThis.r=0;(async()=>{globalThis.r=await 5})()", "r"),
         "5"
@@ -10645,6 +10871,29 @@ fn string_search_position_and_regexp() {
     // indexOf honors the position.
     assert_eq!(run("'ABABAB'.indexOf('AB', 1)"), "2");
     assert_eq!(run("'abc'.indexOf('', 2)"), "2");
+}
+
+#[test]
+fn string_search_ascii_boundaries() {
+    assert_eq!(
+        run(r#"
+          const s = "start😀middle\uD800end";
+          [s.startsWith("start"), s.includes("middle"), s.endsWith("end", undefined),
+           s.includes("\uDE00"), s.startsWith("middle", 7), s.endsWith("middle", 13),
+           s.includes("middle", 8), "abc".endsWith("é"), "abc".includes("", Infinity),
+           "abc".startsWith("", Infinity)].join(",")
+        "#),
+        "true,true,true,true,true,true,false,false,true,true"
+    );
+    assert_eq!(
+        run(r#"
+          let calls = 0;
+          const pos = { valueOf() { calls++; return 1; } };
+          "abc".startsWith("b", pos) && "abc".endsWith("a", pos) &&
+              "abc".includes("b", pos) && calls
+        "#),
+        "3"
+    );
 }
 
 #[test]
@@ -11167,6 +11416,42 @@ fn object_assign_semantics() {
     );
     // A Proxy source is read through its ownKeys/get traps.
     assert_eq!(run("Object.assign({}, new Proxy({a:5}, {})).a"), "5");
+}
+
+#[test]
+fn descriptors_observe_mutation_and_inherited_fields_in_order() {
+    assert_eq!(
+        run(r#"
+        const proto = { value: 1, writable: true };
+        const desc = { get enumerable() { proto.value = 2; return true; } };
+        Object.setPrototypeOf(desc, proto);
+        const out = Object.defineProperty({}, "x", desc);
+        const log = [];
+        const observed = new Proxy({value: 3}, {
+            has(t,k) { log.push("?" + k); return k in t },
+            get(t,k) { log.push(k); return t[k] }
+        });
+        Object.defineProperty(out, "y", observed);
+        [out.x, out.y, Object.keys(out), ...log].join()
+    "#),
+        "2,3,x,?enumerable,?configurable,?value,value,?writable,?get,?set"
+    );
+}
+
+#[test]
+fn spread_copies_plain_data_without_sharing_writes() {
+    assert_eq!(
+        run(r#"
+        const src = {first: 1, second: 2, third: 3};
+        const a = {...src};
+        const b = {...src, first: 4};
+        a.second = 8;
+        delete src.third;
+        const c = {...src, ...{second: 9}};
+        [Object.keys(a), a.second, b.first, b.second, b.third, c.second, src.second].join()
+    "#),
+        "first,second,third,8,4,2,3,9,2"
+    );
 }
 
 #[test]

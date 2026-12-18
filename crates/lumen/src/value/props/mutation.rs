@@ -90,7 +90,7 @@ impl Props {
         debug_assert!(self.entries.len() < INDEX_THRESHOLD);
         debug_assert!(canonical_index(&key).is_none());
         debug_assert!(self.elems.0.is_none());
-        #[cfg(not(target_arch="x86_64"))]
+        #[cfg(not(target_arch = "x86_64"))]
         self.reserve_entry();
         self.entries.push((key, prop));
     }
@@ -157,18 +157,31 @@ impl Props {
                 }
             }
         } else {
-            let key = key.into();
-            self.note_structural();
             let slot = self.entries.len();
+            // Repeated small records can reuse both the key and the edge. Keep
+            // index-like names on the normal path for array mirrors and holes.
+            let (key, next_shape) = if slot < INDEX_THRESHOLD
+                && name.len() <= 64
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                super::shapes::named_transition(self.shape, name)
+            } else {
+                let key = key.into();
+                let shape = if self.elem_mode.get() && canonical_index(&key).is_some() {
+                    self.shape
+                } else {
+                    shape_transition(self.shape, &key)
+                };
+                (key, shape)
+            };
+            self.note_structural();
             if let Some(index) = self.elems.index_mut() {
                 index.insert(key.clone(), slot);
             } else if self.should_build_index(&key) {
                 self.build_index();
                 self.elems.index_mut().unwrap().insert(key.clone(), slot);
             }
-            if !(self.elem_mode.get() && canonical_index(&key).is_some()) {
-                self.shape = shape_transition(self.shape, &key);
-            }
+            self.shape = next_shape;
             if &*key == "length" {
                 self.len_slot.set(slot as u32);
             } else if &*key == "prototype" {

@@ -1780,6 +1780,28 @@ fn web_serve_roundtrip_over_loopback() {
 // ---- lumen-node (node: compat; the runtime assembles it) ----
 
 #[test]
+fn posix_path_components_and_relative_edges() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const p = require("node:path").posix;
+        console.log(p.basename("/a///hé.js//", ".js"), p.basename("///") === "");
+        console.log(p.relative("/a/b", "/a/bb/é"), p.relative("/a/b", "/"));
+        console.log(p.relative("/", "/x/y"), p.relative("/a", "/a/") === "");
+        const original = p.resolve;
+        let count = 0;
+        p.resolve = s => { count++; return original("/base", s); };
+        console.log(p.relative("a/b", "a/c"), count);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["hé true", "../bb/é ../..", "x/y true", "../c 2"]
+    );
+}
+
+#[test]
 fn node_path_and_os_builtins() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
@@ -1959,6 +1981,34 @@ fn node_run_main_dirname_and_module() {
     let (mut rt, out, _err) = test_runtime();
     rt.run_main(&entry.to_string_lossy()).expect("runs");
     assert_eq!(out.lines(), ["true", "true", "true"]);
+}
+
+#[test]
+fn optional_stat_observes_creation_and_removal() {
+    let dir = TempDir::new("optional-stat");
+    let path = dir.path("entry");
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+            const f = require("node:fs"), path = {path:?};
+            const optional = {{ throwIfNoEntry: false }};
+            for (const lookup of [f.statSync, f.lstatSync]) {{
+                console.log(lookup(path, optional) === undefined);
+                try {{ lookup(path); }} catch (e) {{ console.log(e.code); }}
+                f.writeFileSync(path, "file");
+                console.log(lookup(path, optional).isFile());
+                f.unlinkSync(path);
+                console.log(lookup(path, optional) === undefined);
+            }}
+            "#,
+        ),
+    );
+    assert_eq!(
+        out.lines(),
+        ["true", "ENOENT", "true", "true", "true", "ENOENT", "true", "true"]
+    );
 }
 
 #[test]

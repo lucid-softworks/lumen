@@ -4368,66 +4368,106 @@ impl PartialDesc {
     }
 }
 
+/// Collect descriptor fields without a separate prototype walk for each one.
+/// Only plain data reads are safe to reorder. On an accessor or exotic object
+/// restart with ordered HasProperty/Get before invoking any user code.
+fn data_descriptor_fields(i: &Interp, obj: &Gc) -> Option<PartialDesc> {
+    let mut fields = PartialDesc::default();
+    let mut current = Some(obj.clone());
+    for _ in 0..3 {
+        let Some(object) = current else {
+            return Some(fields);
+        };
+        let b = object.borrow();
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.entry_at(16).is_some()
+        {
+            return None;
+        }
+        for (name, prop) in b.props.iter() {
+            let read = || (!prop.accessor()).then(|| prop.value());
+            match &**name {
+                "enumerable" if fields.enumerable.is_none() => {
+                    fields.enumerable = Some(i.to_boolean(&read()?))
+                }
+                "configurable" if fields.configurable.is_none() => {
+                    fields.configurable = Some(i.to_boolean(&read()?))
+                }
+                "writable" if fields.writable.is_none() => {
+                    fields.writable = Some(i.to_boolean(&read()?))
+                }
+                "value" if fields.value.is_none() => fields.value = Some(read()?),
+                "get" if fields.get.is_none() => fields.get = Some(read()?),
+                "set" if fields.set.is_none() => fields.set = Some(read()?),
+                _ => {}
+            }
+        }
+        current = b.proto.clone();
+    }
+    None
+}
+
 /// Read + validate a descriptor object into a PartialDesc (ToPropertyDescriptor).
 fn build_partial(i: &mut Interp, desc: &Value) -> Result<PartialDesc, Abrupt> {
     let o = match desc {
         Value::Obj(o) => o.clone(),
         _ => return Err(i.throw("TypeError", "Property description must be an object")),
     };
-    // ToPropertyDescriptor reads each field with HasProperty/Get (both trap-aware — the
-    // descriptor may itself be a proxy), in the spec's field order: enumerable, configurable,
-    // value, writable, get, set.
-    let base = Value::Obj(o.clone());
-    let bool_field = |i: &mut Interp, k: &str| -> Result<Option<bool>, Abrupt> {
-        if i.js_has_property(&base, k)? {
-            let v = i.get_member(&base, k)?;
-            Ok(Some(i.to_boolean(&v)))
-        } else {
+    let fields = if let Some(fields) = data_descriptor_fields(i, &o) {
+        fields
+    } else {
+        // ToPropertyDescriptor reads each field with HasProperty/Get (both trap-aware — the
+        // descriptor may itself be a proxy), in the spec's field order: enumerable, configurable,
+        // value, writable, get, set.
+        // A plain data lookup proves both presence and value. Check each field only
+        // when its turn arrives, since a preceding getter can change the prototype.
+        let field = |i: &mut Interp, key: &str| -> Result<Option<Value>, Abrupt> {
+            if let Some(result) = crate::bytecode::array_destructure::plain_lookup(&o, key) {
+                return Ok(result);
+            }
+            if i.js_has_property(desc, key)? {
+                return i.get_member(desc, key).map(Some);
+            }
             Ok(None)
+        };
+        let enumerable = field(i, "enumerable")?.map(|v| i.to_boolean(&v));
+        let configurable = field(i, "configurable")?.map(|v| i.to_boolean(&v));
+        let value = field(i, "value")?;
+        let writable = field(i, "writable")?.map(|v| i.to_boolean(&v));
+        let get = field(i, "get")?;
+        let set = field(i, "set")?;
+        PartialDesc {
+            value,
+            get,
+            set,
+            writable,
+            enumerable,
+            configurable,
         }
     };
-    let enumerable = bool_field(i, "enumerable")?;
-    let configurable = bool_field(i, "configurable")?;
-    let value = if i.js_has_property(&base, "value")? {
-        Some(i.get_member(&base, "value")?)
-    } else {
-        None
-    };
-    let writable = bool_field(i, "writable")?;
-    let get = if i.js_has_property(&base, "get")? {
-        Some(i.get_member(&base, "get")?)
-    } else {
-        None
-    };
-    let set = if i.js_has_property(&base, "set")? {
-        Some(i.get_member(&base, "set")?)
-    } else {
-        None
-    };
+    let PartialDesc {
+        value,
+        get,
+        set,
+        writable,
+        ..
+    } = &fields;
     if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
         return Err(i.throw(
             "TypeError",
             "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
         ));
     }
-    if let Some(g) = &get {
+    if let Some(g) = get {
         if !matches!(g, Value::Undefined) && !g.is_callable() {
             return Err(i.throw("TypeError", "Getter must be a function"));
         }
     }
-    if let Some(s) = &set {
+    if let Some(s) = set {
         if !matches!(s, Value::Undefined) && !s.is_callable() {
             return Err(i.throw("TypeError", "Setter must be a function"));
         }
     }
-    Ok(PartialDesc {
-        value,
-        get,
-        set,
-        writable,
-        enumerable,
-        configurable,
-    })
+    Ok(fields)
 }
 
 /// `Number.prototype.toPrecision(p)`: `p` significant digits, fixed or exponential per the exponent.
@@ -8197,38 +8237,6 @@ fn drive_generator(
     }
 }
 
-/// Microtask reaction: the awaited promise fulfilled with `args[1]`; resume the async coroutine
-/// (whose result promise is `args[0]`, also the coroutine key).
-pub(crate) fn async_react_fulfil(
-    i: &mut Interp,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if let Value::Obj(o) = arg(args, 0) {
-        i.drive_async(
-            Rc::as_ptr(&o) as usize,
-            arg(args, 0),
-            crate::coroutine::Resume::Next(arg(args, 1)),
-        );
-    }
-    Ok(Value::Undefined)
-}
-/// Microtask reaction: the awaited promise rejected with `args[1]`; throw it at the suspended await.
-pub(crate) fn async_react_reject(
-    i: &mut Interp,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if let Value::Obj(o) = arg(args, 0) {
-        i.drive_async(
-            Rc::as_ptr(&o) as usize,
-            arg(args, 0),
-            crate::coroutine::Resume::Throw(arg(args, 1)),
-        );
-    }
-    Ok(Value::Undefined)
-}
-
 pub(crate) fn generator_next(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     drive_generator(i, &this, crate::coroutine::Resume::Next(arg(args, 0)))
 }
@@ -9041,12 +9049,21 @@ fn install_string(it: &mut Interp) {
         let out = crate::unicode_norm_impl::normalize(&cps, &form);
         Ok(Value::from_string(crate::jstr::from_code_points(&out)))
     });
+    // For these three searches an ASCII needle at the default boundary can
+    // use UTF-8 directly even in mixed text. It cannot split a multibyte scalar.
     it.def_method(&sp, "includes", 1, |i, this, args| {
         let s = this_string(i, &this)?;
         if arg_is_regexp(i, &arg(args, 0))? {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.contains(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].contains(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -9061,6 +9078,13 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.starts_with(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].starts_with(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -9075,13 +9099,19 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
-        let chars = i.units_full(&s);
-        let len = chars.len() as i64;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.ends_with(&*needle)));
+        }
+        let len = i.str_len(&s) as i64;
         // endsWith's optional argument is the END position (default = length).
         let end = match args.get(1) {
             Some(v) if !matches!(v, Value::Undefined) => str_clamp_pos(i, Some(v), len)?,
             _ => len as usize,
         };
+        if s.ascii_hint() {
+            return Ok(Value::Bool(s[..end].ends_with(&*needle)));
+        }
+        let chars = i.units_full(&s);
         let nchars = i.units_full(&needle);
         Ok(Value::Bool(
             end >= nchars.len() && chars[end - nchars.len()..end] == nchars[..],

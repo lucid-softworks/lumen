@@ -608,7 +608,7 @@ mod tests {
         assert!(path.read(&engine.interp, &child).is_none());
         parent.borrow_mut().vars.get_mut("x").unwrap().initialized = true;
         parent.borrow_mut().vars.get_mut("x").unwrap().import_ref =
-            Some((engine.interp.global_env.clone(), "x".to_string()));
+            Some(Box::new((engine.interp.global_env.clone(), "x".into())));
         assert!(path.read(&engine.interp, &child).is_none());
         parent.borrow_mut().vars.get_mut("x").unwrap().import_ref = None;
         middle.borrow_mut().with_obj = Some(Value::Undefined);

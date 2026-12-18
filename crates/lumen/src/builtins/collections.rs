@@ -21,13 +21,24 @@ use weak::install_weak;
 pub(super) fn install_collections(it: &mut Interp) {
     // %MapIteratorPrototype% / %SetIteratorPrototype%: distinct iterator prototypes (proto is
     // %IteratorPrototype%) with the right @@toStringTag and a live `next`.
-    for (key, tag) in [
-        ("%MapIteratorPrototype%", "Map Iterator"),
-        ("%SetIteratorPrototype%", "Set Iterator"),
+    for (key, tag, intrinsic) in [
+        (
+            "%MapIteratorPrototype%",
+            "Map Iterator",
+            "%MapIteratorNext%",
+        ),
+        (
+            "%SetIteratorPrototype%",
+            "Set Iterator",
+            "%SetIteratorNext%",
+        ),
     ] {
         let proto = Object::new(it.extra_protos.get("%IteratorPrototype%").cloned());
         set_to_string_tag(it, &proto, tag);
         it.def_method(&proto, "next", 0, map_set_iter_next);
+        if let Some(Value::Obj(next)) = proto.borrow().props.get("next").map(|p| p.value()) {
+            it.extra_protos.insert(intrinsic, next);
+        }
         it.extra_protos.insert(key, proto);
     }
     install_map_like(it, "Map", false, map_ctor);

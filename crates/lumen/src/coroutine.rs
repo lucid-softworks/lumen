@@ -227,7 +227,10 @@ fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
     #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
     if fiber::active() {
-        let resumed = fiber::park(msg);
+        let (interp, resumed) = fiber::park(msg);
+        // SAFETY: Fiber::resume passes the live interpreter on every handoff,
+        // and the driver stays suspended until this stack yields or returns.
+        let i = unsafe { &mut *interp };
         (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
         return resumed;
     }
@@ -362,7 +365,7 @@ fn run_job(job: Job) {
 pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
     #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
     if let Ok(stack) = fiber::stack() {
-        return Ok(Coroutine::Fiber(fiber::Fiber::new(interp, body, stack)));
+        return Ok(Coroutine::Fiber(fiber::Fiber::new(body, stack)));
     }
     let (resume_tx, resume_rx) = channel::<Resume>();
     let (suspend_tx, suspend_rx) = channel::<Suspend>();
