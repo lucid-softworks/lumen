@@ -40,6 +40,24 @@ const workloads = {
       for (const item of items) counter.add(item + seed);
       return counter.total();
     }`,
+  methods: `
+    class Scale {
+      constructor(factor) { this.factor = factor; }
+      apply(x, bias) { return x * this.factor + bias; }
+    }
+    class Shift {
+      constructor(offset) { this.offset = offset; }
+      apply(x, bias) { return x + this.offset - bias; }
+    }
+    const ops = [new Scale(3), new Shift(7)];
+    function kernel(seed) {
+      let value = seed;
+      for (let i = 0; i < 2000; i++) {
+        const op = ops[i & 1];
+        value = op.apply(value, i) & 65535;
+      }
+      return value;
+    }`,
   json: `
     const records = [];
     for (let i = 0; i < 500; i++) records.push({ id: i, name: "row-" + i, active: i % 2 === 0 });

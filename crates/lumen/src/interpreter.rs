@@ -2863,7 +2863,7 @@ impl Interp {
     /// nothing mutates the chain here, so the pointers stay valid — this removes a refcount
     /// bump+drop per hop on every property access.
     #[inline(always)]
-    fn try_ic_get(
+    pub(crate) fn try_ic_get(
         &self,
         o: &Gc,
         name: &str,
@@ -7213,6 +7213,20 @@ impl Interp {
                 return Ok(result);
             }
         }
+        if !is_construct {
+            if let Some(&(_, Some(entry))) = func.body.native {
+                if !closure.borrow().under_with {
+                    let strict = std::mem::replace(&mut self.strict, true);
+                    let field = std::mem::replace(&mut self.in_field_init_code, false);
+                    let generator = std::mem::replace(&mut self.in_async_gen_body, false);
+                    let result = entry(self, &closure, &this, args);
+                    self.in_async_gen_body = generator;
+                    self.in_field_init_code = field;
+                    self.strict = strict;
+                    return result;
+                }
+            }
+        }
         // Eligible synchronous bodies use compiled slots, with a real activation only when
         // capture analysis requires one. Compiler refusals retain the tree-walker fallback.
         // Plain and base-class constructor bodies qualify: run_constructor_on has already
@@ -8353,7 +8367,7 @@ impl Interp {
         body: &crate::ast::FunctionBody,
         env: &Env,
     ) -> Result<Value, Abrupt> {
-        if let Some(code) = body.native {
+        if let Some(&(code, _)) = body.native {
             return code(self, env, body);
         }
         for stmt in body {

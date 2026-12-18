@@ -4,6 +4,7 @@ mod lowering;
 use super::*;
 use crate::fasthash::FastMap;
 use crate::interpreter::{Completion as Flow, Env, Interp};
+use crate::value::Value;
 use crate::{
     modules::{dep_map_key, module_dependency_specifiers},
     Completion, Engine,
@@ -16,11 +17,16 @@ pub type Body = fn(
     &[Stmt],
 ) -> Result<crate::value::Value, crate::interpreter::Abrupt>;
 
+// Every linked body retains its full entry for construction and dynamic scopes.
+// The optional entry consumes a strict call's receiver and arguments directly.
+pub type Direct = fn(&mut Interp, &Env, &Value, &[Value]) -> Flow;
+pub type Entry = (Body, Option<Direct>);
+
 pub type Operation<T> = fn(&mut Interp, &T, &Env) -> Flow;
 
 /// Rust symbols are supplied by the linker, never deserialized from the image.
 pub struct Code {
-    pub bodies: &'static [Body],
+    pub bodies: &'static [Entry],
     pub statements: &'static [Operation<Stmt>],
     pub expressions: &'static [Operation<Expr>],
 }
@@ -102,9 +108,10 @@ fn read_body(r: &mut Reader, tier: crate::bytecode::Tier) -> R<(Rc<Vec<Stmt>>, O
     let native = r.native;
     let entry = match native {
         Some(table) => Some(
-            *table
+            table
                 .get(usize::try_from(r.uv()?).map_err(|_| "invalid native index")?)
-                .ok_or("invalid native entry index")?,
+                .ok_or("invalid native entry index")?
+                .0,
         ),
         None => None,
     };
@@ -381,7 +388,7 @@ mod tests {
             )
             .unwrap();
         let code = Code {
-            bodies: &[entry as Body; 4],
+            bodies: &[(entry as Body, None); 4],
             statements: &[
                 Interp::op_stmt_class_decl,
                 Interp::op_stmt_expr,

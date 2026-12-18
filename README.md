@@ -291,6 +291,24 @@ numeric functions, an argument check selects unboxed doubles. Masked loops
 can also use integers when the compiler proves the arithmetic stays exact.
 Named property accesses cache object shapes, and simple field methods check
 the receiver and property descriptor before accessing an own field directly.
+In linked programs, eligible strict methods and their callers pass the receiver
+and arguments directly to compiled code. Method lookup still happens before
+argument evaluation on each call. Functions that need a full scope, including
+those that capture local variables or use `arguments`, keep that scope.
+For small numeric methods, the compiler can inline the arithmetic at the
+call site. It checks the selected method and uses receiver and prototype
+shapes to validate field reads. A getter, proxy, or nonnumeric input sends
+the call through normal dispatch using the already evaluated arguments.
+For a bounded numeric loop with one indexed method call per iteration,
+Lumen can keep the counter and accumulator in native variables. It reads
+ordinary array elements directly and caches the selected method and numeric
+fields for up to four indices during that invocation. This requires a loop
+that can run without calling user code. Holes, accessors, and proxies retain
+normal JavaScript lookup.
+For a loop such as `for (const n of items) counter.add(n)`, the native
+compiler can combine repeated numeric field updates when `items` is a dense
+integer array with the standard iterator. The loop checks the current method
+and field once and preserves the order of the arithmetic.
 If a check fails, the compiled program uses the general JavaScript operations.
 
 Both ES modules and CommonJS entries can use async functions, generators,
@@ -301,7 +319,8 @@ the normal engine tiers. The parser and platform limits of regular Lumen apply.
 
 To compare startup and warmed execution with Node and Bun, build the CLI with
 `cargo build --release -p lumen-cli`, then run `node scripts/bench-aot.mjs`.
-The driver checks each workload’s results, rotates execution order, and writes
+The suite measures an array loop separately from a call site that alternates
+between two classes. The driver checks results, rotates execution order, and writes
 raw samples and medians to stdout as JSON. Set `BUN` to the Bun executable if
 it is outside your PATH.
 

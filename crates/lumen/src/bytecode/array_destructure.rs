@@ -255,7 +255,7 @@ fn identity(actual: Value, expected: &Gc) -> bool {
 }
 
 /// Outer None means unsafe lookup; inner None means proven absent through null.
-fn plain_lookup(start: &Gc, name: &str) -> Option<Option<Value>> {
+pub(crate) fn plain_lookup(start: &Gc, name: &str) -> Option<Option<Value>> {
     let mut current = Some(start.clone());
     for _ in 0..8 {
         let Some(object) = current else {
