@@ -10576,6 +10576,24 @@ fn async_coroutine() {
             Err(_) => "P".into(),
         }
     }
+    // The destructured parameter forces a stackful body. The second return
+    // must run its own call even if a strict caller started both functions.
+    assert_eq!(
+        two(
+            r#"
+        "use strict";
+        const calls = [];
+        function put(x) { calls.push(x); return x; }
+        async function task({x}) { await 0; return put(x); }
+        function launch(x) { const result = task({x}); return result; }
+        Promise.all([launch(1),launch(2)]).then(values => {
+            globalThis.r = values.join() + "/" + calls.join();
+        });
+    "#,
+            "r"
+        ),
+        "1,2/1,2"
+    );
     assert_eq!(
         two("globalThis.r=0;(async()=>{globalThis.r=await 5})()", "r"),
         "5"
