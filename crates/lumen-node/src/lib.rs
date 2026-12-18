@@ -73,6 +73,8 @@ pub fn extension() -> Extension {
                     "pathNormalizePosix" (1) => path_posix::op_normalize,
                     "pathJoinPosix" (0) => path_posix::op_join,
                     "pathResolvePosix" (0) => path_posix::op_resolve,
+                    "pathBasenamePosix" (1) => path_posix::op_basename,
+                    "pathRelativePosix" (2) => path_posix::op_relative,
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,

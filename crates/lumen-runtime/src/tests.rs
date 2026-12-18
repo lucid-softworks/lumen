@@ -1780,6 +1780,28 @@ fn web_serve_roundtrip_over_loopback() {
 // ---- lumen-node (node: compat; the runtime assembles it) ----
 
 #[test]
+fn posix_path_components_and_relative_edges() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const p = require("node:path").posix;
+        console.log(p.basename("/a///hé.js//", ".js"), p.basename("///") === "");
+        console.log(p.relative("/a/b", "/a/bb/é"), p.relative("/a/b", "/"));
+        console.log(p.relative("/", "/x/y"), p.relative("/a", "/a/") === "");
+        const original = p.resolve;
+        let count = 0;
+        p.resolve = s => { count++; return original("/base", s); };
+        console.log(p.relative("a/b", "a/c"), count);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["hé true", "../bb/é ../..", "x/y true", "../c 2"]
+    );
+}
+
+#[test]
 fn node_path_and_os_builtins() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(

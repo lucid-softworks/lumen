@@ -45,7 +45,7 @@ pub type napi_env = *mut Env;
 /// `napi_value` — an opaque handle to a JS value (internally `*const Value` into the env arena).
 pub type napi_value = *mut c_void;
 /// `napi_callback_info` — opaque handle to an in-flight native call's arguments.
-pub type napi_callback_info = *mut CbInfo;
+pub type napi_callback_info = *mut c_void;
 /// `napi_status` — `0` (`napi_ok`) on success.
 pub type napi_status = c_int;
 /// `napi_handle_scope` — opaque; our arena makes scopes no-ops, so this is a non-null token.
@@ -120,7 +120,7 @@ impl Env {
 // registration, nested JS calls and worker completions. Restore the previous
 // handle scope only after cloning any returned value.
 fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Value> {
-    let frame = Env::new(ctx);
+    let mut frame = Env::new(ctx);
     let state = ctx.op_state();
     if !state.has::<Box<Env>>() {
         state.put(Box::new(Env::new(std::ptr::null_mut())));
@@ -128,9 +128,22 @@ fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Valu
     let ptr: napi_env = &mut **state.get_mut::<Box<Env>>().unwrap();
     // SAFETY: the box belongs to this runtime and is only used on the JS thread.
     unsafe {
+        // When idle the environment can retain an empty starter block.
+        // Nested calls must leave every outer handle at its original address.
+        let outermost = (*ptr).interp.is_null();
+        if outermost {
+            frame.handles = std::mem::take(&mut (*ptr).handles);
+        }
         let saved = ptr.replace(frame);
         let result = run(ptr);
-        let current = ptr.replace(saved);
+        let mut current = ptr.replace(saved);
+        if outermost && current.handles.capacity() <= 16 {
+            current.handles.truncate(1);
+            if let Some(block) = current.handles.first_mut() {
+                block.clear();
+            }
+            (*ptr).handles = current.handles;
+        }
         match current.pending {
             Some(e) => Err(e),
             None => Ok(result),
@@ -139,9 +152,9 @@ fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Valu
 }
 
 /// A native call's arguments, behind an [`napi_callback_info`].
-pub struct CbInfo {
+struct CbInfo<'a> {
     this: Value,
-    args: Vec<Value>,
+    args: &'a [Value],
     data: *mut c_void,
 }
 
@@ -219,12 +232,12 @@ fn invoke_napi_callback(
         None => return Ok(Value::Undefined),
     };
 
-    let mut info = CbInfo {
-        this,
-        args: args.to_vec(),
-        data,
-    };
-    with_env(ip, |env| unsafe { value_of(cb(env, &mut info)) })
+    // Callback info is valid only during this synchronous call. Handles
+    // returned by napi_get_cb_info still own independent Value clones.
+    let mut info = CbInfo { this, args, data };
+    with_env(ip, |env| unsafe {
+        value_of(cb(env, (&raw mut info).cast()))
+    })
 }
 
 // ---- the loader op ---------------------------------------------------------------------------
@@ -854,7 +867,7 @@ pub unsafe extern "C" fn napi_get_cb_info(
     data: *mut *mut c_void,
 ) -> napi_status {
     let env = &mut *env;
-    let info = &*cbinfo;
+    let info = &*cbinfo.cast::<CbInfo<'_>>();
     if !argc.is_null() {
         let cap = *argc;
         if !argv.is_null() {
@@ -2280,6 +2293,29 @@ mod tests {
         assert_eq!(to_int32(2147483648.0), i32::MIN); // 2^31 wraps to negative
         assert_eq!(to_int32(f64::INFINITY), 0);
         assert_eq!(to_int32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn idle_handle_blocks_are_empty_and_nested_calls_are_isolated() {
+        let mut engine = lumen_host::Engine::new();
+        let first = with_env(engine.ctx(), |outer| unsafe {
+            let value = (*outer).handle(Value::Num(42.0));
+            with_env((*outer).interp(), |inner| {
+                assert_ne!((*inner).handle(Value::Null), value);
+            })
+            .ok()
+            .unwrap();
+            assert!(matches!(value_of(value), Value::Num(42.0)));
+            value
+        })
+        .ok()
+        .unwrap();
+        with_env(engine.ctx(), |env| unsafe {
+            assert!((*env).handles.first().unwrap().is_empty());
+            assert_eq!((*env).handle(Value::Null), first);
+        })
+        .ok()
+        .unwrap();
     }
 
     #[test]
