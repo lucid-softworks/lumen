@@ -106,7 +106,7 @@ pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<V
     array.borrow().props.dense_range(0, len)
 }
 
-fn literal_iterator(i: &Interp) -> Option<String> {
+pub(crate) fn literal_iterator(i: &Interp) -> Option<String> {
     let key = Interp::sym_key(i.iterator_sym.as_ref()?);
     let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
     if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)

@@ -554,6 +554,8 @@ pub enum Op {
     /// operand names an anonymous function expression per NamedEvaluation (`consts` index, or
     /// `u32::MAX` for none).
     MakeClosure(u32, u32),
+    /// As MakeClosure, with a snapshot of one initialized for-of const.
+    MakeLoopClosure(u32, u32, u16),
     /// `++`/`--` on a local slot, done in place (no LoadLocal/Plus/Add dance). Applies ToNumeric
     /// so a BigInt slot stays a BigInt — the `Plus`-based lowering this replaces was ToNumber and
     /// wrongly threw on BigInt. The `UpdKind` says increment vs decrement and which value (old,
@@ -1106,6 +1108,7 @@ struct CaptureScan {
     /// if every capture of the name resolved through ITS scope (see `captured_serials`) and
     /// the name was never a free/global reference.
     candidates: FastMap<String, u32>,
+    const_heads: FastMap<String, u32>,
     /// Names that ever entered (or were disqualified from) candidacy — a second same-name
     /// once-per-call `let` cannot home (both would map to ONE activation binding).
     ever_candidates: FastSet<String>,
@@ -1242,7 +1245,7 @@ fn hoisted_vars_stmt(s: &Stmt, top: bool, strict: bool, out: &mut FastSet<String
 
 impl CaptureScan {
     /// Collect captures, lexical this, block bindings and the need for a self slot.
-    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>, bool)> {
+    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>, bool, FastSet<String>)> {
         let mut sc = CaptureScan {
             scopes: Vec::new(),
             self_name: func.is_fn_expr.then(|| func.name.clone()).flatten(),
@@ -1253,6 +1256,7 @@ impl CaptureScan {
             captured: Default::default(),
             depth0_inner_decls: Default::default(),
             candidates: Default::default(),
+            const_heads: Default::default(),
             ever_candidates: Default::default(),
             captured_serials: Default::default(),
             free_refs: Default::default(),
@@ -1280,8 +1284,21 @@ impl CaptureScan {
         // DIFFERENT binding, which one activation slot can't express), which the compiler
         // homes activation-wide instead.
         let mut homed: Vec<String> = Vec::new();
+        let mut loop_consts = FastSet::default();
         for n in &sc.captured {
             if sc.depth0_inner_decls.contains(n) {
+                // A single unshadowed immutable loop head needs an environment
+                // only on iterations that actually create a closure.
+                if !sc.free_refs.contains(n)
+                    && sc.const_heads.get(n).is_some_and(|serial| {
+                        sc.captured_serials
+                            .get(n)
+                            .is_some_and(|set| set.len() == 1 && set.contains(serial))
+                    })
+                {
+                    loop_consts.insert(n.clone());
+                    continue;
+                }
                 let ok = sc.candidates.get(n).is_some_and(|cs| {
                     !sc.free_refs.contains(n)
                         && sc
@@ -1298,11 +1315,17 @@ impl CaptureScan {
         // Homed names leave `captured`: the remaining consumers (param/var/body-lexical
         // homing, the for-of gates) concern OTHER bindings of the name, and any same-name
         // binding that could conflict already poisoned candidacy above.
-        for n in &homed {
+        for n in homed.iter().chain(&loop_consts) {
             sc.captured.remove(n);
         }
         homed.sort(); // deterministic cap_init order
-        Some((sc.captured, sc.env_this, homed, sc.self_referenced))
+        Some((
+            sc.captured,
+            sc.env_this,
+            homed,
+            sc.self_referenced,
+            loop_consts,
+        ))
     }
 
     fn push_scope(&mut self, names: FastSet<String>) {
@@ -1317,6 +1340,7 @@ impl CaptureScan {
         self.next_serial += 1;
         if self.fn_depth == 0 && !self.scopes.is_empty() {
             for n in &names {
+                self.const_heads.remove(n);
                 self.depth0_inner_decls.insert(n.clone());
                 let enclosed = self.scopes.iter().any(|(s, _, _)| s.contains(n));
                 if self.loop_depth == 0
@@ -1648,6 +1672,7 @@ impl CaptureScan {
                 left,
                 right,
                 body,
+                of,
                 ..
             } => {
                 self.expr(right)?;
@@ -1662,7 +1687,23 @@ impl CaptureScan {
                     None => {}
                 }
                 self.loop_depth += 1;
+                let candidate = match left.as_ref() {
+                    Pattern::Ident(name)
+                        if *of
+                            && self.fn_depth == 0
+                            && matches!(decl, Some(DeclKind::Const))
+                            && !self.ever_candidates.contains(name)
+                            && !self.scopes.iter().any(|(s, _, _)| s.contains(name)) =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let serial = self.next_serial;
                 self.push_scope(names);
+                if let Some(name) = candidate {
+                    self.const_heads.insert(name.clone(), serial);
+                }
                 let r = (|| {
                     if decl.is_none() {
                         self.pat_targets(left)?;
@@ -2105,7 +2146,8 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lets, bind_self)) = CaptureScan::run(func) else {
+    let Some((captured, env_this, block_lets, bind_self, loop_consts)) = CaptureScan::run(func)
+    else {
         if tier_logging() {
             let head: String = func
                 .source
@@ -2134,6 +2176,7 @@ fn compile_inner(
     }
 
     let mut c = Compiler {
+        loop_consts,
         // Arrows forward the enclosing binding through their scope chain. They must not
         // synthesize a new this binding for nested arrows, especially before super().
         env_this: env_this && !func.is_arrow,
@@ -2517,6 +2560,7 @@ struct Compiler {
     /// any later same-name declaration is a nested shadow and binds a slot normally.
     homed_lets: FastSet<String>,
     homed_pending: FastSet<String>,
+    loop_consts: FastSet<String>,
     ops: Vec<Op>,
     consts: Vec<Value>,
     array_templates: Vec<crate::value::Props>,
@@ -3738,12 +3782,28 @@ impl Compiler {
                 let push = self.emit(Op::PushHandler(0));
                 self.try_depth += 1;
                 self.loops.last_mut().expect("just pushed").body_try_depth = self.try_depth;
+                let body_start = self.ops.len();
                 let r = match bind {
                     Bind::Pattern(kind) => self
                         .destructure_store(left, kind)
                         .and_then(|()| self.stmt(body)),
                     _ => self.stmt(body),
                 };
+                if let (Bind::Slot(slot), Pattern::Ident(name)) = (bind, &**left) {
+                    if self.loop_consts.contains(name) {
+                        // No closure in the RHS or initializer is rewritten.
+                        // A method or nested snapshot needs a different environment layout.
+                        for op in &mut self.ops[body_start..] {
+                            match *op {
+                                Op::MakeClosure(f, n) => *op = Op::MakeLoopClosure(f, n, slot),
+                                Op::MakeLoopClosure(..) | Op::DefineLiteralMethod(..) => {
+                                    return Err(Bail)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let ctx = self.loops.pop().expect("just pushed");
                 self.scopes.pop();
                 r?;
@@ -5097,6 +5157,10 @@ fn run_vm(
                 let name = &chunk.names[n as usize];
                 let old = chunk.load_name_ic(i, env, n, c)?;
                 step_and_store(i, stack, kind, old, |i, v| i.assign_free_name(name, v, env))?;
+            }
+            Op::MakeLoopClosure(fidx, name_n, slot) => {
+                let v = chunk.make_loop_closure(i, env, slots, fidx, name_n, slot);
+                stack.push(v);
             }
             Op::MakeClosure(fidx, name_n) => {
                 let v = i.make_named_function(
@@ -6914,7 +6978,8 @@ impl Chunk {
             | Op::LoadThis
             | Op::LoadCallee
             | Op::LoadLexicalThis
-            | Op::MakeClosure(..) => (0, 1),
+            | Op::MakeClosure(..)
+            | Op::MakeLoopClosure(..) => (0, 1),
             Op::Dup => (1, 2),
             Op::Dup2 => (2, 4),
             Op::Pop
@@ -9567,6 +9632,10 @@ unsafe fn jit_exec_inner(
             if let Some(v) = step_value(i, kind, old, |i, v| i.assign_free_name(name, v, env))? {
                 push!(v);
             }
+        }
+        Op::MakeLoopClosure(fidx, name_n, slot) => {
+            let v = chunk.make_loop_closure(i, env, slots, fidx, name_n, slot);
+            push!(v);
         }
         Op::MakeClosure(fidx, name_n) => {
             let v = i.make_named_function(

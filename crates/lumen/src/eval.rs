@@ -1505,11 +1505,47 @@ impl Interp {
                 _ => None,
             };
             let collection = self.collection_next_intrinsic(&next);
+            let entry_names = match (left, mode) {
+                (Pattern::Array(elems), BindMode::Lexical(constant))
+                    if collection && dispose.is_none() =>
+                {
+                    match elems.as_slice() {
+                        [ArrayPatElem::Elem {
+                            pattern: Pattern::Ident(a),
+                            default: None,
+                        }, ArrayPatElem::Elem {
+                            pattern: Pattern::Ident(b),
+                            default: None,
+                        }] => Some((a, b, constant)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             let mut spare: Option<Env> = None;
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
                 let step = if collection {
-                    me.collection_step(&iter).map_err(Abrupt::Throw)?
+                    match me.collection_step(&iter).map_err(Abrupt::Throw)? {
+                        Some((k, Some(v))) => {
+                            // An entries() array is fresh. Recheck its iterator and
+                            // close behavior each time, since the body may change them.
+                            if let Some((a, b, constant)) = entry_names {
+                                if crate::bytecode::array_destructure::literal_iterator(me)
+                                    .is_some()
+                                {
+                                    step_failed = false;
+                                    let scope = new_scope(Some(env.clone()));
+                                    me.init_lexical(a, k, constant, &scope);
+                                    me.init_lexical(b, v, constant, &scope);
+                                    return me.exec_stmt(body, &scope).map(LoopStep::Continue);
+                                }
+                            }
+                            Some(me.make_array(vec![k, v]))
+                        }
+                        Some((v, None)) => Some(v),
+                        None => None,
+                    }
                 } else {
                     match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
                         Some(value) => Some(value),

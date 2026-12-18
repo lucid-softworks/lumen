@@ -111,6 +111,29 @@ impl ActivationLayout {
 }
 
 impl Chunk {
+    /// Each closure gets the same immutable value from this iteration. Objects
+    /// retain identity, and const writes in the nested function still throw.
+    pub(super) fn make_loop_closure(
+        &self,
+        i: &Interp,
+        env: &Env,
+        slots: &[Value],
+        func: u32,
+        name: u32,
+        slot: u16,
+    ) -> Value {
+        let local = crate::interpreter::new_scope(Some(env.clone()));
+        local.borrow_mut().vars.insert(
+            self.slot_names[slot as usize].clone(),
+            Binding::data(slots[slot as usize].clone(), false, true),
+        );
+        i.make_named_function(
+            self.funcs[func as usize].clone(),
+            local,
+            self.consts.get(name as usize),
+        )
+    }
+
     pub(crate) fn jit_capture_base(&self, env: &Env) -> *mut Binding {
         self.activation_layout
             .as_ref()
@@ -129,6 +152,49 @@ mod tests {
     use crate::interpreter::Binding;
     use crate::value::{set_builtin, Callable, Value};
     use crate::{Completion, Engine};
+
+    #[test]
+    fn constant_loop_heads_are_captured_per_iteration() {
+        use crate::ast::Stmt;
+        use crate::bytecode::{compile, Op};
+        let source = r#"
+            function collect(items) {
+                const out = [];
+                for (const item of items) {
+                    const value = item.value;
+                    if (value) out.push(() => item, () => { item = null; });
+                }
+                return out;
+            }
+            const one = {value: 1}, two = {value: 2};
+            for (let n=0; n<24; n++) {
+                const f = collect([one, {value:0}, two]);
+                if (f[0]() !== one || f[2]() !== two) throw 'wrong capture';
+                try { f[1](); throw 'mutable'; } catch(e) { if (!(e instanceof TypeError)) throw e; }
+                if (f[0]() !== one) throw 'changed';
+            }
+            'passed'
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let Stmt::FuncDecl(func) = &stmts[0] else {
+            panic!()
+        };
+        let chunk = compile(func).expect("const capture should compile");
+        assert!(chunk
+            .jit_ops()
+            .iter()
+            .any(|op| matches!(op, Op::MakeLoopClosure(..))));
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(source, false)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(matches!(result,Completion::Value(v) if v=="passed"));
+        }
+    }
 
     #[test]
     fn captured_loop_and_labelled_exits_reach_bytecode() {

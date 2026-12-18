@@ -69,7 +69,13 @@ fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Valu
 pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let result = collection_step(i, &this)?;
     Ok(match result {
-        Some(value) => iter_result(i, value, false),
+        Some((first, second)) => {
+            let value = match second {
+                Some(v) => i.make_array(vec![first, v]),
+                None => first,
+            };
+            iter_result(i, value, false)
+        }
         None => iter_result(i, Value::Undefined, true),
     })
 }
@@ -90,12 +96,16 @@ impl Interp {
             })
     }
 
-    pub(crate) fn collection_step(&mut self, iter: &Value) -> Result<Option<Value>, Value> {
+    /// A second value denotes a fresh entries() pair, still unobserved by JS.
+    pub(crate) fn collection_step(
+        &mut self,
+        iter: &Value,
+    ) -> Result<Option<(Value, Option<Value>)>, Value> {
         collection_step(self, iter)
     }
 }
 
-fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<Value>, Value> {
+fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<(Value, Option<Value>)>, Value> {
     let coll = this
         .as_obj()
         .and_then(|o| o.borrow().props.get("__ci_coll").map(|p| p.value()));
@@ -128,9 +138,9 @@ fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<Value>, Value>
         Some((k, v)) => {
             set_internal(obj, "__ci_index", Value::Num(idx as f64));
             let val = match kind {
-                1 => k,
-                2 => i.make_array(vec![k, v]),
-                _ => v,
+                1 => (k, None),
+                2 => (k, Some(v)),
+                _ => (v, None),
             };
             Ok(Some(val))
         }

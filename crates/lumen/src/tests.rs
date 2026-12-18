@@ -8758,6 +8758,24 @@ fn template_octal_escape() {
     assert_eq!(run("`\\t`.length"), "1");
 }
 #[test]
+fn descriptor_inheritance_and_getter_order() {
+    assert_eq!(
+        run(r#"
+        const proto = {value: 4, configurable: true, writable: false};
+        const d = Object.create(proto);
+        d.enumerable=true; d.writable=true;
+        const obj=Object.defineProperty({}, "x", d);
+        obj.x++;
+        let seen="";
+        const dynamic = {get enumerable(){seen+="e"; this.value=9;return true},
+                         get configurable(){seen+="c";return false}};
+        Object.defineProperty(obj,"y",dynamic);
+        [obj.x,obj.y,seen,Object.keys(obj).join()].join("/")
+    "#),
+        "5/9/ec/x,y"
+    );
+}
+#[test]
 fn for_of_preserves_captured_iterations() {
     assert_eq!(
         run(r#"
@@ -8783,6 +8801,20 @@ fn for_of_preserves_captured_iterations() {
 }
 #[test]
 fn collection_iteration_observes_mutations_next_and_close() {
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]);
+        const saved = Array.prototype[Symbol.iterator];
+        let seen="";
+        for (const [k,v] of map.entries()) {
+            seen += k+":"+v+";";
+            Array.prototype[Symbol.iterator] = function*(){yield 8;yield 9};
+        }
+        Array.prototype[Symbol.iterator] = saved;
+        seen
+    "#),
+        "1:2;8:9;"
+    );
     assert_eq!(
         run(r#"
         const map = new Map([[1,2],[3,4]]), out = [];
