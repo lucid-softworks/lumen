@@ -2124,7 +2124,20 @@ fn compile_inner(
             log_bail("params", "invalid rest parameter layout");
             return None;
         }
-        if !matches!(&p.pattern, Pattern::Ident(_)) {
+        // A single synchronous arrow parameter can be unpacked by the
+        // existing declaration prologue. Defaults, rest and computed keys
+        // need a distinct parameter environment and stay interpreted.
+        if !matches!(&p.pattern, Pattern::Ident(_))
+            && !(func.is_arrow
+                && !func.is_async
+                && func.params.len() == 1
+                && !p.rest
+                && p.default.is_none()
+                && matches!(&p.pattern, Pattern::Object(obj) if obj.rest.is_none()
+                    && obj.props.iter().all(|field| field.default.is_none()
+                        && matches!(field.key, PropKey::Ident(_) | PropKey::Str(_))
+                        && matches!(field.value, Pattern::Ident(_)))))
+        {
             log_bail("params", "destructuring parameter");
             return None;
         }
@@ -2210,13 +2223,32 @@ fn compile_inner(
         c.homed_lets.insert(name.clone());
         c.homed_pending.insert(name.clone());
     }
-    // Parameters: plain identifiers only, one positional slot each (a sloppy duplicate name
+    // Parameters: one positional slot each (a sloppy duplicate name
     // resolves to the later parameter, matching the env behavior where the later insert wins).
     // A captured parameter keeps its positional slot (dead) but homes in the activation env.
     let mut defaulted: Vec<(u16, &Expr, Option<u32>)> = Vec::new();
     for (k, p) in func.params.iter().enumerate() {
         let Pattern::Ident(name) = &p.pattern else {
-            unreachable!("parameter shapes checked before capture analysis");
+            let Pattern::Object(obj) = &p.pattern else {
+                return None;
+            };
+            let input = c.fresh_slot("%parameter%");
+            for field in &obj.props {
+                let Pattern::Ident(name) = &field.value else {
+                    return None;
+                };
+                if captured.contains(name) {
+                    c.cap_inits
+                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                    c.env_bind(name, false);
+                } else {
+                    let slot = c.fresh_slot(name);
+                    c.scope_bind(name, slot, false);
+                }
+            }
+            c.emit(Op::LoadLocal(input));
+            c.destructure_store(&p.pattern, DeclKind::Let).ok()?;
+            continue;
         };
         if let Some(d) = &p.default {
             // Captured defaults need a bounded initialization proof; uncaptured defaults
@@ -2281,6 +2313,16 @@ fn compile_inner(
                 }
             }
             HoistOp::Fn(name, f) => {
+                // Captured function declarations are installed before the
+                // bytecode prologue, which would reverse a parameter override.
+                if captured.contains(&name)
+                    && func.params.iter().any(|param| {
+                        matches!(&param.pattern, Pattern::Object(obj) if obj.props.iter()
+                        .any(|field| matches!(&field.value, Pattern::Ident(n) if n == &name)))
+                    })
+                {
+                    return None;
+                }
                 let fidx = c.funcs.len() as u16;
                 c.funcs.push(f.clone());
                 if captured.contains(&name) {

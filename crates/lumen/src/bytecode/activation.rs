@@ -154,6 +154,36 @@ mod tests {
     use crate::{Completion, Engine};
 
     #[test]
+    fn object_parameter_reads_in_order_and_captures_each_call() {
+        let source = r#"
+            const make = ({a: x, b}) => () => x++ + b;
+            let order = "";
+            const obj = { get a() { order += "a"; return 10; },
+                          get b() { order += "b"; return 5; } };
+            const one = make(obj), two = make(obj);
+            let caught = false;
+            try { make(null); } catch(e) { caught = e instanceof TypeError; }
+            [order, one(), two(), one(), caught].join()
+        "#;
+        let body =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let crate::ast::Stmt::VarDecl { decls, .. } = &body[0] else {
+            panic!()
+        };
+        let Some(crate::ast::Expr::Func(f)) = &decls[0].1 else {
+            panic!()
+        };
+        assert!(crate::bytecode::compile(f).is_some());
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert!(matches!(engine.eval(source, false).unwrap(),
+                Completion::Value(v) if v == "abab,15,15,16,true"));
+        }
+    }
+
+    #[test]
     fn constant_loop_heads_are_captured_per_iteration() {
         use crate::ast::Stmt;
         use crate::bytecode::{compile, Op};
