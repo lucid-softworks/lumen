@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 
 #[derive(Clone, Default)]
 pub struct FunctionBody {
-    pub(crate) native: Option<crate::snapshot::aot::Body>,
+    pub(crate) native: Option<&'static crate::snapshot::aot::Entry>,
     parsed: OnceCell<Vec<Stmt>>,
     // Keep the ordinary parsed-body representation small; only cached bodies need this metadata.
     deferred: Option<Box<crate::snapshot::DeferredBody>>,

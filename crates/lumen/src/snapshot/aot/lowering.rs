@@ -8,6 +8,12 @@ use std::fmt::Write;
 pub(crate) struct Generator {
     functions: String,
     bodies: usize,
+    #[cfg(feature = "embed")]
+    direct: Vec<usize>,
+    #[cfg(feature = "embed")]
+    methods: Vec<(usize, String)>,
+    #[cfg(feature = "embed")]
+    prepared: Vec<(usize, Vec<String>, String)>,
     statements: Vec<String>,
     expressions: Vec<String>,
     stmt_ids: FastMap<*const Stmt, usize>,
@@ -37,7 +43,33 @@ impl Generator {
         let prelude = crate::native::numbers::specialize(f, true);
         #[cfg(not(feature = "embed"))]
         let prelude = String::new();
-        self.emit(&f.body, &prelude)
+        let id = self.emit(&f.body, &prelude);
+        #[cfg(feature = "embed")]
+        if let Some(body) = crate::native::numbers::inline_method(f) {
+            self.methods.push((id, body));
+            if let Some((fields, body)) = crate::native::numbers::prepared_method(f) {
+                self.prepared.push((id, fields, body));
+            }
+        }
+        #[cfg(feature = "embed")]
+        if prelude.is_empty() {
+            if let Some(body) = crate::native::compile::direct_entry(f) {
+                let indexed = crate::native::numbers::indexed_loop(f).unwrap_or_default();
+                self.direct.push(id);
+                writeln!(
+                    self.functions,
+                    r#"
+                    fn direct{id}(c:&mut Ctx,env:&Env,this:&V,args:&[V])->Flow {{
+                        use lumen_runtime::native::*;
+                        {indexed}
+                        let s=Scope::enclosing(env);
+                        (|| -> Js {{ {body} Ok(V::Undefined) }})().map_err(Abrupt::Throw)
+                    }}"#
+                )
+                .unwrap();
+            }
+        }
+        id
     }
 
     pub(crate) fn add(&mut self, body: &[Stmt]) -> usize {
@@ -59,6 +91,7 @@ impl Generator {
     pub(crate) fn stmt(&mut self, t: &Stmt) {
         let id = self.statements.len();
         let code = match t {
+            Stmt::ForInOf { .. } => field_loop(t).unwrap_or_default(),
             Stmt::Expr(x) => format!(
                 "let Stmt::Expr(x)=t else{{unreachable!()}}; {}(c,x,s)",
                 self.expression(x)
@@ -150,7 +183,7 @@ impl Generator {
             }
             Expr::Call{callee,optional:false,..} if matches!(&**callee,Expr::Member{obj,prop,optional:false} if !matches!(&**obj,Expr::Super) && !prop.starts_with('#'))=>{
                 let Expr::Member{obj,prop,..}=&**callee else{unreachable!()};
-                format!("let Expr::Call{{callee,..}}=x else{{unreachable!()}};let Expr::Member{{obj,..}}=&**callee else{{unreachable!()}};let base={}(c,obj,s)?;linked_method(c,x,s,base,{prop:?})",self.expression(obj))
+                format!("let Expr::Call{{callee,..}}=x else{{unreachable!()}};let Expr::Member{{obj,..}}=&**callee else{{unreachable!()}};let base={}(c,obj,s)?;linked_method(c,x,s,base,{prop:?},inline_method)",self.expression(obj))
             }
             Expr::Num(n)=>format!("Ok(V::Num(f64::from_bits({})))",n.to_bits()),
             Expr::Bool(b)=>format!("Ok(V::Bool({b}))"),
@@ -189,13 +222,78 @@ impl Generator {
         self.expressions.push(symbol);
     }
 
+    // A cache lives on the stack of one non-reentrant numeric invocation.
+    // Store only doubles and table indices, never unrooted object pointers.
+    #[cfg(feature = "embed")]
+    fn emit_indexed(&self, out: &mut String) {
+        out.push_str(
+            r#"
+        #[derive(Clone,Copy)]
+        struct Prepared { index:u32, id:usize, fields:[f64;4] }
+        #[inline]
+        fn indexed_call(c:&mut Ctx,array:&V,index:f64,name:&'static str,
+            cache:&mut [Option<Prepared>;4],args:&[f64])->Option<f64>{
+            let i=index as u32;
+            if i==u32::MAX || i as f64!=index {return None;}
+            let slot=&mut cache[(i&3) as usize];
+            let entry=match *slot {
+                Some(hit) if hit.index==i=>hit,
+                _=>{
+                    let (id,receiver)=indexed_target(c,array,i,name,&CODE)?;
+                    let mut fields=[0.0;4];
+                    match id {
+        "#,
+        );
+        for (id, names, _) in &self.prepared {
+            write!(out, "{id}=>{{").unwrap();
+            for (i, name) in names.iter().enumerate() {
+                write!(out, "fields[{i}]=inline_number(c,&receiver,{name:?})?;").unwrap();
+            }
+            out.push_str("},");
+        }
+        out.push_str(
+            r#"_=>return None,}
+                    let entry=Prepared{index:i,id,fields};
+                    *slot=Some(entry);
+                    entry
+                }
+            };
+            let fields=entry.fields;
+            match entry.id {
+        "#,
+        );
+        for (id, _, body) in &self.prepared {
+            writeln!(out, "{id}=>{{ {body} }},").unwrap();
+        }
+        out.push_str("_=>{} } None}\n");
+    }
+
     #[cfg(feature = "embed")]
     pub(crate) fn source(self) -> String {
         let mut out=String::from("#![allow(unused,unreachable_code)]\nuse lumen_runtime::{Runtime,Ctx,Value as V,native::linked::*};\n");
         out.push_str(&self.functions);
+        // Small dispatchers inline into each caller. Avoid duplicating a large
+        // program's method table at every call site.
+        if self.methods.len() <= 8 {
+            out.push_str("#[inline(always)]\n");
+        }
+        out.push_str("fn inline_method(c:&mut Ctx,receiver:&V,fun:&V,args:&[V])->Option<V>{");
+        if !self.methods.is_empty() {
+            out.push_str("match inline_target(c,receiver,fun,&CODE)? {");
+            for (id, body) in &self.methods {
+                writeln!(out, "{id}=>{{ {body} }},").unwrap();
+            }
+            out.push_str("_=>{} }");
+        }
+        out.push_str("None}\n");
+        self.emit_indexed(&mut out);
         out.push_str("static CODE:Code=Code {bodies:&[");
         for id in 0..self.bodies {
-            write!(out, "body{id},").unwrap();
+            if self.direct.binary_search(&id).is_ok() {
+                write!(out, "(body{id},Some(direct{id})),").unwrap();
+            } else {
+                write!(out, "(body{id},None),").unwrap();
+            }
         }
         for (name, symbols) in [
             ("statements", self.statements),
@@ -217,4 +315,65 @@ fn main(){
         );
         out
     }
+}
+// Only a single call with a pure argument can skip the per-iteration scope.
+// Reject shadowing, including the lexical head's TDZ on the source read.
+fn field_loop(t: &Stmt) -> Option<String> {
+    let Stmt::ForInOf {
+        decl: Some(DeclKind::Let | DeclKind::Const),
+        left,
+        right: Expr::Ident(source),
+        of: true,
+        is_await: false,
+        body,
+    } = t
+    else {
+        return None;
+    };
+    let Pattern::Ident(item) = &**left else {
+        return None;
+    };
+    let body = match &**body {
+        Stmt::Block(b) if b.len() == 1 => &b[0],
+        b => b,
+    };
+    let Stmt::Expr(Expr::Call {
+        callee,
+        args,
+        optional: false,
+    }) = body
+    else {
+        return None;
+    };
+    let Expr::Member {
+        obj,
+        prop,
+        optional: false,
+    } = &**callee
+    else {
+        return None;
+    };
+    let Expr::Ident(receiver) = &**obj else {
+        return None;
+    };
+    if source.as_str() == item || receiver.as_str() == item || prop.starts_with('#') {
+        return None;
+    }
+    let [ArrayElem::Item(arg)] = &args[..] else {
+        return None;
+    };
+    let (scalar, expr) = match arg {
+        Expr::Ident(n) if n.as_str() == item => ("None".to_owned(), "x".to_owned()),
+        Expr::Binary { op, left, right } if matches!(**op, "+" | "-" | "*" | "/") => {
+            let (Expr::Ident(a), Expr::Ident(b)) = (&**left, &**right) else {
+                return None;
+            };
+            if a.as_str() != item || b.as_str() == item {
+                return None;
+            }
+            (format!("Some({b:?})"), format!("x{}k", **op))
+        }
+        _ => return None,
+    };
+    Some(format!("poll(c)?; if let Some(v)=field_loop(c,s,{source:?},{receiver:?},{prop:?},{scalar},|x,k|{expr}) {{return Ok(v);}} Ctx::{}(c,t,s)", t.native_symbol()))
 }

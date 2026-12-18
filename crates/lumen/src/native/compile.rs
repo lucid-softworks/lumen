@@ -79,6 +79,7 @@ fn main() {{
 struct Compiler {
     // None keeps the full environment path for closures and dynamic bindings.
     locals: Option<HashMap<String, Local>>,
+    linked: bool,
     functions: String,
     next: usize,
     modules: HashMap<String, usize>,
@@ -90,6 +91,32 @@ struct Local {
     id: usize,
     mutable: bool,
     ready: bool,
+}
+
+// Reuse the direct compiler for strict functions inside linked programs.
+// Captures, dynamic parameters, private names and unsupported syntax bail
+// out during compilation, before any generated body can run.
+pub(crate) fn direct_entry(f: &Function) -> Option<String> {
+    if !f.is_strict
+        || f.is_async
+        || f.is_generator
+        || f.is_arrow
+        || (f.is_fn_expr && f.name.is_some())
+        || f.scan_flags() & SCAN_ARGUMENTS != 0
+    {
+        return None;
+    }
+    let mut params = Vec::new();
+    for p in &f.params {
+        let Pattern::Ident(n) = &p.pattern else {
+            return None;
+        };
+        if p.default.is_some() || p.rest {
+            return None;
+        }
+        params.push(n);
+    }
+    Compiler::local_body(f, &params, true).ok()
 }
 
 impl Compiler {
@@ -134,8 +161,11 @@ impl Compiler {
         Ok(())
     }
 
-    fn local_body(f: &Function, params: &[&String]) -> Output {
-        let mut compiler = Self::default();
+    fn local_body(f: &Function, params: &[&String], linked: bool) -> Output {
+        let mut compiler = Self {
+            linked,
+            ..Self::default()
+        };
         let mut slots = HashMap::new();
         let mut code = String::new();
         for (id, name) in params.iter().enumerate() {
@@ -228,7 +258,7 @@ impl Compiler {
             params.push(name);
         }
         let name = f.name.as_deref().unwrap_or("");
-        let body = match Self::local_body(f, &params) {
+        let body = match Self::local_body(f, &params, false) {
             Ok(body) => body,
             Err(_) => {
                 let mut code = String::new();
@@ -357,6 +387,14 @@ impl Compiler {
             }
             Stmt::Block(body) => format!("{{let s=&s.child(); {}}}", self.statements(body, false)?),
             Stmt::Expr(e) => format!("let _={};\n", self.expr(e)?),
+            // Leave proper tail calls on the linked trampoline.
+            Stmt::Return(Some(
+                Expr::Call { .. }
+                | Expr::Cond { .. }
+                | Expr::Logical { .. }
+                | Expr::Paren(_)
+                | Expr::Seq(_),
+            )) if self.linked => return Err("tail position".into()),
             Stmt::Return(e) => format!("return Ok({});", self.optional(e.as_ref())?),
             Stmt::Throw(e) => format!("return Err({});", self.expr(e)?),
             Stmt::If { test, cons, alt } => format!(
@@ -450,6 +488,9 @@ impl Compiler {
         let (base, key) = match e {
             Expr::Paren(x) => return self.reference(x),
             Expr::Ident(n) => {
+                if self.linked && matches!(n.as_str(), "arguments" | "eval") {
+                    return Err("dynamic binding".into());
+                }
                 if let Some(slot) = self.local(n.as_str())? {
                     if !slot.mutable {
                         return Err("write to constant".into());
@@ -472,6 +513,9 @@ impl Compiler {
                 prop,
                 optional: false,
             } => {
+                if self.linked && prop.starts_with('#') {
+                    return Err("private field".into());
+                }
                 let base = self.expr(obj)?;
                 return Ok((
                     format!("let base={base};let k={prop:?};"),
@@ -503,6 +547,8 @@ impl Compiler {
             Expr::Bool(b) => format!("V::Bool({b})"),
             Expr::Null => "V::Null".into(),
             Expr::Undefined => "V::Undefined".into(),
+            Expr::ImportMeta if self.linked => return Err("module metadata".into()),
+            Expr::This if self.linked => "this.clone()".into(),
             Expr::ImportMeta => r#"s.get(c,"%importmeta%")?"#.into(),
             Expr::This => "s.get(c,\"this\")?".into(),
             Expr::Ident(n) if matches!(n.as_str(), "eval" | "Function" | "arguments") => {
@@ -536,7 +582,16 @@ impl Compiler {
                 }
                 format!("{{let v=vec![{values}];object(c,&{keys:?},v)}}")
             }
-            Expr::Member { .. } | Expr::Index { .. } => {
+            Expr::Index {
+                obj,
+                index,
+                optional: false,
+            } => format!(
+                "{{let base={};let index={};load_index(c,&base,index)?}}",
+                self.expr(obj)?,
+                self.expr(index)?
+            ),
+            Expr::Member { .. } => {
                 let (setup, get, _) = self.reference(e)?;
                 format!("{{{setup}{get}}}")
             }
@@ -620,10 +675,21 @@ impl Compiler {
                 } else {
                     format!("let fun={};let receiver=V::Undefined;", self.expr(target)?)
                 };
-                format!(
-                    "{{{call}let args=[{}];c.invoke(fun,receiver,&args)?}}",
-                    self.args(args)?
-                )
+                let check = if self.linked {
+                    let message =
+                        format!("{} is not a function", crate::eval::describe_callee(callee));
+                    format!("if !fun.is_callable() {{return Err(c.make_error(\"TypeError\",{message:?}));}}")
+                } else {
+                    String::new()
+                };
+                let invoke = if self.linked
+                    && matches!(target, Expr::Member { .. } | Expr::Index { .. })
+                {
+                    "if let Some(v)=inline_method(c,&receiver,&fun,&args) {checkpoint(c)?;v} else {c.invoke(fun,receiver,&args)?}"
+                } else {
+                    "c.invoke(fun,receiver,&args)?"
+                };
+                format!("{{{call}let args=[{}];{check}{invoke}}}", self.args(args)?)
             }
             Expr::New { callee, args } => format!(
                 "{{let fun={};let args=[{}];c.construct_value(fun,&args)?}}",

@@ -4,11 +4,11 @@ use crate::interpreter::{abrupt_value, new_scope, new_var_scope, Binding, Env, I
 use crate::value::Value;
 use std::rc::Rc;
 
-mod compile;
+pub(crate) mod compile;
 pub(crate) mod numbers;
 pub(crate) mod properties;
 pub use crate::interpreter::Abrupt;
-pub use properties::{load_prop, store_prop};
+pub use properties::{load_index, load_prop, store_prop};
 
 pub fn thrown(e: Abrupt) -> Value {
     abrupt_value(e)
@@ -25,6 +25,10 @@ pub type Js = Result<Value, Value>;
 pub struct Scope(Env);
 
 impl Scope {
+    pub fn enclosing(env: &Env) -> Self {
+        Self(env.clone())
+    }
+
     pub fn root(c: &Interp) -> Self {
         let scope = Self(new_var_scope(Some(c.global_env.clone())));
         scope.bind("this", Value::Undefined, false);
@@ -183,7 +187,10 @@ pub fn enter(c: &mut Interp, strict: bool, code: fn(&mut Interp) -> Js) -> Js {
 /// ABI for bodies that need the engine's activation records and module linker.
 pub mod linked {
     pub use super::int32;
-    pub use super::properties::{linked_get, linked_method};
+    pub use super::properties::{
+        batch_calls, field_loop, indexed_binding, indexed_target, inline_number, inline_target,
+        linked_get, linked_method,
+    };
     pub fn poll_numeric(c: &mut Interp) -> Result<(), Abrupt> {
         c.gc_check()
     }

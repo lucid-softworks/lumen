@@ -1,7 +1,9 @@
-//! A pure numeric version can run with unboxed locals after a single entry
-//! guard. No getters, calls or free bindings are permitted. Guard failure
-//! precedes all execution, so the ordinary version never repeats side effects.
+//! Unboxed numeric bodies must be effect-free until every guard succeeds.
+//! The indexed variant may read data properties and inline numeric callees,
+//! but never invokes JavaScript while speculating.
+mod indexed;
 use crate::ast::*;
+pub(crate) use indexed::indexed_loop;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -9,6 +11,7 @@ use std::fmt::Write;
 struct Slot {
     id: usize,
     writable: bool,
+    receiver: bool,
     max: u64,
 }
 
@@ -18,6 +21,10 @@ struct Numbers {
     integer: bool,
     masked: bool,
     loop_seen: bool,
+    // Only the inliner may speculate on data properties of this.
+    inline_budget: Option<u8>,
+    indexed: Option<indexed::Indexed>,
+    fields: Option<Vec<String>>,
 }
 
 // In the integer version every stored variable is in [0, 2^32-1]. Track
@@ -59,6 +66,39 @@ pub(crate) fn specialize(f: &Function, linked: bool) -> String {
     out
 }
 
+/// Inline only bounded, effect-free arithmetic. A failed field or argument
+/// guard may restart the method, so even a getter must never run here.
+pub(crate) fn inline_method(f: &Function) -> Option<String> {
+    if !f.is_method
+        || !f.is_strict
+        || f.is_async
+        || f.is_generator
+        || f.is_arrow
+        || f.params.len() > 8
+        || f.body.len() > 8
+        || f.scan_flags() & SCAN_ARGUMENTS != 0
+    {
+        return None;
+    }
+    let mut pass = Numbers {
+        inline_budget: Some(24),
+        ..Default::default()
+    };
+    pass.function(f, false)
+}
+
+/// A second lowering of an already eligible inline method. Read its fields
+/// on a cache miss and pass raw doubles through the arithmetic on every hit.
+pub(crate) fn prepared_method(f: &Function) -> Option<(Vec<String>, String)> {
+    let mut pass = Numbers {
+        inline_budget: Some(24),
+        fields: Some(Vec::new()),
+        ..Default::default()
+    };
+    let body = pass.function(f, false)?;
+    Some((pass.fields?, body))
+}
+
 impl Numbers {
     fn function(&mut self, f: &Function, linked: bool) -> Option<String> {
         let (Stmt::Return(Some(result)), body) = f.body.split_last()? else {
@@ -75,7 +115,11 @@ impl Numbers {
                 return None;
             }
             self.bind(name, false, i32::MAX as u64)?;
-            write!(args, "V::Num(a{i}),").ok()?;
+            if self.fields.is_some() {
+                write!(args, "a{i},").ok()?;
+            } else {
+                write!(args, "V::Num(a{i}),").ok()?;
+            }
             if self.integer {
                 write!(
                     guard,
@@ -90,7 +134,11 @@ impl Numbers {
         let code = self.list(body)?;
         let (ret, _) = self.expr(result)?;
         let value = format!("V::Num(({ret}) as f64)");
-        let result = if linked {
+        let result = if self.fields.is_some() {
+            format!("Some({ret})")
+        } else if self.inline_budget.is_some() {
+            format!("Some({value})")
+        } else if linked {
             format!("Err(Abrupt::Return({value}))")
         } else {
             format!("Ok({value})")
@@ -101,10 +149,21 @@ impl Numbers {
     }
 
     fn bind(&mut self, name: &str, writable: bool, max: u64) -> Option<usize> {
+        if self.indexed.as_ref().and_then(|p| p.source.as_deref()) == Some(name) {
+            return None;
+        }
         let id = self.vars.len();
         if self
             .vars
-            .insert(name.to_owned(), Slot { id, writable, max })
+            .insert(
+                name.to_owned(),
+                Slot {
+                    id,
+                    writable,
+                    max,
+                    receiver: false,
+                },
+            )
             .is_some()
         {
             return None;
@@ -121,6 +180,9 @@ impl Numbers {
     }
 
     fn stmt(&mut self, t: &Stmt) -> Option<String> {
+        if self.inline_budget.is_some() && !matches!(t, Stmt::VarDecl { .. } | Stmt::Expr(_)) {
+            return None;
+        }
         match t {
             Stmt::Empty => Some(String::new()),
             Stmt::Block(body) => {
@@ -135,6 +197,13 @@ impl Numbers {
                     let Pattern::Ident(name) = pat else {
                         return None;
                     };
+                    if self.indexed.is_some() && matches!(init, Some(Expr::Index { .. })) {
+                        let index = self.receiver_index(init.as_ref()?)?;
+                        let id = self.bind(name, false, 0)?;
+                        self.vars.get_mut(name)?.receiver = true;
+                        write!(out, "let n{id}={index};").ok()?;
+                        continue;
+                    }
                     let (v, max) = self.expr(init.as_ref()?)?;
                     if max > MAX {
                         return None;
@@ -189,6 +258,19 @@ impl Numbers {
                 {
                     return None;
                 }
+                if let Some(plan) = &mut self.indexed {
+                    let (Expr::Num(lo), Expr::Num(hi)) = (start, &**right) else {
+                        return None;
+                    };
+                    if self.loop_seen
+                        || *lo != 0.0
+                        || !(1.0..=65536.0).contains(hi)
+                        || hi.fract() != 0.0
+                    {
+                        return None;
+                    }
+                    plan.iterations = *hi as u32;
+                }
                 let (start, hi) = self.expr(start)?;
                 if hi > MAX {
                     return None;
@@ -202,6 +284,14 @@ impl Numbers {
                 self.loop_seen = true;
                 let inner = self.stmt(body)?;
                 self.vars = saved;
+                if self.indexed.is_some() {
+                    if !self.indexed.as_ref()?.called {
+                        return None;
+                    }
+                    return Some(format!(
+                        "{{let mut n{id}={start};while n{id}<{limit} {{{inner} n{id}+=1.0;}}}}"
+                    ));
+                }
                 let one = if self.integer { "1u64" } else { "1.0" };
                 Some(format!(
                     "{{let mut n{id}={start};let mut ticks=0u32;
@@ -216,7 +306,33 @@ impl Numbers {
     }
 
     fn expr(&mut self, x: &Expr) -> Option<(String, u64)> {
+        if let Some(budget) = &mut self.inline_budget {
+            *budget = budget.checked_sub(1)?;
+        }
         match x {
+            Expr::Call {
+                callee,
+                args,
+                optional: false,
+            } if self.indexed.is_some() => Some((self.indexed_call(callee, args)?, 0)),
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+            } if self.inline_budget.is_some()
+                && matches!(&**obj, Expr::This)
+                && !prop.starts_with('#') =>
+            {
+                if let Some(fields) = &mut self.fields {
+                    let id = fields.len();
+                    if id >= 4 {
+                        return None;
+                    }
+                    fields.push(prop.to_string());
+                    return Some((format!("fields[{id}]"), 0));
+                }
+                Some((format!("inline_number(c,receiver,{prop:?})?"), 0))
+            }
             Expr::Paren(e) => self.expr(e),
             Expr::Num(n) if !self.integer => Some((format!("f64::from_bits({})", n.to_bits()), 0)),
             Expr::Num(n) if (*n as u32 as f64).to_bits() == n.to_bits() => {
@@ -224,6 +340,12 @@ impl Numbers {
             }
             Expr::Ident(n) => {
                 let slot = self.vars.get(n.as_str())?;
+                if slot.receiver {
+                    return None;
+                }
+                if let Some(plan) = &mut self.indexed {
+                    plan.numeric.insert(n.as_str().to_owned());
+                }
                 let max = if self.integer { slot.max } else { 0 };
                 Some((format!("n{}", slot.id), max))
             }

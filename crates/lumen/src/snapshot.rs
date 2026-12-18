@@ -155,7 +155,7 @@ impl Writer {
 }
 
 struct Reader<'a> {
-    native: Option<&'static [aot::Body]>,
+    native: Option<&'static [aot::Entry]>,
     aot: Option<crate::bytecode::Tier>,
     buf: &'a [u8],
     pos: usize,
@@ -1718,7 +1718,7 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
     };
     if let Some(table) = r.native {
         function.body.native = Some(
-            *table
+            table
                 .get(usize::try_from(r.uv()?).map_err(|_| "invalid native index")?)
                 .ok_or("invalid native function index")?,
         );

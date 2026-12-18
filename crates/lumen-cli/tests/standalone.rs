@@ -427,7 +427,7 @@ fn linked_function_uses_its_compiled_entry_and_rejects_missing_code() {
         .unwrap();
     let image = image.unwrap();
     let mut code = Code {
-        bodies: &[replacement, entry],
+        bodies: &[(replacement, None), (entry, None)],
         statements: &[
             Ctx::op_stmt_throw,
             Ctx::op_stmt_func_decl,
@@ -553,5 +553,297 @@ fn native_field_guards_and_linked_numbers() {
     "#,
         )],
         "3 1 true 9 17 5 0xxxxxxxxxx",
+    );
+}
+
+#[test]
+fn native_field_loop_requires_an_isolated_call() {
+    let mut runtime = lumen_runtime::Runtime::new();
+    let (code, _) = runtime
+        .engine()
+        .native_source(
+            "loops.mjs",
+            r#"
+        function visit(items, obj, n) {
+            for (const x of items) obj.push(x);
+            for (let x of items) { obj.add(x * n); }
+            for (const x of x) obj.add(x);
+            for (const x of items) x.add(x);
+            for (const x of items) obj.add(x + x);
+            for (const x of items) obj.add(transform(x));
+            for (const x of items) { obj.add(x); log(x); }
+        }
+    "#,
+            true,
+        )
+        .unwrap();
+    assert_eq!(code.matches("field_loop(c,").count(), 2);
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_field_loops_preserve_observable_operations() {
+    compare_native(
+        "loops.mjs",
+        &[(
+            "loops.mjs",
+            r#"
+        class Sum {
+            #total = 0;
+            add(n) { this.#total += n; }
+            read() { return this.#total; }
+        }
+        function run(items, obj, scale) {
+            for (const x of items) { obj.add(x * scale); }
+            return obj.read();
+        }
+        const items = [1,2,3];
+        const obj = new Sum();
+        console.log(run(items,obj,2), run(items,obj,-0.5));
+        const original = Sum.prototype.add;
+        Sum.prototype.add = function(n){ original.call(this, n+1); };
+        console.log(run(items,obj,1));
+        Sum.prototype.add = original;
+        const custom = [1,2,3];
+        custom[Symbol.iterator] = function*(){ yield 7; };
+        console.log(run(custom,obj,1));
+        let calls = 0;
+        Object.defineProperty(obj, "add", {get(){ calls++; return original; }});
+        console.log(run(items,obj,1), calls);
+        class Public { x=0; add(n){this.x+=n;} read(){return this.x;} }
+        const p = new Public();
+        let value=0;
+        Object.defineProperty(p,"x",{ get(){return value;}, set(n){value=n*2;} });
+        console.log(run(items,p,1));
+        const mixed = [1,"2",3];
+        console.log(run(mixed,new Sum(),2));
+        let closed = false;
+        function* values(){try {yield 1; yield 2;} finally {closed=true;}}
+        try {run(values(),{add:original},1);} catch(e){console.log(e instanceof TypeError,closed);}
+        const empty = [];
+        for (const x of empty) missing.add(x);
+    "#,
+        )],
+        "12 9\n18\n25\n31 3\n22\n12\ntrue true",
+    );
+}
+
+#[test]
+fn linked_local_entries_keep_dynamic_calls_on_full_path() {
+    let mut runtime = lumen_runtime::Runtime::new();
+    let (code, _) = runtime
+        .engine()
+        .native_source(
+            "methods.mjs",
+            r#"
+        class C {
+            constructor(...args) {}
+            transform(a,b) { let n = this.scale * a; return n+b; }
+            capture(a) { return () => a; }
+            tail(a) { return this.transform(a,1); }
+            dynamic(a) { return arguments[0]; }
+            inspect() { return typeof arguments; }
+            fallback(a=0) { return this.scale + a; }
+        }
+    "#,
+            true,
+        )
+        .unwrap();
+    assert!(code.contains("fn direct") && code.contains("this.clone()"));
+    assert_eq!(code.matches("Some(direct").count(), 1);
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_polymorphic_calls_keep_this_and_argument_order() {
+    compare_native(
+        "methods.mjs",
+        &[(
+            "methods.mjs",
+            r#"
+        class A {
+            constructor(n) { this.n = n; }
+            run(a,b) { let x = this.n * a; return x+b; }
+            forward(a,b) { return this.run(a,b); }
+            capture(x) { return () => this.n+x; }
+            optional(a=5) { return this.n+a; }
+            strict() { return this; }
+            write(x) { this.n = x; }
+        }
+        class B extends A { run(a,b) { return this.n+a-b; } }
+        function invoke(o,a,b) { const v=o.run(a,b); return v; }
+        const a=new A(3), b=new B(8);
+        console.log(invoke(a,2,1), invoke(b,2,1), a.forward(3,1), b.capture(2)(), a.optional());
+        const unbound=a.strict;
+        console.log(unbound()===undefined, a.run.call(b,3,4), invoke(a,2,"!"));
+        const bound=b.run.bind(a);
+        b.run=bound;
+        console.log(invoke(b,6,1));
+        let log="";
+        const o={n:4,get run(){log+="g"; return A.prototype.run;}};
+        function arg(x){log+=x;return x;}
+        function test(obj) { let x=obj.run(arg(2), arg(3)); return x; }
+        console.log(test(o),log);
+        try { test({run:0}); } catch(e) {console.log(e instanceof TypeError, log);}
+        const p=new Proxy(a,{get(t,k){return k==="n"?7:t[k];}});
+        console.log(invoke(p,2,1));
+        A.prototype.run=function(a,b){return this.n-a+b;};
+        console.log(invoke(a,2,1));
+        Object.freeze(a);
+        try { a.write(4); } catch(e) {console.log(e instanceof TypeError,a.n);}
+    "#,
+        )],
+        "7 9 10 10 8\ntrue 28 6!\n8\n11 g23\ntrue g2323\n15\n2\ntrue 3",
+    );
+}
+
+#[test]
+fn native_inlines_only_effect_free_numeric_methods() {
+    let mut runtime = lumen_runtime::Runtime::new();
+    let (code, _) = runtime
+        .engine()
+        .native_source(
+            "inline.mjs",
+            r#"
+        class Calc {
+            #private=1;
+            score(x,y) { const z=x*this.factor; return z+y; }
+            change(x) { this.value=x; return this.value; }
+            privateRead(x) { return this.#private+x; }
+            external(x) { return this.other(x); }
+            dynamic(x=1) { return this.fallback+x; }
+        }
+        function use(c,n) { let v=c.score(n,1); return v; }
+    "#,
+            true,
+        )
+        .unwrap();
+    assert!(code.contains("inline_method(c,&receiver,&fun,&args)"));
+    assert!(code.contains("inline_number(c,receiver,\"factor\")?"));
+    assert_eq!(code.matches("inline_number(c,receiver,").count(), 1);
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_inline_guards_follow_live_shapes_and_methods() {
+    compare_native(
+        "inline.mjs",
+        &[(
+            "inline.mjs",
+            r#"
+        class A { constructor(){this.k=2;} run(x,y){ return this.k*x+y; } }
+        class B { constructor(){this.k=2;} run(x,y){ return this.k+x-y; } }
+        function call(o,x,y){const v=o.run(x,y);return v;}
+        const a=new A(), b=new B();
+        console.log(call(a,3,1),call(b,3,1));
+        Object.setPrototypeOf(a,B.prototype);
+        console.log(call(a,3,1));
+        a.extra=99; delete a.k; a.k=4;
+        console.log(call(a,3,1));
+        B.prototype.run=A.prototype.run;
+        console.log(call(a,3,1));
+        let reads=0;
+        Object.defineProperty(a,"k",{configurable:true,get(){reads++;return 5;}});
+        console.log(call(a,3,1),reads);
+        const arg={valueOf(){reads++;return 2;}};
+        console.log(call(a,arg,1),reads);
+        function mutate(){ b.k=7; b.run=()=>-1; return 3; }
+        const value=b.run(mutate(),1);
+        console.log(value,call(b,3,1));
+        const proxy=new Proxy(a,{get(t,k){return k==="k"?9:t[k];}});
+        console.log(call(proxy,3,1));
+        Object.defineProperty(a,"k",{get(){throw "caught";}});
+        try {call(a,1,2);}catch(e){console.log(e);}
+    "#,
+        )],
+        "7 4\n4\n6\n13\n16 1\n11 3\n22 -1\n28\ncaught",
+    );
+}
+
+#[test]
+fn indexed_numeric_loop_requires_one_receiver_read_and_pure_arithmetic() {
+    let mut runtime = lumen_runtime::Runtime::new();
+    let (code, _) = runtime
+        .engine()
+        .native_source(
+            "indexed.mjs",
+            r#"
+        class Op { run(x,i){return x*this.scale+i;} }
+        const table = [new Op()];
+        function local(seed){
+            let x=seed;
+            for(let i=0;i<10;i++){const o=table[i&1];x=o.run(x,i)&255;}
+            return x;
+        }
+        function param(t,seed){
+            let x=seed;
+            for(let i=0;i<10;i++) x=t[i].run(x,i);
+            return x;
+        }
+        function extra(t){
+            let x=1;
+            for(let i=0;i<10;i++){const ignored=t[0]; x=t[i].run(x,i);}
+            return x;
+        }
+        function effect(t){
+            let x=1;
+            for(let i=0;i<10;i++){log(i);x=t[i].run(x,i);}
+            return x;
+        }
+    "#,
+            true,
+        )
+        .unwrap();
+    assert_eq!(code.matches("indexed_call(c,&array,").count(), 2);
+    assert!(code.contains("indexed_binding(env,\"table\")?"));
+    assert!(code.contains("load_index(c,&base,index)?"));
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_indexed_calls_handle_misses_without_replaying_effects() {
+    compare_native(
+        "indexed.mjs",
+        &[(
+            "indexed.mjs",
+            r#"
+        class Add { constructor(n){ this.n=n; } run(x,i){return x+this.n+i;} }
+        class Mul { constructor(n){ this.n=n; } run(x,i){return x*this.n-i;} }
+        const table=[new Add(1),new Mul(2)];
+        function viaLocal(seed) {
+            let x=seed;
+            for(let i=0;i<4;i++){const op=table[i&1];x=op.run(x,i);}
+            return x;
+        }
+        function viaArg(t,seed) {
+            let x=seed;
+            for(let i=0;i<4;i++) x=t[i&1].run(x,i);
+            return x;
+        }
+        console.log(viaLocal(1),viaArg(table,1));
+        table[1].n=3;
+        console.log(viaLocal(1));
+        table[1]=new Add(4);
+        console.log(viaLocal(1));
+        let reads=0;
+        const mixed=[table[0],null];
+        Object.defineProperty(mixed,1,{get(){reads++;return table[1];}});
+        console.log(viaArg(mixed,1),reads);
+        const sparse=[table[0],,];
+        Object.setPrototypeOf(sparse,{1:table[1]});
+        console.log(viaArg(sparse,1));
+        const p=new Proxy(table,{get(t,k){reads++;return t[k];}});
+        console.log(viaArg(p,1),reads);
+        const count={run(x,i){reads++;return x+i;}};
+        console.log(viaArg([table[0],count],1),reads);
+        console.log(viaArg(table,"s"));
+        function read(t,i){return t[i];}
+        const a=[42]; a[-1]=9; a[1.5]=11;
+        console.log(read(a,-0),read(a,-1),read(a,1.5));
+        Object.defineProperty(table[1],"n",{get(){reads++;throw "stop";}});
+        try {viaLocal(1);} catch(e){ console.log(e,reads); }
+    "#,
+        )],
+        "9 9\n21\n17\n17 2\n17\n17 6\n9 8\ns10411243\n42 9 11\nstop 9",
     );
 }
