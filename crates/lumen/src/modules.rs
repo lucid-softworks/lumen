@@ -1369,6 +1369,7 @@ impl Interp {
                 top_key,
                 top,
                 crate::coroutine::Resume::Next(Value::Undefined),
+                false,
             );
             return;
         }

@@ -25,6 +25,7 @@ pub(crate) mod array_destructure;
 pub(crate) mod array_fold;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
+mod async_inline;
 mod call_site;
 mod call_spread;
 mod captured_objects;
@@ -32,6 +33,7 @@ mod captured_objects;
 pub(crate) mod closure_loop;
 #[cfg(lumen_jit)]
 pub(crate) mod closure_sum;
+pub(crate) mod local_class;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -5008,6 +5010,7 @@ pub fn run(
         &mut pc,
         &this_val,
         &mut handlers,
+        false,
         None,
     );
     slots.clear();
@@ -5035,12 +5038,15 @@ fn drive_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
+    draining: bool,
     mut pending_throw: Option<Value>,
 ) -> Result<VmStep, Abrupt> {
     loop {
         let outcome = match pending_throw.take() {
             Some(e) => Err(Abrupt::Throw(e)),
-            None => run_vm(i, chunk, env, slots, stack, pc, this_val, handlers),
+            None => run_vm(
+                i, chunk, env, slots, stack, pc, this_val, handlers, draining,
+            ),
         };
         match outcome {
             Ok(step) => return Ok(step),
@@ -5071,6 +5077,7 @@ fn run_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
+    draining: bool,
 ) -> Result<VmStep, Abrupt> {
     macro_rules! pop {
         () => {
@@ -5725,13 +5732,6 @@ fn run_vm(
             // The callee/receiver slots below the window are cloned out first, then the whole
             // region is truncated away after the call. On a throw the stack is left long, which is
             // fine: the handler unwind (or function exit) truncates it.
-            Op::Call(argc, _) => {
-                let at = stack.len() - argc as usize;
-                let callee = stack[at - 1].clone();
-                let v = i.call(callee, Value::Undefined, &stack[at..])?;
-                stack.truncate(at - 1);
-                stack.push(v);
-            }
             Op::LoadNameForCall(n, c) => {
                 // A depth-0 cache hit/fill can't have come through a `with` object: `this` is
                 // undefined. Only the full walk can produce a with-object receiver.
@@ -5747,12 +5747,28 @@ fn run_vm(
                     stack.push(callee);
                 }
             }
-            Op::CallWithThis(argc, _) => {
+            Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
                 let at = stack.len() - argc as usize;
-                let m = stack[at - 1].clone();
-                let this = stack[at - 2].clone();
-                let v = i.call(m, this, &stack[at..])?;
-                stack.truncate(at - 2);
+                let with_this = matches!(op, Op::CallWithThis(..));
+                let base = at - 1 - usize::from(with_this);
+                if draining
+                    && matches!(chunk.ops.get(*pc), Some(Op::Await))
+                    && i.microtasks.is_empty()
+                {
+                    if let Some(result) = async_inline::run(i, &stack[at - 1], &stack[at..]) {
+                        stack.truncate(base);
+                        stack.push(result?);
+                        *pc += 1;
+                        continue;
+                    }
+                }
+                let this = if with_this {
+                    stack[base].clone()
+                } else {
+                    Value::Undefined
+                };
+                let v = i.call(stack[at - 1].clone(), this, &stack[at..])?;
+                stack.truncate(base);
                 stack.push(v);
             }
             Op::New(argc, _) => {
@@ -5939,6 +5955,15 @@ impl VmCoro {
         i: &mut Interp,
         signal: crate::coroutine::Resume,
     ) -> crate::coroutine::Suspend {
+        self.resume_vm(i, signal, false)
+    }
+
+    pub(crate) fn resume_vm(
+        &mut self,
+        i: &mut Interp,
+        signal: crate::coroutine::Resume,
+        draining: bool,
+    ) -> crate::coroutine::Suspend {
         use crate::coroutine::{Resume, Suspend};
         if self.done {
             return Suspend::Done(Value::Undefined);
@@ -5971,6 +5996,7 @@ impl VmCoro {
             &mut self.pc,
             &self.this_val,
             &mut self.handlers,
+            draining,
             pending_throw,
         ) {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
