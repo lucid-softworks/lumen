@@ -18696,6 +18696,113 @@ fn byte_reductions_preserve_order_and_observable_callbacks() {
     assert_eq!(run(source), "6,-4,x123,x321,true,true,24,3");
 }
 
+fn assert_guarded_body(e: &mut Engine, name: &str) {
+    let env = e.interp.global_env.clone();
+    let Ok(crate::value::Value::Obj(obj)) = e.interp.get_var(name, &env) else {
+        panic!("missing function {name}")
+    };
+    let crate::value::Callable::User(f) = &obj.borrow().call else {
+        panic!("expected user function {name}")
+    };
+    assert!(matches!(f.func.body.guarded.get(), Some(Some(_))));
+}
+
+#[test]
+fn local_class_updates_and_escape() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        e.interp.tier_threshold = 0;
+        let src = r#"
+            function advance(x) {
+                class Cursor {
+                    #position = x;
+                    move() { return this.#position--; }
+                    read() { return this.#position; }
+                }
+                const cursor = new Cursor();
+                for (let j = 4; j > 1; --j) { cursor.move(); }
+                return cursor.read();
+            }
+            function expose(x) {
+                class Box { #v = x; get() { return this.#v; } }
+                const b = new Box();
+                return b;
+            }
+            function shadow(x) {
+                class Box { #v = x; get() { return this.#v; } }
+                const b = new Box();
+                for (let b = 0; b < 1; b++) b.get();
+                return b.get();
+            }
+            let rejected = false;
+            try { shadow(2) } catch(e) { rejected = e instanceof TypeError; }
+            function conversion() { return conversion.caller === null ? 5 : 9; }
+            [advance("8"), advance(10n), expose(4).get(), rejected, advance({valueOf: conversion})].join()
+        "#;
+        assert!(matches!(e.eval(src, false).unwrap(), Completion::Value(v) if v == "5,7,4,true,2"));
+        assert_guarded_body(&mut e, "advance");
+    }
+}
+
+#[test]
+fn direct_await_preserves_jobs_and_observable_resolution() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        let src = r#"
+            var log = [];
+            async function fold(n) {
+                let x = n;
+                for (let j = 1; j <= 3; j++) x *= await Promise.resolve(j);
+                return x;
+            }
+            async function main() {
+                log.push(await fold(2));
+                log.push(await fold(3));
+                Promise.resolve().then(() => log.push("queued"));
+                log.push(await fold(4));
+                const resolve = Promise.resolve;
+                Promise.resolve = function(v) { return resolve.call(Promise, v + 1); };
+                log.push(await fold(1));
+                Promise.resolve = resolve;
+                let reads = 0;
+                Object.defineProperty(Promise.prototype, "constructor", {
+                    get() { reads++; return Promise; }, configurable: true
+                });
+                log.push(await fold(5), reads);
+            }
+            main();
+        "#;
+        e.eval(src, false).unwrap();
+        assert_guarded_body(&mut e, "fold");
+        assert!(
+            matches!(e.eval("log.join()", false).unwrap(), Completion::Value(v) if v == "12,18,queued,24,24,30,4")
+        );
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn direct_await_single_job_stepping() {
+    let mut e = Engine::new();
+    e.interp.tier = crate::bytecode::Tier::Bytecode;
+    assert!(e
+        .eval_value(
+            r#"
+        async function step(n) { return await n; }
+        async function main() { await step(1); await step(2); }
+        main();
+    "#
+        )
+        .unwrap()
+        .is_ok());
+    for _ in 0..4 {
+        assert!(e.run_one_job());
+    }
+    assert!(!e.run_one_job());
+}
+
 #[test]
 fn super_calls_in_arrows_capture_the_method_receiver() {
     for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {

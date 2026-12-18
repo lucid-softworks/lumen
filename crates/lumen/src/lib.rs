@@ -507,7 +507,7 @@ impl Engine {
     pub fn run_one_job(&mut self) -> bool {
         match self.interp.microtasks.pop_front() {
             Some(job) => {
-                self.interp.run_job(job);
+                self.interp.run_job(job, false);
                 true
             }
             None => false,
