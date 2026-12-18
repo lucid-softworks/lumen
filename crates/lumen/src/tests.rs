@@ -8821,6 +8821,25 @@ fn for_of_preserves_captured_iterations() {
     );
 }
 #[test]
+fn collection_pair_closures_keep_each_body_scope() {
+    let script = r#"
+        const getters = [];
+        const map = new Map([['a', 3], ['b', 8]]);
+        for (const [key, value] of map.entries()) {
+            let count = 0;
+            getters.push(() => key + (value + count++));
+        }
+        for (const [key, value] of map.entries()) {
+            const key = 'shadow';
+            getters.push(() => key + value);
+        }
+        [getters[0](), getters[1](), getters[0](), getters[2](), getters[3]()].join()
+    "#;
+    assert_eq!(run(script), "a3,b8,a4,shadow3,shadow8");
+    assert_eq!(run_jit(script), "a3,b8,a4,shadow3,shadow8");
+}
+
+#[test]
 fn collection_iteration_observes_mutations_next_and_close() {
     assert_eq!(
         run(r#"

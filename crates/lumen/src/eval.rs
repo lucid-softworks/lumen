@@ -1483,27 +1483,6 @@ impl Interp {
             let mut step_failed = false;
             let reuse = matches!(decl, Some(DeclKind::Let | DeclKind::Const))
                 && matches!(left, Pattern::Ident(_));
-            // A plain loop head runs no JS while binding. Its body can share
-            // the iteration scope when no top-level declaration shadows it.
-            // Reinstantiation below resets every body binding to the TDZ.
-            let shared_block = match (left, body) {
-                (Pattern::Ident(head), Stmt::Block(stmts))
-                    if reuse
-                        && stmts.iter().any(block_declares_lexical)
-                        && stmts.iter().all(|stmt| match stmt {
-                            Stmt::VarDecl {
-                                kind: DeclKind::Let | DeclKind::Const,
-                                decls,
-                            } => decls
-                                .iter()
-                                .all(|(p, _)| matches!(p, Pattern::Ident(n) if n != head)),
-                            _ => !block_declares_lexical(stmt),
-                        }) =>
-                {
-                    Some(stmts)
-                }
-                _ => None,
-            };
             let collection = self.collection_next_intrinsic(&next);
             let entry_names = match (left, mode) {
                 (Pattern::Array(elems), BindMode::Lexical(constant))
@@ -1519,6 +1498,31 @@ impl Interp {
                         }] => Some((a, b, constant)),
                         _ => None,
                     }
+                }
+                _ => None,
+            };
+            // Both a plain identifier and a guarded collection pair bind
+            // without running user code. Share the body scope only when
+            // none of its lexical declarations shadow a head binding.
+            let heads = match (left, entry_names) {
+                (Pattern::Ident(name), _) if reuse => Some((name, name)),
+                (_, Some((a, b, _))) => Some((a, b)),
+                _ => None,
+            };
+            let shared_block = match (heads, body) {
+                (Some((a, b)), Stmt::Block(stmts))
+                    if stmts.iter().any(block_declares_lexical)
+                        && stmts.iter().all(|stmt| match stmt {
+                            Stmt::VarDecl {
+                                kind: DeclKind::Let | DeclKind::Const,
+                                decls,
+                            } => decls
+                                .iter()
+                                .all(|(p, _)| matches!(p, Pattern::Ident(n) if n != a && n != b)),
+                            _ => !block_declares_lexical(stmt),
+                        }) =>
+                {
+                    Some(stmts)
                 }
                 _ => None,
             };
@@ -1538,7 +1542,11 @@ impl Interp {
                                     let scope = new_scope(Some(env.clone()));
                                     me.init_lexical(a, k, constant, &scope);
                                     me.init_lexical(b, v, constant, &scope);
-                                    return me.exec_stmt(body, &scope).map(LoopStep::Continue);
+                                    let result = match shared_block {
+                                        Some(stmts) => me.exec_lexical_block(stmts, &scope),
+                                        None => me.exec_stmt(body, &scope),
+                                    };
+                                    return result.map(LoopStep::Continue);
                                 }
                             }
                             Some(me.make_array(vec![k, v]))
@@ -1565,7 +1573,9 @@ impl Interp {
                 // child environment referring to it. Patterns may run defaults
                 // during binding and must start with a fresh environment.
                 let iter_env = spare.take().unwrap_or_else(|| new_scope(Some(env.clone())));
-                let bv = if let Some(stmts) = shared_block {
+                // A customized iterator can fall back to destructuring
+                // with observable binding steps. Keep its body scope separate.
+                let bv = if let Some(stmts) = shared_block.filter(|_| reuse) {
                     me.bind_pattern(left, v, &iter_env, mode)?;
                     me.exec_lexical_block(stmts, &iter_env)?
                 } else {

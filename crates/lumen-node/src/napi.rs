@@ -170,6 +170,19 @@ unsafe fn read_utf8(s: *const c_char, len: usize) -> String {
     with_bytes(s, len, |bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Copy short property keys before a getter or setter can reenter the addon
+/// and mutate its own name buffer. Only long or malformed keys need a String.
+unsafe fn property_name(s: *const c_char, scratch: &mut [u8; 64]) -> std::borrow::Cow<'_, str> {
+    with_bytes(s, NAPI_AUTO_LENGTH, |bytes| {
+        if bytes.len() > scratch.len() {
+            return std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned());
+        }
+        let local = &mut scratch[..bytes.len()];
+        local.copy_from_slice(bytes);
+        String::from_utf8_lossy(local)
+    })
+}
+
 /// ECMAScript ToInt32 — the coercion `napi_get_value_int32` applies to a non-integral number.
 fn to_int32(n: f64) -> i32 {
     if !n.is_finite() {
@@ -677,7 +690,8 @@ pub unsafe extern "C" fn napi_set_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_set(&obj, &name, value_of(value)) {
         Ok(()) => NAPI_OK,
         Err(e) => {
@@ -696,7 +710,8 @@ pub unsafe extern "C" fn napi_get_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_get(&obj, &name) {
         Ok(v) => {
             *result = env.handle(v);
@@ -718,7 +733,8 @@ pub unsafe extern "C" fn napi_has_named_property(
 ) -> napi_status {
     let env = &mut *env;
     let obj = value_of(object);
-    let name = read_utf8(utf8name, NAPI_AUTO_LENGTH);
+    let mut scratch = [0; 64];
+    let name = property_name(utf8name, &mut scratch);
     match env.interp().member_get(&obj, &name) {
         Ok(v) => {
             *result = !matches!(v, Value::Undefined);
@@ -2331,6 +2347,23 @@ mod tests {
                 assert!(matches!(value_of(result), Value::Str(s) if s.as_str() == expected));
             }
         }
+    }
+
+    #[test]
+    fn property_names_survive_addon_buffer_mutation() {
+        let mut scratch = [0; 64];
+        for len in [0, 1, 63, 64, 65, 128] {
+            let mut name = vec![b'x'; len];
+            name.push(0);
+            let key = unsafe { property_name(name.as_ptr().cast(), &mut scratch) };
+            name.fill(0);
+            assert_eq!(key, "x".repeat(len));
+        }
+        let malformed = [0xffu8, 0];
+        assert_eq!(
+            unsafe { property_name(malformed.as_ptr().cast(), &mut scratch) },
+            "�"
+        );
     }
 
     #[test]
