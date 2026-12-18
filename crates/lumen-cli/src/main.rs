@@ -44,7 +44,40 @@ static GLOBAL_ALLOC: lumen_host::ClassAlloc = lumen_host::ClassAlloc;
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// A small serial workload with short handoffs between JavaScript and native
+// workers can benefit from sharing one CPU's caches. Opt in before starting
+// any workers so the kernel applies the same mask to every new thread.
+#[cfg(target_os = "linux")]
+fn pin_current_cpu() -> std::io::Result<()> {
+    use std::os::raw::c_int;
+    extern "C" {
+        fn sched_getcpu() -> c_int;
+        fn sched_setaffinity(pid: c_int, size: usize, mask: *const usize) -> c_int;
+    }
+    // SAFETY: sched_getcpu has no pointer arguments.
+    let cpu = unsafe { sched_getcpu() };
+    if cpu < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cpu = cpu as usize;
+    let bits = usize::BITS as usize;
+    let mut mask = vec![0usize; cpu / bits + 1];
+    mask[cpu / bits] = 1 << (cpu % bits);
+    // SAFETY: pid zero selects this thread. The kernel reads exactly the
+    // supplied number of bytes from a live array of native unsigned words.
+    if unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask[..]), mask.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::var("LUMEN_CPU_AFFINITY").as_deref() == Ok("current") {
+        if let Err(e) = pin_current_cpu() {
+            die(1, &format!("cannot pin Lumen to the current CPU: {e}"));
+        }
+    }
     match standalone::embedded() {
         Ok(Some(image)) => {
             if let Err(e) = Runtime::new().run_aot(&image) {

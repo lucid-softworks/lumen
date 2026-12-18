@@ -27,6 +27,11 @@ Select a tier with `--tier=interp|bytecode|jit` before the script name or set
 after a call-count threshold, or immediately for bodies with loops.
 To use the bytecode VM for one run, try `lumen-cli --tier=bytecode file.js`.
 
+On Linux, `LUMEN_CPU_AFFINITY=current` pins the CLI to the logical CPU where
+it starts. Worker threads and child processes inherit the mask. This can
+reduce migration overhead for short serial jobs that use native addons.
+Leave it unset for parallel work and normal system scheduling.
+
 The language surface: generators and `async`/`await` running on stackful coroutines (async
 bodies suspend on the bytecode VM itself), full `RegExp` (including `\p{…}` and inline
 modifiers), typed arrays, `Proxy`/`Reflect`, ES modules (top-level await, `import defer`,
