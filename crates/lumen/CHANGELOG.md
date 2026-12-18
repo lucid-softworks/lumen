@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/lucid-softworks/lumen/compare/v0.1.6...v0.1.7) - 2026-12-18
+
+### Added
+
+- *(lumen)* add standalone builds and native ahead-of-time compilation ([#122](https://github.com/lucid-softworks/lumen/pull/122))
+- *(runtime)* support Windows TLS, selected built-ins and module exports ([#118](https://github.com/lucid-softworks/lumen/pull/118))
+
+### Fixed
+
+- *(runtime)* run Vite 8 React builds through Rolldown ([#124](https://github.com/lucid-softworks/lumen/pull/124))
+- *(lumen)* drain long microtask chains to completion ([#111](https://github.com/lucid-softworks/lumen/pull/111))
+- *(lumen)* preserve loop-head bindings and accelerate x64 typed-array and bitwise operations ([#108](https://github.com/lucid-softworks/lumen/pull/108))
+
+### Other
+
+- *(lumen)* inline guarded native methods and unbox indexed loops ([#123](https://github.com/lucid-softworks/lumen/pull/123))
+- *(lumen)* fuse guarded dense integer array operations and reductions ([#121](https://github.com/lucid-softworks/lumen/pull/121))
+- *(lumen)* accelerate image blur and typed array construction ([#120](https://github.com/lucid-softworks/lumen/pull/120))
+- *(lumen)* port JIT fast paths to Windows, macOS and ARM64 ([#119](https://github.com/lucid-softworks/lumen/pull/119))
+- *(lumen)* compile local pair assignments and fold modular array loops ([#116](https://github.com/lucid-softworks/lumen/pull/116))
+- *(cli)* reduce startup time by indexing embedded snapshots at build time ([#117](https://github.com/lucid-softworks/lumen/pull/117))
+- *(lumen)* accelerate affine BigInt loops and single-limb operations ([#113](https://github.com/lucid-softworks/lumen/pull/113))
+- *(lumen)* optimize numeric closure loops in the Linux x64 JIT ([#114](https://github.com/lucid-softworks/lumen/pull/114))
+- *(lumen)* collapse counted 32-bit affine loops in bytecode and x64 JIT ([#112](https://github.com/lucid-softworks/lumen/pull/112))
+- *(lumen)* validate indexed RegExp inputs by storage mode ([#109](https://github.com/lucid-softworks/lumen/pull/109))
+- *(lumen)* finish Web Tooling by reclaiming weak graphs and reducing dispatch and copy costs ([#106](https://github.com/lucid-softworks/lumen/pull/106))
+- *(lumen)* lower guarded numeric fills and strided array reads on x64 ([#100](https://github.com/lucid-softworks/lumen/pull/100))
+- *(lumen)* reuse global string buffers and accelerate guarded x64 text operations ([#104](https://github.com/lucid-softworks/lumen/pull/104))
+- *(lumen)* speed up indexed mutation, integer views and string operations ([#99](https://github.com/lucid-softworks/lumen/pull/99))
+- *(lumen)* optimize x64 field access, numeric calls and argument forwarding ([#102](https://github.com/lucid-softworks/lumen/pull/102))
+- *(lumen)* streamline typed element access and computed calls on x64 ([#107](https://github.com/lucid-softworks/lumen/pull/107))
+- *(lumen)* lower guarded numeric TypedArray operations and loops on x64 ([#105](https://github.com/lucid-softworks/lumen/pull/105))
+- *(lumen)* reuse field creation checks, specialize x64 reads and combine GC passes ([#103](https://github.com/lucid-softworks/lumen/pull/103))
+- *(lumen)* compile guarded nested numeric array loops on Linux x64 ([#101](https://github.com/lucid-softworks/lumen/pull/101))
+- *(lumen)* reuse x64 private-region receiver checks and forward equality operands ([#96](https://github.com/lucid-softworks/lumen/pull/96))
+- *(lumen)* write text bytecode registers as single tagged words ([#97](https://github.com/lucid-softworks/lumen/pull/97))
+- *(lumen)* reuse guarded private graph setup across x64 calls ([#98](https://github.com/lucid-softworks/lumen/pull/98))
+- *(lumen)* reuse guarded addresses in x64 graph traversals ([#94](https://github.com/lucid-softworks/lumen/pull/94))
+- *(lumen)* preserve numeric temporaries across x64 indexed loop backedges ([#95](https://github.com/lucid-softworks/lumen/pull/95))
+- *(lumen)* keep precompiled loop stages eligible for guarded x64 inlining ([#92](https://github.com/lucid-softworks/lumen/pull/92))
+- *(lumen)* reduce x64 private-region frame traffic and closure overhead ([#93](https://github.com/lucid-softworks/lumen/pull/93))
+- *(lumen)* speed up x64 TypeScript transpilation and collect cycles through Map and Set ([#90](https://github.com/lucid-softworks/lumen/pull/90))
+- *(lumen)* speed up lexical reads, prototype lookups and closures on x64 ([#88](https://github.com/lucid-softworks/lumen/pull/88))
+- *(lumen)* speed up Acorn parsing with x64 JIT and allocation improvements ([#89](https://github.com/lucid-softworks/lumen/pull/89))
+- *(lumen)* preserve inner loops in guarded x64 method pipelines ([#87](https://github.com/lucid-softworks/lumen/pull/87))
+- *(lumen)* inline guarded closure reads and accelerate array searches on Linux x64 ([#86](https://github.com/lucid-softworks/lumen/pull/86))
+- *(lumen)* speed up JSON serialization and x64 JIT calls ([#85](https://github.com/lucid-softworks/lumen/pull/85))
+- *(lumen)* speed up RegExp splitting, literal replacement and string joins ([#84](https://github.com/lucid-softworks/lumen/pull/84))
+- *(lumen)* compile private object graphs and guarded reductions on Linux x64 ([#81](https://github.com/lucid-softworks/lumen/pull/81))
+- *(lumen)* speed up repeated global RegExp searches and capture collection ([#83](https://github.com/lucid-softworks/lumen/pull/83))
+- *(lumen)* execute guarded RegExp text loops on live UTF-16 inputs ([#82](https://github.com/lucid-softworks/lumen/pull/82))
+- *(lumen)* trace numeric array fills from nested loop entry on Linux x64 ([#80](https://github.com/lucid-softworks/lumen/pull/80))
+- *(lumen)* compile guarded nested array loops on Linux x64 ([#78](https://github.com/lucid-softworks/lumen/pull/78))
+- *(lumen)* optimize persistent record graphs on Linux x64 ([#77](https://github.com/lucid-softworks/lumen/pull/77))
+- *(lumen)* cache match spans in guarded RegExp loops ([#76](https://github.com/lucid-softworks/lumen/pull/76))
+- *(lumen)* interleave guarded numeric loops on x64 ([#75](https://github.com/lucid-softworks/lumen/pull/75))
+- *(lumen)* trace private object graph loops on Linux x64 ([#74](https://github.com/lucid-softworks/lumen/pull/74))
+- *(lumen)* trace numeric loops through object calls on Linux x64 ([#72](https://github.com/lucid-softworks/lumen/pull/72))
+
 ## [0.1.6](https://github.com/lucid-softworks/lumen/compare/v0.1.5...v0.1.6) - 2026-12-13
 
 ### Added
