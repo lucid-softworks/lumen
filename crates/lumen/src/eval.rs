@@ -437,19 +437,7 @@ operations! {
             return Ok(Value::Undefined);
         }
         let idx = self.eval(index, env)?;
-        // GetValue: ToObject(base) throws before ToPropertyKey coerces the key.
-        if matches!(base, Value::Undefined | Value::Null) {
-            return Err(
-                self.throw("TypeError", "cannot read property of null or undefined")
-            );
-        }
-        if let (Value::Obj(o), Value::Num(n)) = (&base, &idx) {
-            if let Some(v) = self.fast_get_elem(o, *n) {
-                return Ok(v);
-            }
-        }
-        let key = self.to_property_key(&idx)?;
-        self.get_member(&base, &key)
+        crate::bytecode::get_element(self, &base, &idx)
     },
     op_expr_call: Expr::Call {
         callee,
@@ -2784,45 +2772,45 @@ impl Interp {
         kind: MemberKind,
         env: &Env,
     ) -> Result<(), Abrupt> {
-        let key = self.to_property_key(&key)?;
+        let key = self.property_key_view(&key)?;
         let Value::Obj(obj) = object else {
             unreachable!("fresh object literal")
         };
         let scope = new_scope(Some(env.clone()));
         bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
-        self.install_literal_method(&obj, key, func, kind, scope);
+        self.install_literal_method(&obj, &key, func, kind, scope);
         Ok(())
     }
 
     fn install_literal_method(
         &mut self,
         obj: &Gc,
-        key: String,
+        key: &str,
         func: &Rc<Function>,
         kind: MemberKind,
         scope: Env,
     ) {
         let f = self.make_function(func.clone(), scope);
-        let name = self.fn_name_for_key(&key);
+        let name = self.fn_name_for_key(key);
         match kind {
             MemberKind::Method => {
                 self.set_fn_name(&f, &name);
-                obj.borrow_mut().props.insert(key, Property::plain(f));
+                obj.borrow_mut().props.insert_data(key, f);
             }
             MemberKind::Get => {
                 self.set_fn_name(&f, &format!("get {name}"));
-                self.define_accessor(obj, &key, Some(f), None);
+                self.define_accessor(obj, key, Some(f), None);
             }
             MemberKind::Set => {
                 self.set_fn_name(&f, &format!("set {name}"));
-                self.define_accessor(obj, &key, None, Some(f));
+                self.define_accessor(obj, key, None, Some(f));
             }
             _ => unreachable!("object literal method"),
         }
     }
 
     fn eval_object(&mut self, props: &[PropDef], env: &Env) -> Result<Value, Abrupt> {
-        let obj = self.new_object();
+        let obj = Object::new_with_capacity(Some(self.object_proto.clone()), props.len());
         // Methods/getters/setters carry a [[HomeObject]] (the literal itself) so `super.x` resolves
         // against the object's *current* prototype, evaluated dynamically at access time.
         let home = std::cell::OnceCell::new();
@@ -2840,25 +2828,25 @@ impl Interp {
                 // that was then used as an expression — unreachable (the parser rejects it), but
                 // evaluate like a plain key/value for robustness.
                 PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
-                    let k = self.eval_prop_key(key, env)?;
+                    let k = self.literal_key(key, env)?;
                     let v = self.eval(value, env)?;
                     if is_anonymous_fn(value) {
                         let name = self.fn_name_for_key(&k);
                         self.set_fn_name(&v, &name);
                     }
-                    obj.borrow_mut().props.insert(k, Property::plain(v));
+                    obj.borrow_mut().props.insert_data(&k, v);
                 }
                 PropDef::Method { key, func } => {
-                    let key = self.eval_prop_key(key, env)?;
-                    self.install_literal_method(&obj, key, func, MemberKind::Method, home_env());
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(&obj, &key, func, MemberKind::Method, home_env());
                 }
                 PropDef::Getter { key, func } => {
-                    let key = self.eval_prop_key(key, env)?;
-                    self.install_literal_method(&obj, key, func, MemberKind::Get, home_env());
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(&obj, &key, func, MemberKind::Get, home_env());
                 }
                 PropDef::Setter { key, func } => {
-                    let key = self.eval_prop_key(key, env)?;
-                    self.install_literal_method(&obj, key, func, MemberKind::Set, home_env());
+                    let key = self.literal_key(key, env)?;
+                    self.install_literal_method(&obj, &key, func, MemberKind::Set, home_env());
                 }
                 PropDef::Spread(e) => {
                     // CopyDataProperties (no excluded names) — proxy traps, symbols and string
@@ -2896,6 +2884,30 @@ impl Interp {
         }
         b.props
             .insert(key, Property::accessor_prop(get, set, true, true));
+    }
+
+    /// Static names and computed string keys already have the right
+    /// representation. Keep the original owner alive through the operation.
+    fn literal_key<'a>(
+        &mut self,
+        key: &'a PropKey,
+        env: &Env,
+    ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
+        match key {
+            PropKey::Ident(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            PropKey::Str(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            _ => self.eval_prop_key(key, env).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn property_key_view<'a>(
+        &mut self,
+        key: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
+        match key {
+            Value::Str(name) => Ok(std::borrow::Cow::Borrowed(name)),
+            _ => self.to_property_key(key).map(std::borrow::Cow::Owned),
+        }
     }
 
     fn eval_prop_key(&mut self, key: &PropKey, env: &Env) -> Result<String, Abrupt> {
@@ -3375,12 +3387,30 @@ impl Interp {
             self.short_circuit = true;
             return Ok(Value::Undefined);
         }
-        let argv = self.eval_args(args, env)?;
-        if !func.is_callable() {
-            let desc = describe_callee(callee);
-            return Err(self.throw("TypeError", format!("{desc} is not a function")));
+        // Evaluate the arguments even when the callee is invalid. Small
+        // ordinary calls can borrow a stack slice instead of allocating a Vec.
+        let call = |me: &mut Self, argv: &[Value]| {
+            if !func.is_callable() {
+                let desc = describe_callee(callee);
+                return Err(me.throw("TypeError", format!("{desc} is not a function")));
+            }
+            me.call(func, this, argv)
+        };
+        match args {
+            [] => call(self, &[]),
+            [ArrayElem::Item(a)] => {
+                let arg = self.eval(a, env)?;
+                call(self, std::slice::from_ref(&arg))
+            }
+            [ArrayElem::Item(a), ArrayElem::Item(b)] => {
+                let argv = [self.eval(a, env)?, self.eval(b, env)?];
+                call(self, &argv)
+            }
+            _ => {
+                let argv = self.eval_args(args, env)?;
+                call(self, &argv)
+            }
         }
-        self.call(func, this, &argv)
     }
 
     /// `await v`: if `v` is a promise, drain microtasks to settle it, then return its value (or
@@ -5304,7 +5334,7 @@ impl Interp {
         infer_name: bool,
     ) -> Result<(), Abrupt> {
         debug_assert!(matches!(key, Value::Num(_) | Value::Str(_)));
-        let key = self.to_property_key(&key)?;
+        let key = self.property_key_view(&key)?;
         if infer_name {
             let name = self.fn_name_for_key(&key);
             self.set_fn_name(&value, &name);
@@ -5312,10 +5342,7 @@ impl Interp {
         let Value::Obj(object) = object else {
             unreachable!("fresh object literal")
         };
-        object
-            .borrow_mut()
-            .props
-            .insert(key, Property::plain(value));
+        object.borrow_mut().props.insert_data(&key, value);
         Ok(())
     }
 

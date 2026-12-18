@@ -8852,7 +8852,7 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
 /// Computed keys have no fixed name to associate with a property IC. Borrow string
 /// keys directly, including indices, and leave observable coercions to ToPropertyKey.
 #[inline]
-fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt> {
+pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt> {
     if let (Value::Obj(o), Value::Num(n)) = (obj, key) {
         if let Some(v) = i.fast_get_elem(o, *n) {
             return Ok(v);
