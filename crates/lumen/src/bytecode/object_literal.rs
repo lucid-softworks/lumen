@@ -1,13 +1,18 @@
 //! Data-object literals: shared templates for static keys, own-property writes for dynamic keys.
 use super::{Bail, CResult, Compiler, Op};
-use crate::ast::{Expr, PropDef, PropKey};
+use crate::ast::{Expr, MemberKind, PropDef, PropKey};
 use std::rc::Rc;
 
 impl Compiler {
     pub(super) fn object_literal(&mut self, props: &[PropDef]) -> CResult {
         if props.iter().any(|prop| {
-            matches!(prop, PropDef::Spread(_))
-                || matches!(prop,
+            matches!(
+                prop,
+                PropDef::Spread(_)
+                    | PropDef::Method { .. }
+                    | PropDef::Getter { .. }
+                    | PropDef::Setter { .. }
+            ) || matches!(prop,
             PropDef::KeyValue { key: PropKey::Computed(expr), .. }
                 if !matches!(unparen(expr), Expr::Str(_)))
         }) {
@@ -47,8 +52,12 @@ impl Compiler {
                 self.emit(Op::SpreadLiteral);
                 continue;
             }
-            let PropDef::KeyValue { key, value } = prop else {
-                return Err(Bail);
+            let key = match prop {
+                PropDef::KeyValue { key, .. }
+                | PropDef::Method { key, .. }
+                | PropDef::Getter { key, .. }
+                | PropDef::Setter { key, .. } => key,
+                _ => return Err(Bail),
             };
             // Keep the literal itself below each temporary property Reference. Key coercion
             // happens before value evaluation; the definition must bypass prototype setters.
@@ -67,8 +76,20 @@ impl Compiler {
                 return Err(Bail);
             }
             self.emit(Op::ToPropKey);
-            self.expr(value)?;
-            self.emit(Op::DefineLiteralData(crate::eval::is_anonymous_fn(value)));
+            let (func, kind) = match prop {
+                PropDef::KeyValue { value, .. } => {
+                    self.expr(value)?;
+                    self.emit(Op::DefineLiteralData(crate::eval::is_anonymous_fn(value)));
+                    continue;
+                }
+                PropDef::Method { func, .. } => (func, MemberKind::Method),
+                PropDef::Getter { func, .. } => (func, MemberKind::Get),
+                PropDef::Setter { func, .. } => (func, MemberKind::Set),
+                _ => return Err(Bail),
+            };
+            let index = self.funcs.len() as u32;
+            self.funcs.push(func.clone());
+            self.emit(Op::DefineLiteralMethod(index, kind));
         }
         Ok(())
     }
@@ -155,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_literals_in_nested_closures_keep_outer_compilation() {
+    fn methods_compile_and_proto_setters_keep_outer_compilation() {
         for literal in [
             "{get value(){return x.value}}",
             "{set value(v){x.value=v}}",
@@ -163,7 +184,10 @@ mod tests {
             "{__proto__:x}",
         ] {
             for (body, expected) in [
-                (format!("return ({literal});"), false),
+                (
+                    format!("return ({literal});"),
+                    !literal.contains("__proto__"),
+                ),
                 (format!("return () => ({literal});"), true),
                 (format!("return function(){{return ({literal})}};"), true),
             ] {
@@ -179,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn interpreted_literal_closures_preserve_captured_values_and_accessors() {
+    fn literal_closures_preserve_captured_values_and_accessors() {
         for tier in [
             super::super::Tier::Interp,
             super::super::Tier::Bytecode,
@@ -200,6 +224,12 @@ mod tests {
                 const second=closure();
                 if(first.value!==3 || first.doubled!==14 || first.method()!==7 ||
                    second.value!==7 || second===first) throw 'capture';
+                function make(key) { return { [key](){return super.n + this.m}, get val(){return this.m}, set val(v){this.m=v} }; }
+                const sym=Symbol("sum"), obj=make(sym);
+                Object.setPrototypeOf(obj,{n:2}); obj.val=3;
+                if(obj.val!==3 || obj[sym]()!==5 || obj[sym].name!=="[sum]") throw "method";
+                Object.setPrototypeOf(obj,{n:5});
+                if(obj[sym]()!==8) throw "home";
                 'passed'
             "#,
                     false,

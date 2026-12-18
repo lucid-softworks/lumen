@@ -741,7 +741,7 @@ pub unsafe extern "C" fn napi_set_property(
     let env = &mut *env;
     let obj = value_of(object);
     let k = match env.interp().coerce_string(&value_of(key)) {
-        Ok(k) => k.to_string(),
+        Ok(k) => k,
         Err(e) => {
             env.pending = Some(e);
             return NAPI_PENDING_EXCEPTION;
@@ -766,7 +766,7 @@ pub unsafe extern "C" fn napi_get_property(
     let env = &mut *env;
     let obj = value_of(object);
     let k = match env.interp().coerce_string(&value_of(key)) {
-        Ok(k) => k.to_string(),
+        Ok(k) => k,
         Err(e) => {
             env.pending = Some(e);
             return NAPI_PENDING_EXCEPTION;

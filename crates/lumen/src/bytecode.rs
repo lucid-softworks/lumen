@@ -756,6 +756,8 @@ pub enum Op {
     /// Consume a fresh literal object, a pre-coerced key, and a value. Define an own data
     /// property without invoking setters; the flag requests anonymous-function name inference.
     DefineLiteralData(bool),
+    /// Consume a literal and its key, capturing the literal as the method's home object.
+    DefineLiteralMethod(u32, MemberKind),
     /// Copy enumerable own properties into a fresh literal, leaving it on the stack.
     SpreadLiteral,
     Throw,
@@ -1822,14 +1824,14 @@ impl CaptureScan {
                 Some(())
             }
             Expr::Object(props) => {
-                // Own object literals with non-data properties cannot be lowered by
+                // Cover and prototype setter forms cannot be lowered by
                 // object_literal. Avoid analyzing their nested closures only to discard
                 // that work during lowering. Inner functions still need the full capture
                 // walk: the enclosing function can compile while those bodies interpret.
                 if self.fn_depth == 0
                     && props
                         .iter()
-                        .any(|p| !matches!(p, PropDef::KeyValue { .. } | PropDef::Spread(_)))
+                        .any(|p| matches!(p, PropDef::Cover { .. } | PropDef::Proto(_)))
                 {
                     return None;
                 }
@@ -5673,6 +5675,11 @@ fn run_vm(
                 i.copy_data_properties_into(obj, &source, &[])?;
                 stack.push(target);
             }
+            Op::DefineLiteralMethod(index, kind) => {
+                let key = pop!();
+                let object = pop!();
+                i.define_literal_method(object, key, &chunk.funcs[index as usize], kind, env)?;
+            }
             Op::DefineLiteralData(infer_name) => {
                 let value = pop!();
                 let key = pop!();
@@ -6993,6 +7000,7 @@ impl Chunk {
             Op::ArrayLiteralItems(n) => (*n as usize + 1, 1),
             Op::MakeObject(_, count, _) => (*count as usize, 1),
             Op::DefineLiteralData(_) => (3, 0),
+            Op::DefineLiteralMethod(..) => (2, 0),
             Op::SpreadLiteral => (2, 1),
             Op::Throw | Op::Return => (1, 0),
             Op::ReturnUndef => (0, 0),
@@ -10138,6 +10146,11 @@ unsafe fn jit_exec_inner(
             };
             i.copy_data_properties_into(obj, &source, &[])?;
             push!(target);
+        }
+        Op::DefineLiteralMethod(index, kind) => {
+            let key = pop!();
+            let object = pop!();
+            i.define_literal_method(object, key, &chunk.funcs[index as usize], kind, env)?;
         }
         Op::DefineLiteralData(infer_name) => {
             let value = pop!();

@@ -711,8 +711,11 @@ impl Interp {
             }
             return Ok(v);
         }
-        let scope = new_scope(Some(parent.clone()));
-        self.declare_block_lexicals(stmts, &scope, true);
+        self.exec_lexical_block(stmts, &new_scope(Some(parent.clone())))
+    }
+
+    fn exec_lexical_block(&mut self, stmts: &[Stmt], scope: &Env) -> Completion {
+        self.declare_block_lexicals(stmts, scope, true);
         // A block is a disposal boundary only when it actually declares a `using` resource.
         let has_using = stmts.iter().any(stmt_declares_using);
         if has_using {
@@ -723,7 +726,7 @@ impl Interp {
         let mut v = Value::Empty;
         let mut result = Ok(Value::Empty);
         for s in stmts {
-            match self.exec_stmt(s, &scope) {
+            match self.exec_stmt(s, scope) {
                 Ok(sv) => {
                     if !matches!(sv, Value::Empty) {
                         v = sv;
@@ -942,9 +945,12 @@ impl Interp {
                             if scope.var_boundary {
                                 scope.lexical_names.push(name.to_owned());
                             }
-                            scope
-                                .vars
-                                .insert(name, Binding::data(Value::Undefined, true, false));
+                            let tdz = Binding::data(Value::Undefined, true, false);
+                            if let Some(slot) = scope.vars.get_mut(name) {
+                                *slot = tdz;
+                            } else {
+                                scope.vars.insert(name, tdz);
+                            }
                         };
                         if let Pattern::Ident(name) = pat {
                             declare(name);
@@ -1487,11 +1493,40 @@ impl Interp {
             // A failure in the iteration step itself (next throwing, a non-object result, or a
             // `value` getter throwing) marks the iterator done: it is NOT closed.
             let mut step_failed = false;
+            let reuse = matches!(decl, Some(DeclKind::Let | DeclKind::Const))
+                && matches!(left, Pattern::Ident(_));
+            // A plain loop head runs no JS while binding. Its body can share
+            // the iteration scope when no top-level declaration shadows it.
+            // Reinstantiation below resets every body binding to the TDZ.
+            let shared_block = match (left, body) {
+                (Pattern::Ident(head), Stmt::Block(stmts))
+                    if reuse
+                        && stmts.iter().any(block_declares_lexical)
+                        && stmts.iter().all(|stmt| match stmt {
+                            Stmt::VarDecl {
+                                kind: DeclKind::Let | DeclKind::Const,
+                                decls,
+                            } => decls
+                                .iter()
+                                .all(|(p, _)| matches!(p, Pattern::Ident(n) if n != head)),
+                            _ => !block_declares_lexical(stmt),
+                        }) =>
+                {
+                    Some(stmts)
+                }
+                _ => None,
+            };
+            let collection = self.collection_next_intrinsic(&next);
+            let mut spare: Option<Env> = None;
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
-                let step = match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
-                    Some(value) => Some(value),
-                    None => me.iterator_step(&iter, &next)?,
+                let step = if collection {
+                    me.collection_step(&iter).map_err(Abrupt::Throw)?
+                } else {
+                    match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
+                        Some(value) => Some(value),
+                        None => me.iterator_step(&iter, &next)?,
+                    }
                 };
                 let v = match step {
                     Some(x) => x,
@@ -1501,8 +1536,20 @@ impl Interp {
                     }
                 };
                 step_failed = false;
-                let iter_env = new_scope(Some(env.clone()));
-                let bv = me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?;
+                // A plain identifier is initialized before any user code can run.
+                // Reuse its slot only if the previous body left no closure or
+                // child environment referring to it. Patterns may run defaults
+                // during binding and must start with a fresh environment.
+                let iter_env = spare.take().unwrap_or_else(|| new_scope(Some(env.clone())));
+                let bv = if let Some(stmts) = shared_block {
+                    me.bind_pattern(left, v, &iter_env, mode)?;
+                    me.exec_lexical_block(stmts, &iter_env)?
+                } else {
+                    me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?
+                };
+                if reuse && Rc::strong_count(&iter_env) == 1 {
+                    spare = Some(iter_env);
+                }
                 Ok(LoopStep::Continue(bv))
             });
             if !(exhausted || step_failed && result.is_err()) {
@@ -2729,6 +2776,51 @@ impl Interp {
         }
     }
 
+    pub(crate) fn define_literal_method(
+        &mut self,
+        object: Value,
+        key: Value,
+        func: &Rc<Function>,
+        kind: MemberKind,
+        env: &Env,
+    ) -> Result<(), Abrupt> {
+        let key = self.to_property_key(&key)?;
+        let Value::Obj(obj) = object else {
+            unreachable!("fresh object literal")
+        };
+        let scope = new_scope(Some(env.clone()));
+        bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+        self.install_literal_method(&obj, key, func, kind, scope);
+        Ok(())
+    }
+
+    fn install_literal_method(
+        &mut self,
+        obj: &Gc,
+        key: String,
+        func: &Rc<Function>,
+        kind: MemberKind,
+        scope: Env,
+    ) {
+        let f = self.make_function(func.clone(), scope);
+        let name = self.fn_name_for_key(&key);
+        match kind {
+            MemberKind::Method => {
+                self.set_fn_name(&f, &name);
+                obj.borrow_mut().props.insert(key, Property::plain(f));
+            }
+            MemberKind::Get => {
+                self.set_fn_name(&f, &format!("get {name}"));
+                self.define_accessor(obj, &key, Some(f), None);
+            }
+            MemberKind::Set => {
+                self.set_fn_name(&f, &format!("set {name}"));
+                self.define_accessor(obj, &key, None, Some(f));
+            }
+            _ => unreachable!("object literal method"),
+        }
+    }
+
     fn eval_object(&mut self, props: &[PropDef], env: &Env) -> Result<Value, Abrupt> {
         let obj = self.new_object();
         // Methods/getters/setters carry a [[HomeObject]] (the literal itself) so `super.x` resolves
@@ -2757,25 +2849,16 @@ impl Interp {
                     obj.borrow_mut().props.insert(k, Property::plain(v));
                 }
                 PropDef::Method { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &name);
-                    obj.borrow_mut().props.insert(k, Property::plain(f));
+                    let key = self.eval_prop_key(key, env)?;
+                    self.install_literal_method(&obj, key, func, MemberKind::Method, home_env());
                 }
                 PropDef::Getter { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &format!("get {name}"));
-                    self.define_accessor(&obj, &k, Some(f), None);
+                    let key = self.eval_prop_key(key, env)?;
+                    self.install_literal_method(&obj, key, func, MemberKind::Get, home_env());
                 }
                 PropDef::Setter { key, func } => {
-                    let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env());
-                    let name = self.fn_name_for_key(&k);
-                    self.set_fn_name(&f, &format!("set {name}"));
-                    self.define_accessor(&obj, &k, None, Some(f));
+                    let key = self.eval_prop_key(key, env)?;
+                    self.install_literal_method(&obj, key, func, MemberKind::Set, home_env());
                 }
                 PropDef::Spread(e) => {
                     // CopyDataProperties (no excluded names) — proxy traps, symbols and string

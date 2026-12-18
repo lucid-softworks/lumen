@@ -8758,6 +8758,49 @@ fn template_octal_escape() {
     assert_eq!(run("`\\t`.length"), "1");
 }
 #[test]
+fn for_of_preserves_captured_iterations() {
+    assert_eq!(
+        run(r#"
+        let a=[];
+        for (const x of [1,2,3,4]) {
+            try { a.push(y); } catch(e) { a.push(e.name); }
+            const y=x+1;
+            if (x===2) a.push(()=>x+y);
+        }
+        [a[2](),a[1],a[4]].join()
+    "#),
+        "5,ReferenceError,ReferenceError"
+    );
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2]) { const x=7; a.push(x); } a.join()"),
+        "7,7"
+    );
+    assert_eq!(run("let a=[]; for(let x of [1,2,3,4,5]) { x++; if(x%2) a.push(()=>++x); } [a[0](),a[1](),a[0]()].join()"), "4,6,5");
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2,3,4]) { if(x===2) a.push(eval('()=>x')); } a[0]()"),
+        "2"
+    );
+}
+#[test]
+fn collection_iteration_observes_mutations_next_and_close() {
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]), out = [];
+        const iter = map.entries();
+        iter.return = () => {out.push('closed'); return {}};
+        for (const [k,v] of iter) {
+            out.push(k,v);
+            if(k===1) {map.delete(3); map.set(5,6)} else break;
+        }
+        const custom = new Set([9]).values();
+        custom.next = () => ({value: 12, done: false});
+        for(const v of custom) {out.push(v); break}
+        out.join()
+    "#),
+        "1,2,5,6,closed,12"
+    );
+}
+#[test]
 fn for_of_member_target() {
     assert_eq!(run("var o={}; for (o.p of [1,2,3]); o.p"), "3");
     assert_eq!(run("var o={}; for (o['k'] of [9]); o.k"), "9");
