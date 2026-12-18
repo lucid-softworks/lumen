@@ -487,6 +487,28 @@ impl Interp {
                 Ok(())
             }
             Pattern::Array(elems) => {
+                // A lexical pair binds without calling user code. The same guarded dense
+                // walk as DestructureArr checks @@iterator, next, return and both reads.
+                if let (
+                    BindMode::Lexical(constant),
+                    [ArrayPatElem::Elem {
+                        pattern: Pattern::Ident(a),
+                        default: None,
+                    }, ArrayPatElem::Elem {
+                        pattern: Pattern::Ident(b),
+                        default: None,
+                    }],
+                ) = (mode, elems.as_slice())
+                {
+                    if let Some(mut pair) =
+                        crate::bytecode::array_destructure::try_dense(self, &value, 2)
+                    {
+                        let second = pair.pop().unwrap();
+                        self.init_lexical(a, pair.pop().unwrap(), constant, env);
+                        self.init_lexical(b, second, constant, env);
+                        return Ok(());
+                    }
+                }
                 // Iterate lazily, pulling only what the pattern needs and closing the iterator when
                 // we stop early (or on an abrupt completion).
                 let (iter, next) = self.get_iterator(&value)?;
@@ -2052,7 +2074,7 @@ impl Interp {
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
         env.borrow_mut().vars.insert(
-            name.to_string(),
+            name,
             Binding {
                 value,
                 mutable: !is_const,

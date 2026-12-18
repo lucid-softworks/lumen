@@ -36,7 +36,7 @@ pub(crate) fn remember_values(i: &mut Interp, values: &Value) {
 
 /// None is a pure miss: the caller still owns the original input, and must run
 /// the complete existing DestructureArr opcode, including its IteratorClose.
-pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Value>> {
+pub(crate) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Value>> {
     let count = usize::from(count);
     if count > LIMIT {
         return None;
@@ -285,6 +285,32 @@ thread_local! { static SUCCESSES: std::cell::Cell<usize> = const { std::cell::Ce
 #[cfg(test)]
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn interpreted_lexical_pairs_respect_custom_close_and_default_side_effects() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Interp);
+        super::SUCCESSES.with(|n| n.set(0));
+        let result = engine
+            .eval(
+                r#"
+            const [a,b] = [1,2];
+            const source = [undefined,3];
+            const [x = (source[1] = 4), y] = source;
+            const proto = Object.getPrototypeOf([].values());
+            let closes = 0;
+            proto.return = function() { closes++; return {}; };
+            const [c,d] = [5,6];
+            if (a+b !== 3 || x !== 4 || y !== 4 || c+d !== 11 || closes !== 1) throw "pair";
+            "passed"
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "passed"));
+        let enabled = std::env::var_os("LUMEN_NO_ARRAY_DESTRUCTURE").is_none();
+        assert_eq!(super::SUCCESSES.with(|n| n.get()), usize::from(enabled));
+    }
 
     #[test]
     fn pair_assignment_order_and_abrupt_completions() {
