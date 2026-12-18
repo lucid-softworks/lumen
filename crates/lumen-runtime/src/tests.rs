@@ -1898,6 +1898,49 @@ fn node_require_resolution() {
 }
 
 #[test]
+fn node_require_sync_esm_package() {
+    use std::fs;
+    let dir = TempDir::new("require-esm");
+    let pkg = dir.0.join("node_modules/builder");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r##"{"repository":{"type":"git"},"type":"module","imports":{"#build":{"module-sync":"./build.js","default":"./missing.js"}},"exports":{".":"./index.js"}}"##,
+    )
+    .unwrap();
+    fs::write(pkg.join("index.js"), "export { build } from '#build';").unwrap();
+    fs::write(pkg.join("build.js"), "import { basename } from 'node:path'; export const build = () => basename('/app/index.html');").unwrap();
+    fs::write(pkg.join("async.mjs"), "await 1;").unwrap();
+    fs::write(pkg.join("parent.mjs"), "import './async.mjs';").unwrap();
+    let entry = dir.0.join("entry.cjs");
+    fs::write(
+        &entry,
+        r#"
+        const load = require('node:module').createRequire(__filename);
+        const api = load('builder');
+        console.log(api.build(), api === load('builder'));
+        import('builder').then(ns => console.log(ns === api));
+        for (let i = 0; i < 2; i++) {
+          try { load('./node_modules/builder/parent.mjs'); }
+          catch (e) { console.log(e.code); }
+        }
+    "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_main(entry.to_str().unwrap()).unwrap();
+    assert_eq!(
+        out.lines(),
+        [
+            "index.html true",
+            "ERR_REQUIRE_ASYNC_MODULE",
+            "ERR_REQUIRE_ASYNC_MODULE",
+            "true"
+        ]
+    );
+}
+
+#[test]
 fn node_run_main_dirname_and_module() {
     use std::fs;
     let dir = TempDir::new("main");

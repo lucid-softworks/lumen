@@ -25,10 +25,9 @@
 //! # Safety
 //!
 //! This module executes third-party machine code and speaks a raw C ABI, so it is unavoidably
-//! `unsafe`. The engine is single-threaded and `!Send`; every N-API call happens synchronously on
-//! the loop thread while the engine is live, so recovering `&mut Ctx` from the stored pointer is
-//! sound as long as addons never stash an `env` for later or hand it to another thread (neither is
-//! permitted by the N-API contract).
+//! `unsafe`. Only the loop thread may dereference an env or a JS handle. Worker calls
+//! use opaque IDs and enqueue native payloads without touching the interpreter. The
+//! loop restores the current env frame before calling addon code.
 
 #![allow(non_camel_case_types)]
 
@@ -113,6 +112,28 @@ impl Env {
     }
 }
 
+// Addons key constructor tables by napi_env. Keep its address stable across
+// registration, nested JS calls and worker completions. Restore the previous
+// handle scope only after cloning any returned value.
+fn with_env<T>(ctx: &mut Ctx, run: impl FnOnce(napi_env) -> T) -> Result<T, Value> {
+    let frame = Env::new(ctx);
+    let state = ctx.op_state();
+    if !state.has::<Box<Env>>() {
+        state.put(Box::new(Env::new(std::ptr::null_mut())));
+    }
+    let ptr: napi_env = &mut **state.get_mut::<Box<Env>>().unwrap();
+    // SAFETY: the box belongs to this runtime and is only used on the JS thread.
+    unsafe {
+        let saved = ptr.replace(frame);
+        let result = run(ptr);
+        let current = ptr.replace(saved);
+        match current.pending {
+            Some(e) => Err(e),
+            None => Ok(result),
+        }
+    }
+}
+
 /// A native call's arguments, behind an [`napi_callback_info`].
 pub struct CbInfo {
     this: Value,
@@ -177,17 +198,13 @@ fn invoke_napi_callback(
         Some(f) => f,
         None => return Ok(Value::Undefined),
     };
-    let mut env = Env::new(ip as *mut Ctx);
+
     let mut info = CbInfo {
         this,
         args: args.to_vec(),
         data,
     };
-    let ret = unsafe { cb(&mut env as *mut Env, &mut info as *mut CbInfo) };
-    if let Some(err) = env.pending.take() {
-        return Err(err);
-    }
-    Ok(unsafe { value_of(ret) })
+    with_env(ip, |env| unsafe { value_of(cb(env, &mut info)) })
 }
 
 // ---- the loader op ---------------------------------------------------------------------------
@@ -196,7 +213,8 @@ fn invoke_napi_callback(
 /// dangle the moment its library is `dlclose`d, and (like Node) addons are never unloaded.
 #[derive(Default)]
 pub struct AddonRegistry {
-    libs: Vec<DynLib>,
+    libs: Vec<std::mem::ManuallyDrop<DynLib>>,
+    cleanup: Vec<(CleanupHook, *mut c_void)>,
 }
 
 /// Persistent N-API state that outlives individual calls: references (values kept alive past a
@@ -204,10 +222,13 @@ pub struct AddonRegistry {
 /// registered async work. Lives in `OpState`, reached from an [`Env`] via the engine pointer.
 #[derive(Default)]
 struct NapiState {
+    external_memory: i64,
+    functions: std::collections::HashSet<usize>,
     refs: Vec<Option<RefEntry>>,
     ref_free: Vec<usize>,
     /// object heap-address → wrapped native pointer (`napi_wrap`). Finalizers are not run:
     /// memory is reclaimed at process exit, which is sufficient for a run-and-exit tool.
+    tags: std::collections::HashMap<usize, ([u64; 2], Box<dyn Fn() -> bool>)>,
     wraps: std::collections::HashMap<usize, *mut c_void>,
     deferreds: Vec<Option<Deferred>>,
     async_works: Vec<Option<AsyncWork>>,
@@ -236,7 +257,7 @@ pub type napi_ref = *mut c_void;
 pub type napi_deferred = *mut c_void;
 /// `napi_async_work` — a registered unit of async work; `index + 1` into `NapiState::async_works`.
 pub type napi_async_work = *mut c_void;
-/// `napi_threadsafe_function` — opaque; stubbed (see the threadsafe-function functions).
+/// `napi_threadsafe_function` — opaque identifier for a native callback.
 pub type napi_threadsafe_function = *mut c_void;
 
 /// The off-thread half of an async work item: `(env, data)`. Must not touch JS.
@@ -312,26 +333,26 @@ pub fn op_load_addon(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
 
     // Build the exports object and the call env, then hand control to the addon.
     let exports = Value::Obj(ctx.new_object());
-    let mut env = Env::new(ctx as *mut Ctx);
-    let exports_handle = env.handle(exports.clone());
-    let ret = unsafe { register(&mut env as *mut Env, exports_handle) };
-    let pending = env.pending.take();
-    let result = if ret.is_null() {
-        exports
-    } else {
-        unsafe { value_of(ret) }
-    };
+    let result = with_env(ctx, |env| unsafe {
+        let handle = (*env).handle(exports.clone());
+        let ret = register(env, handle);
+        if ret.is_null() {
+            exports
+        } else {
+            value_of(ret)
+        }
+    });
 
     // Retain the library so its code stays mapped for the process lifetime.
     if ctx.host_mut::<AddonRegistry>().is_none() {
         ctx.op_state().put(AddonRegistry::default());
     }
-    ctx.host_mut::<AddonRegistry>().unwrap().libs.push(lib);
+    ctx.host_mut::<AddonRegistry>()
+        .unwrap()
+        .libs
+        .push(std::mem::ManuallyDrop::new(lib));
 
-    match pending {
-        Some(err) => Err(err),
-        None => Ok(result),
-    }
+    result
 }
 
 // ---- napi_* C ABI surface --------------------------------------------------------------------
@@ -1175,6 +1196,342 @@ pub unsafe extern "C" fn napi_remove_wrap(
     NAPI_OK
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn napi_type_tag_object(
+    env: napi_env,
+    object: napi_value,
+    tag: *const [u64; 2],
+) -> napi_status {
+    if env.is_null() || tag.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let Value::Obj(obj) = value_of(object) else {
+        return NAPI_INVALID_ARG;
+    };
+    let addr = Rc::as_ptr(&obj) as usize;
+    let weak = Rc::downgrade(&obj);
+    let tags = &mut (*env).napi_state().tags;
+    if tags.get(&addr).is_some_and(|(_, alive)| alive()) {
+        return NAPI_INVALID_ARG;
+    }
+    tags.insert(addr, (*tag, Box::new(move || weak.strong_count() > 0)));
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_check_object_type_tag(
+    env: napi_env,
+    object: napi_value,
+    tag: *const [u64; 2],
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || tag.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let Value::Obj(obj) = value_of(object) else {
+        return NAPI_INVALID_ARG;
+    };
+    let addr = Rc::as_ptr(&obj) as usize;
+    *result = (*env)
+        .napi_state()
+        .tags
+        .get(&addr)
+        .is_some_and(|(stored, alive)| alive() && stored == &*tag);
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_string_latin1(
+    env: napi_env,
+    s: *const c_char,
+    len: usize,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || s.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let bytes = if len == NAPI_AUTO_LENGTH {
+        std::ffi::CStr::from_ptr(s).to_bytes()
+    } else {
+        std::slice::from_raw_parts(s.cast::<u8>(), len)
+    };
+    *result = (*env).handle(Value::from_string(
+        bytes.iter().copied().map(char::from).collect(),
+    ));
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_define_properties(
+    env: napi_env,
+    object: napi_value,
+    count: usize,
+    properties: *const napi_property_descriptor,
+) -> napi_status {
+    if env.is_null() || object.is_null() || (count != 0 && properties.is_null()) {
+        return NAPI_INVALID_ARG;
+    }
+    for i in 0..count {
+        define_property(&mut *env, value_of(object), &*properties.add(i));
+    }
+    NAPI_OK
+}
+
+unsafe fn define_property(env: &mut Env, target: Value, d: &napi_property_descriptor) {
+    let pname = if !d.utf8name.is_null() {
+        read_utf8(d.utf8name, NAPI_AUTO_LENGTH)
+    } else {
+        env.interp()
+            .coerce_string(&value_of(d.name))
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    let enumerable = d.attributes & NAPI_ENUMERABLE != 0;
+
+    if d.method.is_some() {
+        let f = make_callback_fn(env.interp(), &pname, d.method, d.data);
+        let _ = env.interp().member_set(&target, &pname, f);
+    } else if d.getter.is_some() || d.setter.is_some() {
+        let g = d
+            .getter
+            .map(|_| make_callback_fn(env.interp(), &pname, d.getter, d.data));
+        let s = d
+            .setter
+            .map(|_| make_callback_fn(env.interp(), &pname, d.setter, d.data));
+        env.interp()
+            .define_accessor_value(&target, &pname, g, s, enumerable);
+    } else if !d.value.is_null() {
+        let _ = env.interp().member_set(&target, &pname, value_of(d.value));
+    }
+}
+
+type CleanupHook = unsafe extern "C" fn(*mut c_void);
+pub fn cleanup_addons(ctx: &mut Ctx) {
+    if ctx.host_mut::<AddonRegistry>().is_none() {
+        return;
+    }
+    let _ = with_env(ctx, |env| unsafe {
+        while let Some((hook, data)) = (*env)
+            .interp()
+            .host_mut::<AddonRegistry>()
+            .unwrap()
+            .cleanup
+            .pop()
+        {
+            hook(data);
+        }
+    });
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_add_env_cleanup_hook(
+    env: napi_env,
+    hook: Option<CleanupHook>,
+    data: *mut c_void,
+) -> napi_status {
+    let (Some(env), Some(hook)) = (env.as_ref(), hook) else {
+        return NAPI_INVALID_ARG;
+    };
+    let state = env.interp().op_state();
+    if !state.has::<AddonRegistry>() {
+        state.put(AddonRegistry::default());
+    }
+    state
+        .get_mut::<AddonRegistry>()
+        .unwrap()
+        .cleanup
+        .push((hook, data));
+    NAPI_OK
+}
+unsafe fn predicate(
+    env: napi_env,
+    result: *mut bool,
+    check: impl FnOnce(&mut Ctx) -> Result<bool, Value>,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    match check((*env).interp()) {
+        Ok(v) => {
+            *result = v;
+            NAPI_OK
+        }
+        Err(e) => {
+            (*env).pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_array(
+    env: napi_env,
+    obj: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    predicate(env, result, |ctx| ctx.is_array_value(&value_of(obj)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_has_own_property(
+    env: napi_env,
+    obj: napi_value,
+    key: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    predicate(env, result, |ctx| {
+        ctx.has_own_value(&value_of(obj), &value_of(key))
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_array_length(
+    env: napi_env,
+    obj: napi_value,
+    result: *mut u32,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    match (*env).interp().member_get(&value_of(obj), "length") {
+        Ok(Value::Num(n)) => {
+            *result = n as u32;
+            NAPI_OK
+        }
+        Ok(_) => NAPI_INVALID_ARG,
+        Err(e) => {
+            (*env).pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_remove_env_cleanup_hook(
+    env: napi_env,
+    hook: Option<CleanupHook>,
+    data: *mut c_void,
+) -> napi_status {
+    let (Some(env), Some(hook)) = (env.as_ref(), hook) else {
+        return NAPI_INVALID_ARG;
+    };
+    let Some(reg) = env.interp().host_mut::<AddonRegistry>() else {
+        return NAPI_INVALID_ARG;
+    };
+    let Some(i) = reg
+        .cleanup
+        .iter()
+        .rposition(|(cb, p)| std::ptr::fn_addr_eq(*cb, hook) && *p == data)
+    else {
+        return NAPI_INVALID_ARG;
+    };
+    let _ = reg.cleanup.remove(i);
+    NAPI_OK
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_property_names(
+    env: napi_env,
+    obj: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let ctx = (*env).interp();
+    let global = ctx.global_this();
+    let mut call = || {
+        let object = ctx.member_get(&global, "Object")?;
+        let keys = ctx.member_get(&object, "keys")?;
+        ctx.invoke(keys, object, &[value_of(obj)])
+    };
+    match call() {
+        Ok(v) => {
+            *result = (*env).handle(v);
+            NAPI_OK
+        }
+        Err(e) => {
+            (*env).pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_fatal_exception(env: napi_env, error: napi_value) -> napi_status {
+    napi_throw(env, error)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_promise(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    predicate(
+        env,
+        result,
+        |ctx| Ok(ctx.is_promise_value(&value_of(value))),
+    )
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_run_script(
+    env: napi_env,
+    script: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() || !matches!(value_of(script), Value::Str(_)) {
+        return NAPI_INVALID_ARG;
+    }
+    let ctx = (*env).interp();
+    let global = ctx.global_this();
+    let Ok(eval) = ctx.member_get(&global, "eval") else {
+        return NAPI_INVALID_ARG;
+    };
+    match ctx.invoke(eval, global, &[value_of(script)]) {
+        Ok(v) => {
+            *result = (*env).handle(v);
+            NAPI_OK
+        }
+        Err(e) => {
+            (*env).pending = Some(e);
+            NAPI_PENDING_EXCEPTION
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_string_utf16(
+    env: napi_env,
+    s: *const u16,
+    mut len: usize,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || s.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    if len == NAPI_AUTO_LENGTH {
+        len = 0;
+        while *s.add(len) != 0 {
+            len += 1;
+        }
+    }
+    *result = (*env).handle(Value::from_string(lumen_host::string_from_utf16(
+        std::slice::from_raw_parts(s, len),
+    )));
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_adjust_external_memory(
+    env: napi_env,
+    change: i64,
+    result: *mut i64,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let total = &mut (*env).napi_state().external_memory;
+    *total = total.saturating_add(change);
+    *result = *total;
+    NAPI_OK
+}
+
 // -- classes --
 
 #[no_mangle]
@@ -1218,31 +1575,7 @@ pub unsafe extern "C" fn napi_define_class(
         } else {
             proto.clone()
         };
-        let pname = if !d.utf8name.is_null() {
-            read_utf8(d.utf8name, NAPI_AUTO_LENGTH)
-        } else {
-            env.interp()
-                .coerce_string(&value_of(d.name))
-                .map(|s| s.to_string())
-                .unwrap_or_default()
-        };
-        let enumerable = d.attributes & NAPI_ENUMERABLE != 0;
-
-        if d.method.is_some() {
-            let f = make_callback_fn(env.interp(), &pname, d.method, d.data);
-            let _ = env.interp().member_set(&target, &pname, f);
-        } else if d.getter.is_some() || d.setter.is_some() {
-            let g = d
-                .getter
-                .map(|_| make_callback_fn(env.interp(), &pname, d.getter, d.data));
-            let s = d
-                .setter
-                .map(|_| make_callback_fn(env.interp(), &pname, d.setter, d.data));
-            env.interp()
-                .define_accessor_value(&target, &pname, g, s, enumerable);
-        } else if !d.value.is_null() {
-            let _ = env.interp().member_set(&target, &pname, value_of(d.value));
-        }
+        define_property(env, target, d);
     }
 
     *result = env.handle(ctor);
@@ -1554,42 +1887,187 @@ pub unsafe extern "C" fn napi_cancel_async_work(
     NAPI_OK
 }
 
-// -- threadsafe functions (stubbed: symbols must resolve, but the loop is single-threaded) --
+// Only opaque native data crosses threads. The JS function remains rooted in
+// the runtime's task registry and is invoked with a fresh loop-thread Env.
+use lumen_host::{CompletionSender, TaskId, TaskRegistry};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+type CallJs = unsafe extern "C" fn(napi_env, napi_value, *mut c_void, *mut c_void);
+type Finalize = unsafe extern "C" fn(napi_env, *mut c_void, *mut c_void);
+struct ThreadFunction {
+    sender: CompletionSender,
+    task: TaskId,
+    threads: usize,
+    context: usize,
+    call: Option<CallJs>,
+    finalize: Option<Finalize>,
+    finalize_data: usize,
+}
+static FUNCTIONS: LazyLock<Mutex<HashMap<usize, ThreadFunction>>> = LazyLock::new(Default::default);
+static NEXT_FUNCTION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+const NAPI_CLOSING: napi_status = 16;
 
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn napi_create_threadsafe_function(
-    _env: napi_env,
-    _func: napi_value,
-    _async_resource: napi_value,
-    _async_resource_name: napi_value,
-    _max_queue_size: usize,
-    _initial_thread_count: usize,
-    _thread_finalize_data: *mut c_void,
-    _thread_finalize_cb: *mut c_void,
-    _context: *mut c_void,
-    _call_js_cb: *mut c_void,
+    env: napi_env,
+    func: napi_value,
+    _resource: napi_value,
+    _name: napi_value,
+    max_queue_size: usize,
+    threads: usize,
+    finalize_data: *mut c_void,
+    finalize: Option<Finalize>,
+    context: *mut c_void,
+    call: Option<CallJs>,
     result: *mut napi_threadsafe_function,
 ) -> napi_status {
-    if !result.is_null() {
-        *result = 1 as napi_threadsafe_function;
+    if result.is_null()
+        || env.is_null()
+        || threads == 0
+        || max_queue_size != 0
+        || (func.is_null() && call.is_none())
+    {
+        return NAPI_INVALID_ARG;
+    }
+    let state = (*env).interp().op_state();
+    let Some(sender) = state.get::<CompletionSender>().cloned() else {
+        return NAPI_INVALID_ARG;
+    };
+    let Some(tasks) = state.get_mut::<TaskRegistry>() else {
+        return NAPI_INVALID_ARG;
+    };
+    let task = tasks.register(value_of(func), None, |_, _| Ok(vec![]));
+    let id = NEXT_FUNCTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FUNCTIONS.lock().unwrap().insert(
+        id,
+        ThreadFunction {
+            sender,
+            task,
+            threads,
+            context: context as usize,
+            call,
+            finalize,
+            finalize_data: finalize_data as usize,
+        },
+    );
+    (*env).napi_state().functions.insert(id);
+    *result = id as napi_threadsafe_function;
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_call_threadsafe_function(
+    func: napi_threadsafe_function,
+    data: *mut c_void,
+    _mode: c_int,
+) -> napi_status {
+    let map = FUNCTIONS.lock().unwrap();
+    let Some(f) = map.get(&(func as usize)) else {
+        return NAPI_CLOSING;
+    };
+    let (call, context, data) = (f.call, f.context, data as usize);
+    let sent = f.sender.post(f.task, false, move |ctx, js| {
+        if let Some(cb) = call {
+            with_env(ctx, |env| {
+                let handle = if matches!(js, Value::Undefined) {
+                    std::ptr::null_mut()
+                } else {
+                    (*env).handle(js)
+                };
+                cb(env, handle, context as *mut _, data as *mut _);
+            })?;
+        } else {
+            ctx.invoke(js, Value::Undefined, &[])?;
+        }
+        Ok(())
+    });
+    if sent {
+        NAPI_OK
+    } else {
+        NAPI_CLOSING
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_acquire_threadsafe_function(
+    func: napi_threadsafe_function,
+) -> napi_status {
+    let mut map = FUNCTIONS.lock().unwrap();
+    let Some(f) = map.get_mut(&(func as usize)) else {
+        return NAPI_CLOSING;
+    };
+    f.threads += 1;
+    NAPI_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_release_threadsafe_function(
+    func: napi_threadsafe_function,
+    mode: c_int,
+) -> napi_status {
+    let id = func as usize;
+    let mut map = FUNCTIONS.lock().unwrap();
+    let Some(f) = map.get_mut(&id) else {
+        return NAPI_CLOSING;
+    };
+    f.threads -= 1;
+    if f.threads == 0 || mode == 1 {
+        let f = map.remove(&id).unwrap();
+        f.sender.post(f.task, true, move |ctx, _| {
+            with_env(ctx, |env| {
+                (*env).napi_state().functions.remove(&id);
+                if let Some(cb) = f.finalize {
+                    cb(env, f.finalize_data as *mut _, f.context as *mut _);
+                }
+            })?;
+            Ok(())
+        });
     }
     NAPI_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn napi_unref_threadsafe_function(
-    _env: napi_env,
-    _func: napi_threadsafe_function,
+    env: napi_env,
+    func: napi_threadsafe_function,
 ) -> napi_status {
+    let map = FUNCTIONS.lock().unwrap();
+    let Some(f) = map.get(&(func as usize)) else {
+        return NAPI_CLOSING;
+    };
+    let Some(tasks) = (*env).interp().host_mut::<TaskRegistry>() else {
+        return NAPI_INVALID_ARG;
+    };
+    tasks.set_unref(f.task);
     NAPI_OK
 }
 
+impl Drop for NapiState {
+    fn drop(&mut self) {
+        let mut map = FUNCTIONS.lock().unwrap();
+        for id in &self.functions {
+            map.remove(id);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_instanceof(
+    env: napi_env,
+    obj: napi_value,
+    constructor: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    predicate(env, result, |ctx| {
+        ctx.instance_of_value(&value_of(obj), &value_of(constructor))
+    })
+}
 /// Take the address of every exported `napi_*` symbol so the linker cannot drop them from the
 /// static archive (they are only ever referenced by an addon at runtime, via the dynamic linker,
 /// which the Rust link step can't see). Called once from [`op_load_addon`].
 pub fn keep_napi_exports() {
-    let anchors: [*const (); 64] = [
+    let anchors = [
         napi_get_undefined as *const (),
         napi_get_null as *const (),
         napi_get_global as *const (),
@@ -1640,7 +2118,22 @@ pub fn keep_napi_exports() {
         napi_wrap as *const (),
         napi_unwrap as *const (),
         napi_remove_wrap as *const (),
+        napi_add_env_cleanup_hook as *const (),
+        napi_is_array as *const (),
+        napi_has_own_property as *const (),
+        napi_get_array_length as *const (),
+        napi_remove_env_cleanup_hook as *const (),
+        napi_get_property_names as *const (),
+        napi_fatal_exception as *const (),
+        napi_is_promise as *const (),
+        napi_run_script as *const (),
+        napi_create_string_utf16 as *const (),
+        napi_adjust_external_memory as *const (),
         napi_define_class as *const (),
+        napi_define_properties as *const (),
+        napi_create_string_latin1 as *const (),
+        napi_type_tag_object as *const (),
+        napi_check_object_type_tag as *const (),
         napi_new_instance as *const (),
         napi_create_promise as *const (),
         napi_resolve_deferred as *const (),
@@ -1652,6 +2145,10 @@ pub fn keep_napi_exports() {
         napi_queue_async_work as *const (),
         napi_delete_async_work as *const (),
         napi_cancel_async_work as *const (),
+        napi_acquire_threadsafe_function as *const (),
+        napi_release_threadsafe_function as *const (),
+        napi_call_threadsafe_function as *const (),
+        napi_instanceof as *const (),
         napi_create_threadsafe_function as *const (),
         napi_unref_threadsafe_function as *const (),
     ];
@@ -1662,6 +2159,81 @@ pub fn keep_napi_exports() {
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn worker_callbacks_reuse_the_registration_env_and_finalize_in_order() {
+        use lumen_host::{Engine, TaskUpdate};
+        use std::sync::mpsc;
+        struct Log {
+            env: napi_env,
+            events: Vec<usize>,
+        }
+        unsafe extern "C" fn record(
+            env: napi_env,
+            _: napi_value,
+            context: *mut c_void,
+            data: *mut c_void,
+        ) {
+            let log = &mut *context.cast::<Log>();
+            log.events
+                .push(if log.env == env { data as usize } else { 0 });
+        }
+        unsafe extern "C" fn finish(env: napi_env, data: *mut c_void, context: *mut c_void) {
+            record(env, std::ptr::null_mut(), context, data);
+        }
+        let mut engine = Engine::new();
+        let (tx, rx) = mpsc::channel();
+        let ctx = engine.ctx();
+        ctx.op_state().put(CompletionSender::new(tx));
+        ctx.op_state().put(TaskRegistry::default());
+        let mut log = Log {
+            env: std::ptr::null_mut(),
+            events: vec![],
+        };
+        let id = with_env(ctx, |env| unsafe {
+            log.env = env;
+            let mut func = std::ptr::null_mut();
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                napi_create_threadsafe_function(
+                    env,
+                    null,
+                    null,
+                    null,
+                    0,
+                    1,
+                    3usize as *mut _,
+                    Some(finish),
+                    std::ptr::addr_of_mut!(log).cast(),
+                    Some(record),
+                    &mut func
+                ),
+                NAPI_OK
+            );
+            func as usize
+        })
+        .unwrap_or_else(|_| panic!("threadsafe function registration failed"));
+        std::thread::spawn(move || unsafe {
+            let f = id as napi_threadsafe_function;
+            for n in 1usize..=2 {
+                assert_eq!(napi_call_threadsafe_function(f, n as *mut _, 0), NAPI_OK);
+            }
+            assert_eq!(napi_release_threadsafe_function(f, 0), NAPI_OK);
+            assert_eq!(
+                napi_call_threadsafe_function(f, std::ptr::null_mut(), 0),
+                NAPI_CLOSING
+            );
+        })
+        .join()
+        .unwrap();
+        assert!(log.events.is_empty());
+        for _ in 0..3 {
+            let done = rx.try_recv().unwrap();
+            let update = done.result.downcast::<TaskUpdate>().unwrap();
+            assert!((update.run)(ctx, Value::Undefined).is_ok());
+        }
+        assert_eq!(log.events, [1, 2, 3]);
+    }
 
     #[test]
     fn to_int32_matches_ecmascript() {

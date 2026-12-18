@@ -27,6 +27,7 @@ use lumen_host::install;
 
 mod console;
 mod esm;
+pub use esm::file_is_esm;
 mod jsx;
 mod process;
 mod standalone;
@@ -105,6 +106,12 @@ pub struct Runtime {
     fire_rejection: Value,
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        lumen_node::cleanup_addons(self.engine.ctx());
+    }
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
@@ -176,6 +183,7 @@ impl Runtime {
             ],
             &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX],
         );
+        engine.define_global("__requireEsm", 1, esm::require_esm);
         process::install_data_props(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
@@ -723,6 +731,24 @@ impl Runtime {
     /// Settle one completed task: decode the payload, then run the success callback — or the
     /// failure one (a promise's reject) when the decoder says the work failed.
     fn dispatch(&mut self, done: TaskCompletion) {
+        if done.result.is::<lumen_host::TaskUpdate>() {
+            let update = done.result.downcast::<lumen_host::TaskUpdate>().unwrap();
+            let Some(tasks) = self.engine.ctx().host_mut::<TaskRegistry>() else {
+                return;
+            };
+            let Some(callback) = tasks.callback(done.task) else {
+                return;
+            };
+            if update.finished {
+                tasks.take(done.task);
+            }
+            if let Err(error) = (update.run)(self.engine.ctx(), callback) {
+                self.report_uncaught(&error);
+            }
+            self.engine.run_microtasks();
+            self.report_unhandled_rejections();
+            return;
+        }
         let entry = self
             .engine
             .ctx()

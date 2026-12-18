@@ -382,7 +382,7 @@ pub mod embed {
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
     pub use crate::interpreter::Interp as Ctx;
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
-    pub use crate::jstr::units as string_utf16_units;
+    pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
     /// JS values. Matching/constructing the primitive variants is supported API; object
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with

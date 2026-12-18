@@ -2104,6 +2104,27 @@ impl Interp {
         v.as_obj().map(|o| Rc::as_ptr(o) as usize)
     }
 
+    /// Native type predicates use the engine's slots even if JS replaces globals.
+    pub fn is_promise_value(&self, v: &Value) -> bool {
+        self.object_addr(v)
+            .is_some_and(|ptr| self.promises.contains_key(&ptr))
+    }
+
+    pub fn is_array_value(&mut self, v: &Value) -> Result<bool, Value> {
+        crate::builtins::json_is_array(self, v)
+    }
+
+    pub fn has_own_value(&mut self, obj: &Value, key: &Value) -> Result<bool, Value> {
+        let key = self.to_property_key(key).map_err(abrupt_value)?;
+        crate::builtins::has_own_property_trapped(self, obj, &key)
+    }
+
+    pub fn instance_of_value(&mut self, obj: &Value, ctor: &Value) -> Result<bool, Value> {
+        self.instanceof(obj, ctor)
+            .map(|v| matches!(v, Value::Bool(true)))
+            .map_err(abrupt_value)
+    }
+
     /// Whether `v` has Proxy exotic behavior. Hosts need this for Node's
     /// `util.types.isProxy()`; exposing the predicate avoids leaking proxy targets or handlers.
     pub fn is_proxy_value(&self, v: &Value) -> bool {

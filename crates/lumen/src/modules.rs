@@ -117,6 +117,27 @@ impl Interp {
             .map(String::as_str)
     }
 
+    /// Evaluate a synchronous module graph without driving the event loop.
+    #[cfg(feature = "embed")]
+    pub fn require_module(&mut self, key: &str, src: String) -> Result<Value, Value> {
+        use crate::interpreter::abrupt_value;
+        self.parse_and_register(key, Some(src))
+            .map_err(abrupt_value)?;
+        self.link_module(key).map_err(abrupt_value)?;
+        if !self.ready_for_sync(key, &mut Vec::new()) {
+            let error = self.make_error("Error", "Cannot require an asynchronous module graph");
+            self.set_member(
+                &error,
+                "code",
+                Value::from_string("ERR_REQUIRE_ASYNC_MODULE".into()),
+            )
+            .map_err(abrupt_value)?;
+            return Err(error);
+        }
+        self.evaluate_module(key).map_err(abrupt_value)?;
+        Ok(self.module_recs[key].ns.clone())
+    }
+
     /// Load, link, and evaluate the module identified by canonical `key` (with initial `src`),
     /// returning its namespace object.
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
@@ -259,7 +280,7 @@ impl Interp {
         };
         let body = self
             .parse_cached(&src, true)
-            .map_err(|e| self.throw("SyntaxError", e.message))?;
+            .map_err(|e| self.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))?;
         let body = Rc::new(body);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
@@ -300,7 +321,12 @@ impl Interp {
         self.register_body(key, body, resolved, dep_keys);
         // Recurse: parse each dependency (fetched during specifier resolution above).
         for (canon, dsrc) in dep_srcs {
-            self.parse_and_register(&canon, Some(dsrc))?;
+            if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
+                // A retry must never link a graph with a missing dependency.
+                self.module_recs.remove(key);
+                self.modules.remove(key);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -398,7 +424,14 @@ impl Interp {
             return Ok(());
         }
         self.module_recs.get_mut(key).unwrap().linked = true;
+        let result = self.link_dependencies(key);
+        if result.is_err() {
+            self.module_recs.get_mut(key).unwrap().linked = false;
+        }
+        result
+    }
 
+    fn link_dependencies(&mut self, key: &str) -> Result<(), Abrupt> {
         let (body, env, ns) = {
             let rec = &self.module_recs[key];
             (rec.body.clone(), rec.env.clone(), rec.ns.clone())
@@ -978,7 +1011,10 @@ impl Interp {
                 self.evaluate_async_subgraph(dep, &mut Vec::new())?;
                 continue;
             }
-            self.evaluate_module(dep)?;
+            if let Err(error) = self.evaluate_module(dep) {
+                self.module_recs.get_mut(key).unwrap().evaluating = false;
+                return Err(error);
+            }
         }
         for dep in &dep_keys {
             if deferred.contains(dep) && !order.contains(dep) {

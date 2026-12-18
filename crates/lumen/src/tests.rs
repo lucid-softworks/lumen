@@ -416,6 +416,10 @@ fn function_apply_dense_and_observable_fallbacks() {
 
 #[test]
 fn template_literals() {
+    assert_eq!(
+        run(r#"`outer ${`inner ${/[`]/.test("`")} ${1}`}`"#),
+        "outer inner true 1"
+    );
     assert_eq!(run("`hello`"), "hello");
     assert_eq!(run("let x = 5; `x is ${x}`"), "x is 5");
     assert_eq!(run("let a=2,b=3; `${a}+${b}=${a+b}`"), "2+3=5");

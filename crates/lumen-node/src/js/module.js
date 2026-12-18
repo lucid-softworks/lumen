@@ -289,7 +289,14 @@ function loadModule(filename, parent) {
   } else if (!(hasHook("load") && loadViaHooks(module, filename))) {
     const ext = path.extname(filename);
     const handler = Module._extensions[ext] || Module._extensions[".js"];
-    handler(module, filename);
+    try {
+      handler(module, filename);
+    } catch (error) {
+      cache.delete(filename);
+      const index = parent ? parent.children.indexOf(module) : -1;
+      if (index !== -1) parent.children.splice(index, 1);
+      throw error;
+    }
   }
   module.loaded = true;
   return module;
@@ -407,6 +414,13 @@ function wrap(source) {
 // wrapping an entry (as ts-node / pirates do) actually takes effect — real behavior, not a stub.
 const _extensions = {
   ".js": function (module, filename) {
+    if (filename.endsWith(".mjs") || filename.endsWith(".js")) {
+      const namespace = __requireEsm(filename);
+      if (namespace !== undefined) {
+        module.exports = namespace;
+        return;
+      }
+    }
     compileCommonJS(module, filename, __node.readText(filename));
   },
   ".ts": function (module, filename) {
