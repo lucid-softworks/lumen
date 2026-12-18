@@ -2648,6 +2648,16 @@ impl Interp {
     // ----- expressions ------------------------------------------------------------------------
 
     fn eval_array(&mut self, elems: &[ArrayElem], env: &Env) -> Result<Value, Abrupt> {
+        // String lists can go directly into packed storage. Keep numeric arrays
+        // on the indexed path that also maintains the JIT's numeric mirror.
+        if !elems.is_empty()
+            && elems
+                .iter()
+                .all(|e| matches!(e, ArrayElem::Item(Expr::Str(_))))
+        {
+            let values = self.eval_args(elems, env)?;
+            return Ok(self.make_array(values));
+        }
         // Holes leave the index absent (a real elision), not `undefined`.
         // Elements are created as own data properties (CreateDataProperty), so accessors on
         // Array.prototype are never consulted.
@@ -2723,8 +2733,15 @@ impl Interp {
         let obj = self.new_object();
         // Methods/getters/setters carry a [[HomeObject]] (the literal itself) so `super.x` resolves
         // against the object's *current* prototype, evaluated dynamically at access time.
-        let home_env = new_scope(Some(env.clone()));
-        bind(&home_env, "%homeobject%", Value::Obj(obj.clone()));
+        let home = std::cell::OnceCell::new();
+        let home_env = || {
+            home.get_or_init(|| {
+                let scope = new_scope(Some(env.clone()));
+                bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+                scope
+            })
+            .clone()
+        };
         for prop in props {
             match prop {
                 // A Cover reaching evaluation means the parse accepted it as part of a pattern
@@ -2741,21 +2758,21 @@ impl Interp {
                 }
                 PropDef::Method { key, func } => {
                     let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
+                    let f = self.make_function(func.clone(), home_env());
                     let name = self.fn_name_for_key(&k);
                     self.set_fn_name(&f, &name);
                     obj.borrow_mut().props.insert(k, Property::plain(f));
                 }
                 PropDef::Getter { key, func } => {
                     let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
+                    let f = self.make_function(func.clone(), home_env());
                     let name = self.fn_name_for_key(&k);
                     self.set_fn_name(&f, &format!("get {name}"));
                     self.define_accessor(&obj, &k, Some(f), None);
                 }
                 PropDef::Setter { key, func } => {
                     let k = self.eval_prop_key(key, env)?;
-                    let f = self.make_function(func.clone(), home_env.clone());
+                    let f = self.make_function(func.clone(), home_env());
                     let name = self.fn_name_for_key(&k);
                     self.set_fn_name(&f, &format!("set {name}"));
                     self.define_accessor(&obj, &k, None, Some(f));
@@ -2815,7 +2832,7 @@ impl Interp {
         args: &[ArrayElem],
         env: &Env,
     ) -> Result<Vec<Value>, Abrupt> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(args.len());
         for a in args {
             match a {
                 ArrayElem::Item(e) => out.push(self.eval(e, env)?),
@@ -6951,7 +6968,7 @@ enum LoopStep {
 /// Insert an initialized, mutable binding into `env` (used for the hidden `%super*%`/`this` slots).
 pub(crate) fn bind(env: &Env, name: &str, value: Value) {
     env.borrow_mut().vars.insert(
-        name.to_string(),
+        name,
         Binding {
             value,
             mutable: true,
