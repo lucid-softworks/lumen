@@ -6,12 +6,12 @@ use std::rc::Rc;
 impl Compiler {
     pub(super) fn object_literal(&mut self, props: &[PropDef]) -> CResult {
         if props.iter().any(|prop| {
+            if let PropDef::Method { key, func } = prop {
+                return static_key(key).is_none() || func.scan_flags() & crate::ast::SCAN_HOME != 0;
+            }
             matches!(
                 prop,
-                PropDef::Spread(_)
-                    | PropDef::Method { .. }
-                    | PropDef::Getter { .. }
-                    | PropDef::Setter { .. }
+                PropDef::Spread(_) | PropDef::Getter { .. } | PropDef::Setter { .. }
             ) || matches!(prop,
             PropDef::KeyValue { key: PropKey::Computed(expr), .. }
                 if !matches!(unparen(expr), Expr::Str(_)))
@@ -21,8 +21,9 @@ impl Compiler {
         let mut keys = Vec::with_capacity(props.len());
         let count = u16::try_from(props.len()).map_err(|_| Bail)?;
         for prop in props {
-            let PropDef::KeyValue { key, value } = prop else {
-                return Err(Bail);
+            let key = match prop {
+                PropDef::KeyValue { key, .. } | PropDef::Method { key, .. } => key,
+                _ => return Err(Bail),
             };
             let name = static_key(key).ok_or(Bail)?;
             if name.starts_with('#')
@@ -32,7 +33,13 @@ impl Compiler {
             }
             // Computed constant strings perform no coercion or user code. Their value and
             // anonymous-function naming are exactly the same as a direct string key.
-            self.named_expr(value, &name)?;
+            match prop {
+                PropDef::KeyValue { value, .. } => self.named_expr(value, &name)?,
+                // Without super or direct eval a concise method only needs
+                // its enclosing environment. Keep its method flags intact.
+                PropDef::Method { func, .. } => self.emit_closure(func, Some(&name)),
+                _ => unreachable!(),
+            }
             keys.push(name);
         }
         // Values may add their own names, so append the contiguous key range afterwards.

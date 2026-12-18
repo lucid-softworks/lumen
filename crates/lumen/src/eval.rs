@@ -2826,8 +2826,13 @@ impl Interp {
         let Value::Obj(obj) = object else {
             unreachable!("fresh object literal")
         };
-        let scope = new_scope(Some(env.clone()));
-        bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+        let scope = if func.scan_flags() & crate::ast::SCAN_HOME != 0 {
+            let scope = new_scope(Some(env.clone()));
+            bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
+            scope
+        } else {
+            env.clone()
+        };
         self.install_literal_method(&obj, &key, func, kind, scope);
         Ok(())
     }
@@ -2840,21 +2845,21 @@ impl Interp {
         kind: MemberKind,
         scope: Env,
     ) {
-        let f = self.make_function(func.clone(), scope);
-        let name = self.fn_name_for_key(key);
+        let name = if func.name.is_none() {
+            let key = self.fn_name_for_key(key);
+            Some(Value::from_string(match kind {
+                MemberKind::Get => format!("get {key}"),
+                MemberKind::Set => format!("set {key}"),
+                _ => key,
+            }))
+        } else {
+            None
+        };
+        let f = self.make_named_function(func.clone(), scope, name.as_ref());
         match kind {
-            MemberKind::Method => {
-                self.set_fn_name(&f, &name);
-                obj.borrow_mut().props.insert_data(key, f);
-            }
-            MemberKind::Get => {
-                self.set_fn_name(&f, &format!("get {name}"));
-                self.define_accessor(obj, key, Some(f), None);
-            }
-            MemberKind::Set => {
-                self.set_fn_name(&f, &format!("set {name}"));
-                self.define_accessor(obj, key, None, Some(f));
-            }
+            MemberKind::Method => obj.borrow_mut().props.insert_data(key, f),
+            MemberKind::Get => self.define_accessor(obj, key, Some(f), None),
+            MemberKind::Set => self.define_accessor(obj, key, None, Some(f)),
             _ => unreachable!("object literal method"),
         }
     }
@@ -2864,7 +2869,10 @@ impl Interp {
         // Methods/getters/setters carry a [[HomeObject]] (the literal itself) so `super.x` resolves
         // against the object's *current* prototype, evaluated dynamically at access time.
         let home = std::cell::OnceCell::new();
-        let home_env = || {
+        let home_env = |func: &Function| {
+            if func.scan_flags() & crate::ast::SCAN_HOME == 0 {
+                return env.clone();
+            }
             home.get_or_init(|| {
                 let scope = new_scope(Some(env.clone()));
                 bind(&scope, "%homeobject%", Value::Obj(obj.clone()));
@@ -2888,15 +2896,21 @@ impl Interp {
                 }
                 PropDef::Method { key, func } => {
                     let key = self.literal_key(key, env)?;
-                    self.install_literal_method(&obj, &key, func, MemberKind::Method, home_env());
+                    self.install_literal_method(
+                        &obj,
+                        &key,
+                        func,
+                        MemberKind::Method,
+                        home_env(func),
+                    );
                 }
                 PropDef::Getter { key, func } => {
                     let key = self.literal_key(key, env)?;
-                    self.install_literal_method(&obj, &key, func, MemberKind::Get, home_env());
+                    self.install_literal_method(&obj, &key, func, MemberKind::Get, home_env(func));
                 }
                 PropDef::Setter { key, func } => {
                     let key = self.literal_key(key, env)?;
-                    self.install_literal_method(&obj, &key, func, MemberKind::Set, home_env());
+                    self.install_literal_method(&obj, &key, func, MemberKind::Set, home_env(func));
                 }
                 PropDef::Spread(e) => {
                     // CopyDataProperties (no excluded names) — proxy traps, symbols and string

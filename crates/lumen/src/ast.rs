@@ -488,6 +488,8 @@ pub const SCAN_THIS: u8 = 8;
 /// (a benchmark driver's `while (elapsed < 1000)`), so waiting for a call-count threshold leaves
 /// the hottest code on the tree-walker.
 pub const SCAN_HAS_LOOP: u8 = 16;
+/// A method or one of its arrows may need the method's [[HomeObject]].
+pub(crate) const SCAN_HOME: u8 = 32;
 
 impl Function {
     /// What this function's own activation must provide: whether the body (or a nested arrow, or a
@@ -512,7 +514,8 @@ impl Function {
     }
 }
 
-const SCAN_ALL: u8 = SCAN_DONE | SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS | SCAN_HAS_LOOP;
+const SCAN_ALL: u8 =
+    SCAN_DONE | SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS | SCAN_HAS_LOOP | SCAN_HOME;
 
 fn scan_stmts(body: &[Stmt], flags: &mut u8) {
     for s in body {
@@ -634,6 +637,10 @@ fn scan_stmt(s: &Stmt, flags: &mut u8) {
 fn scan_expr(e: &Expr, flags: &mut u8) {
     match e {
         Expr::Ident(n) => {
+            // Include parenthesized and escaped eval references as well.
+            if n == "eval" {
+                *flags |= SCAN_HOME;
+            }
             if n == "arguments" {
                 *flags |= SCAN_ARGUMENTS;
             }
@@ -649,7 +656,7 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
         | Expr::Regex { .. }
         | Expr::ImportMeta => {}
         // `super.x` resolves its receiver through the `this` binding; `super()` initializes it.
-        Expr::Super => *flags |= SCAN_THIS,
+        Expr::Super => *flags |= SCAN_THIS | SCAN_HOME,
         Expr::Paren(inner)
         | Expr::ToStr(inner)
         | Expr::Await(inner)
@@ -683,7 +690,7 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
         Expr::Func(f) => {
             if f.is_arrow {
                 let inner = f.scan_flags();
-                *flags |= inner & (SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS);
+                *flags |= inner & (SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS | SCAN_HOME);
             }
         }
         Expr::Class(c) => scan_class(c, flags),

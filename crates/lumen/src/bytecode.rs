@@ -4228,7 +4228,7 @@ impl Compiler {
         let fidx = self.funcs.len() as u32;
         self.funcs.push(f.clone());
         let name_idx = match name {
-            Some(n) if f.name.is_none() && !f.is_method => self.const_idx(Value::Str(n.into())),
+            Some(n) if f.name.is_none() => self.const_idx(Value::Str(n.into())),
             _ => u32::MAX,
         };
         self.emit(Op::MakeClosure(fidx, name_idx));

@@ -8821,6 +8821,35 @@ fn for_of_preserves_captured_iterations() {
     );
 }
 #[test]
+fn object_methods_keep_home_for_arrows_parameters_and_eval() {
+    let source = r#"
+        function factory(x) {
+            return {
+                simple() { return x; },
+                arrow() { return () => super.x; },
+                arg(v = super.x) { return v; },
+                dynamic() { return eval('super.x'); },
+                get prop() { return super.x; },
+                set prop(v) { super.x = v; }
+            };
+        }
+        let o = factory(7);
+        Object.setPrototypeOf(o, {x: 2});
+        let read = o.arrow();
+        let first = o.arg();
+        Object.setPrototypeOf(o, {x: 4});
+        let d = Object.getOwnPropertyDescriptor(o, 'prop');
+        let plain = { plain() { return this; } };
+        [first, read(), o.dynamic(), o.prop, o.simple(), o.simple.name,
+         d.get.name, d.set.name, plain.plain.name, plain.plain() === plain,
+         'prototype' in plain.plain].join()
+    "#;
+    let expected = "2,4,4,4,7,simple,get prop,set prop,plain,true,false";
+    assert_eq!(run(source), expected);
+    assert_eq!(run_jit(source), expected);
+}
+
+#[test]
 fn collection_pair_closures_keep_each_body_scope() {
     let script = r#"
         const getters = [];
