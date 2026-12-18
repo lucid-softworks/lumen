@@ -6367,7 +6367,7 @@ impl Interp {
         Ok(Value::Bool(res))
     }
 
-    fn instanceof(&mut self, l: &Value, r: &Value) -> Result<Value, Abrupt> {
+    pub(crate) fn instanceof(&mut self, l: &Value, r: &Value) -> Result<Value, Abrupt> {
         if !matches!(r, Value::Obj(_)) {
             return Err(self.throw(
                 "TypeError",

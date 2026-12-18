@@ -168,35 +168,8 @@ fn is_esm_entry(path: &str) -> bool {
         // JSX files use ESM imports (`import React …`); run them through the module graph so the
         // runtime's `.jsx` transpile hook applies.
         Some("jsx") => true,
-        _ => nearest_package_type_is_module(p),
+        _ => lumen_runtime::file_is_esm(p),
     }
-}
-
-fn nearest_package_type_is_module(file: &std::path::Path) -> bool {
-    let mut dir = file.parent();
-    while let Some(d) = dir {
-        let pkg = d.join("package.json");
-        if pkg.is_file() {
-            return std::fs::read_to_string(&pkg)
-                .ok()
-                .and_then(|t| json_type_field(&t))
-                .as_deref()
-                == Some("module");
-        }
-        dir = d.parent();
-    }
-    false
-}
-
-/// Minimal scan for `"type": "..."` — the workspace ships no JSON crate.
-fn json_type_field(json: &str) -> Option<String> {
-    let mut rest = &json[json.find("\"type\"")? + 6..];
-    rest = rest
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('"')?;
-    rest.find('"').map(|end| rest[..end].to_string())
 }
 
 fn die(code: i32, message: &str) -> ! {

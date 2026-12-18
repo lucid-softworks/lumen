@@ -601,6 +601,7 @@ impl<'a> Lexer<'a> {
     fn read_template_sub(&mut self) -> Result<String, LexError> {
         let mut src = String::new();
         let mut depth = 0i32;
+        let mut nested = Vec::new();
         // Last non-whitespace char emitted, to disambiguate `/` (regex vs division) the same way the
         // main lexer does — so quotes/braces inside a regex literal don't confuse the brace scan.
         let mut last_sig: Option<char> = None;
@@ -641,7 +642,16 @@ impl<'a> Lexer<'a> {
             }
             match self.bump() {
                 None => return Err(self.err("unterminated template substitution")),
-                Some('}') if depth == 0 => return Ok(src),
+                Some('}') if depth == 0 && nested.is_empty() => return Ok(src),
+                Some('}') if depth == 0 => {
+                    src.push('}');
+                    if self.copy_template_chunk(&mut src)? {
+                        last_sig = None;
+                    } else {
+                        depth = nested.pop().unwrap();
+                        last_sig = Some(')');
+                    }
+                }
                 Some('}') => {
                     depth -= 1;
                     src.push('}');
@@ -658,24 +668,14 @@ impl<'a> Lexer<'a> {
                 }
                 Some('`') => {
                     src.push('`');
-                    // Nested template: copy verbatim to its closing backtick (one level).
-                    loop {
-                        match self.bump() {
-                            None => return Err(self.err("unterminated nested template")),
-                            Some('\\') => {
-                                src.push('\\');
-                                if let Some(c) = self.bump() {
-                                    src.push(c);
-                                }
-                            }
-                            Some('`') => {
-                                src.push('`');
-                                break;
-                            }
-                            Some(c) => src.push(c),
-                        }
+                    nested.push(depth);
+                    depth = 0;
+                    if self.copy_template_chunk(&mut src)? {
+                        last_sig = None;
+                    } else {
+                        depth = nested.pop().unwrap();
+                        last_sig = Some(')');
                     }
-                    last_sig = Some(')');
                 }
                 Some(c) => {
                     src.push(c);
@@ -685,6 +685,29 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+    }
+
+    /// Copy nested template text until a substitution (true) or closing backtick (false).
+    /// Inside substitutions the usual regex, comment and quoted-string rules apply.
+    fn copy_template_chunk(&mut self, src: &mut String) -> Result<bool, LexError> {
+        while let Some(c) = self.bump() {
+            src.push(c);
+            match c {
+                '\\' => {
+                    if let Some(next) = self.bump() {
+                        src.push(next);
+                    }
+                }
+                '`' => return Ok(false),
+                '$' if self.peek() == Some('{') => {
+                    self.bump();
+                    src.push('{');
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Err(self.err("unterminated nested template"))
     }
 
     /// Copy a string literal (already past the opening `quote` is NOT consumed — we push it) into

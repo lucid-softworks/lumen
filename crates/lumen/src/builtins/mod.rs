@@ -1149,7 +1149,7 @@ fn assign_set(i: &mut Interp, to: &Value, key: &str, value: Value) -> Result<(),
 }
 
 /// IsArray, seeing through proxies (a Proxy whose target is an Array is itself an Array).
-fn json_is_array(i: &mut Interp, v: &Value) -> Result<bool, Value> {
+pub(crate) fn json_is_array(i: &mut Interp, v: &Value) -> Result<bool, Value> {
     if let Some((target, handler)) = proxy_pair(i, v) {
         if matches!(handler, Value::Null) {
             return Err(i.make_error("TypeError", "Cannot perform IsArray on a revoked Proxy"));

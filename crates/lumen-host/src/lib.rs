@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 
 pub use lumen::bytecode::Tier;
-pub use lumen::embed::string_utf16_units;
+pub use lumen::embed::{string_from_utf16, string_utf16_units};
 pub use lumen::embed::{Ctx, NativeClosure, NativeFn, OpState, ResourceId, ResourceTable, Value};
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]
@@ -329,7 +329,29 @@ pub struct CompletionSender {
     tx: mpsc::Sender<TaskCompletion>,
 }
 
+/// A repeatable native callback delivered on the originating JS thread.
+pub struct TaskUpdate {
+    pub finished: bool,
+    pub run: Box<dyn FnOnce(&mut Ctx, Value) -> Result<(), Value> + Send>,
+}
 impl CompletionSender {
+    pub fn post(
+        &self,
+        task: TaskId,
+        finished: bool,
+        run: impl FnOnce(&mut Ctx, Value) -> Result<(), Value> + Send + 'static,
+    ) -> bool {
+        self.tx
+            .send(TaskCompletion {
+                task,
+                result: Box::new(TaskUpdate {
+                    finished,
+                    run: Box::new(run),
+                }),
+            })
+            .is_ok()
+    }
+
     pub fn new(tx: mpsc::Sender<TaskCompletion>) -> CompletionSender {
         CompletionSender { tx }
     }
@@ -388,6 +410,9 @@ impl TaskRegistry {
             },
         );
         id
+    }
+    pub fn callback(&self, id: TaskId) -> Option<Value> {
+        self.map.get(&id).map(|entry| entry.on_ok.clone())
     }
     /// Claim a completed task's settlement entry (a missing id means it was cancelled).
     pub fn take(&mut self, id: TaskId) -> Option<TaskEntry> {

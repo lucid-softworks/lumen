@@ -62,6 +62,24 @@ pub fn make_loader(
     move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type)
 }
 
+pub(crate) fn require_esm(
+    ctx: &mut lumen_host::Ctx,
+    _: lumen_host::Value,
+    args: &[lumen_host::Value],
+) -> Result<lumen_host::Value, lumen_host::Value> {
+    use lumen_host::Value;
+    let Some(Value::Str(filename)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let path = Path::new(filename.as_str());
+    if !file_is_esm(path) {
+        return Ok(Value::Undefined);
+    }
+    let (key, src) = load_as_module(path, false)
+        .ok_or_else(|| ctx.make_error("Error", format!("cannot load {filename}")))?;
+    ctx.require_module(&key, src)
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
@@ -107,6 +125,27 @@ fn resolve(
         // Node's own rule. (A misresolved-as-ESM CJS file would expose no named exports.)
         let cjs = !file_is_esm(&file);
         return load_as_module(&file, cjs);
+    }
+
+    if specifier.starts_with('#') {
+        let from = Path::new(referrer).parent()?;
+        let dir = from
+            .ancestors()
+            .take_while(|d| !d.ends_with("node_modules"))
+            .find(|d| d.join("package.json").is_file())?;
+        let pkg = std::fs::read_to_string(dir.join("package.json")).ok()?;
+        let target = json_field(json_field(&pkg, "imports")?, specifier)?;
+        let entry = parse_string(target)
+            .or_else(|| json_string_field(target, "module-sync"))
+            .or_else(|| json_string_field(target, "default"))?;
+        let relative = Path::new(entry.strip_prefix("./")?);
+        if relative.components().any(|c| {
+            !matches!(c, std::path::Component::Normal(_)) || c.as_os_str() == "node_modules"
+        }) {
+            return None;
+        }
+        let file = dir.join(relative);
+        return load_as_module(&file, !file_is_esm(&file));
     }
 
     // Bare package name.
@@ -310,13 +349,16 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
 
 /// Whether a resolved file loads as ESM: `.mjs` always, `.cjs` never, and `.js` per the nearest
 /// enclosing `package.json` `"type"` (absent ⇒ CommonJS, Node's default).
-fn file_is_esm(file: &Path) -> bool {
+pub fn file_is_esm(file: &Path) -> bool {
     match file.extension().and_then(|e| e.to_str()) {
         Some("mjs") => true,
         Some("cjs") => false,
         _ => {
             let mut dir = file.parent();
             while let Some(d) = dir {
+                if d.ends_with("node_modules") {
+                    break;
+                }
                 if d.join("package.json").is_file() {
                     return package_is_esm(d);
                 }
@@ -687,6 +729,10 @@ fn exports_entry(pkg_json: &str) -> Option<String> {
     if after.starts_with('"') {
         return parse_string(after);
     }
+    let after = json_field(after, ".").unwrap_or(after);
+    if after.starts_with('"') {
+        return parse_string(after);
+    }
     // Object form: prefer the `import` condition, then `default`.
     ["import", "default"]
         .into_iter()
@@ -744,16 +790,38 @@ fn normalize(p: &Path) -> PathBuf {
 /// (a `"field"` followed by `:`), so it skips occurrences of the same text used as a value — e.g.
 /// the `"module"` in `"type": "module"` is not mistaken for a `"module"` key.
 fn json_string_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let mut from = 0;
-    while let Some(pos) = json[from..].find(&needle) {
-        let after = json[from + pos + needle.len()..].trim_start();
-        if let Some(value) = after.strip_prefix(':') {
-            // A key: return its string value (`None` if the value isn't a string).
-            return parse_string(value);
+    parse_string(json_field(json, field)?)
+}
+
+// Only direct members count: repository.type is unrelated to the package type.
+fn json_field<'a>(json: &'a str, field: &str) -> Option<&'a str> {
+    let mut depth = 0;
+    let mut chars = json.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth <= 1 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            '"' => {
+                while let Some((end, ch)) = chars.next() {
+                    if ch == '\\' {
+                        chars.next()?;
+                    } else if ch == '"' {
+                        if depth == 1 && &json[i + 1..end] == field {
+                            if let Some(value) = json[end + 1..].trim_start().strip_prefix(':') {
+                                return Some(value.trim_start());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
-        // Matched the text as a value or substring; keep looking for the real key.
-        from += pos + needle.len();
     }
     None
 }

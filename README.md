@@ -113,6 +113,9 @@ On top of that:
   **`vite build` runs on lumen** (`examples/vite-app`): a full Vite production build, bundling
   through Rollup's native N-API addon, transforming with esbuild's service subprocess, over
   ESM↔CommonJS interop and the `node:` surface — building `dist/` and exiting cleanly.
+  The [Vite 8 React example](examples/vite-react/README.md) builds a client app twice in memory.
+  It loads synchronous ES modules from CommonJS and runs Rolldown plugin callbacks on the
+  JavaScript thread. The Node-API bridge currently supports unbounded callback queues.
 
 - **REPL + CLI** (`lumen-repl`, `lumen-cli`) — an interactive shell with a persistent realm,
   parser-driven incomplete-input detection (multi-line continuation), top-level `await`, and

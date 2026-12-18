@@ -34,6 +34,7 @@ mod ffi;
 #[path = "../../lumen-runtime/src/jsx.rs"]
 mod jsx;
 mod napi;
+pub use napi::cleanup_addons;
 mod net;
 mod os;
 mod password;
