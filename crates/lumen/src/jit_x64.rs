@@ -862,7 +862,7 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
     Some(result)
 }
 
-const STORE_PROBES: usize = 7;
+const STORE_PROBES: usize = 8;
 const FIELD_PROBES: usize = STORE_PROBES + 3;
 type ProbeAddresses = [usize; FIELD_PROBES + call_sites::COUNT];
 
@@ -909,7 +909,7 @@ impl PropProbes {
                 layout.binding_mutable.try_into().ok()?,
                 (layout.binding_value + 8).try_into().ok()?,
             ],
-            array_key_offsets(layout),
+            short_key_offsets(layout),
             (
                 layout.gc_data_off,
                 ilayout.valid,
@@ -936,8 +936,9 @@ impl PropProbes {
                 if key >= 4 {
                     let probe = match key {
                         4 => names::Probe::Load,
-                        5 => names::Probe::Write,
+                        5 => names::Probe::Update,
                         6 => names::Probe::BorrowObject,
+                        7 => names::Probe::Store,
                         _ => unreachable!(),
                     };
                     names::emit(&mut a, layout, probe);
@@ -1010,7 +1011,7 @@ fn emit_live_prop_value(
     true
 }
 
-fn array_key_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 3]> {
+fn short_key_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 3]> {
     if !layout.key_probe_ok {
         return None;
     }
@@ -1022,10 +1023,11 @@ fn array_key_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 3]> {
 }
 
 /// rax points at the bounds-checked entry, r8 at its cache. Recheck the
-/// complete key because indexed array entries can shift a named slot even
-/// when the shape matches. On failure leave all operand owners untouched.
-fn check_array_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
+/// complete key on an ordinary shape miss or a key-checked array hit.
+/// On failure leave all operand owners untouched.
+fn check_short_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
     use crate::bytecode::{IC_OFF_MID2_SHAPE, IC_OFF_MID_OK, IC_OFF_MID_SHAPE};
+    let wide = a.label();
     let short = a.label();
     let ok = a.label();
     a.mem(&[0x45, 0x0f, 0xb6], 0x88, IC_OFF_MID_OK as i32); // r9d=key length
@@ -1034,6 +1036,8 @@ fn check_array_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
     a.mem(&[0x4c, 0x39], 0x88, len); // cmp [rax+len],r9
     a.jcc(0x85, slow);
     a.mem(&[0x4c, 0x8b], 0x90, ptr); // r10=RcBox
+    a.bytes(&[0x41, 0x83, 0xf9, 8]);
+    a.jcc(0x87, wide);
     a.bytes(&[0x41, 0x83, 0xf9, 4]);
     a.jcc(0x82, short);
     for width in [4, 2] {
@@ -1061,17 +1065,35 @@ fn check_array_key(a: &mut Asm, [ptr, len, data]: [i32; 3], slow: usize) {
             a.jmp(ok);
         }
     }
+    a.jmp(ok);
+    // Only a way-zero own probe can carry a length above eight.
+    // Compare the first eight bytes in the live way and the last eight
+    // in the site's suffix cell. Read the middle eight only for 17–24.
+    a.bind(wide);
+    const SUFFIX: i32 =
+        (crate::bytecode::PROP_IC_WAYS * std::mem::size_of::<crate::bytecode::IcState>()) as i32;
+    a.mem(&[0x49, 0x8b], 0x92, data);
+    a.mem(&[0x49, 0x3b], 0x90, IC_OFF_MID_SHAPE as i32);
+    a.jcc(0x85, slow);
+    a.bytes(&[0x4b, 0x8b, 0x94, 0x0a]);
+    a.bytes(&(data - 8).to_le_bytes());
+    a.mem(&[0x49, 0x3b], 0x90, SUFFIX);
+    a.jcc(0x85, slow);
+    a.bytes(&[0x41, 0x83, 0xf9, 16]);
+    a.jcc(0x86, ok);
+    a.mem(&[0x49, 0x8b], 0x92, data + 8);
+    a.mem(&[0x49, 0x3b], 0x90, SUFFIX + IC_OFF_MID_SHAPE as i32);
+    a.jcc(0x85, slow);
     a.bind(ok);
 }
 
 // First-way probes keep the common own-field and immediate-prototype
 // method cases straight-line. r10 and r8 stay intact for the full PIC.
 // Do not speculate about primitive receivers or accessor descriptors.
-fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: usize) {
+fn first_entry(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, retry: usize) {
     use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
-    let [body, exotic, plain, shape, proto, entries, len, size, flags, value, strong] =
+    let [body, exotic, plain, shape, proto, entries, len, size, ..] =
         prop_probe_offsets(layout).expect("validated property probe layout");
-    let retry = a.label();
     a.mem(&[0x41, 0x80], 0xb8, IC_OFF_DEPTH as i32);
     a.bytes(&[u8::from(method)]);
     a.jcc(0x85, retry);
@@ -1082,7 +1104,12 @@ fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: 
         a.mem(&[0x41, 0x39], 0x83, shape);
         a.jcc(0x85, retry);
     };
-    guard(a, IC_OFF_RECV_SHAPE);
+    let keyed = short_key_offsets(layout).filter(|_| !method);
+    if keyed.is_some() {
+        a.ordinary(3, plain, exotic, layout.exotic_none_tag, retry);
+    } else {
+        guard(a, IC_OFF_RECV_SHAPE);
+    }
     if method {
         a.mem(&[0x4d, 0x8b], 0x9b, proto);
         a.bytes(&[0x4d, 0x85, 0xdb]);
@@ -1097,6 +1124,29 @@ fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: 
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]);
+    if let Some(offsets) = keyed {
+        // Objects that differ in later fields often share an earlier slot.
+        // On shape mismatch prove the name from the live entry instead.
+        // The ordinary-object and bounds checks above apply to both arms.
+        let decode = a.label();
+        let restore = a.label();
+        a.mem(&[0x41, 0x8b], 0x88, IC_OFF_RECV_SHAPE as i32);
+        a.mem(&[0x41, 0x39], 0x8b, shape);
+        a.jcc(0x84, decode);
+        a.bytes(&[0x4c, 0x89, 0xd1]); // rcx saves r10 for the remaining ways
+        check_short_key(a, offsets, restore);
+        a.jmp(decode);
+        a.bind(restore);
+        a.bytes(&[0x49, 0x89, 0xca]); // r10 = rcx
+        a.jmp(retry);
+        a.bind(decode);
+    }
+}
+
+fn first_way(a: &mut Asm, layout: &crate::value::JitLayout, method: bool, slow: usize) {
+    let [.., flags, value, strong] = prop_probe_offsets(layout).unwrap();
+    let retry = a.label();
+    first_entry(a, layout, method, retry);
     load_packed(a, flags, value, slow);
     if method {
         predicates::unpack_object(a, retry);
@@ -1140,7 +1190,7 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
     a.bytes(&[0x49, 0x89, 0xd2]); // restore r10=receiver
     a.bytes(&[0x45, 0x0f, 0xb6, 0x88]);
     a.bytes(&IC_OFF_DEPTH.to_le_bytes());
-    let keyed = array_key_offsets(layout)
+    let keyed = short_key_offsets(layout)
         .filter(|_| matches!(recv, PropRecv::StackMethod { array: true, .. }))
         .map(|offsets| (a.label(), offsets));
     if let Some((array, _)) = keyed {
@@ -1289,7 +1339,7 @@ fn emit_prop_probe(a: &mut Asm, layout: &crate::value::JitLayout, recv: PropRecv
         a.mem(&[0x41, 0x39], 0x83, shape);
         a.jcc(0x85, miss);
         entry(a);
-        check_array_key(a, offsets, slow);
+        check_short_key(a, offsets, slow);
         a.jmp(decode);
     }
     a.bind(miss);
@@ -1584,7 +1634,11 @@ fn emit_call_stub(
         }
         if argc == 1 {
             scalar_builtin::emit(a, method, checked, done);
-            fast_paths::unary_math(a, strong, ilayout, method, done);
+        }
+        if argc == 1 || argc == 2 {
+            fast_paths::math(a, argc, strong, ilayout, method, done);
+        }
+        if argc == 1 {
             if method
                 && ilayout.valid
                 && i32::try_from(ilayout.depth).is_ok()
@@ -2079,7 +2133,19 @@ fn emit_code(
                 let done = a.label();
                 let slow = a.label();
                 if let Some(entries) = prop_probes {
-                    names::write(&mut a, chunk.site(pc).cache, entries[5], *op, slow, done);
+                    let index = if matches!(op, Op::StoreNameCached(..)) {
+                        7
+                    } else {
+                        5
+                    };
+                    names::write(
+                        &mut a,
+                        chunk.site(pc).cache,
+                        entries[index],
+                        *op,
+                        slow,
+                        done,
+                    );
                 }
                 a.bind(slow);
                 a.helper_spflag(H_EXEC, pc as u32, unwind);
@@ -2565,11 +2631,11 @@ fn emit_code(
                 // directly into the frame and exclude it from stack cleanup.
                 let off = std::mem::offset_of!(super::JitCtx, ret) as i32;
                 a.add_sp(-16);
-                a.load_pair_r13(0);
-                a.bytes(&[0x49, 0x89, 0x84, 0x24]);
+                // The caller moves ret as a single 16-byte Value. Use a
+                // matching full-width store so that load can forward.
+                a.bytes(&[0xf3, 0x41, 0x0f, 0x6f, 0x45, 0]); // movdqu xmm0,[r13]
+                a.bytes(&[0xf3, 0x41, 0x0f, 0x7f, 0x84, 0x24]);
                 a.bytes(&off.to_le_bytes());
-                a.bytes(&[0x49, 0x89, 0x94, 0x24]);
-                a.bytes(&(off + 8).to_le_bytes());
                 a.jmp(ret_ok);
             }
             Op::ReturnUndef => a.jmp(ret_ok),

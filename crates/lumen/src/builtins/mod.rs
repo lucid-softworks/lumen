@@ -5964,6 +5964,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     it.def_method(&ctor, "isArray", 1, |i, _this, args| {
         // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
+        // Only proxies require walking a target chain. Borrow the common
+        // argument directly, leaving revoked proxies on the throwing path.
+        let Some(Value::Obj(object)) = args.first() else {
+            return Ok(Value::Bool(false));
+        };
+        if object.borrow().ic_plain.get() {
+            return Ok(Value::Bool(matches!(object.borrow().exotic, Exotic::Array)));
+        }
         let mut v = arg(args, 0);
         loop {
             match &v {
@@ -8149,6 +8157,10 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 /// Build an Array Iterator over `target`. `kind`: 0 = values, 1 = keys, 2 = [key, value] entries.
 /// State lives in non-enumerable internal slots so `next` can advance it.
 fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
+    make_array_iterator_at(i, target, kind, 0)
+}
+
+pub(crate) fn make_array_iterator_at(i: &Interp, target: Value, kind: u8, index: u32) -> Value {
     let proto = i
         .extra_protos
         .get("%ArrayIteratorPrototype%")
@@ -8156,7 +8168,7 @@ fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
     let obj = Object::new(proto);
     set_internal(&obj, "__ai_target", target);
-    set_internal(&obj, "__ai_index", Value::Num(0.0));
+    set_internal(&obj, "__ai_index", Value::Num(index as f64));
     set_internal(&obj, "__ai_kind", Value::Num(kind as f64));
     Value::Obj(obj)
 }
@@ -8704,6 +8716,46 @@ fn str_clamp_pos(i: &mut Interp, v: Option<&Value>, len: i64) -> Result<usize, V
     Ok(n.clamp(0, len) as usize)
 }
 
+// With primitive operands and a known ASCII receiver there are no hooks
+// to invoke and byte offsets coincide with UTF-16 indices. An omitted or
+// NaN position starts a reverse search at the end and a forward one at 0.
+fn ascii_search<const REVERSE: bool>(receiver: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Str(s), Some(Value::Str(needle))) = (receiver, args.first()) else {
+        return None;
+    };
+    if !s.ascii_hint() {
+        return None;
+    }
+    let pos = match args.get(1) {
+        Some(Value::Num(n)) if !n.is_nan() => (*n as usize).min(s.len()),
+        None | Some(Value::Undefined | Value::Num(_)) => {
+            if REVERSE {
+                s.len()
+            } else {
+                0
+            }
+        }
+        _ => return None,
+    };
+    let found = if REVERSE {
+        let prefix = &s[..pos.saturating_add(needle.len()).min(s.len())];
+        if needle.len() == 1 {
+            prefix.rfind(needle.as_bytes()[0] as char)
+        } else {
+            prefix.rfind(&**needle)
+        }
+    } else {
+        let suffix = &s[pos..];
+        let offset = if needle.len() == 1 {
+            suffix.find(needle.as_bytes()[0] as char)
+        } else {
+            suffix.find(&**needle)
+        };
+        offset.map(|n| n + pos)
+    };
+    Some(Value::Num(found.map_or(-1.0, |n| n as f64)))
+}
+
 /// CreateHTML (Annex B): wrap the coerced `this` string in `<tag attr="value">…</tag>`.
 fn create_html(
     i: &mut Interp,
@@ -8975,6 +9027,9 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "charAt", 1, nf_char_at);
     it.def_method(&sp, "charCodeAt", 1, nf_char_code_at);
     it.def_method(&sp, "indexOf", 1, |i, this, args| {
+        if let Some(found) = ascii_search::<false>(&this, args) {
+            return Ok(found);
+        }
         let s = this_string(i, &this)?;
         let needle = ab(i.to_string(&arg(args, 0)))?;
         if let crate::interpreter::StrUnits::Ascii = i.units_of(&s) {
@@ -8993,6 +9048,9 @@ fn install_string(it: &mut Interp) {
         Ok(Value::Num(result.map(|r| r as f64).unwrap_or(-1.0)))
     });
     it.def_method(&sp, "lastIndexOf", 1, |i, this, args| {
+        if let Some(found) = ascii_search::<true>(&this, args) {
+            return Ok(found);
+        }
         let s = this_string(i, &this)?;
         let needle = ab(i.to_string(&arg(args, 0)))?;
         // Optional `position`: search for the last occurrence starting at or before it.

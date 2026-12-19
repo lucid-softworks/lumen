@@ -17591,6 +17591,109 @@ fn inline_throw_from_spliced_body() {
 }
 
 #[test]
+fn jit_shared_slots_recheck_live_keys_and_descriptors_across_shapes() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function check(ok) { if (!ok) throw 'incorrect shared slot'; }
+            function read(o) { return o.ab + o.abc + o.kind + o.seven77 + o.eight888; }
+            let rows=[];
+            for (let i=0; i<32; i++) {
+                let o={ab:1, abc:2, kind:i, seven77:4, eight888:5};
+                o['extra'+i]=i;
+                rows.push(o);
+            }
+            for(let i=0;i<3000;i++)check(read(rows[i%32])===12+i%32);
+            const reordered={az:90, abd:80, kine:70, seven78:60, eight889:50,
+                ab:1, abc:2, kind:3, seven77:4, eight888:5};
+            check(read(reordered)===15);
+            let calls=0;
+            const getter={ab:1,abc:2,get kind(){calls++;return 9},seven77:4,eight888:5};
+            check(read(getter)===21 && calls===1);
+            const child=Object.create({kind:10});
+            child.ab=1; child.abc=2; child.kine=88; child.seven77=4; child.eight888=5;
+            check(read(child)===22);
+            const proxy=new Proxy(rows[0],{get(o,k){calls++;return o[k]}});
+            check(read(proxy)===12 && calls===6);
+            function write(o,v){'use strict';o.kind=v}
+            for(let i=0;i<3000;i++) {
+                const row=rows[i%32];
+                write(row,i);
+                check(row.kind===i);
+            }
+            write(reordered,42);
+            check(reordered.kind===42 && reordered.kine===70);
+            let seen=0;
+            write({ab:0,abc:0,set kind(v){seen=v}},19);
+            check(seen===19);
+            write(new Proxy(rows[0],{set(o,k,v){seen=v;return true}}),27);
+            check(seen===27);
+            const frozen=Object.freeze({ab:0,abc:0,kind:7});
+            let threw=false;
+            try {write(frozen,3)} catch(e) {threw=e instanceof TypeError}
+            check(threw && frozen.kind===7);
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_captured_assignments_transfer_values_and_preserve_aliases() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function make(seed) {
+                let current=seed;
+                function read(){return current}
+                function write(v){current=v}
+                return [read,write];
+            }
+            const [read,write]=make(42);
+            const shared={x:6};
+            const values=[shared,shared,42,1n,NaN,Infinity,null,Symbol('yes'),false,'text'];
+            for(let i=0;i<3000;i++) {
+                const v=i%13===0?{i}:values[i%values.length];
+                write(v);
+                if(!Object.is(v,read())) throw 'write';
+                write(read());
+                if(i%100===0)$262.gc();
+                if(!Object.is(v,read())) throw 'alias';
+            }
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_closure_parent_reads_and_updates_follow_live_bindings() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function factory(seed) {
+                let counter=seed;
+                function current(){'use strict';if(this!==undefined)throw 'receiver';return counter}
+                return function create(step) {
+                    return function update() { counter+=step; return current(); };
+                };
+            }
+            const makeA=factory(0), makeB=factory(500);
+            const a=makeA(1), b=makeB(2), c=makeA(3);
+            for(let i=0;i<1000;i++) {
+                if(a()!==4*i+1 || b()!==502+i*2 || c()!==4*i+4) throw 'scope';
+                if(i%100===0)$262.gc();
+            }
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
 fn inline_recompile_preserves_monomorphic_and_polymorphic_property_sites() {
     // The second-stage compiler seeds property ICs from the hot source chunks. Own-field reads
     // should remain monomorphic after splicing, while the shared virtual-call site must retain
@@ -18828,4 +18931,128 @@ fn super_calls_in_arrows_capture_the_method_receiver() {
             .unwrap();
         assert!(matches!(result, Completion::Value(v) if v == "ok"));
     }
+}
+
+#[test]
+fn native_calls_preserve_receivers_search_positions_and_proxy_errors() {
+    assert_eq!(
+        run_jit(
+            r#"
+        function check(s, needle, pos) {
+            const f = s.indexOf(needle, pos), r = s.lastIndexOf(needle, pos);
+            const boxed = Object(needle);
+            if (f !== s.indexOf(boxed, pos) || r !== s.lastIndexOf(boxed, pos)) throw "position";
+        }
+        function take(a) { return a.reverse(); }
+        function classify(x) { return Array.isArray(x); }
+        function probe(needle, pos) { return "aaba".lastIndexOf(needle, pos); }
+        for (let i=0; i<80; ++i) {
+            for (const n of ["", "a", "ab", "ba", "b", "x", "é", "\ud800"]) {
+                for (const p of [NaN, undefined, Infinity, -Infinity, -1, -0, 1.4, 2, 4, 5]) {
+                    check("aaba", n, p);
+                }
+            }
+            check("a🌙b", "b", 2);
+            const a = [i, i+1];
+            if (take(a) !== a || take([i, i+1])[0] !== i+1) throw "receiver";
+            if (!classify(a) || classify({}) || classify(null) || !classify(new Proxy(a, {}))) throw "array";
+        }
+        let order = "";
+        if (probe({ toString(){ order += "a"; return "a"; } },
+                  { valueOf(){ order += "b"; return 2; } }) !== 1 || order !== "ab") throw "coercion";
+        const pair = Proxy.revocable([], {});
+        pair.revoke();
+        let caught = false;
+        try { classify(pair.proxy); } catch(e) { caught = e instanceof TypeError; }
+        if (!caught) throw "revoked";
+        "ok"
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_wide_property_probes_compare_every_byte_before_reads_and_writes() {
+    for len in [9, 12, 15, 16, 17, 18, 21, 24, 25] {
+        let key = "k".repeat(len);
+        let source = r#"
+            function read(o) { return o.KEY; }
+            function write(o,v) { o.KEY = v; }
+            function test(o) { return o.KEY === 71; }
+            const key = "KEY";
+            for (let i=0; i<240; i++) {
+                const a={KEY:71};
+                a["shape"+i]=1;
+                if(!test(a) || read(a)!==71) throw "own";
+                write(a,i);
+                if(a[key]!==i) throw "write";
+                const pos=i%key.length;
+                const other=key.slice(0,pos)+"q"+key.slice(pos+1);
+                const b = {[other]:71, KEY:33};
+                if(test(b) || read(b)!==33) throw "different key";
+                write(b,42);
+                if(b[other]!==71 || b[key]!==42) throw "wrong slot";
+            }
+            let hits=0;
+            const c={get KEY(){hits++; return 2;}, set KEY(v){hits+=v;}};
+            if(read(c)!==2) throw "get";
+            write(c,5);
+            if(hits!==6) throw "set";
+            "passed"
+        "#
+        .replace("KEY", &key);
+        assert_eq!(run_jit(&source), "passed", "length {len}");
+    }
+}
+
+#[cfg(all(lumen_jit, target_arch = "x86_64"))]
+#[test]
+fn jit_arrow_cache_preserves_closure_and_lexical_state() {
+    use crate::value::{Callable, Value};
+    let mut e = Engine::new();
+    e.interp.tier = crate::bytecode::Tier::Jit;
+    e.interp.tier_threshold = 0;
+    let src = r#"
+        function invoke(fn) { const v = fn(); return v; }
+        const make = x => [() => x, v => { x = v; }];
+        var a = make(3), b = make(5), read = a[0];
+        for (let i = 0; i < 10; i++) invoke(read);
+    "#;
+    assert!(matches!(e.eval(src, false), Ok(Completion::Value(_))));
+    {
+        let env = e.interp.global_env.clone();
+        let Ok(Value::Obj(invoke)) = e.interp.get_var("invoke", &env) else {
+            panic!()
+        };
+        let Ok(Value::Obj(read)) = e.interp.get_var("read", &env) else {
+            panic!()
+        };
+        let Callable::User(user) = &invoke.borrow().call else {
+            panic!()
+        };
+        let chunk = user.func.code.get().unwrap().as_ref().unwrap();
+        assert!(chunk
+            .call_site(0)
+            .entries
+            .iter()
+            .any(|slot| { slot.get().callee == std::rc::Rc::as_ptr(&read) as usize }));
+    }
+    let src = r#"
+        function Box(n) {
+            this.n = n + 1;
+            this.get = () => () => [this.n, arguments[0], new.target === Box].join("/");
+        }
+        const box = new Box(8);
+        const out = [];
+        for (let i = 0; i < 50; i++) {
+            a[1](i);
+            if (invoke(read) !== i || invoke(b[0]) !== 5) throw "aliased";
+            if (invoke(invoke(box.get)) !== "9/8/true") throw "lexical";
+            try { invoke(() => { throw invoke(read); }); }
+            catch (v) { out.push(v); }
+        }
+        [out.length, out[49], invoke(read)].join(",");
+    "#;
+    assert!(matches!(e.eval(src, false), Ok(Completion::Value(v)) if v == "50,49,49"));
 }

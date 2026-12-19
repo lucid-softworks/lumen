@@ -432,7 +432,25 @@ impl Chunk {
         if let PathKind::Exact(exact) = &path.0 {
             // A layout prefix means the first exact guard is an ancestor,
             // not the current activation required by this native probe.
-            if let ([None, None], [child, parent]) = (&exact.prefix, &*exact.guards) {
+            if let ([None, None], [child, first, second, holder]) = (&exact.prefix, &*exact.guards)
+            {
+                // A weak pin prevents child address reuse. The live child
+                // owns this exact chain, including every intermediate map.
+                if exact
+                    .guards
+                    .iter()
+                    .all(|g| u16::try_from(g.generation).is_ok())
+                {
+                    let index = cache as usize;
+                    self.name_pins.borrow_mut()[index] = Some(exact.first.clone());
+                    self.name_caches[index].set(NameIc {
+                        env: child.scope as usize | NameIc::EXACT_CHAIN,
+                        binding: exact.binding as usize as u64,
+                        gen: child.generation | (first.generation << 16),
+                        act_gen: second.generation | (holder.generation << 16),
+                    });
+                }
+            } else if let ([None, None], [child, parent]) = (&exact.prefix, &*exact.guards) {
                 let index = cache as usize;
                 self.name_pins.borrow_mut()[index] = Some(exact.first.clone());
                 self.name_caches[index].set(super::NameIc {

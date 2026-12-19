@@ -1,4 +1,4 @@
-//! Elide a yielded Array Iterator result while retaining the real iterator for close.
+//! Elide array iterator allocations while preserving the original protocol on escape.
 use crate::{
     interpreter::Interp,
     value::{Exotic, Value},
@@ -14,6 +14,76 @@ pub(crate) fn install(i: &mut Interp) {
             i.extra_protos.insert(ENABLED_NEXT, next);
         }
     }
+}
+
+// GetIterator requires an object. A number in its private slot therefore
+// unambiguously encodes the next index, with the array rooted in the adjacent
+// slot. Only the realm's original values and next can create this state.
+// Neither exposes the iterator to JS until IteratorClose.
+pub(super) fn start(
+    chunk: &super::Chunk,
+    i: &mut Interp,
+    input: Value,
+) -> Result<(Value, Value), crate::interpreter::Abrupt> {
+    // Opt-in iterator feedback observes the native exhaustion call.
+    if chunk.iterator_entry_feedback.is_none() && can_defer(i, &input).is_some() {
+        return Ok((Value::Num(0.0), input));
+    }
+    i.get_iterator(&input)
+}
+
+fn can_defer(i: &Interp, input: &Value) -> Option<()> {
+    use super::array_destructure::{original_values, plain_lookup};
+    let array = input.as_obj()?;
+    if i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
+        || !matches!(array.borrow().exotic, Exotic::Array)
+        || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+    {
+        return None;
+    }
+    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let method = plain_lookup(array, &key)??;
+    if !Rc::ptr_eq(method.as_obj()?, original_values(i)?) {
+        return None;
+    }
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    let next = plain_lookup(proto, "next")??;
+    Rc::ptr_eq(next.as_obj()?, i.extra_protos.get(ENABLED_NEXT)?).then_some(())
+}
+
+pub(super) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
+    let s = slot as usize;
+    match slots[s] {
+        Value::Num(index) => {
+            crate::builtins::make_array_iterator_at(i, slots[s + 1].clone(), 0, index as u32)
+        }
+        ref iterator => iterator.clone(),
+    }
+}
+
+// Outer None requests the protocol path. Inner None signals exhaustion.
+pub(super) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
+    let (s, n) = (it as usize, next as usize);
+    let Value::Num(index) = slots[s] else {
+        return try_yield(i, &slots[s], &slots[n]).map(Some);
+    };
+    debug_assert_eq!(s + 1, n);
+    let array = slots[n].as_obj().expect("deferred array");
+    if let Some(result) = own_array_step(array, index as u32) {
+        if result.is_some() {
+            slots[s] = Value::Num(index + 1.0);
+            #[cfg(test)]
+            SUCCESSES.with(|n| n.set(n.get() + 1));
+        } else {
+            slots[n] = Value::Undefined;
+        }
+        return Some(result);
+    }
+    // A hole or getter can run arbitrary JS. Resume at this index with
+    // the captured intrinsic, even if the body has replaced prototype.next.
+    slots[s] = for_close(i, slots, it);
+    slots[n] = Value::Obj(i.extra_protos[ENABLED_NEXT].clone());
+    None
 }
 
 /// Some is a yielded owned value, including Undefined. None has no visible effects:
@@ -54,7 +124,7 @@ pub(crate) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> 
         };
         (target, index as u32)
     };
-    let value = own_array_value(&target, index)?;
+    let value = own_array_step(&target, index)??;
     // All preflight is pure; no user code or GC occurred. Recheck on the mutable
     // borrow anyway, and never fall back after replacing this Number with Number.
     {
@@ -73,7 +143,7 @@ pub(crate) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> 
     Some(value)
 }
 
-fn own_array_value(target: &crate::value::Gc, index: u32) -> Option<Value> {
+fn own_array_step(target: &crate::value::Gc, index: u32) -> Option<Option<Value>> {
     let b = target.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
@@ -85,12 +155,11 @@ fn own_array_value(target: &crate::value::Gc, index: u32) -> Option<Value> {
     let Value::Num(length) = length.value() else {
         return None;
     };
-    if !length.is_finite()
-        || length.fract() != 0.0
-        || length > u32::MAX as f64
-        || f64::from(index) >= length
-    {
+    if !length.is_finite() || length.fract() != 0.0 || length > u32::MAX as f64 || length < 0.0 {
         return None;
+    }
+    if f64::from(index) >= length {
+        return Some(None);
     }
     let element = b.props.get_index(index)?;
     if element.accessor() {
@@ -100,7 +169,7 @@ fn own_array_value(target: &crate::value::Gc, index: u32) -> Option<Value> {
     if matches!(value, Value::Empty) {
         return None;
     }
-    Some(value)
+    Some(Some(value))
 }
 
 #[cfg(test)]
@@ -132,6 +201,48 @@ mod tests {
                 "{tier:?}: yielded successes"
             );
         }
+    }
+
+    #[test]
+    fn deferred_close_exposes_the_correct_position_even_after_nested_loops() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()), next=proto.next, log='';
+            function scan(a,b,fail) {
+                outer: for(var x of a) {
+                    for(var y of b) {
+                        proto.return=function(){log+=next.call(this).value;return {};};
+                        if(fail)throw 'body';
+                        break outer;
+                    }
+                }
+            }
+            scan([1,2],[3,4],false);
+            var error;try{scan([5,6],[7,8],true);}catch(e){error=e;}
+            delete proto.return;
+            assert(log==='4286'&&error==='body');
+        "#,
+            4,
+        );
+    }
+
+    #[test]
+    fn deferred_getter_resumes_with_the_original_next() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()),next=proto.next,reads=0;
+            function scan(a){var sum=0;for(var x of a){
+                sum+=x;
+                if(x===1){
+                    proto.next=function(){throw 'replacement';};
+                    Object.defineProperty(a,1,{get:function(){reads++;return 2;}});
+                }
+            }return sum;}
+            assert(scan([1,0,3])===6&&reads===1);
+            proto.next=next;
+        "#,
+            2,
+        );
     }
 
     #[test]

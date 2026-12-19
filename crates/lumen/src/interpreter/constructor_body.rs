@@ -1,9 +1,56 @@
 //! Eligibility for executing a constructor body in the compiled tiers.
 use super::Interp;
-use crate::value::Gc;
+use crate::ast::{ArrayElem, Expr, Function, Pattern, Stmt};
+use crate::value::{Gc, Value};
 use std::rc::Rc;
 
 impl Interp {
+    /// A strict derived constructor whose entire body forwards its parameters
+    /// cannot expose its uninitialized this or its parameter environment. Keep
+    /// its physical frame, and let the base perform normal construction with
+    /// the pending new.target and the instance allocated by the caller.
+    pub(super) fn forwarding_base(
+        &self,
+        constructor: &Gc,
+        func: &Function,
+        argc: usize,
+    ) -> Option<Value> {
+        let class = self.class_info.get(&(Rc::as_ptr(constructor) as usize))?;
+        if !class.derived
+            || !class.fields.is_empty()
+            || !class.private_members.is_empty()
+            || !class.instance_initializers.is_empty()
+            || argc != func.params.len()
+        {
+            return None;
+        }
+        let [Stmt::Expr(Expr::Call {
+            callee,
+            args,
+            optional: false,
+        })] = func.body.as_slice()
+        else {
+            return None;
+        };
+        if !matches!(**callee, Expr::Super) || args.len() != argc {
+            return None;
+        }
+        for (param, arg) in func.params.iter().zip(args.iter()) {
+            let (Pattern::Ident(name), ArrayElem::Item(Expr::Ident(read))) = (&param.pattern, arg)
+            else {
+                return None;
+            };
+            if param.rest || param.default.is_some() || name != read.as_str() {
+                return None;
+            }
+        }
+        // Object.setPrototypeOf can replace the superclass between calls.
+        // Leave proxy, native, bound and further derived parents to super().
+        let parent = constructor.borrow().proto.clone()?;
+        self.is_empty_base_class(&parent)
+            .then_some(Value::Obj(parent))
+    }
+
     /// Base-class fields/private members/decorator initializers have already run in
     /// `run_constructor_on`. Its body can use the ordinary compiled calling convention.
     /// Derived constructors still need a TDZ this binding, super rebinding and return checks.
@@ -120,6 +167,48 @@ mod tests {
             let rejected=false;try{new Bad();}catch(e){rejected=e instanceof TypeError;}assert(rejected);
         "#,
             &["CompiledBase"],
+        );
+    }
+
+    #[test]
+    fn forwarding_derived_constructors_use_the_live_parent_and_target() {
+        run(
+            r#"
+            class A {
+                constructor(x,y) {
+                    if (x < 0) throw x;
+                    if (x === 0) return {alternate:y};
+                    this.args = [x,y,arguments.length];
+                    this.target = new.target;
+                }
+            }
+            class B { constructor(x,y) { this.sum = x + y; } }
+            class D extends A { constructor(x,y) { super(x,y); } }
+            for (let i=1;i<=150;i++) {
+                const d=new D(i,2);
+                assert(d.target===D && d.args.join()===i+',2,2' && d instanceof D);
+            }
+            assert(new D(0,7).alternate===7);
+            assert(new D(1).args.join()==='1,,2');
+            assert(new D(1,2,3).args.join()==='1,2,2');
+            function Other(){}
+            const alt=Reflect.construct(D,[3,4],Other);
+            assert(alt.target===Other && alt instanceof Other);
+            let error;
+            try { new D(-1,2); } catch(e) { error=e; }
+            assert(error===-1 && new D(4,5).target===D);
+            Object.setPrototypeOf(D,B);
+            assert(new D(4,7).sum===11);
+            Object.setPrototypeOf(D,new Proxy(A,{construct(t,args,nt){return {nt, args};}}));
+            assert(new D(1,2).nt===D);
+            class Fields extends A { value=42; constructor(x,y) { super(x,y); } }
+            class Reverse extends A { constructor(x,y) { super(y,x); } }
+            class Defaults extends A { constructor(x=9,y) { super(x,y); } }
+            assert(new Fields(2,3).value===42);
+            assert(new Reverse(2,3).args.join()==='3,2,2');
+            assert(new Defaults(undefined,3).args.join()==='9,3,2');
+            "#,
+            &[],
         );
     }
 

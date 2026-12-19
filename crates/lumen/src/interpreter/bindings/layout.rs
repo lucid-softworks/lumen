@@ -8,6 +8,9 @@ pub(crate) struct BindingLayout {
 }
 
 impl BindingLayout {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
     pub(crate) fn new(names: impl IntoIterator<Item = Rc<str>>) -> Rc<Self> {
         let mut layout = Self {
             names: Vec::new(),
@@ -66,7 +69,7 @@ mod tests {
         assert!(matches!(vars.remove("new").unwrap().value, Value::Num(3.0)));
         assert_eq!(vars.keys().count(), 2);
         vars.clear();
-        assert_eq!(vars.values().count(), 0);
+        assert_eq!(vars.resident_values().count(), 0);
         assert_eq!(vars.generation(), 4);
     }
 

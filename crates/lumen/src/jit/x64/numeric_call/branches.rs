@@ -6,7 +6,12 @@ use crate::bytecode::Chunk;
 
 pub(in super::super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<u8>>> {
     let ops = chunk.jit_ops();
-    if ops.len() > 64 || !ops.iter().any(|op| matches!(op, Op::JumpIfFalse(_))) {
+    // Keep functions with local writes on flow::analyze, including
+    // parameter defaults that a number-only path could otherwise skip.
+    if ops.len() > 64
+        || !ops.iter().any(|op| matches!(op, Op::JumpIfFalse(_)))
+        || ops.iter().any(|op| matches!(op, Op::StoreLocal(_)))
+    {
         return None;
     }
     let mut depths = vec![None; ops.len()];
@@ -24,6 +29,8 @@ pub(in super::super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<
         match op {
             Op::LoadLocal(slot) if (slot as usize) < argc => edge(pc + 1, depth + 1)?,
             Op::Const(k) if chunk.jit_const_num(k).is_some() => edge(pc + 1, depth + 1)?,
+            Op::Neg if depth != 0 => edge(pc + 1, depth)?,
+            Op::Undef if depth != 0 => edge(undefined_successor(ops, pc)?, depth - 1)?,
             Op::Add
             | Op::Sub
             | Op::Mul
@@ -63,6 +70,24 @@ pub(in super::super) fn depths(chunk: &Chunk, argc: usize) -> Option<Vec<Option<
     Some(depths)
 }
 
+// All live stack entries are numbers. Even NaN is distinct from
+// undefined, so exactly one edge of this three-op sequence is reachable.
+pub(in super::super) fn undefined_successor(ops: &[Op], pc: usize) -> Option<usize> {
+    match ops.get(pc + 1..)? {
+        [Op::StrictEq | Op::EqEq, Op::JumpIfFalse(to), ..] => Some(*to as usize),
+        [Op::StrictNotEq | Op::NotEq, Op::JumpIfFalse(_), ..] => Some(pc + 3),
+        _ => None,
+    }
+}
+
+// Only rax is scratch here. The register form may have a live caller
+// value in xmm7 and a six-deep expression can occupy every other scratch.
+pub(in super::super) fn negate(a: &mut Asm, reg: u8) {
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc0 | reg << 3]); // movq rax,xmm
+    a.bytes(&[0x48, 0x0f, 0xba, 0xf8, 63]); // btc rax,63
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | reg << 3]);
+}
+
 pub(in super::super) fn branch(a: &mut Asm, op: Op, depth: u8, target: usize) {
     // Orient ordered comparisons as > or >= so unordered always takes
     // the false edge. Equality needs a separate parity check for NaN.
@@ -96,17 +121,19 @@ mod tests {
     #[test]
     fn branch_results_and_guard_exits_match_interpreter() {
         let source = r#"
+            function compare(x,y) { return x === y ? 0 : x === void 0 ? -1 : y === void 0 ? 1 : x < y ? -1 : 1; }
+            function negate(x) { if (x !== void 0) return -x; return 5; }
             function distance(x,y) { if (x > y) return x-y; return y-x; }
             function scale(x,y) { return 2 * (x <= y ? x + y : x - y); }
             function pick(a,b) { if (a === b) return a; if (a < b) return b; return a; }
             function diff(a,b) { return a != b ? 1 : 0; }
             function mask(x,y) { if (x >= y) return x >>> y; return y & x; }
             function evaluate(x,y) {
-                return [distance(x,y), scale(x,y), pick(x,y), diff(x,y), mask(x,y),
+                return [distance(x,y),compare(x,y),Object.is(negate(x),-0),negate(y), scale(x,y), pick(x,y), diff(x,y), mask(x,y),
                         Object.is(pick(x,y),-0)].join(',');
             }
             for (var i=0; i<200; ++i) evaluate(i-75, 100-i);
-            var result = [], inputs = [-0, 0, 3, -5, 3.5, NaN, Infinity, 2**50];
+            var result = [], inputs = [-0, 0, 3, -5, 3.5, NaN, Infinity, 2**50, undefined];
             for (var x of inputs) for (var y of inputs) result.push(evaluate(x,y));
             var calls = 0;
             result.push(evaluate({valueOf(){ ++calls; return 4; }}, 2), calls);

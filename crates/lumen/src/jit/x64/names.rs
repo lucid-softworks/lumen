@@ -1,4 +1,4 @@
-//! Shared probes for reads and numeric writes through a live NameIc. Validate
+//! Shared probes for reads, writes and numeric updates through a live NameIc. Validate
 //! scope generations before following a binding pointer and check the global
 //! shape and descriptor before cloning a value or returning a writable address.
 use super::{emit_cloned_prop, prop_probe_offsets, Asm};
@@ -7,7 +7,8 @@ use std::mem::offset_of;
 
 pub(super) enum Probe {
     Load,
-    Write,
+    Update,
+    Store,
     BorrowObject,
 }
 
@@ -18,6 +19,8 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
     let slow = a.label();
     let global = a.label();
     let scope = a.label();
+    let chain = a.label();
+    let binding = a.label();
     let done = a.label();
     // r8 = cache, r9 = tagged identity, r11 = live scope.
     a.bytes(&[0x4d, 0x8b, 0x08, 0x4d, 0x8b, 0x5c, 0x24, 0x28]);
@@ -27,6 +30,8 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
     a.jcc(0x84, scope);
     a.bytes(&[0x41, 0xf6, 0xc1, 2]);
     a.jcc(0x84, global);
+    a.bytes(&[0x41, 0xf6, 0xc1, NameIc::EXACT_PARENT as u8]);
+    a.jcc(0x85, chain);
     // Depth one requires both the activation generation and the exact parent.
     a.bytes(&[0x41, 0x3b, 0x90]);
     a.bytes(&(offset_of!(NameIc, act_gen) as i32).to_le_bytes());
@@ -43,6 +48,7 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
     a.bytes(&[0x41, 0x3b, 0x90]);
     a.bytes(&(offset_of!(NameIc, gen) as i32).to_le_bytes());
     a.jcc(0x85, slow);
+    a.bind(binding);
     a.bytes(&[0x49, 0x8b, 0x88]); // rcx=binding
     a.bytes(&(offset_of!(NameIc, binding) as i32).to_le_bytes());
     a.bytes(&[0x80, 0xb9]);
@@ -57,19 +63,27 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         a.jcc(0x85, slow);
         a.mem(&[0x48, 0x8b], 0x81, (layout.binding_value + 8) as i32);
         a.bytes(&[0xc3]);
-    } else if matches!(probe, Probe::Write) {
+    } else if matches!(probe, Probe::Update | Probe::Store) {
         // IC fills exclude imports. Recheck mutability and the live tag.
         a.bytes(&[0x80, 0xb9]);
         a.bytes(&(layout.binding_mutable as i32).to_le_bytes());
         a.bytes(&[0]);
         a.jcc(0x84, slow);
-        a.bytes(&[0x80, 0xb9]);
-        a.bytes(&(layout.binding_value as i32).to_le_bytes());
-        a.bytes(&[4]);
-        a.jcc(0x85, slow);
-        a.bytes(&[0x48, 0x8d, 0x81]);
-        a.bytes(&((layout.binding_value + 8) as i32).to_le_bytes());
-        a.bytes(&[0xc3]); // return the numeric payload address
+        if matches!(probe, Probe::Store) {
+            // Unlike a packed global property, a lexical binding holds a
+            // full Value. Transfer the operand owner after checking the
+            // previous value can be released without calling a destructor.
+            move_to_binding(a, layout.binding_value as i32, strong, slow);
+            a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+        } else {
+            a.bytes(&[0x80, 0xb9]);
+            a.bytes(&(layout.binding_value as i32).to_le_bytes());
+            a.bytes(&[4]);
+            a.jcc(0x85, slow);
+            a.bytes(&[0x48, 0x8d, 0x81]);
+            a.bytes(&((layout.binding_value + 8) as i32).to_le_bytes());
+            a.bytes(&[0xc3]); // return the numeric payload address
+        }
     } else {
         a.bytes(&[0x48, 0x8b, 0x81]);
         a.bytes(&(layout.binding_value as i32).to_le_bytes());
@@ -85,9 +99,42 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         a.add_sp(16);
         a.jmp(done);
     }
+    a.bind(chain);
+    // Both parent bits select an exact four-scope chain. A live pinned
+    // child owns all three links. Compare full generations before using
+    // the cached binding, so even a generation above u16::MAX misses.
+    a.bytes(&[
+        0x49,
+        0x83,
+        0xe9,
+        NameIc::EXACT_CHAIN as u8,
+        0x4d,
+        0x39,
+        0xcb,
+    ]);
+    a.jcc(0x85, slow);
+    let header = layout.parent_gen - layout.scope_gen;
+    for hop in 0..4 {
+        if hop == 1 {
+            a.mem(&[0x49, 0x8b], 0x83, layout.scope_parent as i32);
+        } else if hop > 1 {
+            a.mem(&[0x48, 0x8b], 0x80, (header + layout.scope_parent) as i32);
+        }
+        if hop != 0 {
+            a.mem(&[0x8b], 0x90, layout.parent_gen as i32); // edx = live generation
+        }
+        a.mem(
+            &[0x41, 0x0f, 0xb7],
+            0x88,
+            offset_of!(NameIc, gen) as i32 + hop * 2,
+        );
+        a.bytes(&[0x39, 0xca]); // cmp edx,ecx
+        a.jcc(0x85, slow);
+    }
+    a.jmp(binding);
     a.bind(global);
     let global_gen = a.label();
-    if matches!(probe, Probe::Load | Probe::BorrowObject) {
+    {
         // An exact child identity also proves its immutable parent is live.
         // Generation changes in either map invalidate the binding pointer.
         let ordinary = a.label();
@@ -150,7 +197,7 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         super::load_packed(a, flags, value, slow);
         super::predicates::unpack_object(a, slow);
         a.bytes(&[0x4c, 0x89, 0xd0, 0xc3]); // rax = r10
-    } else if matches!(probe, Probe::Write) {
+    } else if matches!(probe, Probe::Update | Probe::Store) {
         use crate::value::{PROP_ACCESSOR, PROP_WRITABLE};
         a.bytes(&[0x0f, 0xb6, 0x90]);
         a.bytes(&flags.to_le_bytes());
@@ -167,6 +214,14 @@ pub(super) fn emit(a: &mut Asm, layout: &JitLayout, probe: Probe) {
         a.bytes(&value.to_le_bytes());
         a.bytes(&[0xf2, 0x0f, 0x10, 0x00, 0x66, 0x0f, 0x2e, 0xc0]);
         a.jcc(0x8a, slow); // packed tags and NaNs
+        if matches!(probe, Probe::Store) {
+            a.cmp_byte_r13(-16, 4);
+            a.jcc(0x85, slow);
+            a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8, 0x66, 0x0f, 0x2e, 0xc0]);
+            a.jcc(0x8a, slow);
+            a.bytes(&[0xf2, 0x0f, 0x11, 0x00]);
+            a.add_sp(-16);
+        }
         a.bytes(&[0xc3]);
     } else {
         emit_cloned_prop(a, flags, value, strong, slow);
@@ -221,29 +276,24 @@ pub(super) fn load(a: &mut Asm, cache: usize, probe: usize, for_call: bool, done
     let outer = a.label();
     a.bytes(&[0x49, 0x83, 0x38, 0]); // cmp qword ptr [r8],0
     a.jcc(0x84, outer);
+    // Reserve the receiver before the probe so it writes the owned
+    // callee directly to its final slot. A failed probe leaves sp intact.
+    if for_call {
+        a.bytes(&[0x41, 0xc6, 0x45, 0x00, 0]); // Undefined
+        a.add_sp(16);
+    }
     a.bytes(&[0x48, 0xb8]);
     a.bytes(&(probe as u64).to_le_bytes());
     a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+    a.jcc(0x85, done);
     if for_call {
-        let miss = a.label();
-        a.jcc(0x84, miss);
-        // A cacheable binding never comes through a with object. Insert the
-        // undefined receiver below the owned value only after a successful hit.
-        a.load_pair_r13(-16);
-        a.store_pair_r13(0);
-        a.bytes(&[0x31, 0xc0, 0x31, 0xd2]);
-        a.store_pair_r13(-16);
-        a.add_sp(16);
-        a.jmp(done);
-        a.bind(miss);
-    } else {
-        a.jcc(0x85, done);
+        a.add_sp(-16);
     }
     a.bind(outer);
 }
 
-// No calls between the probe and commit. Both wide and packed numeric
-// destinations accept a raw non-NaN double. Other values use the normal op.
+// Stores commit inside the shared probe. Updates return a checked numeric
+// payload address. No calls may intervene before writing that address.
 pub(super) fn write(
     a: &mut Asm,
     cache: usize,
@@ -295,12 +345,8 @@ pub(super) fn write(
             a.add_sp(16);
         }
     } else {
-        a.cmp_byte_r13(-16, 4);
-        a.jcc(0x85, slow);
-        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8, 0x66, 0x0f, 0x2e, 0xc0]);
-        a.jcc(0x8a, slow);
-        a.bytes(&[0xf2, 0x0f, 0x11, 0x00]);
-        a.add_sp(-16);
+        // Store probes consume the operand themselves.
+        debug_assert!(matches!(op, Op::StoreNameCached(..)));
     }
     a.jmp(done);
 }
@@ -312,7 +358,6 @@ pub(super) fn capture(a: &mut Asm, layout: &JitLayout, offset: i32, op: super::O
     let value = offset + layout.binding_value as i32;
     let init = offset + layout.binding_init as i32;
     let strong = layout.rc_strong_off as i32;
-    let commit = a.label();
     // rax = RefCell<Scope>. Do not bypass an outstanding Rust borrow.
     a.bytes(&[0x49, 0x8b, 0x44, 0x24, 0x28]);
     a.bytes(&[0x48, 0x83, 0x38, 0]);
@@ -330,27 +375,39 @@ pub(super) fn capture(a: &mut Asm, layout: &JitLayout, offset: i32, op: super::O
         a.bytes(&[0]);
         a.jcc(0x84, slow);
     }
-    a.mem(&[0x48, 0x8b], 0x81, value);
-    a.mem(&[0x48, 0x8b], 0x91, value + 8);
-    a.bytes(&[0x3c, 5]); // BigInt needs the checked clone/drop path.
-    a.jcc(0x84, slow);
-    a.jcc(0x82, commit);
     if matches!(op, Op::LoadCap(_)) {
+        let commit = a.label();
+        a.mem(&[0x48, 0x8b], 0x81, value);
+        a.mem(&[0x48, 0x8b], 0x91, value + 8);
+        a.bytes(&[0x3c, 5]); // BigInt needs the checked clone/drop path.
+        a.jcc(0x84, slow);
+        a.jcc(0x82, commit);
         a.inc_strong_rdx(strong);
         a.bind(commit);
         a.store_pair_r13(0);
         a.add_sp(16);
     } else {
-        // All guards precede the transfer. A last owner needs a real destructor.
-        a.guard_dec_strong_rdx(strong, slow);
-        a.bind(commit);
-        a.load_pair_r13(-16);
-        a.mem(&[0x48, 0x89], 0x81, value);
-        a.mem(&[0x48, 0x89], 0x91, value + 8);
+        move_to_binding(a, value, strong, slow);
         if matches!(op, Op::StoreCapInit(_)) {
             a.mem(&[0xc6], 0x81, init);
             a.bytes(&[1]);
         }
-        a.add_sp(-16);
     }
+}
+
+// rcx points to a checked binding. On a miss neither owner has changed.
+fn move_to_binding(a: &mut Asm, value: i32, strong: i32, slow: usize) {
+    let commit = a.label();
+    a.mem(&[0x48, 0x8b], 0x81, value);
+    a.mem(&[0x48, 0x8b], 0x91, value + 8);
+    a.bytes(&[0x3c, 5]); // BigInt needs the checked clone/drop path.
+    a.jcc(0x84, slow);
+    a.jcc(0x82, commit);
+    // All guards precede the transfer. A last owner needs a real destructor.
+    a.guard_dec_strong_rdx(strong, slow);
+    a.bind(commit);
+    a.load_pair_r13(-16);
+    a.mem(&[0x48, 0x89], 0x81, value);
+    a.mem(&[0x48, 0x89], 0x91, value + 8);
+    a.add_sp(-16);
 }

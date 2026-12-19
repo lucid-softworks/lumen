@@ -3,8 +3,9 @@ use crate::{bytecode, value::JitLayout};
 
 /// The call probe left the matched way in r8 and the helper argument in r10.
 /// No operand is consumed until both decrements are known to be non-final.
-pub(super) fn unary_math(
+pub(super) fn math(
     a: &mut Asm,
+    argc: u16,
     strong: i32,
     interp: &crate::interpreter::InterpLayout,
     method: bool,
@@ -24,6 +25,67 @@ pub(super) fn unary_math(
     // Select by actual native entry, including when called through an alias.
     let native = std::mem::offset_of!(bytecode::CallIc, native) as i32;
     a.mem(&[0x49, 0x8b], 0x80, native);
+    if argc == 2 {
+        a.bytes(&[0x48, 0xb9]);
+        a.bytes(&(crate::builtins::nf_math_imul as *const () as usize).to_le_bytes());
+        a.bytes(&[0x48, 0x39, 0xc8]);
+        a.jcc(0x85, miss);
+        for (offset, reg) in [(-32i32, 0u8), (-16, 1)] {
+            a.cmp_byte_r13(offset, 4);
+            a.jcc(0x85, miss);
+            // Truncate into i64 so unsigned 32-bit inputs work too.
+            // CVTTSD2SI gives i64::MIN for NaN and out-of-range values.
+            // Only that sentinel overflows when subtracting one.
+            a.mem(&[0xf2, 0x49, 0x0f, 0x2c], 0x85 | reg << 3, offset + 8);
+            a.bytes(&[0x48, 0x83, 0xf8 | reg, 1]);
+            a.jcc(0x80, miss);
+        }
+        a.bytes(&[0x0f, 0xaf, 0xc1]); // imul eax,ecx
+        a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0]); // cvtsi2sd xmm0,eax
+    } else {
+        debug_assert_eq!(argc, 1);
+        unary_math(a, ready, miss);
+    }
+    let callee = -(i32::from(argc) + 1) * 16;
+    let receiver = callee - 16;
+    a.bind(ready);
+    calls::poll(a, interp, 1, miss);
+    a.mem(&[0x49, 0x83], 0xbb, interp.pending_tail as i32);
+    a.bytes(&[0]);
+    a.jcc(0x85, miss);
+    a.mem(&[0x49, 0x8b], 0x95, callee + 8); // rdx=callee RcBox
+    a.bytes(&[0x48, 0x83, 0xba]);
+    a.bytes(&strong.to_le_bytes());
+    a.bytes(&[1]);
+    a.jcc(0x86, miss);
+    if method {
+        let trivial = a.label();
+        a.cmp_byte_r13(receiver, 0);
+        a.jcc(0x84, trivial);
+        a.cmp_byte_r13(receiver, 8);
+        a.jcc(0x85, miss);
+        a.mem(&[0x49, 0x8b], 0x8d, receiver + 8); // rcx=receiver RcBox
+        a.bytes(&[0x48, 0x39, 0xd1]);
+        a.jcc(0x84, miss); // receiver and callee alias
+        a.bytes(&[0x48, 0x83, 0xb9]);
+        a.bytes(&strong.to_le_bytes());
+        a.bytes(&[1]);
+        a.jcc(0x86, miss);
+        a.bytes(&[0x48, 0xff, 0x89]);
+        a.bytes(&strong.to_le_bytes());
+        a.bind(trivial);
+    }
+    calls::commit(a, interp, 1);
+    a.bytes(&[0x48, 0xff, 0x8a]);
+    a.bytes(&strong.to_le_bytes());
+    a.add_sp((if method { callee } else { callee + 16 }) as i8);
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
+    a.jmp(done);
+    a.bind(miss);
+}
+
+fn unary_math(a: &mut Asm, ready: usize, miss: usize) {
     {
         if std::is_x86_feature_detected!("sse4.1") {
             let next = a.label();
@@ -56,41 +118,6 @@ pub(super) fn unary_math(
     a.cmp_byte_r13(-16, 4);
     a.jcc(0x85, miss);
     a.bytes(&[0xf2, 0x41, 0x0f, 0x51, 0x45, 0xf8]); // sqrtsd
-    a.bind(ready);
-    calls::poll(a, interp, 1, miss);
-    a.mem(&[0x49, 0x83], 0xbb, interp.pending_tail as i32);
-    a.bytes(&[0]);
-    a.jcc(0x85, miss);
-    a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx=callee RcBox
-    a.bytes(&[0x48, 0x83, 0xba]);
-    a.bytes(&strong.to_le_bytes());
-    a.bytes(&[1]);
-    a.jcc(0x86, miss);
-    if method {
-        let trivial = a.label();
-        a.cmp_byte_r13(-48, 0);
-        a.jcc(0x84, trivial);
-        a.cmp_byte_r13(-48, 8);
-        a.jcc(0x85, miss);
-        a.bytes(&[0x49, 0x8b, 0x4d, 0xd8]); // rcx=receiver RcBox
-        a.bytes(&[0x48, 0x39, 0xd1]);
-        a.jcc(0x84, miss); // receiver and callee alias
-        a.bytes(&[0x48, 0x83, 0xb9]);
-        a.bytes(&strong.to_le_bytes());
-        a.bytes(&[1]);
-        a.jcc(0x86, miss);
-        a.bytes(&[0x48, 0xff, 0x89]);
-        a.bytes(&strong.to_le_bytes());
-        a.bind(trivial);
-    }
-    calls::commit(a, interp, 1);
-    a.bytes(&[0x48, 0xff, 0x8a]);
-    a.bytes(&strong.to_le_bytes());
-    a.add_sp(if method { -32 } else { -16 });
-    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 4, 0, 0, 0]); // Number
-    a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x45, 0xf8]);
-    a.jmp(done);
-    a.bind(miss);
 }
 
 pub(super) fn random(
@@ -277,7 +304,18 @@ pub(super) fn emit_store(a: &mut Asm, layout: &JitLayout, kind: usize) {
     a.bytes(&(std::mem::size_of::<bytecode::IcState>() as i32).to_le_bytes());
     a.bytes(&[0xff, 0xc9]);
     a.jcc(0x85, probe);
-    a.jmp(slow);
+    // A polymorphic site may still have a common own slot. On a full
+    // miss ecx is zero. Reuse the first slot only after checking its key.
+    let keyed = super::short_key_offsets(layout);
+    if keyed.is_some() {
+        a.bytes(&[0x49, 0x81, 0xe8]); // rewind r8 to way zero
+        a.bytes(&((std::mem::size_of::<bytecode::IcState>() * PROP_IC_WAYS) as i32).to_le_bytes());
+        a.mem(&[0x41, 0x80], 0xb8, IC_OFF_DEPTH as i32);
+        a.bytes(&[0]);
+        a.jcc(0x85, slow);
+    } else {
+        a.jmp(slow);
+    }
     a.bind(hit);
     a.bytes(&[0x45, 0x8b, 0x88]); // r9d=slot
     a.bytes(&IC_OFF_SLOT.to_le_bytes());
@@ -288,6 +326,15 @@ pub(super) fn emit_store(a: &mut Asm, layout: &JitLayout, kind: usize) {
     a.bytes(&[0x4d, 0x69, 0xc9]);
     a.bytes(&size.to_le_bytes());
     a.bytes(&[0x4c, 0x01, 0xc8]); // rax=entry
+    if let Some(offsets) = keyed {
+        let validated = a.label();
+        a.bytes(&[0x85, 0xc9]); // shape hits retain a nonzero way count
+        a.jcc(0x85, validated);
+        a.bytes(&[0x4c, 0x89, 0xd1]); // save receiver across key comparison
+        super::check_short_key(a, offsets, slow);
+        a.bytes(&[0x49, 0x89, 0xca]);
+        a.bind(validated);
+    }
     a.bytes(&[0x0f, 0xb6, 0x90]);
     a.bytes(&flags.to_le_bytes());
     a.bytes(&[
@@ -886,6 +933,18 @@ mod unary_tests {
     #[test]
     fn unary_math_cache_checks_callable_and_numeric_argument() {
         let source = r#"
+            var mul=Math.imul, obj={op:mul}, order="";
+            function product(x,y) {return mul(x,y);}
+            function via(x,y) {return obj.op(x,y);}
+            for(var j=0;j<2000;j++){
+                check(product(4294967295,j)===-j);
+                check(via(-3.99,j+0.25)===-3*j);
+            }
+            check(product(2**40+7,3)===21 && product(2**70,3)===0);
+            check(via(Infinity,2)===0 && via(NaN,2)===0 && Object.is(via(-0,1),0));
+            check(product({valueOf(){order+="a";return 7;}},{valueOf(){order+="b";return 6;}})===42 && order==="ab");
+            obj.op=function(x,y){return this===obj ? x+y : -1;};
+            check(via(3,4)===7);
             var f=Math.floor, a={op:Math.abs}, count=0;
             function call(x) {return f(x);}
             function method(x) {return a.op(x);}

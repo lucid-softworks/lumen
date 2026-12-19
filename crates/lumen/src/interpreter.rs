@@ -379,7 +379,7 @@ fn release_local_closures(env: &Env, retry: bool) -> bool {
         return false;
     };
     let mut private = 0;
-    for binding in scope.vars.values() {
+    for binding in scope.vars.resident_values() {
         let Value::Obj(object) = &binding.value else {
             continue;
         };
@@ -2488,37 +2488,16 @@ impl Interp {
         self.make_named_function(func, env, None)
     }
 
-    pub(crate) fn make_named_function(
-        &self,
-        func: Rc<Function>,
-        env: Env,
-        inferred_name: Option<&Value>,
-    ) -> Value {
-        let is_arrow = func.is_arrow;
-        let is_method = func.is_method;
-        let is_generator = func.is_generator;
-        let is_async = func.is_async;
-        // A generator / async / async-generator function object's [[Prototype]] is the matching
-        // intrinsic (%GeneratorFunction.prototype% etc.), not %Function.prototype%. Async arrows
-        // use %AsyncFunction.prototype% too.
-        let fn_proto = match (is_arrow, is_async, is_generator) {
-            (false, false, true) => self.extra_protos.get("%GeneratorFunction.prototype%"),
-            (_, true, false) => self.extra_protos.get("%AsyncFunction.prototype%"),
-            (false, true, true) => self.extra_protos.get("%AsyncGeneratorFunction.prototype%"),
-            _ => None,
-        }
-        .cloned()
-        .unwrap_or_else(|| self.function_proto.clone());
-        // A `prototype` is present on ordinary functions and on generators — sync OR async (even
-        // generator methods); arrows, plain async functions, and concise methods/getters/setters have
-        // none. A generator's `.prototype` chains to %GeneratorPrototype% / %AsyncGeneratorPrototype%
-        // (an ordinary function's is a plain object). Only ordinary functions are constructors.
-        let has_prototype = !is_arrow && (is_generator || (!is_async && !is_method));
+    fn function_maps(
+        func: &Function,
+        has_prototype: bool,
+        is_generator: bool,
+    ) -> &(Props, Option<Props>) {
         // Per-FUNCTION map templates (see `ast::Function::fn_maps`): the shape transitions, key
         // hashing, and the name string are paid once; every closure instance clones the finished
         // maps (entry-vector copy, refcount bumps) and patches the two identity-dependent values
         // in place — value writes never touch the shape.
-        let (fn_map, proto_map) = func.fn_maps.get_or_init(|| {
+        func.fn_maps.get_or_init(|| {
             let arity = func
                 .params
                 .iter()
@@ -2569,24 +2548,71 @@ impl Interp {
                 }
             });
             (p, pp)
-        });
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn local_function(
+        func: Rc<Function>,
+        env: Env,
+        fn_proto: Gc,
+        object_proto: Gc,
+        inferred_name: Option<&Value>,
+    ) -> Value {
+        Self::function_maps(&func, true, false);
+        let obj = Object::new(Some(fn_proto));
+        crate::value::Props::defer_function_properties(
+            &obj,
+            func.clone(),
+            object_proto,
+            inferred_name.cloned(),
+        );
+        let mut object = obj.borrow_mut();
+        object.call = Callable::user(func, env);
+        object.is_constructor = true;
+        drop(object);
+        Value::Obj(obj)
+    }
+
+    pub(crate) fn make_named_function(
+        &self,
+        func: Rc<Function>,
+        env: Env,
+        inferred_name: Option<&Value>,
+    ) -> Value {
+        let is_arrow = func.is_arrow;
+        let is_method = func.is_method;
+        let is_generator = func.is_generator;
+        let is_async = func.is_async;
+        // A generator / async / async-generator function object's [[Prototype]] is the matching
+        // intrinsic (%GeneratorFunction.prototype% etc.), not %Function.prototype%. Async arrows
+        // use %AsyncFunction.prototype% too.
+        let fn_proto = match (is_arrow, is_async, is_generator) {
+            (false, false, true) => self.extra_protos.get("%GeneratorFunction.prototype%"),
+            (_, true, false) => self.extra_protos.get("%AsyncFunction.prototype%"),
+            (false, true, true) => self.extra_protos.get("%AsyncGeneratorFunction.prototype%"),
+            _ => None,
+        }
+        .cloned()
+        .unwrap_or_else(|| self.function_proto.clone());
+        // A `prototype` is present on ordinary functions and on generators — sync OR async (even
+        // generator methods); arrows, plain async functions, and concise methods/getters/setters have
+        // none. A generator's `.prototype` chains to %GeneratorPrototype% / %AsyncGeneratorPrototype%
+        // (an ordinary function's is a plain object). Only ordinary functions are constructors.
+        let has_prototype = !is_arrow && (is_generator || (!is_async && !is_method));
         #[cfg(target_arch = "x86_64")]
         // Global functions are long lived and often used as constructors.
         // Keep their maps directly readable by native property probes.
         if has_prototype && !is_generator && !Rc::ptr_eq(&env, &self.global_env) {
-            let obj = Object::new(Some(fn_proto));
-            crate::value::Props::defer_function_properties(
-                &obj,
-                func.clone(),
+            return Self::local_function(
+                func,
+                env,
+                fn_proto,
                 self.object_proto.clone(),
-                inferred_name.cloned(),
+                inferred_name,
             );
-            let mut object = obj.borrow_mut();
-            object.call = Callable::user(func, env);
-            object.is_constructor = true;
-            drop(object);
-            return Value::Obj(obj);
         }
+        let (fn_map, proto_map) = Self::function_maps(&func, has_prototype, is_generator);
         let mut props = fn_map.clone();
         // NamedEvaluation applies only to anonymous expressions. Patch the
         // fresh map, leaving the shared template and descriptor flags intact.
@@ -3168,7 +3194,7 @@ impl Interp {
                         mid2_shape: mid2_shape.unwrap_or(0),
                     };
                     #[cfg(target_arch = "x86_64")]
-                    let st = st.with_array_key(name);
+                    let st = st.with_short_key(name);
                     publish(st);
                     return Some(v);
                 }
@@ -3388,6 +3414,8 @@ impl Interp {
                     mid_shape: 0,
                     mid2_shape: 0,
                 };
+                #[cfg(target_arch = "x86_64")]
+                let st = st.with_short_key(name);
                 self.ic_insert(cache, st);
                 // Mirror into the stub cache (see the probe above).
                 self.stub_cache[stub_slot(shape, name)].set(StubEntry {
@@ -4794,7 +4822,11 @@ impl Interp {
                 let ob = o.borrow();
                 ob.gc_internal.set(ob.gc_internal.get() + 1);
             }
-            for bind in b.vars.values() {
+            for o in b.vars.deferred_prototypes() {
+                let ob = o.borrow();
+                ob.gc_internal.set(ob.gc_internal.get() + 1);
+            }
+            for bind in b.vars.resident_values() {
                 if let Value::Obj(o) = &bind.value {
                     let ob = o.borrow();
                     ob.gc_internal.set(ob.gc_internal.get() + 1);
@@ -4941,7 +4973,12 @@ impl Interp {
                     stack.push(o.clone());
                 }
             }
-            for bind in b.vars.values() {
+            for o in b.vars.deferred_prototypes() {
+                if !o.borrow().gc_mark.replace(true) {
+                    stack.push(o.clone());
+                }
+            }
+            for bind in b.vars.resident_values() {
                 if let Value::Obj(o) = &bind.value {
                     if !o.borrow().gc_mark.get() {
                         o.borrow().gc_mark.set(true);
@@ -5977,7 +6014,7 @@ impl Interp {
     /// plain-native fast call (depth guard, amortized gc tick, constructing/new.target
     /// save-clear-restore, defensive tail drain). Ownership matches
     /// [`Interp::call_jit_committed`]: the arguments and `*this_slot` are consumed
-    /// unconditionally (the native borrows them during the call; they drop after it).
+    /// unconditionally. The native owns the receiver and borrows the arguments.
     ///
     /// # Safety
     /// Same contract as `call_jit_committed`.
@@ -5988,21 +6025,23 @@ impl Interp {
         args: *mut Value,
         argc: usize,
     ) -> Result<Value, Abrupt> {
-        let drop_operands = || unsafe {
+        // The caller forgets this slot on every exit, including a failed poll.
+        // Keep the receiver rooted until the builtin takes ownership.
+        let receiver = unsafe { this_slot.read() };
+        let drop_args = || unsafe {
             for k in 0..argc {
                 std::ptr::drop_in_place(args.add(k));
             }
-            std::ptr::drop_in_place(this_slot as *mut Value);
         };
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
             self.depth -= 1;
-            drop_operands();
+            drop_args();
             return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
         }
         if let Err(e) = self.gc_check_amortized() {
             self.depth -= 1;
-            drop_operands();
+            drop_args();
             return Err(e);
         }
         // Conversions of primitives by the original constructors cannot reenter
@@ -6024,7 +6063,7 @@ impl Interp {
             };
             if let Some(value) = converted {
                 self.depth -= 1;
-                drop_operands();
+                drop_args();
                 return Ok(value);
             }
         }
@@ -6038,17 +6077,17 @@ impl Interp {
             )
             && self.pending_tail.is_none()
         {
-            if let (Value::Str(s), Value::Num(index)) = unsafe { (&*this_slot, &*args) } {
+            if let (Value::Str(s), Value::Num(index)) = (&receiver, unsafe { &*args }) {
                 let value = self.char_code_at_number(s, *index);
                 self.depth -= 1;
-                drop_operands();
+                drop_args();
                 return Ok(value);
             }
         }
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
         let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-        let mut r = nf(self, unsafe { &*this_slot }.clone(), args_ref).map_err(Abrupt::Throw);
+        let mut r = nf(self, receiver, args_ref).map_err(Abrupt::Throw);
         self.constructing = saved_ctor;
         self.new_target = saved_nt;
         while r.is_ok() {
@@ -6065,7 +6104,7 @@ impl Interp {
             }
         }
         self.depth -= 1;
-        drop_operands();
+        drop_args();
         r
     }
 
@@ -7039,8 +7078,17 @@ impl Interp {
             Callable::User(user) => (user.func.clone(), user.env.clone()),
             _ => return None,
         };
-        // Arrows inherit new.target lexically (the generic path skips the clear for them).
-        if func.is_arrow {
+        // Compiled synchronous arrows with no lexical call state can
+        // share the ordinary identity cache. The callee still owns its
+        // captured environment, including mutable free-name bindings.
+        // Keep lexical new.target, this, super and arguments on the full
+        // path, including uses through nested arrows or direct eval.
+        if func.is_arrow
+            && (!cfg!(target_arch = "x86_64")
+                || func.is_async
+                || func.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME)
+                    != 0)
+        {
             return None;
         }
         // A closure under a `with` scope stays on the tree-walker (see `Scope::under_with`):
@@ -7351,6 +7399,26 @@ impl Interp {
                         false,
                     );
                 }
+            }
+        }
+        if is_construct && !matches!(self.tier, crate::bytecode::Tier::Interp) {
+            if let Some(parent) = self.forwarding_base(fn_obj, func, args.len()) {
+                let strict = std::mem::replace(&mut self.strict, true);
+                let field = std::mem::replace(&mut self.in_field_init_code, false);
+                let generator = std::mem::replace(&mut self.in_async_gen_body, false);
+                let tail = std::mem::replace(&mut self.tco_ok, false);
+                let target =
+                    std::mem::replace(&mut self.new_target, self.pending_new_target.clone());
+                let result = self.run_constructor_on(&parent, &this, args);
+                self.new_target = target;
+                self.tco_ok = tail;
+                self.in_async_gen_body = generator;
+                self.in_field_init_code = field;
+                self.strict = strict;
+                return result.map(|value| match value {
+                    Value::Obj(_) => value,
+                    _ => this,
+                });
             }
         }
         // Debug: `LUMEN_AST_HOT=1` reports functions whose bodies keep executing on the

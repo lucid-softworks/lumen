@@ -24,9 +24,7 @@ impl Compiler {
             }
             Pattern::Object(object) => {
                 for prop in &object.props {
-                    if prop.default.is_some()
-                        || !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_))
-                    {
+                    if !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_)) {
                         return Err(Bail);
                     }
                     self.declare_body_pattern(&prop.value, is_const, captured)?;
@@ -75,7 +73,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((accepted, refused), (6, 3));
+        assert_eq!((accepted, refused), (9, 2));
         let snapshot = crate::compile_snapshot(source).unwrap();
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             for threshold in [0, 8] {

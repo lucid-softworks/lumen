@@ -139,9 +139,9 @@ fn effect(op: &Op) -> (u128, u128) {
         | GetElemLocal(s)
         | SetElemLocal(s)
         | SetElemLocalDrop(s)
-        | ToPropKeyLocal(s)
-        | IterCloseL(s)
-        | IterAbortL(s) => (bit(s), 0),
+        | ToPropKeyLocal(s) => (bit(s), 0),
+        // Closing a deferred array iterator needs the adjacent array slot.
+        IterCloseL(s) | IterAbortL(s) => (bit(s) | bit(s.saturating_add(1)), 0),
         AssignPair(a, b) => (bit(a) | bit(b), bit(a) | bit(b)),
         IterStepL(a, b) => (bit(a) | bit(b), 0),
         UpdateLocal(s, _) => (bit(s), bit(s)),
