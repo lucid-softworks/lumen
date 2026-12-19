@@ -150,6 +150,10 @@ pub(super) fn emit(
             }
         }
     }
+    // A terminal numeric comparison returns a boolean, unlike a branch
+    // inside an arithmetic expression. Keep both operands live through
+    // the ownership checks and materialize the boolean only at commit.
+    let mut comparison = None;
     let mut indexed = false;
     let tail = &ops[first..];
     let body = match tail {
@@ -173,6 +177,12 @@ pub(super) fn emit(
             if ops.len() <= 26 && source.site(body.len()).cache != 0 =>
         {
             setter = Some(*store);
+            body
+        }
+        [body @ .., test, Op::Return, Op::ReturnUndef]
+            if ops.len() <= 20 && condition(test).is_some() =>
+        {
+            comparison = condition(test);
             body
         }
         [body @ .., Op::Return, Op::ReturnUndef] if ops.len() <= 20 => body,
@@ -259,7 +269,7 @@ pub(super) fn emit(
         3
     } else if empty || nested || effects.is_some() {
         0
-    } else if early.is_some() {
+    } else if early.is_some() || comparison.is_some() {
         2
     } else {
         1
@@ -276,6 +286,7 @@ pub(super) fn emit(
     // temporary. The checked body uses xmm0..5 only. Both conventions share
     // the same comparisons, coercion exits and arithmetic.
     let registers = (argc == 1
+        && comparison.is_none()
         && !reads_this
         && objects == 0
         && table.is_none()
@@ -353,6 +364,8 @@ pub(super) fn emit(
             depth = d;
         }
         match op {
+            Op::Neg => branches::negate(a, depth - 1),
+            Op::Undef => a.jmp(labels[branches::undefined_successor(body, pc).unwrap()]),
             Op::Jump(target) => a.jmp(labels[target as usize]),
             Op::Return => a.jmp(finish),
             Op::Lt
@@ -408,6 +421,8 @@ pub(super) fn emit(
                 let cache = source.site(first + pc).cache;
                 if view_fields & (1 << pc) != 0 {
                     object_field(a, layout, offsets, cache, recv, depth, miss);
+                } else if comparison.is_some() {
+                    predicate_field(a, layout, offsets, cache, recv.unwrap(), depth, miss);
                 } else {
                     field(a, layout, offsets, cache, recv, depth, miss);
                 }
@@ -437,6 +452,10 @@ pub(super) fn emit(
     }
     if let Some(plan) = &extended {
         plan.emit(a, argc, layout, offsets, miss);
+    }
+    if comparison.is_some() {
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
+        a.jcc(0x8a, miss); // unordered inputs use JS comparison semantics
     }
     if let Some((_, cc)) = early {
         a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
@@ -584,6 +603,10 @@ pub(super) fn emit(
         || setter.is_some()
     {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
+    } else if let Some(cc) = comparison {
+        // No call or floating-point operation since the ordered check.
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc1, 0x0f, cc + 0x10, 0xc0]); // setcc al
+        a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 3, 0x41, 0x88, 0x45, 0xf1]);
     } else if table.is_some() {
         // Value::Bool has its payload at byte one of the first word.
         a.bytes(&[0x41, 0xc1, 0xe1, 8, 0x41, 0x83, 0xc9, 3]);
@@ -637,6 +660,42 @@ pub(super) fn object_field(
     a.bytes(&[0x48, 0xc1, 0xea, 48, 0x81, 0xfa]);
     a.bytes(&((crate::value::PACK_OBJ >> 48) as u32).to_le_bytes());
     a.jcc(0x85, miss);
+}
+
+// Many predicates inspect a common slot of otherwise unrelated records.
+// Check the complete live key when the leading shape differs. No stack
+// owner changes until the caller commits the result.
+fn predicate_field(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    receiver: i32,
+    dst: u8,
+    miss: usize,
+) {
+    let [.., flags, value, _] = offsets;
+    let restore = a.label();
+    let decode = a.label();
+    // first_entry takes r8=cache, r10=receiver. Preserve the call cache,
+    // slow-path argument and calling convention across either outcome.
+    a.bytes(&[0x41, 0x50, 0x41, 0x52, 0x51]);
+    a.mem(&[0x4d, 0x8b], 0x95, receiver + 8);
+    a.bytes(&[0x49, 0xb8]);
+    a.bytes(&(cache as u64).to_le_bytes());
+    super::first_entry(a, layout, false, restore);
+    a.bytes(&[0x59, 0x41, 0x5a, 0x41, 0x58]);
+    a.jmp(decode);
+    a.bind(restore);
+    a.bytes(&[0x59, 0x41, 0x5a, 0x41, 0x58]);
+    a.jmp(miss);
+    a.bind(decode);
+    a.mem(&[0xf6], 0x80, flags);
+    a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+    a.jcc(0x85, miss);
+    a.mem(&[0xf2, 0x0f, 0x10], 0x80 | dst << 3, value);
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | dst << 3 | dst]);
+    a.jcc(0x8a, miss);
 }
 
 // Own numeric field only. A cold or polymorphic miss lets the

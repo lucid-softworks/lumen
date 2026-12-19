@@ -33,7 +33,15 @@ function fallback_array(source) {
   let [a, b] = source;
   return function () { return a + b; };
 }
-function fallback_default(source) {
+function compiled_var_defaults(source, fallback) {
+  var { a = fallback(), b: alias = () => a, child: { c = a } = {}, ...rest } = source;
+  return [alias, () => c, rest];
+}
+function compiled_tdz_default(source) {
+  const { a = b, b = 42 } = source;
+  return () => a + b;
+}
+function compiled_default(source) {
   let { a = 17 } = source;
   return function () { return a; };
 }
@@ -83,7 +91,19 @@ for (let round = 0; round < 40; round++) {
   throwsName(function () { compiled_simple(null); }, 'TypeError');
   throwsName(function () { compiled_nested({ left: undefined, right: 3 }); }, 'TypeError');
   assert(fallback_array([2, 3])() === 5);
-  assert(fallback_default({})() === 17);
+  assert(compiled_default({})() === 17);
+  assert(compiled_default({a:null})() === null);
+  const effects = [];
+  const result = compiled_var_defaults({
+    get a() { effects.push('a'); },
+    get b() { effects.push('b'); },
+    value: round
+  }, () => { effects.push('default'); return round; });
+  assert(effects.join() === 'a,default,b');
+  assert(result[0].name === 'alias' && result[0]() === round && result[1]() === round);
+  assert(result[2].value === round);
+  throwsName(() => compiled_tdz_default({}), 'ReferenceError');
+  assert(compiled_tdz_default({ a: 0 })() === 42);
   const symbol = Symbol('extra');
   const calls = [];
   const source = {

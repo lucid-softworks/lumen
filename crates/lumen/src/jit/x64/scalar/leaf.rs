@@ -132,6 +132,8 @@ impl Leaf {
             match op {
                 Op::LoadLocal(_) => a.bytes(&[0x0f, 0x28, 0xc6 | top << 3]),
                 Op::Const(_) => numeric_loop::constant(a, top, self.constants[pc].unwrap()),
+                Op::Neg => branches::negate(a, top - 1),
+                Op::Undef => a.jmp(labels[branches::undefined_successor(&self.ops, pc).unwrap()]),
                 Op::Jump(target) => a.jmp(labels[target as usize]),
                 Op::Return => a.jmp(done),
                 Op::Add | Op::Sub | Op::Mul | Op::Div => {

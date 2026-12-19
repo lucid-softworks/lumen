@@ -1,6 +1,8 @@
 //! Binding maps with generation-checked entry addresses.
-use super::Binding;
+use super::{Binding, Env, Interp, Scope};
 use crate::value::Value;
+use crate::{ast::Function, value::Gc};
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 mod layout;
@@ -22,7 +24,41 @@ pub struct VarMap {
 
 const SMALL_VAR_MAP_CAPACITY: usize = 8;
 
+// An empty cell is a hoisted declaration. Its lexical owner is weak until
+// observation, so an unused declaration doesn't create a scope cycle.
+struct DeferredBindings {
+    layout: Rc<BindingLayout>,
+    slots: Vec<OnceCell<Binding>>,
+    functions: Rc<[Option<Rc<Function>>]>,
+    owner: std::rc::Weak<RefCell<Scope>>,
+    prototypes: [Gc; 2],
+}
+
+impl DeferredBindings {
+    fn at(&self, slot: usize) -> &Binding {
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("deferred layouts are only selected on x86-64");
+        #[cfg(target_arch = "x86_64")]
+        self.slots[slot].get_or_init(|| {
+            let value = Interp::local_function(
+                self.functions[slot].as_ref().unwrap().clone(),
+                self.owner.upgrade().expect("live activation"),
+                self.prototypes[0].clone(),
+                self.prototypes[1].clone(),
+                None,
+            );
+            Binding::data(value, true, true)
+        })
+    }
+
+    fn at_mut(&mut self, slot: usize) -> &mut Binding {
+        self.at(slot);
+        self.slots[slot].get_mut().unwrap()
+    }
+}
+
 enum VarStorage {
+    Deferred(Box<DeferredBindings>),
     Template(Rc<BindingLayout>, Vec<Binding>),
     Small(Vec<(std::rc::Rc<str>, Binding)>),
     Large(crate::fasthash::FastMap<std::rc::Rc<str>, Binding>),
@@ -38,6 +74,7 @@ impl Default for VarMap {
 }
 
 pub enum VarIter<'a> {
+    Deferred(Box<dyn Iterator<Item = (&'a Rc<str>, &'a Binding)> + 'a>),
     Template(std::iter::Zip<std::slice::Iter<'a, Rc<str>>, std::slice::Iter<'a, Binding>>),
     Small(std::slice::Iter<'a, (std::rc::Rc<str>, Binding)>),
     Large(std::collections::hash_map::Iter<'a, std::rc::Rc<str>, Binding>),
@@ -48,6 +85,7 @@ impl<'a> Iterator for VarIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             VarIter::Small(iter) => iter.next().map(|(name, binding)| (name, binding)),
+            VarIter::Deferred(iter) => iter.next(),
             VarIter::Large(iter) => iter.next(),
             VarIter::Template(iter) => iter.next(),
         }
@@ -72,6 +110,7 @@ impl<'a> Iterator for VarKeys<'a> {
 }
 
 pub enum VarValues<'a> {
+    Deferred(std::slice::Iter<'a, OnceCell<Binding>>),
     Template(std::slice::Iter<'a, Binding>),
     Small(std::slice::Iter<'a, (std::rc::Rc<str>, Binding)>),
     Large(std::collections::hash_map::Values<'a, std::rc::Rc<str>, Binding>),
@@ -82,6 +121,7 @@ impl<'a> Iterator for VarValues<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             VarValues::Small(iter) => iter.next().map(|(_, binding)| binding),
+            VarValues::Deferred(iter) => iter.find_map(OnceCell::get),
             VarValues::Large(iter) => iter.next(),
             VarValues::Template(iter) => iter.next(),
         }
@@ -89,8 +129,43 @@ impl<'a> Iterator for VarValues<'a> {
 }
 
 impl VarMap {
+    pub(crate) fn deferred(
+        layout: Rc<BindingLayout>,
+        functions: Rc<[Option<Rc<Function>>]>,
+        owner: &Env,
+        interp: &Interp,
+    ) -> Self {
+        let slots = functions
+            .iter()
+            .map(|f| {
+                if f.is_some() {
+                    OnceCell::new()
+                } else {
+                    OnceCell::from(Binding::data(Value::Undefined, true, true))
+                }
+            })
+            .collect();
+        Self {
+            map: VarStorage::Deferred(Box::new(DeferredBindings {
+                layout,
+                slots,
+                functions,
+                owner: Rc::downgrade(owner),
+                prototypes: [interp.function_proto.clone(), interp.object_proto.clone()],
+            })),
+            generation: std::cell::Cell::new(0),
+        }
+    }
+    pub(super) fn deferred_prototypes(&self) -> &[Gc] {
+        match &self.map {
+            VarStorage::Deferred(d) => &d.prototypes,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn template_layout(&self) -> Option<&Rc<BindingLayout>> {
         match &self.map {
+            VarStorage::Deferred(d) if self.generation() == 0 => Some(&d.layout),
             VarStorage::Template(layout, _) if self.generation() == 0 => Some(layout),
             _ => None,
         }
@@ -98,6 +173,9 @@ impl VarMap {
 
     pub(crate) fn template_binding(&self, slot: usize) -> Option<&Binding> {
         match &self.map {
+            VarStorage::Deferred(d) if self.generation() == 0 && slot < d.slots.len() => {
+                Some(d.at(slot))
+            }
             VarStorage::Template(_, values) if self.generation() == 0 => values.get(slot),
             _ => None,
         }
@@ -132,6 +210,9 @@ impl VarMap {
         slot: usize,
     ) -> Option<&mut Binding> {
         match &mut self.map {
+            VarStorage::Deferred(d) if Rc::ptr_eq(&d.layout, expected) && slot < d.slots.len() => {
+                Some(d.at_mut(slot))
+            }
             VarStorage::Template(layout, values) if Rc::ptr_eq(layout, expected) => {
                 values.get_mut(slot)
             }
@@ -140,6 +221,18 @@ impl VarMap {
     }
 
     fn make_dynamic(&mut self) {
+        if let VarStorage::Deferred(d) = &mut self.map {
+            for i in 0..d.slots.len() {
+                d.at(i);
+            }
+            self.map = VarStorage::Template(
+                d.layout.clone(),
+                std::mem::take(&mut d.slots)
+                    .into_iter()
+                    .map(|cell| cell.into_inner().unwrap())
+                    .collect(),
+            );
+        }
         if !matches!(self.map, VarStorage::Template(..)) {
             return;
         }
@@ -180,10 +273,13 @@ impl VarMap {
     pub fn insert(&mut self, k: impl Into<std::rc::Rc<str>>, v: Binding) -> Option<Binding> {
         self.bump();
         let k = k.into();
-        if matches!(&self.map, VarStorage::Template(layout, _) if layout.slot(&k).is_none()) {
+        if matches!(&self.map, VarStorage::Deferred(_))
+            || matches!(&self.map, VarStorage::Template(layout, _) if layout.slot(&k).is_none())
+        {
             self.make_dynamic();
         }
         match &mut self.map {
+            VarStorage::Deferred(_) => unreachable!("promoted above"),
             VarStorage::Template(layout, values) => {
                 let slot = layout.slot(&k).expect("existing layout binding");
                 Some(std::mem::replace(&mut values[slot], v))
@@ -219,7 +315,7 @@ impl VarMap {
                 .position(|(name, _)| &**name == k)
                 .map(|index| entries.swap_remove(index).1),
             VarStorage::Large(entries) => entries.remove(k),
-            VarStorage::Template(..) => unreachable!("promoted above"),
+            VarStorage::Deferred(_) | VarStorage::Template(..) => unreachable!("promoted above"),
         }
     }
     pub fn clear(&mut self) {
@@ -227,7 +323,9 @@ impl VarMap {
         match &mut self.map {
             VarStorage::Small(entries) => entries.clear(),
             VarStorage::Large(entries) => entries.clear(),
-            VarStorage::Template(..) => self.map = VarStorage::Small(Vec::new()),
+            VarStorage::Deferred(_) | VarStorage::Template(..) => {
+                self.map = VarStorage::Small(Vec::new())
+            }
         }
     }
     /// In-place binding write: entries don't move, so the generation stays (see the type docs).
@@ -238,6 +336,7 @@ impl VarMap {
                 .find(|(name, _)| &**name == k)
                 .map(|(_, binding)| binding),
             VarStorage::Large(entries) => entries.get_mut(k),
+            VarStorage::Deferred(d) => d.layout.slot(k).map(|slot| d.at_mut(slot)),
             VarStorage::Template(layout, values) => layout.slot(k).map(|slot| &mut values[slot]),
         }
     }
@@ -248,6 +347,7 @@ impl VarMap {
                 .find(|(name, _)| &**name == k)
                 .map(|(_, binding)| binding),
             VarStorage::Large(entries) => entries.get(k),
+            VarStorage::Deferred(d) => d.layout.slot(k).map(|slot| d.at(slot)),
             VarStorage::Template(layout, values) => layout.slot(k).map(|slot| &values[slot]),
         }
     }
@@ -256,6 +356,13 @@ impl VarMap {
     }
     pub fn iter(&self) -> VarIter<'_> {
         match &self.map {
+            VarStorage::Deferred(d) => VarIter::Deferred(Box::new(
+                d.layout
+                    .names
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, k)| (k, d.at(i))),
+            )),
             VarStorage::Small(entries) => VarIter::Small(entries.iter()),
             VarStorage::Large(entries) => VarIter::Large(entries.iter()),
             VarStorage::Template(layout, values) => {
@@ -265,13 +372,16 @@ impl VarMap {
     }
     pub fn keys(&self) -> VarKeys<'_> {
         match &self.map {
+            VarStorage::Deferred(d) => VarKeys::Template(d.layout.names.iter()),
             VarStorage::Small(entries) => VarKeys::Small(entries.iter()),
             VarStorage::Large(entries) => VarKeys::Large(entries.keys()),
             VarStorage::Template(layout, _) => VarKeys::Template(layout.names.iter()),
         }
     }
-    pub fn values(&self) -> VarValues<'_> {
+    /// GC and cycle detection must leave unobserved declarations untouched.
+    pub(crate) fn resident_values(&self) -> VarValues<'_> {
         match &self.map {
+            VarStorage::Deferred(d) => VarValues::Deferred(d.slots.iter()),
             VarStorage::Small(entries) => VarValues::Small(entries.iter()),
             VarStorage::Large(entries) => VarValues::Large(entries.values()),
             VarStorage::Template(_, values) => VarValues::Template(values.iter()),

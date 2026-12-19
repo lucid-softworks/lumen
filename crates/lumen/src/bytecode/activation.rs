@@ -1,5 +1,6 @@
 //! Shared lexical layouts and per-call binding values for compiled closures.
 use super::{CapInit, Chunk};
+use crate::ast::Function;
 use crate::interpreter::{Binding, BindingLayout, Env, Interp, VarMap};
 use crate::value::Value;
 use std::rc::Rc;
@@ -7,6 +8,7 @@ use std::rc::Rc;
 pub(super) struct ActivationLayout {
     pub(super) bindings: Rc<BindingLayout>,
     init_slots: Vec<usize>,
+    deferred: Option<Rc<[Option<Rc<Function>>]>>,
     name_slots: Vec<Option<usize>>,
     this_slot: Option<usize>,
 }
@@ -31,7 +33,12 @@ impl ActivationLayout {
             .layout_base(&self.bindings)
             .unwrap_or(std::ptr::null_mut())
     }
-    pub(super) fn new(inits: &[CapInit], env_this: bool, names: &[Rc<str>]) -> Option<Self> {
+    pub(super) fn new(
+        inits: &[CapInit],
+        env_this: bool,
+        names: &[Rc<str>],
+        funcs: &[Rc<Function>],
+    ) -> Option<Self> {
         if inits.is_empty() && !env_this {
             return None;
         }
@@ -41,7 +48,28 @@ impl ActivationLayout {
                 .map(|init| init_name(init).clone())
                 .chain(env_this.then(|| Rc::from("this"))),
         );
+        // Keep small scopes on the contiguous native layout. A collision
+        // requires ordered hoisting only for the affected binding.
+        let deferred = if cfg!(target_arch = "x86_64") && inits.len() >= 8 {
+            let mut entries = vec![None; bindings.len()];
+            let mut seen = vec![false; bindings.len()];
+            for init in inits {
+                let slot = bindings.slot(init_name(init)).unwrap();
+                if std::mem::replace(&mut seen[slot], true) {
+                    entries[slot] = None;
+                } else if let CapInit::Fn(index, _) = init {
+                    let f = &funcs[*index as usize];
+                    if !(f.is_async || f.is_generator || f.is_arrow || f.is_method) {
+                        entries[slot] = Some(f.clone());
+                    }
+                }
+            }
+            (entries.iter().flatten().count() >= 8).then(|| Rc::from(entries))
+        } else {
+            None
+        };
         Some(Self {
+            deferred,
             init_slots: inits
                 .iter()
                 .map(|init| bindings.slot(init_name(init)).unwrap())
@@ -70,10 +98,18 @@ impl ActivationLayout {
     ) -> Env {
         let act = crate::interpreter::new_var_scope_with_bindings(
             Some(parent.clone()),
-            VarMap::from_layout(self.bindings.clone()),
+            if self.deferred.is_some() {
+                VarMap::default()
+            } else {
+                VarMap::from_layout(self.bindings.clone())
+            },
         );
         {
             let mut scope = act.borrow_mut();
+            if let Some(functions) = &self.deferred {
+                scope.vars =
+                    VarMap::deferred(self.bindings.clone(), functions.clone(), &act, interp);
+            }
             for (init, &slot) in chunk.cap_inits.iter().zip(&self.init_slots) {
                 let binding = match init {
                     CapInit::Param(k, _) => Binding::data(
@@ -99,6 +135,13 @@ impl ActivationLayout {
         // collisions in declaration order, without retaining a per-call list of names.
         for (init, &slot) in chunk.cap_inits.iter().zip(&self.init_slots) {
             if let CapInit::Fn(index, _) = init {
+                if self
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|functions| functions[slot].is_some())
+                {
+                    continue;
+                }
                 let value = interp.make_function(chunk.funcs[*index as usize].clone(), act.clone());
                 *act.borrow_mut()
                     .vars
@@ -152,6 +195,146 @@ mod tests {
     use crate::interpreter::Binding;
     use crate::value::{set_builtin, Callable, Value};
     use crate::{Completion, Engine};
+    #[test]
+    fn object_parameters_keep_positional_arguments_and_outer_defaults() {
+        let source = r#"
+            function mixed(first, {x, y: alias = fallback}, last, { z = 5 }) {
+                return () => [first, x, alias, last, z].join();
+            }
+            function maker(value) {
+                return function read({field = value}) { return field; };
+            }
+            function shadowed({x = fallback}) { var fallback = 1; return x; }
+            function later({x = next}, next) { return x; }
+            function shadowMaker(outer) {
+                return function inner({a = outer}) { var outer = 55; return a; };
+            }
+            let fallback = 10, events = "";
+            const a = {get x(){ events += "x"; return 2; },
+                       get y(){ events += "y"; return undefined; }};
+            const b = {get z(){ events += "z"; return 0; }};
+            for (let i=0; i<50; i++) {
+                events = "";
+                fallback = i;
+                const result = mixed(1, a, 4, b);
+                if (events !== "xyz" || result() !== "1,2," + i + ",4,0") throw "order";
+                if (mixed(1,{x:2,y:null},4,{})() !== "1,2,,4,5") throw "default";
+                if (maker(i)({}) !== i || shadowMaker(i)({}) !== i || shadowed({}) !== i) throw "scope";
+                let tdz = false;
+                try { later({}, 7); } catch(e) { tdz = e instanceof ReferenceError; }
+                if (!tdz) throw "tdz";
+            }
+            events = "";
+            try { mixed(1, null, 4, b); throw "null"; }
+            catch(e) { if (!(e instanceof TypeError) || events !== "") throw e; }
+            "passed"
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        for (stmt, accepted) in stmts.iter().zip([true, true, false, false, true]) {
+            let crate::ast::Stmt::FuncDecl(f) = stmt else {
+                panic!()
+            };
+            assert_eq!(
+                crate::bytecode::compile(f).is_some(),
+                accepted,
+                "{:?}",
+                f.name
+            );
+        }
+        let snapshot = crate::compile_snapshot(source).unwrap();
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            for cached in [false, true] {
+                let mut engine = Engine::new();
+                engine.set_tier(tier);
+                engine.set_tier_threshold(0);
+                let result = if cached {
+                    engine.eval_snapshot(&snapshot, false)
+                } else {
+                    engine.eval(source, false)
+                }
+                .unwrap_or_else(|e| panic!("{}", e.message));
+                match result {
+                    Completion::Value(v) => assert_eq!(v, "passed"),
+                    Completion::Throw { name, message } => panic!("{tier:?} {name} {message}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hoisted_siblings_keep_identity_across_collection_and_reassignment() {
+        let source = r#"
+            function make(seed,overridden) {
+                return [() => [A,b,c,d,e,f,g,h], () => b = () => 99, () => overridden(), () => gen];
+                function overridden() { return seed + 2; }
+                function* gen() { yield seed; }
+                function A(x) { this.value = x + seed; }
+                function b(n) { return n ? c(n-1) : seed; }
+                function c(n) { return n ? b(n-1) : seed+1; }
+                function d() {} function e() {} function f() {}
+                function g() {} function h() {}
+            }
+            var left = make(4,0), right = make(7,0);
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        let crate::ast::Stmt::FuncDecl(func) = &stmts[0] else {
+            panic!()
+        };
+        let chunk = crate::bytecode::compile(func).expect("factory should compile");
+        if cfg!(target_arch = "x86_64") {
+            let mut engine = Engine::new();
+            let layout = chunk.activation_layout.as_ref().unwrap();
+            let env = layout.make_env(
+                &chunk,
+                &engine.interp,
+                &engine.interp.global_env,
+                &Value::Undefined,
+                &[],
+            );
+            let count = || env.borrow().vars.resident_values().count();
+            let initial = count();
+            assert_eq!(initial + 8, env.borrow().vars.keys().count());
+            engine.interp.gc_collect();
+            assert_eq!(initial, count());
+            env.borrow().vars.get("b").unwrap();
+            env.borrow().vars.get("b").unwrap();
+            assert_eq!(initial + 1, count());
+            env.borrow_mut()
+                .vars
+                .insert("extra", Binding::data(Value::Undefined, true, true));
+            assert_eq!(initial + 9, count());
+        }
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine
+                .eval(source, false)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            engine.interp.gc_collect();
+            let result = engine
+                .eval(
+                    r#"
+                if(left[2]()!==6 || right[3]()().next().value!==7) throw "hoist";
+                right[1]();
+                const a=left[0](), r=right[0](), A=a[0];
+                if (A.name !== "A" || A.length !== 1 || A.prototype.constructor !== A ||
+                    (new A(2)).value !== 6 || a[1](3)!==5 || r[1]()!==99) throw "function";
+                for(let i=0;i<8;i++) {
+                    if(a[i]!==left[0]()[i] || a[i]===r[i]) throw "identity";
+                }
+                left[1]();
+                if(a[2](1)!==99 || a[1]===left[0]()[1]) throw "assignment";
+                'passed'
+            "#,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(matches!(result,Completion::Value(v) if v=="passed"));
+        }
+    }
 
     #[test]
     fn object_parameter_reads_in_order_and_captures_each_call() {
@@ -184,6 +367,93 @@ mod tests {
     }
 
     #[test]
+    fn captured_block_constants_keep_their_initialization_and_identity() {
+        let source = r#"
+            function make(value, early) {
+                if (value) {
+                    const read = () => saved;
+                    if (early) return read;
+                    const saved = value;
+                    { let saved = 0; saved++; if (saved !== 1) throw 'shadow'; }
+                    return [read, () => { saved = -1; }];
+                }
+                return null;
+            }
+            function choose(value) {
+                switch (value) {
+                    case 0: return () => result;
+                    default: const result = value; return () => result;
+                }
+            }
+            function unpack(obj) {
+                if (obj) {
+                    const {value: saved} = obj;
+                    return () => saved;
+                }
+            }
+            for (let i = 1; i <= 120; i++) {
+                if (unpack({value: i})() !== i) throw 'object';
+                const a = make(i, false), b = make(i + 1, false);
+                if (make(0, false) !== null || b[0]() !== i+1 || choose(i)() !== i) throw 'value';
+                try { a[1](); throw 'write'; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+                if (a[0]() !== i) throw 'changed';
+                for (const read of [make(i, true), choose(0)]) {
+                    try { read(); throw 'tdz'; } catch (e) { if (!(e instanceof ReferenceError)) throw e; }
+                }
+            }
+            'passed'
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        for stmt in &stmts[..3] {
+            let crate::ast::Stmt::FuncDecl(func) = stmt else {
+                panic!("expected function")
+            };
+            let chunk = crate::bytecode::compile(func).expect("block capture should compile");
+            assert!(chunk
+                .cap_inits
+                .iter()
+                .any(|init| matches!(init, super::CapInit::Lexical(_, true))));
+        }
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(source, false)
+                .unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(matches!(result, Completion::Value(v) if v == "passed"));
+        }
+    }
+
+    #[test]
+    fn block_constants_requiring_distinct_bindings_stay_out_of_the_activation() {
+        let source = r#"
+            function repeated(xs) {
+                const out = [];
+                for (const x of xs) { const y = x; out.push(() => y); }
+                return out;
+            }
+            function sibling(flag) {
+                if (flag) { const x = 1; return () => x; }
+                else { const x = 2; return () => x; }
+            }
+            function outer(flag) {
+                if (flag) { const x = 1; return () => x; }
+                return x;
+            }
+        "#;
+        let stmts =
+            crate::parser::parse_script(source, false).unwrap_or_else(|e| panic!("{}", e.message));
+        for stmt in &stmts {
+            let crate::ast::Stmt::FuncDecl(func) = stmt else {
+                panic!("expected function")
+            };
+            assert!(crate::bytecode::compile(func).is_none(), "{:?}", func.name);
+        }
+    }
+
+    #[test]
     fn constant_loop_heads_are_captured_per_iteration() {
         use crate::ast::Stmt;
         use crate::bytecode::{compile, Op};
@@ -194,12 +464,14 @@ mod tests {
                     const value = item.value;
                     if (value) out.push(() => item, () => { item = null; });
                 }
+                for (const item of items) out.push(() => item.value);
                 return out;
             }
             const one = {value: 1}, two = {value: 2};
             for (let n=0; n<24; n++) {
                 const f = collect([one, {value:0}, two]);
                 if (f[0]() !== one || f[2]() !== two) throw 'wrong capture';
+                if (f[4]() !== 1 || f[5]() !== 0 || f[6]() !== 2) throw 'sibling capture';
                 try { f[1](); throw 'mutable'; } catch(e) { if (!(e instanceof TypeError)) throw e; }
                 if (f[0]() !== one) throw 'changed';
             }

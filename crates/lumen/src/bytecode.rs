@@ -110,8 +110,8 @@ pub struct IcState {
     pub holder_shape: u32,
     pub slot: u32,
     pub depth: u8,
-    /// For a one-hop key-checked array on x64 these three fields instead encode
-    /// the short key length and bytes (see `with_array_key`).
+    /// For own slots and one-hop key-checked arrays on x64 these fields encode
+    /// the short key length and bytes (see `with_short_key`).
     /// Bit 0: `mid_shape` was recorded (a `depth ≥ 2` fill whose depth-1 hop was a plain
     /// ordinary object); bit 1: `mid2_shape` too (depth 3). Flags are needed because shape id 0
     /// is a real shape (the empty object).
@@ -127,11 +127,11 @@ pub struct IcState {
 
 #[cfg(target_arch = "x86_64")]
 impl IcState {
-    /// An immediate array prototype has no intermediate shapes. Use their
-    /// space for an exact key comparison, never a hash. Two overlapping
-    /// reads of the same width cover every byte without reading past the end.
-    pub(crate) fn with_array_key(mut self, name: &str) -> Self {
-        if self.depth == (IC_ARR_KEYCHK | 1) {
+    /// An own slot or immediate array prototype has no intermediate shapes. Use their
+    /// space for an exact key comparison, never a hash. Own names of 9–24
+    /// bytes have an additional immutable suffix cell after the four ways.
+    pub(crate) fn with_short_key(mut self, name: &str) -> Self {
+        if self.depth == 0 || self.depth == (IC_ARR_KEYCHK | 1) {
             let bytes = name.as_bytes();
             let len = bytes.len();
             let (first, last) = match len {
@@ -142,6 +142,10 @@ impl IcState {
                 4..=8 => (
                     u32::from_le_bytes(bytes[..4].try_into().unwrap()),
                     u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()),
+                ),
+                9..=24 if self.depth == 0 => (
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
                 ),
                 _ => return self,
             };
@@ -226,8 +230,8 @@ pub struct NameIc {
     /// are ≥8-aligned): bit 0 = global-object mode; bit 1 = depth-1 mode, where the pointer
     /// is the current env's PARENT — the current env is this chunk's activation, whose fresh
     /// per-call pointer could never hit an exact compare (see `Chunk::name_ic_fill`).
-    /// On x64 bit 2 identifies an exact child and its immutable parent. Only
-    /// the native load probe consumes this tag. Other paths miss or use NamePath.
+    /// On x64 bit 2 pins the exact child instead. Its immutable parent link
+    /// keeps the binding holder live even for a shared closure body.
     pub env: usize,
     /// Scope mode: the resolved `&Binding` within that scope's map. Global mode: shape<<32|slot.
     /// `u64` (not `usize`) so the packing is well-defined on 32-bit targets (wasm).
@@ -241,8 +245,16 @@ pub struct NameIc {
 }
 
 impl NameIc {
-    #[cfg(target_arch = "x86_64")]
     pub(crate) const EXACT_PARENT: usize = 4;
+    // An exact chain of four scopes fits four 16-bit generations in
+    // gen and act_gen. The JIT compares each against the full live u32.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const EXACT_CHAIN: usize = 6;
+
+    #[inline]
+    fn matches_child(self, raw: usize) -> bool {
+        cfg!(target_arch = "x86_64") && self.env == raw | Self::EXACT_PARENT
+    }
 
     pub const EMPTY: NameIc = NameIc {
         env: 0,
@@ -601,7 +613,7 @@ pub enum Op {
     /// Template-literal substitution: ToString (string hint) on the top of the stack.
     ToStr,
     /// `for…of` prologue: pops the iterable, pushes the iterator object then its `next` method
-    /// (GetIterator with the sync hint, via the interpreter's own helper).
+    /// or a deferred index/array pair in the same two adjacent slots.
     GetIter,
     /// Snapshot for-in keys with the interpreter's enumeration rules.
     ForInKeys,
@@ -1102,20 +1114,22 @@ struct CaptureScan {
     /// Names declared by a depth-0 scope that is NOT the function's top scope (block lexicals,
     /// for-head lexicals, catch params). If one of these is captured, per-block binding
     /// freshness matters — unless the name qualifies for activation homing (see
-    /// `homable_inner_lets`), the caller bails.
+    /// `candidates`), the caller bails.
     depth0_inner_decls: FastSet<String>,
-    /// Activation-homing candidates: a plain `let` declared by a once-per-call depth-0 scope
+    /// Activation-homing candidates: a `let` or `const` declared by a once-per-call depth-0 scope
     /// (a block/switch outside every loop — freshness never matters) with no ENCLOSING
     /// declaration of the same name (an enclosing slot would wrongly shadow the env binding
-    /// inside the block), keyed name → declaring scope serial. Same-name declarations nested
-    /// INSIDE the candidate's scope are fine (their slots shadow the env binding correctly);
+    /// inside the block). Store the declaring scope serial and constness. Declarations nested
+    /// inside the candidate's scope are fine (their slots shadow the env binding correctly);
     /// any other same-name declaration poisons the entry. At the end a candidate homes only
     /// if every capture of the name resolved through ITS scope (see `captured_serials`) and
     /// the name was never a free/global reference.
-    candidates: FastMap<String, u32>,
-    const_heads: FastMap<String, u32>,
+    candidates: FastMap<String, (u32, bool)>,
+    // Sibling const heads may reuse a spelling. Each loop creates its
+    // own per-iteration binding, so their captures need not share a slot.
+    const_heads: FastMap<String, Vec<u32>>,
     /// Names that ever entered (or were disqualified from) candidacy — a second same-name
-    /// once-per-call `let` cannot home (both would map to ONE activation binding).
+    /// once-per-call lexical cannot home (both would map to ONE activation binding).
     ever_candidates: FastSet<String>,
     /// For candidate names: the scope serials their captures resolved through.
     captured_serials: FastMap<String, FastSet<u32>>,
@@ -1134,25 +1148,31 @@ struct CaptureScan {
 
 /// Collect every binding a `Pattern` introduces.
 fn pat_idents(p: &Pattern, out: &mut FastSet<String>) {
+    visit_pattern_names(p, &mut |name| {
+        out.insert(name.clone());
+    });
+}
+
+fn visit_pattern_names(p: &Pattern, visit: &mut impl FnMut(&String)) {
     match p {
         Pattern::Ident(n) => {
-            out.insert(n.clone());
+            visit(n);
         }
         Pattern::Array(elems) => {
             for e in elems {
                 match e {
                     ArrayPatElem::Hole => {}
-                    ArrayPatElem::Elem { pattern, .. } => pat_idents(pattern, out),
-                    ArrayPatElem::Rest(p) => pat_idents(p, out),
+                    ArrayPatElem::Elem { pattern, .. } => visit_pattern_names(pattern, visit),
+                    ArrayPatElem::Rest(p) => visit_pattern_names(p, visit),
                 }
             }
         }
         Pattern::Object(o) => {
             for pr in &o.props {
-                pat_idents(&pr.value, out);
+                visit_pattern_names(&pr.value, visit);
             }
             if let Some(r) = &o.rest {
-                out.insert(r.clone());
+                visit(r);
             }
         }
         Pattern::Member(_) => {}
@@ -1250,7 +1270,15 @@ fn hoisted_vars_stmt(s: &Stmt, top: bool, strict: bool, out: &mut FastSet<String
 
 impl CaptureScan {
     /// Collect captures, lexical this, block bindings and the need for a self slot.
-    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>, bool, FastSet<String>)> {
+    fn run(
+        func: &Function,
+    ) -> Option<(
+        FastSet<String>,
+        bool,
+        Vec<(String, bool)>,
+        bool,
+        FastSet<String>,
+    )> {
         let mut sc = CaptureScan {
             scopes: Vec::new(),
             self_name: func.is_fn_expr.then(|| func.name.clone()).flatten(),
@@ -1288,39 +1316,38 @@ impl CaptureScan {
         // capture through any other binding — a for-of head, another block — captured a
         // DIFFERENT binding, which one activation slot can't express), which the compiler
         // homes activation-wide instead.
-        let mut homed: Vec<String> = Vec::new();
+        let mut homed = Vec::new();
         let mut loop_consts = FastSet::default();
         for n in &sc.captured {
             if sc.depth0_inner_decls.contains(n) {
-                // A single unshadowed immutable loop head needs an environment
-                // only on iterations that actually create a closure.
+                // All captures must belong to eligible, disjoint loop heads.
+                // Other declarations invalidate the recorded list in push_scope.
                 if !sc.free_refs.contains(n)
-                    && sc.const_heads.get(n).is_some_and(|serial| {
-                        sc.captured_serials
-                            .get(n)
-                            .is_some_and(|set| set.len() == 1 && set.contains(serial))
+                    && sc.const_heads.get(n).is_some_and(|heads| {
+                        sc.captured_serials.get(n).is_some_and(|set| {
+                            set.iter().all(|serial| heads.binary_search(serial).is_ok())
+                        })
                     })
                 {
                     loop_consts.insert(n.clone());
                     continue;
                 }
-                let ok = sc.candidates.get(n).is_some_and(|cs| {
-                    !sc.free_refs.contains(n)
-                        && sc
-                            .captured_serials
-                            .get(n)
-                            .is_some_and(|set| set.len() == 1 && set.contains(cs))
-                });
+                let &(serial, is_const) = sc.candidates.get(n)?;
+                let ok = !sc.free_refs.contains(n)
+                    && sc
+                        .captured_serials
+                        .get(n)
+                        .is_some_and(|set| set.len() == 1 && set.contains(&serial));
                 if !ok {
                     return None;
                 }
-                homed.push(n.clone());
+                homed.push((n.clone(), is_const));
             }
         }
         // Homed names leave `captured`: the remaining consumers (param/var/body-lexical
         // homing, the for-of gates) concern OTHER bindings of the name, and any same-name
         // binding that could conflict already poisoned candidacy above.
-        for n in homed.iter().chain(&loop_consts) {
+        for n in homed.iter().map(|(name, _)| name).chain(&loop_consts) {
             sc.captured.remove(n);
         }
         homed.sort(); // deterministic cap_init order
@@ -1334,13 +1361,11 @@ impl CaptureScan {
     }
 
     fn push_scope(&mut self, names: FastSet<String>) {
-        self.push_scope_lets(names, Default::default());
+        self.push_scope_lexicals(names, Default::default());
     }
 
-    /// Like [`CaptureScan::push_scope`]; `lets` is the subset of `names` declared by plain
-    /// `let`s, which qualify for activation homing when the scope runs at most once per call
-    /// (outside every loop) and the name is unique/unambiguous (see `homable_inner_lets`).
-    fn push_scope_lets(&mut self, names: FastSet<String>, lets: FastSet<String>) {
+    /// Eligible block bindings carry their constness into the activation.
+    fn push_scope_lexicals(&mut self, names: FastSet<String>, eligible: FastMap<String, bool>) {
         let serial = self.next_serial;
         self.next_serial += 1;
         if self.fn_depth == 0 && !self.scopes.is_empty() {
@@ -1349,11 +1374,11 @@ impl CaptureScan {
                 self.depth0_inner_decls.insert(n.clone());
                 let enclosed = self.scopes.iter().any(|(s, _, _)| s.contains(n));
                 if self.loop_depth == 0
-                    && lets.contains(n)
+                    && eligible.contains_key(n)
                     && !enclosed
                     && self.ever_candidates.insert(n.clone())
                 {
-                    self.candidates.insert(n.clone(), serial);
+                    self.candidates.insert(n.clone(), (serial, eligible[n]));
                 } else {
                     // A non-qualifying declaration doesn't poison an existing candidate: a
                     // later same-name SLOT declaration (nested or sibling) shadows the env
@@ -1383,6 +1408,17 @@ impl CaptureScan {
         if !func.is_arrow {
             names.insert("arguments".to_string());
         }
+        // An inner function's parameter expressions can capture our locals
+        // even if that function stays interpreted. Scan them before its body
+        // declarations enter scope, matching the separate parameter environment.
+        if self.fn_depth > 0 && crate::interpreter::params_have_expr(&func.params) {
+            if let Some(name) = func.name.as_ref().filter(|_| func.is_fn_expr) {
+                names.insert(name.clone());
+            }
+            self.push_scope(names);
+            self.parameter_exprs(func)?;
+            names = self.scopes.pop()?.0;
+        }
         if !hoisted_vars(&func.body, true, func.is_strict, &mut names) {
             return None;
         }
@@ -1394,12 +1430,12 @@ impl CaptureScan {
                 }
             }
         }
+        if self.fn_depth == 0 && !parameters::object_defaults_safe(func, &names) {
+            return None;
+        }
         self.push_scope(names);
-        // Parameter defaults evaluate in the function scope.
-        for p in &func.params {
-            if let Some(d) = &p.default {
-                self.expr(d)?;
-            }
+        if self.fn_depth == 0 {
+            self.parameter_exprs(func)?;
         }
         for s in &func.body {
             self.stmt(s)?;
@@ -1408,38 +1444,40 @@ impl CaptureScan {
         Some(())
     }
 
-    /// Add a statement list's block-scoped declarations (let/const/class, strict block functions).
-    /// `lets` (when wanted) additionally collects the plain-`let` names — the only kind that
-    /// qualifies for activation homing when captured (see `homable_inner_lets`).
-    fn declare_lexicals(&self, stmts: &[Stmt], out: &mut FastSet<String>) {
-        self.declare_lexicals_lets(stmts, out, &mut Default::default());
+    fn parameter_exprs(&mut self, func: &Function) -> Option<()> {
+        for p in &func.params {
+            self.pat_decl_exprs(&p.pattern)?;
+            if let Some(d) = &p.default {
+                self.expr(d)?;
+            }
+        }
+        Some(())
     }
 
-    fn declare_lexicals_lets(
+    /// Add a statement list's block-scoped declarations (let/const/class, strict block functions).
+    fn declare_lexicals(&self, stmts: &[Stmt], out: &mut FastSet<String>) {
+        self.collect_lexicals(stmts, out, &mut Default::default());
+    }
+
+    fn collect_lexicals(
         &self,
         stmts: &[Stmt],
         out: &mut FastSet<String>,
-        lets: &mut FastSet<String>,
+        eligible: &mut FastMap<String, bool>,
     ) {
         for s in stmts {
             match s {
-                Stmt::VarDecl {
-                    kind: DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing,
-                    decls,
-                } => {
-                    if matches!(
-                        s,
-                        Stmt::VarDecl {
-                            kind: DeclKind::Let,
-                            ..
-                        }
-                    ) {
-                        for (p, _) in decls {
-                            pat_idents(p, lets);
-                        }
-                    }
-                    for (p, _) in decls {
-                        pat_idents(p, out);
+                Stmt::VarDecl { kind, decls } if !matches!(kind, DeclKind::Var) => {
+                    let can_home = self.fn_depth == 0
+                        && self.loop_depth == 0
+                        && matches!(kind, DeclKind::Let | DeclKind::Const);
+                    for (pattern, _) in decls {
+                        visit_pattern_names(pattern, &mut |name| {
+                            out.insert(name.clone());
+                            if can_home {
+                                eligible.insert(name.clone(), matches!(kind, DeclKind::Const));
+                            }
+                        });
                     }
                 }
                 Stmt::ClassDecl(c) => {
@@ -1462,9 +1500,9 @@ impl CaptureScan {
 
     fn block(&mut self, stmts: &[Stmt]) -> Option<()> {
         let mut names = FastSet::default();
-        let mut lets = FastSet::default();
-        self.declare_lexicals_lets(stmts, &mut names, &mut lets);
-        self.push_scope_lets(names, lets);
+        let mut eligible = FastMap::default();
+        self.collect_lexicals(stmts, &mut names, &mut eligible);
+        self.push_scope_lexicals(names, eligible);
         for s in stmts {
             self.stmt(s)?;
         }
@@ -1697,17 +1735,21 @@ impl CaptureScan {
                         if *of
                             && self.fn_depth == 0
                             && matches!(decl, Some(DeclKind::Const))
-                            && !self.ever_candidates.contains(name)
+                            && (!self.ever_candidates.contains(name)
+                                || self.const_heads.contains_key(name))
                             && !self.scopes.iter().any(|(s, _, _)| s.contains(name)) =>
                     {
-                        Some(name)
+                        // Save previously validated siblings across push_scope,
+                        // which invalidates any same-name declaration by default.
+                        Some((name, self.const_heads.remove(name).unwrap_or_default()))
                     }
                     _ => None,
                 };
                 let serial = self.next_serial;
                 self.push_scope(names);
-                if let Some(name) = candidate {
-                    self.const_heads.insert(name.clone(), serial);
+                if let Some((name, mut heads)) = candidate {
+                    heads.push(serial);
+                    self.const_heads.insert(name.clone(), heads);
                 }
                 let r = (|| {
                     if decl.is_none() {
@@ -1755,11 +1797,11 @@ impl CaptureScan {
             Stmt::Switch { disc, cases } => {
                 self.expr(disc)?;
                 let mut names = FastSet::default();
-                let mut lets = FastSet::default();
+                let mut eligible = FastMap::default();
                 for c in cases {
-                    self.declare_lexicals_lets(&c.body, &mut names, &mut lets);
+                    self.collect_lexicals(&c.body, &mut names, &mut eligible);
                 }
-                self.push_scope_lets(names, lets);
+                self.push_scope_lexicals(names, eligible);
                 let r = (|| {
                     for c in cases {
                         if let Some(t) = &c.test {
@@ -2124,28 +2166,38 @@ fn compile_inner(
         log_bail("fn", "generator");
         return None;
     }
+    let mut plain_inputs = true;
+    let mut has_objects = false;
     for (k, p) in func.params.iter().enumerate() {
         if p.rest && (k + 1 != func.params.len() || p.default.is_some()) {
             log_bail("params", "invalid rest parameter layout");
             return None;
         }
-        // A single synchronous arrow parameter can be unpacked by the
-        // existing declaration prologue. Defaults, rest and computed keys
-        // need a distinct parameter environment and stay interpreted.
-        if !matches!(&p.pattern, Pattern::Ident(_))
-            && !(func.is_arrow
-                && !func.is_async
-                && func.params.len() == 1
-                && !p.rest
-                && p.default.is_none()
-                && matches!(&p.pattern, Pattern::Object(obj) if obj.rest.is_none()
-                    && obj.props.iter().all(|field| field.default.is_none()
-                        && matches!(field.key, PropKey::Ident(_) | PropKey::Str(_))
-                        && matches!(field.value, Pattern::Ident(_)))))
-        {
-            log_bail("params", "destructuring parameter");
-            return None;
+        plain_inputs &= !p.rest && p.default.is_none();
+        match &p.pattern {
+            Pattern::Ident(_) => {}
+            Pattern::Object(obj)
+                if !func.is_async
+                    && obj.rest.is_none()
+                    && obj.props.iter().all(|field| {
+                        matches!(field.key, PropKey::Ident(_) | PropKey::Str(_))
+                            && matches!(&field.value,Pattern::Ident(n) if n!="arguments")
+                    }) =>
+            {
+                has_objects = true
+            }
+            _ => {
+                log_bail("params", "destructuring parameter");
+                return None;
+            }
         }
+    }
+    if has_objects && !plain_inputs {
+        log_bail(
+            "params",
+            "object pattern with rest or parameter initializer",
+        );
+        return None;
     }
     // Body facts the scanner already knows: `new.target` is an observation channel into the
     // activation that slots do not provide; `arguments` in an arrow is a free variable
@@ -2164,7 +2216,7 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lets, bind_self, loop_consts)) = CaptureScan::run(func)
+    let Some((captured, env_this, block_lexicals, bind_self, loop_consts)) = CaptureScan::run(func)
     else {
         if tier_logging() {
             let head: String = func
@@ -2217,15 +2269,15 @@ fn compile_inner(
         c.scope_bind("arguments", slot, false);
         c.arguments_slot = Some(slot);
     }
-    // Captured once-per-call block `let`s home in the activation (TDZ from entry, initialized
+    // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
     // faithful (nested same-name declarations shadow it through their slots).
-    for name in &block_lets {
+    for (name, is_const) in &block_lexicals {
         c.cap_inits
-            .push(CapInit::Lexical(Rc::from(name.as_str()), false));
-        c.env_bind(name, false);
-        c.homed_lets.insert(name.clone());
+            .push(CapInit::Lexical(Rc::from(name.as_str()), *is_const));
+        c.env_bind(name, *is_const);
+        c.homed_lexicals.insert(name.clone());
         c.homed_pending.insert(name.clone());
     }
     // Parameters: one positional slot each (a sloppy duplicate name
@@ -2234,25 +2286,7 @@ fn compile_inner(
     let mut defaulted: Vec<(u16, &Expr, Option<u32>)> = Vec::new();
     for (k, p) in func.params.iter().enumerate() {
         let Pattern::Ident(name) = &p.pattern else {
-            let Pattern::Object(obj) = &p.pattern else {
-                return None;
-            };
-            let input = c.fresh_slot("%parameter%");
-            for field in &obj.props {
-                let Pattern::Ident(name) = &field.value else {
-                    return None;
-                };
-                if captured.contains(name) {
-                    c.cap_inits
-                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
-                    c.env_bind(name, false);
-                } else {
-                    let slot = c.fresh_slot(name);
-                    c.scope_bind(name, slot, false);
-                }
-            }
-            c.emit(Op::LoadLocal(input));
-            c.destructure_store(&p.pattern, DeclKind::Let).ok()?;
+            c.fresh_slot("%parameter%");
             continue;
         };
         if let Some(d) = &p.default {
@@ -2286,6 +2320,28 @@ fn compile_inner(
             c.env_bind(name, false);
         } else {
             c.scope_bind(name, slot, false);
+        }
+    }
+    // All incoming values occupy the leading positional slots. Allocate
+    // destructured names after them so a field cannot overwrite a later
+    // argument. Read each property once in parameter and source order.
+    for (input, p) in func.params.iter().enumerate() {
+        if let Pattern::Object(obj) = &p.pattern {
+            for field in &obj.props {
+                let Pattern::Ident(name) = &field.value else {
+                    return None;
+                };
+                if captured.contains(name) {
+                    c.cap_inits
+                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                    c.env_bind(name, false);
+                } else {
+                    let slot = c.fresh_slot(name);
+                    c.scope_bind(name, slot, false);
+                }
+            }
+            c.emit(Op::LoadLocal(input as u16));
+            c.destructure_store(&p.pattern, DeclKind::Let).ok()?;
         }
     }
     c.n_params = func.params.len();
@@ -2412,7 +2468,8 @@ fn compile_inner(
 fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
-    let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
+    let activation_layout =
+        activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
     Chunk {
         #[cfg(lumen_jit)]
         aot_native: None,
@@ -2604,11 +2661,11 @@ struct Compiler {
     lexical_this: bool,
     /// The compiled function's strictness (carried into ops whose runtime behavior forks on it).
     strict: bool,
-    /// Captured once-per-call block `let`s homed in the activation (see CaptureScan's
+    /// Captured once-per-call block lexicals homed in the activation (see CaptureScan's
     /// `candidates`). `homed_pending` holds the ones whose declaring block hasn't been reached
     /// yet: the FIRST block-level declaration of the name consumes it (skipping slot creation);
     /// any later same-name declaration is a nested shadow and binds a slot normally.
-    homed_lets: FastSet<String>,
+    homed_lexicals: FastSet<String>,
     homed_pending: FastSet<String>,
     loop_consts: FastSet<String>,
     ops: Vec<Op>,
@@ -2849,6 +2906,24 @@ impl Compiler {
                 seed.map(|states| states[way]).unwrap_or(IcState::EMPTY),
             ));
         }
+        // The property name is fixed for this site, including when an
+        // inlined copy inherits shape feedback. Keep its remaining bytes
+        // outside the replacement set. No pointers into strings are cached.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bytes = self.names[name as usize].as_bytes();
+            let len = bytes.len();
+            if (9..=24).contains(&len) {
+                let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                self.caches.push(std::cell::Cell::new(IcState {
+                    recv_shape: word(len - 8),
+                    holder_shape: word(len - 4),
+                    mid_shape: if len > 16 { word(8) } else { 0 },
+                    mid2_shape: if len > 16 { word(12) } else { 0 },
+                    ..IcState::EMPTY
+                }));
+            }
+        }
         idx
     }
     /// Reserve one cache cell for an op whose generated template has a single stable shape.
@@ -2966,7 +3041,7 @@ impl Compiler {
         match pat {
             Pattern::Ident(name) => {
                 if self.homed_pending.remove(name) {
-                    // The homed block `let`'s own declaration (see `Compiler::homed_lets`):
+                    // The homed block lexical's own declaration (see `Compiler::homed_lexicals`):
                     // in TDZ since entry, no slot, no per-entry Tdz (the block runs at most
                     // once per call by construction). Consumed so any LATER same-name
                     // declaration (a nested for-of head, a sibling block) slot-shadows.
@@ -2980,9 +3055,7 @@ impl Compiler {
             }
             Pattern::Object(o) => {
                 for prop in &o.props {
-                    if prop.default.is_some()
-                        || !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_))
-                    {
+                    if !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_)) {
                         return Err(Bail);
                     }
                     self.declare_lexical_pattern(&prop.value, is_const)?;
@@ -3010,7 +3083,7 @@ impl Compiler {
     }
 
     /// Lower a declaration destructuring against the value on the stack (consumed): the
-    /// KeyedBindingInitialization subset with plain (non-computed) keys, no defaults, optional rest —
+    /// KeyedBindingInitialization subset with plain (non-computed) keys, defaults, optional rest —
     /// per property: Dup + GetProp (the oracle's GetV), recursing into nested object patterns.
     /// The nullish guard throws the oracle's exact TypeError before any read.
     fn destructure_store(&mut self, pat: &Pattern, kind: DeclKind) -> CResult {
@@ -3036,9 +3109,6 @@ impl Compiler {
                 self.emit(Op::DestructureGuard);
                 let mut excluded = Vec::new();
                 for prop in &o.props {
-                    if prop.default.is_some() {
-                        return Err(Bail);
-                    }
                     let key: String = match &prop.key {
                         PropKey::Ident(k) => k.clone(),
                         PropKey::Str(k) => k.to_string(),
@@ -3051,6 +3121,25 @@ impl Compiler {
                     self.emit(Op::Dup);
                     let c = self.new_cache(ki);
                     self.emit(Op::GetProp(ki, c));
+                    if let Some(default) = &prop.default {
+                        // Keep the source object and the result of the single
+                        // GetV live until StrictEq selects the initializer.
+                        self.emit(Op::Dup);
+                        self.emit(Op::Undef);
+                        self.emit(Op::StrictEq);
+                        let present = self.emit(Op::JumpIfFalse(0));
+                        self.emit(Op::Pop);
+                        if let Pattern::Ident(name) = &prop.value {
+                            let mut value: &Expr = default;
+                            while let Expr::Paren(inner) = value {
+                                value = inner;
+                            }
+                            self.named_expr(value, name)?;
+                        } else {
+                            self.expr(default)?;
+                        }
+                        self.patch(present);
+                    }
                     self.destructure_store(&prop.value, kind)?;
                 }
                 if let Some(name) = &o.rest {
@@ -3747,9 +3836,10 @@ impl Compiler {
                         return Err(Bail);
                     }
                     (Pattern::Ident(name), Some(kind)) => {
-                        // An env-homed name blocks a head slot — except a homed block `let`
-                        // (`Compiler::homed_lets`), which a fresh slot shadows correctly.
-                        if self.env_names.contains_key(name) && !self.homed_lets.contains(name) {
+                        // An env-homed name blocks a head slot — except a homed block lexical
+                        // (`Compiler::homed_lexicals`), which a fresh slot shadows correctly.
+                        if self.env_names.contains_key(name) && !self.homed_lexicals.contains(name)
+                        {
                             self.scopes.pop();
                             return Err(Bail);
                         }
@@ -3768,12 +3858,11 @@ impl Compiler {
                         // the oracle.
                         let mut leaf_names = FastSet::default();
                         pat_idents(pat, &mut leaf_names);
-                        if leaf_names
-                            .iter()
-                            .any(|n| self.env_names.contains_key(n) && !self.homed_lets.contains(n))
-                            || self
-                                .declare_lexical_pattern(pat, matches!(kind, DeclKind::Const))
-                                .is_err()
+                        if leaf_names.iter().any(|n| {
+                            self.env_names.contains_key(n) && !self.homed_lexicals.contains(n)
+                        }) || self
+                            .declare_lexical_pattern(pat, matches!(kind, DeclKind::Const))
+                            .is_err()
                         {
                             self.scopes.pop();
                             return Err(Bail);
@@ -5847,18 +5936,14 @@ fn run_vm(
             }
             Op::GetIter => {
                 let v = pop!();
-                let (it, nx) = i.get_iterator(&v)?;
+                let (it, nx) = array_iterator_step::start(chunk, i, v)?;
                 stack.push(it);
                 stack.push(nx);
             }
             Op::IterStepL(is, ns) => {
                 // The pure fast path borrows rooted slots; only fallback crosses a callback.
-                let stepped = match array_iterator_step::try_yield(
-                    i,
-                    &slots[is as usize],
-                    &slots[ns as usize],
-                ) {
-                    Some(value) => Some(value),
+                let stepped = match array_iterator_step::step(i, slots, is, ns) {
+                    Some(value) => value,
                     None => {
                         let it = slots[is as usize].clone();
                         let nx = slots[ns as usize].clone();
@@ -5877,12 +5962,12 @@ fn run_vm(
                 }
             }
             Op::IterCloseL(s) => {
-                let it = slots[s as usize].clone();
+                let it = array_iterator_step::for_close(i, slots, s);
                 i.iterator_close_normal(&it)?;
             }
             Op::IterAbortL(s) => {
                 let exc = pop!();
-                let it = slots[s as usize].clone();
+                let it = array_iterator_step::for_close(i, slots, s);
                 i.iterator_close(&it);
                 return Err(Abrupt::Throw(exc));
             }
@@ -6443,7 +6528,7 @@ impl Chunk {
             }
             return Some(p.value());
         }
-        if ic.env & 2 != 0 {
+        if ic.env & 2 != 0 || ic.matches_child(raw) {
             // Depth-1 mode (see NameIc): `env` is this chunk's fresh activation. Its expected
             // generation proves it holds exactly the chunk's cap_inits — which can never
             // include a LoadName'd free name — so the parent resolution still applies; the
@@ -6453,7 +6538,7 @@ impl Chunk {
                 return None;
             }
             let p = b.parent.as_ref()?;
-            if Rc::as_ptr(p) as usize | 2 != ic.env {
+            if !ic.matches_child(raw) && Rc::as_ptr(p) as usize | 2 != ic.env {
                 return None;
             }
             let pb = p.borrow();
@@ -6495,13 +6580,12 @@ impl Chunk {
                 self.cache_binding(c, env, bd, b.vars.generation());
                 return Some(v);
             }
-            // Depth-1 fill, ONLY for a chunk that runs under an activation: `env` is then that
-            // activation — fresh pointer every call (the depth-0 mode above can never hit) but
-            // chunk-determined CONTENTS, so its generation alone re-proves "this name still
-            // isn't shadowed here" on any later activation. Never valid for no-activation
-            // chunks: their run env is a closure-instance-specific scope whose generation says
-            // nothing about which names it holds.
-            if self.makes_env() {
+            // A compiled activation has a known layout, so its generation
+            // and the parent's identity suffice. A closure without its own
+            // activation can instead pin the exact child on x64. Its parent
+            // link is immutable, but both generations still need checking.
+            let activation = self.makes_env();
+            if activation || cfg!(target_arch = "x86_64") {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj.is_none() {
@@ -6509,16 +6593,20 @@ impl Chunk {
                             if bd.initialized && bd.import_ref.is_none() {
                                 let v = bd.value.clone();
                                 self.record_name(i, c as usize, &v);
+                                let (owner, tag) = if activation {
+                                    (p, 2)
+                                } else {
+                                    (env, NameIc::EXACT_PARENT)
+                                };
                                 self.name_caches[c as usize].set(NameIc {
-                                    env: Rc::as_ptr(p) as usize | 2,
+                                    env: Rc::as_ptr(owner) as usize | tag,
                                     binding: bd as *const _ as usize as u64,
                                     gen: pb.vars.generation(),
                                     act_gen: b.vars.generation(),
                                 });
-                                let pin = Rc::downgrade(p);
+                                let pin = Rc::downgrade(owner);
                                 drop(pb);
                                 drop(b);
-                                // Pin the PARENT: that's the raw pointer the hit compares.
                                 self.name_pins.borrow_mut()[c as usize] = Some(pin);
                                 return Some(v);
                             }
@@ -6689,7 +6777,7 @@ impl Chunk {
                 }
             }
             value
-        } else if ic.env & 2 != 0 {
+        } else if ic.env & 2 != 0 || ic.matches_child(raw) {
             let parent = {
                 let b = env.borrow();
                 (b.vars.generation() == ic.act_gen)
@@ -6697,7 +6785,7 @@ impl Chunk {
                     .flatten()
             };
             if let Some(parent) = parent {
-                if Rc::as_ptr(&parent) as usize | 2 == ic.env {
+                if ic.matches_child(raw) || Rc::as_ptr(&parent) as usize | 2 == ic.env {
                     let pb = parent.borrow_mut();
                     if pb.vars.generation() == ic.gen {
                         let bd = unsafe {
@@ -7430,10 +7518,10 @@ fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
 }
 
 /// An immediately following name store may own the only other handle to the
-/// left string. Revalidate the cached global resolution *after* the RHS, then
-/// temporarily release the slot's handle. Only an ordinary writable data
-/// property is eligible: no JS can intervene before the idempotent store.
-fn append_global_in_place(
+/// left string. Revalidate the cached binding or global resolution after
+/// the RHS, then release the duplicate handle for the duration of the append.
+/// No JS can intervene before the store.
+fn append_name_in_place(
     i: &Interp,
     chunk: &Chunk,
     env_raw: *const u8,
@@ -7442,16 +7530,49 @@ fn append_global_in_place(
     right: &str,
     tail: &str,
 ) -> bool {
-    let Some(&Op::StoreNameCached(_, c)) = chunk.ops.get(pc + 1) else {
+    let Some(&Op::StoreNameCached(name, c)) = chunk.ops.get(pc + 1) else {
         return false;
     };
     let ic = chunk.name_caches[c as usize].get();
+    if left.len() + right.len() + tail.len() > crate::interpreter::MAX_STR_LEN
+        || crate::jstr::needs_join_fixup(left, right)
+        || crate::jstr::needs_join_fixup(if right.is_empty() { left } else { right }, tail)
+    {
+        return false;
+    }
+    if ic.env == env_raw as usize {
+        // Check the live binding after the RHS. A callback may have
+        // replaced the accumulator or changed its declaration.
+        let Some(owner) = chunk.name_pins.borrow()[c as usize]
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+        else {
+            return false;
+        };
+        let Ok(mut scope) = owner.try_borrow_mut() else {
+            return false;
+        };
+        if Rc::as_ptr(&owner).cast::<u8>() != env_raw || scope.with_obj.is_some() {
+            return false;
+        }
+        let Some(binding) = scope.vars.get_mut(&chunk.names[name as usize]) else {
+            return false;
+        };
+        if !binding.initialized
+            || !binding.mutable
+            || binding.import_ref.is_some()
+            || !matches!(&binding.value, Value::Str(cur) if crate::lstr::LStr::ptr_eq(cur, left))
+        {
+            return false;
+        }
+        binding.value = Value::Undefined;
+        let appended = left.append_pair_in_place(right, tail);
+        binding.value = Value::Str(left.clone());
+        return appended;
+    }
     if env_raw != Rc::as_ptr(&i.global_env).cast()
         || ic.env != (env_raw as usize | 1)
         || i.global_env.borrow().vars.generation() != ic.gen
-        || left.len() + right.len() + tail.len() > crate::interpreter::MAX_STR_LEN
-        || crate::jstr::needs_join_fixup(left, right)
-        || crate::jstr::needs_join_fixup(if right.is_empty() { left } else { right }, tail)
     {
         return false;
     }
@@ -7509,7 +7630,7 @@ pub(crate) unsafe fn jit_append_global(
     } else {
         ""
     };
-    if !append_global_in_place(
+    if !append_name_in_place(
         &*ctx.interp,
         chunk,
         ctx.env_raw,
@@ -7570,7 +7691,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     }
     #[cfg(not(lumen_x64))]
     if left.strong_count() == 2
-        && append_global_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
+        && append_name_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
     {
         unsafe { base.write(Value::Str(left)) };
         return crate::jit::SpFlag {
@@ -10339,21 +10460,20 @@ unsafe fn jit_exec_inner(
         }
         Op::GetIter => {
             let v = pop!();
-            let (it, nx) = i.get_iterator(&v)?;
+            let (it, nx) = array_iterator_step::start(chunk, i, v)?;
             push!(it);
             push!(nx);
         }
         Op::IterStepL(is, ns) => {
             // The pure fast path borrows rooted slots; only fallback crosses a callback.
-            let stepped =
-                match array_iterator_step::try_yield(i, &slots[is as usize], &slots[ns as usize]) {
-                    Some(value) => Some(value),
-                    None => {
-                        let it = slots[is as usize].clone();
-                        let nx = slots[ns as usize].clone();
-                        iterator_entry::fallback(chunk, pc as usize, i, it, nx)?
-                    }
-                };
+            let stepped = match array_iterator_step::step(i, slots, is, ns) {
+                Some(value) => value,
+                None => {
+                    let it = slots[is as usize].clone();
+                    let nx = slots[ns as usize].clone();
+                    iterator_entry::fallback(chunk, pc as usize, i, it, nx)?
+                }
+            };
             match stepped {
                 Some(v) => {
                     push!(v);
@@ -10366,12 +10486,12 @@ unsafe fn jit_exec_inner(
             }
         }
         Op::IterCloseL(s) => {
-            let it = slots[s as usize].clone();
+            let it = array_iterator_step::for_close(i, slots, s);
             i.iterator_close_normal(&it)?;
         }
         Op::IterAbortL(s) => {
             let exc = pop!();
-            let it = slots[s as usize].clone();
+            let it = array_iterator_step::for_close(i, slots, s);
             i.iterator_close(&it);
             return Err(Abrupt::Throw(exc));
         }

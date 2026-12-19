@@ -15,7 +15,7 @@ impl Compiler {
         // Captured loop bindings require a fresh environment each iteration.
         if matches!(kind, Some(DeclKind::Let | DeclKind::Const))
             && self.env_names.contains_key(name)
-            && !self.homed_lets.contains(name)
+            && !self.homed_lexicals.contains(name)
         {
             return Err(Bail);
         }

@@ -1012,3 +1012,33 @@ fn stack_receiver_store_rechecks_coercion_and_clamping() {
     "#,
     );
 }
+
+#[test]
+fn captured_string_appends_preserve_old_values_and_rhs_effects() {
+    compare(
+        r#"
+        function make() {
+            let out="";
+            return [
+                function append(x){out+=x},
+                function pair(a,b){out+=a+b},
+                function rewrite(x){out+=(out=x)},
+                ()=>out,
+                function reset(s){out=s}
+            ];
+        }
+        const [write,pair,rewrite,read,reset]=make();
+        const history=[];
+        for(let i=0;i<500;i++) {
+            if(i%71===0)history.push(read());
+            write('aa');pair('b','c');write(i%7?'!':'\ud83d');write(i%7?'':'\ude03');
+            if(i%97===0)rewrite('abc');
+        }
+        write(read());history.push(read());
+        write({toString(){reset('changed');return 'end'}});history.push(read());
+        try {write({toString(){reset('threw');throw 1}})}catch(e){}
+        history.push(read());
+        JSON.stringify(history)
+        "#,
+    );
+}

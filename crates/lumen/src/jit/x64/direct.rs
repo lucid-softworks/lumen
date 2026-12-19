@@ -70,7 +70,12 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     if let Some(caller) = i.fn_frames.last_mut() {
         caller.inline = caller_frame;
     }
-    if ic.direct & (crate::bytecode::CALL_IC_GRAPH_PROBE | crate::bytecode::CALL_IC_ARRAY_LOOP) != 0
+    // Before the one-shot inline pass an entry must allow a graph to
+    // appear later. Most such callees never acquire one. Avoid making
+    // another native call just to discover the graph cell is still empty.
+    if ic.direct & crate::bytecode::CALL_IC_ARRAY_LOOP != 0
+        || (ic.direct & crate::bytecode::CALL_IC_GRAPH_PROBE != 0
+            && (*ic.chunk_raw).graph_code.get().is_some())
         || (method
             && ic.uses_this
             && ic.env == std::rc::Rc::as_ptr(&i.global_env)
@@ -86,8 +91,23 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
     if borrowed {
         enter::<METHOD, true>(raw, ic, args, argc, seed, count, tick)
     } else {
-        enter::<METHOD, false>(raw, ic, args, argc, seed, count, tick)
+        pooled::<METHOD>(raw, ic, args, argc, seed, count, tick)
     }
+}
+
+// Keep the pool ownership and frame-limit changes out of the common
+// borrowed-stack prologue. The invocation guards cover both paths.
+#[inline(never)]
+unsafe fn pooled<const METHOD: bool>(
+    raw: *mut JitCtx,
+    ic: &CallIc,
+    args: *mut Value,
+    argc: usize,
+    seed: usize,
+    count: usize,
+    tick: u32,
+) -> usize {
+    enter::<METHOD, false>(raw, ic, args, argc, seed, count, tick)
 }
 
 // Specialize the common borrowed-stack path so it carries no buffer
@@ -158,7 +178,7 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     let ok = entry(raw);
     (*raw).this_raw = s.this;
     // Release the receiver before a pending tail call can re-enter JS.
-    if method {
+    if method && !matches!(*receiver, Value::Undefined) {
         drop_frame_slots(receiver, 1, &*(*raw).interp);
     }
     let ctx = &mut *raw;
@@ -185,7 +205,12 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     ctx.chunk = s.chunk;
     ctx.n_slots = s.count;
     ctx.handler_floor = s.floor;
-    drop_frame_slots(callee, 1, &*ctx.interp);
+    // The identity probe proved an object, and the callee never owned
+    // this slot. Release the Rc directly, including a possible last owner.
+    let Value::Obj(function) = &mut *callee else {
+        unreachable!()
+    };
+    ptr::drop_in_place(function);
     let result = callee.sub(usize::from(method));
     if threw {
         return result as usize | 1;
