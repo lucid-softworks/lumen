@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/lucid-softworks/lumen/compare/v0.1.7...v0.1.8) - 2026-12-19
+
+### Fixed
+
+- *(runtime)* resolve six application and runtime benchmark failures ([#128](https://github.com/lucid-softworks/lumen/pull/128))
+
+### Other
+
+- *(lumen)* reduce TypeScript transpilation overhead ([#129](https://github.com/lucid-softworks/lumen/pull/129))
+- *(lumen)* optimize directly awaited numeric functions and local classes ([#127](https://github.com/lucid-softworks/lumen/pull/127))
+- *(runtime)* reduce JS and Node-API overhead in Vite builds ([#125](https://github.com/lucid-softworks/lumen/pull/125))
+
 ## [0.1.7](https://github.com/lucid-softworks/lumen/compare/v0.1.6...v0.1.7) - 2026-12-18
 
 ### Added
