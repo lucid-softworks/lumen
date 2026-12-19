@@ -16,9 +16,9 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "corosensei",
  "mimalloc",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen-host",
  "lumen-repl",
@@ -119,28 +119,28 @@ dependencies = [
 
 [[package]]
 name = "lumen-difftest"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-fs"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-host"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-node"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen",
  "lumen-host",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-repl"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen-host",
  "lumen-runtime",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen-fs",
  "lumen-host",
@@ -168,22 +168,22 @@ dependencies = [
 
 [[package]]
 name = "lumen-timers"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "lumen-typescript"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "lumen-wasm"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "js-sys",
  "lumen",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-web"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen",
  "lumen-host",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "test262-runner"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "lumen",
 ]
