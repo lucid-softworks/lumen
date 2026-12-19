@@ -1,6 +1,6 @@
 //! node:crypto asymmetric-half tests (Ed25519/X25519, key plumbing, RSA, ECDSA/ECDH, DH, primes,
 //! X.509). Every fixed vector here was produced by Node v22.16.0 / OpenSSL — the tests prove
-//! lumen's pure-JS BigInt implementation is interoperable in both directions: Node-made keys and
+//! lumen's implementation is interoperable in both directions: Node-made keys and
 //! signatures load/verify in lumen, and (in the dev loop, checked live) lumen-made artifacts load
 //! in Node. Kept separate from `tests.rs` so parallel work on the symmetric half doesn't collide.
 
@@ -119,6 +119,9 @@ fn node_crypto_ed25519_known_vector() {
         console.log(sig.toString("hex"));
         console.log(c.verify(null, msg, pub, sig));
         console.log(c.verify(null, Buffer.from("other"), pub, sig));
+        console.log(c.verify(null, msg, pub, sig.subarray(1)));
+        sig[0] ^= 1;
+        console.log(c.verify(null, msg, pub, sig));
         "#,
     );
     assert_eq!(
@@ -127,6 +130,8 @@ fn node_crypto_ed25519_known_vector() {
             "09447736ddf5aa8f7ac70c09f9886547ea1122c61be99c2ed62a6ebb9e5e7bcd",
             "99b1fa793326fbb5c565d36d556bc8164a6d2fb64977c0837195dc1aa4693b8ef038429322c94d0e861dd8f90c12ac9819143267e24aadc4d096084184eec203",
             "true",
+            "false",
+            "false",
             "false",
         ]
     );
@@ -272,4 +277,102 @@ MCowBQYDK2VuAyEACwAhLK8q3ay66f9tHbdmuMqRoumN7fcqxx9lglsFfHU=
             "x25519 true",
         ]
     );
+}
+
+#[test]
+fn node_crypto_sha256_incremental_copy() {
+    let (mut rt, out) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const c = require("node:crypto");
+        const h = c.createHash("SHA-256").update("café🚀").update("61", "hex");
+        const b = Buffer.from("abc").subarray(1, 2);
+        h.update(b);
+        const copy = h.copy();
+        console.log(h.update("!").digest("hex"));
+        console.log(copy.update("?").digest("hex"));
+        console.log(c.createHash("sha256").digest("hex"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "11170e78747c4774517be4fdf056ab6f8d13422dd072c5f1d601e8699908442c",
+            "0006f26764461245f1b2cff3a57aab5367b0c6815092b185dd4f18c8cdd369bc",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ]
+    );
+}
+
+#[test]
+fn node_crypto_sha256_consumes_input_at_update() {
+    let (mut rt, out) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const c = require("node:crypto");
+        const bytes = Buffer.from("abc");
+        const h = c.createHash("sha256").update(bytes);
+        bytes[0] = 0;
+        console.log(h.digest("hex"));
+        console.log(c.createHash("sha256").update("\ud800", "utf8").digest("hex"));
+        try { h.update("x"); } catch (e) { console.log("update rejected"); }
+        try { h.copy(); } catch (e) { console.log("copy rejected"); }
+        try { h.digest(); } catch (e) { console.log("digest rejected"); }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097",
+            "update rejected",
+            "copy rejected",
+            "digest rejected",
+        ]
+    );
+}
+
+#[test]
+fn node_crypto_digest_and_signature_are_independent_buffers() {
+    let (mut rt, out) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const c = require("node:crypto");
+        const { privateKey, publicKey } = c.generateKeyPairSync("ed25519");
+        const hash = () => c.createHash("sha256").update("abc").digest();
+        const digest = hash();
+        const sig = c.sign(null, digest, privateKey);
+        console.log(Buffer.isBuffer(digest), digest.byteLength, digest.readUInt32BE(0));
+        console.log(Buffer.isBuffer(sig), sig.byteLength, c.verify(null, digest, publicKey, sig));
+        const copy = c.sign(null, digest, privateKey);
+        new Uint8Array(sig.buffer)[0] ^= 1;
+        digest[0] ^= 1;
+        console.log(c.verify(null, hash(), publicKey, sig), c.verify(null, hash(), publicKey, copy));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true 32 3128432319", "true 64 true", "false true"]
+    );
+}
+
+#[test]
+fn node_crypto_retained_results_survive_buffer_churn() {
+    let (mut rt, out) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const c = require("node:crypto");
+        const digest = s => c.createHash("sha256").update(s).digest();
+        const saved = digest("abc");
+        const backing = digest("abc").buffer;
+        const slice = digest("abc").subarray(1, 4);
+        for (let i = 0; i < 256; ++i) digest(String(i));
+        console.log(saved.readUInt32BE(0), new Uint8Array(backing)[0], slice[0], slice[2]);
+        "#,
+    );
+    assert_eq!(out.lines(), ["3128432319 186 120 191"]);
 }
