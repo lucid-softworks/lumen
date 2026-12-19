@@ -27,12 +27,11 @@
 
 use std::time::Instant;
 
-use lumen_host::{ops, Ctx, Extension, OpState, SpawnHandle, TaskRegistry, Value};
+use lumen_host::{ops, sha256, Ctx, Extension, OpState, SpawnHandle, TaskRegistry, Value};
 
 mod http;
 mod server;
 mod sha1;
-mod sha256;
 mod sse;
 mod url;
 mod websocket;

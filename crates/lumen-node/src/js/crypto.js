@@ -1,11 +1,10 @@
 // node:crypto — the subset that has a real, verifiable backing in lumen. Randomness bridges to the
-// native web-crypto source; hashing (md5/sha1/sha256/sha384/sha512), HMAC, PBKDF2
-// and HKDF are pure-JS but bit-exact with Node (cross-checked against Node). Asymmetric crypto is
-// pure-JS over BigInt: Ed25519/X25519 sign/verify + key generation, and ASN.1 DER/PEM/JWK key
+// native web-crypto source. Rust handles SHA-256, the SHA-512 family and
+// Ed25519. JS handles HMAC, PBKDF2, HKDF, X25519 and ASN.1 DER/PEM/JWK key
 // plumbing (createPublicKey/createPrivateKey, KeyObject.export as pkcs1/sec1/pkcs8/spki ×
 // pem/der/jwk) for RSA, Ed25519, X25519 and EC P-256 — all cross-verified against Node v22 in
 // both directions. Not constant-time (correctness-first, not an HSM). Native code adds the
-// SHA-512 family, scrypt ROMix, and symmetric AES ciphers
+// scrypt ROMix, and symmetric AES ciphers
 // aes-{128,192,256}-{ecb,cbc,ctr,gcm} via createCipheriv/createDecipheriv (PKCS#7 padding,
 // streaming update/final, GCM AAD + auth tags). Finite-field DH, P-256 ECDH/ECDSA, RSA
 // PKCS#1/PSS/OAEP, prime generation, X.509 parsing, and legacy SPKAC certificates are also
@@ -14,8 +13,8 @@
 const webCrypto = globalThis.crypto;
 
 function toBytes(data, encoding) {
-  if (data instanceof KeyObject) return data._material;
   if (data instanceof Uint8Array) return data;
+  if (data instanceof KeyObject) return data._material;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (typeof data === "string") return Buffer.from(data, encoding || "utf8");
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -69,59 +68,10 @@ function sha1(bytes) {
   return out;
 }
 
-// ---- SHA-256 (pure JS) ------------------------------------------------------------------------
-
-const K256 = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
 function sha256(bytes) {
-  const ml = bytes.length * 8;
-  const withOne = bytes.length + 1;
-  const total = withOne + ((56 - (withOne % 64) + 64) % 64) + 8;
-  const msg = new Uint8Array(total);
-  msg.set(bytes);
-  msg[bytes.length] = 0x80;
-  const dv = new DataView(msg.buffer);
-  dv.setUint32(total - 4, ml >>> 0);
-  dv.setUint32(total - 8, Math.floor(ml / 0x100000000));
-
-  const h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
-  const w = new Uint32Array(64);
-  const rotr = (n, b) => (n >>> b) | (n << (32 - b));
-  for (let i = 0; i < total; i += 64) {
-    for (let j = 0; j < 16; j++) w[j] = dv.getUint32(i + j * 4);
-    for (let j = 16; j < 64; j++) {
-      const s0 = rotr(w[j - 15], 7) ^ rotr(w[j - 15], 18) ^ (w[j - 15] >>> 3);
-      const s1 = rotr(w[j - 2], 17) ^ rotr(w[j - 2], 19) ^ (w[j - 2] >>> 10);
-      w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, hh] = h;
-    for (let j = 0; j < 64; j++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (hh + S1 + ch + K256[j] + w[j]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) >>> 0;
-      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
-    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
-  }
-  const out = new Uint8Array(32);
-  const odv = new DataView(out.buffer);
-  for (let j = 0; j < 8; j++) odv.setUint32(j * 4, h[j]);
-  return out;
+  const hash = __crypto.sha256();
+  hash(bytes);
+  return hash(null, Uint8Array.prototype);
 }
 
 // ---- MD5 (pure JS, RFC 1321) ------------------------------------------------------------------
@@ -223,11 +173,18 @@ function hmacRaw(reg, keyBytes, dataBytes) {
 class Hash {
   constructor(algorithm) {
     this._reg = resolveHash(algorithm);
-    this._chunks = [];
+    this._state = this._reg === HASH_REG.sha256 ? __crypto.sha256() : null;
+    this._chunks = this._state ? null : [];
     this._used = false;
   }
   update(data, encoding) {
-    this._chunks.push(toBytes(data, encoding));
+    if (this._state) {
+      if (this._used) throw new Error("Digest already called");
+      const utf8 = typeof data === "string" && (!encoding || encoding === "utf8" || encoding === "utf-8");
+      this._state(utf8 ? data : toBytes(data, encoding));
+    } else {
+      this._chunks.push(toBytes(data, encoding));
+    }
     return this;
   }
   _bytes() {
@@ -241,13 +198,19 @@ class Hash {
   digest(encoding) {
     if (this._used) throw new Error("Digest already called");
     this._used = true;
-    const digest = Buffer.from(this._reg.fn(this._bytes()));
+    const digest = this._state ? this._state(null, Buffer.prototype) : Buffer.from(this._reg.fn(this._bytes()));
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
   copy() {
     const h = new Hash("md5");
     h._reg = this._reg;
-    h._chunks = this._chunks.slice();
+    if (this._state) {
+      if (this._used) throw new Error("Digest already called");
+      h._state = this._state();
+      h._chunks = null;
+    } else {
+      h._chunks = this._chunks.slice();
+    }
     return h;
   }
 }
@@ -547,86 +510,6 @@ function concatAll(arrs) {
   for (const a of arrs) { out.set(a, off); off += a.length; }
   return out;
 }
-
-// ---- SHA-512 / SHA-384 (pure JS, BigInt u64; bit-exact with Node — verified) --------------------
-
-const MASK64 = (1n << 64n) - 1n;
-const K512 = [
-  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
-  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
-  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
-  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
-  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
-  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
-  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
-  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
-  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
-  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
-  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
-  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
-  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
-  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
-  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
-  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
-  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
-  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
-  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
-  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
-];
-const rotr64 = (x, n) => ((x >> n) | (x << (64n - n))) & MASK64;
-function sha512core(bytes, iv, outLen) {
-  const ml = BigInt(bytes.length) * 8n;
-  const withOne = bytes.length + 1;
-  const total = withOne + (((112 - (withOne % 128)) + 128) % 128) + 16;
-  const msg = new Uint8Array(total);
-  msg.set(bytes);
-  msg[bytes.length] = 0x80;
-  for (let i = 0; i < 8; i++) msg[total - 1 - i] = Number((ml >> BigInt(8 * i)) & 0xffn);
-  let h = iv.slice();
-  const w = new Array(80);
-  for (let i = 0; i < total; i += 128) {
-    for (let j = 0; j < 16; j++) {
-      let v = 0n;
-      for (let k = 0; k < 8; k++) v = (v << 8n) | BigInt(msg[i + j * 8 + k]);
-      w[j] = v;
-    }
-    for (let j = 16; j < 80; j++) {
-      const s0 = rotr64(w[j - 15], 1n) ^ rotr64(w[j - 15], 8n) ^ (w[j - 15] >> 7n);
-      const s1 = rotr64(w[j - 2], 19n) ^ rotr64(w[j - 2], 61n) ^ (w[j - 2] >> 6n);
-      w[j] = (w[j - 16] + s0 + w[j - 7] + s1) & MASK64;
-    }
-    let [a, b, c, d, e, f, g, hh] = h;
-    for (let j = 0; j < 80; j++) {
-      const S1 = rotr64(e, 14n) ^ rotr64(e, 18n) ^ rotr64(e, 41n);
-      const ch = (e & f) ^ ((~e & MASK64) & g);
-      const t1 = (hh + S1 + ch + K512[j] + w[j]) & MASK64;
-      const S0 = rotr64(a, 28n) ^ rotr64(a, 34n) ^ rotr64(a, 39n);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) & MASK64;
-      hh = g; g = f; f = e; e = (d + t1) & MASK64; d = c; c = b; b = a; a = (t1 + t2) & MASK64;
-    }
-    h = [(h[0] + a) & MASK64, (h[1] + b) & MASK64, (h[2] + c) & MASK64, (h[3] + d) & MASK64,
-      (h[4] + e) & MASK64, (h[5] + f) & MASK64, (h[6] + g) & MASK64, (h[7] + hh) & MASK64];
-  }
-  const out = new Uint8Array(64);
-  for (let i = 0; i < 8; i++) for (let k = 0; k < 8; k++) out[i * 8 + k] = Number((h[i] >> BigInt(56 - 8 * k)) & 0xffn);
-  return outLen === 64 ? out : Uint8Array.from(out.subarray(0, outLen));
-}
-const SHA512_IV = [
-  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
-  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n];
-const SHA384_IV = [
-  0xcbbb9d5dc1059ed8n, 0x629a292a367cd507n, 0x9159015a3070dd17n, 0x152fecd8f70e5939n,
-  0x67332667ffc00b31n, 0x8eb44a8768581511n, 0xdb0c2e0d64f98fa7n, 0x47b5481dbefa4fa4n];
-function sha512(bytes) { return sha512core(bytes, SHA512_IV, 64); }
-function sha384(bytes) { return sha512core(bytes, SHA384_IV, 48); }
-
-// Register the SHA-512 family so Hash/Hmac/pbkdf2/hkdf and the public-key code share one
-// implementation. HMAC block size for SHA-384/512 is 128 bytes.
-HASH_REG.sha512 = { fn: sha512, outLen: 64, blockSize: 128 };
-HASH_REG.sha384 = { fn: sha384, outLen: 48, blockSize: 128 };
-HASH_REG["sha-512"] = HASH_REG.sha512;
-HASH_REG["sha-384"] = HASH_REG.sha384;
 
 // Digest-name normalisation for public-key algorithms ("RSA-SHA256", "sha256WithRSAEncryption",
 // "ecdsa-with-SHA256" …).
@@ -1010,93 +893,11 @@ function getDiffieHellman(name) { return new DiffieHellmanGroup(name); }
 // ---- Ed25519 (RFC 8032) / X25519 (RFC 7748) -----------------------------------------------------
 
 const ED_P = (1n << 255n) - 19n;
-const ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
-// Fixed curve constants: -121665/121666 and 2^((p-1)/4) modulo p. Keep these
-// precomputed so every runtime boot does not perform unused modular arithmetic.
-const ED_D = 0x52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3n;
-const ED_SQRT_M1 = 0x2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0n;
-function edRecoverX(y, sign) {
-  const y2 = amod(y * y, ED_P);
-  const uv = amod(amod(y2 - 1n, ED_P) * modInv(ED_D * y2 + 1n, ED_P), ED_P);
-  let x = modPow(uv, (ED_P + 3n) / 8n, ED_P);
-  if (amod(x * x - uv, ED_P) !== 0n) x = amod(x * ED_SQRT_M1, ED_P);
-  if (amod(x * x - uv, ED_P) !== 0n) return null;
-  if ((x & 1n) !== sign) x = amod(-x, ED_P);
-  return x;
-}
-// Base point: y=4/5 mod p, x=edRecoverX(y,0), T=x*y mod p.
-const ED_BY = 0x6666666666666666666666666666666666666666666666666666666666666658n;
-const ED_BX = 0x216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51an;
-const ED_B = [ED_BX, ED_BY, 1n, 0x67875f0fd78b766566ea4e8e64abe37d20f09f80775152f56dde8ab3a5b7dda3n];
-function edAdd(P, Q) {
-  const [X1, Y1, Z1, T1] = P;
-  const [X2, Y2, Z2, T2] = Q;
-  const A = amod((Y1 - X1) * (Y2 - X2), ED_P);
-  const B = amod((Y1 + X1) * (Y2 + X2), ED_P);
-  const Cc = amod(T1 * 2n * ED_D * T2, ED_P);
-  const Dd = amod(Z1 * 2n * Z2, ED_P);
-  const E = B - A, F = Dd - Cc, G = Dd + Cc, H = B + A;
-  return [amod(E * F, ED_P), amod(G * H, ED_P), amod(F * G, ED_P), amod(E * H, ED_P)];
-}
-function edMul(s, P) {
-  let Q = [0n, 1n, 1n, 0n];
-  let base = P;
-  let k = s;
-  while (k > 0n) { if (k & 1n) Q = edAdd(Q, base); base = edAdd(base, base); k >>= 1n; }
-  return Q;
-}
 function edLe2int(bytes) { let n = 0n; for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]); return n; }
 function edInt2le(n, len) { const o = new Uint8Array(len); let x = n; for (let i = 0; i < len; i++) { o[i] = Number(x & 0xffn); x >>= 8n; } return o; }
-function edEncodePoint(P) {
-  const zi = modInv(P[2], ED_P);
-  const x = amod(P[0] * zi, ED_P);
-  const y = amod(P[1] * zi, ED_P);
-  const out = edInt2le(y, 32);
-  out[31] |= Number(x & 1n) << 7;
-  return out;
-}
-function edDecodePoint(bytes) {
-  if (bytes.length !== 32) return null;
-  const y = edLe2int(bytes) & ((1n << 255n) - 1n);
-  const sign = BigInt(bytes[31] >> 7);
-  if (y >= ED_P) return null;
-  const x = edRecoverX(y, sign);
-  if (x === null) return null;
-  return [x, y, 1n, amod(x * y, ED_P)];
-}
-function edClamp(h) {
-  const a = Uint8Array.from(h.subarray(0, 32));
-  a[0] &= 248; a[31] &= 127; a[31] |= 64;
-  return edLe2int(a);
-}
-function ed25519PubFromSeed(seed) {
-  return edEncodePoint(edMul(edClamp(sha512(seed)), ED_B));
-}
-function ed25519Sign(seed, msg) {
-  const h = sha512(seed);
-  const a = edClamp(h);
-  const prefix = h.subarray(32, 64);
-  const A = edEncodePoint(edMul(a, ED_B));
-  const r = amod(edLe2int(sha512(concatBytes(prefix, msg))), ED_L);
-  const R = edEncodePoint(edMul(r, ED_B));
-  const k = amod(edLe2int(sha512(concatAll([R, A, msg]))), ED_L);
-  const S = amod(r + k * a, ED_L);
-  return concatBytes(R, edInt2le(S, 32));
-}
-function ed25519Verify(pub, msg, sig) {
-  if (sig.length !== 64) return false;
-  const R = sig.subarray(0, 32);
-  const S = edLe2int(sig.subarray(32, 64));
-  if (S >= ED_L) return false;
-  const A = edDecodePoint(pub);
-  if (!A) return false;
-  const Rp = edDecodePoint(R);
-  if (!Rp) return false;
-  const k = amod(edLe2int(sha512(concatAll([R, pub, msg]))), ED_L);
-  const left = edEncodePoint(edMul(S, ED_B));
-  const right = edEncodePoint(edAdd(Rp, edMul(k, A)));
-  for (let i = 0; i < 32; i++) if (left[i] !== right[i]) return false;
-  return true;
+function ed25519Private(seed) {
+  const key = __crypto.ed25519Private(seed);
+  return { kind: "ed25519", seed, pub: key.pub, sign: key.sign };
 }
 // X25519 Montgomery ladder (RFC 7748).
 function x25519Scalar(scalarBytes, uBytes) {
@@ -1179,7 +980,7 @@ function parsePkcs8(der) {
   if (oid === OID.rsa || oid === OID.rsaPss) return parsePkcs1Private(pk);
   if (oid === OID.ed25519) {
     const seed = Uint8Array.from(derRead(pk, 0).content);
-    return { kind: "ed25519", seed, pub: ed25519PubFromSeed(seed) };
+    return ed25519Private(seed);
   }
   if (oid === OID.x25519) {
     const priv = Uint8Array.from(derRead(pk, 0).content);
@@ -1270,7 +1071,7 @@ function keyFromJwk(jwk, needPrivate) {
     if (jwk.d !== undefined) {
       const secret = b64urlToBytes(jwk.d);
       return kind === "ed25519"
-        ? { kind, seed: secret, pub: ed25519PubFromSeed(secret) }
+        ? ed25519Private(secret)
         : { kind, priv: secret, pub: x25519PubFromPriv(secret) };
     }
     return { kind, pub: b64urlToBytes(jwk.x) };
@@ -1293,6 +1094,9 @@ function publicFromPrivateStruct(k) {
 }
 function makeKeyObject(type, struct) {
   const ko = new KeyObject(type, null);
+  if (type === "public" && struct.kind === "ed25519") {
+    struct.verify = __crypto.ed25519Verifier(struct.pub);
+  }
   ko._asym = struct;
   return ko;
 }
@@ -1350,6 +1154,7 @@ function keyDataToDer(norm) {
   return { der: p.der, label: p.label };
 }
 function createPublicKey(input) {
+  if (input instanceof KeyObject && input._type === "public") return input;
   const norm = normalizeKeyInput(input);
   if (norm.keyObject) {
     const src = norm.keyObject;
@@ -1374,6 +1179,7 @@ function createPublicKey(input) {
   return makeKeyObject("public", struct);
 }
 function createPrivateKey(input) {
+  if (input instanceof KeyObject && input._type === "private") return input;
   const norm = normalizeKeyInput(input);
   if (norm.keyObject) {
     if (norm.keyObject._type === "private") return norm.keyObject;
@@ -2065,7 +1871,7 @@ function signDigest(algorithm, data, keyLike) {
   const msg = toBytes(data);
   if (struct.kind === "ed25519") {
     if (algorithm != null) throw new Error("crypto.sign: algorithm must be null/undefined for Ed25519 keys");
-    return Buffer.from(ed25519Sign(struct.seed, msg));
+    return struct.sign(msg, Buffer.prototype);
   }
   if (struct.kind === "x25519") throw new Error("crypto.sign: X25519 keys cannot sign");
   if (algorithm == null) throw new Error(`crypto.sign: a digest algorithm is required for ${struct.kind} keys`);
@@ -2083,7 +1889,7 @@ function verifyDigest(algorithm, data, keyLike, signature) {
   const sig = toBytes(signature);
   if (struct.kind === "ed25519") {
     if (algorithm != null) throw new Error("crypto.verify: algorithm must be null/undefined for Ed25519 keys");
-    return ed25519Verify(struct.pub, msg, sig);
+    return struct.verify(msg, sig);
   }
   if (struct.kind === "x25519") throw new Error("crypto.verify: X25519 keys cannot verify");
   if (algorithm == null) throw new Error(`crypto.verify: a digest algorithm is required for ${struct.kind} keys`);
@@ -2219,7 +2025,7 @@ function makeKeyPair(privStruct) {
 }
 function generateEd25519() {
   const seed = Uint8Array.from(randomBytes(32));
-  return { kind: "ed25519", seed, pub: ed25519PubFromSeed(seed) };
+  return ed25519Private(seed);
 }
 function generateX25519() {
   const priv = Uint8Array.from(randomBytes(32));

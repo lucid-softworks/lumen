@@ -1,5 +1,7 @@
-//! Symmetric crypto primitives for `node:crypto`, hand-rolled and dependency-free (the workspace
-//! is zero-dep by identity). This backs the JS glue in `src/js/crypto.js`:
+//! Dependency-free primitives for `node:crypto` in `src/js/crypto.js`.
+//!
+//! - Incremental SHA-256 shared with Web Crypto, the SHA-512 family, and Ed25519.
+//!   Native closures hold hash state and key-specific tables for their JS owners.
 //!
 //! - AES-128/192/256 block cipher (FIPS 197), with the ECB / CBC / CTR / GCM modes Node exposes as
 //!   `aes-<bits>-<mode>`. GCM includes GHASH, the authentication tag, AAD and variable tag/IV
@@ -8,11 +10,11 @@
 //!   wrapping stays in JS (it already has a bit-exact PBKDF2), so this op only does the ROMix pass
 //!   over the pre-expanded block — the expensive, memory-hard part that must be native to be fast.
 //!
-//! Every value here is verified bit-exact against Node v22 (`node -e`) by the probe/tests. The
-//! padding, streaming and error semantics live in the JS `Cipheriv`/`Decipheriv` classes; the ops
-//! below are pure one-shot transforms over whole messages.
+//! Cipher padding, streaming and error handling live in the JS cipher classes.
 
-use std::sync::OnceLock;
+mod ed25519;
+use lumen_host::sha256::Sha256;
+use std::{cell::RefCell, rc::Rc, sync::OnceLock};
 
 use lumen_host::{ops, Ctx, OpDecl, Value};
 
@@ -26,6 +28,9 @@ pub const CRYPTO_OPS: &[OpDecl] = ops![
     "gcmInit" (2) => op_gcm_init,
     "gcmTag" (4) => op_gcm_tag,
     "scryptRomix" (3) => op_scrypt_romix,
+    "sha256" (0) => |ctx, _, _| Ok(hash_state(ctx, Sha256::default())),
+    "ed25519Private" (1) => op_ed25519_private,
+    "ed25519Verifier" (1) => op_ed25519_verifier,
     "sha512" (2) => op_sha512,
 ];
 
@@ -822,8 +827,94 @@ fn op_gcm_tag(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     ctx.make_uint8array(&tag)
 }
 
-/// `sha512(variant, data)` — one-shot SHA-512-family digest.
-/// Variant: 0 = sha512, 1 = sha384, 2 = sha512-224, 3 = sha512-256.
+fn hash_state(ctx: &Ctx, hash: Sha256) -> Value {
+    let state = RefCell::new(hash);
+    ctx.new_native_fn(
+        "sha256",
+        1,
+        Rc::new(move |ctx, _, args| {
+            // No argument forks the hash. Null finishes it. All other inputs
+            // are consumed immediately, including mutable Buffer views.
+            match args.first() {
+                None => return Ok(hash_state(ctx, state.borrow().clone())),
+                Some(Value::Null) => {
+                    let digest = state.borrow().clone().finalize();
+                    return output(ctx, args, &digest);
+                }
+                Some(Value::Str(s)) => {
+                    let text = s.as_str();
+                    if text.is_ascii() {
+                        state.borrow_mut().update(text.as_bytes());
+                    } else {
+                        // Decode Lumen’s internal surrogate representation and replace
+                        // unpaired UTF-16 units as Node’s UTF-8 encoder does.
+                        let units = lumen_host::string_utf16_units(text);
+                        state
+                            .borrow_mut()
+                            .update(String::from_utf16_lossy(&units).as_bytes());
+                    }
+                }
+                _ => {
+                    let chunk = bytes_arg(ctx, args, 0)
+                        .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+                    state.borrow_mut().update(&chunk);
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+    )
+}
+
+fn op_ed25519_private(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let seed = bytes_arg(ctx, args, 0)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+    let seed = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| ctx.make_error("Error", "Invalid Ed25519 seed length"))?;
+    let key = ed25519::SigningKey::new(seed);
+    let public = ctx.make_uint8array(&key.public)?;
+    let sign = ctx.new_native_fn(
+        "sign",
+        2,
+        Rc::new(move |ctx, _, args| {
+            let msg = bytes_arg(ctx, args, 0)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+            output(ctx, args, &key.sign(&msg))
+        }),
+    );
+    let result = ctx.new_object_with_proto(&Value::Null);
+    ctx.member_set(&result, "pub", public)?;
+    ctx.member_set(&result, "sign", sign)?;
+    Ok(result)
+}
+
+fn op_ed25519_verifier(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let public = bytes_arg(ctx, args, 0)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+    let key = std::cell::OnceCell::new();
+    Ok(ctx.new_native_fn(
+        "verify",
+        2,
+        Rc::new(move |ctx, _, args| {
+            let msg = bytes_arg(ctx, args, 0)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+            let sig = bytes_arg(ctx, args, 1)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))?;
+            let verifier =
+                key.get_or_init(|| ed25519::Verifier::new(public.as_slice().try_into().ok()?));
+            Ok(Value::Bool(
+                verifier.as_ref().is_some_and(|v| v.verify(&msg, &sig)),
+            ))
+        }),
+    ))
+}
+
+fn output(ctx: &mut Ctx, args: &[Value], data: &[u8]) -> Result<Value, Value> {
+    ctx.make_uint8array_with_proto(data, args.get(1).unwrap_or(&Value::Undefined))
+}
+
+/// One-shot SHA-512-family digest. Variant 0 = SHA-512, 1 = SHA-384, 2 = SHA-512/224, 3 = SHA-512/256.
 fn op_sha512(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().and_then(|v| v.as_num_opt()).unwrap_or(0.0) as u32;
     let data = bytes_arg(ctx, args, 1)

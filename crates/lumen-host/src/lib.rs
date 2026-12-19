@@ -30,6 +30,9 @@ pub use lumen::{Completion, EmbeddedIndex, Engine, ParseError};
 /// DEFLATE/zlib/gzip codec (std-only), shared by web CompressionStream and node:zlib.
 pub mod deflate;
 
+/// SHA-256 shared by Web Crypto and node:crypto.
+pub mod sha256;
+
 /// Brotli (RFC 7932) codec (std-only), for node:zlib brotli* APIs.
 pub mod brotli;
 

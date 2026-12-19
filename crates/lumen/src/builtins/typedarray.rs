@@ -1612,10 +1612,6 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
         },
         _ => i.extra_protos.get(kind.name()).cloned(),
     };
-    let obj = Object::new(proto);
-    let p = Rc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
-    obj.borrow().ic_plain.set(false);
     let info = TaInfo {
         buffer: buf_ptr,
         offset,
@@ -1623,23 +1619,67 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
         kind,
         track,
     };
-    // length / byteLength / byteOffset / buffer / BYTES_PER_ELEMENT are inherited accessors+constants,
-    // not own properties: length/byteLength/byteOffset are computed in get_member, the buffer object
-    // is kept in a side table, and BYTES_PER_ELEMENT lives on the prototype.
-    use crate::interpreter::buffers::Backing;
     let Value::Obj(buffer) = buf_val else {
         unreachable!()
     };
-    let backing = if private {
-        // Do not register unpinned bytes across a throwing prototype read.
+    // Do not register unpinned bytes across a throwing prototype read.
+    let bytes = private.then(|| vec![0u8; len * es]);
+    Ok(new_view(i, proto, info, buffer, bytes))
+}
+
+fn new_view(
+    i: &mut Interp,
+    proto: Option<Gc>,
+    info: TaInfo,
+    buffer: Gc,
+    private_bytes: Option<Vec<u8>>,
+) -> Value {
+    use crate::interpreter::buffers::Backing;
+    let obj = Object::new(proto);
+    let p = Rc::as_ptr(&obj) as usize;
+    i.gc_pin(&obj);
+    obj.borrow().ic_plain.set(false);
+    let backing = if let Some(bytes) = private_bytes {
         i.track_private_view(p);
-        i.array_buffers.insert(buf_ptr, vec![0u8; len * es]);
+        i.array_buffers.insert(info.buffer, bytes);
         Backing::Private(buffer)
     } else {
         Backing::Published(buffer)
     };
     i.typed_arrays.insert(p, (info, backing));
-    Ok(Value::Obj(obj))
+    Value::Obj(obj)
+}
+
+impl Interp {
+    /// Make a fresh byte view with the host's prototype (e.g. Node Buffer)
+    /// without calling a user constructor or allocating intermediate views.
+    pub fn make_uint8array_with_proto(
+        &mut self,
+        bytes: &[u8],
+        proto: &Value,
+    ) -> Result<Value, Value> {
+        let Some(proto) = proto.as_obj() else {
+            return Err(self.make_error("TypeError", "Expected a byte array prototype"));
+        };
+        if bytes.len() > MAX_BUFFER_BYTES {
+            return Err(self.make_error("RangeError", "Invalid typed array length"));
+        }
+        let buffer = Object::new(self.extra_protos.get("ArrayBuffer").cloned());
+        let info = TaInfo {
+            buffer: Rc::as_ptr(&buffer) as usize,
+            offset: 0,
+            len: bytes.len(),
+            kind: TaKind::U8,
+            track: false,
+        };
+        Ok(new_view(
+            self,
+            Some(proto.clone()),
+            info,
+            buffer,
+            Some(bytes.to_vec()),
+        ))
+    }
 }
 
 fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
