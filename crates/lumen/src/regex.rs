@@ -1,7 +1,7 @@
 //! A from-scratch regular-expression engine (no dependencies).
 //!
 //! Pipeline: [`parse`] turns a pattern string into a [`Node`] AST, `compile` lowers it to a flat
-//! [`Inst`] program, and [`Regex::exec_at`] runs a recursive backtracking matcher over it. Supports
+//! [`Inst`] program, and [`Regex::exec_text_shared`] runs an iterative backtracking matcher over it. Supports
 //! the commonly-used syntax: literals, `.`, character classes (`[...]`, `\d\w\s` and negations),
 //! anchors (`^ $ \b \B`), quantifiers (`* + ? {n} {n,} {n,m}`, greedy + lazy), groups (capturing,
 //! `(?:)`), alternation, backreferences, and lookahead (`(?= )` / `(?! )`), with the `g i m s y`
@@ -143,7 +143,7 @@ enum Inst {
         prog: Rc<Vec<Inst>>,
     },
     /// A repeated single-character matcher (`a*`, `\w+`, `.{2,5}`, `\p{L}+`). Consumed iteratively so
-    /// a long run doesn't recurse once per character (which overflows the backtracking depth limit).
+    /// a long run needs only one retry record.
     Many {
         rep: Rep,
         min: usize,
@@ -1245,7 +1245,7 @@ impl Regex {
             caps: scratch.caps,
             marks: scratch.marks,
             steps: 0,
-            depth: 0,
+            stack: scratch.stack,
             back: false,
             flags: scratch.flags,
             unicode: self.unicode,
@@ -1321,6 +1321,13 @@ impl Regex {
         };
         MATCH_SCRATCH.with(|s| {
             *s.borrow_mut() = Some(MatchScratch {
+                // Reuse small stacks without retaining a pathological high-water mark.
+                stack: if m.stack.capacity() <= 4096 {
+                    m.stack.clear();
+                    m.stack
+                } else {
+                    Vec::new()
+                },
                 caps: m.caps,
                 marks: m.marks,
                 flags: m.flags,
@@ -1334,9 +1341,10 @@ impl Regex {
     }
 }
 
-/// Recycled matcher working buffers (see `Regex::exec_at`).
+/// Recycled matcher working buffers (see `Regex::exec_text_shared`).
 #[derive(Default)]
 struct MatchScratch {
+    stack: Vec<Frame>,
     caps: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
     flags: Vec<(bool, bool, bool)>,
@@ -2800,10 +2808,8 @@ fn compile_class(cc: &CharClass) -> CharClass {
 // Backtracking matcher
 // ---------------------------------------------------------------------------------------------
 
-/// Recursion-depth ceiling for the backtracking matcher (separate from the step budget): a long
-/// input against a greedy quantifier recurses once per consumed char, which would overflow the
-/// native stack on big inputs.
-const MAX_MATCH_DEPTH: u32 = 3000;
+mod backtrack;
+use backtrack::Frame;
 
 fn find_ascii_literal(
     subject: &[u8],
@@ -2957,7 +2963,7 @@ struct Matcher<I: ReInput> {
     caps: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
     steps: u64,
-    depth: u32,
+    stack: Vec<Frame>,
     /// Matching direction: a lookbehind body (compiled from the reversed AST) consumes leftward.
     back: bool,
     /// `(icase, multiline, dotall)` stack — the base flags, plus an entry per active `(?ims-ims:…)`
@@ -3183,378 +3189,6 @@ impl<I: ReInput> Matcher<I> {
             }
         }
         None
-    }
-
-    fn run(&mut self, prog: &[Inst], pc: usize, pos: usize) -> bool {
-        if self.depth > MAX_MATCH_DEPTH || self.steps > STEP_LIMIT {
-            self.steps = STEP_LIMIT + 1;
-            return false;
-        }
-        self.depth += 1;
-        let r = self.run_inner(prog, pc, pos);
-        self.depth -= 1;
-        r
-    }
-
-    fn run_inner(&mut self, prog: &[Inst], mut pc: usize, mut pos: usize) -> bool {
-        // Straight-line regexp bytecode is overwhelmingly common. Execute it iteratively and
-        // reserve Rust recursion for genuine backtracking points and state that needs rollback.
-        // Besides avoiding a host call per character, this keeps the semantic step budget exact.
-        loop {
-            self.steps += 1;
-            if self.steps > STEP_LIMIT {
-                return false;
-            }
-            match &prog[pc] {
-                Inst::Match => return true,
-                Inst::Char(c) => match self.step(pos) {
-                    Some((e, next)) if self.eqc_uu(e, *c) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Any => match self.step(pos) {
-                    Some((e, next)) if self.dotall() || !is_line_terminator_u32(e) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Class(cc) => match self.step(pos) {
-                    Some((e, next)) if cc.matches(e, self.icase(), self.unicode) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Save(slot) => {
-                    let slot = *slot;
-                    // At the root of an attempt there is no caller to roll
-                    // back to. The scan clears all slots before its next try.
-                    if self.depth == 1 {
-                        self.caps[slot] = Some(pos);
-                        pc += 1;
-                        continue;
-                    }
-                    let old = self.caps[slot];
-                    self.caps[slot] = Some(pos);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.caps[slot] = old;
-                        false
-                    };
-                }
-                Inst::Split(a, b) => {
-                    let (a, b) = (*a, *b);
-                    // When the alternatives start with different literals
-                    // at most one can succeed. Stay in the current frame.
-                    if let (Inst::Char(x), Inst::Char(y)) = (&prog[a], &prog[b]) {
-                        if x != y && !self.icase() {
-                            let Some((c, next)) = self.step(pos) else {
-                                return false;
-                            };
-                            pc = if c == *x {
-                                a + 1
-                            } else if c == *y {
-                                b + 1
-                            } else {
-                                return false;
-                            };
-                            self.steps += 1;
-                            pos = next;
-                            continue;
-                        }
-                    }
-                    return self.run(prog, a, pos) || self.run(prog, b, pos);
-                }
-                Inst::SetMark(id) => {
-                    let id = *id;
-                    let old = self.marks[id];
-                    self.marks[id] = Some(pos);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.marks[id] = old;
-                        false
-                    };
-                }
-                Inst::CheckProgress(id) => {
-                    if self.marks[*id] == Some(pos) {
-                        return false;
-                    } else {
-                        pc += 1;
-                        continue;
-                    }
-                }
-                Inst::Many {
-                    rep,
-                    min,
-                    max,
-                    greedy,
-                } => {
-                    let (min, max, greedy) = (*min, *max, *greedy);
-                    // A lazy repeat can finish at its minimum. Scanning the full
-                    // suffix first makes repeated short matches quadratic.
-                    let room = if self.back {
-                        pos
-                    } else {
-                        self.input.len() - pos
-                    };
-                    let limit = max.unwrap_or(room).min(room);
-                    if min > limit {
-                        return false;
-                    }
-                    let cap = if greedy { limit } else { min };
-                    let back = self.back;
-                    let idx = |k: usize| if back { pos - 1 - k } else { pos + k };
-                    let mut avail = 0;
-                    // Hoist the active flags and class dispatch out of the
-                    // ASCII run. Resume the ordinary predicate at a wide element.
-                    if let Rep::Class(class) = rep {
-                        if !self.icase() && class.props.is_empty() {
-                            let bits = class.ascii;
-                            while avail < cap {
-                                let c = self.input.at(idx(avail));
-                                if c >= 128 || bits[(c >> 6) as usize] & (1 << (c & 63)) == 0 {
-                                    break;
-                                }
-                                avail += 1;
-                            }
-                        }
-                    }
-                    while avail < cap && self.rep_matches(rep, self.input.at(idx(avail))) {
-                        avail += 1;
-                    }
-                    self.steps += avail as u64;
-                    if self.steps > STEP_LIMIT || avail < min {
-                        return false;
-                    }
-                    // A fixed count has no alternatives. A greedy run also
-                    // cannot give back a character to a disjoint literal,
-                    // even across capture boundaries.
-                    let disjoint_literal = || {
-                        let mut next = pc + 1;
-                        while matches!(prog.get(next), Some(Inst::Save(_))) {
-                            next += 1;
-                        }
-                        let excludes = |at| matches!(prog.get(at), Some(Inst::Char(c)) if !self.rep_matches(rep, *c));
-                        match prog.get(next) {
-                            Some(Inst::Split(a, b)) => excludes(*a) && excludes(*b),
-                            _ => excludes(next),
-                        }
-                    };
-                    if min == limit
-                        || (greedy && (avail == min || (!self.icase() && disjoint_literal())))
-                    {
-                        pos = if back { pos - avail } else { pos + avail };
-                        pc += 1;
-                        continue;
-                    }
-                    // Backtrack the count (greedy: high→min; lazy: min→high), recursing only on the
-                    // continuation, so a run of N characters costs O(N) here plus one match per attempt.
-                    let cont = |m: &mut Self, n: usize| {
-                        let p = if m.back { pos - n } else { pos + n };
-                        m.run(prog, pc + 1, p)
-                    };
-                    if greedy {
-                        let mut n = avail;
-                        loop {
-                            if cont(self, n) {
-                                return true;
-                            }
-                            if self.steps > STEP_LIMIT || n == min {
-                                return false;
-                            }
-                            n -= 1;
-                        }
-                    } else {
-                        let mut n = min;
-                        loop {
-                            let candidate = if self.back { pos - n } else { pos + n };
-                            if self.continuation_viable(prog, pc + 1, candidate, 16, 0)
-                                != Some(false)
-                                && cont(self, n)
-                            {
-                                return true;
-                            }
-                            self.steps += 1;
-                            if self.steps > STEP_LIMIT
-                                || n == limit
-                                || !self.rep_matches(rep, self.input.at(idx(n)))
-                            {
-                                return false;
-                            }
-                            n += 1;
-                        }
-                    }
-                }
-                Inst::PushFlags(i, m, s) => {
-                    let cur = *self.flags.last().unwrap();
-                    let new = (i.unwrap_or(cur.0), m.unwrap_or(cur.1), s.unwrap_or(cur.2));
-                    self.flags.push(new);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.flags.pop();
-                        false
-                    };
-                }
-                Inst::PopFlags => {
-                    let popped = self.flags.pop().unwrap();
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.flags.push(popped);
-                        false
-                    };
-                }
-                Inst::Jmp(t) => {
-                    pc = *t;
-                    continue;
-                }
-                Inst::AssertStart => {
-                    let ok = pos == 0
-                        || (self.multiline() && is_line_terminator_u32(self.input.at(pos - 1)));
-                    if !ok {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::AssertEnd => {
-                    let ok = pos == self.input.len()
-                        || (self.multiline() && is_line_terminator_u32(self.input.at(pos)));
-                    if !ok {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::WordBoundary(want) => {
-                    let (icase, unicode) = (self.icase(), self.unicode);
-                    let before = pos > 0 && is_word_ic(self.input.at(pos - 1), icase, unicode);
-                    let after =
-                        pos < self.input.len() && is_word_ic(self.input.at(pos), icase, unicode);
-                    let boundary = before != after;
-                    if boundary != *want {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::Backref(g) => {
-                    let g = *g;
-                    if g == 0 || 2 * g + 1 >= self.caps.len() {
-                        pc += 1; // invalid group: matches empty
-                        continue;
-                    }
-                    match (self.caps[2 * g], self.caps[2 * g + 1]) {
-                        (Some(a), Some(b)) => {
-                            let (a, b) = (a.min(b), a.max(b));
-                            let n = b - a;
-                            let start = if self.back {
-                                if pos < n {
-                                    return false;
-                                }
-                                pos - n
-                            } else {
-                                if pos + n > self.input.len() {
-                                    return false;
-                                }
-                                pos
-                            };
-                            if !(0..n).all(|index| {
-                                self.eqc_uu(self.input.at(start + index), self.input.at(a + index))
-                            }) {
-                                return false;
-                            }
-                            pos = if self.back { pos - n } else { pos + n };
-                            pc += 1;
-                            continue;
-                        }
-                        _ => {
-                            pc += 1; // unset group matches empty
-                            continue;
-                        }
-                    }
-                }
-                Inst::BackrefAlt(idxs) => {
-                    // At most one same-named group can have captured; match through that one.
-                    let g = idxs.iter().copied().find(|&g| {
-                        2 * g + 1 < self.caps.len()
-                            && self.caps[2 * g].is_some()
-                            && self.caps[2 * g + 1].is_some()
-                    });
-                    match g {
-                        None => {
-                            pc += 1; // no group captured: matches empty
-                            continue;
-                        }
-                        Some(g) => {
-                            let (a, b) = (self.caps[2 * g].unwrap(), self.caps[2 * g + 1].unwrap());
-                            let (a, b) = (a.min(b), a.max(b));
-                            let n = b - a;
-                            let start = if self.back {
-                                if pos < n {
-                                    return false;
-                                }
-                                pos - n
-                            } else {
-                                if pos + n > self.input.len() {
-                                    return false;
-                                }
-                                pos
-                            };
-                            if !(0..n).all(|index| {
-                                self.eqc_uu(self.input.at(start + index), self.input.at(a + index))
-                            }) {
-                                return false;
-                            }
-                            pos = if self.back { pos - n } else { pos + n };
-                            pc += 1;
-                            continue;
-                        }
-                    }
-                }
-                Inst::ClearCaps(lo, hi) => {
-                    let (lo, hi) = (*lo, *hi);
-                    let saved: Vec<Option<usize>> = self.caps[2 * lo..2 * hi + 2].to_vec();
-                    for slot in &mut self.caps[2 * lo..2 * hi + 2] {
-                        *slot = None;
-                    }
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.caps[2 * lo..2 * hi + 2].copy_from_slice(&saved);
-                        false
-                    };
-                }
-                Inst::Look { negate, prog: sub } | Inst::LookBehind { negate, prog: sub } => {
-                    let saved = self.caps.clone();
-                    // Each assertion sets its own direction, even inside another lookaround.
-                    let behind = matches!(prog[pc], Inst::LookBehind { .. });
-                    let saved_back = std::mem::replace(&mut self.back, behind);
-                    let matched = self.run(sub, 0, pos);
-                    self.back = saved_back;
-                    if *negate {
-                        self.caps = saved;
-                        return !matched && self.run(prog, pc + 1, pos);
-                    }
-                    // Positive captures are visible to the continuation, but must be discarded
-                    // if we backtrack past the assertion.
-                    if matched && self.run(prog, pc + 1, pos) {
-                        return true;
-                    }
-                    self.caps = saved;
-                    return false;
-                }
-            }
-        }
     }
 }
 
