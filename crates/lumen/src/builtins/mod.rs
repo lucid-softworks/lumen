@@ -3224,7 +3224,30 @@ fn new_promise_capability_full(
     Ok((promise, resolve, reject))
 }
 
-/// `Promise.all` per-element fulfill reaction. `args = [resultPromise, index, value]`.
+/// Intrinsic reactions run once, so only the exposed callback needs [[AlreadyCalled]].
+pub(crate) fn promise_all_job(
+    i: &mut Interp,
+    state: Value,
+    index: usize,
+    value: Value,
+    fulfilled: bool,
+) {
+    let key = if fulfilled { "__resolve" } else { "__reject" };
+    let callback = state
+        .as_obj()
+        .unwrap()
+        .borrow()
+        .props
+        .get(key)
+        .unwrap()
+        .value();
+    if fulfilled {
+        let _ = promise_all_record(i, state, index, value, callback);
+    } else {
+        let _ = i.call(callback, Value::Undefined, &[value]);
+    }
+}
+
 fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let state = arg(args, 0);
     let idx = ab(i.to_number(&arg(args, 1)))? as usize;
@@ -3241,6 +3264,16 @@ fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<V
         }
         set_internal(o, "__called", Value::Bool(true));
     }
+    promise_all_record(i, state, idx, value, resolve_fn)
+}
+
+fn promise_all_record(
+    i: &mut Interp,
+    state: Value,
+    idx: usize,
+    value: Value,
+    resolve_fn: Value,
+) -> Result<Value, Value> {
     let results = ab(i.get_member(&state, "__results"))?;
     // CreateDataProperty: a direct own data property, so Array.prototype index setters aren't invoked.
     if let Value::Obj(o) = &results {

@@ -1302,15 +1302,21 @@ pub enum Reaction {
         result: Value,
     },
     Await(Value),
+    All {
+        state: Gc,
+        index: usize,
+    },
 }
 
 impl Reaction {
     pub fn job(self, value: Value, fulfilled: bool) -> Job {
         let (handler, result) = match self {
-            Self::Then { on_f, on_r, result } => {
-                (Some(if fulfilled { on_f } else { on_r }), result)
-            }
-            Self::Await(promise) => (None, promise),
+            Self::Then { on_f, on_r, result } => (
+                JobHandler::Call(if fulfilled { on_f } else { on_r }),
+                result,
+            ),
+            Self::Await(promise) => (JobHandler::Await, promise),
+            Self::All { state, index } => (JobHandler::All(index), Value::Obj(state)),
         };
         Job {
             handler,
@@ -1321,10 +1327,16 @@ impl Reaction {
     }
 }
 
+pub enum JobHandler {
+    Call(Value),
+    Await,
+    All(usize),
+}
+
 /// A queued microtask: running one promise reaction.
 pub struct Job {
-    /// None resumes an async function. Some(undefined) is an ordinary forwarding reaction.
-    pub handler: Option<Value>,
+    pub handler: JobHandler,
+    /// Dependent promise or shared Promise.all state.
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,

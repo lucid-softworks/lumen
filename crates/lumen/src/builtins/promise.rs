@@ -2,6 +2,49 @@
 
 use super::*;
 
+fn intrinsic(i: &Interp, value: &Value, key: &str) -> bool {
+    value
+        .as_obj()
+        .is_some_and(|o| Rc::ptr_eq(o, &i.extra_protos[key]))
+}
+
+fn then_constructor(i: &mut Interp, this: &Value) -> Result<Value, Value> {
+    if !i.is_promise_value(this) {
+        return Err(i.make_error(
+            "TypeError",
+            "Promise.prototype.then called on a non-Promise",
+        ));
+    }
+    let default_ctor = Value::Obj(i.extra_protos["%PromiseCtor%"].clone());
+    species_constructor(i, this, &default_ctor)
+}
+
+fn perform_then(
+    i: &mut Interp,
+    this: Value,
+    c: Value,
+    on_f: Value,
+    on_r: Value,
+) -> Result<Value, Value> {
+    // The intrinsic executor and resolver pair never escape. The reaction job
+    // already performs the same resolution (including thenable assimilation).
+    if intrinsic(i, &c, "%PromiseCtor%") {
+        return Ok(i.promise_then(&this, on_f, on_r));
+    }
+    let (result, res_f, rej_f) = new_promise_capability_full(i, &c)?;
+    if map_ptr(&result).map(|p| i.promises.contains_key(&p)) == Some(true) {
+        i.promise_then_into(&this, on_f, on_r, result.clone());
+    } else {
+        // The constructor produced a promise we don't manage: settle it through the
+        // capability's own resolve/reject functions via a native shadow promise.
+        let shadow = i.new_promise();
+        i.promise_then_into(&this, on_f, on_r, shadow.clone());
+        let dummy = i.new_promise();
+        i.promise_then_into(&shadow, res_f, rej_f, dummy);
+    }
+    Ok(result)
+}
+
 pub(super) fn install_promise(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("Promise", proto.clone());
@@ -12,27 +55,8 @@ pub(super) fn install_promise(it: &mut Interp) {
         );
     }
     it.def_method(&proto, "then", 2, |i, this, a| {
-        if map_ptr(&this).map(|p| i.promises.contains_key(&p)) != Some(true) {
-            return Err(i.make_error(
-                "TypeError",
-                "Promise.prototype.then called on a non-Promise",
-            ));
-        }
-        // The result promise is built by SpeciesConstructor(this, %Promise%) via NewPromiseCapability.
-        let default_ctor = ab(i.get_member(&Value::Obj(i.global.clone()), "Promise"))?;
-        let c = species_constructor(i, &this, &default_ctor)?;
-        let (result, res_f, rej_f) = new_promise_capability_full(i, &c)?;
-        if map_ptr(&result).map(|p| i.promises.contains_key(&p)) == Some(true) {
-            i.promise_then_into(&this, arg(a, 0), arg(a, 1), result.clone());
-        } else {
-            // The constructor produced a promise we don't manage: settle it through the
-            // capability's own resolve/reject functions via a native shadow promise.
-            let shadow = i.new_promise();
-            i.promise_then_into(&this, arg(a, 0), arg(a, 1), shadow.clone());
-            let dummy = i.new_promise();
-            i.promise_then_into(&shadow, res_f, rej_f, dummy);
-        }
-        Ok(result)
+        let c = then_constructor(i, &this)?;
+        perform_then(i, this, c, arg(a, 0), arg(a, 1))
     });
     it.def_method(&proto, "catch", 1, |i, this, a| {
         // Catch is `this.then(undefined, onRejected)` through the actual then method.
@@ -122,6 +146,11 @@ pub(super) fn install_promise(it: &mut Interp) {
                 }
             }
         }
+        if intrinsic(i, &t, "%PromiseCtor%") {
+            let promise = i.new_promise();
+            i.resolve_promise(&promise, v);
+            return Ok(promise);
+        }
         // NewPromiseCapability(C): resolution goes through the capability's own resolve.
         let (promise, resolve_fn, _reject_fn) = new_promise_capability_full(i, &t)?;
         ab(i.call(resolve_fn, Value::Undefined, &[v]))?;
@@ -163,6 +192,11 @@ pub(super) fn install_promise(it: &mut Interp) {
         let results = i.make_array(vec![]);
         let state = i.new_object();
         set_internal(&state, "__results", results.clone());
+        let native = intrinsic(i, &t, "%PromiseCtor%");
+        if native {
+            set_internal(&state, "__resolve", resolve_fn.clone());
+            set_internal(&state, "__reject", reject_fn.clone());
+        }
         // remainingElementsCount starts at 1; each element increments, the loop end decrements once.
         set_internal(&state, "__remaining", Value::Num(1.0));
         let mut idx = 0usize;
@@ -195,18 +229,6 @@ pub(super) fn install_promise(it: &mut Interp) {
                     return Ok(result);
                 }
             };
-            let already = i.new_object();
-            set_internal(&already, "__called", Value::Bool(false));
-            let on_f = make_bound(
-                i,
-                promise_all_element,
-                vec![
-                    Value::Obj(state.clone()),
-                    Value::Num(idx as f64),
-                    Value::Obj(already),
-                    resolve_fn.clone(),
-                ],
-            );
             // Subscribe via the resolved value's `.then`; a throwing getter/call closes the iterator.
             let then = match i.get_member(&p, "then") {
                 Ok(t) => t,
@@ -220,7 +242,45 @@ pub(super) fn install_promise(it: &mut Interp) {
                     return Ok(result);
                 }
             };
-            if let Err(e) = i.call(then, p, &[on_f, reject_fn.clone()]) {
+            let subscribe = || -> Result<(), Abrupt> {
+                // Only the intrinsic then with intrinsic species has an unobservable
+                // return promise. Read species once even when it selects a subclass.
+                let species = if native && intrinsic(i, &then, "%PromiseThen%") {
+                    let c = then_constructor(i, &p).map_err(Abrupt::Throw)?;
+                    if intrinsic(i, &c, "%PromiseCtor%") {
+                        i.attach_reaction(
+                            &p,
+                            crate::interpreter::Reaction::All {
+                                state: state.clone(),
+                                index: idx,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Some(c)
+                } else {
+                    None
+                };
+                let already = i.new_object();
+                set_internal(&already, "__called", Value::Bool(false));
+                let on_f = make_bound(
+                    i,
+                    promise_all_element,
+                    vec![
+                        Value::Obj(state.clone()),
+                        Value::Num(idx as f64),
+                        Value::Obj(already),
+                        resolve_fn.clone(),
+                    ],
+                );
+                if let Some(c) = species {
+                    perform_then(i, p, c, on_f, reject_fn.clone()).map_err(Abrupt::Throw)?;
+                } else {
+                    i.call(then, p, &[on_f, reject_fn.clone()])?;
+                }
+                Ok(())
+            };
+            if let Err(e) = subscribe() {
                 i.iterator_close(&iter);
                 let _ = i.call(
                     reject_fn.clone(),
@@ -540,6 +600,10 @@ pub(super) fn install_promise(it: &mut Interp) {
         Ok(promise)
     });
     install_species(it, &ctor);
+    let then = proto.borrow().props.get("then").unwrap().value();
+    it.extra_protos
+        .insert("%PromiseThen%", then.as_obj().unwrap().clone());
+    it.extra_protos.insert("%PromiseCtor%", ctor.clone());
     let resolve = ctor.borrow().props.get("resolve").unwrap().value();
     it.promise_intrinsics = [
         Rc::downgrade(&ctor),

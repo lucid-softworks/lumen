@@ -3617,7 +3617,7 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     self.microtasks.push_back(crate::interpreter::Job {
-                        handler: Some(runner),
+                        handler: JobHandler::Call(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
@@ -3759,17 +3759,24 @@ impl Interp {
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
-        let Some(handler) = job.handler else {
-            if let Value::Obj(obj) = &job.result {
-                use crate::coroutine::Resume;
-                let signal = if job.fulfilled {
-                    Resume::Next(job.value)
-                } else {
-                    Resume::Throw(job.value)
-                };
-                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+        let handler = match job.handler {
+            JobHandler::Call(handler) => handler,
+            JobHandler::All(index) => {
+                crate::builtins::promise_all_job(self, job.result, index, job.value, job.fulfilled);
+                return;
             }
-            return;
+            JobHandler::Await => {
+                if let Value::Obj(obj) = &job.result {
+                    use crate::coroutine::Resume;
+                    let signal = if job.fulfilled {
+                        Resume::Next(job.value)
+                    } else {
+                        Resume::Throw(job.value)
+                    };
+                    self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+                }
+                return;
+            }
         };
         if handler.is_callable() {
             match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {

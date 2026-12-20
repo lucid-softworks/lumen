@@ -9850,6 +9850,76 @@ fn promise_combinator_reject_noniterable() {
     );
 }
 #[test]
+fn promise_native_reactions_preserve_job_order() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [];
+            var p = Promise.resolve(1).then(x => {
+                log.push('handler');
+                return { get then() {
+                    log.push('get');
+                    return (res, rej) => { log.push('call'); res(x); rej(2); throw 3; };
+                }};
+            });
+            Promise.all([p, Promise.resolve(4)]).then(a => log.push(a.join('+')));
+            Promise.resolve().then(() => log.push('tick')).then(() => log.push('tick2'));
+            p.then(() => log.push('sibling'));
+            log.push('sync');
+            "#,
+            "log.join(',')"
+        ),
+        "sync,handler,get,tick,call,tick2,sibling,1+4"
+    );
+    assert_eq!(
+        after(
+            "var log=[]; Promise.all([Promise.reject('first'),Promise.reject('second')]).catch(e=>log.push(e)); Promise.resolve().then(()=>log.push('tick'))",
+            "log.join(',')"
+        ),
+        "tick,first"
+    );
+}
+
+#[test]
+fn promise_all_mixed_subscriptions_share_count() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(3);
+            Promise.resolve = x => x;
+            class Child extends Promise { constructor(f) { super(f); log.push('child'); } }
+            q.constructor = { get [Symbol.species]() { log.push('species'); return Child; } };
+            Promise.all([p, {then(f) { f(2); f(99); }}, q]).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "species,child,1+2+3"
+    );
+}
+
+#[test]
+fn promise_all_closes_iterator_on_throwing_species() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(0);
+            Object.defineProperty(Promise, Symbol.species, {configurable:true, get() {
+                log.push('species'); throw 'oops';
+            }});
+            var it = { [Symbol.iterator]() { return this; },
+                next() { return {value:p, done:log.length > 0}; },
+                return() { log.push('close'); return {}; } };
+            var result = Promise.all(it);
+            delete Promise[Symbol.species];
+            result.catch(e => log.push(e));
+            "#,
+            "log.join(',')"
+        ),
+        "species,close,oops"
+    );
+}
+
+#[test]
 fn promise_all_user_then() {
     let mut e = Engine::new();
     e.eval("var p=new Promise(function(){}); var err=new TypeError('x'); Object.defineProperty(p,'then',{value:function(){throw err}}); var r; Promise.all([p]).then(()=>r='F', reason=>r=(reason===err)?'OK':'wrong')", false).unwrap();
