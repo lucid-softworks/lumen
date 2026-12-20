@@ -36,8 +36,13 @@ pub(super) fn call(a: &mut Asm, label: usize, slot: usize) {
     if delta != 0 {
         a.mem(&[0x48, 0x8d], 0x92, delta)
     }
-    a.bytes(&[0xe8]);
-    a.rel32(label);
+    #[cfg(lumen_arm64)]
+    a.region_call(label);
+    #[cfg(lumen_x64)]
+    {
+        a.bytes(&[0xe8]);
+        a.rel32(label);
+    }
     if delta != 0 {
         a.mem(&[0x48, 0x8d], 0x92, -delta)
     }
@@ -1033,4 +1038,28 @@ fn leaf(a: &mut Asm, g: &Graph, c: &Chunk, start: usize, fail: usize) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(all(test, lumen_arm64))]
+#[test]
+fn allocation_guard_after_region_call_uses_comparison_flags() {
+    fn emit(after_call: bool) -> Vec<u8> {
+        let mut a = Asm::new();
+        let fail = a.label();
+        if after_call {
+            let callee = a.label();
+            a.bind(callee);
+            call(&mut a, callee, 2);
+        }
+        allocate(&mut a, 0, fail);
+        a.bind(fail);
+        a.finish().unwrap()
+    }
+
+    // Both guards branch the same distance. A preceding recursive call
+    // must not turn the arena limit check into a test of the graph miss bit.
+    let standalone = emit(false);
+    let after_call = emit(true);
+    let prologue = Asm::new().finish().unwrap().len();
+    assert!(after_call.ends_with(&standalone[prologue..]));
 }
