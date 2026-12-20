@@ -1142,8 +1142,8 @@ pub struct Interp {
     /// GlobalDeclarationInstantiation's cross-script clash checks.
     pub(crate) global_var_names: std::collections::HashSet<String>,
 
-    /// GC pins: one `Gc` clone per object that has an entry in a pointer-keyed side table
-    /// (typed_arrays, array_buffers, …). The pin keeps the object from being freed by
+    /// GC pins for pointer-keyed side tables (typed_arrays, array_buffers, …).
+    /// The proxy index holds its own pin. The pin keeps the object from being freed by
     /// plain refcounting — which would let a later allocation reuse its address and inherit the
     /// stale side-table entry — so the sweep can use pin membership to skip side-table probes
     /// for ordinary objects. The collection snapshot holds objects alive during eviction.
@@ -1166,8 +1166,8 @@ pub struct Interp {
     /// constructs unbounded dynamic patterns cannot retain them forever.
     pub(crate) regexp_programs:
         crate::fasthash::FastMap<String, crate::fasthash::FastMap<String, Rc<crate::regex::Regex>>>,
-    /// Proxy `(target, handler)` pairs, keyed by the proxy object's pointer.
-    pub(crate) proxies: crate::fasthash::FastMap<usize, (Value, Value)>,
+    /// The proxy index is also the GC pin. The proxy itself owns its target and handler.
+    pub(crate) proxies: crate::fasthash::FastMap<usize, Gc>,
     /// The active `new.target` for the function currently executing (Undefined outside a `new`).
     pub(crate) new_target: Value,
     /// The `new.target` to install for the next constructor invocation (set by `construct`).
@@ -3578,14 +3578,20 @@ impl Interp {
     /// The deferred-namespace evaluation trigger: most operations with a string key (and all
     /// key-less ones like [[OwnPropertyKeys]]) evaluate the module; symbol keys and the "then"
     /// property never do. Accessing a namespace whose module is mid-evaluation is a TypeError.
-    /// The proxy record for `ptr`, skipping the table probe entirely when no proxies exist
+    /// Read the proxy slots directly. Skip the borrow when no proxies exist
     /// (every prototype-chain hop asks).
     #[inline(always)]
-    pub(crate) fn proxy_at(&self, ptr: usize) -> Option<(Value, Value)> {
+    pub(crate) fn proxy_at(&self, obj: &Gc) -> Option<(Value, Value)> {
         if self.proxies.is_empty() {
             return None;
         }
-        self.proxies.get(&ptr).cloned()
+        match &obj.borrow().exotic {
+            Exotic::Proxy(slots) => Some((
+                Value::Obj(slots.target.clone()),
+                slots.handler.clone().map_or(Value::Null, Value::Obj),
+            )),
+            _ => None,
+        }
     }
 
     #[inline(always)]
@@ -3682,12 +3688,12 @@ impl Interp {
                     }
                 }
                 // String wrapper (`new String(...)`/`Object("...")`): own indexed chars + `length`.
-                if let Exotic::StrWrap(s) = o.borrow().exotic.clone() {
+                if let Exotic::StrWrap(s) = &o.borrow().exotic {
                     if key == "length" {
-                        return Ok(Value::Num(self.str_len(&s) as f64));
+                        return Ok(Value::Num(self.str_len(s) as f64));
                     }
                     if let Ok(i) = key.parse::<usize>() {
-                        if let Some(u) = self.unit_at(&s, i) {
+                        if let Some(u) = self.unit_at(s, i) {
                             return Ok(Value::Str(crate::jstr::unit_lstr(u)));
                         }
                     }
@@ -3708,7 +3714,7 @@ impl Interp {
                 }
                 // Proxy: invoke the `get` trap, or forward to the target.
                 if !self.proxies.is_empty() {
-                    if let Some((target, handler)) = self.proxy_at(ptr) {
+                    if let Some((target, handler)) = self.proxy_at(&o) {
                         let trap = self.get_member(&handler, "get")?;
                         if matches!(trap, Value::Undefined | Value::Null) {
                             // Forward to the target's [[Get]], preserving the original Receiver.
@@ -3780,8 +3786,7 @@ impl Interp {
             // A deferred namespace anywhere on the chain evaluates its module first.
             self.defer_trigger(&obj, Some(key))?;
             // A proxy anywhere on the chain handles the read itself (with the original receiver).
-            let ptr = Rc::as_ptr(&obj) as usize;
-            if let Some((target, handler)) = self.proxy_at(ptr) {
+            if let Some((target, handler)) = self.proxy_at(&obj) {
                 if matches!(handler, Value::Null) {
                     return Err(self.throw("TypeError", "cannot perform 'get' on a revoked proxy"));
                 }
@@ -4122,7 +4127,7 @@ impl Interp {
         }
         // Proxy: invoke the `set` trap, or forward to the target.
         if !self.proxies.is_empty() {
-            if let Some((target, handler)) = self.proxy_at(ptr) {
+            if let Some((target, handler)) = self.proxy_at(&obj) {
                 let trap = self.get_member(&handler, "set")?;
                 if matches!(trap, Value::Undefined | Value::Null) {
                     // Forward to the target's [[Set]], preserving the original Receiver.
@@ -4183,7 +4188,7 @@ impl Interp {
             self.defer_trigger(&o, Some(key))?;
             // A proxy on the chain handles the write itself (with the original receiver).
             let optr = Rc::as_ptr(&o) as usize;
-            if let Some((target, handler)) = self.proxies.get(&optr).cloned() {
+            if let Some((target, handler)) = self.proxy_at(&o) {
                 if matches!(handler, Value::Null) {
                     return Err(self.throw("TypeError", "cannot perform 'set' on a revoked proxy"));
                 }
@@ -4838,14 +4843,24 @@ impl Interp {
 
         // The snapshot reset internal counts. Count edges between heap nodes.
         for o in live {
+            // Object.prototype is always held by this interpreter. Count every
+            // reference, but only schedule a second walk if it can reach more.
+            let mut leaf = true;
             crate::value::gc_edges::visit(o, |p| {
+                leaf &= Rc::ptr_eq(p, &self.object_proto);
                 let pb = p.borrow();
                 pb.gc_internal.set(pb.gc_internal.get() + 1);
             });
             self.visit_scope_edges(o, |e| {
+                leaf = false;
                 if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                     s_internal[k] += 1;
                 }
+            });
+            o.borrow().gc_mark.set(if leaf {
+                GcMark::UnmarkedLeaf
+            } else {
+                GcMark::Unmarked
             });
         }
         for e in scopes {
@@ -4886,10 +4901,11 @@ impl Interp {
             });
         }
 
-        // A pin is bookkeeping, not a real holder: count it like an internal reference so a
-        // pinned-but-unreachable object is still collectable (the sweep evicts its entries).
-        for o in self.gc_pins.values() {
+        // Each index pins its keys. Count these bookkeeping references as internal.
+        for o in self.gc_pins.values().chain(self.proxies.values()) {
             let b = o.borrow();
+            // Pinned objects can own additional edges in side tables, e.g. Map entries.
+            b.gc_mark.set(GcMark::Unmarked);
             b.gc_internal.set(b.gc_internal.get() + 1);
         }
         // Roots: nodes with a reference from outside the heap graph (the Rust call stack, the
@@ -4899,6 +4915,12 @@ impl Interp {
         let sstack = &mut scratch.sstack;
         stack.clear();
         sstack.clear();
+        // Mark leaves without pushing a redundant second walk of their properties.
+        let mark_object = |o: &Gc, stack: &mut Vec<Gc>| {
+            if o.borrow().gc_mark.replace(GcMark::Marked) == GcMark::Unmarked {
+                stack.push(o.clone());
+            }
+        };
         let dump = std::env::var_os("LUMEN_GC_DUMP").is_some();
         let mut shown = 0;
         for (slot, o) in live.iter().enumerate() {
@@ -4908,9 +4930,8 @@ impl Interp {
             let internal = b.gc_internal.replace(slot as u32) as usize;
             let strong = Rc::strong_count(o);
             let root = strong > internal + 1;
-            b.gc_mark.set(root);
             if root {
-                stack.push(o.clone());
+                mark_object(o, stack);
                 if dump && shown < 60 {
                     let keys = b.props.diagnostic_keys();
                     eprintln!("[gc-dump] root strong={strong} internal={internal} props={keys:?}");
@@ -4951,11 +4972,7 @@ impl Interp {
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
-                let mut mark = |p: &Gc| {
-                    if !p.borrow().gc_mark.replace(true) {
-                        stack.push(p.clone());
-                    }
-                };
+                let mut mark = |p: &Gc| mark_object(p, stack);
                 crate::value::gc_edges::visit(&o, &mut mark);
                 let ptr = Rc::as_ptr(&o) as usize;
                 if !pending.is_empty() {
@@ -4970,7 +4987,10 @@ impl Interp {
                         for (key, value) in data.iter() {
                             let Value::Obj(value) = value else { continue };
                             if let Value::Obj(key) = key {
-                                if !key.borrow().gc_mark.get() {
+                                let b = key.borrow();
+                                if !b.gc_marked() {
+                                    // Even a leaf must drain its pending values if reached later.
+                                    b.gc_mark.set(GcMark::Unmarked);
                                     pending
                                         .entry(Rc::as_ptr(key) as usize)
                                         .or_default()
@@ -5005,22 +5025,14 @@ impl Interp {
                 }
             }
             if let Some(Value::Obj(o)) = &b.with_obj {
-                if !o.borrow().gc_mark.get() {
-                    o.borrow().gc_mark.set(true);
-                    stack.push(o.clone());
-                }
+                mark_object(o, stack);
             }
             for o in b.vars.deferred_prototypes() {
-                if !o.borrow().gc_mark.replace(true) {
-                    stack.push(o.clone());
-                }
+                mark_object(o, stack);
             }
             for bind in b.vars.resident_values() {
                 if let Value::Obj(o) = &bind.value {
-                    if !o.borrow().gc_mark.get() {
-                        o.borrow().gc_mark.set(true);
-                        stack.push(o.clone());
-                    }
+                    mark_object(o, stack);
                 }
                 if let Some((ie, _)) = bind.import_ref.as_deref() {
                     if let Some(&k) = sidx.get(&(Rc::as_ptr(ie) as usize)) {
@@ -5046,16 +5058,18 @@ impl Interp {
         #[cfg(not(target_arch = "wasm32"))]
         let mut garbage = 0usize;
         for o in live {
-            if !o.borrow().gc_mark.get() {
+            if !o.borrow().gc_marked() {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     garbage += 1;
                 }
                 let ptr = Rc::as_ptr(o) as usize;
                 // Module namespaces are retained in the module registry.
-                // All tables in the block below require a GC pin. The
-                // snapshot keeps the object alive through eviction.
+                // The snapshot keeps the object alive during side-table eviction.
                 self.deferred_ns.remove(&ptr);
+                if matches!(o.borrow().exotic, Exotic::Proxy(_)) {
+                    self.proxies.remove(&ptr);
+                }
                 if self.gc_pins.remove(&ptr).is_some() {
                     self.class_info.remove(&ptr);
                     self.map_data.remove(&ptr);
@@ -5069,7 +5083,6 @@ impl Interp {
                     }
                     self.data_views.remove(&ptr);
                     self.regexps.remove(&ptr);
-                    self.proxies.remove(&ptr);
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
                     self.shared_buffers.remove(&ptr);
@@ -5145,11 +5158,11 @@ impl Interp {
     pub(crate) fn get_function_realm_global(&mut self, obj: &Gc) -> Result<Option<usize>, Abrupt> {
         let mut cur = obj.clone();
         for _ in 0..64 {
-            if let Some((target, handler)) = self.proxies.get(&(Rc::as_ptr(&cur) as usize)) {
+            if let Some((target, handler)) = self.proxy_at(&cur) {
                 if matches!(handler, Value::Null) {
                     return Err(self.throw("TypeError", "proxy has been revoked"));
                 }
-                match target.clone() {
+                match target {
                     Value::Obj(t) => {
                         cur = t;
                         continue;
@@ -5269,8 +5282,7 @@ impl Interp {
         };
         // Proxy with an `apply` trap (or forward to the target).
         if !self.proxies.is_empty() {
-            if let Some((target, handler)) = self.proxies.get(&(Rc::as_ptr(&obj) as usize)).cloned()
-            {
+            if let Some((target, handler)) = self.proxy_at(&obj) {
                 let trap = self.get_member(&handler, "apply")?;
                 if matches!(trap, Value::Undefined | Value::Null) {
                     return self.call(target, this, args);
@@ -8402,8 +8414,7 @@ impl Interp {
         };
         // Proxy with a `construct` trap (or forward to the target).
         if !self.proxies.is_empty() {
-            if let Some((target, handler)) = self.proxies.get(&(Rc::as_ptr(&obj) as usize)).cloned()
-            {
+            if let Some((target, handler)) = self.proxy_at(&obj) {
                 let trap = self.get_member(&handler, "construct")?;
                 if matches!(trap, Value::Undefined | Value::Null) {
                     // Forward to the target's [[Construct]] with the original new.target.

@@ -300,14 +300,20 @@ impl Props {
         self.entries.iter().map(|(k, p)| (k, p))
     }
 
-    /// Every live property value, including keyless packed elements (for GC tracing).
-    pub(crate) fn values(&self) -> impl Iterator<Item = &Property> {
-        self.elems
-            .packed_ref()
-            .into_iter()
-            .flat_map(|p| p.iter())
-            .filter(|p| !p.is_empty())
-            .chain(self.entries.iter().map(|(_, p)| p))
+    /// Trace the two stores separately so small named records don't pay
+    /// for the packed-element iterator on every property.
+    #[inline]
+    pub(in crate::value) fn visit_values(&self, mut visit: impl FnMut(&Property)) {
+        if let Some(packed) = self.elems.packed_ref() {
+            for property in packed {
+                if !property.is_empty() {
+                    visit(property);
+                }
+            }
+        }
+        for (_, property) in self.entries.iter() {
+            visit(property);
+        }
     }
 
     pub(crate) fn highest_nonconfig_index_from(&self, from: usize) -> Option<usize> {

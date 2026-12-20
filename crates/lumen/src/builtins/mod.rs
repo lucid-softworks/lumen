@@ -669,7 +669,7 @@ pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
 /// If `v` is a Proxy, its (target, handler) pair.
 pub(crate) fn proxy_pair(i: &Interp, v: &Value) -> Option<(Value, Value)> {
     if let Value::Obj(o) = v {
-        i.proxies.get(&(Rc::as_ptr(o) as usize)).cloned()
+        i.proxy_at(o)
     } else {
         None
     }
@@ -1893,13 +1893,13 @@ fn ctor_realm_proto(i: &mut Interp, nt: &Value, default_proto: &str) -> Result<O
     let mut ntobj: Gc = o.clone();
     // GetFunctionRealm unwraps bound functions and (unrevoked) proxies to their targets.
     for _ in 0..64 {
-        if let Some((target, handler)) = i.proxies.get(&(Rc::as_ptr(&ntobj) as usize)) {
+        if let Some((target, handler)) = i.proxy_at(&ntobj) {
             if matches!(handler, Value::Null) {
                 return Err(i.make_error("TypeError", "cannot get the realm of a revoked proxy"));
             }
             match target {
                 Value::Obj(t) => {
-                    ntobj = t.clone();
+                    ntobj = t;
                     continue;
                 }
                 _ => return Ok(None),

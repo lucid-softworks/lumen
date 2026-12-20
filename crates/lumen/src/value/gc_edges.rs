@@ -9,6 +9,12 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(proto) = &object.proto {
         edge(proto);
     }
+    if let super::Exotic::Proxy(slots) = &object.exotic {
+        edge(&slots.target);
+        if let Some(handler) = &slots.handler {
+            edge(handler);
+        }
+    }
     if let super::Exotic::Promise(state) = &object.exotic {
         use crate::interpreter::Reaction;
         let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {
@@ -50,9 +56,9 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
             return;
         }
     }
-    for property in object.props.values() {
-        property.visit_edges(&mut edge);
-    }
+    object
+        .props
+        .visit_values(|property| property.visit_edges(&mut edge));
     if let Callable::Bound(bound) = &object.call {
         edge(&bound.target);
         if let Value::Obj(object) = &bound.this {
@@ -99,6 +105,7 @@ impl Property {
         }
     }
 
+    #[inline(always)]
     fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
         self.with_object(&mut *edge);
         if let Some(Value::Obj(object)) = self.getter() {
@@ -157,6 +164,30 @@ mod tests {
         assert_eq!(Rc::strong_count(&target), before + 3);
         refs.clear();
         assert_eq!(Rc::strong_count(&target), before);
+    }
+
+    #[test]
+    fn visits_packed_and_named_edges_once_per_reference() {
+        use crate::value::{Exotic, Props};
+
+        let element = Object::new(None);
+        let named = Object::new(None);
+        for len in [3, Props::INLINE_CAPACITY + 1] {
+            let mut props = Props::packed_builtin_array((0..len).map(|i| {
+                if i == 0 || i == len - 1 {
+                    Value::Obj(element.clone())
+                } else {
+                    Value::Empty
+                }
+            }));
+            props.insert("extra", Property::plain(Value::Obj(named.clone())));
+            let array = Object::new_with_parts(None, props, Exotic::Array);
+            let mut refs = Vec::new();
+            visit(&array, |o| refs.push(o.clone()));
+            assert_eq!(refs.len(), 3);
+            assert_eq!(refs.iter().filter(|o| Rc::ptr_eq(o, &element)).count(), 2);
+            assert_eq!(refs.iter().filter(|o| Rc::ptr_eq(o, &named)).count(), 1);
+        }
     }
 
     #[test]

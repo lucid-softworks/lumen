@@ -16367,6 +16367,79 @@ fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
 }
 
 #[test]
+fn gc_traces_proxy_targets_and_handlers_and_reclaims_cycles() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.proxies.len();
+    let result = engine
+        .eval(
+            r#"
+        function get(target, key) { return target[key] + this.offset; }
+        function build() {
+            const target = {}, handler = {}, both = {};
+            target.proxy = new Proxy(target, {});
+            handler.proxy = new Proxy({}, handler);
+            both.proxy = new Proxy(both, both);
+            return new Proxy({ n: 40 }, { get, offset: 2 });
+        }
+        let retained = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.proxies.len(), initial + 4);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial + 1);
+    let result = engine
+        .eval("let answer = retained.n; retained = null; answer", false)
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial);
+}
+
+#[test]
+fn gc_rechecks_proxy_edges_after_mutation_and_revocation() {
+    assert_eq!(
+        run(r#"
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        $262.gc();
+        proxy.child = { answer: 42 };
+        $262.gc();
+        const answer = proxy.child.answer;
+        revoke();
+        $262.gc();
+        let revoked = false;
+        try { proxy.child; } catch (e) { revoked = e instanceof TypeError; }
+        [answer, revoked].join()
+        "#),
+        "42,true"
+    );
+}
+
+#[test]
+fn gc_follows_pending_weak_map_values_through_leaf_keys() {
+    assert_eq!(
+        run(r#"
+        const links = new WeakMap(), root = {};
+        function fill() {
+            const first = {}, last = {};
+            // Visit each dependent entry before the entry that makes its key live.
+            links.set(last, { answer: 42 });
+            links.set(first, last);
+            links.set(root, first);
+        }
+        fill();
+        $262.gc();
+        links.get(links.get(links.get(root))).answer
+        "#),
+        "42"
+    );
+}
+
+#[test]
 fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
     let mut engine = Engine::new();
     engine.interp.gc_collect();
