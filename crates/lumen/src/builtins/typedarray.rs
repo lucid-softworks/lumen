@@ -858,6 +858,95 @@ fn byte_sum(i: &Interp, info: &TaInfo, len: usize, args: &[Value]) -> Option<Val
     ))
 }
 
+fn ta_search(
+    i: &mut Interp,
+    info: &TaInfo,
+    len: usize,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let last = method == "lastIndexOf";
+    let includes = method == "includes";
+    let missed = if includes {
+        Value::Bool(false)
+    } else {
+        Value::Num(-1.0)
+    };
+    if len == 0 {
+        return Ok(missed);
+    }
+
+    // Normalize against the original length. Only an omitted lastIndexOf start
+    // defaults to the end; explicit undefined converts to NaN, hence zero.
+    let mut range = 0..len;
+    if let Some(v) = args.get(1) {
+        let from = ab(i.to_number(v))?;
+        if last {
+            let n = if from.is_nan() { 0.0 } else { from.trunc() };
+            let k = if n < 0.0 { len as f64 + n } else { n };
+            range.end = (k + 1.0).clamp(0.0, len as f64) as usize;
+        } else {
+            range.start = rel_index(from, len);
+        }
+    }
+    if range.is_empty() {
+        return Ok(missed);
+    }
+
+    // Coercion may have detached or resized the view. Only includes reads
+    // vanished elements as undefined. Growth never extends the captured range.
+    let search = args.first().unwrap_or(&Value::Undefined);
+    let live = i.ta_len(info).unwrap_or(0);
+    if includes && matches!(search, Value::Undefined) {
+        return Ok(Value::Bool(live < len));
+    }
+    range.end = range.end.min(live);
+    if range.is_empty() {
+        return Ok(missed);
+    }
+
+    let found = if matches!(info.kind, TaKind::U8 | TaKind::U8Clamped | TaKind::I8)
+        && !i.shared_buffers.contains_key(&info.buffer)
+    {
+        // Require an exact numeric match without coercion, wrapping or clamping.
+        let Value::Num(n) = search else {
+            return Ok(missed);
+        };
+        let byte = match info.kind {
+            TaKind::I8 if (*n as i8) as f64 == *n => *n as i8 as u8,
+            TaKind::U8 | TaKind::U8Clamped if (*n as u8) as f64 == *n => *n as u8,
+            _ => return Ok(missed),
+        };
+        let buffer = i.array_buffers.get(&info.buffer).expect("live view");
+        let bytes = &buffer[info.offset + range.start..info.offset + range.end];
+        let pos = if last {
+            bytes.iter().rposition(|&b| b == byte)
+        } else {
+            bytes.iter().position(|&b| b == byte)
+        };
+        pos.map(|p| range.start + p)
+    } else {
+        let matches = |&k: &usize| {
+            let v = i.ta_read(info, k);
+            if includes {
+                same_value_zero(&v, search)
+            } else {
+                i.strict_equals(&v, search)
+            }
+        };
+        if last {
+            range.rfind(matches)
+        } else {
+            range.find(matches)
+        }
+    };
+    Ok(if includes {
+        Value::Bool(found.is_some())
+    } else {
+        Value::Num(found.map_or(-1.0, |k| k as f64))
+    })
+}
+
 /// TypedArray-specific implementations of the iteration/search/mutation prototype methods. Returns
 /// `None` for methods handled by the generic Array delegation. `len` semantics: captured once here,
 /// so out-of-bounds element reads (after a detach/shrink during a callback) surface as `undefined`.
@@ -1038,90 +1127,7 @@ fn ta_native(
             }
             Ok(acc)
         })()),
-        "indexOf" | "lastIndexOf" => Some((|| {
-            let search = arg(args, 0);
-            if len == 0 {
-                return Ok(Value::Num(-1.0));
-            }
-            let last = method == "lastIndexOf";
-            // fromIndex: ToIntegerOrInfinity when *present* (even if explicitly `undefined`, which
-            // coerces to 0); the default when absent is 0 (indexOf) / len-1 (lastIndexOf).
-            let from = if args.len() >= 2 {
-                let n = ab(i.to_number(&arg(args, 1)))?;
-                if n.is_nan() {
-                    0.0
-                } else {
-                    n.trunc()
-                }
-            } else if last {
-                (len - 1) as f64
-            } else {
-                0.0
-            };
-            // Argument coercion may have detached/resized the buffer; re-derive the live length
-            // (indexOf/lastIndexOf only inspect indices that still HasProperty, i.e. in-bounds).
-            let curlen = match i.ta_len(&info) {
-                Some(l) => l,
-                None => return Ok(Value::Num(-1.0)),
-            };
-            let order: Vec<i64> = if last {
-                let k = if from >= 0.0 {
-                    from.min((len - 1) as f64) as i64
-                } else {
-                    (len as f64 + from) as i64
-                };
-                (0..=k).rev().collect()
-            } else {
-                let k = if from >= 0.0 {
-                    from as i64
-                } else {
-                    (len as f64 + from).max(0.0) as i64
-                };
-                (k..len as i64).collect()
-            };
-            for k in order {
-                if k < 0 || k as usize >= curlen {
-                    continue;
-                }
-                let v = i.ta_read(&info, k as usize);
-                if i.strict_equals(&v, &search) {
-                    return Ok(Value::Num(k as f64));
-                }
-            }
-            Ok(Value::Num(-1.0))
-        })()),
-        "includes" => Some((|| {
-            let search = arg(args, 0);
-            // A zero-length array is false before ToIntegerOrInfinity(fromIndex) runs any user code.
-            if len == 0 {
-                return Ok(Value::Bool(false));
-            }
-            let from = match args.get(1) {
-                Some(v) if !matches!(v, Value::Undefined) => {
-                    let n = ab(i.to_number(v))?;
-                    if n.is_nan() {
-                        0.0
-                    } else {
-                        n.trunc()
-                    }
-                }
-                _ => 0.0,
-            };
-            // includes iterates the *captured* length and reads out-of-bounds indices as `undefined`
-            // (so `includes(undefined)` is true after a mid-coercion detach/shrink).
-            let lo = if from < 0.0 {
-                (len as f64 + from).max(0.0) as usize
-            } else {
-                (from as usize).min(len)
-            };
-            for k in lo..len {
-                let v = i.ta_read(&info, k);
-                if same_value_zero(&v, &search) {
-                    return Ok(Value::Bool(true));
-                }
-            }
-            Ok(Value::Bool(false))
-        })()),
+        "indexOf" | "lastIndexOf" | "includes" => Some(ta_search(i, &info, len, method, args)),
         "fill" => Some((|| {
             if i.immutable_buffers.contains(&info.buffer) {
                 return Err(i.make_error("TypeError", "Cannot write to an immutable ArrayBuffer"));
