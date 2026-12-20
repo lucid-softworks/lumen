@@ -120,6 +120,7 @@ pub(super) fn step(
         unreachable!("private cursor")
     };
     loop {
+        let position = index as usize;
         let key = keys
             .borrow()
             .props
@@ -138,7 +139,7 @@ pub(super) fn step(
                 let b = obj.borrow();
                 b.ic_plain.get()
                     && matches!(b.exotic, crate::value::Exotic::None)
-                    && b.props.contains(name)
+                    && b.props.contains_enumerated(name, position)
             };
             if !own && !i.js_has_property(&base, name)? {
                 continue;

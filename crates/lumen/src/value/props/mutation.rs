@@ -30,11 +30,11 @@ impl Props {
         self.elems.set_index(Some(self.make_index()));
     }
 
-    pub(super) fn make_index(&self) -> Box<crate::fasthash::FastMap<Rc<str>, usize>> {
-        let mut index = Box::<crate::fasthash::FastMap<Rc<str>, usize>>::default();
-        index.reserve(self.entries.len() + 1);
+    pub(super) fn make_index(&self) -> Box<super::storage::NamedIndex> {
+        let mut index = Box::<super::storage::NamedIndex>::default();
+        index.slots.reserve(self.entries.len() + 1);
         for (j, (k, _)) in self.entries.iter().enumerate() {
-            index.insert(k.clone(), j);
+            index.slots.insert(k.clone(), j);
         }
         index
     }
@@ -296,7 +296,10 @@ fn sparse_arrays_index_map_only_keys_without_allocating_dense_slots() {
         );
     }
     assert_eq!(props.elems.len(), 0);
-    assert_eq!(props.elems.index.get().unwrap().len(), INDEX_THRESHOLD + 1);
+    assert_eq!(
+        props.elems.index.get().unwrap().slots.len(),
+        INDEX_THRESHOLD + 1
+    );
     assert!(props.remove("10000"));
     assert_eq!(props.slot_of("10001"), Some(0));
     props.remove_indices_from(10003);
@@ -321,7 +324,10 @@ fn named_slots_survive_index_creation_and_reinsertion() {
     props.insert("field1", Property::plain(Value::Bool(true)));
     assert_eq!(props.slot_of("field1"), Some(1));
     props.insert("extra", Property::plain(Value::Null));
-    assert_eq!(props.elems.index.get().unwrap().len(), INDEX_THRESHOLD + 1);
+    assert_eq!(
+        props.elems.index.get().unwrap().slots.len(),
+        INDEX_THRESHOLD + 1
+    );
     assert!(props.remove("field1"));
     assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
     props.insert("field1", Property::plain(Value::Bool(false)));
@@ -368,4 +374,27 @@ fn borrowed_data_names_match_generic_insertion() {
             assert_eq!(cached.entries.len(), generic.entries.len());
         }
     }
+}
+
+#[test]
+fn enumeration_cache_validates_shifted_slots() {
+    let mut props = Props::new();
+    for n in 0..=INDEX_THRESHOLD {
+        props.insert(format!("field{n}"), Property::plain(Value::Num(n as f64)));
+    }
+    let before = props.enumeration_string(1, "field1");
+    assert_eq!(
+        before.as_ptr(),
+        props.enumeration_string(1, "field1").as_ptr()
+    );
+    assert!(props.contains_enumerated("field1", 1));
+    assert!(props.remove("field0"));
+    assert!(matches!(
+        props.get_keyed("field1").unwrap().value(),
+        Value::Num(1.0)
+    ));
+    assert_eq!(&*props.enumeration_string(1, "field2"), "field2");
+    assert_eq!(&*before, "field1");
+    assert!(props.remove("field1"));
+    assert!(props.get_keyed("field1").is_none());
 }

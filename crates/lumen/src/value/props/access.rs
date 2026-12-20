@@ -65,7 +65,7 @@ impl Props {
                 .flatten()
         });
         let found = match index {
-            Some(index) => index.get(key).copied(),
+            Some(index) => index.slots.get(key).copied(),
             None => self.entries.iter().position(|(k, _)| &**k == key),
         };
         if let Some(s) = found {
@@ -101,6 +101,35 @@ impl Props {
             }
         }
         self.find_entry(key).map(|i| &self.entries[i].1)
+    }
+
+    /// A for-in snapshot often follows the live entry positions. Hidden
+    /// properties, reordered indices and deletions can break that alignment.
+    pub(crate) fn contains_enumerated(&self, key: &str, position: usize) -> bool {
+        if let Some(index) = self.elems.index.get() {
+            if self
+                .entry_at(position)
+                .is_some_and(|(name, _)| &**name == key)
+            {
+                index.hint.set(position);
+                return true;
+            }
+        }
+        self.contains(key)
+    }
+
+    /// Computed non-index reads can reuse a recent enumeration position.
+    /// Never cache a value or trust the position after mutation or reentry.
+    #[inline]
+    pub(crate) fn get_keyed(&self, key: &str) -> Option<&Property> {
+        if let Some(index) = self.elems.index.get() {
+            if let Some((name, p)) = self.entry_at(index.hint.get()) {
+                if &**name == key {
+                    return Some(p);
+                }
+            }
+        }
+        self.get(key)
     }
 
     /// The memoized own `prototype` slot, for guarded constructor fast paths.
@@ -175,7 +204,7 @@ impl Props {
     /// keys again. Callers must finish the walk before running user code.
     pub(crate) fn enumerable_named(
         &self,
-    ) -> Option<impl Iterator<Item = (&Rc<str>, &Property)> + Clone> {
+    ) -> Option<impl Iterator<Item = (usize, &Rc<str>, &Property)> + Clone> {
         if self.has_far.get()
             || !self.eager_storage()
             || self.elems.len() != 0
@@ -186,13 +215,36 @@ impl Props {
         Some(
             self.entries
                 .iter()
-                .map(|(key, p)| (key, p))
-                .filter(|(key, p)| {
+                .enumerate()
+                .map(|(slot, (key, p))| (slot, key, p))
+                .filter(|(_, key, p)| {
                     p.enumerable()
                         && !crate::interpreter::Interp::is_sym_key(key)
                         && !crate::interpreter::Interp::is_private_key(key)
                 }),
         )
+    }
+
+    /// Convert a named slot to an engine string once. Bound retention for
+    /// large dictionaries and long keys. Recheck visibility separately on
+    /// every walk, since descriptor changes need not change the index.
+    pub(crate) fn enumeration_string(&self, slot: usize, name: &str) -> crate::lstr::LStr {
+        if let Some(index) = self.elems.index.get() {
+            if name.len() <= 64 && self.entries.len() <= 1024 {
+                let strings = index.strings.get_or_init(|| {
+                    (0..self.entries.len())
+                        .map(|_| std::cell::OnceCell::new())
+                        .collect()
+                });
+                if let Some(cell) = strings.get(slot) {
+                    let text = cell.get_or_init(|| name.into());
+                    if &**text == name {
+                        return text.clone();
+                    }
+                }
+            }
+        }
+        name.into()
     }
 
     /// Keys in insertion order. Private-name slots (`#x`) are never enumerable/observable, so they
