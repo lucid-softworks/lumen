@@ -5432,18 +5432,61 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let cb_this = arg(args, 1);
         let ov = Value::Obj(o.clone());
-        let result = array_species_create(i, &this, len)?;
-        for k in 0..len {
-            if !ab(i.js_has_property(&ov, &k.to_string()))? {
-                continue; // holes stay holes in the result
+        let (result, fresh) = array_species_result(i, &this, len)?;
+        let direct = matches!(o.borrow().exotic, Exotic::Array)
+            && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize);
+        let mut dense = fresh;
+        let unary = i.unary_map_arrow(&cb);
+        if unary && fresh && direct {
+            if let Some(mapped) = crate::bytecode::map_literal::run(i, &cb, &o, len, &result) {
+                return ab(mapped);
             }
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
-            let mapped = ab(i.call(
-                cb.clone(),
-                cb_this.clone(),
-                &[v, Value::Num(k as f64), ov.clone()],
-            ))?;
-            json_create_data_prop_or_throw(i, &result, &k.to_string(), mapped)?;
+        }
+        for k in 0..len {
+            // The callback can change later elements. Read just this own data
+            // slot and release the borrow before running any user code.
+            let own = if direct {
+                o.borrow()
+                    .props
+                    .get_index(k as u32)
+                    .filter(|p| !p.accessor())
+                    .map(Property::value)
+            } else {
+                None
+            };
+            let v = match own {
+                Some(v) => v,
+                None => {
+                    let key = k.to_string();
+                    if !ab(i.js_has_property(&ov, &key))? {
+                        dense = false;
+                        continue;
+                    }
+                    ab(i.get_member(&ov, &key))?
+                }
+            };
+            let mapped = if unary {
+                ab(i.call_unary_map_arrow(&cb, v))?
+            } else {
+                ab(i.call(
+                    cb.clone(),
+                    cb_this.clone(),
+                    &[v, Value::Num(k as f64), ov.clone()],
+                ))?
+            };
+            // Only an unexposed ArrayCreate result with no skipped indices
+            // can append directly. Its final length was installed up front.
+            if dense {
+                let mut out = result.as_obj().unwrap().borrow_mut();
+                if k == 0 {
+                    // Bound speculative storage for sparse or very long inputs.
+                    out.props
+                        .reserve_dense_exact(len.min(4096), matches!(mapped, Value::Num(_)));
+                }
+                out.props.push_dense(Property::plain(mapped));
+            } else {
+                json_create_data_prop_or_throw(i, &result, &k.to_string(), mapped)?;
+            }
         }
         Ok(result)
     });

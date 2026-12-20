@@ -232,7 +232,7 @@ impl<'a> PairReader<'a> {
     }
 }
 
-fn array_length(array: &Gc) -> Option<usize> {
+pub(crate) fn array_length(array: &Gc) -> Option<usize> {
     let b = array.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;

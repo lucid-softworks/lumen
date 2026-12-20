@@ -2671,7 +2671,7 @@ impl Interp {
         self.get_member_recv(base, key, base.clone())
     }
 
-    fn plain_data_read(object: &Gc, key: &str, remaining: u8) -> Option<Value> {
+    pub(crate) fn plain_data_read(object: &Gc, key: &str, remaining: u8) -> Option<Value> {
         let object = object.borrow();
         if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None | Exotic::Array) {
             return None;
@@ -7056,6 +7056,47 @@ impl Interp {
             arguments_apply_forwarder,
             empty_base_class,
         ))
+    }
+
+    /// A simple unary arrow cannot observe the index, array or thisArg
+    /// supplied by map. Check once per map, before the callback tiers up.
+    pub(crate) fn unary_map_arrow(&self, cb: &Value) -> bool {
+        let Some(obj) = cb.as_obj() else { return false };
+        let b = obj.borrow();
+        let Callable::User(user) = &b.call else {
+            return false;
+        };
+        let f = &user.func;
+        f.is_arrow
+            && !f.is_async
+            && f.params.len() == 1
+            && !f.params[0].rest
+            && f.params[0].default.is_none()
+            && matches!(f.params[0].pattern, Pattern::Ident(_))
+            && f.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME) == 0
+            && f.is_strict == self.strict
+            && f.is_strict == self.tco_ok
+    }
+
+    pub(crate) fn call_unary_map_arrow(&mut self, cb: &Value, value: Value) -> Completion {
+        if self.tier != crate::bytecode::Tier::Jit || !cfg!(lumen_jit) {
+            return self.call(cb.clone(), Value::Undefined, &[value]);
+        }
+        let mut arg = std::mem::ManuallyDrop::new(value);
+        let mut this = std::mem::ManuallyDrop::new(Value::Undefined);
+        // SAFETY: both slots are independent and initialized. A hit consumes
+        // both, including on throw. Undefined has no drop payload. A miss
+        // leaves the argument intact for ordinary dispatch and tiering.
+        let fast =
+            unsafe { self.call_jit_fast(cb, std::ptr::from_mut(&mut *this), &mut *arg, 1, None) };
+        match fast {
+            Some(result) => result,
+            None => self.call(
+                cb.clone(),
+                Value::Undefined,
+                &[std::mem::ManuallyDrop::into_inner(arg)],
+            ),
+        }
     }
 
     pub(crate) unsafe fn call_jit_fast(

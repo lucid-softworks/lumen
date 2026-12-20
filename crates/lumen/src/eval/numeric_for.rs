@@ -1,4 +1,4 @@
-//! Scalar replacement for script-level numeric loops. No call, property
+//! Numeric loop optimizations. For script-level counter loops no call, property
 //! lookup, implicit conversion or allocation can occur inside a committed
 //! plan. Every referenced name must still resolve to an own data property
 //! on the ordinary global after the initializer has executed.
@@ -53,6 +53,155 @@ impl Op {
             Self::Shr => to_int32(a).wrapping_shr(to_int32(b) as u32) as f64,
             Self::UShr => (to_int32(a) as u32).wrapping_shr(to_int32(b) as u32) as f64,
         }
+    }
+}
+
+/// A single compound assignment from a lexical for-of binding or its fields.
+/// Nothing can capture the iteration scope when all reads are ordinary data
+/// and both operands are numbers. Keep the normal iterator and GC safe points.
+pub(super) struct Fold<'a> {
+    target: &'a str,
+    op: Op,
+    fields: Vec<Field<'a>>,
+}
+
+struct Field<'a> {
+    name: &'a str,
+    cached: Option<(usize, Rc<str>)>,
+}
+
+impl Field<'_> {
+    /// Objects from a shared literal template reuse the exact same key.
+    /// Validate it even on a hit, since the next row can have a different
+    /// layout. Only the position is cached, never a value or descriptor.
+    #[inline]
+    fn read(&mut self, props: &Props) -> Option<Value> {
+        if let Some((slot, expected)) = &self.cached {
+            if let Some((key, prop)) = props.entry_at(*slot) {
+                if Rc::ptr_eq(key, expected) {
+                    return (!prop.accessor()).then(|| prop.value());
+                }
+            }
+        }
+        let slot = props.slot_of(self.name)?;
+        let (key, prop) = props.entry_at(slot)?;
+        if prop.accessor() {
+            return None;
+        }
+        self.cached = Some((slot, key.clone()));
+        Some(prop.value())
+    }
+}
+
+impl<'a> Fold<'a> {
+    pub(super) fn parse(left: &Pattern, body: &'a Stmt) -> Option<Self> {
+        let Pattern::Ident(item) = left else {
+            return None;
+        };
+        let body = match body {
+            Stmt::Block(stmts) if stmts.len() == 1 => &stmts[0],
+            _ => body,
+        };
+        let Stmt::Expr(Expr::Assign { op, target, value }) = body else {
+            return None;
+        };
+        let Expr::Ident(target) = &**target else {
+            return None;
+        };
+        if target == item {
+            return None;
+        }
+        let op = Op::parse(op.strip_suffix('=')?)?;
+        let mut fields = Vec::new();
+        let mut base = &**value;
+        while let Expr::Member {
+            obj,
+            prop,
+            optional: false,
+        } = base
+        {
+            if prop.starts_with('#') {
+                return None;
+            }
+            fields.push(Field {
+                name: prop,
+                cached: None,
+            });
+            base = obj;
+        }
+        if !matches!(base, Expr::Ident(name) if name == item) {
+            return None;
+        }
+        Some(Self { target, op, fields })
+    }
+
+    /// Only for an unstarted intrinsic array iterator, immediately after the
+    /// loop's GC poll. No JS allocation or call can occur during the scan.
+    /// On a miss even the first iteration is still safe to execute normally.
+    pub(super) fn dense(&mut self, i: &Interp, env: &Env, array: &Gc) -> Option<Value> {
+        if i.short_circuit || !array.borrow().props.eager_storage() {
+            return None;
+        }
+        let len = crate::bytecode::array_destructure::array_length(array)?;
+        if len == 0 {
+            return Some(Value::Undefined);
+        }
+        let scope = i.plain_binding_scope(self.target, env)?;
+        let mut scope = scope.borrow_mut();
+        let slot = scope.vars.get_mut(self.target)?;
+        let Value::Num(mut acc) = slot.value else {
+            return None;
+        };
+        let complete = array.borrow().props.all_indexed_data(len, |_, element| {
+            let mut rhs = element.value();
+            for field in self.fields.iter_mut().rev() {
+                let Value::Obj(obj) = &rhs else { return false };
+                let value = {
+                    let b = obj.borrow();
+                    if !b.ic_plain.get()
+                        || !matches!(b.exotic, Exotic::None)
+                        || !b.props.eager_storage()
+                    {
+                        return false;
+                    }
+                    let Some(value) = field.read(&b.props) else {
+                        return false;
+                    };
+                    value
+                };
+                rhs = value;
+            }
+            let Value::Num(n) = rhs else { return false };
+            acc = self.op.apply(acc, n);
+            true
+        });
+        if !complete {
+            return None;
+        }
+        slot.value = Value::Num(acc);
+        Some(Value::Num(acc))
+    }
+
+    pub(super) fn step(&self, i: &Interp, env: &Env, item: &Value) -> Option<Value> {
+        // Iterator steps and previous slow iterations can run arbitrary JS.
+        // Resolve the accumulator afresh and commit only after every guard.
+        if i.short_circuit {
+            return None;
+        }
+        let scope = i.plain_binding_scope(self.target, env)?;
+        let mut scope = scope.borrow_mut();
+        let slot = scope.vars.get_mut(self.target)?;
+        let Value::Num(lhs) = slot.value else {
+            return None;
+        };
+        let mut rhs = item.clone();
+        for field in self.fields.iter().rev() {
+            rhs = Interp::plain_data_read(rhs.as_obj()?, field.name, 3)?;
+        }
+        let Value::Num(rhs) = rhs else { return None };
+        let result = self.op.apply(lhs, rhs);
+        slot.value = Value::Num(result);
+        Some(Value::Num(result))
     }
 }
 

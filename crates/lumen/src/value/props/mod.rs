@@ -132,6 +132,15 @@ impl Props {
     pub(crate) const PLAIN_FIELD_LIMIT: usize = 8;
     pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
 
+    /// Speculative reads must not materialize deferred objects or closures.
+    pub(crate) fn eager_storage(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if !self.has_eager_entries() {
+            return false;
+        }
+        self.elems.column.is_none()
+    }
+
     /// Existing objects can share the fresh-object append path only if
     /// no structural notifications or secondary index updates are due.
     #[cfg(lumen_jit)]
