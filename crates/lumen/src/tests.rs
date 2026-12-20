@@ -19722,3 +19722,24 @@ fn regexp_exhaustion_is_neither_a_miss_nor_a_success() {
         "RangeError"
     );
 }
+
+#[test]
+fn regexp_iterative_backtracking() {
+    assert_eq!(
+        run(r#"let s = 'ab'.repeat(50000) + 'c';
+            let m = /^(a|b)*bc$/.exec(s);
+            [m[0].length, m[1]].join(',')"#),
+        "100001,a"
+    );
+    assert_eq!(
+        run(r#"let s = 'a'.repeat(100000) + 'b';
+            /^(a|b)*?b$/.exec(s)[1]"#),
+        "a"
+    );
+    assert_eq!(
+        run(r#"/^(?:(?=(a+))(?i:b)|(?<=(?!x))(a+?))a$/.exec('aaa').slice(1).join(',')"#),
+        ",aa"
+    );
+    assert_eq!(run(r#"/(?<=^(a|b)*?)c/.exec('abc')[1]"#), "a");
+    assert_eq!(run(r#"/^(?=(a+))a*b\1$/.test('aaba')"#), "false");
+}
