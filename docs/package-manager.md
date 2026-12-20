@@ -92,6 +92,10 @@ The default store is `~/.lumen/store/v1`. Set `LUMEN_STORE_DIR` to an
 absolute directory to relocate it. The store filesystem must support hard
 links. Projects use symlinks and can live on another filesystem.
 
+New files use the first base64 character of their digest to select one of
+64 directories. Lumen can still read files stored under two-character
+prefixes, including offline installs without cached tarballs.
+
 The store holds verified archives, content-addressed files and complete
 dependency trees under `graphs/`. Each graph contains hard links to the files
 and relative symlinks from each package to its own dependencies. Different

@@ -422,6 +422,45 @@ fn unchanged_tree_repair_and_indexed_reinstall() {
 }
 
 #[test]
+fn indexed_reinstall_accepts_legacy_shards_without_archives() {
+    let root = TempDir::new();
+    let dir = root.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(2);
+    cli(&dir, &base, &["add", "leaf@2"], true);
+    let store = root.path().join("store");
+    let mut moved = 0;
+    for entry in fs::read_dir(&store).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "tgz") {
+            fs::remove_file(path).unwrap();
+        } else if path.file_name().unwrap().len() == 1 {
+            for file in fs::read_dir(path).unwrap() {
+                let file = file.unwrap();
+                let key = file.file_name().into_string().unwrap();
+                let legacy = store.join(&key[..2]);
+                fs::create_dir_all(&legacy).unwrap();
+                fs::rename(file.path(), legacy.join(&key)).unwrap();
+                moved += 1;
+            }
+        }
+    }
+    assert!(moved >= 2);
+    fs::remove_dir_all(dir.join("node_modules")).unwrap();
+    fs::remove_dir_all(store.join("graphs")).unwrap();
+    cli(
+        &dir,
+        &base,
+        &["install", "--offline", "--frozen-lockfile"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/leaf/index.js")).unwrap(),
+        "module.exports = 2;"
+    );
+}
+
+#[test]
 fn concurrent_projects_repair_corrupt_plan_without_network() {
     let root = TempDir::new();
     let seed = root.path().join("seed");

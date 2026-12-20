@@ -161,6 +161,12 @@ impl Linker {
     }
 }
 
+// One base64 digit distributes files over 64 directories. A second
+// digit made small cold installs create thousands of mostly empty shards.
+fn blob_path(key: &str) -> PathBuf {
+    Path::new(&key[..1]).join(key)
+}
+
 fn link(store: &Path, target: &Path, body: &str) -> Result<()> {
     fs::create_dir_all(target)?;
     #[cfg(target_os = "linux")]
@@ -168,11 +174,18 @@ fn link(store: &Path, target: &Path, body: &str) -> Result<()> {
     let mut dirs = std::collections::HashSet::new();
     for entry in files(body) {
         let (key, suffix) = entry?;
-        let relative = Path::new(&key[..2]).join(key);
-        let source = store.join(&relative);
-        if !intact(&source, key.ends_with(".exec"))
-            || digest(&fs::read(&source)?) != key.strip_suffix(".exec").unwrap_or(key)
-        {
+        let mut relative = blob_path(key);
+        let mut source = store.join(&relative);
+        let executable = key.ends_with(".exec");
+        if !intact(&source, executable) {
+            // Existing v1 stores can have indexed files without an archive.
+            relative = Path::new(&key[..2]).join(key);
+            source = store.join(&relative);
+            if !intact(&source, executable) {
+                return Err("damaged store entry".into());
+            }
+        }
+        if digest(&fs::read(&source)?) != key.strip_suffix(".exec").unwrap_or(key) {
             return Err("damaged store entry".into());
         }
         if let Some(parent) = suffix.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -557,7 +570,7 @@ impl Tar {
         let linker = Linker::new(target, store)?;
         for entry in files(&self.body) {
             let (key, suffix) = entry?;
-            let relative = Path::new(&key[..2]).join(key);
+            let relative = blob_path(key);
             #[cfg(target_os = "linux")]
             let linked = linker.link(suffix, &relative);
             #[cfg(not(target_os = "linux"))]
