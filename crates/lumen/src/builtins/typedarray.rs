@@ -678,24 +678,10 @@ fn ta_create_same(i: &mut Interp, kind: TaKind, len: usize) -> Result<(Value, Ta
 
 /// CompareTypedArrayElements default (no comparefn): a total order over numbers where NaN sorts last
 /// and -0 precedes +0.
-fn ta_default_cmp_num(a: f64, b: f64) -> i32 {
-    if a.is_nan() {
-        return if b.is_nan() { 0 } else { 1 };
-    }
-    if b.is_nan() {
-        return -1;
-    }
-    if a < b {
-        -1
-    } else if a > b {
-        1
-    } else {
-        // Equal magnitude: distinguish -0 (< +0).
-        match (a.is_sign_negative(), b.is_sign_negative()) {
-            (true, false) => -1,
-            (false, true) => 1,
-            _ => 0,
-        }
+fn ta_default_cmp_num(a: &f64, b: &f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.total_cmp(b),
+        (a_nan, b_nan) => a_nan.cmp(&b_nan),
     }
 }
 
@@ -730,48 +716,8 @@ fn ta_sort_compare(
     } else {
         let x = if let Value::Num(x) = a { *x } else { f64::NAN };
         let y = if let Value::Num(y) = b { *y } else { f64::NAN };
-        Ok(ta_default_cmp_num(x, y))
+        Ok(ta_default_cmp_num(&x, &y) as i32)
     }
-}
-
-/// A stable merge sort that propagates a throwing comparefn.
-fn ta_merge_sort(
-    i: &mut Interp,
-    vals: &mut [Value],
-    cmp: &Value,
-    is_bigint: bool,
-) -> Result<(), Value> {
-    let n = vals.len();
-    if n < 2 {
-        return Ok(());
-    }
-    let mid = n / 2;
-    let mut left = vals[..mid].to_vec();
-    let mut right = vals[mid..].to_vec();
-    ta_merge_sort(i, &mut left, cmp, is_bigint)?;
-    ta_merge_sort(i, &mut right, cmp, is_bigint)?;
-    let (mut li, mut ri, mut k) = (0usize, 0usize, 0usize);
-    while li < left.len() && ri < right.len() {
-        if ta_sort_compare(i, &left[li], &right[ri], cmp, is_bigint)? <= 0 {
-            vals[k] = left[li].clone();
-            li += 1;
-        } else {
-            vals[k] = right[ri].clone();
-            ri += 1;
-        }
-        k += 1;
-    }
-    while li < left.len() {
-        vals[k] = left[li].clone();
-        li += 1;
-        k += 1;
-    }
-    while ri < right.len() {
-        vals[k] = right[ri].clone();
-        ri += 1;
-        k += 1;
-    }
-    Ok(())
 }
 
 /// ToIntegerOrInfinity then clamp to a relative index in `[0, len]` (negatives count from the end).
@@ -1221,24 +1167,13 @@ fn ta_native(
                         _ => f64::NAN,
                     })
                     .collect();
-                // TypedArray sort order: numeric ascending, -0 before +0, NaNs last.
-                nums.sort_unstable_by(|a, b| {
-                    match (a.is_nan(), b.is_nan()) {
-                        (true, true) => std::cmp::Ordering::Equal,
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (false, true) => std::cmp::Ordering::Less,
-                        _ => {
-                            if a == b {
-                                // -0 sorts before +0.
-                                (1.0f64 / a)
-                                    .partial_cmp(&(1.0f64 / b))
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            } else {
-                                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                            }
-                        }
-                    }
-                });
+                // Integer elements cannot be NaN. Only floating point views
+                // need the extra check to put NaNs of either sign last.
+                if matches!(info.kind, TaKind::F16 | TaKind::F32 | TaKind::F64) {
+                    nums.sort_unstable_by(ta_default_cmp_num);
+                } else {
+                    nums.sort_unstable_by(f64::total_cmp);
+                }
                 if in_place {
                     for (k, n) in nums.iter().enumerate() {
                         ab(i.ta_store(&info, k, &Value::Num(*n)))?;
@@ -1252,7 +1187,10 @@ fn ta_native(
                 return Ok(new_ta);
             }
             let mut vals: Vec<Value> = (0..len).map(|k| i.ta_read(&info, k)).collect();
-            ta_merge_sort(i, &mut vals, &cmp, info.kind.is_bigint())?;
+            let is_bigint = info.kind.is_bigint();
+            merge_sort_by(&mut vals, |a, b| {
+                Ok(ta_sort_compare(i, a, b, &cmp, is_bigint)? > 0)
+            })?;
             if in_place {
                 for (k, v) in vals.iter().enumerate() {
                     ab(i.ta_store(&info, k, v))?;

@@ -6569,37 +6569,56 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn merge_sort(i: &mut Interp, items: &mut [Value], cmp: &Value) -> Result<(), Value> {
-    let n = items.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let mid = n / 2;
-    let mut left = items[..mid].to_vec();
-    let mut right = items[mid..].to_vec();
-    merge_sort(i, &mut left, cmp)?;
-    merge_sort(i, &mut right, cmp)?;
-    let (mut a, mut b, mut k) = (0, 0, 0);
-    while a < left.len() && b < right.len() {
-        if compare_values(i, cmp, &left[a], &right[b])? != Ordering::Greater {
-            items[k] = left[a].clone();
-            a += 1;
-        } else {
-            items[k] = right[b].clone();
-            b += 1;
+    merge_sort_by(items, |a, b| {
+        Ok(compare_values(i, cmp, a, b)? == Ordering::Greater)
+    })
+}
+
+/// Stable sort of a private snapshot. The caller writes back only on success.
+/// Keep the split and comparison order observable by JS comparators.
+fn merge_sort_by(
+    items: &mut [Value],
+    mut greater: impl FnMut(&Value, &Value) -> Result<bool, Value>,
+) -> Result<(), Value> {
+    fn sort(
+        items: &mut [Value],
+        scratch: &mut Vec<Value>,
+        greater: &mut impl FnMut(&Value, &Value) -> Result<bool, Value>,
+    ) -> Result<(), Value> {
+        if items.len() < 2 {
+            return Ok(());
         }
-        k += 1;
+        if let [a, b] = items {
+            if greater(a, b)? {
+                std::mem::swap(a, b);
+            }
+            return Ok(());
+        }
+        let mid = items.len() / 2;
+        let (left, right) = items.split_at_mut(mid);
+        sort(left, scratch, greater)?;
+        sort(right, scratch, greater)?;
+
+        // Moving out the left run opens exactly enough space for the merge.
+        // The write cursor stays behind the unread right run until the left
+        // run is exhausted, when any remaining right elements are in place.
+        scratch.extend(left.iter_mut().map(std::mem::take));
+        let (mut out, mut right) = (0, mid);
+        for value in scratch.drain(..) {
+            while right < items.len() && greater(&value, &items[right])? {
+                items.swap(out, right);
+                out += 1;
+                right += 1;
+            }
+            items[out] = value;
+            out += 1;
+        }
+        Ok(())
     }
-    while a < left.len() {
-        items[k] = left[a].clone();
-        a += 1;
-        k += 1;
-    }
-    while b < right.len() {
-        items[k] = right[b].clone();
-        b += 1;
-        k += 1;
-    }
-    Ok(())
+
+    let capacity = if items.len() > 2 { items.len() / 2 } else { 0 };
+    let mut scratch = Vec::with_capacity(capacity);
+    sort(items, &mut scratch, &mut greater)
 }
 
 fn compare_values(i: &mut Interp, cmp: &Value, a: &Value, b: &Value) -> Result<Ordering, Value> {
