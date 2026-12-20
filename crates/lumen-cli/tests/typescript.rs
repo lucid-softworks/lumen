@@ -42,6 +42,21 @@ fn runs_commonjs_typescript_entry_and_dependency() {
 }
 
 #[test]
+fn cts_arrow_keeps_its_body_after_a_grouped_return_type() {
+    let entry = "const f = (x: number): (number | string) => x; console.log(f(42));";
+    assert_eq!(run("main.cts", &[("main.cts", entry)]), "42");
+}
+
+#[test]
+fn cts_arrow_can_return_a_function_with_a_union_parameter() {
+    let entry = r#"
+        const make = (x: number): (y: number | string) => string => y => String(y) + x;
+        console.log(make(2)(4));
+    "#;
+    assert_eq!(run("main.cts", &[("main.cts", entry)]), "42");
+}
+
+#[test]
 fn mts_is_esm_even_in_a_commonjs_package() {
     let entry = "import { n } from './dep.mts'; const sum: number = n + 1; console.log(sum);";
     let files = [

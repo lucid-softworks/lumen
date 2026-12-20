@@ -227,6 +227,19 @@
   const intrinsicTypes = new Set(["any", "bigint", "boolean", "const", "false", "never", "null",
     "number", "object", "string", "symbol", "this", "true", "undefined", "unknown", "void"]);
 
+  // Only consume the arrow in a function type. In (T | U) => expr it
+  // starts the body, whereas (arg: T | U) => V is part of the type.
+  function startsParameterList(source, mask, open) {
+    let i = skipTrivia(source, mask, open + 1);
+    if (source[i] === ")" || source.startsWith("...", i)) return true;
+    const name = wordAt(source, mask, i);
+    if (name) i = name.end;
+    else if (source[i] === "{") i = matching(source, mask, i, "{", "}") + 1;
+    else if (source[i] === "[") i = matching(source, mask, i, "[", "]") + 1;
+    else return false;
+    return [":", "?", ",", ")", "="].includes(source[skipTrivia(source, mask, i)]);
+  }
+
   // Assertions have no closing delimiter. Consume a type and leave the next
   // expression token alone, including operators on the same line.
   function expressionTypeEnd(source, mask, start) {
@@ -243,11 +256,10 @@
         }
       } else if (source[i] === "(" || source[i] === "{" || source[i] === "[") {
         const close = source[i] === "(" ? ")" : source[i] === "{" ? "}" : "]";
-        const first = next(i + 1);
+        const open = i;
         i = matching(source, mask, i, source[i], close) + 1;
         const arrow = next(i);
-        // A parenthesized function type can itself be an arrow's return type.
-        if (close === ")" && source[first] !== "(" && source.startsWith("=>", arrow)) {
+        if (close === ")" && source.startsWith("=>", arrow) && startsParameterList(source, mask, open)) {
           i = next(arrow + 2);
           continue;
         }
