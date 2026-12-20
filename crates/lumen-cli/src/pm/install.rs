@@ -140,7 +140,11 @@ impl Build {
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
         let offline = registry.offline;
-        let jobs = if offline { workers.files } else { workers.jobs };
+        let jobs = if offline {
+            workers.files
+        } else {
+            workers.archive_jobs(frozen, old.packages.len())
+        };
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let result = registry.resolve(graph, old, frozen, |id, pkg, new| {

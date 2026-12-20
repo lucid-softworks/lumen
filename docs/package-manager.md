@@ -126,7 +126,9 @@ its download and child lookups. Parents requesting different versions of
 the same package share one metadata fetch. Lumen validates the entire
 response, indexes releases by byte range and parses individual records
 on demand. During an install, Lumen caches
-DNS results and reuses connections by origin. When several connections are
+DNS results and reuses connections by origin. Each registry resolves
+independently. New connections rotate through the first group of addresses
+of the same IP family, keeping the remaining addresses as fallbacks. When several connections are
 idle, Lumen first tries the one that returned its last HTTP status line
 fastest. This timing excludes the response body and local extraction.
 Lumen loads the TLS trust configuration while resolving the first HTTPS
@@ -150,7 +152,10 @@ After the downloads finish, Lumen closes the registry connections while
 publishing the shared graph.
 
 The default network limit is four times the available CPU count, bounded
-between 8 and 64. Indexed linking and store publication use up to 12 workers,
+between 8 and 64. Frozen installs also limit archive workers to one per six
+locked packages, rounded up with a minimum budget of 40, subject to that
+network limit. An explicit `LUMEN_NETWORK_CONCURRENCY` overrides this sizing.
+Indexed linking and store publication use up to 12 workers,
 limited by the available CPUs. Each block of the cached plan shares a path
 prefix and covers up to 128 files. Workers check the block digests and
 every tracked file in parallel. Set `LUMEN_NETWORK_CONCURRENCY` and

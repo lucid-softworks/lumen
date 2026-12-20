@@ -97,8 +97,22 @@ pub(super) struct Workers {
     pub network: Gate,
     pub disk: Gate,
     pub jobs: usize,
+    automatic_jobs: bool,
     pub files: usize,
     pub client: lumen_web::RegistryClient,
+}
+
+impl Workers {
+    pub fn archive_jobs(&self, frozen: bool, packages: usize) -> usize {
+        if frozen && self.automatic_jobs {
+            // Amortize handshakes across several archives on smaller graphs.
+            // Keep enough parallelism for short installs and the full budget
+            // when resolving new packages or processing large lockfiles.
+            self.jobs.min((packages.div_ceil(6)).max(40))
+        } else {
+            self.jobs
+        }
+    }
 }
 
 pub(super) fn parallel<T: Send, U: Send>(
@@ -206,6 +220,7 @@ impl Registry {
             offline,
             workers: Arc::new(Workers {
                 jobs,
+                automatic_jobs: env::var_os("LUMEN_NETWORK_CONCURRENCY").is_none(),
                 files,
                 network: Gate::new(jobs),
                 disk: Gate::new(files),
@@ -607,6 +622,23 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::preconnect_count;
+
+    #[test]
+    fn frozen_archive_jobs_respect_explicit_and_machine_limits() {
+        let mut registry = super::Registry::new(false).unwrap();
+        let workers = std::sync::Arc::get_mut(&mut registry.workers).unwrap();
+        workers.jobs = 64;
+        workers.automatic_jobs = true;
+        assert_eq!(workers.archive_jobs(true, 200), 40);
+        assert_eq!(workers.archive_jobs(true, 301), 51);
+        assert_eq!(workers.archive_jobs(true, 500), 64);
+        assert_eq!(workers.archive_jobs(false, 0), 64);
+        workers.automatic_jobs = false;
+        assert_eq!(workers.archive_jobs(true, 200), 64);
+        workers.automatic_jobs = true;
+        workers.jobs = 8;
+        assert_eq!(workers.archive_jobs(true, 200), 8);
+    }
 
     #[test]
     fn preconnects_use_only_spare_slots() {

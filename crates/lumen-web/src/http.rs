@@ -96,7 +96,7 @@ fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, St
             // Resolve the host and start TCP while OpenSSL loads trust roots.
             let open = || {
                 let addrs = pool.resolve(u, address)?;
-                TcpStream::connect(&*addrs)
+                TcpStream::connect(addrs.as_slice())
             };
             if u.scheme == "https"
                 && pool.tls.get().is_none()
@@ -391,7 +391,7 @@ pub struct RegistryClient {
     initializing: std::sync::atomic::AtomicBool,
     tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
     idle: Mutex<IdleConnections>,
-    addresses: Mutex<HashMap<String, Arc<[SocketAddr]>>>,
+    addresses: Mutex<HashMap<String, Arc<Mutex<Routes>>>>,
 }
 
 // Prefer quick responses on the serial dependency path. Measure time to
@@ -405,16 +405,45 @@ fn fastest<T>(idle: &mut Vec<(Duration, T)>) -> Option<T> {
     Some(idle.swap_remove(index).1)
 }
 
-impl RegistryClient {
-    fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Arc<[SocketAddr]>> {
-        let mut cache = self.addresses.lock().unwrap();
-        let name = url.origin();
-        if let Some(addrs) = cache.get(&name) {
-            return Ok(Arc::clone(addrs));
+// A burst of new sockets shouldn't all start at the first CDN address.
+// Rotate only the preferred family, keeping the resolver's fallback order.
+#[derive(Default)]
+struct Routes {
+    addresses: Vec<SocketAddr>,
+    next: usize,
+}
+
+impl Routes {
+    fn candidates(&mut self) -> Vec<SocketAddr> {
+        let mut result = self.addresses.clone();
+        if let Some(first) = result.first() {
+            let count = result
+                .iter()
+                .take_while(|a| a.is_ipv4() == first.is_ipv4())
+                .count();
+            result[..count].rotate_left(self.next);
+            self.next = (self.next + 1) % count;
         }
-        let addrs: Arc<[SocketAddr]> = address.to_socket_addrs()?.collect();
-        cache.insert(name, addrs.clone());
-        Ok(addrs)
+        result
+    }
+}
+
+impl RegistryClient {
+    fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Vec<SocketAddr>> {
+        // Coalesce concurrent lookups per origin without blocking another
+        // registry on this origin's DNS lookup.
+        let routes = self
+            .addresses
+            .lock()
+            .unwrap()
+            .entry(url.origin())
+            .or_default()
+            .clone();
+        let mut routes = routes.lock().unwrap();
+        if routes.addresses.is_empty() {
+            routes.addresses = address.to_socket_addrs()?.collect();
+        }
+        Ok(routes.candidates())
     }
 
     /// Best-effort warm-up for pending downloads. Handshake failures never
@@ -518,6 +547,30 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_rotates_preferred_addresses_and_keeps_fallbacks() {
+        let mut routes = Routes::default();
+        assert!(routes.candidates().is_empty());
+        let a = "127.0.0.1:443".parse().unwrap();
+        let b = "127.0.0.2:443".parse().unwrap();
+        let other = "[::1]:443".parse().unwrap();
+        routes.addresses = vec![a, b, other];
+        assert_eq!(routes.candidates(), [a, b, other]);
+        assert_eq!(routes.candidates(), [b, a, other]);
+        assert_eq!(routes.candidates(), [a, b, other]);
+    }
+
+    #[test]
+    fn registry_dns_cache_is_scoped_by_origin() {
+        let pool = RegistryClient::default();
+        let a = url::parse("https://registry.example/a", None).unwrap();
+        let b = url::parse("https://registry.example:8443/b", None).unwrap();
+        let resolve = |url, port| pool.resolve(url, ("127.0.0.1", port)).unwrap()[0].port();
+        assert_eq!(resolve(&a, 443), 443);
+        assert_eq!(resolve(&b, 8443), 8443);
+        assert_eq!(resolve(&a, 1234), 443);
+    }
+
     #[test]
     fn registry_prefers_fast_responses_over_recent_or_untested_sockets() {
         let mut idle = vec![
