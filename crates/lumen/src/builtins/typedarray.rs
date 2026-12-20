@@ -1692,7 +1692,12 @@ impl Interp {
         bytes: Vec<u8>,
         proto: &Value,
     ) -> Result<Value, Value> {
-        self.byte_view_with_proto(std::borrow::Cow::Owned(bytes), proto)
+        let len = bytes.len();
+        let view = self.byte_view_with_proto(std::borrow::Cow::Owned(bytes), proto)?;
+        if let Some(key) = map_ptr(&view) {
+            self.track_host_buffer(key, len);
+        }
+        Ok(view)
     }
 
     fn byte_view_with_proto(

@@ -17,6 +17,9 @@ pub(crate) enum Backing {
 pub(crate) struct Views {
     entries: FastMap<usize, (crate::value::TaInfo, Backing)>,
     recent_private: Option<usize>,
+    // Non-owning hints. Recheck ownership after a bounded amount of I/O.
+    pending_reads: std::collections::VecDeque<(usize, usize)>,
+    pending_bytes: usize,
 }
 
 impl Views {
@@ -71,10 +74,38 @@ impl super::Interp {
     /// until the next cycle collection. Published buffers, subclass moves
     /// and any retained references stay on the normal collection path.
     pub(crate) fn track_private_view(&mut self, key: usize) {
-        use std::rc::Rc;
-        let Some(old) = self.typed_arrays.recent_private.replace(key) else {
+        if let Some(old) = self.typed_arrays.recent_private.replace(key) {
+            self.release_private_view(old);
+        }
+    }
+
+    /// A stream often buffers several reads before the consumer runs. Give
+    /// each host allocation one more chance to retire after that burst.
+    /// Bound both the bookkeeping and the bytes between checks. Retained
+    /// views stay on the regular GC path, with no repeated scans.
+    pub(crate) fn track_host_buffer(&mut self, key: usize, bytes: usize) {
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_VIEWS: usize = 256;
+        if bytes == 0 {
             return;
-        };
+        }
+        let views = &mut self.typed_arrays;
+        views.pending_reads.push_back((key, bytes));
+        views.pending_bytes += bytes;
+        while self.typed_arrays.pending_reads.len() > MAX_VIEWS
+            || self.typed_arrays.pending_bytes > MAX_BYTES
+                && self.typed_arrays.pending_reads.len() > 1
+        {
+            let (old, size) = self.typed_arrays.pending_reads.pop_front().unwrap();
+            self.typed_arrays.pending_bytes -= size;
+            self.release_private_view(old);
+        }
+    }
+
+    fn release_private_view(&mut self, old: usize) {
+        use std::rc::Rc;
+        // A hint may outlive the original allocation. Only the current
+        // registry entry and its current owners determine eligibility.
         let Some(pin) = self.gc_pins.get(&old) else {
             return;
         };

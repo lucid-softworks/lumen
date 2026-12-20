@@ -80,3 +80,79 @@ fn streams_account_for_exact_reads_backpressure_and_corking() {
         ]
     );
 }
+
+#[test]
+fn writable_serializes_reentrant_writes_and_waits_for_final() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable } = require("node:stream");
+        globalThis.events = [];
+        let active = false;
+        const w = new Writable({
+            objectMode: true,
+            write(chunk, encoding, done) {
+                if (active) events.push("overlap");
+                active = true;
+                if (chunk === 0) {
+                    w.write(200);
+                    w.end();
+                }
+                const complete = () => {
+                    events.push(chunk);
+                    active = false;
+                    done();
+                    done(); // A stale completion must not advance a later write.
+                };
+                if (chunk % 2) complete();
+                else setImmediate(complete);
+            },
+            final(done) { setImmediate(() => { events.push("final"); done(); }); }
+        });
+        w.on("finish", () => events.push("finish"));
+        for (let i = 0; i < 200; ++i) w.write(i);
+        if (events.length) throw Error("synchronous dispatch");
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    let verify = r#"
+        if (events.length !== 203 || events[201] !== "final" || events[202] !== "finish")
+            throw Error(events.join());
+        for (let i = 0; i <= 200; ++i) if (events[i] !== i) throw Error("order " + i);
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(verify).unwrap() {
+        panic!("{name}: {message}");
+    }
+}
+
+#[test]
+fn writable_reports_errors_and_drains_corked_batches_in_order() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable } = require("node:stream");
+        globalThis.events = [];
+        const w = new Writable({
+            write(chunk, encoding, done) { done(Error(chunk)); },
+            writev(entries, done) {
+                events.push(entries.map(item => item.chunk).join("+"));
+                setImmediate(done);
+            }
+        });
+        w.on("error", err => events.push("error " + err.message));
+        w.write("first", err => events.push("callback " + err.message));
+        w.cork();
+        w.write("a", () => events.push("a"));
+        w.write("b", () => events.push("b"));
+        w.end(() => events.push("end"));
+        w.on("finish", () => events.push("finish"));
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.join(',')").unwrap() {
+        Completion::Value(result) => {
+            assert_eq!(result, "error first,callback first,a+b,a,b,end,finish")
+        }
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}

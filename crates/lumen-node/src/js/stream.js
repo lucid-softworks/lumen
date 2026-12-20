@@ -101,11 +101,12 @@ class Readable extends Stream {
   isPaused() { return this._readableState.flowing === false; }
 
   pipe(dest, opts = {}) {
+    const resume = () => this.resume();
     this.on("data", (chunk) => {
       const ok = dest.write(chunk);
       if (ok === false && typeof this.pause === "function") {
         this.pause();
-        dest.once("drain", () => this.resume());
+        dest.once("drain", resume);
       }
     });
     if (opts.end !== false) this.on("end", () => dest.end());
@@ -179,8 +180,6 @@ function maybeEmitEnd(stream) {
 class Writable extends Stream {
   constructor(opts = {}) {
     super();
-    // `tail` serializes _write calls so writes complete in order and end() can wait for them
-    // (an async _write — e.g. a subprocess stdin write — must finish before _final closes it).
     this._writableState = writableState(opts);
     this.writable = true;
     if (typeof opts.write === "function") this._write = opts.write;
@@ -199,21 +198,15 @@ class Writable extends Stream {
     }
     const length = state.objectMode ? 1 : (chunk && chunk.length !== undefined ? chunk.length : Buffer.byteLength(String(chunk), encoding || "utf8"));
     state.length += length;
-    const entry = { chunk, encoding, cb, length };
+    const entry = { kind: "write", chunk, encoding, cb, length };
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
     if (state.length >= state.highWaterMark) state.needDrain = true;
     return !state.needDrain;
   }
 
   _queueBatch(entries) {
-    const state = this._writableState;
     if (entries.length > 1 && typeof this._writev === "function") {
-      state.tail = state.tail.then(() => new Promise(resolve => {
-        this._writev(entries.map(entry => ({ chunk: entry.chunk, encoding: entry.encoding })), err => {
-          for (const entry of entries) completeWrite(this, entry, err);
-          resolve();
-        });
-      }));
+      queueWrite(this, { kind: "batch", batch: entries });
     } else for (const entry of entries) queueWrite(this, entry);
   }
 
@@ -222,15 +215,16 @@ class Writable extends Stream {
     else if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
     if (chunk != null) this.write(chunk, encoding);
+    if (state.ended) return this;
     state.ended = true;
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
-    state.tail.then(() => {
+    queueWrite(this, { kind: "finish", finish: () => {
       if (state.finished) return;
       const done = () => { state.finished = true; if (cb) cb(); this.emit("finish"); };
       if (this._final) this._final((err) => { if (err) this.emit("error", err); else done(); });
       else done();
-    });
+    } });
     return this;
   }
 
@@ -258,13 +252,58 @@ class Writable extends Stream {
 
 function writableState(opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  return { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, tail: Promise.resolve(), objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  return { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, writing: false, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
 }
+// Only one write may run at a time. Defer dispatch even for synchronous
+// writers so write() reports backpressure before any completion callback.
 function queueWrite(stream, entry) {
   const state = stream._writableState;
-  state.tail = state.tail.then(() => new Promise(resolve => {
-    stream._write(entry.chunk, entry.encoding, err => { completeWrite(stream, entry, err); resolve(); });
-  }));
+  if (state.writing) {
+    state.pending.push(entry);
+    return;
+  }
+  state.writing = true;
+  queueMicrotask(() => dispatchWrite(stream, entry));
+}
+function dispatchWrite(stream, entry) {
+  const state = stream._writableState;
+  if (entry.kind === "finish") {
+    state.writing = false;
+    // Let drain notifications queued by the last write run before finish.
+    queueMicrotask(entry.finish);
+    return;
+  }
+  const done = err => {
+    if (!entry) return;
+    // A writer can retain its callback. Drop the chunk as soon as it completes.
+    const current = entry;
+    entry = null;
+    if (current.kind === "batch") {
+      for (const item of current.batch) completeWrite(stream, item, err);
+    } else completeWrite(stream, current, err);
+    state.writing = false;
+    const pending = state.pending;
+    if (pending.length) {
+      const next = pending[state.pendingIndex];
+      pending[state.pendingIndex++] = undefined;
+      // Compact in batches so long queues cost linear time overall.
+      if (state.pendingIndex === pending.length) {
+        pending.length = state.pendingIndex = 0;
+      } else if (state.pendingIndex >= 64 && state.pendingIndex * 2 >= pending.length) {
+        state.pending = pending.slice(state.pendingIndex);
+        state.pendingIndex = 0;
+      }
+      queueWrite(stream, next);
+    }
+  };
+  try {
+    if (entry.kind === "batch") {
+      stream._writev(entry.batch.map(item => ({ chunk: item.chunk, encoding: item.encoding })), done);
+    } else stream._write(entry.chunk, entry.encoding, done);
+  } catch (err) {
+    if (!entry) throw err;
+    done(err);
+  }
 }
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
@@ -278,7 +317,6 @@ function completeWrite(stream, entry, error) {
 class Duplex extends Readable {
   constructor(opts = {}) {
     super(opts);
-    // Mirror Writable's state (including `tail`, which write()/end() chain on to serialize writes).
     this._writableState = writableState(opts);
     this.writable = true;
     if (typeof opts.write === "function") this._write = opts.write;
