@@ -1295,6 +1295,7 @@ pub struct Disposable {
 /// Internal awaits need neither JavaScript callbacks nor a derived promise.
 #[derive(Clone)]
 pub enum Reaction {
+    Arithmetic(crate::bytecode::promise_arrow::Arithmetic, Value),
     Then {
         on_f: Value,
         on_r: Value,
@@ -1310,6 +1311,7 @@ pub enum Reaction {
 impl Reaction {
     pub fn job(self, value: Value, fulfilled: bool) -> Job {
         let (handler, result) = match self {
+            Self::Arithmetic(op, result) => (JobHandler::Arithmetic(op), result),
             Self::Then { on_f, on_r, result } => (
                 JobHandler::Call(if fulfilled { on_f } else { on_r }),
                 result,
@@ -1327,6 +1329,9 @@ impl Reaction {
 }
 
 pub enum JobHandler {
+    /// Ordered Promise.all append. Only the last job settles the aggregate.
+    Collect(Option<Gc>),
+    Arithmetic(crate::bytecode::promise_arrow::Arithmetic),
     Call(Value),
     Await,
     All(usize),
@@ -1343,6 +1348,8 @@ pub struct Job {
 
 #[derive(Clone, Default)]
 pub struct PromiseState {
+    /// Arithmetic result prediction. Rechecked when the reaction job runs.
+    pub numeric_result: bool,
     /// 0 = pending, 1 = fulfilled, 2 = rejected.
     pub status: u8,
 

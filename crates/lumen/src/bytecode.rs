@@ -34,6 +34,7 @@ pub(crate) mod closure_loop;
 #[cfg(lumen_jit)]
 pub(crate) mod closure_sum;
 pub(crate) mod local_class;
+pub(crate) mod promise_arrow;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -5672,6 +5673,13 @@ fn run_vm(
             }
             Op::GetMethod(n, c) => {
                 let obj = pop!();
+                if &*chunk.names[n as usize] == "then" {
+                    if let Some(promise) = promise_arrow::then(i, chunk, *pc, slots, &obj) {
+                        *pc += 2;
+                        stack.push(promise);
+                        continue;
+                    }
+                }
                 let m = i.get_prop_ic(&obj, &chunk.names[n as usize], &chunk.caches[c as usize])?;
                 stack.push(obj);
                 stack.push(m);

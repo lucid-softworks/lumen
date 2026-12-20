@@ -39,6 +39,79 @@ fn has_default_species(i: &Interp) -> bool {
         .is_some_and(|getter| intrinsic(i, &getter, "%PromiseSpeciesGetter%"))
 }
 
+pub(crate) fn default_then(i: &Interp, item: &Value) -> bool {
+    has_default_constructor(i, item)
+        && !item.as_obj().unwrap().borrow().props.contains("then")
+        && i.extra_protos["Promise"]
+            .borrow()
+            .props
+            .get("then")
+            .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), "%PromiseThen%"))
+        && has_default_species(i)
+}
+
+/// start_loop has proved the original Array values/next protocol. If every
+/// element is an already-fulfilled ordinary promise, no JS can run between
+/// subscriptions. All jobs enter the queue together, in array order.
+fn collect_fulfilled(i: &mut Interp, array: &Value, result: &Value) -> Option<()> {
+    use crate::interpreter::{Job, JobHandler};
+    let array = array.as_obj()?;
+    let len = crate::bytecode::array_destructure::array_length(array)?;
+    if !(8..=4096).contains(&len) || i.multi_realm() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(len);
+    {
+        let input = array.try_borrow().ok()?;
+        let proto = &i.extra_protos["Promise"];
+        if !input.props.eager_storage()
+            || !input.props.all_indexed_data(len, |index, prop| {
+                let item = prop.value();
+                // Check the shared prototype and species once. Each receiver must
+                // still inherit both methods without shadowing either lookup.
+                if index == 0 && !default_then(i, &item) {
+                    return false;
+                }
+                let Some(o) = item.as_obj() else { return false };
+                let b = o.borrow();
+                let Exotic::Promise(p) = &b.exotic else {
+                    return false;
+                };
+                if p.status != 1
+                    || !b.proto.as_ref().is_some_and(|x| Rc::ptr_eq(x, proto))
+                    || b.props.contains("constructor")
+                    || b.props.contains("then")
+                {
+                    return false;
+                }
+                values.push(p.value.clone());
+                true
+            })
+        {
+            return None;
+        }
+    }
+    let output = make_sparse_array(i, len).ok()?;
+    output
+        .as_obj()?
+        .borrow_mut()
+        .props
+        .reserve_dense_exact(len, values.iter().all(|v| matches!(v, Value::Num(_))));
+    i.microtasks.reserve(len);
+    for (index, value) in values.into_iter().enumerate() {
+        // The result array is private until the final job resolves the
+        // aggregate, including the observable lookup of Array.prototype.then.
+        let last = (index + 1 == len).then(|| result.as_obj().unwrap().clone());
+        i.microtasks.push_back(Job {
+            handler: JobHandler::Collect(last),
+            result: output.clone(),
+            value,
+            fulfilled: true,
+        });
+    }
+    Some(())
+}
+
 fn then_constructor(i: &mut Interp, this: &Value) -> Result<Value, Value> {
     if !i.is_promise_value(this) {
         return Err(i.make_error(
@@ -157,8 +230,9 @@ pub(super) fn install_promise(it: &mut Interp) {
         if !matches!(t, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.withResolvers called on a non-object"));
         }
-        let promise = new_promise_capability(i, &t)?;
-        let (resolve, reject) = i.make_resolver_pair(&promise);
+        // A custom constructor can return an existing promise. Only expose
+        // its own capability functions, never new resolvers for that promise.
+        let (promise, resolve, reject) = new_promise_capability_full(i, &t)?;
         let obj = i.new_object();
         set_data(&obj, "promise", promise);
         set_data(&obj, "resolve", resolve);
@@ -222,11 +296,17 @@ pub(super) fn install_promise(it: &mut Interp) {
                 return Ok(result);
             }
         };
+        let native = intrinsic(i, &t, "%PromiseCtor%");
+        let native_resolve = native && intrinsic(i, &promise_resolve, "%PromiseResolve%");
+        if native_resolve
+            && matches!(slots[0], Value::Num(_))
+            && collect_fulfilled(i, &slots[1], &result).is_some()
+        {
+            return Ok(result);
+        }
         let results = i.make_array(vec![]);
         let state = i.new_object();
         set_internal(&state, "__results", results.clone());
-        let native = intrinsic(i, &t, "%PromiseCtor%");
-        let native_resolve = native && intrinsic(i, &promise_resolve, "%PromiseResolve%");
         set_internal(&state, "__resolve", resolve_fn.clone());
         if native {
             set_internal(&state, "__reject", reject_fn.clone());
@@ -255,16 +335,7 @@ pub(super) fn install_promise(it: &mut Interp) {
             promise_all_adjust(&state, 1.0);
             // Recheck after every iterator step. A custom iterator may mutate
             // any of these properties between two consecutive inputs.
-            if native_resolve
-                && has_default_constructor(i, &item)
-                && !item.as_obj().unwrap().borrow().props.contains("then")
-                && i.extra_protos["Promise"]
-                    .borrow()
-                    .props
-                    .get("then")
-                    .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), "%PromiseThen%"))
-                && has_default_species(i)
-            {
+            if native_resolve && default_then(i, &item) {
                 i.attach_reaction(
                     &item,
                     crate::interpreter::Reaction::All {
@@ -649,4 +720,68 @@ pub(super) fn install_promise(it: &mut Interp) {
         Rc::downgrade(resolve.as_obj().unwrap()),
     ];
     set_builtin(&it.global, "Promise", Value::Obj(ctor));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{interpreter::JobHandler, Completion, Engine};
+
+    #[test]
+    fn fulfilled_array_keeps_all_jobs_and_assimilates_on_last() {
+        let mut engine = Engine::new();
+        let program = crate::parser::parse_script(
+            r#"
+            var log = [];
+            var inputs = Array.from({length: 12}, (_, n) => Promise.resolve(n));
+            Promise.all(inputs).then(x => log.push(x));
+            Object.defineProperty(Array.prototype, "then", {get() {
+                log.push(this.join("-"));
+                return resolve => resolve("adopted");
+            }});
+            Promise.resolve().then(() => log.push("other"));
+            "#,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        let i = &mut engine.interp;
+        assert!(i.run_program(&program).is_ok());
+        assert_eq!(i.microtasks.len(), 13);
+        for index in 0..12 {
+            let job = i.microtasks.pop_front().unwrap();
+            if std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_none() {
+                assert!(
+                    matches!(&job.handler, JobHandler::Collect(last) if last.is_some() == (index == 11))
+                );
+            }
+            i.run_job(job, false);
+            i.gc_collect();
+        }
+        i.drain_microtasks();
+        assert!(matches!(engine.eval("log.join(',')", false).unwrap(),
+            Completion::Value(s) if s == "0-1-2-3-4-5-6-7-8-9-10-11,other,adopted"));
+    }
+
+    #[test]
+    fn late_shadowed_then_and_rejection_do_not_partially_subscribe() {
+        let mut engine = Engine::new();
+        engine
+            .eval(
+                r#"
+            var log = [];
+            var inputs = Array.from({length: 10}, (_, n) => Promise.resolve(n));
+            Object.defineProperty(inputs[8], 'then', {get() {
+                log.push('read');
+                return (f, r) => { f(42); f(99); };
+            }});
+            Promise.all(inputs).then(a => log.push(a.join('/')));
+            inputs[9] = Promise.reject('bad');
+            Promise.all(inputs).catch(reason => log.push(reason));
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(engine.interp.unhandled_rejections.is_empty());
+        assert!(matches!(engine.eval("log.join(',')", false).unwrap(),
+            Completion::Value(s) if s == "read,read,0/1/2/3/4/5/6/7/42/9,bad"));
+    }
 }

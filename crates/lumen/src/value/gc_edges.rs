@@ -24,7 +24,9 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
                     visit_value(on_r, &mut edge);
                     visit_value(result, &mut edge);
                 }
-                Reaction::Await(promise) => visit_value(promise, &mut edge),
+                Reaction::Arithmetic(_, promise) | Reaction::Await(promise) => {
+                    visit_value(promise, &mut edge)
+                }
                 Reaction::All { state, .. } => edge(state),
             }
         }

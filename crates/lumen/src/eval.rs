@@ -3759,6 +3759,32 @@ impl Interp {
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
         let handler = match job.handler {
             JobHandler::Call(handler) => handler,
+            JobHandler::Arithmetic(op) => {
+                if !job.fulfilled {
+                    self.reject_promise(&job.result, job.value);
+                } else if let Err(Abrupt::Throw(e)) = self.gc_check_amortized() {
+                    self.reject_promise(&job.result, e);
+                } else {
+                    match op.evaluate(self, job.value) {
+                        Ok(value) => self.settle(&job.result, value, true),
+                        Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
+                        Err(_) => {}
+                    }
+                }
+                return;
+            }
+            JobHandler::Collect(last) => {
+                job.result
+                    .as_obj()
+                    .unwrap()
+                    .borrow_mut()
+                    .props
+                    .push_dense(Property::plain(job.value));
+                if let Some(promise) = last {
+                    self.resolve_promise(&Value::Obj(promise), job.result);
+                }
+                return;
+            }
             JobHandler::All(index) => {
                 crate::builtins::promise_all_job(self, job.result, index, job.value, job.fulfilled);
                 return;

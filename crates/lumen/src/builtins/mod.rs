@@ -31,7 +31,7 @@ mod math;
 pub(crate) use math::scalar;
 mod primitives;
 pub(crate) use primitives::{nf_bigint, nf_number};
-mod promise;
+pub(crate) mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
@@ -3159,15 +3159,6 @@ fn get_promise_resolve(i: &mut Interp, ctor: &Value) -> Result<Value, Value> {
     Ok(r)
 }
 
-/// NewPromiseCapability(C): `new C(executor)`, capturing the resolve/reject functions the executor is
-/// called with (and validating they're callable). Returns the result promise built by `C`.
-fn new_promise_capability(i: &mut Interp, ctor: &Value) -> Result<Value, Value> {
-    new_promise_capability_full(i, ctor).map(|(p, _, _)| p)
-}
-
-/// NewPromiseCapability returning `(promise, resolve, reject)`. The resolve/reject are the
-/// constructor's own capability functions, so a combinator that resolves through them works with a
-/// subclass / foreign Promise constructor (not just the native machinery).
 /// PromiseResolveThenableJob: a microtask handler that invokes `then.call(thenable, res, rej)`,
 /// rejecting through `rej` if the call throws.
 pub(crate) fn make_thenable_job(
@@ -5480,6 +5471,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize);
         let mut dense = fresh;
         let unary = i.unary_map_arrow(&cb);
+        if !unary && fresh && direct {
+            if let Some(mapped) = crate::bytecode::promise_arrow::map(i, &cb, &o, len, &result) {
+                return ab(mapped);
+            }
+        }
         if unary && fresh && direct {
             if let Some(mapped) = crate::bytecode::map_literal::run(i, &cb, &o, len, &result) {
                 return ab(mapped);
