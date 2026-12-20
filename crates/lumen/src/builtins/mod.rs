@@ -1533,32 +1533,10 @@ pub(crate) fn reflect_ordinary_get(
     }
 }
 
-/// DeletePropertyOrThrow(O, P): [[Delete]] and throw a TypeError if it returns false. An absent
-/// property deletes successfully (returns true), matching the spec used by Array mutators.
+/// DeletePropertyOrThrow uses the same [[Delete]] as a strict delete expression.
+/// A comparator or getter may have changed which indices exist.
 fn delete_or_throw(i: &mut Interp, holder: &Value, key: &str) -> Result<(), Value> {
-    if let Some((target, handler)) = proxy_pair(i, holder) {
-        let ok = ab(i.proxy_delete(target, handler, key))?;
-        if !ok {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        return Ok(());
-    }
-    if let Value::Obj(o) = holder {
-        let present = o.borrow().props.contains(key);
-        if !present {
-            return Ok(());
-        }
-        let configurable = o
-            .borrow()
-            .props
-            .get(key)
-            .map(|p| p.configurable())
-            .unwrap_or(true);
-        if !configurable {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        o.borrow_mut().props.remove(key);
-    }
+    ab(i.delete_prop_with(holder, key, true))?;
     Ok(())
 }
 
@@ -5884,6 +5862,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let o = arr_to_object(i, &this)?;
         let len = ab(i.checked_array_len(&o))?;
+        if len <= 1 {
+            return Ok(Value::Obj(o));
+        }
         // SortIndexedProperties: read only the present indices (holes are skipped, not read).
         let mut items = Vec::new();
         for k in 0..len {
@@ -5893,7 +5874,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let item_count = items.len();
         merge_sort(i, &mut items, &cmp)?;
-        let ov = Value::Obj(o.clone());
+        let ov = Value::Obj(o);
         // Set(O, k, v, true): a failed write (non-writable element) always throws.
         for (k, v) in items.into_iter().enumerate() {
             let ok = ab(i.set_member_recv(&ov, &k.to_string(), v, ov.clone()))?;
