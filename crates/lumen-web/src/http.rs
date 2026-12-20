@@ -86,28 +86,18 @@ fn one_request(
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
+type IdleConnections = HashMap<String, Vec<(Duration, Connection)>>;
 
 fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
     let address = (u.host.trim_matches(['[', ']']), port);
     let stream = match pool {
         Some(pool) => {
-            let addrs = {
-                let mut cache = pool.addresses.lock().unwrap();
-                let name = u.origin();
-                if let Some(addrs) = cache.get(&name) {
-                    Arc::clone(addrs)
-                } else {
-                    let resolved: Arc<[SocketAddr]> = address
-                        .to_socket_addrs()
-                        .map_err(|e| format!("resolving {name}: {e}"))?
-                        .collect();
-                    cache.insert(name, resolved.clone());
-                    resolved
-                }
+            // Resolve the host and start TCP while OpenSSL loads trust roots.
+            let open = || {
+                let addrs = pool.resolve(u, address)?;
+                TcpStream::connect(&*addrs)
             };
-            // Loading the system trust store can take a full network round trip.
-            // Start it once, concurrently with the first TCP connect.
             if u.scheme == "https"
                 && pool.tls.get().is_none()
                 && !pool
@@ -116,10 +106,10 @@ fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, St
             {
                 std::thread::scope(|scope| {
                     scope.spawn(|| pool.tls.get_or_init(lumen_tls::ClientContext::verified));
-                    TcpStream::connect(&*addrs)
+                    open()
                 })
             } else {
-                TcpStream::connect(&*addrs)
+                open()
             }
         }
         None => TcpStream::connect(address),
@@ -194,6 +184,7 @@ fn exchange(
     }
     req.push_str("\r\n");
 
+    let sent = registry.as_ref().map(|_| std::time::Instant::now());
     let stream = reader.get_mut();
     stream
         .write_all(req.as_bytes())
@@ -204,6 +195,7 @@ fn exchange(
     reader
         .read_line(&mut status_line)
         .map_err(|e| format!("fetch '{}': read: {e}", u.href()))?;
+    let latency = sent.map(|start| start.elapsed());
     // "HTTP/1.1 200 OK"
     let mut parts = status_line.trim_end().splitn(3, ' ');
     let version = parts.next().unwrap_or("");
@@ -278,7 +270,7 @@ fn exchange(
                 .unwrap()
                 .entry(u.origin())
                 .or_default()
-                .push(reader);
+                .push((latency.unwrap(), reader));
         }
     } else {
         body = read_body(&mut reader, &headers_out, method, status)
@@ -398,11 +390,33 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
 pub struct RegistryClient {
     initializing: std::sync::atomic::AtomicBool,
     tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
-    idle: Mutex<HashMap<String, Vec<Connection>>>,
+    idle: Mutex<IdleConnections>,
     addresses: Mutex<HashMap<String, Arc<[SocketAddr]>>>,
 }
 
+// Prefer quick responses on the serial dependency path. Measure time to
+// the status line so archive size and local extraction do not affect rank.
+fn fastest<T>(idle: &mut Vec<(Duration, T)>) -> Option<T> {
+    let index = idle
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (time, _))| *time)?
+        .0;
+    Some(idle.swap_remove(index).1)
+}
+
 impl RegistryClient {
+    fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Arc<[SocketAddr]>> {
+        let mut cache = self.addresses.lock().unwrap();
+        let name = url.origin();
+        if let Some(addrs) = cache.get(&name) {
+            return Ok(Arc::clone(addrs));
+        }
+        let addrs: Arc<[SocketAddr]> = address.to_socket_addrs()?.collect();
+        cache.insert(name, addrs.clone());
+        Ok(addrs)
+    }
+
     /// Best-effort warm-up for pending downloads. Handshake failures never
     /// bypass the regular request path or certificate validation.
     pub fn preconnect(&self, target: &str) {
@@ -418,7 +432,7 @@ impl RegistryClient {
                 .unwrap()
                 .entry(url.origin())
                 .or_default()
-                .push(conn);
+                .push((Duration::MAX, conn));
         }
     }
 
@@ -473,7 +487,7 @@ impl RegistryClient {
             .lock()
             .unwrap()
             .get_mut(&url.origin())
-            .and_then(Vec::pop);
+            .and_then(fastest);
         let mut consumer = Some(consume);
         let send = |conn, callback: &mut Consumer<'_>| {
             exchange("GET", &url, &headers, None, conn, Some((self, callback)))
@@ -504,6 +518,19 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_prefers_fast_responses_over_recent_or_untested_sockets() {
+        let mut idle = vec![
+            (Duration::MAX, "unmeasured"),
+            (Duration::from_millis(5), "fast"),
+            (Duration::from_millis(20), "slow"),
+        ];
+        assert_eq!(fastest(&mut idle), Some("fast"));
+        assert_eq!(fastest(&mut idle), Some("slow"));
+        assert_eq!(fastest(&mut idle), Some("unmeasured"));
+        assert_eq!(fastest(&mut idle), None);
+    }
+
     #[test]
     fn registry_reuses_framed_connections() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

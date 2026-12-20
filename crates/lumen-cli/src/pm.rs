@@ -230,7 +230,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         .or(contents.as_deref())
         .ok_or("missing lockfile")?;
     let key = plan::key(&graph.roots, &registry, path, lock);
-    build.publish(&store, &key, &graph, &registry.workers, offline)?;
+    build.publish(&store, &key, &graph, registry.workers, offline)?;
     if install::attach(&store, &key, &graph.pins, updates)? {
         println!("Installed {} packages", graph.packages.len());
     } else {

@@ -175,42 +175,54 @@ impl Build {
         store: &Path,
         key: &str,
         graph: &Graph,
-        workers: &registry::Workers,
+        workers: std::sync::Arc<registry::Workers>,
         offline: bool,
     ) -> Result<()> {
         let tree = self.stage.path.join("tree");
-        let jobs = if offline { workers.files } else { workers.jobs };
+        let files = workers.files;
+        // Once downloads have completed, only local links remain.
+        let jobs = if offline || self.ready.len() == graph.packages.len() {
+            files
+        } else {
+            workers.jobs
+        };
         let remaining = registry::parallel(jobs, graph.packages.iter().collect(), |(id, pkg)| {
             let records = if self.ready.contains_key(id) {
                 None
             } else {
                 Some((
                     id.clone(),
-                    materialize(store, &tree, workers, id, pkg, offline)?,
+                    materialize(store, &tree, &workers, id, pkg, offline)?,
                 ))
             };
             let local = tree.join(id.replace('/', "+")).join("node_modules");
             links(&local, &pkg.deps, "../..", false)?;
             Ok(records)
         })?;
-        self.ready.extend(remaining.into_iter().flatten());
-        plan::write(&tree, key, graph, &self.ready)?;
-        let graphs = store.join("graphs");
-        let dest = graphs.join(key);
-        // Serialize only publication and repair. Racing cold installs share
-        // the winner's complete tree and discard their own staging area.
-        #[cfg(unix)]
-        let _guard = publication_lock(&graphs)?;
-        if dest.try_exists()? {
-            if plan::load(&dest, key, workers.files).is_ok() {
-                return Ok(());
+        std::thread::scope(|scope| {
+            // Close registry sockets and release TLS state during publication.
+            if !offline {
+                scope.spawn(move || drop(workers));
             }
-            self.stage
-                .rename(dest.clone(), self.stage.path.join("damaged"))?;
-        }
-        self.stage.rename(tree, dest)?;
-        self.stage.moves.clear();
-        Ok(())
+            self.ready.extend(remaining.into_iter().flatten());
+            plan::write(&tree, key, graph, &self.ready)?;
+            let graphs = store.join("graphs");
+            let dest = graphs.join(key);
+            // Serialize only publication and repair. Racing cold installs share
+            // the winner's complete tree and discard their own staging area.
+            #[cfg(unix)]
+            let _guard = publication_lock(&graphs)?;
+            if dest.try_exists()? {
+                if plan::load(&dest, key, files).is_ok() {
+                    return Ok(());
+                }
+                self.stage
+                    .rename(dest.clone(), self.stage.path.join("damaged"))?;
+            }
+            self.stage.rename(tree, dest)?;
+            self.stage.moves.clear();
+            Ok(())
+        })
     }
 }
 

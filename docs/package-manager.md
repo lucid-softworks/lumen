@@ -101,8 +101,11 @@ and files available to other projects. There is no automatic garbage collection.
 As each registry response arrives, Lumen resolves the package and starts
 its download and child lookups. Parents requesting different versions of
 the same package share one metadata fetch. During an install, Lumen caches
-DNS results and reuses connections by origin. It decompresses gzip
-metadata as it arrives and shares the TLS trust configuration across connections.
+DNS results and reuses connections by origin. When several connections are
+idle, Lumen first tries the one that returned its last HTTP status line
+fastest. This timing excludes the response body and local extraction.
+Lumen loads the TLS trust configuration while resolving the first HTTPS
+host and decompresses gzip metadata as it arrives.
 When multiple HTTPS roots need resolution, spare network slots can open up
 to 28 extra connections to those registries ahead of child lookups. This can
 increase TLS traffic for small dependency trees. Metadata requests take
@@ -111,6 +114,8 @@ Lumen hashes the compressed stream and extracts into staging as data
 arrives, including chunked HTTP responses. Only verified packages enter
 the shared file index. Each worker builds its part of the cached install plan
 from the verified index while other packages are still downloading.
+After the downloads finish, Lumen closes the registry connections while
+publishing the shared graph.
 
 The default network limit is twice the available CPU count, bounded between
 8 and 32. Indexed linking and store publication use up to 8 workers, limited

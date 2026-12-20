@@ -131,7 +131,7 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
     // Divide large plans into contiguous groups of metadata reads. A warm
     // install still checks every file and symlink, even when offline.
     const STAT_SIZE: usize = if cfg!(unix) { 36 } else { 24 };
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(input.len() / (STAT_SIZE + 48));
     while !input.is_empty() {
         let file = Path::new(text(&mut input)?);
         if !file.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -146,7 +146,7 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
     let threads = workers.min(4).min((records.len() / 160).max(1));
     let size = records.len().div_ceil(threads).max(1);
     let check = |group: &[(&Path, &[u8])]| -> Result<()> {
-        let mut path = tree.to_path_buf();
+        let mut path = PathBuf::with_capacity(tree.as_os_str().len() + 128);
         let mut buf = Vec::with_capacity(STAT_SIZE);
         for (file, expected) in group {
             path.clear();

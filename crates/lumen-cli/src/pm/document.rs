@@ -405,16 +405,16 @@ impl<'a> Parser<'a> {
         }
         let mut s = String::new();
         loop {
-            let end = if single {
-                self.rest.find('\'')
-            } else {
-                self.rest.find(['"', '\\'])
-            }
-            .ok_or("unclosed string")?;
-            let chunk = &self.rest[..end];
-            if chunk.bytes().any(|b| b < 32) {
+            let quote = if single { b'\'' } else { b'"' };
+            let end = self
+                .rest
+                .bytes()
+                .position(|b| b == quote || (!single && b == b'\\') || b < 32)
+                .ok_or("unclosed string")?;
+            if self.rest.as_bytes()[end] < 32 {
                 return Err("control character in string".into());
             }
+            let chunk = &self.rest[..end];
             s.push_str(chunk);
             self.rest = &self.rest[end..];
             if single {
