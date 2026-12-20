@@ -9,6 +9,7 @@
 //!   lumen-cli -v | --version           print the version
 //!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
 
+mod pm;
 mod standalone;
 
 use std::io::{IsTerminal, Read};
@@ -110,6 +111,13 @@ fn main() {
                 Some(code) => eval_source = Some(code),
                 None => die(2, "-e expects code"),
             }
+        } else if matches!(a.as_str(), "install" | "i" | "add" | "remove" | "rm")
+            && eval_source.is_none()
+        {
+            if let Err(e) = pm::run(&a, args) {
+                die(1, &format!("{a} failed: {e:#}"));
+            }
+            return;
         } else if a == "build" {
             if let Err(e) = standalone::build(args) {
                 die(2, &format!("build failed: {e}"));
@@ -119,7 +127,7 @@ fn main() {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}", standalone::USAGE
+                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
             return;
         } else if a == "-v" || a == "--version" {

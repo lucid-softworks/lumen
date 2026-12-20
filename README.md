@@ -24,6 +24,23 @@ Open a new terminal and run `lumen` for an interactive shell.
 
 On Windows x64, [download the standalone engine](https://github.com/lucid-softworks/lumen/releases/download/nightly/lumen-x86_64-pc-windows-msvc.exe). It runs JavaScript files without runtime APIs such as `Lumen.serve`.
 
+## Manage npm packages
+
+Run these commands in your project directory. Lumen can create `package.json`
+on the first add. Commit it together with `lumen.lock`.
+
+```sh
+lumen add is-odd
+lumen add -D @types/is-odd
+lumen install
+lumen install --frozen-lockfile --offline
+lumen remove is-odd @types/is-odd
+```
+
+Lumen hard-links files from a shared content-addressed store and uses relative
+symlinks to expose each package's dependencies. See the [package manager guide](docs/package-manager.md)
+for store configuration and current limitations.
+
 ## Start a server
 
 Save this as `server.mjs`.

@@ -18,6 +18,16 @@ fibers = ["lumen-host/fibers"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
+anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+node-semver = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+ureq = "=3.2.1"
 lumen-host = { path = "../lumen-host" }
 lumen-repl = { path = "../lumen-repl" }
 lumen-runtime = { path = "../lumen-runtime" }
