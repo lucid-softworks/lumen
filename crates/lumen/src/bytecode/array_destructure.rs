@@ -37,6 +37,19 @@ pub(crate) fn remember_values(i: &mut Interp, values: &Value) {
 /// None is a pure miss: the caller still owns the original input, and must run
 /// the complete existing DestructureArr opcode, including its IteratorClose.
 pub(crate) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Value>> {
+    let mut outputs = Vec::new();
+    try_dense_into(i, input, count, |value| outputs.push(value))?;
+    Some(outputs)
+}
+
+/// Emit directly to the operand stack after the entire walk is proven
+/// effect-free. The sink may only move values, never run JavaScript.
+pub(super) fn try_dense_into(
+    i: &Interp,
+    input: &Value,
+    count: u16,
+    mut emit: impl FnMut(Value),
+) -> Option<()> {
     let count = usize::from(count);
     if count > LIMIT {
         return None;
@@ -47,7 +60,7 @@ pub(crate) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
         return None;
     };
     let len = array_length(array)?;
-    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let key = crate::builtins::well_known_key(i, "iterator")?;
     if !identity(plain_lookup(array, &key)??, values) {
         return None;
     }
@@ -66,21 +79,22 @@ pub(crate) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
     }
     let b = array.borrow();
     let yielded = count.min(len);
-    // Guard every read before cloning outputs; holes/inherited/accessor elements
-    // fall back, since any one can execute JS and invalidate earlier proofs.
-    for index in 0..yielded {
-        if b.props.get_index(index as u32)?.accessor() {
+    // Keep the verified descriptors, so no second lookup or fallible
+    // operation remains after the first stack write.
+    let mut props = [None; LIMIT];
+    for (index, slot) in props[..yielded].iter_mut().enumerate() {
+        let p = b.props.get_index(index as u32)?;
+        if p.accessor() || p.is_hole() {
             return None;
         }
+        *slot = Some(p);
     }
-    let mut outputs = Vec::with_capacity(count);
-    for index in 0..yielded {
-        outputs.push(b.props.get_index(index as u32)?.value());
+    for slot in &props[..count] {
+        emit(slot.map_or(Value::Undefined, |p| p.value()));
     }
-    outputs.resize(count, Value::Undefined);
     #[cfg(test)]
     SUCCESSES.with(|n| n.set(n.get() + 1));
-    Some(outputs)
+    Some(())
 }
 
 /// Collect an intrinsic values iterator to exhaustion. GetMethod already
@@ -106,8 +120,8 @@ pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<V
     array.borrow().props.dense_range(0, len)
 }
 
-pub(crate) fn literal_iterator(i: &Interp) -> Option<String> {
-    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+pub(crate) fn literal_iterator(i: &Interp) -> Option<Rc<str>> {
+    let key = crate::builtins::well_known_key(i, "iterator")?;
     let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
     if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)
         || !identity(plain_lookup(proto, "next")??, original_next(i)?)
@@ -190,7 +204,7 @@ pub(super) fn dense_integers<'a>(b: &'a crate::value::Object, proto: &Gc) -> Opt
 #[cfg(lumen_jit)]
 pub(crate) struct PairReader<'a> {
     proto: &'a Gc,
-    key: String,
+    key: Rc<str>,
 }
 
 #[cfg(lumen_jit)]
@@ -548,6 +562,29 @@ mod tests {
             }});
             assert(pair(a)===12&&log==='first,second,return-get,return-call,body,');
             delete proto.return;log='';assert(pair([{v:2},{v:3}])===5);
+            "#,
+            2,
+        );
+    }
+
+    #[test]
+    fn late_miss_never_emits_partial_stack_values() {
+        check(
+            r#"
+            function scan(a) {
+                var [a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5] = a;
+                $262.gc();
+                return a0.v + a8.v + (b5 === undefined ? 0 : b5.v);
+            }
+            const items = Array.from({length:16},(_,i)=>({v:i+1}));
+            assert(scan(items)===26);
+            let calls=0;
+            Object.defineProperty(items,15,{get(){
+                calls++; items[0]={v:100}; $262.gc(); return {v:30};
+            },configurable:true});
+            assert(scan(items)===40 && calls===1);
+            items.length=9;
+            assert(scan(items)===109);
             "#,
             2,
         );

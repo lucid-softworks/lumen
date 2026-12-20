@@ -51,7 +51,7 @@ fn can_defer(i: &Interp, input: &Value) -> Option<()> {
     {
         return None;
     }
-    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let key = crate::builtins::well_known_key(i, "iterator")?;
     let method = plain_lookup(array, &key)??;
     if !Rc::ptr_eq(method.as_obj()?, original_values(i)?) {
         return None;
@@ -207,27 +207,22 @@ fn own_array_step(target: &crate::value::Gc, index: u32) -> Option<Option<Value>
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
+    // An Array exotic cannot have an own index at or beyond its length.
+    // Probe live storage first, so only misses need to distinguish a hole
+    // (resume the full protocol) from exhaustion. Accessors also resume.
+    if let Some(element) = b.props.get_index(index) {
+        if element.accessor() || element.is_hole() {
+            return None;
+        }
+        return Some(Some(element.value()));
+    }
     let length = b.props.length_property()?;
     if length.accessor() {
         return None;
     }
     // Non-number packed tags are NaNs and fail the exact u32 round trip.
     let length = f64::from_bits(length.packed_bits());
-    if f64::from(length as u32) != length {
-        return None;
-    }
-    if f64::from(index) >= length {
-        return Some(None);
-    }
-    let element = b.props.get_index(index)?;
-    if element.accessor() {
-        return None;
-    }
-    let value = element.value();
-    if matches!(value, Value::Empty) {
-        return None;
-    }
-    Some(Some(value))
+    (f64::from(length as u32) == length && f64::from(index) >= length).then_some(None)
 }
 
 #[cfg(test)]
