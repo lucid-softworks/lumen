@@ -265,7 +265,6 @@ pub(super) fn install_set_methods(it: &mut Interp) {
     it.def_method(&sp, "isDisjointFrom", 1, |i, this, a| {
         let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
         let (has, keys, other_size) = set_record(i, &arg(a, 0))?;
-        let vals = set_values(i, &this)?;
         if (coll_live_len(i, ptr) as f64) <= other_size {
             // Walk this Set LIVE by index (the `has` callback may mutate it), probing the other.
             let mut idx = 0usize;
@@ -283,7 +282,7 @@ pub(super) fn install_set_methods(it: &mut Interp) {
             // Iterate the other's keys lazily, probing this Set; close the iterator on early exit.
             let (iter, next) = set_like_open(i, &keys, &arg(a, 0))?;
             while let Some(k) = set_like_next(i, &iter, &next)? {
-                if vals.iter().any(|v| same_value_zero(v, &k)) {
+                if set_data_has(i, ptr, &k) {
                     set_like_close(i, &iter);
                     return Ok(Value::Bool(false));
                 }

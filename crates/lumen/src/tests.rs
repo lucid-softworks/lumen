@@ -9366,6 +9366,29 @@ fn set_methods() {
     );
     assert_eq!(throws("new Set([1]).union(5)"), "TypeError");
 }
+
+#[test]
+fn set_disjoint_from_checks_live_receiver() {
+    assert_eq!(
+        run(r#"
+            function check(add) {
+                const set = new Set([1, 2]);
+                return set.isDisjointFrom({
+                    size: 1,
+                    has() { throw new Error("unexpected has"); },
+                    *keys() {
+                        if (add) set.add(3);
+                        else set.delete(2);
+                        yield add ? 3 : 2;
+                    }
+                });
+            }
+            [check(true), check(false)].join(",")
+        "#),
+        "false,true"
+    );
+}
+
 #[test]
 fn iterator_flatmap() {
     assert_eq!(
