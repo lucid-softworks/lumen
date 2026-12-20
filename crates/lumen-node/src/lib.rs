@@ -30,6 +30,7 @@ mod child;
 mod crypto;
 mod dns;
 mod dylib;
+mod events;
 mod ffi;
 #[path = "../../lumen-runtime/src/jsx.rs"]
 mod jsx;
@@ -58,6 +59,7 @@ pub fn extension() -> Extension {
             (
                 "__node",
                 ops![
+                    "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,

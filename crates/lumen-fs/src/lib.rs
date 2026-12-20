@@ -64,6 +64,7 @@ pub fn extension() -> Extension {
             (
                 "__fs_native",
                 ops![
+                    "preadBufferSync" (4) => op_pread_buffer_sync,
                     "readFileSync" (1) => op_read_file_sync,
                     "writeFileSync" (2) => op_write_file_sync,
                     "appendFileSync" (2) => op_append_file_sync,
@@ -262,6 +263,18 @@ fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 /// when it is a non-negative number, otherwise read from the handle's current offset. Returns
 /// a `Uint8Array` (may be shorter than `length` at EOF).
 fn op_pread_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let buf = read_bytes(ctx, args)?;
+    ctx.make_uint8array(&buf)
+}
+
+fn op_pread_buffer_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let mut buf = read_bytes(ctx, args)?;
+    // A short final read shouldn't retain the entire requested capacity.
+    buf.shrink_to_fit();
+    ctx.make_owned_uint8array_with_proto(buf, args.get(3).unwrap_or(&Value::Undefined))
+}
+
+fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     let length = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let position = args.get(2).and_then(|v| v.as_num_opt());
     let handle = fd_handle(ctx, args)?;
@@ -280,7 +293,7 @@ fn op_pread_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
         .read(&mut buf)
         .map_err(|e| io_error(ctx, "read", "fd", e))?;
     buf.truncate(n);
-    ctx.make_uint8array(&buf)
+    Ok(buf)
 }
 
 /// `pwriteSync(fd, data, position)` — `data` is a string or a `Uint8Array`; seek to `position`

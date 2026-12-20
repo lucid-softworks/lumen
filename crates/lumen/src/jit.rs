@@ -22441,6 +22441,28 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    // Short callbacks entered from the host can reuse the same fixed frame
+    // as compiled callers. A rest parameter, arguments object or captured
+    // local still requires the activation setup below.
+    if args.len() <= 1 && chunk.jit_no_activation() {
+        let mut arg =
+            std::mem::ManuallyDrop::new(args.first().cloned().unwrap_or(Value::Undefined));
+        // SAFETY: the caller retains its slice. Only the independent clone is
+        // moved into the frame (also consumed on throw). For zero arguments
+        // the unused Undefined slot owns nothing. The env outlives this call.
+        return unsafe {
+            run_moved(
+                i,
+                chunk,
+                code,
+                env,
+                this_val,
+                &mut *arg,
+                args.len(),
+                chunk.jit_frame(),
+            )
+        };
+    }
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     let definition_env = env;

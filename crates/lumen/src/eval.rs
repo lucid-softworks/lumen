@@ -3754,11 +3754,18 @@ impl Interp {
         }
     }
 
-    /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
-    /// settlement through when there is no handler).
+    /// Run a host callback, resume an await, or settle a promise reaction.
     pub(crate) fn run_job(&mut self, mut job: crate::interpreter::Job, draining: bool) {
         let handler = match job.handler {
             JobHandler::Call(handler) => handler,
+            JobHandler::Callback(callback) => {
+                // Unlike a promise reaction, a callback receives no arguments
+                // and its return value is ignored, even when it is thenable.
+                if let Err(Abrupt::Throw(error)) = self.call(callback, Value::Undefined, &[]) {
+                    let _ = self.call(job.result, Value::Undefined, &[error]);
+                }
+                return;
+            }
             JobHandler::NumericChain(mut remaining) => {
                 // Each link enqueues its successor at the tail. Only consume
                 // multiple turns during an uninterrupted full checkpoint.

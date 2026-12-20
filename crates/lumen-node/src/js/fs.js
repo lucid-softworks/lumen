@@ -671,11 +671,11 @@ class ReadStream extends StreamMod.Readable {
       while (this.pos <= this._end) {
         let want = this._chunk;
         if (this._end !== Infinity) want = Math.min(want, this._end - this.pos + 1);
-        const bytes = __fs_native.preadSync(this.fd, want, this.pos);
+        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos, Buffer.prototype);
         if (bytes.length === 0) break;
         this.pos += bytes.length;
         this.bytesRead += bytes.length;
-        this.push(Buffer.from(bytes));
+        this.push(bytes);
       }
       this.push(null);
       this._closeStream(null);

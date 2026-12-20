@@ -16460,6 +16460,47 @@ fn gc_retains_collection_graphs_owned_only_by_live_iterators() {
 }
 
 #[test]
+fn gc_retries_private_host_buffers_after_a_burst_of_reads() {
+    use crate::value::Value;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let i = &mut engine.interp;
+    let proto = Value::Obj(i.object_proto.clone());
+    let initial = i.array_buffers.len();
+    let make = |i: &mut crate::interpreter::Interp, byte| {
+        i.make_owned_uint8array_with_proto(vec![byte; 32768], &proto)
+            .unwrap_or_else(|_| panic!("failed to create host buffer"))
+    };
+    let retained = make(i, 42);
+    let exposed = make(i, 99);
+    let ptr = Rc::as_ptr(exposed.as_obj().unwrap()) as usize;
+    let buffer = crate::builtins::view_buffer(i, ptr);
+    let key = Rc::as_ptr(buffer.as_obj().unwrap()) as usize;
+    drop(exposed);
+
+    // The previous chunk is still in use when the next one is allocated.
+    // Only a delayed check can reclaim these chunks without a full GC.
+    let mut previous = make(i, 1);
+    for _ in 0..400 {
+        let next = make(i, 2);
+        drop(previous);
+        previous = next;
+    }
+    assert!(i.array_buffers.len() <= initial + 130);
+    assert_eq!(i.typed_array_bytes(&retained).unwrap()[0], 42);
+    assert_eq!(i.array_buffers[&key][0], 99);
+    drop(previous);
+    i.gc_collect();
+    // Stale hints after collection must be harmless, including reused addresses.
+    for _ in 0..300 {
+        drop(make(i, 3));
+    }
+    assert_eq!(i.typed_array_bytes(&retained).unwrap()[0], 42);
+    assert_eq!(i.array_buffers[&key][0], 99);
+}
+
+#[test]
 fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
     let mut engine = Engine::new();
     let counts = |e: &Engine| {

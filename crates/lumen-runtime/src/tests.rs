@@ -46,6 +46,286 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
     }
 }
 
+#[test]
+fn microtasks_share_promise_order_and_report_callback_exceptions() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        globalThis.onerror = (message, file, line, col, error) => {
+            console.log("caught", error.message);
+            return true;
+        };
+        globalThis.onunhandledrejection = () => console.log("unexpected rejection");
+        try { queueMicrotask(1); } catch (e) { console.log(e instanceof TypeError); }
+        Promise.resolve().then(() => console.log("first"));
+        queueMicrotask(function () {
+            "use strict";
+            console.log("callback", arguments.length, this === undefined);
+            queueMicrotask(() => console.log("nested"));
+            return { get then() { console.log("unexpected then"); } };
+        });
+        Promise.resolve().then(() => console.log("second"));
+        Promise.resolve = () => { throw Error("unexpected resolve"); };
+        queueMicrotask(() => { throw Error("thrown"); });
+        queueMicrotask(() => console.log("after"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true",
+            "first",
+            "callback 0 true",
+            "second",
+            "caught thrown",
+            "after",
+            "nested"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_hot_callbacks_keep_arguments_and_receivers_alive() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const bus = new Emitter();
+        let count = 0;
+        function listener(value) {
+            if (this !== bus) throw Error("receiver");
+            if (value === undefined) return;
+            if (value.fail) throw value;
+            count += value.n;
+        }
+        bus.on("data", listener);
+        bus.on("data", listener);
+        for (let i = 0; i < 2000; ++i) {
+            bus.emit("data");
+            bus.emit("data", { n: 1 });
+        }
+        const marker = { fail: true };
+        try { bus.emit("data", marker); } catch (e) { console.log(e === marker); }
+        bus.emit("data", { n: 2 });
+        console.log(count);
+        "#,
+    );
+    assert_eq!(out.lines(), ["true", "4004"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_index_reads_preserve_accessors_holes_and_proxies() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const bus = new Emitter();
+        const snapshot = [() => console.log("first"), , null];
+        Object.setPrototypeOf(snapshot, { 1() { console.log("inherited"); } });
+        Object.defineProperty(snapshot, "2", { get() {
+            console.log("getter");
+            return () => console.log("last");
+        } });
+        bus._events.data = { slice() { return snapshot; } };
+        bus.emit("data");
+        bus._events.data.slice = () => new Proxy([() => console.log("called")], {
+            get(target, key) { console.log(key); return target[key]; }
+        });
+        bus.emit("data");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "first",
+            "inherited",
+            "getter",
+            "last",
+            "length",
+            "0",
+            "called",
+            "length"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const emit = EventEmitter.prototype.emit;
+        const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
+        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+            !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
+        const symbol = Symbol("data");
+        const table = Object.create(null);
+        const receiver = { get _events() { console.log("events"); return table; } };
+        const key = { [Symbol.toPrimitive]() { console.log("key"); return symbol; } };
+        function handler(...args) {
+            console.log(this === receiver, args.length, args.join("-"));
+            return false;
+        }
+        handler.call = handler.apply = () => { throw Error("overridden"); };
+        Object.defineProperty(table, symbol, { get() { console.log("lookup"); return handler; } });
+        table.data = handler;
+        console.log(emit.call(receiver, key, 1, 2, 3));
+        console.log(emit.call(receiver, "data"));
+        console.log(emit.call(receiver, "missing"));
+        const bus = new EventEmitter();
+        const error = Error("original");
+        try { bus.emit("error", error); } catch (e) { console.log(e === error); }
+        try { bus.emit("error", 42); } catch (e) { console.log(e.context); }
+        bus.on("throw", () => { throw error; });
+        try { bus.emit("throw"); } catch (e) { console.log(e === error); }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "events",
+            "key",
+            "lookup",
+            "true 3 1-2-3",
+            "true",
+            "events",
+            "true 0 ",
+            "true",
+            "events",
+            "false",
+            "true",
+            "42",
+            "true"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const e = new Emitter();
+        function original(v) { console.log("once", v, this === e); }
+        e.on("tick", v => console.log("other", v));
+        e.prependOnceListener("tick", original);
+        const raw = e.rawListeners("tick")[0];
+        e.on("removeListener", (key, fn) => {
+            console.log("removed", key, fn === original);
+            raw("stale");
+            e.on("tick", v => console.log("late", v));
+        });
+        e.emit("tick", 1);
+        e.emit("tick", 2);
+        raw("again");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "removed tick true",
+            "once 1 true",
+            "other 1",
+            "other 2",
+            "late 2"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_forwards_multiple_arguments_and_stops_on_throw() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const bus = new Emitter({ captureRejections: true });
+        const marker = {};
+        bus.on("error", err => console.log("rejected", err === marker));
+        bus.on("many", function(a, b, c) {
+            console.log(this === bus, a === marker, b === undefined, c, arguments.length);
+            bus.removeAllListeners("many");
+            return Promise.reject(marker);
+        });
+        bus.on("many", function(a, b, c) {
+            console.log(this === bus, a === marker, b === undefined, c, arguments.length);
+            throw marker;
+        });
+        bus.on("many", () => console.log("unreachable"));
+        try { bus.emit("many", marker, undefined, 7); } catch (e) { console.log(e === marker); }
+        console.log(bus.emit("many"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true true true 7 3",
+            "true true true 7 3",
+            "true",
+            "false",
+            "rejected true"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_preserves_snapshots_once_receivers_and_rejections() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const e = new Emitter({ captureRejections: true });
+        function second() { console.log("second"); }
+        function first() { e.off("data", second); console.log("first"); }
+        e.on("data", first);
+        e.on("data", second);
+        e.emit("data");
+        e.emit("data");
+        function once(a,b) {
+            console.log("once", this === e, a, b, e.emit("one"));
+            return Promise.reject(Error("rejected"));
+        }
+        once.call = once.apply = () => { throw Error("overridden"); };
+        e.on("error", error => console.log("error", error.message));
+        e.once("one", once);
+        const raw = e.rawListeners("one")[0];
+        console.log(raw.listener === once);
+        e.emit("one", 1, 2);
+        raw();
+        const plain = new Emitter();
+        plain.on("test", () => ({ get then() { throw Error("unexpected then"); } }));
+        console.log(plain.emit("test"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "first",
+            "second",
+            "first",
+            "true",
+            "once true 1 2 false",
+            "true",
+            "error rejected"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
 /// The Phase-2 acceptance test: setTimeout + queueMicrotask + console.log complete in the
 /// right order and the loop exits by itself.
 #[test]
