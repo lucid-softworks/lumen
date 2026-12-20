@@ -2690,7 +2690,7 @@ impl Interp {
         // A deferred namespace evaluates on [[HasProperty]] with a string key.
         self.defer_trigger(&o, Some(key))?;
         let ptr = Rc::as_ptr(&o) as usize;
-        if let Some((target, handler)) = self.proxy_at(ptr) {
+        if let Some((target, handler)) = self.proxy_at(&o) {
             if matches!(handler, Value::Null) {
                 return Err(self.throw("TypeError", "cannot perform 'has' on a revoked proxy"));
             }
@@ -5200,7 +5200,10 @@ impl Interp {
                         }
                         // A subclass instance inherits the built-in's exotic behavior (e.g. an Array
                         // subclass is itself an Array exotic).
-                        let src_exotic = if matches!(src.borrow().exotic, Exotic::Promise(_)) {
+                        let src_exotic = if matches!(src.borrow().exotic, Exotic::Proxy(_)) {
+                            // Proxy slots belong to the original registered identity.
+                            Exotic::None
+                        } else if matches!(src.borrow().exotic, Exotic::Promise(_)) {
                             // Move the state, retaining the source identity only for the
                             // native constructor's resolving functions.
                             self.gc_pin(src);
@@ -5761,7 +5764,7 @@ impl Interp {
                 if let Value::Obj(o) = &base {
                     self.defer_trigger(o, Some(prop))?;
                     let ptr = Rc::as_ptr(o) as usize;
-                    if let Some((target, handler)) = self.proxy_at(ptr) {
+                    if let Some((target, handler)) = self.proxy_at(o) {
                         let ok = self.proxy_delete(target, handler, prop)?;
                         if !ok && strict {
                             return Err(
@@ -5899,8 +5902,7 @@ impl Interp {
         if matches!(trap, Value::Undefined | Value::Null) {
             // Forward to the target's [[Delete]] (recursing if the target is itself a proxy).
             if let Value::Obj(t) = &target {
-                let tptr = Rc::as_ptr(t) as usize;
-                if let Some((t2, h2)) = self.proxies.get(&tptr).cloned() {
+                if let Some((t2, h2)) = self.proxy_at(t) {
                     return self.proxy_delete(t2, h2, key);
                 }
                 let configurable = t
@@ -7146,9 +7148,9 @@ impl Interp {
     /// IsConstructor: whether `v` has a [[Construct]] internal method.
     pub(crate) fn value_is_constructor(&self, v: &Value) -> bool {
         let Value::Obj(o) = v else { return false };
-        if let Some((target, _)) = self.proxies.get(&(Rc::as_ptr(o) as usize)) {
+        if let Some((target, _)) = self.proxy_at(o) {
             // A proxy is a constructor exactly when its target is.
-            return self.value_is_constructor(&target.clone());
+            return self.value_is_constructor(&target);
         }
         let b = o.borrow();
         match &b.call {

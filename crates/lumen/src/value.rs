@@ -764,6 +764,14 @@ impl Callable {
     }
 }
 
+/// A proxy owns both references, even when they point to the same object.
+/// Revocation clears the handler while preserving the proxy's identity.
+#[derive(Clone)]
+pub struct ProxySlots {
+    pub(crate) target: Gc,
+    pub(crate) handler: Option<Gc>,
+}
+
 /// Exotic internal data for built-in object kinds (arrays, primitive wrappers). The wrapper
 /// variants are read by the `this_*` coercion helpers but not yet constructed (`new String()` etc.
 /// still return primitives — boxing is the next built-ins milestone).
@@ -787,6 +795,7 @@ pub enum Exotic {
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
+    Proxy(Box<ProxySlots>),
 }
 
 impl Exotic {
@@ -803,6 +812,15 @@ impl Exotic {
     }
 }
 
+/// Recomputed by the count pass on every collection. A leaf has no edges to
+/// trace beyond the interpreter's rooted Object.prototype.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GcMark {
+    UnmarkedLeaf,
+    Unmarked,
+    Marked,
+}
+
 // Group the receiver guards and shape at the front of the allocation.
 // The layout probe supplies the offsets to generated code.
 #[cfg_attr(target_arch = "x86_64", repr(C))]
@@ -812,12 +830,12 @@ pub struct Object {
     /// collections `gc_internal` holds this object's raw-registry slot; the collector restores
     /// every slot before sweeping can drop an object.
     pub(crate) gc_internal: Cell<u32>,
-    pub(crate) gc_mark: Cell<bool>,
+    pub(crate) gc_mark: Cell<GcMark>,
     pub(crate) extensible: bool,
     /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
     pub(crate) is_constructor: bool,
-    /// `false` for objects whose behavior lives in an interpreter side table — proxies, typed
-    /// arrays, module namespaces — which the `exotic` tag can't reveal. The JIT's inline
+    /// `false` for receivers that require checked access, including proxies, typed
+    /// arrays and module namespaces. The JIT's inline
     /// property/element caches check this byte on the receiver and take the checked helper when
     /// clear, so ONE proxy existing somewhere no longer disables the caches for every plain
     /// object in the program (the old global `inline_ic_safe` latch).
@@ -831,6 +849,10 @@ pub struct Object {
 }
 
 impl Object {
+    pub(crate) fn gc_marked(&self) -> bool {
+        self.gc_mark.get() == GcMark::Marked
+    }
+
     pub(crate) fn new(proto: Option<Gc>) -> Gc {
         Self::new_with_capacity(proto, 0)
     }
@@ -878,7 +900,7 @@ impl Object {
             exotic,
             ic_plain: Cell::new(true),
             is_constructor: false,
-            gc_mark: Cell::new(false),
+            gc_mark: Cell::new(GcMark::Unmarked),
             gc_internal: Cell::new(slot_u32),
             gc_owner: state.clone(),
         }));

@@ -9,6 +9,12 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(proto) = &object.proto {
         edge(proto);
     }
+    if let super::Exotic::Proxy(slots) = &object.exotic {
+        edge(&slots.target);
+        if let Some(handler) = &slots.handler {
+            edge(handler);
+        }
+    }
     if let super::Exotic::Promise(state) = &object.exotic {
         use crate::interpreter::Reaction;
         let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {

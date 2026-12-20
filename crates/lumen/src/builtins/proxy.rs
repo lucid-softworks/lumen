@@ -3,39 +3,36 @@
 use super::*;
 
 fn make_proxy(i: &mut Interp, target: Value, handler: Value) -> Result<Value, Value> {
-    if !matches!(target, Value::Obj(_)) || !matches!(handler, Value::Obj(_)) {
+    let callable = target.is_callable();
+    let constructor = callable && is_constructor_value(&target);
+    let (Value::Obj(target), Value::Obj(handler)) = (target, handler) else {
         return Err(i.make_error(
             "TypeError",
             "Cannot create proxy with a non-object as target or handler",
         ));
-    }
-    let proto = match &target {
-        Value::Obj(o) => o.borrow().proto.clone(),
-        _ => None,
     };
-    let obj = Object::new(proto);
-    if target.is_callable() {
-        obj.borrow_mut().call = Callable::Native(proxy_uncallable);
-        // A proxy is a constructor exactly when its target is one.
-        obj.borrow_mut().is_constructor = is_constructor_value(&target);
+    let proto = target.borrow().proto.clone();
+    let slots = ProxySlots {
+        target,
+        handler: Some(handler),
+    };
+    let obj = Object::new_with_parts(proto, Props::default(), Exotic::Proxy(Box::new(slots)));
+    if callable {
+        let mut proxy = obj.borrow_mut();
+        proxy.call = Callable::Native(proxy_uncallable);
+        proxy.is_constructor = constructor;
     }
-    let p = Rc::as_ptr(&obj) as usize;
-    i.gc_pin(&obj);
     i.inline_ic_safe.set(false);
     obj.borrow().ic_plain.set(false);
-    i.proxies.insert(p, (target, handler));
+    i.proxies.insert(Rc::as_ptr(&obj) as usize, obj.clone());
     Ok(Value::Obj(obj))
 }
 
 fn revoke_proxy(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
     if let Value::Obj(o) = arg(a, 0) {
-        let ptr = Rc::as_ptr(&o) as usize;
-        // Keep the entry but null the handler, so the object stays a (revoked) Proxy and every
-        // operation throws a TypeError rather than silently acting like a plain object.
-        if let Some((target, _)) = i.proxies.get(&ptr).cloned() {
+        if let Exotic::Proxy(slots) = &mut o.borrow_mut().exotic {
             i.inline_ic_safe.set(false);
-            o.borrow().ic_plain.set(false);
-            i.proxies.insert(ptr, (target, Value::Null));
+            slots.handler = None;
         }
     }
     Ok(Value::Undefined)

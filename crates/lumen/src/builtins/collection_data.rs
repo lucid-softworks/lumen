@@ -108,7 +108,7 @@ impl CollectionData {
         let dead: Vec<_> = self
             .iter()
             .filter_map(|(key, _)| match key {
-                Value::Obj(o) if !o.borrow().gc_mark.get() => Some(key.clone()),
+                Value::Obj(o) if !o.borrow().gc_marked() => Some(key.clone()),
                 _ => None,
             })
             .collect();
