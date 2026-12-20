@@ -108,3 +108,46 @@ fn cts_can_require_synchronous_typescript_modules() {
     ];
     assert_eq!(run("main.cts", &files), "42");
 }
+
+#[test]
+fn assertions_end_before_runtime_operators() {
+    let files = [
+        ("main.mts", "import { n } from './dep.mts'; console.log(n);"),
+        ("dep.mts", "export const n = 1 as number + 2;"),
+    ];
+    assert_eq!(run("main.mts", &files), "3");
+}
+
+#[test]
+fn call_in_conditional_keeps_the_alternate() {
+    let entry = r#"
+        export const result = false ? Math.random() : 42;
+        const read = (n = false ? Math.random() : 7) => n;
+        console.log(result, read());
+    "#;
+    assert_eq!(run("main.mts", &[("main.mts", entry)]), "42 7");
+}
+
+#[test]
+fn default_import_named_type_is_a_value() {
+    let files = [
+        (
+            "main.mts",
+            "import type from './dep.mjs'; console.log(type);",
+        ),
+        ("dep.mjs", "export default 42;"),
+    ];
+    assert_eq!(run("main.mts", &files), "42");
+}
+
+#[test]
+fn strips_types_without_consuming_arrow_or_comparison_expressions() {
+    let entry = r#"
+        import type Box from './missing.mjs';
+        const double = (x: number): number => x satisfies number * 2;
+        const f = false ? Math.random() : x => double(x);
+        const box = { n: 1 } as Box<number>;
+        console.log(f(3), box.n as number < 3 && 4 > 2);
+    "#;
+    assert_eq!(run("main.mts", &[("main.mts", entry)]), "6 true");
+}
