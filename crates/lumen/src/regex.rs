@@ -2064,7 +2064,9 @@ impl Parser {
                 let mut num = c.to_digit(10).unwrap() as usize;
                 while let Some(d) = self.peek() {
                     if d.is_ascii_digit() {
-                        num = num.saturating_mul(10) + d.to_digit(10).unwrap() as usize;
+                        num = num
+                            .saturating_mul(10)
+                            .saturating_add(d.to_digit(10).unwrap() as usize);
                         self.bump();
                     } else {
                         break;
