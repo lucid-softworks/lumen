@@ -470,3 +470,45 @@ fn damaged_download_does_not_publish_staged_files() {
     }
     assert!(!dir.join("node_modules").exists());
 }
+
+#[test]
+fn chunked_archive_spans_multiple_inflate_windows() {
+    let root = TempDir::new();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let code = "abcdefg".repeat(50_000);
+    let bytes = package("big", "1.0.0", &code);
+    let hash = lumen_node::sha512_base64(&bytes);
+    let metadata = format!(
+        r#"{{"versions":{{"1.0.0":{{"dist":{{"integrity":"sha512-{hash}","tarball":"{base}/big.tgz"}}}}}}}}"#
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        for body in [metadata.as_bytes(), &bytes] {
+            let mut lines = BufReader::new(&stream).lines();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .unwrap();
+            for chunk in body.chunks(37) {
+                write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+                stream.write_all(chunk).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+            }
+            stream.write_all(b"0\r\nX-Test: done\r\n\r\n").unwrap();
+        }
+    });
+    cli(&dir, &base, &["add", "big@1"], true);
+    server.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/big/index.js")).unwrap(),
+        code
+    );
+}

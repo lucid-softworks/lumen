@@ -486,7 +486,7 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
             let h = hash3(data, i);
             let mut cand = head[h];
             let mut chain = 0;
-            while cand != usize::MAX && chain < 128 {
+            while cand != usize::MAX && i - cand <= 32768 && chain < 128 {
                 let max_len = (n - i).min(MAX_MATCH);
                 let mut len = 0;
                 while len < max_len && data[cand + len] == data[i + len] {
