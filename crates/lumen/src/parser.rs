@@ -3038,6 +3038,17 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // In array and object literals a spread may be followed by a comma. If the literal
+    // becomes a pattern, the transparent Seq wrapper makes that rest target invalid.
+    fn parse_spread_operand(&mut self) -> Result<Expr, ParseError> {
+        let inner = self.parse_assign()?;
+        Ok(if self.is_punct(",") {
+            Expr::Seq(vec![inner])
+        } else {
+            inner
+        })
+    }
+
     fn parse_array(&mut self) -> Result<Expr, ParseError> {
         self.expect_punct("[")?;
         let saved = self.no_in;
@@ -3050,15 +3061,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat_punct("...") {
-                let inner = self.parse_assign()?;
-                // A spread followed by a comma is a valid literal but can't be a rest element in
-                // a destructuring pattern; the transparent Seq wrapper marks that for validation.
-                let followed = self.is_punct(",");
-                elems.push(ArrayElem::Spread(if followed {
-                    Expr::Seq(vec![inner])
-                } else {
-                    inner
-                }));
+                elems.push(ArrayElem::Spread(self.parse_spread_operand()?));
             } else {
                 elems.push(ArrayElem::Item(self.parse_assign()?));
             }
@@ -3089,7 +3092,7 @@ impl<'a> Parser<'a> {
         let mut proto_seen = false;
         while !self.is_punct("}") {
             if self.eat_punct("...") {
-                props.push(PropDef::Spread(self.parse_assign()?));
+                props.push(PropDef::Spread(self.parse_spread_operand()?));
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -3840,7 +3843,10 @@ impl<'a> Parser<'a> {
         self.iter_depth = 0;
         self.switch_depth = 0;
         self.next_scope_is_fn_boundary = true;
+        // A function body allows `in` even inside a for initializer.
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let body = self.parse_block_body();
+        self.no_in = saved_no_in;
         self.fn_depth -= 1;
         if !is_arrow {
             self.nonarrow_fn_depth -= 1;
