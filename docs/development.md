@@ -218,6 +218,11 @@ remain available. Use it for trusted scripts only.
 
 ## Usage
 
+Building the CLI with its default `aube` feature requires Rust 1.97 or newer,
+CMake and a C/C++ toolchain. The standalone engine and runtime library have
+no Aube dependency. For a smaller CLI that keeps the other defaults, build
+with `cargo build --release -p lumen-cli --no-default-features --features fibers,linux-x64-allocator`.
+
 For a local release on Linux x86-64 with glibc, install Node and the LLVM
 tools matching rustc. The default build recipe trains on the CLI defaults
 and optimizes for the build machine's CPU.
@@ -241,6 +246,45 @@ cargo build --release -p lumen-cli
 ./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
 ./target/release/lumen-cli -e 'code'       # evaluate a string
 ```
+
+### Package manager
+
+The default `lumen-cli` build embeds [Aube](https://github.com/aubepkg/aube).
+Use the installed `lumen` command below or substitute `./target/release/lumen-cli`
+when working from source. Package commands run before the JS runtime starts.
+
+```sh
+lumen install --frozen-lockfile
+lumen add lodash
+lumen remove lodash
+lumen run build
+lumen exec vitest -- --version
+lumen dlx cowsay hi
+lumen pm --filter web run test
+lumen pm --help
+```
+
+- `run` (also `aubr`) checks dependencies before running a package script.
+  Use `lumen run build` for the script named `build`. The top-level `lumen build`
+  command compiles standalone executables.
+- `exec` (also `x`) looks for a command in the project's binaries and on
+  `PATH`. Use `--` to pass flags such as `--version` through to the tool.
+- `dlx` (also `aubx`) prefers a local binary. If it's missing, Aube can
+  download and execute a package in a temporary project. Only run tools you trust.
+- `pm` (also `aube`) accepts the full Aube command line, including leading
+  flags and implicit script names. `lumen pm --version` reports Aube's version.
+  `lumen --version` reports Lumen's. Use an explicit path like `lumen ./test`
+  for a file whose name matches a package command.
+
+Aube manages `node_modules`, the shared package store and lockfiles. It writes
+`aube-lock.yaml` in a new project and understands existing npm, pnpm, Yarn and
+Bun lockfiles. It keeps its own lifecycle script policy and Node selection.
+Tools that invoke `node` use the project's configured Node runtime or the one
+on `PATH`. To use Lumen in a script, put `lumen app.mjs` in `package.json`.
+
+On Unix, optional symlinks named `aube`, `aubr` and `aubx` pointing to the
+runtime CLI also support the original command spellings. The installer only
+adds `lumen`.
 
 ### Standalone executables and ahead-of-time compilation
 
@@ -403,7 +447,7 @@ stack and captures until process exit. The allocator can also use more
 resident memory, particularly with Linux transparent huge pages.
 
 Use `cargo build --release -p lumen-cli --no-default-features` to restore the
-standard-library allocator and pooled worker threads. To build a Linux
+standard-library allocator and pooled worker threads and omit Aube. To build a Linux
 x86-64 CLI that defaults to bytecode, use `--features bytecode-default`.
 
 See the [locked Vite comparison](benchmarks/vite-profiled-2026-11-20/README.md)

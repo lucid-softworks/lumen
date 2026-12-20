@@ -41,6 +41,20 @@ lumen server.mjs
 
 Open [localhost on port 3847](http://127.0.0.1:3847) to see the response.
 
+## Packages, scripts and tools
+
+The runtime CLI includes [Aube](https://github.com/aubepkg/aube). In a project with a `package.json`, try these commands.
+
+```sh
+lumen install           # install dependencies
+lumen add -D vitest     # add a development dependency
+lumen run build         # check dependencies and run the project's build script
+lumen exec vitest run   # use the project's installed Vitest
+lumen dlx cowsay hi     # use a local binary or fetch and run it temporarily
+```
+
+Use `lumen pm --help` for the full command list. [Package manager details](docs/development.md#package-manager) cover workspaces, Aube shortcuts and Node selection.
+
 ## Contributing
 
 See the [development guide](docs/development.md) for build instructions, engine internals, conformance tests and benchmarks.

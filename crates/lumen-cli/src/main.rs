@@ -6,9 +6,12 @@
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
 //!   lumen-cli -e '<code>'              evaluate a string
 //!   lumen-cli build --compile <entry> [--outfile <path>]
+//!   lumen-cli pm [args...]             Aube package manager
 //!   lumen-cli -v | --version           print the version
 //!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
 
+#[cfg(feature = "aube")]
+mod packages;
 mod standalone;
 
 use std::io::{IsTerminal, Read};
@@ -88,6 +91,9 @@ fn main() {
         Ok(None) => {}
         Err(e) => die(1, &format!("cannot read launcher: {e}")),
     }
+    #[cfg(feature = "aube")]
+    packages::dispatch();
+
     let mut tier = None;
     let mut threshold = None;
     let mut eval_source = None;
@@ -121,6 +127,8 @@ fn main() {
             println!(
                 "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}", standalone::USAGE
             );
+            #[cfg(feature = "aube")]
+            println!("{}", packages::HELP);
             return;
         } else if a == "-v" || a == "--version" {
             println!("lumen {}", full_version());

@@ -10,6 +10,12 @@ fn main() {
         "macos" => println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic"),
         // GNU/BSD `ld`: the `--export-dynamic` (a.k.a. `-rdynamic`) equivalent.
         "linux" => println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic"),
+        // Aube's async CLI dispatcher needs more than the default 1 MiB
+        // main stack in debug builds, as in the upstream MSVC launcher.
+        #[cfg(feature = "aube")]
+        "windows" if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") => {
+            println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        }
         _ => {}
     }
 }
