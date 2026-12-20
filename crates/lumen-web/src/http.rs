@@ -3,8 +3,10 @@
 //! connections for framed responses and reject redirects. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
 //! backend with CA and hostname verification; no TLS crate is linked into the workspace.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::url;
@@ -87,8 +89,45 @@ type Connection = BufReader<Box<dyn ReadWrite + Send>>;
 
 fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
-    let stream = TcpStream::connect((u.host.trim_matches(['[', ']']), port))
-        .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
+    let address = (u.host.trim_matches(['[', ']']), port);
+    let stream = match pool {
+        Some(pool) => {
+            let addrs = {
+                let mut cache = pool.addresses.lock().unwrap();
+                let name = u.origin();
+                if let Some(addrs) = cache.get(&name) {
+                    Arc::clone(addrs)
+                } else {
+                    let resolved: Arc<[SocketAddr]> = address
+                        .to_socket_addrs()
+                        .map_err(|e| format!("resolving {name}: {e}"))?
+                        .collect();
+                    cache.insert(name, resolved.clone());
+                    resolved
+                }
+            };
+            // Loading the system trust store can take a full network round trip.
+            // Start it once, concurrently with the first TCP connect.
+            if u.scheme == "https"
+                && pool.tls.get().is_none()
+                && !pool
+                    .initializing
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| pool.tls.get_or_init(lumen_tls::ClientContext::verified));
+                    TcpStream::connect(&*addrs)
+                })
+            } else {
+                TcpStream::connect(&*addrs)
+            }
+        }
+        None => TcpStream::connect(address),
+    }
+    .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
+    if pool.is_some() {
+        stream.set_nodelay(true).ok();
+    }
     stream.set_read_timeout(Some(TIMEOUT)).ok();
     stream.set_write_timeout(Some(TIMEOUT)).ok();
 
@@ -356,17 +395,53 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
 /// connection to the same origin. Redirects never leave the configured registry.
 #[derive(Default)]
 pub struct RegistryClient {
+    initializing: std::sync::atomic::AtomicBool,
     tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
-    idle: std::sync::Mutex<std::collections::HashMap<String, Vec<Connection>>>,
+    idle: Mutex<HashMap<String, Vec<Connection>>>,
+    addresses: Mutex<HashMap<String, Arc<[SocketAddr]>>>,
 }
 
 impl RegistryClient {
+    /// Best-effort warm-up for pending downloads. Handshake failures never
+    /// bypass the regular request path or certificate validation.
+    pub fn preconnect(&self, target: &str) {
+        let Ok(url) = url::parse(target, None) else {
+            return;
+        };
+        if url.scheme != "https" {
+            return;
+        }
+        if let Ok(conn) = connect(&url, Some(self)) {
+            self.idle
+                .lock()
+                .unwrap()
+                .entry(url.origin())
+                .or_default()
+                .push(conn);
+        }
+    }
+
     pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
         let mut data = Vec::new();
-        self.get_stream(target, accept, |input| {
+        let response = self.receive(target, accept, true, |input| {
             input.read_to_end(&mut data).map(|_| ())
         })?;
-        Ok(data)
+        match header(&response.headers, "content-encoding").as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("gzip") => {
+                let mut decoded = Vec::new();
+                lumen_host::deflate::gzip_stream(
+                    &mut data.as_slice(),
+                    MAX_BODY as usize,
+                    |chunk| {
+                        decoded.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )?;
+                Ok(decoded)
+            }
+            None | Some("identity") => Ok(data),
+            _ => Err("unsupported registry content encoding".into()),
+        }
     }
 
     /// Stream framed downloads directly to a consumer. Never replay a partial delivery.
@@ -376,6 +451,16 @@ impl RegistryClient {
         accept: &str,
         consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
     ) -> Result<(), String> {
+        self.receive(target, accept, false, consume).map(|_| ())
+    }
+
+    fn receive(
+        &self,
+        target: &str,
+        accept: &str,
+        gzip: bool,
+        consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<HttpResponse, String> {
         if target.chars().chain(accept.chars()).any(char::is_control) {
             return Err("unexpected control character in request".into());
         }
@@ -383,7 +468,10 @@ impl RegistryClient {
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err("expected HTTP or HTTPS".into());
         }
-        let headers = [("Accept".into(), accept.into())];
+        let mut headers = vec![("Accept".into(), accept.into())];
+        if gzip {
+            headers.push(("Accept-Encoding".into(), "gzip".into()));
+        }
         let cached = self
             .idle
             .lock()
@@ -407,7 +495,7 @@ impl RegistryClient {
         if response.status != 200 {
             return Err(format!("{target}: HTTP {}", response.status));
         }
-        Ok(())
+        Ok(response)
     }
 }
 

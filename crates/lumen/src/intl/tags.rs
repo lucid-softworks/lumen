@@ -301,7 +301,7 @@ fn canonicalize_struct(t: &mut LangTag) {
         }
         let mut chosen = cands[0];
         for k in keys {
-            if let Some(v) = crate::cldr_likely::likely(&k) {
+            if let Some(v) = crate::cldr::likely(&k) {
                 let r = v.split('-').nth(2).unwrap_or("");
                 if let Some(c) = cands.iter().find(|c| **c == r) {
                     chosen = c;

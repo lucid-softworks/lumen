@@ -124,7 +124,11 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     if install {
         if let Some(lock) = &contents {
             let key = plan::key(&graph.roots, &registry, path, lock);
-            if let Ok((count, pins)) = plan::load(&store.join("graphs").join(&key), &key) {
+            if let Ok((count, pins)) = plan::load(
+                &store.join("graphs").join(&key),
+                &key,
+                registry.workers.files,
+            ) {
                 if install::attach(&store, &key, &pins, Vec::new())? {
                     println!("Installed {count} packages");
                 } else {
@@ -135,6 +139,25 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
     let (source, old) = lockfile::Source::load(path, contents.as_deref(), &registry.base, frozen)?;
+    if add {
+        let mut implicit = Vec::new();
+        for arg in &names {
+            let name = arg.strip_prefix("jsr:").unwrap_or(arg);
+            if name
+                .rsplit_once('@')
+                .is_some_and(|(prefix, _)| !prefix.is_empty())
+            {
+                continue;
+            }
+            validate_name(name)?;
+            implicit.push(if arg.starts_with("jsr:") {
+                registry::jsr_name(name)?
+            } else {
+                name.to_owned()
+            });
+        }
+        registry.prefetch_latest(implicit.into_iter())?;
+    }
     for arg in names {
         let jsr = arg.starts_with("jsr:");
         let arg = arg.strip_prefix("jsr:").unwrap_or(&arg);

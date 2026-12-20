@@ -45,6 +45,47 @@ static GLOBAL_ALLOC: lumen_host::ClassAlloc = lumen_host::ClassAlloc;
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// glibc passes argc/argv to ELF initializers before Rust allocates its
+// main-thread state. Short-lived package commands don't need mimalloc's
+// eager arena commit. Leave the JS runtime and explicit user options alone.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(
+        feature = "mimalloc",
+        all(target_arch = "x86_64", feature = "linux-x64-allocator")
+    )
+))]
+#[used]
+#[link_section = ".init_array.00101"]
+static CLI_ALLOCATOR_OPTIONS: unsafe extern "C" fn(i32, *const *const std::ffi::c_char) = {
+    unsafe extern "C" fn configure(argc: i32, argv: *const *const std::ffi::c_char) {
+        extern "C" {
+            fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        // SAFETY: glibc supplies argc valid C strings. The option number
+        // comes from mi_option_arena_eager_commit in the pinned mimalloc v3.
+        if argc > 1 {
+            let arg = unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) }.to_bytes();
+            if matches!(
+                arg,
+                b"install"
+                    | b"i"
+                    | b"add"
+                    | b"remove"
+                    | b"rm"
+                    | b"-v"
+                    | b"--version"
+                    | b"-h"
+                    | b"--help"
+            ) {
+                unsafe { mi_option_set_default(4, 0) };
+            }
+        }
+    }
+    configure
+};
+
 // A small serial workload with short handoffs between JavaScript and native
 // workers can benefit from sharing one CPU's caches. Opt in before starting
 // any workers so the kernel applies the same mask to every new thread.

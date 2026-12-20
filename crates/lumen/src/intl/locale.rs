@@ -496,7 +496,7 @@ fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
 /// Add Likely Subtags (UTS #35): resolve the most likely (language, script, region) for a partial
 /// identifier, keeping any originally-present subtags. Returns None only if nothing matches at all.
 fn add_likely(lang: &str, script: &str, region: &str) -> Option<(String, String, String)> {
-    use crate::cldr_likely::likely;
+    use crate::cldr::likely;
     // "und" behaves as an absent language for override purposes.
     let orig_lang = if lang == "und" { "" } else { lang };
     let l = if orig_lang.is_empty() {

@@ -188,7 +188,7 @@ impl Build {
         #[cfg(unix)]
         let _guard = publication_lock(&graphs)?;
         if dest.try_exists()? {
-            if plan::load(&dest, key).is_ok() {
+            if plan::load(&dest, key, workers.files).is_ok() {
                 return Ok(());
             }
             self.stage

@@ -93,7 +93,7 @@ pub(super) fn write(store: &Path, tree: &Path, key: &str, graph: &Graph) -> Resu
     Ok(())
 }
 
-pub(super) fn load(tree: &Path, key: &str) -> Result<(usize, Dependencies)> {
+pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dependencies)> {
     let data = fs::read(tree.join("plan"))?;
     let (mut input, hash) = data
         .split_at_checked(data.len().saturating_sub(88))
@@ -114,21 +114,51 @@ pub(super) fn load(tree: &Path, key: &str) -> Result<(usize, Dependencies)> {
         }
         pins.insert(name.to_owned(), pin.to_owned());
     }
-    let mut path = tree.to_path_buf();
-    let mut buf = Vec::new();
+    // Divide large plans into contiguous groups of metadata reads. A warm
+    // install still checks every file and symlink, even when offline.
+    const STAT_SIZE: usize = if cfg!(unix) { 36 } else { 24 };
+    let mut records = Vec::new();
     while !input.is_empty() {
         let file = Path::new(text(&mut input)?);
         if !file.components().all(|c| matches!(c, Component::Normal(_))) {
             return Err("invalid cached path".into());
         }
-        path.clear();
-        path.push(tree);
-        path.push(file);
-        buf.clear();
-        metadata(&path, &mut buf)?;
-        input = input
-            .strip_prefix(buf.as_slice())
-            .ok_or("changed virtual store")?;
+        let (expected, rest) = input
+            .split_at_checked(STAT_SIZE)
+            .ok_or("truncated metadata")?;
+        records.push((file, expected));
+        input = rest;
     }
+    let threads = workers.min(4).min((records.len() / 160).max(1));
+    let size = records.len().div_ceil(threads).max(1);
+    let check = |group: &[(&Path, &[u8])]| -> Result<()> {
+        let mut path = tree.to_path_buf();
+        let mut buf = Vec::with_capacity(STAT_SIZE);
+        for (file, expected) in group {
+            path.clear();
+            path.push(tree);
+            path.push(file);
+            buf.clear();
+            metadata(&path, &mut buf)?;
+            if buf.as_slice() != *expected {
+                return Err("changed virtual store".into());
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let mut chunks = records.chunks(size);
+        let first = chunks.next().unwrap_or_default();
+        let handles: Vec<_> = chunks
+            .map(|group| scope.spawn(move || check(group)))
+            .collect();
+        check(first)?;
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| "plan validation worker failed")??;
+        }
+        Ok(())
+    })?;
     Ok((count as usize, pins))
 }

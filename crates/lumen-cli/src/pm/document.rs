@@ -365,7 +365,7 @@ impl<'a> Parser<'a> {
             end = end.min(self.rest.find(" #").unwrap_or(end));
         } else {
             end = end.min(
-                self.rest
+                self.rest[..end]
                     .find(|c: char| c.is_whitespace() || c == '/')
                     .unwrap_or(end),
             );

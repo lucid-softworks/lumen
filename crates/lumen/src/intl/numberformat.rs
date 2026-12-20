@@ -1670,9 +1670,9 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
         value.fract() != 0.0,
         0,
     );
-    crate::cldr_units::unit_pattern(cldr_loc, &unit, style, cat)
-        .or_else(|| crate::cldr_units::unit_pattern(cldr_loc, &unit, style, "other"))
-        .or_else(|| crate::cldr_units::unit_pattern(lang, &unit, style, "other"))
+    crate::cldr::unit_pattern(cldr_loc, &unit, style, cat)
+        .or_else(|| crate::cldr::unit_pattern(cldr_loc, &unit, style, "other"))
+        .or_else(|| crate::cldr::unit_pattern(lang, &unit, style, "other"))
         .map(|s| s.to_string())
 }
 

@@ -98,7 +98,7 @@ def main():
         "//! `{0}` is the number placeholder.",
         "",
         "#[rustfmt::skip]",
-        f"static UNIT_PATTERNS: [(&str, &str, &str, &str, &str); {len(rows)}] = [",
+        f"pub(super) static UNIT_PATTERNS: [(&str, &str, &str, &str, &str); {len(rows)}] = [",
     ]
     for loc, unit, style, count, pat in rows:
         out.append(f'    ("{loc}", "{unit}", "{style}", "{count}", "{esc(pat)}"),')

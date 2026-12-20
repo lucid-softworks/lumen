@@ -1,14 +1,14 @@
-//! Resolve a breadth of the dependency graph at a time so unrelated packages
-//! can share a bounded set of persistent connections.
+//! Resolve edges as metadata arrives. Requests for one package share a fetch,
+//! including when different parents require different versions.
 use super::{
     dependencies,
     document::{self, Format, Value},
     validate_name, version, Dependencies, Graph, Package, Result,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
-    sync::{Arc, Condvar, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread,
 };
 
@@ -24,27 +24,55 @@ fn limit(name: &str, default: usize) -> Result<usize> {
 }
 
 pub(super) struct Gate {
-    slots: Mutex<usize>,
+    slots: Mutex<Slots>,
     ready: Condvar,
+}
+
+struct Slots {
+    available: usize,
+    priority_waiters: usize,
 }
 
 impl Gate {
     fn new(n: usize) -> Self {
         Self {
-            slots: Mutex::new(n),
+            slots: Mutex::new(Slots {
+                available: n,
+                priority_waiters: 0,
+            }),
             ready: Condvar::new(),
         }
     }
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.schedule(false, f)
+    }
+
+    // A metadata request can unblock many more downloads. Let it claim
+    // the next free connection ahead of a queued archive.
+    fn schedule<T>(&self, priority: bool, f: impl FnOnce() -> T) -> T {
+        let mut slots = self.slots.lock().unwrap();
+        if priority {
+            slots.priority_waiters += 1;
+        }
         let mut slots = self
             .ready
-            .wait_while(self.slots.lock().unwrap(), |n| *n == 0)
+            .wait_while(slots, |s| {
+                s.available == 0 || (!priority && s.priority_waiters != 0)
+            })
             .unwrap();
-        *slots -= 1;
+        if priority {
+            slots.priority_waiters -= 1;
+        }
+        slots.available -= 1;
         drop(slots);
         let result = f();
-        *self.slots.lock().unwrap() += 1;
-        self.ready.notify_one();
+        let mut slots = self.slots.lock().unwrap();
+        slots.available += 1;
+        if slots.priority_waiters != 0 {
+            self.ready.notify_all();
+        } else {
+            self.ready.notify_one();
+        }
         result
     }
 }
@@ -184,13 +212,19 @@ impl Registry {
         }
     }
 
-    fn prefetch<'a>(
-        &mut self,
-        requests: impl Iterator<Item = (&'a String, &'a String)>,
-    ) -> Result<()> {
+    fn fetch(workers: &Workers, url: &str) -> Result<Value> {
+        let bytes = workers.network.schedule(true, || {
+            workers
+                .client
+                .get(url, "application/vnd.npm.install-v1+json, application/json")
+        })?;
+        document::parse(std::str::from_utf8(&bytes)?, Format::Json)
+            .map_err(|e| format!("invalid metadata for {url}: {e}").into())
+    }
+
+    pub fn prefetch_latest(&mut self, names: impl Iterator<Item = String>) -> Result<()> {
         let mut missing = BTreeSet::new();
-        for (name, spec) in requests {
-            let (target, _) = request(name, spec)?;
+        for target in names {
             if !self.metadata.contains_key(&target) {
                 missing.insert(target);
             }
@@ -200,14 +234,7 @@ impl Registry {
         }
         let docs = parallel(self.workers.jobs, missing.into_iter().collect(), |name| {
             let url = format!("{}{}", self.origin(&name), name.replace('/', "%2f"));
-            let bytes = self.workers.network.run(|| {
-                self.workers.client.get(
-                    &url,
-                    "application/vnd.npm.install-v1+json, application/json",
-                )
-            })?;
-            let doc = document::parse(std::str::from_utf8(&bytes)?, Format::Json)
-                .map_err(|e| format!("invalid metadata for {name}: {e}"))?;
+            let doc = Self::fetch(&self.workers, &url)?;
             Ok((name, doc))
         })?;
         self.metadata.extend(docs);
@@ -215,15 +242,15 @@ impl Registry {
     }
 
     pub fn latest(&mut self, name: &str) -> Result<String> {
-        let name = name.to_owned();
-        let range = "latest".to_owned();
-        self.prefetch(std::iter::once((&name, &range)))?;
-        self.select(&name, &range)
+        self.select(name, "latest")
     }
 
     fn select(&self, name: &str, spec: &str) -> Result<String> {
         let (target, range) = request(name, spec)?;
-        let doc = &self.metadata[&target];
+        let doc = self
+            .metadata
+            .get(&target)
+            .ok_or("missing package metadata")?;
         let versions = &doc["versions"];
         let version = if let Some(tag) = doc["dist-tags"].get(range) {
             let version = tag.text()?;
@@ -291,15 +318,107 @@ impl Registry {
                 unlocked.insert(name.clone(), range.clone());
             }
         }
-        self.prefetch(unlocked.iter())?;
-        for (name, range) in unlocked {
-            let pin = self.select(&name, &range)?;
-            graph.pins.insert(name, pin);
+        enum Edge {
+            Locked(String, String),
+            Range {
+                parent: Option<String>,
+                name: String,
+                range: String,
+            },
         }
-        let mut pending: Vec<_> = graph.pins.clone().into_iter().collect();
-        while !pending.is_empty() {
-            let mut fresh = Vec::new();
-            for (alias, pin) in std::mem::take(&mut pending) {
+        let mut pending: VecDeque<_> = graph
+            .pins
+            .iter()
+            .map(|(n, v)| Edge::Locked(n.clone(), v.clone()))
+            .collect();
+        pending.extend(unlocked.into_iter().map(|(name, range)| Edge::Range {
+            parent: None,
+            name,
+            range,
+        }));
+        let mut waiting = BTreeMap::<String, Vec<Edge>>::new();
+        let workers = Arc::clone(&self.workers);
+        let (jobs, inputs) = mpsc::channel::<(String, String)>();
+        let inputs = Mutex::new(inputs);
+        let (completed, responses) = mpsc::channel();
+        thread::scope(|scope| -> Result<()> {
+            // Drop the sender before scoped workers are joined, including on error.
+            let jobs = jobs;
+            let mut threads = 0;
+            let mut first_batch = true;
+            loop {
+                let Some(edge) = pending.pop_front() else {
+                    if waiting.is_empty() {
+                        break;
+                    }
+                    // Overlap handshakes with the first registry round trip.
+                    // Only warm origins we already need, under the same network limit.
+                    if first_batch && waiting.len() >= 2 {
+                        let spare = workers.jobs.saturating_sub(waiting.len()).min(8);
+                        for name in waiting.keys().cycle().take(spare.min(waiting.len() * 3)) {
+                            let origin = self.origin(name).to_owned();
+                            let workers = &workers;
+                            if origin.starts_with("https://") {
+                                scope.spawn(move || {
+                                    workers.network.run(|| workers.client.preconnect(&origin))
+                                });
+                            }
+                        }
+                    }
+                    first_batch = false;
+                    let (name, result): (String, Result<Value>) = responses.recv()?;
+                    self.metadata.insert(name.clone(), result?);
+                    pending.extend(waiting.remove(&name).unwrap());
+                    continue;
+                };
+                let (alias, pin) = match edge {
+                    Edge::Locked(alias, pin) => (alias, pin),
+                    Edge::Range {
+                        parent,
+                        name,
+                        range,
+                    } => {
+                        let (target, _) = request(&name, &range)?;
+                        if !self.metadata.contains_key(&target) {
+                            if self.offline {
+                                return Err(format!("offline cache miss for {target}").into());
+                            }
+                            let queue = waiting.entry(target.clone()).or_default();
+                            queue.push(Edge::Range {
+                                parent,
+                                name,
+                                range,
+                            });
+                            if queue.len() == 1 {
+                                if threads < workers.jobs && threads < waiting.len() {
+                                    threads += 1;
+                                    scope.spawn(|| loop {
+                                        let next = inputs.lock().unwrap().recv();
+                                        let Ok((target, url)) = next else { break };
+                                        let result = Self::fetch(&workers, &url);
+                                        if completed.send((target, result)).is_err() {
+                                            break;
+                                        }
+                                    });
+                                }
+                                let url = format!(
+                                    "{}{}",
+                                    self.origin(&target),
+                                    target.replace('/', "%2f")
+                                );
+                                jobs.send((target, url))?;
+                            }
+                            continue;
+                        }
+                        let pin = self.select(&name, &range)?;
+                        let pins = match parent {
+                            Some(id) => &mut graph.packages.get_mut(&id).unwrap().deps,
+                            None => &mut graph.pins,
+                        };
+                        pins.insert(name.clone(), pin.clone());
+                        (name, pin)
+                    }
+                };
                 let (name, version) = parts(&alias, &pin);
                 validate_name(name)?;
                 if !version::valid(version) {
@@ -309,35 +428,34 @@ impl Registry {
                 if graph.packages.contains_key(&id) {
                     continue;
                 }
-                let new = !old.packages.contains_key(&id);
-                let pkg = match old.packages.remove(&id) {
-                    Some(pkg) => {
-                        pending.extend(pkg.deps.clone());
-                        pkg
-                    }
+                let locked = old.packages.remove(&id);
+                let new = locked.is_none();
+                let pkg = match locked {
+                    Some(pkg) => pkg,
                     None if frozen => return Err(format!("incomplete lockfile for {id}").into()),
-                    None => {
-                        fresh.push(id.clone());
-                        self.package(name, version)?
-                    }
+                    None => self.package(name, version)?,
                 };
                 if !pkg.tarball.starts_with(self.origin(name)) {
                     return Err(format!("tarball outside configured registry for {id}").into());
                 }
                 if new {
                     download(&id, &pkg)?;
+                    pending.extend(pkg.ranges.iter().map(|(name, range)| Edge::Range {
+                        parent: Some(id.clone()),
+                        name: name.clone(),
+                        range: range.clone(),
+                    }));
+                } else {
+                    pending.extend(
+                        pkg.deps
+                            .iter()
+                            .map(|(name, pin)| Edge::Locked(name.clone(), pin.clone())),
+                    );
                 }
                 graph.packages.insert(id, pkg);
             }
-            self.prefetch(fresh.iter().flat_map(|id| graph.packages[id].ranges.iter()))?;
-            for id in fresh {
-                let pkg = graph.packages.get_mut(&id).unwrap();
-                for (child, range) in &pkg.ranges {
-                    pkg.deps.insert(child.clone(), self.select(child, range)?);
-                }
-                pending.extend(pkg.deps.clone());
-            }
-        }
+            Ok(())
+        })?;
         Ok(graph)
     }
 }

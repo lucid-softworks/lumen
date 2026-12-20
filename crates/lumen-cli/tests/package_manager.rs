@@ -512,3 +512,91 @@ fn chunked_archive_spans_multiple_inflate_windows() {
         code
     );
 }
+
+#[test]
+fn resolves_children_while_an_unrelated_root_is_pending() {
+    use std::{sync::mpsc, time::Duration};
+    let root = TempDir::new();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"fast":"1","slow":"1"}}"#,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_base = base.clone();
+    let server = std::thread::spawn(move || {
+        let (seen, child) = mpsc::channel();
+        let mut slow = None;
+        let mut child = Some(child);
+        // Both roots share one compressed metadata response for their child.
+        for stream in listener.incoming().take(6) {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            let headers: Vec<_> = lines.take_while(|s| !s.is_empty()).collect();
+            let name = path[1..].trim_end_matches(".tgz");
+            let bytes = package(name, "1.0.0", "module.exports = 1;");
+            if path.ends_with(".tgz") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                stream.write_all(&bytes).unwrap();
+                continue;
+            }
+            assert!(headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("accept-encoding: gzip")));
+            let deps = if name == "child" {
+                seen.send(()).unwrap();
+                "{}"
+            } else {
+                r#"{"child":"1"}"#
+            };
+            let integrity = lumen_node::sha512_base64(&bytes);
+            let data = format!(
+                r#"{{"versions":{{"1.0.0":{{"dependencies":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{server_base}/{name}.tgz"}}}}}}}}"#
+            );
+            let compressed = lumen_host::deflate::gzip_compress(data.as_bytes());
+            let respond = move || {
+                write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",compressed.len()).unwrap();
+                stream.write_all(&compressed).unwrap();
+            };
+            if name == "slow" {
+                let child = child.take().unwrap();
+                slow = Some(std::thread::spawn(move || {
+                    child
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("dependency resolution stalled at the root level");
+                    let mut respond = respond;
+                    respond();
+                }));
+            } else {
+                let mut respond = respond;
+                respond();
+            }
+        }
+        slow.unwrap().join().unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .current_dir(&dir)
+        .env("LUMEN_REGISTRY", base)
+        .env("LUMEN_STORE_DIR", root.path().join("store"))
+        .env("LUMEN_NETWORK_CONCURRENCY", "4")
+        .arg("install")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("3 packages"));
+}

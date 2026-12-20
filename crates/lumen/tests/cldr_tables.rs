@@ -1,0 +1,38 @@
+// The build script indexes generated data by its original lookup keys.
+#![cfg(feature = "intl")]
+
+#[rustfmt::skip]
+#[path = "../src/cldr_dates.rs"]
+mod dates;
+#[rustfmt::skip]
+#[path = "../src/cldr_likely.rs"]
+mod likely;
+#[rustfmt::skip]
+#[path = "../src/cldr_units.rs"]
+mod units;
+#[path = "../src/cldr.rs"]
+mod packed;
+
+#[test]
+fn packed_tables_preserve_all_generated_lookups() {
+    for &(key, _) in &likely::LIKELY {
+        assert_eq!(packed::likely(key), likely::likely(key));
+    }
+    for &(l, c, w, m, _) in &dates::MONTHS {
+        assert_eq!(
+            packed::month_name(l, c, w, m),
+            dates::month_name(l, c, w, m)
+        );
+    }
+    for &(l, c, w, e, _) in &dates::ERAS {
+        assert_eq!(packed::era_name(l, c, w, e), dates::era_name(l, c, w, e));
+    }
+    for &(l, u, s, p, _) in &units::UNIT_PATTERNS {
+        assert_eq!(
+            packed::unit_pattern(l, u, s, p),
+            units::unit_pattern(l, u, s, p)
+        );
+    }
+    assert_eq!(packed::likely("not-a-locale"), None);
+    assert_eq!(packed::month_name("en", "gregory", "short", 13), None);
+}
