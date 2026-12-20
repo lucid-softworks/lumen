@@ -132,9 +132,14 @@ to 28 extra connections to those registries ahead of child lookups. This can
 increase TLS traffic for small dependency trees. Metadata requests take
 priority over queued archives. When a frozen lockfile contains more packages
 than network slots, Lumen queues reachable optional packages first so large
-platform binaries can download alongside the rest of the graph.
+platform binaries can download alongside the rest of the graph. It queues
+the roots next and interleaves their direct children before deeper packages.
 Lumen hashes the compressed stream and extracts into staging as data
-arrives, including chunked HTTP responses. Only verified packages enter
+arrives, including chunked HTTP responses. After 512 KiB of inflated data,
+a separate worker hashes and writes files while the download thread
+continues decompression. The queue holds at most three chunks per active
+archive. The worker finishes before verification and publication.
+Only verified packages enter
 the shared file index. Each worker builds its part of the cached install plan
 from the verified index while other packages are still downloading.
 After the downloads finish, Lumen closes the registry connections while

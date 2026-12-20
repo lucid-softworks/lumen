@@ -335,15 +335,26 @@ impl Registry {
                 unlocked.insert(name.clone(), range.clone());
             }
         }
-        // Platform binaries often sit deep in a frozen graph. Queue these
-        // optional archives first, but only after normal reachability and
-        // registry checks. Preserve breadth-first order for other downloads.
-        let mut priority = BTreeSet::new();
+        // Start platform binaries early, then spread the first requests
+        // across roots. A root with many dependencies shouldn't monopolize
+        // the first batch of connections. This only ranks work, never adds
+        // edges or bypasses reachability and registry checks.
+        let mut ranks = BTreeMap::new();
         if frozen && !self.offline && old.packages.len() > self.workers.jobs {
+            for (name, pin) in &graph.pins {
+                let root = id(name, pin);
+                if let Some(pkg) = old.packages.get(&root) {
+                    for (index, (name, pin)) in pkg.deps.iter().enumerate() {
+                        let rank = ranks.entry(id(name, pin)).or_insert(index + 2);
+                        *rank = (*rank).min(index + 2);
+                    }
+                }
+                ranks.insert(root, 1);
+            }
             for pkg in old.packages.values() {
                 for name in pkg.extras.optional.keys() {
                     if let Some(pin) = pkg.deps.get(name) {
-                        priority.insert(id(name, pin));
+                        ranks.insert(id(name, pin), 0);
                     }
                 }
             }
@@ -545,10 +556,11 @@ impl Registry {
                 if !pkg.tarball.starts_with(self.origin(name)) {
                     return Err(format!("tarball outside configured registry for {id}").into());
                 }
-                if priority.is_empty() || priority.contains(&id) {
+                let rank = ranks.get(&id).copied().unwrap_or(usize::MAX);
+                if ranks.is_empty() || rank == 0 {
                     download(&id, &pkg, new)?;
                 } else {
-                    deferred.push(id.clone());
+                    deferred.push((rank, id.clone()));
                 }
                 if new {
                     for (peer, range) in &pkg.extras.peers {
@@ -582,7 +594,8 @@ impl Registry {
             }
             Ok(())
         })?;
-        for key in deferred {
+        deferred.sort_by_key(|(rank, _)| *rank);
+        for (_, key) in deferred {
             download(&key, &graph.packages[&key], false)?;
         }
         // Release registry documents while the last archives are in flight.

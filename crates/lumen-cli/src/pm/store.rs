@@ -331,6 +331,46 @@ impl Payload {
     }
 }
 
+// Small packages stay on the download thread. Once an archive grows
+// large, overlap inflation with hashing and writing the preceding chunks.
+// Bound both the queued data and the number of live writers (one per
+// active download). Join before the caller checks integrity or publishes.
+fn unpack_stream(
+    input: &mut dyn io::Read,
+    consume: impl FnMut(&[u8]) -> Result<()> + Send,
+) -> Result<()> {
+    use std::sync::mpsc;
+    std::thread::scope(|scope| {
+        let mut local = Some(consume);
+        let mut writer = None;
+        let mut total = 0;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(3);
+        let mut receiver = Some(rx);
+        let result = lumen_host::deflate::gzip_stream(input, 512 << 20, |chunk| {
+            total += chunk.len();
+            if total <= 512 << 10 {
+                return local.as_mut().unwrap()(chunk).map_err(|e| e.to_string());
+            }
+            if let Some(mut write) = local.take() {
+                let rx = receiver.take().unwrap();
+                writer = Some(scope.spawn(move || {
+                    for bytes in rx {
+                        write(&bytes).map_err(|e| e.to_string())?;
+                    }
+                    Ok::<_, String>(())
+                }));
+            }
+            tx.send(chunk.to_vec())
+                .map_err(|_| "archive writer stopped".to_owned())
+        });
+        drop(tx);
+        if let Some(writer) = writer {
+            writer.join().map_err(|_| "archive writer failed")??;
+        }
+        Ok(result?)
+    })
+}
+
 impl Tar {
     fn extract(
         &mut self,
@@ -342,7 +382,7 @@ impl Tar {
         let mut current: Option<Payload> = None;
         let mut left = 0;
         let mut padding = 0;
-        lumen_host::deflate::gzip_stream(input, 512 << 20, |mut chunk| {
+        unpack_stream(input, |mut chunk| {
             // Hold a disk slot only while consuming inflated bytes, never
             // while waiting for the next network read.
             disk.run(|| -> Result<()> {
@@ -384,7 +424,6 @@ impl Tar {
                 }
                 Ok(())
             })
-            .map_err(|e| e.to_string())
         })?;
         if !header.is_empty() || padding != 0 {
             return Err("truncated tar entry".into());
@@ -564,4 +603,31 @@ fn archive_paths_stay_inside_one_package_root() {
     ] {
         assert_eq!(relative(Path::new(path)).is_ok(), accepted);
     }
+}
+
+#[test]
+fn large_archive_handoff_preserves_order_and_writer_errors() {
+    let bytes: Vec<_> = (0..1_500_000).map(|n| (n % 251) as u8).collect();
+    let mut gzip = lumen_host::deflate::gzip_compress(&bytes);
+    let mut output = Vec::new();
+    unpack_stream(&mut gzip.as_slice(), |chunk| {
+        output.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(output, bytes);
+
+    let mut written = 0;
+    let error = unpack_stream(&mut gzip.as_slice(), |chunk| {
+        written += chunk.len();
+        if written > 512 << 10 {
+            return Err("staging write failed".into());
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "staging write failed");
+
+    gzip.pop();
+    assert!(unpack_stream(&mut gzip.as_slice(), |_| Ok(())).is_err());
 }

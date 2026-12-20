@@ -81,7 +81,7 @@ pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
 
 struct BitReader<'a> {
     data: std::io::BufReader<&'a mut dyn std::io::Read>,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_cnt: u32,
 }
 
@@ -101,14 +101,15 @@ impl<'a> BitReader<'a> {
             if bytes.is_empty() {
                 break;
             }
-            // All callers request at most 16 bits. Read two adjacent bytes
-            // without dispatching through Read for each compressed byte.
-            if bytes.len() >= 2 && self.bit_cnt <= 16 {
-                self.bit_buf |= u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) << self.bit_cnt;
-                self.data.consume(2);
-                self.bit_cnt += 16;
+            // Callers request at most 16 bits, so there are at least
+            // 49 free bits on refill. Leave the last two bytes in the
+            // reader until the next refill, including at block boundaries.
+            if let Some(word) = bytes.first_chunk::<8>() {
+                self.bit_buf |= (u64::from_le_bytes(*word) & 0xffff_ffff_ffff) << self.bit_cnt;
+                self.data.consume(6);
+                self.bit_cnt += 48;
             } else {
-                self.bit_buf |= u32::from(bytes[0]) << self.bit_cnt;
+                self.bit_buf |= u64::from(bytes[0]) << self.bit_cnt;
                 self.data.consume(1);
                 self.bit_cnt += 8;
             }
@@ -128,7 +129,7 @@ impl<'a> BitReader<'a> {
         let v = self.bit_buf & ((1 << n) - 1);
         self.bit_buf >>= n;
         self.bit_cnt -= n;
-        Ok(v)
+        Ok(v as u32)
     }
     fn align_to_byte(&mut self) {
         self.bit_buf >>= self.bit_cnt % 8;
@@ -281,7 +282,7 @@ fn inflate_block(
     dist: &Huffman,
 ) -> Result<(), String> {
     loop {
-        if window.data.len() >= 65536 {
+        if window.data.len() >= 131072 {
             window.flush()?;
         }
         let out = &mut window.data;
@@ -311,8 +312,14 @@ fn inflate_block(
                 }
                 let start = out.len() - distance;
                 let end = out.len() + length;
-                while out.len() < end {
-                    out.extend_from_within(start..out.len().min(start + end - out.len()));
+                if distance >= length {
+                    out.extend_from_within(start..start + length);
+                } else if distance == 1 {
+                    out.resize(end, out[start]);
+                } else {
+                    while out.len() < end {
+                        out.extend_from_within(start..out.len().min(start + end - out.len()));
+                    }
                 }
             }
             _ => return Err("inflate: invalid literal/length symbol".into()),
@@ -361,7 +368,7 @@ fn inflate_to(
                 let start = window.data.len();
                 window.data.resize(start + len, 0);
                 use std::io::Read;
-                // A two-byte refill can have prefetched stored payload.
+                // A refill can have prefetched stored payload.
                 let mut offset = start;
                 while reader.bit_cnt >= 8 && offset < window.data.len() {
                     window.data[offset] = reader.bits(8)? as u8;
@@ -371,7 +378,7 @@ fn inflate_to(
                     .data
                     .read_exact(&mut window.data[offset..])
                     .map_err(|e| e.to_string())?;
-                if window.data.len() >= 65536 {
+                if window.data.len() >= 131072 {
                     window.flush()?;
                 }
             }
