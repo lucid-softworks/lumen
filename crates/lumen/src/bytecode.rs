@@ -35,6 +35,7 @@ pub(crate) mod closure_loop;
 #[cfg(lumen_jit)]
 pub(crate) mod closure_sum;
 pub(crate) mod local_class;
+pub(crate) mod promise_arrow;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -5673,6 +5674,13 @@ fn run_vm(
             }
             Op::GetMethod(n, c) => {
                 let obj = pop!();
+                if &*chunk.names[n as usize] == "then" {
+                    if let Some(promise) = promise_arrow::then(i, chunk, *pc, slots, &obj) {
+                        *pc += 2;
+                        stack.push(promise);
+                        continue;
+                    }
+                }
                 let m = i.get_prop_ic(&obj, &chunk.names[n as usize], &chunk.caches[c as usize])?;
                 stack.push(obj);
                 stack.push(m);
@@ -5845,6 +5853,18 @@ fn run_vm(
                 let at = stack.len() - argc as usize;
                 let with_this = matches!(op, Op::CallWithThis(..));
                 let base = at - 1 - usize::from(with_this);
+                #[cfg(lumen_jit)]
+                if with_this
+                    && argc == 1
+                    && matches!(chunk.ops.get(*pc), Some(Op::CallWithThis(1, _)))
+                {
+                    if let Some(result) = promise_arrow::map_all(i, stack) {
+                        stack.truncate(base - 2);
+                        stack.push(result);
+                        *pc += 1;
+                        continue;
+                    }
+                }
                 if draining
                     && matches!(chunk.ops.get(*pc), Some(Op::Await))
                     && i.microtasks.is_empty()
@@ -5946,6 +5966,10 @@ fn run_vm(
                 stack.push(nx);
             }
             Op::IterStepL(is, ns) => {
+                if let Some(exit) = promise_arrow::chain_loop(i, chunk, *pc, slots, is, ns) {
+                    *pc = exit;
+                    continue;
+                }
                 // The pure fast path borrows rooted slots; only fallback crosses a callback.
                 let stepped = match array_iterator_step::step(i, slots, is, ns) {
                     Some(value) => value,

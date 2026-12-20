@@ -25,7 +25,7 @@ struct Plan<'a> {
     fields: Vec<Field>,
 }
 
-fn lexical_number(env: &Env, name: &str) -> Option<f64> {
+pub(super) fn lexical_number(env: &Env, name: &str) -> Option<f64> {
     let mut env = env.clone();
     loop {
         let parent = {

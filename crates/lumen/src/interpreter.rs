@@ -1143,7 +1143,7 @@ pub struct Interp {
     pub(crate) global_var_names: std::collections::HashSet<String>,
 
     /// GC pins: one `Gc` clone per object that has an entry in a pointer-keyed side table
-    /// (typed_arrays, promises, array_buffers, …). The pin keeps the object from being freed by
+    /// (typed_arrays, array_buffers, …). The pin keeps the object from being freed by
     /// plain refcounting — which would let a later allocation reuse its address and inherit the
     /// stale side-table entry — so the sweep can use pin membership to skip side-table probes
     /// for ordinary objects. The collection snapshot holds objects alive during eviction.
@@ -1185,8 +1185,6 @@ pub struct Interp {
     pub(crate) realms: crate::fasthash::FastMap<usize, RealmState>,
     /// Original Promise constructor and resolve method for direct-await guards.
     pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
-    /// Promise state keyed by the promise object's pointer.
-    pub(crate) promises: crate::fasthash::FastMap<usize, PromiseState>,
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
     /// handler is later attached; whatever remains after a microtask checkpoint is a genuine
     /// unhandled rejection the embedder can report (see [`Engine::take_unhandled_rejections`]).
@@ -1296,22 +1294,31 @@ pub struct Disposable {
 }
 
 /// Internal awaits need neither JavaScript callbacks nor a derived promise.
+#[derive(Clone)]
 pub enum Reaction {
+    Arithmetic(crate::bytecode::promise_arrow::Arithmetic, Value),
     Then {
         on_f: Value,
         on_r: Value,
         result: Value,
     },
     Await(Value),
+    All {
+        state: Gc,
+        index: usize,
+    },
 }
 
 impl Reaction {
     pub fn job(self, value: Value, fulfilled: bool) -> Job {
         let (handler, result) = match self {
-            Self::Then { on_f, on_r, result } => {
-                (Some(if fulfilled { on_f } else { on_r }), result)
-            }
-            Self::Await(promise) => (None, promise),
+            Self::Arithmetic(op, result) => (JobHandler::Arithmetic(op), result),
+            Self::Then { on_f, on_r, result } => (
+                JobHandler::Call(if fulfilled { on_f } else { on_r }),
+                result,
+            ),
+            Self::Await(promise) => (JobHandler::Await, promise),
+            Self::All { state, index } => (JobHandler::All(index), Value::Obj(state)),
         };
         Job {
             handler,
@@ -1322,17 +1329,33 @@ impl Reaction {
     }
 }
 
+pub enum JobHandler {
+    /// Remaining turns before a pure numeric chain can settle.
+    NumericChain(u32),
+    /// Consecutive, already-fulfilled numeric inputs of an unexposed map.
+    #[cfg(lumen_jit)]
+    CollectNumbers(Box<std::vec::IntoIter<f64>>),
+    /// Ordered Promise.all append. Only the last job settles the aggregate.
+    Collect(Option<Gc>),
+    Arithmetic(crate::bytecode::promise_arrow::Arithmetic),
+    Call(Value),
+    Await,
+    All(usize),
+}
+
 /// A queued microtask: running one promise reaction.
 pub struct Job {
-    /// None resumes an async function. Some(undefined) is an ordinary forwarding reaction.
-    pub handler: Option<Value>,
+    pub handler: JobHandler,
+    /// Dependent promise or shared Promise.all state.
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PromiseState {
+    /// Arithmetic result prediction. Rechecked when the reaction job runs.
+    pub numeric_result: bool,
     /// 0 = pending, 1 = fulfilled, 2 = rejected.
     pub status: u8,
 
@@ -1724,7 +1747,6 @@ impl Interp {
             ctor_caller_realm: None,
             realms: Default::default(),
             promise_intrinsics: Default::default(),
-            promises: Default::default(),
             unhandled_rejections: Default::default(),
             temporal: Default::default(),
             temporal_cal: Default::default(),
@@ -2117,8 +2139,8 @@ impl Interp {
 
     /// Native type predicates use the engine's slots even if JS replaces globals.
     pub fn is_promise_value(&self, v: &Value) -> bool {
-        self.object_addr(v)
-            .is_some_and(|ptr| self.promises.contains_key(&ptr))
+        v.as_obj()
+            .is_some_and(|o| matches!(o.borrow().exotic, Exotic::Promise(_)))
     }
 
     pub fn is_array_value(&mut self, v: &Value) -> Result<bool, Value> {
@@ -5023,7 +5045,6 @@ impl Interp {
                     self.data_views.remove(&ptr);
                     self.regexps.remove(&ptr);
                     self.proxies.remove(&ptr);
-                    self.promises.remove(&ptr);
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
                     self.shared_buffers.remove(&ptr);
@@ -7895,19 +7916,14 @@ impl Interp {
             self.spawn_async_thread(func, scope, param_seed)?
         };
         let promise = self.new_promise();
-        if let Value::Obj(o) = &promise {
-            self.gc_pin(o);
-            self.generators.insert(Rc::as_ptr(o) as usize, coro);
-        }
-        let key = match &promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => unreachable!(),
-        };
-        self.drive_async(
-            key,
+        // A synchronously completing async function never needs a pinned
+        // coroutine entry. Only publish the coroutine if it actually suspends.
+        self.resume_async(
+            coro,
             promise.clone(),
             crate::coroutine::Resume::Next(Value::Undefined),
             false,
+            true,
         );
         Ok(promise)
     }
@@ -7975,17 +7991,33 @@ impl Interp {
         signal: crate::coroutine::Resume,
         draining: bool,
     ) {
-        use crate::coroutine::Suspend;
-        let mut coro = match self.generators.remove(&key) {
+        let coro = match self.generators.remove(&key) {
             Some(c) => c,
             None => return,
         };
+        self.resume_async(coro, promise, signal, draining, false);
+    }
+
+    fn resume_async(
+        &mut self,
+        mut coro: crate::coroutine::Coroutine,
+        promise: Value,
+        signal: crate::coroutine::Resume,
+        draining: bool,
+        initial: bool,
+    ) {
+        use crate::coroutine::Suspend;
         let suspend = match &mut coro {
             crate::coroutine::Coroutine::Vm(vm) if draining => vm.resume_vm(self, signal, true),
             _ => coro.resume(self, signal),
         };
         match suspend {
             Suspend::Await(awaited) => {
+                let o = promise.as_obj().unwrap();
+                let key = Rc::as_ptr(o) as usize;
+                if initial {
+                    self.gc_pin(o);
+                }
                 self.generators.insert(key, coro);
                 // A primitive cannot be a thenable. Its internal wrapper would
                 // already be fulfilled, so queue the same reaction directly.
@@ -8183,14 +8215,12 @@ impl Interp {
     /// PromiseResolve with the observable `Get(x, "constructor")` on a native promise — a
     /// poisoned getter surfaces as the returned error.
     pub(crate) fn promise_resolve_checked(&mut self, v: Value) -> Result<Value, Value> {
-        if let Value::Obj(o) = &v {
-            if self.promises.contains_key(&(Rc::as_ptr(o) as usize)) {
-                return match self.get_member(&v, "constructor") {
-                    Ok(_) => Ok(v),
-                    Err(Abrupt::Throw(e)) => Err(e),
-                    Err(_) => Err(Value::Undefined),
-                };
-            }
+        if self.is_promise_value(&v) {
+            return match self.get_member(&v, "constructor") {
+                Ok(_) => Ok(v),
+                Err(Abrupt::Throw(e)) => Err(e),
+                Err(_) => Err(Value::Undefined),
+            };
         }
         let p = self.new_promise();
         self.resolve_promise(&p, v);

@@ -3501,10 +3501,8 @@ impl Interp {
     /// throw its reason). A non-promise is returned as-is. A still-pending promise yields undefined
     /// (lumen cannot truly suspend).
     pub(crate) fn await_value(&mut self, v: Value) -> Result<Value, Abrupt> {
-        let ptr = match &v {
-            Value::Obj(o) if self.promises.contains_key(&(Rc::as_ptr(o) as usize)) => {
-                Rc::as_ptr(o) as usize
-            }
+        let obj = match &v {
+            Value::Obj(o) if self.is_promise_value(&v) => o,
             Value::Obj(_) => {
                 // Await of a plain object goes through the promise resolution procedure: a
                 // thenable is adopted (its `then` called once), anything else settles as-is.
@@ -3525,21 +3523,22 @@ impl Interp {
         // observable, and its abrupt completion is the await's.
         self.get_member(&v, "constructor")?;
         self.drain_microtasks();
-        match self.promises.get(&ptr) {
-            Some(s) if s.status == 1 => Ok(s.value.clone()),
-            Some(s) if s.status == 2 => Err(Abrupt::Throw(s.value.clone())),
+        let result = match &obj.borrow().exotic {
+            Exotic::Promise(s) if s.status == 1 => Ok(s.value.clone()),
+            Exotic::Promise(s) if s.status == 2 => Err(Abrupt::Throw(s.value.clone())),
             _ => Ok(Value::Undefined),
-        }
+        };
+        result
     }
 
     // ----- promises ---------------------------------------------------------------------------
 
     pub(crate) fn new_promise(&mut self) -> Value {
-        let obj = Object::new(self.extra_protos.get("Promise").cloned());
-        let p = Rc::as_ptr(&obj) as usize;
-        self.gc_pin(&obj);
-        self.promises.insert(p, PromiseState::default());
-        Value::Obj(obj)
+        Value::Obj(Object::new_with_parts(
+            self.extra_protos.get("Promise").cloned(),
+            Props::with_capacity(0),
+            Exotic::Promise(Box::default()),
+        ))
     }
 
     /// One resolving function of a pair; both share `flag` — their [[AlreadyResolved]] record.
@@ -3591,11 +3590,8 @@ impl Interp {
             }
         }
         let promise = &promise;
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        if self.promises.get(&ptr).map(|s| s.status).unwrap_or(1) != 0 {
+        let Value::Obj(obj) = promise else { return };
+        if !matches!(&obj.borrow().exotic, Exotic::Promise(s) if s.status == 0) {
             return;
         }
         // Resolving a promise with ITSELF is a TypeError rejection (chaining cycle).
@@ -3617,7 +3613,7 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     self.microtasks.push_back(crate::interpreter::Job {
-                        handler: Some(runner),
+                        handler: JobHandler::Call(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
@@ -3646,12 +3642,9 @@ impl Interp {
     }
 
     fn settle(&mut self, promise: &Value, value: Value, fulfilled: bool) {
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        let reactions = match self.promises.get_mut(&ptr) {
-            Some(s) if s.status == 0 => {
+        let Value::Obj(obj) = promise else { return };
+        let reactions = match &mut obj.borrow_mut().exotic {
+            Exotic::Promise(s) if s.status == 0 => {
                 s.status = if fulfilled { 1 } else { 2 };
                 s.value = value.clone();
                 std::mem::take(&mut s.reactions)
@@ -3662,7 +3655,7 @@ impl Interp {
         // `.then`/`.catch` clears it (see `promise_then_into`).
         if !fulfilled && reactions.is_empty() {
             self.unhandled_rejections
-                .insert(ptr, (promise.clone(), value.clone()));
+                .insert(Rc::as_ptr(obj) as usize, (promise.clone(), value.clone()));
         }
         for reaction in reactions {
             self.microtasks
@@ -3691,12 +3684,17 @@ impl Interp {
 
     pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
         let Value::Obj(obj) = promise else { return };
-        let ptr = Rc::as_ptr(obj) as usize;
-        self.unhandled_rejections.remove(&ptr);
-        if let Some(state) = self.promises.get_mut(&ptr) {
+        if let Exotic::Promise(state) = &mut obj.borrow_mut().exotic {
             if state.status == 0 {
+                if state.reactions.is_empty() {
+                    state.reactions.reserve_exact(1);
+                }
                 state.reactions.push(reaction);
             } else {
+                if state.status == 2 {
+                    self.unhandled_rejections
+                        .remove(&(Rc::as_ptr(obj) as usize));
+                }
                 self.microtasks
                     .push_back(reaction.job(state.value.clone(), state.status == 1));
             }
@@ -3758,18 +3756,107 @@ impl Interp {
 
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
-    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
-        let Some(handler) = job.handler else {
-            if let Value::Obj(obj) = &job.result {
-                use crate::coroutine::Resume;
-                let signal = if job.fulfilled {
-                    Resume::Next(job.value)
-                } else {
-                    Resume::Throw(job.value)
-                };
-                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+    pub(crate) fn run_job(&mut self, mut job: crate::interpreter::Job, draining: bool) {
+        let handler = match job.handler {
+            JobHandler::Call(handler) => handler,
+            JobHandler::NumericChain(mut remaining) => {
+                // Each link enqueues its successor at the tail. Only consume
+                // multiple turns during an uninterrupted full checkpoint.
+                loop {
+                    if draining && self.microtasks.is_empty() && self.try_batch_calls(remaining) {
+                        break;
+                    }
+                    if job.fulfilled {
+                        if let Err(Abrupt::Throw(e)) = self.gc_check_amortized() {
+                            job.value = e;
+                            job.fulfilled = false;
+                        }
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                    if !draining || !self.microtasks.is_empty() {
+                        self.microtasks.push_back(Job {
+                            handler: JobHandler::NumericChain(remaining),
+                            ..job
+                        });
+                        return;
+                    }
+                }
+                self.settle(&job.result, job.value, job.fulfilled);
+                return;
             }
-            return;
+            JobHandler::Arithmetic(op) => {
+                if !job.fulfilled {
+                    self.reject_promise(&job.result, job.value);
+                } else if let Err(Abrupt::Throw(e)) = self.gc_check_amortized() {
+                    self.reject_promise(&job.result, e);
+                } else {
+                    match op.evaluate(self, job.value) {
+                        Ok(value) => self.settle(&job.result, value, true),
+                        Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
+                        Err(_) => {}
+                    }
+                }
+                return;
+            }
+            #[cfg(lumen_jit)]
+            JobHandler::CollectNumbers(mut values) => {
+                // No callback can observe an intermediate append. A full
+                // checkpoint may finish the run, but a host stepping one job
+                // gets exactly one append, ahead of any newly queued work.
+                let count = if draining { values.len() } else { 1 };
+                let output = job.value.as_obj().unwrap();
+                output
+                    .borrow_mut()
+                    .props
+                    .extend_packed_at(
+                        None,
+                        values
+                            .by_ref()
+                            .take(count)
+                            .map(|n| Property::plain(Value::Num(n))),
+                    )
+                    .expect("private Promise.all result is a fresh packed array");
+                if values.len() == 0 {
+                    self.resolve_promise(&job.result, job.value);
+                } else {
+                    self.microtasks.push_front(Job {
+                        handler: JobHandler::CollectNumbers(values),
+                        ..job
+                    });
+                }
+                return;
+            }
+            JobHandler::Collect(last) => {
+                job.result
+                    .as_obj()
+                    .unwrap()
+                    .borrow_mut()
+                    .props
+                    .push_dense(Property::plain(job.value));
+                if let Some(promise) = last {
+                    self.resolve_promise(&Value::Obj(promise), job.result);
+                }
+                return;
+            }
+            JobHandler::All(index) => {
+                crate::builtins::promise_all_job(self, job.result, index, job.value, job.fulfilled);
+                return;
+            }
+            JobHandler::Await => {
+                if let Value::Obj(obj) = &job.result {
+                    use crate::coroutine::Resume;
+                    let signal = if job.fulfilled {
+                        Resume::Next(job.value)
+                    } else {
+                        Resume::Throw(job.value)
+                    };
+                    self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+                }
+                return;
+            }
         };
         if handler.is_callable() {
             match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
@@ -5106,7 +5193,16 @@ impl Interp {
                         }
                         // A subclass instance inherits the built-in's exotic behavior (e.g. an Array
                         // subclass is itself an Array exotic).
-                        let src_exotic = src.borrow().exotic.clone();
+                        let src_exotic = if matches!(src.borrow().exotic, Exotic::Promise(_)) {
+                            // Move the state, retaining the source identity only for the
+                            // native constructor's resolving functions.
+                            self.gc_pin(src);
+                            self.promise_forward
+                                .insert(Rc::as_ptr(src) as usize, this.clone());
+                            std::mem::replace(&mut src.borrow_mut().exotic, Exotic::None)
+                        } else {
+                            src.borrow().exotic.clone()
+                        };
                         if !matches!(src_exotic, crate::value::Exotic::None) {
                             if matches!(src_exotic, crate::value::Exotic::Array) {
                                 dst.borrow().props.mark_array();
@@ -5133,11 +5229,6 @@ impl Interp {
                         }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
-                        }
-                        if let Some(v) = self.promises.remove(&sp) {
-                            self.promises.insert(dp, v);
-                            // The native ctor's resolvers are bound to `src`; forward them.
-                            self.promise_forward.insert(sp, this.clone());
                         }
                         if let Some(v) = self.temporal.remove(&sp) {
                             self.temporal.insert(dp, v);
