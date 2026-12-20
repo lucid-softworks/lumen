@@ -225,6 +225,22 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
     }
 }
 
+/// One bounded GET. Registry downloads must not follow redirects to other origins.
+pub fn get_no_redirect(target: &str, accept: &str) -> Result<Vec<u8>, String> {
+    if target.chars().chain(accept.chars()).any(char::is_control) {
+        return Err("unexpected control character in request".into());
+    }
+    let url = url::parse(target, None)?;
+    if !matches!(url.scheme.as_str(), "http" | "https") {
+        return Err("expected HTTP or HTTPS".into());
+    }
+    let response = one_request("GET", &url, &[("Accept".into(), accept.into())], None)?;
+    if response.status != 200 {
+        return Err(format!("{target}: HTTP {}", response.status));
+    }
+    Ok(response.body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

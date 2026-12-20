@@ -1,9 +1,4 @@
 #![cfg(unix)]
-
-use base64::{engine::general_purpose::STANDARD, Engine};
-use flate2::{write::GzEncoder, Compression};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha512};
 use std::{
     collections::HashMap,
     fs,
@@ -14,59 +9,87 @@ use std::{
     process::Command,
 };
 
+struct TempDir(std::path::PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "lumen-pm-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn package(name: &str, version: &str, code: &str) -> Vec<u8> {
-    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    let manifest =
-        json!({"name":name,"version":version,"scripts":{"postinstall":"exit 1"}}).to_string();
+    let mut tar = Vec::new();
+    let manifest = format!(
+        r#"{{"name":"{name}","version":"{version}","scripts":{{"postinstall":"exit 1"}}}}"#
+    );
     for (path, contents) in [
         ("package/package.json", manifest.as_str()),
         ("package/index.js", code),
     ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(contents.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, path, contents.as_bytes())
-            .unwrap();
+        let mut header = [0u8; 512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        header[100..107].copy_from_slice(b"0000644");
+        header[124..135].copy_from_slice(format!("{:011o}", contents.len()).as_bytes());
+        header[148..156].fill(b' ');
+        let sum: usize = header.iter().map(|&b| b as usize).sum();
+        header[148..155].copy_from_slice(format!("{sum:07o}").as_bytes());
+        header[155] = 0;
+        tar.extend(header);
+        tar.extend(contents.as_bytes());
+        tar.resize(tar.len().next_multiple_of(512), 0);
     }
-    tar.into_inner().unwrap().finish().unwrap()
+    tar.extend([0; 1024]);
+    lumen_host::deflate::gzip_compress(&tar)
 }
 
-// Serve a bounded set of requests so unexpected registry traffic fails the test.
-fn registry() -> String {
+fn registry(requests: usize) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut responses = HashMap::new();
-    let mut metadata = json!({});
+    let mut metadata = HashMap::<&str, Vec<String>>::new();
     for (name, version, deps, code) in [
-        ("leaf", "1.0.0", json!({}), "module.exports = 1;"),
-        ("leaf", "1.1.0", json!({}), "module.exports = 11;"),
-        ("leaf", "2.0.0", json!({}), "module.exports = 2;"),
+        ("leaf", "1.0.0", "{}", "module.exports = 1;"),
+        ("leaf", "1.1.0", "{}", "module.exports = 11;"),
+        ("leaf", "2.0.0", "{}", "module.exports = 2;"),
         (
             "@scope/parent",
             "1.0.0",
-            json!({"leaf":"^1.0.0"}),
+            r#"{"leaf":"^1.0.0"}"#,
             "module.exports = require('leaf');",
         ),
-        ("broken", "1.0.0", json!({}), "bad"),
+        ("broken", "1.0.0", "{}", "bad"),
     ] {
         let path = format!("/{name}-{version}.tgz");
         let bytes = package(name, version, code);
-        let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)));
-        metadata[name]["dist-tags"]["latest"] = json!(version);
-        metadata[name]["versions"][version] = json!({
-            "dependencies":deps, "dist":{"integrity":integrity,"tarball":format!("{base}{path}")}
-        });
+        let integrity = lumen_node::sha512_base64(&bytes);
+        metadata.entry(name).or_default().push(format!(r#""{version}":{{"dependencies":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{base}{path}"}}}}"#));
         responses.insert(path, if name == "broken" { vec![0] } else { bytes });
     }
-    for (name, value) in metadata.as_object().unwrap() {
-        responses.insert(
-            format!("/{}", name.replace('/', "%2f")),
-            value.to_string().into_bytes(),
+    for (name, versions) in metadata {
+        let latest = if name == "leaf" { "2.0.0" } else { "1.0.0" };
+        let body = format!(
+            r#"{{"dist-tags":{{"latest":"{latest}"}},"versions":{{{}}}}}"#,
+            versions.join(",")
         );
+        responses.insert(format!("/{}", name.replace('/', "%2f")), body.into_bytes());
     }
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(7) {
+        for stream in listener.incoming().take(requests) {
             let mut stream = stream.unwrap();
             let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
             let request = lines.next().unwrap();
@@ -108,22 +131,17 @@ fn cli(dir: &Path, base: &str, args: &[&str], success: bool) -> String {
 
 #[test]
 fn shared_files_isolated_versions_and_offline_reinstall() {
-    let root = tempfile::tempdir().unwrap();
+    let root = TempDir::new();
     let a = root.path().join("a");
     let b = root.path().join("b");
     fs::create_dir(&a).unwrap();
     fs::create_dir(&b).unwrap();
-    let base = registry();
+    let base = registry(7);
     cli(&a, &base, &["add", "-D", "@scope/parent", "leaf@2"], true);
     let manifest = fs::read(a.join("package.json")).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&manifest).unwrap()["devDependencies"]["@scope/parent"],
-        "^1.0.0"
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&manifest).unwrap()["devDependencies"]["leaf"],
-        "2"
-    );
+    let text = std::str::from_utf8(&manifest).unwrap();
+    assert!(text.contains(r#""@scope/parent": "^1.0.0""#));
+    assert!(text.contains(r#""leaf": "2""#));
     fs::write(
         a.join("main.cjs"),
         "console.log(require('@scope/parent'), require('leaf'));",
@@ -159,7 +177,7 @@ fn shared_files_isolated_versions_and_offline_reinstall() {
 
 #[test]
 fn rejects_unsafe_names_and_preserves_unmanaged_modules() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new();
     let base = "https://registry.npmjs.org";
     assert!(
         cli(dir.path(), base, &["add", "@scope/..", "--offline"], false)
@@ -171,4 +189,128 @@ fn rejects_unsafe_names_and_preserves_unmanaged_modules() {
     fs::write(modules.join("keep"), "keep").unwrap();
     assert!(cli(dir.path(), base, &["install"], false).contains("unmanaged"));
     assert!(modules.join("keep").is_file());
+}
+
+#[test]
+fn updates_each_original_lock_and_replays_pins_without_registry_access() {
+    let root = TempDir::new();
+    for (filename, initial) in [
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+        ),
+        (
+            "bun.lock",
+            r#"{"lockfileVersion":1, "workspaces":{"":{}}, "packages":{},}"#,
+        ),
+        (
+            "package-lock.json",
+            r#"{"lockfileVersion":3, "packages":{"":{}}}"#,
+        ),
+    ] {
+        let dir = root.path().join(filename).join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let base = registry(7);
+        let path = dir.join(filename);
+        fs::write(&path, initial).unwrap();
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        cli(&dir, &base, &["add", "-D", "@scope/parent", "leaf@2"], true);
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("devDependencies"));
+        assert!(updated.contains("1.1.0") && updated.contains("2.0.0"));
+        cli(
+            &dir,
+            &base,
+            &["install", "--offline", "--frozen-lockfile"],
+            true,
+        );
+        cli(&dir, &base, &["install", "--offline"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        fs::write(
+            dir.join("main.cjs"),
+            "console.log(require('@scope/parent'), require('leaf'));",
+        )
+        .unwrap();
+        assert_eq!(cli(&dir, &base, &["main.cjs"], true).trim(), "11 2");
+        assert!(cli(&dir, &base, &["add", "broken"], false).contains("integrity mismatch"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        cli(&dir, &base, &["remove", "leaf", "--offline"], true);
+        let pruned = fs::read_to_string(&path).unwrap();
+        assert!(!pruned.contains("2.0.0"));
+        assert!(pruned.contains("1.1.0"));
+        cli(
+            &dir,
+            &base,
+            &["install", "--offline", "--frozen-lockfile"],
+            true,
+        );
+        fs::write(dir.join("package.json"), "{}").unwrap();
+        cli(&dir, &base, &["install", "--frozen-lockfile"], false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), pruned);
+        cli(&dir, &base, &["install", "--offline"], true);
+        assert!(!fs::read_to_string(path).unwrap().contains("1.1.0"));
+        assert!(!dir.join("lumen.lock").exists());
+    }
+}
+
+#[test]
+fn chooses_existing_lock_before_lumen_and_respects_package_manager() {
+    let dir = TempDir::new();
+    let base = "https://registry.npmjs.org";
+    let write = |name: &str, body: &str| fs::write(dir.path().join(name), body).unwrap();
+    write("package.json", "{}");
+    write("lumen.lock", "leave me alone");
+    write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+    );
+    write("package-lock.json", "invalid");
+    cli(dir.path(), base, &["install", "--offline"], true);
+    write("package.json", r#"{"packageManager":"npm@11.0.0"}"#);
+    assert!(cli(dir.path(), base, &["install", "--offline"], false)
+        .contains("invalid package-lock.json"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lumen.lock")).unwrap(),
+        "leave me alone"
+    );
+}
+
+#[test]
+fn pnpm_uses_older_pin_without_resolving_again() {
+    let root = TempDir::new();
+    let dir = root.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(1);
+    let hash = lumen_node::sha512_base64(&package("leaf", "1.0.0", "module.exports = 1;"));
+    let lock = format!(
+        r#"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      leaf:
+        specifier: ^1
+        version: 1.0.0
+packages:
+  leaf@1.0.0:
+    resolution: {{integrity: sha512-{hash}, tarball: '{base}/leaf-1.0.0.tgz'}}
+snapshots:
+  leaf@1.0.0: {{}}
+"#
+    );
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"leaf":"^1"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("pnpm-lock.yaml"), &lock).unwrap();
+    cli(&dir, &base, &["install", "--frozen-lockfile"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/leaf/index.js")).unwrap(),
+        "module.exports = 1;"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap(),
+        lock
+    );
+    assert!(!dir.join("lumen.lock").exists());
 }

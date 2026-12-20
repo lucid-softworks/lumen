@@ -27,7 +27,8 @@ On Windows x64, [download the standalone engine](https://github.com/lucid-softwo
 ## Manage npm packages
 
 Run these commands in your project directory. Lumen can create `package.json`
-on the first add. Commit it together with `lumen.lock`.
+on the first add. Lumen reads and updates existing pnpm, Bun and npm lockfiles.
+It creates `lumen.lock` only when none of those files exists.
 
 ```sh
 lumen add is-odd

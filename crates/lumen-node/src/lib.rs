@@ -24,8 +24,8 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
-mod bunhash;
 mod buffer;
+mod bunhash;
 mod child;
 mod crypto;
 mod dns;
@@ -39,6 +39,7 @@ pub use napi::cleanup_addons;
 mod net;
 mod os;
 mod password;
+pub use password::sha512_base64;
 mod path_posix;
 mod sqlite;
 mod tls;

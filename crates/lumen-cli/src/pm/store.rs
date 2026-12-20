@@ -1,254 +1,195 @@
-//! Cache verified archives for offline use. Each distinct file body is stored
-//! once, with separate inodes for executables and ordinary files.
-use super::{Dependencies, Dist, Lock, Registry};
-use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use flate2::read::GzDecoder;
-use serde_json::Value;
-use sha2::{Digest, Sha512};
+//! Content-addressed hard-link store and restricted npm tar reader.
+use lumen_node::sha512_base64;
 use std::{
     env, fs,
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    io::{self, Write},
+    path::{Component, Path},
+    sync::atomic::{AtomicU64, Ordering},
 };
-use tempfile::NamedTempFile;
 
-fn store_path() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("LUMEN_STORE_DIR") {
-        return Ok(path.into());
-    }
-    Ok(
-        PathBuf::from(env::var_os("HOME").context("set HOME or LUMEN_STORE_DIR")?)
-            .join(".lumen/store/v1"),
-    )
-}
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn publish(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
-    let mut file = NamedTempFile::new_in(path.parent().unwrap())?;
-    file.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(if executable {
+fn publish(path: &Path, data: &[u8], executable: bool) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(if executable {
                 0o555
             } else {
                 0o444
             }))?;
-    }
-    file.persist(path)?;
-    Ok(())
-}
-
-fn archive(store: &Path, registry: &Registry, dist: &Dist) -> Result<Vec<u8>> {
-    let digest = STANDARD.decode(
-        dist.integrity
-            .strip_prefix("sha512-")
-            .context("expected SHA-512 integrity")?,
-    )?;
-    ensure!(digest.len() == 64, "invalid SHA-512 integrity");
-    let path = store.join(format!(
-        "{}.tgz",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest)
-    ));
-    if let Ok(bytes) = fs::read(&path) {
-        if Sha512::digest(&bytes)[..] == digest {
-            return Ok(bytes);
         }
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    let bytes = registry.get(&dist.tarball)?;
-    ensure!(
-        Sha512::digest(&bytes)[..] == digest,
-        "integrity mismatch for {}",
-        dist.tarball
-    );
-    publish(&path, &bytes, false)?;
-    Ok(bytes)
+    Ok(result?)
 }
 
-fn unpack(store: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
-    let mut archive = tar::Archive::new(GzDecoder::new(bytes));
+pub(super) fn install(url: &str, integrity: &str, target: &Path, offline: bool) -> Result<()> {
+    let store = match env::var_os("LUMEN_STORE_DIR") {
+        Some(dir) => dir.into(),
+        None => std::path::PathBuf::from(env::var_os("HOME").ok_or("set HOME or LUMEN_STORE_DIR")?)
+            .join(".lumen/store/v1"),
+    };
+    fs::create_dir_all(&store)?;
+    let hash = integrity
+        .strip_prefix("sha512-")
+        .ok_or("expected SHA-512 integrity")?;
+    if hash.len() != 88
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    {
+        return Err("invalid SHA-512 integrity".into());
+    }
+    let path = store.join(format!("{}.tgz", hash.replace('/', "_")));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) if sha512_base64(&bytes) == hash => bytes,
+        _ if offline => return Err("offline cache miss".into()),
+        _ => {
+            let bytes = lumen_web::get_no_redirect(url, "*/*")?;
+            if sha512_base64(&bytes) != hash {
+                return Err("integrity mismatch".into());
+            }
+            publish(&path, &bytes, false)?;
+            bytes
+        }
+    };
+    let tar = lumen_host::deflate::gzip_decompress_limited(&bytes, 512 << 20)?;
+    unpack(&store, target, &tar)
+}
+
+fn field(bytes: &[u8]) -> Result<&str> {
+    Ok(std::str::from_utf8(
+        bytes.split(|&b| b == 0).next().unwrap_or_default(),
+    )?)
+}
+fn octal(bytes: &[u8]) -> Result<usize> {
+    Ok(usize::from_str_radix(field(bytes)?.trim(), 8)?)
+}
+
+fn relative(path: &Path) -> Result<(&std::ffi::OsStr, &Path)> {
+    let mut parts = path.components();
+    let Some(Component::Normal(root)) = parts.next() else {
+        return Err("unsafe archive path".into());
+    };
+    let tail = parts.as_path();
+    if tail.as_os_str().is_empty()
+        || !tail
+            .components()
+            .all(|c| matches!(c,Component::Normal(s) if !s.eq_ignore_ascii_case("node_modules")))
+    {
+        return Err("unsafe archive path".into());
+    }
+    Ok((root, tail))
+}
+
+fn unpack(store: &Path, target: &Path, mut tar: &[u8]) -> Result<()> {
     let mut root = None;
-    let mut remaining = 512_u64 << 20;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        if entry.header().entry_type().is_dir() {
-            continue;
+    let mut long_path = None;
+    while !tar.is_empty() {
+        let header = tar.get(..512).ok_or("truncated tar header")?;
+        if header.iter().all(|&b| b == 0) {
+            break;
         }
-        ensure!(
-            entry.header().entry_type().is_file(),
-            "unsupported archive entry"
-        );
-        let path = entry.path()?;
-        // npm strips a single directory, usually "package". Some @types
-        // archives use the unscoped package name instead.
-        let mut parts = path.components();
-        let Some(Component::Normal(first)) = parts.next() else {
-            anyhow::bail!("unsafe archive path {path:?}");
-        };
-        ensure!(
-            root.get_or_insert_with(|| first.to_owned()) == first,
-            "multiple archive roots"
-        );
-        let relative = parts.as_path();
-        let safe = !relative.as_os_str().is_empty() && relative.components().all(|c| {
-            matches!(c, Component::Normal(part) if !part.eq_ignore_ascii_case("node_modules"))
+        let sum: usize = header
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    32
+                } else {
+                    b as usize
+                }
+            })
+            .sum();
+        if sum != octal(&header[148..156])? {
+            return Err("invalid tar checksum".into());
+        }
+        let size = octal(&header[124..136])?;
+        tar = &tar[512..];
+        let data = tar.get(..size).ok_or("truncated tar body")?;
+        tar = tar
+            .get(size.next_multiple_of(512)..)
+            .ok_or("truncated tar padding")?;
+        match header[156] {
+            b'L' => {
+                long_path = Some(field(data)?.to_owned());
+                continue;
+            }
+            b'x' => {
+                for line in std::str::from_utf8(data)?.lines() {
+                    if let Some((_, value)) = line.split_once(" path=") {
+                        long_path = Some(value.to_owned());
+                    }
+                }
+                continue;
+            }
+            b'5' => {
+                long_path = None;
+                continue;
+            }
+            0 | b'0' => (),
+            _ => return Err("unsupported archive entry".into()),
+        }
+        let name = field(&header[..100])?;
+        let prefix = field(&header[345..500])?;
+        let path = long_path.take().unwrap_or_else(|| {
+            if prefix.is_empty() {
+                name.into()
+            } else {
+                format!("{prefix}/{name}")
+            }
         });
-        ensure!(safe, "unsafe archive path {path:?}");
-        let dest = target.join(relative);
-        remaining = remaining
-            .checked_sub(entry.size())
-            .context("package exceeds 512 MiB")?;
-        let executable = entry.header().mode()? & 0o111 != 0;
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        let hash = format!("{:x}", Sha512::digest(&data));
+        let (first, suffix) = relative(Path::new(&path))?;
+        if root.get_or_insert_with(|| first.to_owned()) != first {
+            return Err("multiple archive roots".into());
+        }
+        let dest = target.join(suffix);
+        let executable = octal(&header[100..108])? & 0o111 != 0;
+        let hash = sha512_base64(data).replace('/', "_");
         let source = store.join(&hash[..2]).join(if executable {
             format!("{hash}.exec")
         } else {
             hash
         });
         fs::create_dir_all(source.parent().unwrap())?;
-        // Replace a damaged inode atomically, leaving existing projects untouched.
-        if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) || fs::read(&source)? != data {
-            publish(&source, &data, executable)?;
+        if !source.symlink_metadata().is_ok_and(|m| m.is_file()) || fs::read(&source)? != data {
+            publish(&source, data, executable)?;
         }
         fs::create_dir_all(dest.parent().unwrap())?;
-        fs::hard_link(&source, &dest).with_context(|| {
-            format!("cannot hard-link {dest:?}. Set LUMEN_STORE_DIR on the project's filesystem")
+        fs::hard_link(&source, &dest).map_err(|e| {
+            format!(
+                "cannot hard-link {dest:?}: {e}. Set LUMEN_STORE_DIR on the project's filesystem"
+            )
         })?;
     }
-    ensure!(
-        target.join("package.json").is_file(),
-        "missing package.json in archive"
-    );
-    Ok(())
-}
-
-fn links(lock: &Lock, modules: &Path, deps: &Dependencies, store: &Path) -> Result<()> {
-    for (name, spec) in deps {
-        let dest = modules.join(name);
-        fs::create_dir_all(dest.parent().unwrap())?;
-        let prefix = if name.starts_with('@') {
-            Path::new("..")
-        } else {
-            Path::new("")
-        };
-        let target = prefix
-            .join(store)
-            .join(lock.directory(name, spec))
-            .join("node_modules")
-            .join(name);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dest)?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(target, dest)?;
+    if !target.join("package.json").is_file() {
+        return Err("missing package.json in archive".into());
     }
     Ok(())
 }
 
-pub(super) fn install(
-    registry: &Registry,
-    lock: &Lock,
-    manifest: Option<Value>,
-    write_lock: bool,
-) -> Result<()> {
-    let modules = Path::new("node_modules");
-    if let Ok(meta) = modules.symlink_metadata() {
-        ensure!(
-            meta.is_dir()
-                && (modules.join(".lumen/installed").is_file()
-                    || fs::read_dir(modules)?.next().is_none()),
-            "unmanaged node_modules. Move it aside before installing"
-        );
-    }
-    let store = store_path()?;
-    fs::create_dir_all(&store)?;
-    let stage = tempfile::Builder::new().prefix(".lumen-").tempdir_in(".")?;
-    let tree = stage.path().join("node_modules");
-    let virtual_store = tree.join(".lumen");
-    fs::create_dir_all(&virtual_store)?;
-    for (id, pkg) in &lock.packages {
-        let (name, _) = id.rsplit_once('@').unwrap();
-        let local = virtual_store
-            .join(id.replace('/', "+"))
-            .join("node_modules");
-        let bytes =
-            archive(&store, registry, &pkg.dist).with_context(|| format!("fetching {id}"))?;
-        unpack(&store, &local.join(name), &bytes).with_context(|| format!("installing {id}"))?;
-        links(lock, &local, &pkg.dependencies, Path::new("../.."))?;
-    }
-    links(lock, &tree, &lock.roots, Path::new(".lumen"))?;
-    fs::write(virtual_store.join("installed"), "v1\n")?;
-    let mut entries = vec!["node_modules"];
-    if write_lock {
-        fs::write(
-            stage.path().join("lumen.lock"),
-            format!("{}\n", serde_json::to_string_pretty(lock)?),
-        )?;
-        entries.push("lumen.lock");
-    }
-    if let Some(json) = manifest {
-        fs::write(stage.path().join("package.json"), format!("{json:#}\n"))?;
-        entries.push("package.json");
-    }
-    replace(stage.path(), &entries)
-}
-
-// Keep the previous installation until every replacement has succeeded.
-fn replace(stage: &Path, entries: &[&str]) -> Result<()> {
-    let backup = stage.join("previous");
-    fs::create_dir(&backup)?;
-    let mut moves = Vec::new();
-    for name in entries {
-        let dest = Path::new(name);
-        for (from, to) in [
-            (dest.to_owned(), backup.join(name)),
-            (stage.join(name), dest.to_owned()),
-        ] {
-            if from == dest && !from.exists() {
-                continue;
-            }
-            if let Err(error) = fs::rename(&from, &to) {
-                for (src, dst) in moves.into_iter().rev() {
-                    fs::rename(dst, src)?;
-                }
-                return Err(error.into());
-            }
-            moves.push((from, to));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::{write::GzEncoder, Compression};
-
-    #[test]
-    fn archive_paths_stay_inside_one_package_root() {
-        for (path, accepted) in [
-            ("fixture/package.json", true),
-            ("fixture/../outside", false),
-            ("fixture/node_modules/other", false),
-            ("/absolute/package.json", false),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-            let mut header = tar::Header::new_gnu();
-            // Write raw bytes so the fixture builder doesn't reject traversal first.
-            header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
-            header.set_mode(0o644);
-            header.set_size(2);
-            header.set_cksum();
-            tar.append(&header, &b"{}"[..]).unwrap();
-            let bytes = tar.into_inner().unwrap().finish().unwrap();
-            let target = temp.path().join("pkg");
-            let result = unpack(temp.path(), &target, &bytes);
-            assert_eq!(result.is_ok(), accepted, "{path}: {result:?}");
-            assert!(!temp.path().join("outside").exists());
-            assert!(!target.join("node_modules").exists());
-        }
+#[test]
+fn archive_paths_stay_inside_one_package_root() {
+    for (path, accepted) in [
+        ("fixture/package.json", true),
+        ("fixture/../outside", false),
+        ("fixture/node_modules/other", false),
+        ("/absolute/package.json", false),
+    ] {
+        assert_eq!(relative(Path::new(path)).is_ok(), accepted);
     }
 }

@@ -644,6 +644,11 @@ pub fn bcrypt_raw(password: &[u8], salt: &[u8; 16], cost: u32) -> [u8; 23] {
 // ---- base64 codecs -----------------------------------------------------------------------------
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// SHA-512 in the standard padded base64 encoding used by npm integrity fields.
+pub fn sha512_base64(bytes: &[u8]) -> String {
+    b64_encode(&sha512(bytes), B64_STD) + "=="
+}
 const B64_BCRYPT: &[u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Unpadded base64 over an arbitrary alphabet (PHC strings and bcrypt's crypt(3) flavor).

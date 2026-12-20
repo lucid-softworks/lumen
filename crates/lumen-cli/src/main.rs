@@ -114,9 +114,7 @@ fn main() {
         } else if matches!(a.as_str(), "install" | "i" | "add" | "remove" | "rm")
             && eval_source.is_none()
         {
-            if let Err(e) = pm::run(&a, args) {
-                die(1, &format!("{a} failed: {e:#}"));
-            }
+            pm::run();
             return;
         } else if a == "build" {
             if let Err(e) = standalone::build(args) {

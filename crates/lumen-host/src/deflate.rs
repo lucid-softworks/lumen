@@ -180,9 +180,13 @@ fn inflate_block(
     out: &mut Vec<u8>,
     lit: &Huffman,
     dist: &Huffman,
+    limit: usize,
 ) -> Result<(), String> {
     loop {
         let sym = lit.decode(reader)?;
+        if sym != 256 && out.len() >= limit {
+            return Err("inflate: output too large".into());
+        }
         match sym {
             0..=255 => out.push(sym as u8),
             256 => return Ok(()), // end of block
@@ -199,6 +203,9 @@ fn inflate_block(
                 if distance > out.len() {
                     return Err("inflate: distance too far back".into());
                 }
+                if length > limit - out.len() {
+                    return Err("inflate: output too large".into());
+                }
                 let start = out.len() - distance;
                 for k in 0..length {
                     out.push(out[start + k]);
@@ -211,6 +218,10 @@ fn inflate_block(
 
 /// Decode raw DEFLATE (no zlib/gzip wrapper).
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_limited(data, usize::MAX)
+}
+
+fn inflate_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -227,16 +238,19 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 if reader.pos + len > data.len() {
                     return Err("inflate: stored block overruns input".into());
                 }
+                if len > limit - out.len() {
+                    return Err("inflate: output too large".into());
+                }
                 out.extend_from_slice(&data[reader.pos..reader.pos + len]);
                 reader.pos += len;
             }
             1 => {
                 let (lit, dist) = fixed_huffman();
-                inflate_block(&mut reader, &mut out, &lit, &dist)?;
+                inflate_block(&mut reader, &mut out, &lit, &dist, limit)?;
             }
             2 => {
                 let (lit, dist) = read_dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &lit, &dist)?;
+                inflate_block(&mut reader, &mut out, &lit, &dist, limit)?;
             }
             _ => return Err("inflate: reserved block type".into()),
         }
@@ -477,6 +491,11 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    gzip_decompress_limited(data, usize::MAX)
+}
+
+/// Stop before a compressed input expands beyond the caller’s byte budget.
+pub fn gzip_decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b {
         return Err("gzip: bad magic".into());
     }
@@ -513,7 +532,7 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     if pos + 8 > data.len() {
         return Err("gzip: truncated".into());
     }
-    inflate(&data[pos..data.len() - 8])
+    inflate_limited(&data[pos..data.len() - 8], limit)
 }
 
 #[cfg(test)]
@@ -524,6 +543,15 @@ mod tests {
         assert_eq!(inflate(&deflate(data)).unwrap(), data, "raw deflate");
         assert_eq!(zlib_decompress(&zlib_compress(data)).unwrap(), data, "zlib");
         assert_eq!(gzip_decompress(&gzip_compress(data)).unwrap(), data, "gzip");
+    }
+
+    #[test]
+    fn gzip_expansion_limit() {
+        let data = [b'a'; 4096];
+        let gzip = gzip_compress(&data);
+        assert_eq!(gzip_decompress_limited(&gzip, data.len()).unwrap(), data);
+        assert!(gzip_decompress_limited(&gzip, data.len() - 1).is_err());
+        assert!(gzip_decompress_limited(&gzip, 0).is_err());
     }
 
     #[test]
