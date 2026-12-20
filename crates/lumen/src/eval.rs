@@ -3501,10 +3501,8 @@ impl Interp {
     /// throw its reason). A non-promise is returned as-is. A still-pending promise yields undefined
     /// (lumen cannot truly suspend).
     pub(crate) fn await_value(&mut self, v: Value) -> Result<Value, Abrupt> {
-        let ptr = match &v {
-            Value::Obj(o) if self.promises.contains_key(&(Rc::as_ptr(o) as usize)) => {
-                Rc::as_ptr(o) as usize
-            }
+        let obj = match &v {
+            Value::Obj(o) if self.is_promise_value(&v) => o,
             Value::Obj(_) => {
                 // Await of a plain object goes through the promise resolution procedure: a
                 // thenable is adopted (its `then` called once), anything else settles as-is.
@@ -3525,21 +3523,22 @@ impl Interp {
         // observable, and its abrupt completion is the await's.
         self.get_member(&v, "constructor")?;
         self.drain_microtasks();
-        match self.promises.get(&ptr) {
-            Some(s) if s.status == 1 => Ok(s.value.clone()),
-            Some(s) if s.status == 2 => Err(Abrupt::Throw(s.value.clone())),
+        let result = match &obj.borrow().exotic {
+            Exotic::Promise(s) if s.status == 1 => Ok(s.value.clone()),
+            Exotic::Promise(s) if s.status == 2 => Err(Abrupt::Throw(s.value.clone())),
             _ => Ok(Value::Undefined),
-        }
+        };
+        result
     }
 
     // ----- promises ---------------------------------------------------------------------------
 
     pub(crate) fn new_promise(&mut self) -> Value {
-        let obj = Object::new(self.extra_protos.get("Promise").cloned());
-        let p = Rc::as_ptr(&obj) as usize;
-        self.gc_pin(&obj);
-        self.promises.insert(p, PromiseState::default());
-        Value::Obj(obj)
+        Value::Obj(Object::new_with_parts(
+            self.extra_protos.get("Promise").cloned(),
+            Props::with_capacity(0),
+            Exotic::Promise(Box::default()),
+        ))
     }
 
     /// One resolving function of a pair; both share `flag` — their [[AlreadyResolved]] record.
@@ -3591,11 +3590,8 @@ impl Interp {
             }
         }
         let promise = &promise;
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        if self.promises.get(&ptr).map(|s| s.status).unwrap_or(1) != 0 {
+        let Value::Obj(obj) = promise else { return };
+        if !matches!(&obj.borrow().exotic, Exotic::Promise(s) if s.status == 0) {
             return;
         }
         // Resolving a promise with ITSELF is a TypeError rejection (chaining cycle).
@@ -3646,12 +3642,9 @@ impl Interp {
     }
 
     fn settle(&mut self, promise: &Value, value: Value, fulfilled: bool) {
-        let ptr = match promise {
-            Value::Obj(o) => Rc::as_ptr(o) as usize,
-            _ => return,
-        };
-        let reactions = match self.promises.get_mut(&ptr) {
-            Some(s) if s.status == 0 => {
+        let Value::Obj(obj) = promise else { return };
+        let reactions = match &mut obj.borrow_mut().exotic {
+            Exotic::Promise(s) if s.status == 0 => {
                 s.status = if fulfilled { 1 } else { 2 };
                 s.value = value.clone();
                 std::mem::take(&mut s.reactions)
@@ -3662,7 +3655,7 @@ impl Interp {
         // `.then`/`.catch` clears it (see `promise_then_into`).
         if !fulfilled && reactions.is_empty() {
             self.unhandled_rejections
-                .insert(ptr, (promise.clone(), value.clone()));
+                .insert(Rc::as_ptr(obj) as usize, (promise.clone(), value.clone()));
         }
         for reaction in reactions {
             self.microtasks
@@ -3691,12 +3684,17 @@ impl Interp {
 
     pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
         let Value::Obj(obj) = promise else { return };
-        let ptr = Rc::as_ptr(obj) as usize;
-        self.unhandled_rejections.remove(&ptr);
-        if let Some(state) = self.promises.get_mut(&ptr) {
+        if let Exotic::Promise(state) = &mut obj.borrow_mut().exotic {
             if state.status == 0 {
+                if state.reactions.is_empty() {
+                    state.reactions.reserve_exact(1);
+                }
                 state.reactions.push(reaction);
             } else {
+                if state.status == 2 {
+                    self.unhandled_rejections
+                        .remove(&(Rc::as_ptr(obj) as usize));
+                }
                 self.microtasks
                     .push_back(reaction.job(state.value.clone(), state.status == 1));
             }
@@ -5113,7 +5111,16 @@ impl Interp {
                         }
                         // A subclass instance inherits the built-in's exotic behavior (e.g. an Array
                         // subclass is itself an Array exotic).
-                        let src_exotic = src.borrow().exotic.clone();
+                        let src_exotic = if matches!(src.borrow().exotic, Exotic::Promise(_)) {
+                            // Move the state, retaining the source identity only for the
+                            // native constructor's resolving functions.
+                            self.gc_pin(src);
+                            self.promise_forward
+                                .insert(Rc::as_ptr(src) as usize, this.clone());
+                            std::mem::replace(&mut src.borrow_mut().exotic, Exotic::None)
+                        } else {
+                            src.borrow().exotic.clone()
+                        };
                         if !matches!(src_exotic, crate::value::Exotic::None) {
                             if matches!(src_exotic, crate::value::Exotic::Array) {
                                 dst.borrow().props.mark_array();
@@ -5140,11 +5147,6 @@ impl Interp {
                         }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
-                        }
-                        if let Some(v) = self.promises.remove(&sp) {
-                            self.promises.insert(dp, v);
-                            // The native ctor's resolvers are bound to `src`; forward them.
-                            self.promise_forward.insert(sp, this.clone());
                         }
                         if let Some(v) = self.temporal.remove(&sp) {
                             self.temporal.insert(dp, v);

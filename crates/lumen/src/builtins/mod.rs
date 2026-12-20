@@ -1553,10 +1553,8 @@ fn make_aggregate_error(i: &mut Interp, errors: Value) -> Result<Value, Value> {
 
 /// `Promise.resolve(x)` as a value helper (returns existing promises unchanged).
 fn promise_resolve_value(i: &mut Interp, v: Value) -> Value {
-    if let Value::Obj(o) = &v {
-        if i.promises.contains_key(&(Rc::as_ptr(o) as usize)) {
-            return v;
-        }
+    if i.is_promise_value(&v) {
+        return v;
     }
     let p = i.new_promise();
     i.resolve_promise(&p, v);
@@ -3224,6 +3222,18 @@ fn new_promise_capability_full(
     Ok((promise, resolve, reject))
 }
 
+// The shared record is internal and its counter is always an own numeric
+// data property. Exposed callbacks may run synchronously during iteration.
+fn promise_all_adjust(state: &Gc, delta: f64) -> f64 {
+    let mut record = state.borrow_mut();
+    let count = record.props.get_mut("__remaining").unwrap();
+    let Value::Num(n) = count.value() else {
+        unreachable!()
+    };
+    count.set_value(Value::Num(n + delta));
+    n + delta
+}
+
 /// Intrinsic reactions run once, so only the exposed callback needs [[AlreadyCalled]].
 pub(crate) fn promise_all_job(
     i: &mut Interp,
@@ -3232,18 +3242,17 @@ pub(crate) fn promise_all_job(
     value: Value,
     fulfilled: bool,
 ) {
-    let key = if fulfilled { "__resolve" } else { "__reject" };
-    let callback = state
-        .as_obj()
-        .unwrap()
-        .borrow()
-        .props
-        .get(key)
-        .unwrap()
-        .value();
     if fulfilled {
-        let _ = promise_all_record(i, state, index, value, callback);
+        let _ = promise_all_record(i, state, index, value);
     } else {
+        let callback = state
+            .as_obj()
+            .unwrap()
+            .borrow()
+            .props
+            .get("__reject")
+            .unwrap()
+            .value();
         let _ = i.call(callback, Value::Undefined, &[value]);
     }
 }
@@ -3252,8 +3261,7 @@ fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<V
     let state = arg(args, 0);
     let idx = ab(i.to_number(&arg(args, 1)))? as usize;
     let already = arg(args, 2);
-    let resolve_fn = arg(args, 3);
-    let value = arg(args, 4);
+    let value = arg(args, 3);
     // [[AlreadyCalled]]: a second settlement of the same element is a no-op.
     if let Value::Obj(o) = &already {
         if matches!(
@@ -3264,7 +3272,7 @@ fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<V
         }
         set_internal(o, "__called", Value::Bool(true));
     }
-    promise_all_record(i, state, idx, value, resolve_fn)
+    promise_all_record(i, state, idx, value)
 }
 
 fn promise_all_record(
@@ -3272,17 +3280,19 @@ fn promise_all_record(
     state: Value,
     idx: usize,
     value: Value,
-    resolve_fn: Value,
 ) -> Result<Value, Value> {
-    let results = ab(i.get_member(&state, "__results"))?;
-    // CreateDataProperty: a direct own data property, so Array.prototype index setters aren't invoked.
-    if let Value::Obj(o) = &results {
-        crate::value::set_data(o, &idx.to_string(), value);
+    let state = state.as_obj().unwrap();
+    let results = state.borrow().props.get("__results").unwrap().value();
+    // CreateDataProperty bypasses inherited setters. Out-of-order sparse
+    // arrivals may need the general insertion path.
+    let mut array = results.as_obj().unwrap().borrow_mut();
+    let prop = Property::plain(value);
+    if let Err(prop) = array.props.try_define_dense_element(idx as u32, prop) {
+        array.props.insert(idx.to_string(), prop);
     }
-    let rem_v = ab(i.get_member(&state, "__remaining"))?;
-    let rem = ab(i.to_number(&rem_v))? - 1.0;
-    ab(i.set_member(&state, "__remaining", Value::Num(rem)))?;
-    if rem == 0.0 {
+    drop(array);
+    if promise_all_adjust(state, -1.0) == 0.0 {
+        let resolve_fn = state.borrow().props.get("__resolve").unwrap().value();
         ab(i.call(resolve_fn, Value::Undefined, &[results]))?;
     }
     Ok(Value::Undefined)

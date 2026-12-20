@@ -9850,6 +9850,114 @@ fn promise_combinator_reject_noniterable() {
     );
 }
 #[test]
+fn promise_all_array_iterator_close_exposes_advanced_position() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], saved;
+            var proto = Object.getPrototypeOf([][Symbol.iterator]());
+            proto.return = function() { saved = this; return {}; };
+            var p = Promise.resolve(2);
+            Object.defineProperty(p, 'then', { get() { throw 'stop'; } });
+            Promise.all([Promise.resolve(1), p, 3]).catch(e => log.push(e));
+            log.push(saved.next().value);
+            "#,
+            "log.join(',')"
+        ),
+        "3,stop"
+    );
+}
+
+#[test]
+fn promise_all_array_getter_and_out_of_order_results() {
+    assert_eq!(
+        after(
+            r#"
+            var result, finish, a = Array(301).fill(Promise.resolve(7));
+            var pending = new Promise(r => { finish = r; });
+            a.fill(pending, 0, 300);
+            Object.defineProperty(a, 299, {get() { a[300] = 9; return pending; }});
+            Promise.all(a).then(xs => { result = [xs.length, xs[0], xs[299], xs[300]].join(','); });
+            finish(4);
+            "#,
+            "result"
+        ),
+        "301,4,4,9"
+    );
+}
+
+#[test]
+fn promise_gc_traces_settled_values_and_pending_reactions() {
+    use crate::value::{set_data, Value};
+    use std::rc::Rc;
+
+    let mut e = Engine::new();
+    let i = &mut e.interp;
+    let p = i.new_promise();
+    let obj = i.new_object();
+    let weak = Rc::downgrade(&obj);
+    set_data(&obj, "owner", p.clone());
+    i.resolve_promise(&p, Value::Obj(obj));
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+
+    let p = i.new_promise();
+    let q = i.promise_then(&p, Value::Undefined, Value::Undefined);
+    let weak = Rc::downgrade(q.as_obj().unwrap());
+    set_data(q.as_obj().unwrap(), "owner", p.clone());
+    drop(q);
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_abandoned_pending_chain_drops_iteratively() {
+    use crate::value::Value;
+    let mut e = Engine::new();
+    let first = e.interp.new_promise();
+    let mut last = first.clone();
+    for _ in 0..20_000 {
+        last = e
+            .interp
+            .promise_then(&last, Value::Undefined, Value::Undefined);
+    }
+    let weak = std::rc::Rc::downgrade(last.as_obj().unwrap());
+    drop(last);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_all_rechecks_properties_after_iterator_step() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(2);
+            var original = Promise.prototype.then;
+            function* inputs() {
+                yield p;
+                Object.defineProperty(q, 'constructor', {get() { log.push('ctor'); return Promise; }});
+                Object.defineProperty(q, 'then', {get() { log.push('then'); return original; }});
+                Object.defineProperty(Promise, Symbol.species, { configurable: true,
+                    get() { log.push('species'); return Promise; } });
+                yield q;
+                delete Promise[Symbol.species];
+            }
+            Promise.all(inputs()).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "ctor,then,ctor,species,1+2"
+    );
+}
+
+#[test]
 fn promise_native_reactions_preserve_job_order() {
     assert_eq!(
         after(

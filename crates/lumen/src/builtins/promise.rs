@@ -8,6 +8,37 @@ fn intrinsic(i: &Interp, value: &Value, key: &str) -> bool {
         .is_some_and(|o| Rc::ptr_eq(o, &i.extra_protos[key]))
 }
 
+// Check only own descriptors on known ordinary objects. A miss must leave
+// every observable read (including accessor calls) to the general path.
+fn has_default_constructor(i: &Interp, value: &Value) -> bool {
+    let Some(o) = value.as_obj() else {
+        return false;
+    };
+    let b = o.borrow();
+    let proto = &i.extra_protos["Promise"];
+    matches!(b.exotic, Exotic::Promise(_))
+        && b.proto.as_ref().is_some_and(|p| Rc::ptr_eq(p, proto))
+        && !b.props.contains("constructor")
+        && proto
+            .borrow()
+            .props
+            .get("constructor")
+            .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), "%PromiseCtor%"))
+}
+
+fn has_default_species(i: &Interp) -> bool {
+    let Some(key) = well_known_key(i, "species") else {
+        return false;
+    };
+    i.extra_protos["%PromiseCtor%"]
+        .borrow()
+        .props
+        .get(&key)
+        .filter(|p| p.accessor())
+        .and_then(|p| p.getter().cloned())
+        .is_some_and(|getter| intrinsic(i, &getter, "%PromiseSpeciesGetter%"))
+}
+
 fn then_constructor(i: &mut Interp, this: &Value) -> Result<Value, Value> {
     if !i.is_promise_value(this) {
         return Err(i.make_error(
@@ -16,6 +47,9 @@ fn then_constructor(i: &mut Interp, this: &Value) -> Result<Value, Value> {
         ));
     }
     let default_ctor = Value::Obj(i.extra_protos["%PromiseCtor%"].clone());
+    if has_default_constructor(i, this) && has_default_species(i) {
+        return Ok(default_ctor);
+    }
     species_constructor(i, this, &default_ctor)
 }
 
@@ -32,7 +66,7 @@ fn perform_then(
         return Ok(i.promise_then(&this, on_f, on_r));
     }
     let (result, res_f, rej_f) = new_promise_capability_full(i, &c)?;
-    if map_ptr(&result).map(|p| i.promises.contains_key(&p)) == Some(true) {
+    if i.is_promise_value(&result) {
         i.promise_then_into(&this, on_f, on_r, result.clone());
     } else {
         // The constructor produced a promise we don't manage: settle it through the
@@ -138,12 +172,10 @@ pub(super) fn install_promise(it: &mut Interp) {
         }
         let v = arg(a, 0);
         // A promise whose own `constructor` is `this` is returned unchanged.
-        if let Value::Obj(o) = &v {
-            if i.promises.contains_key(&(Rc::as_ptr(o) as usize)) {
-                let c = ab(i.get_member(&v, "constructor"))?;
-                if same_value(&c, &t) {
-                    return Ok(v);
-                }
+        if i.is_promise_value(&v) {
+            let c = ab(i.get_member(&v, "constructor"))?;
+            if same_value(&c, &t) {
+                return Ok(v);
             }
         }
         if intrinsic(i, &t, "%PromiseCtor%") {
@@ -181,8 +213,9 @@ pub(super) fn install_promise(it: &mut Interp) {
             }
         };
         // Iterate lazily so a throwing C.resolve / `.then` closes the iterator (IteratorClose).
-        let (iter, next) = match i.get_iterator(&arg(a, 0)) {
-            Ok(it) => it,
+        use crate::bytecode::array_iterator_step;
+        let mut slots = match array_iterator_step::start_loop(i, arg(a, 0)) {
+            Ok((iter, next)) => [iter, next],
             Err(e) => {
                 let reason = crate::interpreter::abrupt_value(e);
                 let _ = i.call(reject_fn, Value::Undefined, &[reason]);
@@ -193,15 +226,20 @@ pub(super) fn install_promise(it: &mut Interp) {
         let state = i.new_object();
         set_internal(&state, "__results", results.clone());
         let native = intrinsic(i, &t, "%PromiseCtor%");
+        let native_resolve = native && intrinsic(i, &promise_resolve, "%PromiseResolve%");
+        set_internal(&state, "__resolve", resolve_fn.clone());
         if native {
-            set_internal(&state, "__resolve", resolve_fn.clone());
             set_internal(&state, "__reject", reject_fn.clone());
         }
         // remainingElementsCount starts at 1; each element increments, the loop end decrements once.
         set_internal(&state, "__remaining", Value::Num(1.0));
         let mut idx = 0usize;
         loop {
-            let item = match i.iterator_step(&iter, &next) {
+            let step = match array_iterator_step::step(i, &mut slots, 0, 1) {
+                Some(value) => Ok(value),
+                None => i.iterator_step(&slots[0], &slots[1]),
+            };
+            let item = match step {
                 Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(e) => {
@@ -214,35 +252,32 @@ pub(super) fn install_promise(it: &mut Interp) {
                     return Ok(result);
                 }
             };
-            let rem_v = ab(i.get_member(&Value::Obj(state.clone()), "__remaining"))?;
-            let rem = ab(i.to_number(&rem_v))?;
-            set_internal(&state, "__remaining", Value::Num(rem + 1.0));
-            let p = match i.call(promise_resolve.clone(), t.clone(), &[item]) {
-                Ok(p) => p,
-                Err(e) => {
-                    i.iterator_close(&iter);
-                    let _ = i.call(
-                        reject_fn.clone(),
-                        Value::Undefined,
-                        &[crate::interpreter::abrupt_value(e)],
-                    );
-                    return Ok(result);
-                }
-            };
-            // Subscribe via the resolved value's `.then`; a throwing getter/call closes the iterator.
-            let then = match i.get_member(&p, "then") {
-                Ok(t) => t,
-                Err(e) => {
-                    i.iterator_close(&iter);
-                    let _ = i.call(
-                        reject_fn.clone(),
-                        Value::Undefined,
-                        &[crate::interpreter::abrupt_value(e)],
-                    );
-                    return Ok(result);
-                }
-            };
+            promise_all_adjust(&state, 1.0);
+            // Recheck after every iterator step. A custom iterator may mutate
+            // any of these properties between two consecutive inputs.
+            if native_resolve
+                && has_default_constructor(i, &item)
+                && !item.as_obj().unwrap().borrow().props.contains("then")
+                && i.extra_protos["Promise"]
+                    .borrow()
+                    .props
+                    .get("then")
+                    .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), "%PromiseThen%"))
+                && has_default_species(i)
+            {
+                i.attach_reaction(
+                    &item,
+                    crate::interpreter::Reaction::All {
+                        state: state.clone(),
+                        index: idx,
+                    },
+                );
+                idx += 1;
+                continue;
+            }
             let subscribe = || -> Result<(), Abrupt> {
+                let p = i.call(promise_resolve.clone(), t.clone(), &[item])?;
+                let then = i.get_member(&p, "then")?;
                 // Only the intrinsic then with intrinsic species has an unobservable
                 // return promise. Read species once even when it selects a subclass.
                 let species = if native && intrinsic(i, &then, "%PromiseThen%") {
@@ -270,7 +305,6 @@ pub(super) fn install_promise(it: &mut Interp) {
                         Value::Obj(state.clone()),
                         Value::Num(idx as f64),
                         Value::Obj(already),
-                        resolve_fn.clone(),
                     ],
                 );
                 if let Some(c) = species {
@@ -281,7 +315,7 @@ pub(super) fn install_promise(it: &mut Interp) {
                 Ok(())
             };
             if let Err(e) = subscribe() {
-                i.iterator_close(&iter);
+                i.iterator_close(&array_iterator_step::for_close(i, &slots, 0));
                 let _ = i.call(
                     reject_fn.clone(),
                     Value::Undefined,
@@ -293,10 +327,7 @@ pub(super) fn install_promise(it: &mut Interp) {
         }
         // The values array's length is the element count (CreateDataProperty set each index).
         ab(i.set_member(&results, "length", Value::Num(idx as f64)))?;
-        let rem_v = ab(i.get_member(&Value::Obj(state.clone()), "__remaining"))?;
-        let rem = ab(i.to_number(&rem_v))?;
-        set_internal(&state, "__remaining", Value::Num(rem - 1.0));
-        if rem - 1.0 == 0.0 {
+        if promise_all_adjust(&state, -1.0) == 0.0 {
             capability_resolve_or_reject(i, resolve_fn, reject_fn, results);
         }
         Ok(result)
@@ -605,6 +636,14 @@ pub(super) fn install_promise(it: &mut Interp) {
         .insert("%PromiseThen%", then.as_obj().unwrap().clone());
     it.extra_protos.insert("%PromiseCtor%", ctor.clone());
     let resolve = ctor.borrow().props.get("resolve").unwrap().value();
+    it.extra_protos
+        .insert("%PromiseResolve%", resolve.as_obj().unwrap().clone());
+    if let Some(key) = well_known_key(it, "species") {
+        let ctor = ctor.borrow();
+        let getter = ctor.props.get(&key).unwrap().getter().unwrap().clone();
+        it.extra_protos
+            .insert("%PromiseSpeciesGetter%", getter.as_obj().unwrap().clone());
+    }
     it.promise_intrinsics = [
         Rc::downgrade(&ctor),
         Rc::downgrade(resolve.as_obj().unwrap()),

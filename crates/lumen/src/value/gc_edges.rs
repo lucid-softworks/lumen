@@ -9,6 +9,26 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(proto) = &object.proto {
         edge(proto);
     }
+    if let super::Exotic::Promise(state) = &object.exotic {
+        use crate::interpreter::Reaction;
+        let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {
+            if let Value::Obj(o) = v {
+                edge(o);
+            }
+        };
+        visit_value(&state.value, &mut edge);
+        for reaction in &state.reactions {
+            match reaction {
+                Reaction::Then { on_f, on_r, result } => {
+                    visit_value(on_f, &mut edge);
+                    visit_value(on_r, &mut edge);
+                    visit_value(result, &mut edge);
+                }
+                Reaction::Await(promise) => visit_value(promise, &mut edge),
+                Reaction::All { state, .. } => edge(state),
+            }
+        }
+    }
     // Unobserved literal templates contain no JS edges other than
     // their realm prototypes. Do not allocate children during tracing.
     #[cfg(any(target_arch = "x86_64", lumen_arm64))]

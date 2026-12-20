@@ -187,7 +187,7 @@ impl Interp {
         self.inner_module_evaluation_async(key, &mut stack, &mut index);
         self.run_agent_event_loop();
         if let Value::Obj(o) = &top {
-            if let Some(ps) = self.promises.get(&(Rc::as_ptr(o) as usize)) {
+            if let crate::value::Exotic::Promise(ps) = &o.borrow().exotic {
                 if ps.status == 2 {
                     let reason = ps.value.clone();
                     return Err(Abrupt::Throw(reason));
