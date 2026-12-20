@@ -29,6 +29,10 @@ struct Lexer<'a> {
     /// One entry per open `{`: `true` if it opened a block/function body (statement position),
     /// `false` if an object literal (expression position). Used to disambiguate a `/` after `}`.
     brace_stack: Vec<bool>,
+    /// Track nested parentheses so only a control head's closing `)` starts a statement.
+    control_parens: Vec<bool>,
+    last_close_control: bool,
+    last_update_postfix: bool,
     /// Byte offset where the token currently being scanned began.
     tok_start: usize,
     /// Classification of the most recently closed `}` (`true` = a block). A `/` after a block-closing
@@ -66,6 +70,9 @@ pub(crate) fn tokenize_for_parser(
         pending_legacy: false,
         pending_lone_surrogate: false,
         brace_stack: Vec::new(),
+        control_parens: Vec::new(),
+        last_close_control: false,
+        last_update_postfix: false,
         tok_start: 0,
         last_close_block: false,
         pending_fn: Vec::new(),
@@ -123,10 +130,10 @@ impl<'a> Lexer<'a> {
                 matches!(kind.ident(), Some("await" | "yield"))
             }
             Some(Tok::Keyword(k)) => !matches!(*k, "this" | "super" | "true" | "false" | "null"),
-            // A `/` after `)` or `]` is division; after `}` it depends on whether the `}` closed a
-            // block (statement → regex) or an object literal (value → division).
             Some(Tok::Punct(p)) => match *p {
-                ")" | "]" => false,
+                ")" => self.last_close_control,
+                "]" => false,
+                "++" | "--" => !self.last_update_postfix,
                 "}" => self.last_close_block,
                 _ => true,
             },
@@ -197,6 +204,29 @@ impl<'a> Lexer<'a> {
             }
             Tok::Keyword(k) if *k == "class" => {
                 self.pending_class = Some(self.class_is_declaration());
+            }
+            Tok::Punct("(") => {
+                let mut prev = self.out.iter().rev().map(|t| &t.kind);
+                let control = match prev.next() {
+                    Some(Tok::Keyword("if" | "while" | "for" | "with")) => true,
+                    Some(Tok::Ident("await")) => matches!(prev.next(), Some(Tok::Keyword("for"))),
+                    _ => false,
+                };
+                // A keyword used as a property name (obj.if()) still opens a call.
+                self.control_parens
+                    .push(control && !matches!(prev.next(), Some(Tok::Punct("." | "?."))));
+            }
+            Tok::Punct(")") => {
+                self.last_close_control = self.control_parens.pop().unwrap_or(false);
+            }
+            Tok::Punct("++" | "--") => {
+                // A postfix update must follow an operand on the same line.
+                // Even keywords can end a target when used as property names.
+                let property = matches!(
+                    self.out.iter().rev().nth(1).map(|t| &t.kind),
+                    Some(Tok::Punct("."))
+                );
+                self.last_update_postfix = !self.nl_pending && (property || !self.regex_allowed());
             }
             Tok::Punct(p) if *p == "{" => {
                 // A pending `class` head claims this `{` as its body: the closing `}` sits at
