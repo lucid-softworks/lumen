@@ -42,6 +42,80 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// CRC-32 continued from a prior checksum `seed` (0 to start fresh) — the form `node:zlib.crc32`
 /// exposes so callers can chain checksums across chunks.
 pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 512 && std::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: CPU support checked above and at least one full block.
+        return unsafe { crc_fold(seed, data) };
+    }
+    crc_scalar(seed, data)
+}
+
+// Fold reflected IEEE CRC blocks forward in four independent lanes. The
+// final 16 bytes and the unaligned tail use the portable lookup tables.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn crc_fold(seed: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    const fn shift(n: usize) -> i64 {
+        let mut v = 1u32;
+        let mut i = 0;
+        while i < n {
+            v = (v >> 1) ^ if v & 1 != 0 { 0xedb88320 } else { 0 };
+            i += 1;
+        }
+        v as i64
+    }
+    const FAR: (i64, i64) = (shift(448), shift(512));
+    const NEAR: (i64, i64) = (shift(64), shift(128));
+    let far = _mm_set_epi64x(FAR.0, FAR.1);
+    let near = _mm_set_epi64x(NEAR.0, NEAR.1);
+    let fold = |a, b, k| {
+        _mm_xor_si128(
+            b,
+            _mm_xor_si128(
+                _mm_clmulepi64_si128::<0>(a, k),
+                _mm_clmulepi64_si128::<17>(a, k),
+            ),
+        )
+    };
+    let mut blocks = data.chunks_exact(64);
+    let mut lanes = [_mm_setzero_si128(); 4];
+    for (index, block) in blocks.by_ref().enumerate() {
+        for (lane, bytes) in lanes.iter_mut().zip(block.chunks_exact(16)) {
+            // SAFETY: each chunk covers a complete unaligned vector.
+            *lane = fold(
+                *lane,
+                unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) },
+                far,
+            );
+        }
+        if index == 0 {
+            lanes[0] = _mm_xor_si128(lanes[0], _mm_cvtsi32_si128(!seed as i32));
+        }
+    }
+    let value = lanes.into_iter().reduce(|a, b| fold(a, b, near)).unwrap();
+    let mut last = [0u8; 16];
+    // SAFETY: last is exactly one vector wide.
+    unsafe { _mm_storeu_si128(last.as_mut_ptr().cast(), value) };
+    crc_scalar(crc_scalar(!0, &last), blocks.remainder())
+}
+
+#[test]
+fn folded_crc_matches_portable() {
+    let data: Vec<_> = (0usize..131200)
+        .map(|n| n.wrapping_mul(173).rotate_left((n % 9) as u32) as u8)
+        .collect();
+    for n in (510..650).chain([8192, 131072, 131199]) {
+        for seed in [0, 0xdeadbeef] {
+            assert_eq!(
+                crc32_from(seed, &data[1..=n]),
+                crc_scalar(seed, &data[1..=n])
+            );
+        }
+    }
+}
+
+fn crc_scalar(seed: u32, data: &[u8]) -> u32 {
     // Slicing by eight removes the per-byte dependency chain on large
     // decompressed buffers. The tail also handles small incremental writes.
     static TABLE: [[u32; 256]; 8] = {
@@ -346,8 +420,11 @@ fn inflate_to(
     limit: usize,
     emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let mut window = Window {
-        data: Vec::with_capacity(8192),
+        data: BUFFER.with(|b| b.take()),
         sent: 0,
         limit,
         emit,
@@ -383,8 +460,9 @@ fn inflate_to(
                 }
             }
             1 => {
-                let (lit, dist) = fixed_huffman();
-                inflate_block(reader, &mut window, &lit, &dist)?;
+                static FIXED: std::sync::OnceLock<(Huffman, Huffman)> = std::sync::OnceLock::new();
+                let (lit, dist) = FIXED.get_or_init(fixed_huffman);
+                inflate_block(reader, &mut window, lit, dist)?;
             }
             2 => {
                 let (lit, dist) = read_dynamic_tables(reader)?;
@@ -393,7 +471,10 @@ fn inflate_to(
             _ => return Err("inflate: reserved block type".into()),
         }
         if final_block == 1 {
-            return window.flush();
+            window.flush()?;
+            window.data.clear();
+            BUFFER.with(|b| b.replace(window.data));
+            return Ok(());
         }
     }
 }

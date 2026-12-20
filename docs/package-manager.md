@@ -127,9 +127,9 @@ and files available to other projects. There is no automatic garbage collection.
 
 As each registry response arrives, Lumen resolves the package and starts
 its download and child lookups. Parents requesting different versions of
-the same package share one metadata fetch. Lumen validates the entire
-response, indexes releases by byte range and parses individual records
-on demand. It caches parsed semantic versions per package. On x86-64,
+the same package share one metadata fetch. Lumen indexes complete release records
+by byte range as decoded chunks arrive. It validates the entire response
+before selecting a version and parses individual records on demand. It caches parsed semantic versions per package. On x86-64,
 SSE2 scans JSON strings for escapes, quotes and control characters.
 When starting without a resolved graph, Lumen can fetch metadata for a
 missing required peer while ordinary dependencies resolve. It still waits
@@ -138,27 +138,42 @@ peers alone do not trigger lookups.
 
 During an install, Lumen caches DNS results and reuses connections by origin. Each registry resolves
 independently. New connections rotate through the first group of addresses
-of the same IP family, keeping the remaining addresses as fallbacks. When several connections are
-idle, Lumen first tries the one that returned its last HTTP status line
-fastest. This timing excludes the response body and local extraction.
+of the same IP family, keeping the remaining addresses as fallbacks. For HTTPS, Lumen negotiates HTTP/2 over
+verified TLS and shares up to eight connections per origin. A socket owner
+handles frames and flow control for each connection. HTTP/1.1 is available
+when negotiation fails or a stream closes before headers arrive. Lumen
+never retries a partially delivered body. Set `LUMEN_HTTP2=0` to use
+HTTP/1.1 alone. Idle HTTP/1.1 connections are ranked by time to status line.
+
+With automatic concurrency, every 64 successful HTTP/2 responses can
+fund one backup GET on an idle connection to the public npm or JSR
+registry. A backup can start only before headers arrive, after four times
+the smoothed header latency (between 60 ms and one second). Lumen cancels
+the losing stream. Custom endpoints never receive backup requests.
+
 Lumen loads the TLS trust configuration while resolving the first HTTPS
 host and decompresses gzip metadata as it arrives.
 When multiple HTTPS roots need resolution, spare network slots can open up
-to 28 extra connections to those registries ahead of child lookups. This can
+to 28 extra HTTP/1.1 connections or warm the HTTP/2 pool ahead of child lookups. This can
 increase TLS traffic for small dependency trees. Metadata requests take
 priority over queued archives. When a frozen lockfile contains more packages
 than network slots, Lumen queues reachable optional packages first so large
 platform binaries can download alongside the rest of the graph. It queues
-the roots next and interleaves their direct children before deeper packages.
+the roots next. Within each group it favors shared dependencies and
+packages with more children and grandchildren. Direct child order breaks ties.
 
-Download workers pass archives to a separate extraction pool. Archives
+Download workers pass archives to a separate extraction pool that grows
+as the number of scheduled packages increases. On x86-64 with PCLMULQDQ,
+gzip uses hardware-assisted CRC-32 for chunks of at least 512 bytes. Archives
 smaller than 128 KiB transfer in one piece. Larger archives stream through
 a bounded queue of up to four 128 KiB chunks each. The extractor requires
 successful HTTP completion and checks the compressed SHA-512 digest before
 publishing files. After 512 KiB of inflated data, a writer can hash and
 stage files while decompression continues, with up to three chunks queued.
 Each extractor builds its part of the cached install plan from the verified
-index while other packages are still downloading.
+index while other packages are still downloading. Once the graph resolves,
+Lumen links completed packages in the staging tree. Packages with optional
+dependencies wait until any failed optional branches have been pruned.
 After the downloads finish, Lumen closes the registry connections while
 publishing the shared graph.
 

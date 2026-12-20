@@ -294,37 +294,126 @@ pub(super) struct Metadata {
     pub versions: Vec<(String, Range<usize>)>,
 }
 
-impl Metadata {
-    pub fn parse(source: String) -> Result<Self> {
-        let mut tags = Value::Null;
-        let mut versions = Vec::new();
-        let source_end = source.trim_end().len();
-        let mut parser = Parser {
-            rest: source.trim_start_matches('\u{feff}').trim(),
+// Commit an index entry only after its delimiter arrives. A later
+// chunk can extend e.g. a partially received numeric literal.
+#[derive(Default)]
+pub(super) struct Indexer {
+    offset: usize,
+    retry: usize,
+    root: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<String>,
+    tags: Option<Value>,
+    versions: Vec<(String, Range<usize>)>,
+    in_versions: bool,
+    first: bool,
+    done: bool,
+}
+
+impl Indexer {
+    pub fn progress(&mut self, bytes: &[u8]) {
+        if bytes.len() < self.retry || self.done {
+            return;
+        }
+        let remaining = &bytes[self.offset..];
+        let valid = std::str::from_utf8(remaining)
+            .unwrap_or_else(|e| std::str::from_utf8(&remaining[..e.valid_up_to()]).unwrap());
+        let end = self.offset + valid.len();
+        // An incomplete field is retried at geometrically increasing
+        // intervals, so a giant release cannot cause quadratic rescanning.
+        if self.advance(valid, end).is_err() {
+            self.retry = end + (end - self.offset).max(4096);
+        }
+    }
+
+    fn advance(&mut self, suffix: &str, end: usize) -> Result<()> {
+        let mut p = Parser {
+            rest: suffix,
             format: Format::Json,
         };
-        parser.fields(|p, key| {
-            match key {
-                "versions" => p.fields(|p, version| {
-                    let start = source_end - p.rest.len();
-                    p.skip_json(2)?;
-                    versions.push((version.to_owned(), start..source_end - p.rest.len()));
-                    Ok(())
-                })?,
-                "dist-tags" => tags = p.value(1)?,
-                _ => p.skip_json(1)?,
+        if self.offset == 0 {
+            p.rest = p.rest.trim_start_matches('\u{feff}').trim_start();
+            p.expect("{")?;
+            self.offset = end - p.rest.len();
+            self.first = true;
+        }
+        while !self.done {
+            p.space()?;
+            if p.take("}") {
+                if self.in_versions {
+                    self.in_versions = false;
+                    self.first = false;
+                } else {
+                    self.done = true;
+                }
+                self.offset = end - p.rest.len();
+                continue;
             }
-            Ok(())
-        })?;
-        if !parser.rest.is_empty() {
+            if !self.first {
+                p.expect(",")?;
+                p.space()?;
+            }
+            let key = p.json_string()?.into_owned();
+            p.space()?;
+            p.expect(":")?;
+            p.space()?;
+            if !self.in_versions && key == "versions" {
+                p.expect("{")?;
+                if !self.root.insert(key) {
+                    return Err("duplicate metadata key".into());
+                }
+                self.in_versions = true;
+                self.first = true;
+            } else {
+                let start = end - p.rest.len();
+                let tags = if !self.in_versions && key == "dist-tags" {
+                    Some(p.value(1)?)
+                } else {
+                    p.skip_json(if self.in_versions { 2 } else { 1 })?;
+                    None
+                };
+                let finish = end - p.rest.len();
+                p.space()?;
+                if !p.rest.starts_with([',', '}']) {
+                    return Err("missing metadata delimiter".into());
+                }
+                if self.in_versions {
+                    if !self.seen.insert(key.clone()) {
+                        return Err("duplicate metadata key".into());
+                    }
+                    self.versions.push((key, start..finish));
+                } else {
+                    if !self.root.insert(key) {
+                        return Err("duplicate metadata key".into());
+                    }
+                    if tags.is_some() {
+                        self.tags = tags;
+                    }
+                }
+                self.first = false;
+            }
+            self.offset = end - p.rest.len();
+        }
+        if !p.rest.trim().is_empty() {
             return Err("unexpected trailing metadata".into());
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    pub fn finish(mut self, source: String) -> Result<Metadata> {
+        self.advance(&source[self.offset..], source.len())?;
+        Ok(Metadata {
             source,
             releases: Default::default(),
-            tags,
-            versions,
+            tags: self.tags.unwrap_or(Value::Null),
+            versions: self.versions,
         })
+    }
+}
+
+impl Metadata {
+    #[cfg(test)]
+    pub fn parse(source: String) -> Result<Self> {
+        Indexer::default().finish(source)
     }
 
     pub fn highest(&self, range: &str) -> Result<&str> {
@@ -663,6 +752,32 @@ mod tests {
         assert_eq!(doc.tags, full["dist-tags"]);
         for (version, _) in &doc.versions {
             assert_eq!(doc.record(version).unwrap(), full["versions"][version]);
+        }
+    }
+
+    #[test]
+    fn incremental_index_handles_every_chunk_boundary() {
+        let raw =
+            r#"{"versions":{"a":{"x":"λ"},"b":1234,"c":[true,null]},"dist-tags":{"latest":"b"}}"#;
+        for i in 0..=raw.len() {
+            let mut index = Indexer::default();
+            index.progress(&raw.as_bytes()[..i]);
+            let doc = index.finish(raw.into()).unwrap();
+            assert_eq!(doc.record("b").unwrap(), Value::Literal("1234".into()));
+            assert_eq!(doc.versions.len(), 3);
+            assert_eq!(doc.tags["latest"].text().unwrap(), "b");
+        }
+        for raw in [
+            r#"{"versions":{"a":1,"a":2}}"#,
+            r#"{"versions":{},"versions":{}}"#,
+            r#"{"versions":{"a":1,}}"#,
+            r#"{}{}"#,
+        ] {
+            for i in 0..=raw.len() {
+                let mut index = Indexer::default();
+                index.progress(&raw.as_bytes()[..i]);
+                assert!(index.finish(raw.into()).is_err());
+            }
         }
     }
 

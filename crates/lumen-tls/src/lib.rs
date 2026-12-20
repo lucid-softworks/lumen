@@ -278,6 +278,16 @@ impl ClientContext {
         self.handshake(stream, hostname, &[])
     }
 
+    /// Negotiate application protocols without rebuilding the trust store.
+    pub fn connect_with_alpn(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        protocols: &[String],
+    ) -> Result<TlsStream, String> {
+        self.handshake(stream, hostname, protocols)
+    }
+
     fn new(verify_peer: bool) -> Result<Self, String> {
         let api = Api::load()?;
         let method: ClientMethod = unsafe { api._ssl_lib.function("TLS_client_method")? };

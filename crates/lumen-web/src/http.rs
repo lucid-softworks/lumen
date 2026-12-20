@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::url;
+mod h2;
 
 pub(crate) struct HttpResponse {
     pub status: u16,
@@ -88,7 +89,7 @@ fn one_request(
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
 type IdleConnections = HashMap<String, Vec<(Duration, Connection)>>;
 
-fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
+fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
     let address = (u.host.trim_matches(['[', ']']), port);
     let stream = match pool {
@@ -121,6 +122,11 @@ fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, St
     stream.set_read_timeout(Some(TIMEOUT)).ok();
     stream.set_write_timeout(Some(TIMEOUT)).ok();
 
+    Ok(stream)
+}
+
+fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
+    let stream = tcp(u, pool)?;
     let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
         let host = u.host.trim_matches(['[', ']']);
         Box::new(
@@ -388,6 +394,7 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
 /// connection to the same origin. Redirects never leave the configured registry.
 #[derive(Default)]
 pub struct RegistryClient {
+    multiplex: h2::Pools,
     initializing: std::sync::atomic::AtomicBool,
     tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
     idle: Mutex<IdleConnections>,
@@ -429,6 +436,11 @@ impl Routes {
 }
 
 impl RegistryClient {
+    pub fn multiplexed(limit: usize, hedge: bool) -> Self {
+        let mut client = Self::default();
+        client.multiplex.configure(limit, hedge);
+        client
+    }
     fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Vec<SocketAddr>> {
         // Coalesce concurrent lookups per origin without blocking another
         // registry on this origin's DNS lookup.
@@ -455,6 +467,9 @@ impl RegistryClient {
         if url.scheme != "https" {
             return;
         }
+        if self.multiplex.warm(self, &url) {
+            return;
+        }
         if let Ok(conn) = connect(&url, Some(self)) {
             self.idle
                 .lock()
@@ -466,16 +481,38 @@ impl RegistryClient {
     }
 
     pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
+        self.get_progress(target, accept, |_| {})
+    }
+
+    /// Expose the decoded prefix for incremental indexing. The consumer must
+    /// wait for success before committing results (including gzip checks).
+    pub fn get_progress(
+        &self,
+        target: &str,
+        accept: &str,
+        mut progress: impl FnMut(&[u8]),
+    ) -> Result<Vec<u8>, String> {
         let mut data = Vec::new();
         self.receive(target, accept, true, |input, coding| match coding {
             Some(value) if value.eq_ignore_ascii_case("gzip") => {
                 lumen_host::deflate::gzip_stream(input, MAX_BODY as usize, |chunk| {
                     data.extend_from_slice(chunk);
+                    progress(&data);
                     Ok(())
                 })
                 .map_err(std::io::Error::other)
             }
-            None | Some("identity") => input.read_to_end(&mut data).map(|_| ()),
+            None | Some("identity") => {
+                let mut buf = [0; 32768];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break Ok(());
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    progress(&data);
+                }
+            }
             _ => Err(std::io::Error::other(
                 "unsupported registry content encoding",
             )),
@@ -506,6 +543,13 @@ impl RegistryClient {
         let url = url::parse(target, None)?;
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err("expected HTTP or HTTPS".into());
+        }
+        if url.scheme == "https" {
+            if let Some(mut response) = self.multiplex.get(self, &url, accept, gzip)? {
+                let coding = response.coding.take();
+                consume(&mut response, coding.as_deref()).map_err(|e| e.to_string())?;
+                return response.finish();
+            }
         }
         let mut headers = vec![("Accept".into(), accept.into())];
         if gzip {

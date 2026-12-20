@@ -170,6 +170,12 @@ impl Workers {
         }
     }
 
+    // Ramp up CPU workers as the graph grows. Small installs should not
+    // immediately create a full extraction pool for a handful of archives.
+    pub fn extractors(&self, scheduled: usize) -> usize {
+        self.files.min(2 + scheduled.div_ceil(8))
+    }
+
     pub fn archive_jobs(&self, frozen: bool, packages: usize) -> usize {
         if frozen && self.automatic_jobs {
             // Amortize handshakes across several archives on smaller graphs.
@@ -291,7 +297,14 @@ impl Registry {
                 files,
                 network: Gate::new(jobs),
                 disk: Gate::new(files),
-                client: Default::default(),
+                client: if env::var("LUMEN_HTTP2").as_deref() == Ok("0") {
+                    Default::default()
+                } else {
+                    lumen_web::RegistryClient::multiplexed(
+                        jobs,
+                        env::var_os("LUMEN_NETWORK_CONCURRENCY").is_none(),
+                    )
+                },
             }),
             metadata: BTreeMap::new(),
         })
@@ -306,12 +319,16 @@ impl Registry {
     }
 
     fn fetch(workers: &Workers, url: &str) -> Result<Metadata> {
+        let mut index = super::document::Indexer::default();
         let bytes = workers.network.schedule(true, || {
-            workers
-                .client
-                .get(url, "application/vnd.npm.install-v1+json, application/json")
+            workers.client.get_progress(
+                url,
+                "application/vnd.npm.install-v1+json, application/json",
+                |prefix| index.progress(prefix),
+            )
         })?;
-        Metadata::parse(String::from_utf8(bytes)?)
+        index
+            .finish(String::from_utf8(bytes)?)
             .map_err(|e| format!("invalid metadata for {url}: {e}").into())
     }
 
@@ -422,6 +439,7 @@ impl Registry {
         // the first batch of connections. This only ranks work, never adds
         // edges or bypasses reachability and registry checks.
         let mut ranks = BTreeMap::new();
+        let mut weight = BTreeMap::<String, usize>::new();
         if frozen && !self.offline && old.packages.len() > self.workers.jobs {
             for (name, pin) in &graph.pins {
                 let root = id(name, pin);
@@ -433,7 +451,15 @@ impl Registry {
                 }
                 ranks.insert(root, 1);
             }
-            for pkg in old.packages.values() {
+            // Estimate critical work from incoming edges and the next
+            // two dependency layers, without recursively walking cycles.
+            for (parent, pkg) in &old.packages {
+                for (name, pin) in &pkg.deps {
+                    let child = id(name, pin);
+                    *weight.entry(parent.clone()).or_default() +=
+                        2 + old.packages.get(&child).map_or(0, |p| p.deps.len());
+                    *weight.entry(child).or_default() += 4;
+                }
                 for name in pkg.extras.optional.keys() {
                     if let Some(pin) = pkg.deps.get(name) {
                         ranks.insert(id(name, pin), 0);
@@ -692,7 +718,13 @@ impl Registry {
             }
             Ok(())
         })?;
-        deferred.sort_by_key(|(rank, _)| *rank);
+        deferred.sort_by_cached_key(|(rank, key)| {
+            (
+                (*rank).min(2),
+                std::cmp::Reverse(weight.get(key).copied().unwrap_or_default()),
+                *rank,
+            )
+        });
         for (_, key) in deferred {
             download(&key, &graph.packages[&key], false)?;
         }
@@ -735,6 +767,12 @@ mod tests {
         let mut registry = super::Registry::new(false).unwrap();
         let workers = std::sync::Arc::get_mut(&mut registry.workers).unwrap();
         workers.jobs = 64;
+        workers.files = 12;
+        assert_eq!(workers.extractors(1), 3);
+        assert_eq!(workers.extractors(9), 4);
+        assert_eq!(workers.extractors(500), 12);
+        workers.files = 1;
+        assert_eq!(workers.extractors(500), 1);
         workers.automatic_jobs = true;
         assert_eq!(workers.archive_jobs(true, 200), 40);
         assert_eq!(workers.archive_jobs(true, 301), 51);

@@ -120,7 +120,7 @@ pub(super) fn write(
     key: &str,
     graph: &Graph,
     packages: &BTreeMap<String, Records>,
-    links: &BTreeMap<&str, Records>,
+    links: &BTreeMap<String, Records>,
 ) -> Result<()> {
     let mut header = Vec::new();
     header.extend(u32::try_from(graph.packages.len())?.to_le_bytes());

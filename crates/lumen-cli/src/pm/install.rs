@@ -101,6 +101,7 @@ fn package_path(id: &str) -> Result<PathBuf> {
 pub(super) struct Build {
     stage: Stage,
     changed: bool,
+    linked: std::collections::BTreeMap<String, plan::Records>,
     ready: std::collections::BTreeMap<String, plan::Records>,
 }
 
@@ -114,6 +115,7 @@ impl Build {
         Ok(Self {
             stage,
             changed: false,
+            linked: Default::default(),
             ready: Default::default(),
         })
     }
@@ -147,32 +149,36 @@ impl Build {
                 workers.files * 2,
             );
         let incoming = Mutex::new(incoming);
+        let (finished, completed) = mpsc::channel();
+        let mut scheduled = 0usize;
         std::thread::scope(|scope| {
             let mut downloads = Vec::new();
             let mut extractors = Vec::new();
             let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
                 self.changed |= new;
-                if extractors.len() < workers.files {
-                    extractors.push(scope.spawn(|| {
-                        let mut ready = Vec::new();
-                        loop {
-                            let next = incoming.lock().unwrap().recv();
-                            let Ok((id, integrity, target, source)) = next else {
-                                return ready;
-                            };
-                            let records = source
-                                .and_then(|source| {
-                                    let body = store::install(
-                                        store,
-                                        &workers,
-                                        &integrity,
-                                        &tree.join(&target),
-                                        source,
-                                    )?;
-                                    workers.disk.run(|| plan::package(&tree, &target, &body))
-                                })
-                                .map_err(|e| format!("installing {id}: {e}").into());
-                            ready.push((id, records));
+                scheduled += 1;
+                if extractors.len() < workers.extractors(scheduled) {
+                    let (finished, incoming, workers, tree) =
+                        (finished.clone(), &incoming, &workers, &tree);
+                    extractors.push(scope.spawn(move || loop {
+                        let next = incoming.lock().unwrap().recv();
+                        let Ok((id, integrity, target, source)) = next else {
+                            return;
+                        };
+                        let records = source
+                            .and_then(|source| {
+                                let body = store::install(
+                                    store,
+                                    workers,
+                                    &integrity,
+                                    &tree.join(&target),
+                                    source,
+                                )?;
+                                workers.disk.run(|| plan::package(tree, &target, &body))
+                            })
+                            .map_err(|e| format!("installing {id}: {e}").into());
+                        if finished.send((id, records)).is_err() {
+                            return;
                         }
                     }));
                 }
@@ -218,22 +224,36 @@ impl Build {
             });
             drop(send);
             drop(deliver);
+            drop(finished);
             let mut graph = result?;
             let mut failures = std::collections::BTreeMap::new();
+            // Link only after extraction has closed the package directory.
+            // Optional edges may disappear during pruning, so defer those
+            // parents until publication. Required edges of survivors are stable.
+            for (id, records) in completed {
+                match records {
+                    Ok(records) => {
+                        let pkg = &graph.packages[&id];
+                        if pkg.extras.optional.is_empty() && !pkg.deps.is_empty() {
+                            let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
+                            links(&tree.join(&local), &pkg.deps, "../..", false)?;
+                            self.linked.insert(
+                                id.clone(),
+                                plan::Records::links(&tree, &local, &pkg.deps)?,
+                            );
+                        }
+                        self.ready.insert(id, records);
+                    }
+                    Err(error) => {
+                        failures.insert(id, error);
+                    }
+                }
+            }
             for handle in downloads {
                 handle.join().map_err(|_| "download worker failed")??;
             }
             for handle in extractors {
-                for (id, records) in handle.join().map_err(|_| "extraction worker failed")? {
-                    match records {
-                        Ok(records) => {
-                            self.ready.insert(id, records);
-                        }
-                        Err(error) => {
-                            failures.insert(id, error);
-                        }
-                    }
-                }
+                handle.join().map_err(|_| "extraction worker failed")?;
             }
             if !failures.is_empty() {
                 graph.prune_optional(failures)?;
@@ -271,15 +291,21 @@ impl Build {
             if !offline {
                 scope.spawn(move || drop(workers));
             }
-            let link_records =
-                registry::parallel(files, graph.packages.iter().collect(), |(id, pkg)| {
+            let link_records = registry::parallel(
+                files,
+                graph
+                    .packages
+                    .iter()
+                    .filter(|(id, _)| !self.linked.contains_key(*id))
+                    .collect(),
+                |(id, pkg)| {
                     let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
                     links(&tree.join(&local), &pkg.deps, "../..", false)?;
-                    Ok((id.as_str(), plan::Records::links(&tree, &local, &pkg.deps)?))
-                })?
-                .into_iter()
-                .collect();
-            plan::write(&tree, key, graph, &self.ready, &link_records)?;
+                    Ok((id.clone(), plan::Records::links(&tree, &local, &pkg.deps)?))
+                },
+            )?;
+            self.linked.extend(link_records);
+            plan::write(&tree, key, graph, &self.ready, &self.linked)?;
             let graphs = store.join("graphs");
             let dest = graphs.join(key);
             // Serialize only publication and repair. Racing cold installs share
