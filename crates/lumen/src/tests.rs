@@ -11089,6 +11089,46 @@ fn sort_comparator_validation() {
     assert_eq!(run("[3,1,2].sort((a,b)=>a-b).join(',')"), "1,2,3");
     assert_eq!(run("[3,1,2].sort(undefined).join(',')"), "1,2,3");
 }
+
+#[test]
+fn sort_singleton_observes_length_only() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const receiver = new Proxy([7], {
+                get(target, key) { log.push(key); return target[key]; },
+                has() { throw "unexpected has"; },
+                set() { throw "unexpected write"; }
+            });
+            const result = Array.prototype.sort.call(receiver);
+            [result === receiver, ...log].join(',')
+        "#),
+        "true,length"
+    );
+    assert_eq!(run("Object.freeze([7]).sort()[0]"), "7");
+}
+
+#[test]
+fn sort_rechecks_typed_array_indices_when_deleting_holes() {
+    assert_eq!(
+        run(r#"
+            const buffer = new ArrayBuffer(2, {maxByteLength: 3});
+            const view = new Uint8Array(buffer);
+            view.set([7, 5]);
+            Object.defineProperty(view, "length", {value: 3});
+            let error;
+            try {
+                Array.prototype.sort.call(view, (a, b) => {
+                    buffer.resize(3);
+                    return a - b;
+                });
+            } catch (e) { error = e.name; }
+            [error, view[0], view[1], view[2]].join(',')
+        "#),
+        "TypeError,5,7,0"
+    );
+}
+
 #[test]
 fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll(/a/g,'b')"), "bbb");

@@ -5748,20 +5748,20 @@ impl Interp {
     /// [[Delete]] on an evaluated base (shared by the plain and optional `delete` paths).
     fn delete_prop_on(&mut self, base: Value, prop: &str) -> Result<Value, Abrupt> {
         let strict = self.strict;
-        self.delete_prop_with(base, prop, strict)
+        self.delete_prop_with(&base, prop, strict)
     }
 
     /// [[Delete]] with the caller's strictness: the VM's delete ops carry the compiled
     /// function's flag (a direct JIT→JIT call sequence does not maintain `self.strict`).
     pub(crate) fn delete_prop_with(
         &mut self,
-        base: Value,
+        base: &Value,
         prop: &str,
         strict: bool,
     ) -> Result<Value, Abrupt> {
         {
             {
-                if let Value::Obj(o) = &base {
+                if let Value::Obj(o) = base {
                     self.defer_trigger(o, Some(prop))?;
                     let ptr = Rc::as_ptr(o) as usize;
                     if let Some((target, handler)) = self.proxy_at(o) {
@@ -5811,7 +5811,7 @@ impl Interp {
                 }
                 // A string primitive's `length` and in-range indices are non-configurable own
                 // properties of the string exotic wrapper: [[Delete]] is false (TypeError strict).
-                if let Value::Str(sv) = &base {
+                if let Value::Str(sv) = base {
                     if self.string_own_key(sv, prop) {
                         if strict {
                             return Err(self.throw(

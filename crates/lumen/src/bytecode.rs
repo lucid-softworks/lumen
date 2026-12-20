@@ -5527,7 +5527,7 @@ fn run_vm(
                         format!("cannot delete property '{prop}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, prop, strict)?;
+                let v = i.delete_prop_with(&base, prop, strict)?;
                 stack.push(v);
             }
             Op::DeleteElem(strict) => {
@@ -5540,7 +5540,7 @@ fn run_vm(
                         format!("cannot delete property '{key}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, &key, strict)?;
+                let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
             Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {
@@ -10082,7 +10082,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{prop}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, prop, strict)?;
+            let v = i.delete_prop_with(&base, prop, strict)?;
             push!(v);
         }
         Op::DeleteElem(strict) => {
@@ -10095,7 +10095,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{key}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, &key, strict)?;
+            let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
         Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {
