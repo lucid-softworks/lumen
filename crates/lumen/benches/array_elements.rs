@@ -48,5 +48,27 @@ fn main() {
     );
     run_case(&mut bench, "typed/read-4096", typed, "typedRead()");
 
+    // Reuse the unsorted input so each iteration does the same work.
+    let sorting = concat!(
+        "var keys=[];for(var i=0;i<4096;i++)keys.push((i*2654435761+19)%4096);",
+        "var words=keys.map(x=>'key'+(10000+x)), ints=new Int32Array(keys);",
+        "var big=new BigInt64Array(keys.map(x=>BigInt(x)));",
+        "function desc(a,b){return b-a;}",
+    );
+    run_case(
+        &mut bench,
+        "sort/strings-4096",
+        sorting,
+        "words.toSorted()[0]",
+    );
+    run_case(&mut bench, "sort/bigint-4096", sorting, "big.toSorted()[0]");
+    run_case(&mut bench, "sort/int32-4096", sorting, "ints.toSorted()[0]");
+    run_case(
+        &mut bench,
+        "sort/compare-4096",
+        sorting,
+        "keys.toSorted(desc)[0]",
+    );
+
     bench.report();
 }

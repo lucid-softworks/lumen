@@ -12216,6 +12216,47 @@ fn array_sort_holes_and_delete() {
 }
 
 #[test]
+fn sort_keeps_equal_keys_stable_during_a_nested_sort() {
+    assert_eq!(
+        run(r#"
+            const records = [2, 1, 2, 1, 1].map((key, id) => ({ key, id }));
+            let nested, calls = 0;
+            const copy = records.toSorted((a, b) => {
+                if (++calls === 4) {
+                    nested = new Uint8Array([3, 1, 5, 2, 4]).sort((x, y) => (x & 1) - (y & 1));
+                }
+                return a.key - b.key;
+            });
+            [copy.map(x => x.id).join(''), records.map(x => x.id).join(''), nested.join('')].join('|')
+        "#),
+        "13402|01234|24315"
+    );
+}
+
+#[test]
+fn sort_stops_on_throw_without_writing_back_the_snapshot() {
+    assert_eq!(
+        run(r#"
+            const marker = {};
+            for (const a of [[5, 4, 3, 2, 1], new Int32Array([5, 4, 3, 2, 1])]) {
+                let calls = 0;
+                try {
+                    a.sort((x, y) => {
+                        if (++calls === 4) throw marker;
+                        return x - y;
+                    });
+                    throw "missing exception";
+                } catch (e) {
+                    if (e !== marker || calls !== 4 || a.join('') !== '54321') throw "bad sort";
+                }
+            }
+            "ok"
+        "#),
+        "ok"
+    );
+}
+
+#[test]
 fn array_flat_flatmap_holes() {
     // flatMap validates the callback and skips holes; flat skips holes too.
     assert_eq!(
@@ -12842,6 +12883,13 @@ fn typedarray_sort_semantics() {
     assert_eq!(
         run("var a=new Float64Array([NaN,1,-0]); a.sort(); 1/a[0]"),
         "-Infinity"
+    );
+    assert_eq!(
+        run(r#"
+            const a = new Float64Array([-NaN, 0, Infinity, NaN, -0, -Infinity]).toSorted();
+            [a[0], 1 / a[1], 1 / a[2], a[3], a[4], a[5]].join(',')
+        "#),
+        "-Infinity,-Infinity,Infinity,Infinity,NaN,NaN"
     );
     // toSorted/toReversed return a new same-type array without mutating the source.
     assert_eq!(
