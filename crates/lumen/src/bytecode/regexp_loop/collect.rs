@@ -208,7 +208,7 @@ impl Loop<'_> {
         let mut staged = Vec::new();
         let mut buffer = String::new();
         let mut budget = 1usize << 20;
-        while let Some((caps, _)) = i.regexp_captures.exec(&re, &text, last, false) {
+        while let Some((caps, _)) = i.regexp_captures.exec(&re, &text, last, false).ok()? {
             let (start, end) = caps[0]?;
             if start == end || staged.len() >= 4096 {
                 return None;

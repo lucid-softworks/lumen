@@ -5,12 +5,17 @@
 //! the commonly-used syntax: literals, `.`, character classes (`[...]`, `\d\w\s` and negations),
 //! anchors (`^ $ \b \B`), quantifiers (`* + ? {n} {n,} {n,m}`, greedy + lazy), groups (capturing,
 //! `(?:)`), alternation, backreferences, and lookahead (`(?= )` / `(?! )`), with the `g i m s y`
-//! flags. Backtracking is bounded by a step budget so pathological patterns fail instead of hanging.
+//! flags. Backtracking is bounded by a step budget so pathological patterns can report exhaustion.
 
 use std::rc::Rc;
 
 const MAX_REPEAT: usize = 1000;
-const STEP_LIMIT: u64 = 2_000_000;
+const STEP_LIMIT: u64 = 20_000_000;
+
+/// Execution stopped before the matcher could prove either answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Exhausted;
+pub(crate) type Search<T> = Result<Option<T>, Exhausted>;
 const INLINE_CAPTURES: usize = 4;
 
 #[derive(Clone)]
@@ -1092,12 +1097,14 @@ impl Regex {
     }
 
     /// Match a prepared subject and return shared capture spans.
-    pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
+    pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Search<Captures> {
         match &text.ascii_src {
             Some(s) => {
                 if let Some(literal) = &self.literal_ascii {
-                    let span = find_ascii_literal(s.as_bytes(), start, literal, self.sticky)?;
-                    Some(Captures::one(span))
+                    Ok(
+                        find_ascii_literal(s.as_bytes(), start, literal, self.sticky)
+                            .map(Captures::one),
+                    )
                 } else {
                     self.exec_impl(s.as_bytes(), start)
                 }
@@ -1110,22 +1117,24 @@ impl Regex {
     /// this for the initial search on a prepared subject. Avoid retaining
     /// unbounded group vectors. Array creation, lastIndex and legacy statics
     /// still run for every JS call, including on a hit.
-    pub(crate) fn initial_captures(&self, text: &ReText) -> Option<Captures> {
+    pub(crate) fn initial_captures(&self, text: &ReText) -> Search<Captures> {
         if self.literal_ascii.is_some() || self.ngroups > 32 {
             return self.exec_text_shared(text, 0);
         }
         if let Some(hit) = text.first_match.borrow().as_ref() {
             if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
-                let span = hit.span?;
+                let Some(span) = hit.span else {
+                    return Ok(None);
+                };
                 if self.ngroups == 0 {
-                    return Some(Captures::one(span));
+                    return Ok(Some(Captures::one(span)));
                 }
                 if let Some(groups) = &hit.groups {
-                    return Some((**groups).clone());
+                    return Ok(Some((**groups).clone()));
                 }
             }
         }
-        let result = self.exec_text_shared(text, 0);
+        let result = self.exec_text_shared(text, 0)?;
         text.first_match.replace(Some(FirstMatch {
             groups: result
                 .as_ref()
@@ -1136,7 +1145,7 @@ impl Regex {
             program: Rc::downgrade(&self.identity),
             span: result.as_ref().and_then(|c| c[0]),
         }));
-        result
+        Ok(result)
     }
 
     /// A complete global search from zero with exactly one match has a
@@ -1165,24 +1174,32 @@ impl Regex {
 
     /// Whole-match search for callers that do not need individual captures. Capture groups
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
-    pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
+    pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Search<(usize, usize)> {
         let search = || {
             self.exec_text_shared(text, start)
-                .and_then(|captures| captures[0])
+                .map(|found| found.and_then(|captures| captures[0]))
         };
         if let (Some(literal), Some(subject)) = (&self.literal_ascii, &text.ascii_src) {
-            return find_ascii_literal(subject.as_bytes(), start, literal, self.sticky);
+            return Ok(find_ascii_literal(
+                subject.as_bytes(),
+                start,
+                literal,
+                self.sticky,
+            ));
         }
         if let Some(hit) = text.first_match.borrow_mut().as_mut() {
             if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
                 if start == 0 {
-                    return hit.span;
+                    return Ok(hit.span);
                 }
                 // A global search resumes at the previous end, advancing past
                 // empty matches. Other offsets must never reuse this answer.
                 if let Some((a, b)) = hit.span {
                     if start == b + usize::from(a == b) {
-                        return *hit.continuation.get_or_insert_with(search);
+                        if hit.continuation.is_none() {
+                            hit.continuation = Some(search()?);
+                        }
+                        return Ok(hit.continuation.unwrap());
                     }
                 }
             }
@@ -1190,7 +1207,7 @@ impl Regex {
         if start != 0 {
             return search();
         }
-        let span = search();
+        let span = search()?;
         text.first_match.replace(Some(FirstMatch {
             groups: None,
             replacement: None,
@@ -1198,12 +1215,12 @@ impl Regex {
             program: Rc::downgrade(&self.identity),
             span,
         }));
-        span
+        Ok(span)
     }
 
-    fn exec_impl<I: ReInput>(&self, input: I, start: usize) -> Option<Captures> {
+    fn exec_impl<I: ReInput>(&self, input: I, start: usize) -> Search<Captures> {
         if start > input.len() {
-            return None;
+            return Ok(None);
         }
         // One matcher for the whole scan, its working buffers recycled across `exec` calls via a
         // thread-local (the engine is single-threaded per Interp).
@@ -1284,9 +1301,12 @@ impl Regex {
                 m.caps.fill(None);
                 m.marks.fill(None);
                 m.flags.truncate(1);
-                m.steps = 0;
             }
-            if m.run(&self.prog, 0, from) {
+            let matched = m.run(&self.prog, 0, from);
+            if m.steps > STEP_LIMIT {
+                break 'scan None;
+            }
+            if matched {
                 break 'scan Some(Captures::from_slots(&m.caps, self.ngroups));
             }
             if self.sticky {
@@ -1301,7 +1321,11 @@ impl Regex {
                 flags: m.flags,
             });
         });
-        result
+        if m.steps > STEP_LIMIT {
+            Err(Exhausted)
+        } else {
+            Ok(result)
+        }
     }
 }
 
@@ -3114,7 +3138,8 @@ impl<I: ReInput> Matcher<I> {
     }
 
     fn run(&mut self, prog: &[Inst], pc: usize, pos: usize) -> bool {
-        if self.depth > MAX_MATCH_DEPTH {
+        if self.depth > MAX_MATCH_DEPTH || self.steps > STEP_LIMIT {
+            self.steps = STEP_LIMIT + 1;
             return false;
         }
         self.depth += 1;
@@ -3257,7 +3282,8 @@ impl<I: ReInput> Matcher<I> {
                     while avail < cap && self.rep_matches(rep, self.input.at(idx(avail))) {
                         avail += 1;
                     }
-                    if avail < min {
+                    self.steps += avail as u64;
+                    if self.steps > STEP_LIMIT || avail < min {
                         return false;
                     }
                     // A fixed count has no alternatives. A greedy run also
@@ -3293,7 +3319,7 @@ impl<I: ReInput> Matcher<I> {
                             if cont(self, n) {
                                 return true;
                             }
-                            if n == min {
+                            if self.steps > STEP_LIMIT || n == min {
                                 return false;
                             }
                             n -= 1;
@@ -3308,7 +3334,11 @@ impl<I: ReInput> Matcher<I> {
                             {
                                 return true;
                             }
-                            if n == limit || !self.rep_matches(rep, self.input.at(idx(n))) {
+                            self.steps += 1;
+                            if self.steps > STEP_LIMIT
+                                || n == limit
+                                || !self.rep_matches(rep, self.input.at(idx(n)))
+                            {
                                 return false;
                             }
                             n += 1;
@@ -3878,7 +3908,7 @@ mod internal_engine_diagnostics {
         let re = super::Regex::new(r"^(?i:[a-z]+)(?-i:[a-z]+)$", "u").unwrap();
         for (s, expected) in [("KZz", true), ("KZZ", false)] {
             let text = super::ReText::new_rc(true, &s.into());
-            assert_eq!(re.exec_text_shared(&text, 0).is_some(), expected);
+            assert_eq!(re.exec_text_shared(&text, 0).unwrap().is_some(), expected);
         }
     }
 
@@ -3934,14 +3964,14 @@ mod internal_engine_diagnostics {
         ] {
             let re = super::Regex::new(pattern, "").unwrap();
             assert_eq!(
-                re.exec_text_shared(&text, 0).and_then(|m| m[0]),
+                re.exec_text_shared(&text, 0).unwrap().and_then(|m| m[0]),
                 span,
                 "{pattern}"
             );
         }
         let re = super::Regex::new(r"(?=(ab))a", "y").unwrap();
-        assert!(re.exec_text_shared(&text, 4).is_none());
-        let caps = re.exec_text_shared(&text, 5).unwrap();
+        assert!(re.exec_text_shared(&text, 4).unwrap().is_none());
+        let caps = re.exec_text_shared(&text, 5).unwrap().unwrap();
         assert_eq!(caps[0], Some((5, 6)));
         assert_eq!(caps[1], Some((5, 7)));
     }
@@ -3955,7 +3985,7 @@ mod internal_engine_diagnostics {
                 for (flags, matches) in [("", false), ("s", true)] {
                     let re = super::Regex::new(pattern, flags).unwrap();
                     assert_eq!(
-                        re.exec_text_shared(&text, 0).is_some(),
+                        re.exec_text_shared(&text, 0).unwrap().is_some(),
                         matches,
                         "{pattern}"
                     );
@@ -3964,7 +3994,7 @@ mod internal_engine_diagnostics {
             for (pattern, flags, matches) in [(r"^(?s:.*)b", "", true), (r"^(?-s:.*)b", "s", false)]
             {
                 let re = super::Regex::new(pattern, flags).unwrap();
-                assert_eq!(re.exec_text_shared(&text, 0).is_some(), matches);
+                assert_eq!(re.exec_text_shared(&text, 0).unwrap().is_some(), matches);
             }
         }
     }
@@ -3979,7 +4009,7 @@ mod internal_engine_diagnostics {
             r"(?<=\k<t>.*?(?:(?<t>ab)|(?<t>cd)))X",
         ] {
             let re = super::Regex::new(pattern, "").unwrap();
-            let m = re.exec_text_shared(&text, 0).unwrap();
+            let m = re.exec_text_shared(&text, 0).unwrap().unwrap();
             assert_eq!(m[0], Some((6, 7)));
             assert_eq!(m[1], Some((4, 6)));
         }
@@ -3992,7 +4022,7 @@ mod internal_engine_diagnostics {
         ] {
             let re = super::Regex::new(pattern, "").unwrap();
             assert_eq!(
-                re.exec_text_shared(&text, 0).and_then(|m| m[0]),
+                re.exec_text_shared(&text, 0).unwrap().and_then(|m| m[0]),
                 span,
                 "{pattern}"
             );
@@ -4005,7 +4035,7 @@ mod internal_engine_diagnostics {
             super::Regex::new(r#"^(\[) *@?([\w-]+) *([!*$^~=]*) *('?"?)(.*?)\4 *\]"#, "").unwrap();
         let input = crate::lstr::LStr::from("[glcr=fhozvg]");
         let text = super::ReText::new_rc(false, &input);
-        let caps = re.exec_text_shared(&text, 0).unwrap();
+        let caps = re.exec_text_shared(&text, 0).unwrap().unwrap();
         assert_eq!(caps[0], Some((0, 13)));
     }
 
@@ -4014,7 +4044,10 @@ mod internal_engine_diagnostics {
         let re = super::Regex::new("HF(?=;)", "i").unwrap();
         let input = crate::lstr::LStr::from("xhf;y");
         let text = super::ReText::new_rc(false, &input);
-        assert_eq!(re.exec_text_shared(&text, 0).unwrap()[0], Some((1, 3)));
+        assert_eq!(
+            re.exec_text_shared(&text, 0).unwrap().unwrap()[0],
+            Some((1, 3))
+        );
     }
 
     #[test]
@@ -4022,7 +4055,7 @@ mod internal_engine_diagnostics {
         let re = super::Regex::new(r"Qngr\((-?[0-9]+)\)", "").unwrap();
         let input = crate::lstr::LStr::from("‰Qngr(-12)");
         let text = super::ReText::new_rc(false, &input);
-        let caps = re.exec_text_shared(&text, 0).unwrap();
+        let caps = re.exec_text_shared(&text, 0).unwrap().unwrap();
         assert_eq!(caps[0], Some((1, 10)));
         assert_eq!(caps[1], Some((6, 9)));
     }
@@ -4033,14 +4066,14 @@ mod internal_engine_diagnostics {
         let text = super::ReText::new_rc(false, &input);
         let search = super::Regex::new("needle", "").unwrap();
         assert_eq!(
-            search.exec_text_shared(&text, 3).unwrap()[0],
+            search.exec_text_shared(&text, 3).unwrap().unwrap()[0],
             Some((10, 16))
         );
 
         let sticky = super::Regex::new("needle", "y").unwrap();
-        assert!(sticky.exec_text_shared(&text, 3).is_none());
+        assert!(sticky.exec_text_shared(&text, 3).unwrap().is_none());
         assert_eq!(
-            sticky.exec_text_shared(&text, 10).unwrap()[0],
+            sticky.exec_text_shared(&text, 10).unwrap().unwrap()[0],
             Some((10, 16))
         );
     }
