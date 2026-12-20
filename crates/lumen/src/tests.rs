@@ -9850,6 +9850,184 @@ fn promise_combinator_reject_noniterable() {
     );
 }
 #[test]
+fn promise_all_array_iterator_close_exposes_advanced_position() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], saved;
+            var proto = Object.getPrototypeOf([][Symbol.iterator]());
+            proto.return = function() { saved = this; return {}; };
+            var p = Promise.resolve(2);
+            Object.defineProperty(p, 'then', { get() { throw 'stop'; } });
+            Promise.all([Promise.resolve(1), p, 3]).catch(e => log.push(e));
+            log.push(saved.next().value);
+            "#,
+            "log.join(',')"
+        ),
+        "3,stop"
+    );
+}
+
+#[test]
+fn promise_all_array_getter_and_out_of_order_results() {
+    assert_eq!(
+        after(
+            r#"
+            var result, finish, a = Array(301).fill(Promise.resolve(7));
+            var pending = new Promise(r => { finish = r; });
+            a.fill(pending, 0, 300);
+            Object.defineProperty(a, 299, {get() { a[300] = 9; return pending; }});
+            Promise.all(a).then(xs => { result = [xs.length, xs[0], xs[299], xs[300]].join(','); });
+            finish(4);
+            "#,
+            "result"
+        ),
+        "301,4,4,9"
+    );
+}
+
+#[test]
+fn promise_gc_traces_settled_values_and_pending_reactions() {
+    use crate::value::{set_data, Value};
+    use std::rc::Rc;
+
+    let mut e = Engine::new();
+    let i = &mut e.interp;
+    let p = i.new_promise();
+    let obj = i.new_object();
+    let weak = Rc::downgrade(&obj);
+    set_data(&obj, "owner", p.clone());
+    i.resolve_promise(&p, Value::Obj(obj));
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+
+    let p = i.new_promise();
+    let q = i.promise_then(&p, Value::Undefined, Value::Undefined);
+    let weak = Rc::downgrade(q.as_obj().unwrap());
+    set_data(q.as_obj().unwrap(), "owner", p.clone());
+    drop(q);
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_abandoned_pending_chain_drops_iteratively() {
+    use crate::value::Value;
+    let mut e = Engine::new();
+    let first = e.interp.new_promise();
+    let mut last = first.clone();
+    for _ in 0..20_000 {
+        last = e
+            .interp
+            .promise_then(&last, Value::Undefined, Value::Undefined);
+    }
+    let weak = std::rc::Rc::downgrade(last.as_obj().unwrap());
+    drop(last);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_all_rechecks_properties_after_iterator_step() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(2);
+            var original = Promise.prototype.then;
+            function* inputs() {
+                yield p;
+                Object.defineProperty(q, 'constructor', {get() { log.push('ctor'); return Promise; }});
+                Object.defineProperty(q, 'then', {get() { log.push('then'); return original; }});
+                Object.defineProperty(Promise, Symbol.species, { configurable: true,
+                    get() { log.push('species'); return Promise; } });
+                yield q;
+                delete Promise[Symbol.species];
+            }
+            Promise.all(inputs()).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "ctor,then,ctor,species,1+2"
+    );
+}
+
+#[test]
+fn promise_native_reactions_preserve_job_order() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [];
+            var p = Promise.resolve(1).then(x => {
+                log.push('handler');
+                return { get then() {
+                    log.push('get');
+                    return (res, rej) => { log.push('call'); res(x); rej(2); throw 3; };
+                }};
+            });
+            Promise.all([p, Promise.resolve(4)]).then(a => log.push(a.join('+')));
+            Promise.resolve().then(() => log.push('tick')).then(() => log.push('tick2'));
+            p.then(() => log.push('sibling'));
+            log.push('sync');
+            "#,
+            "log.join(',')"
+        ),
+        "sync,handler,get,tick,call,tick2,sibling,1+4"
+    );
+    assert_eq!(
+        after(
+            "var log=[]; Promise.all([Promise.reject('first'),Promise.reject('second')]).catch(e=>log.push(e)); Promise.resolve().then(()=>log.push('tick'))",
+            "log.join(',')"
+        ),
+        "tick,first"
+    );
+}
+
+#[test]
+fn promise_all_mixed_subscriptions_share_count() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(3);
+            Promise.resolve = x => x;
+            class Child extends Promise { constructor(f) { super(f); log.push('child'); } }
+            q.constructor = { get [Symbol.species]() { log.push('species'); return Child; } };
+            Promise.all([p, {then(f) { f(2); f(99); }}, q]).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "species,child,1+2+3"
+    );
+}
+
+#[test]
+fn promise_all_closes_iterator_on_throwing_species() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(0);
+            Object.defineProperty(Promise, Symbol.species, {configurable:true, get() {
+                log.push('species'); throw 'oops';
+            }});
+            var it = { [Symbol.iterator]() { return this; },
+                next() { return {value:p, done:log.length > 0}; },
+                return() { log.push('close'); return {}; } };
+            var result = Promise.all(it);
+            delete Promise[Symbol.species];
+            result.catch(e => log.push(e));
+            "#,
+            "log.join(',')"
+        ),
+        "species,close,oops"
+    );
+}
+
+#[test]
 fn promise_all_user_then() {
     let mut e = Engine::new();
     e.eval("var p=new Promise(function(){}); var err=new TypeError('x'); Object.defineProperty(p,'then',{value:function(){throw err}}); var r; Promise.all([p]).then(()=>r='F', reason=>r=(reason===err)?'OK':'wrong')", false).unwrap();
@@ -19334,4 +19512,59 @@ fn jit_arrow_cache_preserves_closure_and_lexical_state() {
         [out.length, out[49], invoke(read)].join(",");
     "#;
     assert!(matches!(e.eval(src, false), Ok(Completion::Value(v)) if v == "50,49,49"));
+}
+
+#[test]
+fn dense_unshift_preserves_ownership_and_observable_writes() {
+    assert_eq!(
+        run(r#"
+        const a = Array.from({length: 64}, (_,n) => n), obj = {};
+        for (let k=0; k<50; k++) {
+            if (a.unshift(obj, k) !== 66 || a.shift() !== obj || a.shift() !== k) throw 1;
+            a.splice(4, 1, a.pop());
+            a.push(k);
+        }
+        const b = [1,,3];
+        b.unshift('x');
+        if (2 in b || b[3] !== 3) throw 2;
+        const c = [1,2];
+        Object.defineProperty(c, '0', {writable:false});
+        try { c.unshift(3); throw 3 } catch(e) { if (!(e instanceof TypeError)) throw e }
+        const d = [4,5];
+        let seen = 0;
+        Object.defineProperty(Array.prototype, '2', {set(v){seen = v}, configurable:true});
+        d.unshift(6);
+        delete Array.prototype[2];
+        [a.length,a[4],c.join(''),seen,d.length,2 in d].join()
+    "#),
+        "64,48,112,5,3,false"
+    );
+}
+
+#[test]
+fn array_search_rechecks_holes_callbacks_and_proxies() {
+    assert_eq!(
+        run(r#"
+        let a = [1,2,3,4], log = '';
+        const receiver = {};
+        a.some(function(x,k,o) {
+            if (this !== receiver || o !== a || arguments.length !== 3) throw 1;
+            if (!k) { delete a[1]; a[2] = 7; a.push(5) }
+            log += x;
+        }, receiver);
+        if (a.findIndex(x => x === undefined) !== 1 || !a.includes(undefined)) throw 2;
+        let key = 5, eq = x => x === key;
+        for (let j=0; j<30; j++) if (![5].some(eq)) throw 3;
+        Object.defineProperty(a, 1, {get(){ key=7; return 6 }});
+        if (a.find(eq) !== 7) throw 4;
+        let p = new Proxy([2,,3], {
+            has(o,k){ log += 'h'+k; return k in o },
+            get(o,k){ if(k !== 'length') log += 'g'+k; return o[k] }
+        });
+        Array.prototype.every.call(p, x => x !== 3);
+        Array.prototype.includes.call(p, undefined);
+        log
+    "#),
+        "174h0g0h1h2g2g0g1"
+    );
 }

@@ -771,6 +771,7 @@ impl Callable {
 #[allow(dead_code)]
 pub enum Exotic {
     None,
+    Promise(Box<crate::interpreter::PromiseState>),
     Array,
     BoolWrap(bool),
     NumWrap(f64),
@@ -897,6 +898,24 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
+        // An abandoned pending chain can own its entire tail through reactions.
+        // Drain those owners iteratively, without holding a borrow across drop.
+        if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
+        {
+            let promise = std::mem::replace(&mut self.exotic, Exotic::None);
+            if let Some(queue) = state.dropping_promises.borrow_mut().as_mut() {
+                queue.push(promise);
+                return;
+            }
+            state.dropping_promises.replace(Some(Vec::new()));
+            drop(promise);
+            loop {
+                let next = state.dropping_promises.borrow_mut().as_mut().unwrap().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            state.dropping_promises.take();
+        }
     }
 }
 
@@ -911,6 +930,7 @@ struct GcRegistry {
 
 struct GcState {
     registry: RefCell<GcRegistry>,
+    dropping_promises: RefCell<Option<Vec<Exotic>>>,
     live: Cell<i64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
@@ -923,6 +943,7 @@ thread_local! {
             free: Vec::new(),
         }),
         live: Cell::new(0),
+        dropping_promises: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

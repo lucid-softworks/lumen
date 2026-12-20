@@ -1,6 +1,6 @@
 //! Named accesses use the VM's polymorphic shape checks. Keep the name and
 //! the complete group of cache ways alive for the lifetime of this realm.
-use crate::ast::{Expr, Function, Pattern, Stmt};
+use crate::ast::Expr;
 use crate::bytecode::{IcState, PROP_IC_WAYS};
 use crate::interpreter::{Abrupt, Completion, Env, Interp};
 use crate::value::{Exotic, Value};
@@ -181,101 +181,6 @@ pub fn linked_method(
     c.call(f, base, args)
 }
 
-// Simple strict methods on ordinary receivers can read or update an own
-// field without constructing a parameter environment. The closure supplies
-// the *current* private brand, even for repeated evaluations of one class.
-// All guards precede the write. Accessors, coercions and missing brands take
-// the full compiled body, preserving their effects and exceptions.
-pub(crate) fn field_method(
-    c: &Interp,
-    f: &Function,
-    env: &Env,
-    this: &Value,
-    args: &[Value],
-) -> Option<Value> {
-    let input = match args.first() {
-        Some(Value::Num(n)) => Some(*n),
-        _ if f.params.is_empty() => None,
-        _ => return None,
-    };
-    apply_field(c, f, env, this, input.into_iter())
-}
-
-fn apply_field(
-    c: &Interp,
-    f: &Function,
-    env: &Env,
-    this: &Value,
-    inputs: impl Iterator<Item = f64>,
-) -> Option<Value> {
-    if !f.is_method || !f.is_strict || f.is_async || f.is_generator || f.is_arrow {
-        return None;
-    }
-    let Value::Obj(obj) = this else { return None };
-    let (target, update) = match (&f.body[..], &f.params[..]) {
-        ([Stmt::Return(Some(x))], []) => (x, None),
-        ([Stmt::Expr(Expr::Assign { op, target, value })], [p])
-            if p.default.is_none() && !p.rest =>
-        {
-            let (Pattern::Ident(param), Expr::Ident(rhs)) = (&p.pattern, &**value) else {
-                return None;
-            };
-            if rhs.as_str() != param {
-                return None;
-            }
-            (&**target, Some(**op))
-        }
-        _ => return None,
-    };
-    let Expr::Member {
-        obj: base,
-        prop,
-        optional: false,
-    } = target
-    else {
-        return None;
-    };
-    if !matches!(&**base, Expr::This) {
-        return None;
-    }
-    let private;
-    let name = if prop.starts_with('#') {
-        private = c.resolve_private(prop, env);
-        if !Interp::is_private_key(&private) {
-            return None;
-        }
-        private.as_str()
-    } else {
-        prop.as_ref()
-    };
-    let mut receiver = obj.try_borrow_mut().ok()?;
-    if !receiver.ic_plain.get() || !matches!(receiver.exotic, Exotic::None) {
-        return None;
-    }
-    let p = receiver.props.get_mut(name)?;
-    if p.accessor() {
-        return None;
-    }
-    let Some(op) = update else {
-        return Some(p.value());
-    };
-    if !p.writable() {
-        return None;
-    }
-    let Value::Num(old) = p.value() else {
-        return None;
-    };
-    let value = match op {
-        "+=" => inputs.fold(old, |acc, n| acc + n),
-        "-=" => inputs.fold(old, |acc, n| acc - n),
-        "*=" => inputs.fold(old, |acc, n| acc * n),
-        "/=" => inputs.fold(old, |acc, n| acc / n),
-        _ => return None,
-    };
-    p.set_value(Value::Num(value));
-    Some(Value::Undefined)
-}
-
 // Speculative reads must never invoke a getter, enter a with-object, or
 // resolve an import. A miss restarts at the original statement or function.
 pub fn indexed_binding(env: &Env, name: &str) -> Option<Value> {
@@ -352,7 +257,7 @@ pub fn field_loop(
         if data.is_empty() || data.len() > 65_536 {
             return None;
         }
-        apply_field(
+        crate::interpreter::field_method::apply_field(
             c,
             &user.func,
             &user.env,
