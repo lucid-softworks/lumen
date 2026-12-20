@@ -7671,8 +7671,46 @@ fn proto_wrapper_exotics() {
     assert_eq!(run("new Number(7) == 7"), "true");
 }
 #[test]
+fn regex_lookaround_capture_rollback() {
+    assert_eq!(run("/(?=(a))b|a/.exec('a')[1] === undefined"), "true");
+    assert_eq!(run("/(?<=(a))b|c/.exec('ac')[1] === undefined"), "true");
+    assert_eq!(run(r"/(?=(a))\1/.exec('a')[1]"), "a");
+}
+
+#[test]
+fn regex_decimal_escape_overflow() {
+    // Both 2^32 + 1 and 2^64 + 1 would wrap to a valid capture index.
+    for digits in ["4294967297", "18446744073709551617"] {
+        let pattern = format!(r"(a)\{digits}");
+        for flags in ["u", "v"] {
+            assert!(crate::regex::Regex::validate(&pattern, flags).is_err());
+        }
+        assert_eq!(run(&format!("/{pattern}/.test('aa')")), "false");
+    }
+    // Annex B consumes the octal prefix and leaves the trailing digits.
+    assert_eq!(
+        run(r"/(a)\18446744073709551617/.test('a\x018446744073709551617')"),
+        "true"
+    );
+}
+
+#[test]
+fn regex_huge_counts() {
+    assert_eq!(run("/a{99999999999999999999}/.test('')"), "false");
+    assert_eq!(run("/a{99999999999999999999}/.test('aaa')"), "false");
+    assert_eq!(run("/a{1,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+    assert_eq!(run("/a{2,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+}
+
+#[test]
 fn regex_validation() {
     for src in [
+        "RegExp('^*')",
+        "RegExp('$+')",
+        r"RegExp('\\b{2}')",
+        r"RegExp('\\B?')",
+        "RegExp('(?=a)*', 'u')",
+        "RegExp('(?<=a)*')",
         "RegExp('a**')",
         "RegExp('?a')",
         "RegExp('*a')",
@@ -7683,6 +7721,7 @@ fn regex_validation() {
         assert_eq!(throws(src), "SyntaxError", "should reject: {src}");
     }
     // valid patterns still compile
+    assert_eq!(run("/(?=a)*/.test('a')"), "true");
     assert_eq!(run("/a+b*/.test('aab')"), "true");
     assert_eq!(run("/a{2,3}/.test('aa')"), "true");
     assert_eq!(run("/[a-z]/.test('m')"), "true");
@@ -19662,5 +19701,24 @@ fn array_search_rechecks_holes_callbacks_and_proxies() {
         log
     "#),
         "174h0g0h1h2g2g0g1"
+    );
+}
+
+#[test]
+fn regexp_exhaustion_is_neither_a_miss_nor_a_success() {
+    // Each individual start is cheap. Together the suffix scans exceed the budget.
+    assert_eq!(
+        run(r#"let s = "a".repeat(7000), r = /a+b/g, errors = 0;
+            r.lastIndex = 1;
+            for (let n = 0; n < 2; n++) {
+                try { r.exec(s); } catch (e) { if (e instanceof RangeError) errors++; }
+            }
+            [errors, r.lastIndex, r.exec("aaaa") === null, r.lastIndex].join(",")"#),
+        "2,1,true,0"
+    );
+    // Exhausting the inner search cannot satisfy a negative assertion.
+    assert_eq!(
+        run(r#"try { /^(?!a+a+b)/.test("a".repeat(7000)) } catch (e) { e.name }"#),
+        "RangeError"
     );
 }

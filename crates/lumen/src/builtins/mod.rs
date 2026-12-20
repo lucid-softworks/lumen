@@ -1973,16 +1973,19 @@ fn regexp_exec_abstract(i: &mut Interp, r: &Value, s: crate::lstr::LStr) -> Resu
     regexp_exec(i, r.clone(), &[Value::Str(s)])
 }
 
-/// Coerce `v` to a RegExp object (returning it unchanged if already one).
-/// All non-overlapping matches of `re` in `text`, each as capture spans (element indices).
+fn regexp_exhausted(i: &Interp) -> Value {
+    i.make_error("RangeError", "regular expression execution limit exceeded")
+}
+
+/// All non-overlapping matches as capture spans in element indices.
 fn regex_find_all(
     re: &crate::regex::Regex,
     text: &crate::regex::ReText,
-) -> Vec<Vec<Option<(usize, usize)>>> {
+) -> Result<Vec<Vec<Option<(usize, usize)>>>, crate::regex::Exhausted> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos <= text.len() {
-        match re.exec_text_shared(text, pos) {
+        match re.exec_text_shared(text, pos)? {
             None => break,
             Some(caps) => {
                 let (a, b) = caps[0].unwrap();
@@ -1994,7 +1997,7 @@ fn regex_find_all(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// ToLength of a value (clamped to a non-negative integer).
@@ -2058,7 +2061,11 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match i.regexp_captures.exec(&re, &text, last, true) {
+    match i
+        .regexp_captures
+        .exec(&re, &text, last, true)
+        .map_err(|_| regexp_exhausted(i))?
+    {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
@@ -2184,7 +2191,7 @@ pub(crate) fn regexp_exec_discard_fast(
         return None;
     };
     let re = direct_exec_program(i, obj)?;
-    Some(Ok(regexp_exec_discard_direct(i, obj, &re, input)))
+    Some(regexp_exec_discard_direct(i, obj, &re, input))
 }
 
 /// Check the method lookup as well as the object's internal matcher and lastIndex.
@@ -2226,7 +2233,7 @@ pub(crate) fn regexp_exec_discard_direct(
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> bool {
+) -> Result<bool, Value> {
     let use_last = re.global || re.sticky;
     let read_units = if use_last {
         let b = obj.borrow();
@@ -2253,24 +2260,29 @@ pub(crate) fn regexp_exec_discard_direct(
         if use_last {
             set_last(0);
         }
-        return false;
+        return Ok(false);
     }
     let last = text.elem_at_unit(last_units);
-    match re.find_text_shared(&text, last) {
-        None => {
-            if use_last {
-                set_last(0);
+    Ok(
+        match re
+            .find_text_shared(&text, last)
+            .map_err(|_| regexp_exhausted(i))?
+        {
+            None => {
+                if use_last {
+                    set_last(0);
+                }
+                false
             }
-            false
-        }
-        Some(whole @ (_, end)) => {
-            if use_last {
-                set_last(text.unit_index(end));
+            Some(whole @ (_, end)) => {
+                if use_last {
+                    set_last(text.unit_index(end));
+                }
+                update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
+                true
             }
-            update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            true
-        }
-    }
+        },
+    )
 }
 
 /// Whether a fresh RegExp literal's inherited `exec` lookup is the untouched intrinsic. A fused
@@ -2319,24 +2331,24 @@ pub(crate) fn test_literal(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> bool {
+) -> Result<bool, crate::regex::Exhausted> {
     // For short ASCII text, element and UTF-16 indices coincide. Search
     // the existing bytes without retaining every streaming input in the
     // prepared-subject table. Legacy captures can be reconstructed lazily.
     if input.ascii_hint() && input.len() <= 64 {
         let text = crate::regex::ReText::new_rc(re.unicode, input);
-        if let Some(whole) = re.exec_text_shared(&text, 0).and_then(|caps| caps[0]) {
+        if let Some(whole) = re.exec_text_shared(&text, 0)?.and_then(|caps| caps[0]) {
             publish_legacy_match(i, re, whole, 0, None, input);
-            return true;
+            return Ok(true);
         }
     } else {
         let text = i.re_text(re.unicode, input);
-        if let Some(whole) = re.find_text_shared(&text, 0) {
+        if let Some(whole) = re.find_text_shared(&text, 0)? {
             update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Execute the matcher side of a fresh RegExp literal whose `exec` result and wrapper identity
@@ -2348,7 +2360,10 @@ pub(crate) fn regexp_literal_exec_discard(
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
     let text = i.re_text(re.unicode, input);
-    if let Some(whole) = re.find_text_shared(&text, 0) {
+    if let Some(whole) = re
+        .find_text_shared(&text, 0)
+        .map_err(|_| Abrupt::Throw(regexp_exhausted(i)))?
+    {
         update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
     }
     Ok(())
@@ -2420,8 +2435,7 @@ pub(crate) fn regexp_literal_replace_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
-    regexp_discard_matches(i, re, input, re.global);
-    Ok(())
+    regexp_discard_matches(i, re, input, re.global).map_err(Abrupt::Throw)
 }
 
 /// With no callbacks or intermediate observers only the final success updates legacy statics.
@@ -2430,14 +2444,17 @@ pub(crate) fn regexp_discard_matches(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
     global: bool,
-) {
+) -> Result<(), Value> {
     if re.rejects_start(input) {
-        return;
+        return Ok(());
     }
     let text = i.re_text(re.unicode, input);
-    if let Some((whole, search_start)) = last_match_span(re, &text, global) {
+    if let Some((whole, search_start)) =
+        last_match_span(re, &text, global).map_err(|_| regexp_exhausted(i))?
+    {
         update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
     }
+    Ok(())
 }
 
 /// The search offset is needed to reconstruct captures on a later legacy static read.
@@ -2445,17 +2462,17 @@ pub(crate) fn last_match_span(
     re: &crate::regex::Regex,
     text: &crate::regex::ReText,
     global: bool,
-) -> Option<((usize, usize), usize)> {
+) -> crate::regex::Search<((usize, usize), usize)> {
     let mut position = 0;
     let mut last = None;
-    while let Some((start, end)) = re.find_text_shared(text, position) {
+    while let Some((start, end)) = re.find_text_shared(text, position)? {
         last = Some(((start, end), position));
         if !global || (start == end && end == text.len()) {
             break;
         }
         position = end + usize::from(start == end);
     }
-    last
+    Ok(last)
 }
 
 /// Live builtin-identity guards for a dead-result `string.match(/literal/)` fusion.
@@ -2716,7 +2733,8 @@ pub(super) fn flush_regexp_legacy(i: &mut Interp) {
     };
     let text = m.text.unwrap_or_else(|| i.re_text(false, &m.input));
     if let Some((re, start)) = m.lazy_captures.take() {
-        if let Some(captures) = re.exec_text_shared(&text, start) {
+        // Replay a previously successful search with identical input and budget.
+        if let Ok(Some(captures)) = re.exec_text_shared(&text, start) {
             m.caps.clear();
             m.caps.extend_from_slice(&captures);
         }
@@ -9115,7 +9133,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
             let text = i.re_text(re.unicode, &s);
             let mut parts = Vec::new();
             let mut last = 0;
-            'outer: for caps in regex_find_all(&re, &text) {
+            'outer: for caps in regex_find_all(&re, &text).map_err(|_| regexp_exhausted(i))? {
                 let (a, b) = caps[0].unwrap();
                 // Skip a zero-width match at the very start or end of the string.
                 if a == b && (b == 0 || a >= text.len()) {
