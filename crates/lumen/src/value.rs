@@ -1320,6 +1320,7 @@ impl Drop for Property {
 }
 
 impl Property {
+    #[inline]
     pub(crate) fn data(
         value: Value,
         writable: bool,

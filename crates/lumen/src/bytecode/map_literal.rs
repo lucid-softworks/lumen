@@ -154,7 +154,10 @@ pub(crate) fn run(
     let out = result.as_obj()?;
     #[cfg(test)]
     HITS.with(|n| n.set(n.get() + 1));
-    out.borrow_mut().props.reserve_dense_exact(len, false);
+    // The fresh species result cannot escape during this pure plan. Keep
+    // completed rows as external Rc roots across polls, then publish the
+    // packed array once, without borrowing its sidecar for each append.
+    let mut rows = Vec::with_capacity(len);
     // The stack program consumes each nested object exactly once. Move
     // children into their parents without allocating an operand stack per row.
     let mut objects: Vec<Option<Gc>> = vec![None; plan.records.len()];
@@ -188,10 +191,9 @@ pub(crate) fn run(
             ));
         }
         let root = objects.last_mut().unwrap().take().unwrap();
-        out.borrow_mut()
-            .props
-            .push_dense(crate::value::Property::plain(Value::Obj(root)));
+        rows.push(Value::Obj(root));
     }
+    out.borrow_mut().props = Props::packed_builtin_array(rows.into_iter());
     Some(Ok(result.clone()))
 }
 #[cfg(test)]
@@ -262,6 +264,10 @@ mod tests {
             const a = input.map(make);
             const b = input.map(make);
             a[3].left.a=42;
+            b[3].right.parent=b; $262.gc();
+            if (b[3].right.parent!==b || b.length!==64 || Object.keys(b).length!==64) throw 5;
+            const d=Object.getOwnPropertyDescriptor(b,"length");
+            if (!d.writable || d.enumerable || d.configurable) throw 6;
             [b[3].left.a,b[3].right.b.v,b[3].z,a[3].right.b===b[3].right.b].join(',')
         "#,
                 false,

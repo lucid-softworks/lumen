@@ -1217,6 +1217,27 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
             }
         }
     } else {
+        if let Some(obj) = o.as_obj() {
+            let b = obj.borrow();
+            if b.ic_plain.get() && matches!(b.exotic, Exotic::None) {
+                // Preflight the entire list. Even one getter could change
+                // the descriptors of later keys or remove them altogether.
+                if let Some(named) = b.props.enumerable_named() {
+                    if named.clone().all(|(_, p)| !p.accessor()) {
+                        let values = named
+                            .map(|(key, p)| {
+                                if entries {
+                                    i.make_entry_pair(Value::Str(key.clone().into()), p.value())
+                                } else {
+                                    p.value()
+                                }
+                            })
+                            .collect();
+                        return Ok(i.make_array(values));
+                    }
+                }
+            }
+        }
         // EnumerableOwnProperties: snapshot the key list, but re-read each property's descriptor
         // just before its Get — a getter may delete or hide keys not yet visited.
         let keys: Vec<Rc<str>> = o
@@ -2986,6 +3007,9 @@ fn own_array_values(i: &Interp, o: &Gc, start: usize, count: usize) -> Option<Ve
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
 fn ordered_enum_keys(o: &Gc) -> Vec<Rc<str>> {
     let b = o.borrow();
+    if let Some(named) = b.props.enumerable_named() {
+        return named.map(|(key, _)| key.clone()).collect();
+    }
     b.props
         .ordered_keys()
         .into_iter()

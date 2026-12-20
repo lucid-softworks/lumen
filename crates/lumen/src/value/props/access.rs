@@ -79,6 +79,15 @@ impl Props {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&Property> {
+        // Without a sidecar every property lives in the entries slice. A
+        // small record needs neither index parsing nor a hash table probe.
+        if self.elems.0.is_none() && self.entries.len() <= 2 && self.eager_storage() {
+            return self
+                .entries
+                .iter()
+                .find(|(k, _)| &**k == key)
+                .map(|(_, p)| p);
+        }
         if let Some(n) = canonical_index(key) {
             if let Some(p) = self.get_index(n) {
                 return Some(p);
@@ -159,6 +168,31 @@ impl Props {
             self.mirror_invalidate(); // could be an element (see `mirror`)
         }
         self.entries.get_mut(slot)
+    }
+
+    /// With no indexed storage or sparse keys, insertion order already is
+    /// string-key order. Borrow descriptors directly, without hashing the
+    /// keys again. Callers must finish the walk before running user code.
+    pub(crate) fn enumerable_named(
+        &self,
+    ) -> Option<impl Iterator<Item = (&Rc<str>, &Property)> + Clone> {
+        if self.has_far.get()
+            || !self.eager_storage()
+            || self.elems.len() != 0
+            || self.elems.packed_is_some()
+        {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .map(|(key, p)| (key, p))
+                .filter(|(key, p)| {
+                    p.enumerable()
+                        && !crate::interpreter::Interp::is_sym_key(key)
+                        && !crate::interpreter::Interp::is_private_key(key)
+                }),
+        )
     }
 
     /// Keys in insertion order. Private-name slots (`#x`) are never enumerable/observable, so they

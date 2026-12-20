@@ -237,14 +237,14 @@ pub(crate) fn array_length(array: &Gc) -> Option<usize> {
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
-    let p = b.props.get("length")?;
+    let p = b.props.length_property()?;
     if p.accessor() {
         return None;
     }
     let Value::Num(n) = p.value() else {
         return None;
     };
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+    if f64::from(n as u32) != n {
         return None;
     }
     Some(n as usize)

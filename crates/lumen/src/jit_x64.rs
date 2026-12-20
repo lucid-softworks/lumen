@@ -2920,6 +2920,7 @@ fn emit_code(
                 }
                 a.bind(done);
             }
+            Op::IterStepL(..) => a.helper_spflag(super::H_ITER_STEP, pc as u32, unwind),
             _ => a.helper_spflag(H_EXEC, pc as u32, unwind),
         }
     }

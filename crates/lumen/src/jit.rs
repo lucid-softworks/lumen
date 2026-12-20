@@ -559,6 +559,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::inline_closure::check_native as *const () as usize,
         crate::bytecode::jit_get_elem as *const () as usize,
         crate::bytecode::jit_probe_outer as *const () as usize,
+        crate::bytecode::array_iterator_step::jit_step as *const () as usize,
     ]
 }
 
@@ -731,7 +732,9 @@ pub const H_INLINE_CLOSURE: usize = 30;
 #[cfg(target_arch = "x86_64")]
 pub const H_GET_ELEM: usize = 31;
 pub const H_PROBE_OUTER: usize = 32;
-pub const N_HELPERS: usize = 33;
+#[cfg(lumen_x64)]
+pub const H_ITER_STEP: usize = 33;
+pub const N_HELPERS: usize = 34;
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
