@@ -7671,8 +7671,29 @@ fn proto_wrapper_exotics() {
     assert_eq!(run("new Number(7) == 7"), "true");
 }
 #[test]
+fn regex_lookaround_capture_rollback() {
+    assert_eq!(run("/(?=(a))b|a/.exec('a')[1] === undefined"), "true");
+    assert_eq!(run("/(?<=(a))b|c/.exec('ac')[1] === undefined"), "true");
+    assert_eq!(run(r"/(?=(a))\1/.exec('a')[1]"), "a");
+}
+
+#[test]
+fn regex_huge_counts() {
+    assert_eq!(run("/a{99999999999999999999}/.test('')"), "false");
+    assert_eq!(run("/a{99999999999999999999}/.test('aaa')"), "false");
+    assert_eq!(run("/a{1,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+    assert_eq!(run("/a{2,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+}
+
+#[test]
 fn regex_validation() {
     for src in [
+        "RegExp('^*')",
+        "RegExp('$+')",
+        r"RegExp('\\b{2}')",
+        r"RegExp('\\B?')",
+        "RegExp('(?=a)*', 'u')",
+        "RegExp('(?<=a)*')",
         "RegExp('a**')",
         "RegExp('?a')",
         "RegExp('*a')",
@@ -7683,6 +7704,7 @@ fn regex_validation() {
         assert_eq!(throws(src), "SyntaxError", "should reject: {src}");
     }
     // valid patterns still compile
+    assert_eq!(run("/(?=a)*/.test('a')"), "true");
     assert_eq!(run("/a+b*/.test('aab')"), "true");
     assert_eq!(run("/a{2,3}/.test('aa')"), "true");
     assert_eq!(run("/[a-z]/.test('m')"), "true");
