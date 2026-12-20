@@ -1,21 +1,28 @@
 //! Build links in a sibling directory, then swap the tree and metadata together.
-use super::{store, Dependencies, Graph, Result};
+use super::{registry, store, Dependencies, Graph, Result};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
-fn links(modules: &Path, deps: &Dependencies, prefix: &str) -> Result<()> {
+fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Result<()> {
     for (name, version) in deps {
         let dest = modules.join(name);
-        fs::create_dir_all(dest.parent().unwrap())?;
-        let id = format!("{}@{version}", name.replace('/', "+"));
+        let (target_name, version) = registry::parts(name, version);
+        let id = format!("{}@{version}", target_name.replace('/', "+"));
         let scope = if name.starts_with('@') { ".." } else { "" };
         let target = Path::new(scope)
             .join(prefix)
             .join(id)
             .join("node_modules")
-            .join(name);
+            .join(target_name);
+        if check {
+            if fs::read_link(&dest)? != target {
+                return Err("changed dependency link".into());
+            }
+            continue;
+        }
+        fs::create_dir_all(dest.parent().unwrap())?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, dest)?;
         #[cfg(windows)]
@@ -75,7 +82,30 @@ impl Drop for Stage {
     }
 }
 
-pub(super) fn apply(graph: &Graph, offline: bool, updates: Vec<(&str, String)>) -> Result<()> {
+fn stamp(tree: &Path, store: &Path, graph: &Graph) -> Result<String> {
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    writeln!(bytes, "v2 {:?} {:?}", store.canonicalize()?, graph.pins)?;
+    links(tree, &graph.pins, ".lumen", true)?;
+    for (id, pkg) in &graph.packages {
+        writeln!(bytes, "{id} {} {:?}", pkg.integrity, pkg.deps)?;
+        let local = tree
+            .join(".lumen")
+            .join(id.replace('/', "+"))
+            .join("node_modules");
+        links(&local, &pkg.deps, "../..", true)?;
+        let (name, _) = id.rsplit_once('@').unwrap();
+        store::stamp(store, pkg, &local.join(name), &mut bytes)?;
+    }
+    Ok(format!("v2 {}\n", lumen_node::sha512_base64(&bytes)))
+}
+
+pub(super) fn apply(
+    graph: &Graph,
+    offline: bool,
+    updates: Vec<(&str, String)>,
+    client: &lumen_web::RegistryClient,
+) -> Result<bool> {
     let modules = Path::new("node_modules");
     if let Ok(meta) = modules.symlink_metadata() {
         if !meta.is_dir()
@@ -85,19 +115,30 @@ pub(super) fn apply(graph: &Graph, offline: bool, updates: Vec<(&str, String)>) 
             return Err("unmanaged node_modules. Move it aside before installing".into());
         }
     }
+    let store = store::root()?;
+    if updates.is_empty() {
+        if let Ok(previous) = fs::read_to_string(modules.join(".lumen/installed")) {
+            if stamp(modules, &store, graph).is_ok_and(|current| current == previous) {
+                return Ok(false);
+            }
+        }
+    }
     let mut stage = Stage::new()?;
     let tree = stage.path.join(modules);
     let virtual_store = tree.join(".lumen");
     fs::create_dir_all(&virtual_store)?;
-    for (id, pkg) in &graph.packages {
+    registry::parallel(graph.packages.iter().collect(), |(id, pkg)| {
         let (name, _) = id.rsplit_once('@').unwrap();
         let local = virtual_store.join(id.replace('/', "+")).join(modules);
-        store::install(&pkg.tarball, &pkg.integrity, &local.join(name), offline)
+        store::install(&store, client, pkg, &local.join(name), offline)
             .map_err(|e| format!("installing {id}: {e}"))?;
-        links(&local, &pkg.deps, "../..")?;
-    }
-    links(&tree, &graph.pins, ".lumen")?;
-    fs::write(virtual_store.join("installed"), "v1\n")?;
+        links(&local, &pkg.deps, "../..", false)
+    })?;
+    links(&tree, &graph.pins, ".lumen", false)?;
+    fs::write(
+        virtual_store.join("installed"),
+        stamp(&tree, &store, graph)?,
+    )?;
     for (name, contents) in &updates {
         fs::write(stage.path.join(name), contents)?;
     }
@@ -106,7 +147,7 @@ pub(super) fn apply(graph: &Graph, offline: bool, updates: Vec<(&str, String)>) 
         stage.replace(name)?;
     }
     stage.moves.clear();
-    Ok(())
+    Ok(true)
 }
 
 #[test]

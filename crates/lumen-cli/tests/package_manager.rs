@@ -72,6 +72,12 @@ fn registry(requests: usize) -> String {
             r#"{"leaf":"^1.0.0"}"#,
             "module.exports = require('leaf');",
         ),
+        (
+            "@jsr/scope__parent",
+            "1.0.0",
+            r#"{"leaf":"^1.0.0"}"#,
+            "module.exports = require('leaf');",
+        ),
         ("broken", "1.0.0", "{}", "bad"),
     ] {
         let path = format!("/{name}-{version}.tgz");
@@ -113,9 +119,14 @@ fn registry(requests: usize) -> String {
 }
 
 fn cli(dir: &Path, base: &str, args: &[&str], success: bool) -> String {
+    cli_registries(dir, base, base, args, success)
+}
+
+fn cli_registries(dir: &Path, base: &str, jsr: &str, args: &[&str], success: bool) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
         .current_dir(dir)
         .env("LUMEN_REGISTRY", base)
+        .env("LUMEN_JSR_REGISTRY", jsr)
         .env("LUMEN_STORE_DIR", dir.parent().unwrap().join("store"))
         .args(args)
         .output()
@@ -313,4 +324,68 @@ snapshots:
         lock
     );
     assert!(!dir.join("lumen.lock").exists());
+}
+
+#[test]
+fn jsr_package_with_npm_dependency() {
+    let root = TempDir::new();
+    let dir = root.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let npm = registry(2);
+    let jsr = registry(2);
+    let run = |args: &[&str]| cli_registries(&dir, &npm, &jsr, args, true);
+    run(&["add", "jsr:@scope/parent"]);
+    let lock = fs::read_to_string(dir.join("lumen.lock")).unwrap();
+    assert!(lock.contains(&format!("{jsr}/@jsr/scope__parent-")));
+    assert!(lock.contains(&format!("{npm}/leaf-")));
+    fs::remove_dir_all(dir.join("node_modules")).unwrap();
+    run(&["install", "--offline", "--frozen-lockfile"]);
+    fs::write(
+        dir.join("main.cjs"),
+        "console.log(require('@scope/parent'));",
+    )
+    .unwrap();
+    assert_eq!(run(&["main.cjs"]).trim(), "11");
+    run(&["remove", "jsr:@scope/parent"]);
+    assert!(!dir.join("node_modules/@scope/parent").exists());
+}
+
+#[test]
+fn unchanged_tree_repair_and_indexed_reinstall() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    let dir = root.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(2);
+    cli(&dir, &base, &["add", "leaf@2"], true);
+    let install = || {
+        cli(
+            &dir,
+            &base,
+            &["install", "--offline", "--frozen-lockfile"],
+            true,
+        )
+    };
+    let tree = dir.join("node_modules");
+    let inode = fs::metadata(&tree).unwrap().ino();
+    assert!(install().contains("Already up to date"));
+    assert_eq!(fs::metadata(&tree).unwrap().ino(), inode);
+    let file = tree.join("leaf/index.js");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "damaged").unwrap();
+    install();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "module.exports = 2;");
+    let store = root.path().join("store");
+    for entry in fs::read_dir(store).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "tgz") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    fs::remove_file(&file).unwrap();
+    install();
+    assert!(file.is_file());
+    fs::remove_dir_all(tree).unwrap();
+    install();
+    assert_eq!(fs::read_to_string(file).unwrap(), "module.exports = 2;");
 }

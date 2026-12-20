@@ -1,4 +1,4 @@
-# Managing npm packages with Lumen
+# Managing npm and JSR packages with Lumen
 
 Package management runs entirely in Rust without starting a JavaScript runtime.
 Run commands in the directory containing your project's `package.json`.
@@ -11,14 +11,36 @@ When building from source, use `cargo build -p lumen-cli` and run
 | `lumen add -D @types/is-odd@3` | Save the requested range in `devDependencies`. |
 | `lumen install` or `lumen i` | Install dependencies and dev dependencies, reusing locked resolutions. |
 | `lumen install --frozen-lockfile` | Require an existing lock with the same root requests and complete graph. Leave the lock unchanged. |
-| `lumen install --offline` | Require locked resolutions and cached archives. Can be combined with frozen mode. |
+| `lumen install --offline` | Require locked resolutions and cached packages. Can be combined with frozen mode. |
 | `lumen remove is-odd @types/is-odd` or `lumen rm …` | Remove direct dependencies and prune unreachable packages from the project. |
 
 Explicit versions, npm ranges and registry tags are saved as requested.
 Quote ranges containing shell metacharacters, e.g. `lumen add 'is-odd@^3.0.0'`.
 Commit `package.json` and the selected lockfile. Ignore `node_modules/`.
 If another tool created a nonempty `node_modules`, move it aside first.
-Each successful install replaces the entire Lumen-managed tree.
+When the graph, dependency links and installed file metadata match the last
+install, Lumen keeps the existing tree. Otherwise it stages a replacement.
+
+## JSR packages
+
+Use `lumen add jsr:@std/assert` or specify a range with
+`lumen add jsr:@std/assert@1`. Import the installed package by its scoped name.
+
+```js
+import { assertEquals } from "@std/assert";
+assertEquals(2 + 2, 4);
+```
+
+Lumen downloads the [npm-compatible build](https://jsr.io/docs/npm-compatibility)
+from `https://npm.jsr.io/`. This works alongside regular npm dependencies.
+The `jsr:` prefix selects a registry at install time. Runtime imports use
+the installed name. Remove the package with `lumen remove @std/assert`.
+
+Lumen saves a `jsr:` range for pnpm and Lumen projects. With npm and Bun
+locks it saves an alias such as `npm:@jsr/std__assert@^1.0.0`. When switching
+tools, configure `@jsr:registry=https://npm.jsr.io/` in `.npmrc` for clients
+that need to resolve the alias. Set `LUMEN_JSR_REGISTRY` to use a compatible
+mirror in Lumen.
 
 ## Lockfile selection
 
@@ -58,18 +80,24 @@ hash and executable status. Projects hard-link those files into
 symlinks expose direct dependencies at the project root and transitive
 dependencies alongside their consumers, so different versions can coexist.
 
+Lumen uses up to 12 workers and reuses HTTP connections within each registry.
+A checksummed index maps each verified archive to its extracted files.
+Reinstalls verify stored files against the index and hard-link them directly.
+Missing or damaged entries trigger recovery from the archive or a new download.
+Offline mode requires enough cached data to complete that recovery.
+
 Treat installed files as read-only. Changing permissions and writing in place
-can affect every project sharing the inode. Lumen compares stored file contents
-against the verified archive on each install and replaces damaged store entries.
+can affect every project sharing the inode. The unchanged install check reads
+file metadata and link targets and skips hashing file contents.
 Reinstall affected projects to refresh their links. Removing a dependency leaves
 shared files and archives available to other projects.
 
 ## Current scope
 
-Lumen reads public npm registry metadata and follows regular dependencies.
+Lumen reads public npm and JSR registry metadata and follows regular dependencies.
 Set `LUMEN_REGISTRY` to an HTTPS registry serving its own tarballs with
 SHA-512 integrity metadata. Loopback HTTP on 127.0.0.1 is supported for testing.
-Redirects, private registry authentication, Git, local dependencies, aliases,
+Redirects, private registry authentication, Git, local dependencies, non-JSR aliases,
 and workspaces are unsupported.
 
 Lumen skips lifecycle scripts, peer and optional dependency resolution, and

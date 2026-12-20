@@ -24,7 +24,7 @@ Open a new terminal and run `lumen` for an interactive shell.
 
 On Windows x64, [download the standalone engine](https://github.com/lucid-softworks/lumen/releases/download/nightly/lumen-x86_64-pc-windows-msvc.exe). It runs JavaScript files without runtime APIs such as `Lumen.serve`.
 
-## Manage npm packages
+## Manage npm and JSR packages
 
 Run these commands in your project directory. Lumen can create `package.json`
 on the first add. Lumen reads and updates existing pnpm, Bun and npm lockfiles.
@@ -32,6 +32,7 @@ It creates `lumen.lock` only when none of those files exists.
 
 ```sh
 lumen add is-odd
+lumen add jsr:@std/assert
 lumen add -D @types/is-odd
 lumen install
 lumen install --frozen-lockfile --offline

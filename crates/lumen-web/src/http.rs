@@ -1,6 +1,6 @@
 //! A blocking HTTP/1.1 client on `std::net::TcpStream`, run on the threadpool by the fetch
-//! op. `Connection: close` per request (no pooling), Content-Length and chunked bodies,
-//! redirects followed up to 5 hops. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
+//! op. Fetch closes connections and follows up to five redirects. Registry GETs reuse
+//! connections for framed responses and reject redirects. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
 //! backend with CA and hostname verification; no TLS crate is linked into the workspace.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -80,18 +80,48 @@ fn one_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
+    exchange(method, u, headers, body, connect(u)?, None)
+}
+
+type Connection = BufReader<Box<dyn ReadWrite + Send>>;
+
+fn connect(u: &url::Url) -> Result<Connection, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
-    let host_header = match u.port {
-        Some(p) => format!("{}:{}", u.host, p),
-        None => u.host.clone(),
-    };
     let stream = TcpStream::connect((u.host.trim_matches(['[', ']']), port))
         .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
     stream.set_read_timeout(Some(TIMEOUT)).ok();
     stream.set_write_timeout(Some(TIMEOUT)).ok();
 
+    let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
+        Box::new(
+            lumen_tls::TlsStream::connect(stream, u.host.trim_matches(['[', ']']))
+                .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
+        )
+    } else {
+        Box::new(stream)
+    };
+    Ok(BufReader::new(stream))
+}
+
+fn exchange(
+    method: &str,
+    u: &url::Url,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    mut reader: Connection,
+    pool: Option<&RegistryClient>,
+) -> Result<HttpResponse, String> {
+    let connection = if pool.is_some() {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let host_header = match u.port {
+        Some(p) => format!("{}:{}", u.host, p),
+        None => u.host.clone(),
+    };
     let mut req = format!(
-        "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n",
+        "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\n",
         u.path, u.query
     );
     let mut have_ua = false;
@@ -114,27 +144,19 @@ fn one_request(
     }
     req.push_str("\r\n");
 
-    let mut stream: Box<dyn ReadWrite> = if u.scheme == "https" {
-        Box::new(
-            lumen_tls::TlsStream::connect(stream, u.host.trim_matches(['[', ']']))
-                .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
-        )
-    } else {
-        Box::new(stream)
-    };
+    let stream = reader.get_mut();
     stream
         .write_all(req.as_bytes())
         .and_then(|()| body.map_or(Ok(()), |b| stream.write_all(b)))
         .map_err(|e| format!("fetch '{}': write: {e}", u.href()))?;
 
-    let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
         .map_err(|e| format!("fetch '{}': read: {e}", u.href()))?;
     // "HTTP/1.1 200 OK"
     let mut parts = status_line.trim_end().splitn(3, ' ');
-    let _version = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
     let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
         format!(
             "fetch '{}': malformed status line {status_line:?}",
@@ -160,6 +182,28 @@ fn one_request(
 
     let body = read_body(&mut reader, &headers_out, method, status)
         .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
+    if let Some(pool) = pool {
+        let framed = match header(&headers_out, "transfer-encoding") {
+            Some(v) => v.eq_ignore_ascii_case("chunked"),
+            None => {
+                header(&headers_out, "content-length").and_then(|s| s.parse::<usize>().ok())
+                    == Some(body.len())
+            }
+        };
+        let close = headers_out.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+        });
+        if version == "HTTP/1.1" && status == 200 && framed && !close && reader.buffer().is_empty()
+        {
+            pool.idle
+                .lock()
+                .unwrap()
+                .entry(u.origin())
+                .or_default()
+                .push(reader);
+        }
+    }
     Ok(HttpResponse {
         status,
         status_text,
@@ -185,7 +229,10 @@ fn read_body(
         return read_chunked(reader);
     }
     if let Some(len) = header(headers, "content-length").and_then(|v| v.parse::<u64>().ok()) {
-        let mut body = vec![0u8; len.min(MAX_BODY) as usize];
+        if len > MAX_BODY {
+            return Err(std::io::Error::other("response body too large"));
+        }
+        let mut body = vec![0u8; len as usize];
         reader.read_exact(&mut body)?;
         return Ok(body);
     }
@@ -225,25 +272,78 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
     }
 }
 
-/// One bounded GET. Registry downloads must not follow redirects to other origins.
-pub fn get_no_redirect(target: &str, accept: &str) -> Result<Vec<u8>, String> {
-    if target.chars().chain(accept.chars()).any(char::is_control) {
-        return Err("unexpected control character in request".into());
+/// Per-install pool. Only completed, framed GET responses can return a
+/// connection to the same origin. Redirects never leave the configured registry.
+#[derive(Default)]
+pub struct RegistryClient {
+    idle: std::sync::Mutex<std::collections::HashMap<String, Vec<Connection>>>,
+}
+
+impl RegistryClient {
+    pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
+        if target.chars().chain(accept.chars()).any(char::is_control) {
+            return Err("unexpected control character in request".into());
+        }
+        let url = url::parse(target, None)?;
+        if !matches!(url.scheme.as_str(), "http" | "https") {
+            return Err("expected HTTP or HTTPS".into());
+        }
+        let headers = [("Accept".into(), accept.into())];
+        let cached = self
+            .idle
+            .lock()
+            .unwrap()
+            .get_mut(&url.origin())
+            .and_then(Vec::pop);
+        let send = |conn| exchange("GET", &url, &headers, None, conn, Some(self));
+        // An idle connection may have expired at the server. Retry this GET once.
+        let response = match cached {
+            Some(conn) => send(conn).or_else(|_| send(connect(&url)?))?,
+            None => send(connect(&url)?)?,
+        };
+        if response.status != 200 {
+            return Err(format!("{target}: HTTP {}", response.status));
+        }
+        Ok(response.body)
     }
-    let url = url::parse(target, None)?;
-    if !matches!(url.scheme.as_str(), "http" | "https") {
-        return Err("expected HTTP or HTTPS".into());
-    }
-    let response = one_request("GET", &url, &[("Accept".into(), accept.into())], None)?;
-    if response.status != 200 {
-        return Err(format!("{target}: HTTP {}", response.status));
-    }
-    Ok(response.body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_reuses_framed_connections() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            for response in [
+                "Content-Length: 3\r\n\r\none",
+                "Transfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n",
+                "Connection: close\r\nContent-Length: 5\r\n\r\nthree",
+            ] {
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n{response}").unwrap();
+            }
+        });
+        let client = RegistryClient::default();
+        for path in ["one", "two", "three"] {
+            assert_eq!(
+                client.get(&format!("{base}/{path}"), "*/*").unwrap(),
+                path.as_bytes()
+            );
+        }
+        server.join().unwrap();
+    }
 
     #[test]
     fn chunked_decoding() {

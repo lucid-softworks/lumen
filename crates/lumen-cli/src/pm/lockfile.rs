@@ -2,7 +2,7 @@
 use super::{
     dependencies,
     document::{Format, Value},
-    read, roots, validate_name, Dependencies, Graph, Package, Result, SECTIONS,
+    read, registry, roots, validate_name, Dependencies, Graph, Package, Result, SECTIONS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -152,7 +152,7 @@ impl Source {
             queue.push_back((
                 name.into(),
                 version.clone(),
-                vec![format!("{name}@{reference}")],
+                vec![registry::id(name, reference)],
             ));
             return Ok(version);
         }
@@ -164,18 +164,26 @@ impl Source {
                     let Value::Array(fields) = record else {
                         return Err("invalid Bun record".into());
                     };
-                    fields
-                        .first()
-                        .ok_or("empty Bun record")?
-                        .text()?
-                        .strip_prefix(&format!("{name}@"))
-                        .ok_or("unsupported Bun package")?
+                    let id = fields.first().ok_or("empty Bun record")?.text()?;
+                    if let Some(pin) = id.strip_prefix(&format!("{name}@")) {
+                        pin.to_owned()
+                    } else if id.starts_with("@jsr/") {
+                        id.to_owned()
+                    } else {
+                        return Err("unsupported Bun package".into());
+                    }
                 } else {
-                    record["version"].text()?
+                    let version = record["version"].text()?;
+                    match record["name"].text() {
+                        Ok(target) if target.starts_with("@jsr/") && target != name => {
+                            format!("{target}@{version}")
+                        }
+                        _ => version.to_owned(),
+                    }
                 };
                 chain.push(path);
-                queue.push_back((name.into(), version.into(), chain));
-                return Ok(version.into());
+                queue.push_back((name.into(), version.clone(), chain));
+                return Ok(version);
             }
         }
         Err(format!("missing locked package {name}").into())
@@ -215,6 +223,7 @@ impl Source {
             if !seen.insert(location.clone()) {
                 continue;
             }
+            let (name, version) = registry::parts(&name, &version);
             let id = format!("{name}@{version}");
             let record = &self.doc["packages"][if self.path == PNPM { &id } else { location }];
             let (meta, integrity, url) = match self.path {
@@ -364,7 +373,7 @@ impl Source {
         }
         let mut placed = BTreeMap::new();
         'edges: while let Some((name, pin, mut parents)) = queue.pop_front() {
-            let id = format!("{name}@{pin}");
+            let id = registry::id(&name, &pin);
             let mut path = self.child("", &name);
             for parent in parents.iter().rev().map(String::as_str).chain([""]) {
                 if let Some(existing) = placed.get(&self.child(parent, &name)) {
@@ -393,7 +402,7 @@ impl Source {
             .map(|name| (name, &graph.pins[name]))
             .collect();
         while let Some((name, pin)) = pending.pop() {
-            let id = format!("{name}@{pin}");
+            let id = registry::id(name, pin);
             if production.insert(id.clone()) {
                 pending.extend(&graph.packages[&id].deps);
             }
@@ -416,7 +425,11 @@ impl Source {
                         Value::string(&pkg.integrity),
                     ])
                 } else {
-                    meta.set("version", Value::string(id.rsplit_once('@').unwrap().1))?;
+                    let (target, version) = id.rsplit_once('@').unwrap();
+                    if target.starts_with("@jsr/") && !path.ends_with(target) {
+                        meta.set("name", Value::string(target))?;
+                    }
+                    meta.set("version", Value::string(version))?;
                     meta.set("resolved", Value::string(&pkg.tarball))?;
                     meta.set("integrity", Value::string(&pkg.integrity))?;
                     meta
