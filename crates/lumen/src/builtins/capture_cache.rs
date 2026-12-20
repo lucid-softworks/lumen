@@ -42,12 +42,12 @@ impl CaptureCache {
         text: &Rc<ReText>,
         start: usize,
         materialize: bool,
-    ) -> Option<(Captures, Option<Rc<Props>>)> {
+    ) -> crate::regex::Search<(Captures, Option<Rc<Props>>)> {
         if !re.cacheable_global_search() {
             if start == 0 {
-                return re.initial_captures(text).map(|caps| (caps, None));
+                return Ok(re.initial_captures(text)?.map(|caps| (caps, None)));
             }
-            return re.exec_text_shared(text, start).map(|caps| (caps, None));
+            return Ok(re.exec_text_shared(text, start)?.map(|caps| (caps, None)));
         }
         const BUCKETS: usize = 128;
         if self.buckets.is_empty() {
@@ -67,11 +67,13 @@ impl CaptureCache {
             {
                 continue;
             }
-            let caps = entry.captures.as_ref()?;
+            let Some(caps) = entry.captures.as_ref() else {
+                return Ok(None);
+            };
             // Only repeated searches merit a template. Bound the retained text,
             // including potentially overlapping captures inside lookarounds.
             if !materialize {
-                return Some((caps.clone(), None));
+                return Ok(Some((caps.clone(), None)));
             }
             if entry.template.is_none()
                 && Interp::compact_builtin_arrays()
@@ -80,9 +82,9 @@ impl CaptureCache {
             {
                 entry.template = Some(Rc::new(Props::packed_array_from_values(items(text, caps))));
             }
-            return Some((caps.clone(), entry.template.clone()));
+            return Ok(Some((caps.clone(), entry.template.clone())));
         }
-        let captures = re.exec_text_shared(text, start);
+        let captures = re.exec_text_shared(text, start)?;
         bucket.entries[bucket.next] = Some(Entry {
             program: Rc::downgrade(re),
             text: Rc::downgrade(text),
@@ -91,6 +93,6 @@ impl CaptureCache {
             template: None,
         });
         bucket.next = (bucket.next + 1) % bucket.entries.len();
-        captures.map(|caps| (caps, None))
+        Ok(captures.map(|caps| (caps, None)))
     }
 }

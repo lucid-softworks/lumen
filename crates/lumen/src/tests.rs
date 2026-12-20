@@ -19703,3 +19703,22 @@ fn array_search_rechecks_holes_callbacks_and_proxies() {
         "174h0g0h1h2g2g0g1"
     );
 }
+
+#[test]
+fn regexp_exhaustion_is_neither_a_miss_nor_a_success() {
+    // Each individual start is cheap. Together the suffix scans exceed the budget.
+    assert_eq!(
+        run(r#"let s = "a".repeat(7000), r = /a+b/g, errors = 0;
+            r.lastIndex = 1;
+            for (let n = 0; n < 2; n++) {
+                try { r.exec(s); } catch (e) { if (e instanceof RangeError) errors++; }
+            }
+            [errors, r.lastIndex, r.exec("aaaa") === null, r.lastIndex].join(",")"#),
+        "2,1,true,0"
+    );
+    // Exhausting the inner search cannot satisfy a negative assertion.
+    assert_eq!(
+        run(r#"try { /^(?!a+a+b)/.test("a".repeat(7000)) } catch (e) { e.name }"#),
+        "RangeError"
+    );
+}

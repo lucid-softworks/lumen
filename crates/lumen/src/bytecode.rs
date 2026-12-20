@@ -7537,11 +7537,13 @@ pub(crate) unsafe fn jit_literal_test(
     let Value::Str(input) = value else {
         return false;
     };
+    // Decline before committing the fused call so ordinary execution can throw.
+    let Ok(matched) = crate::builtins::test_literal(i, re, &input) else { return false };
     i.gc_tick = tick;
     if let Some(slot) = destination {
         *ctx.slots.add(slot as usize) = Value::Undefined;
     }
-    sp.write(Value::Bool(crate::builtins::test_literal(i, re, &input)));
+    sp.write(Value::Bool(matched));
     true
 }
 }
