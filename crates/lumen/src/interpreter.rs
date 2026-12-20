@@ -2089,8 +2089,20 @@ impl Interp {
         Value::Obj(self.global.clone())
     }
 
+    /// Indexed [[Get]] for host callbacks. Holes and accessors must still
+    /// resolve through the ordinary property path with the original receiver.
+    pub fn member_get_index(&mut self, base: &Value, index: usize) -> Result<Value, Value> {
+        if let Value::Obj(object) = base {
+            if let Some(value) = self.fast_get_elem(object, index as f64) {
+                return Ok(value);
+            }
+        }
+        self.member_get(base, &index.to_string())
+    }
+
     /// [[Get]] for embedders: like [`Self::get_member`] but surfaces a thrown value rather than
     /// the crate-internal `Abrupt` completion, so op crates can propagate it as `Err(Value)`.
+    #[inline]
     pub fn member_get(&mut self, base: &Value, key: &str) -> Result<Value, Value> {
         self.get_member(base, key).map_err(|a| match a {
             Abrupt::Throw(v) => v,
@@ -2659,6 +2671,7 @@ impl Interp {
     /// Get `base[key]`, walking the prototype chain and invoking getters. Primitive bases are
     /// handled by routing to their wrapper prototype (and string index/length specially). The
     /// receiver defaults to `base`.
+    #[inline]
     pub fn get_member(&mut self, base: &Value, key: &str) -> Result<Value, Abrupt> {
         // Follow short ordinary chains without allocating cache entries for transient
         // names. Release all borrows before any getter or proxy can run with the receiver.
@@ -2670,6 +2683,7 @@ impl Interp {
         self.get_member_recv(base, key, base.clone())
     }
 
+    #[inline]
     pub(crate) fn plain_data_read(object: &Gc, key: &str, remaining: u8) -> Option<Value> {
         let object = object.borrow();
         if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None | Exotic::Array) {

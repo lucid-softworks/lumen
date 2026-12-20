@@ -54,11 +54,14 @@ fn emit(ctx: &mut Ctx, target: Value, args: &[Value]) -> Result<Value, Value> {
         let mut index = 0usize;
         loop {
             let length = ctx.member_get(&listeners, "length")?;
-            let length = ctx.coerce_number(&length)?;
+            let length = match length {
+                Value::Num(n) => n,
+                other => ctx.coerce_number(&other)?,
+            };
             if length.is_nan() || index as f64 >= length {
                 break;
             }
-            let listener = ctx.member_get(&listeners, &index.to_string())?;
+            let listener = ctx.member_get_index(&listeners, index)?;
             invoke_listener(ctx, &target, listener, payload)?;
             index += 1;
         }

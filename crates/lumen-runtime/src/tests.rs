@@ -87,6 +87,75 @@ fn microtasks_share_promise_order_and_report_callback_exceptions() {
 }
 
 #[test]
+fn event_dispatch_hot_callbacks_keep_arguments_and_receivers_alive() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const bus = new Emitter();
+        let count = 0;
+        function listener(value) {
+            if (this !== bus) throw Error("receiver");
+            if (value === undefined) return;
+            if (value.fail) throw value;
+            count += value.n;
+        }
+        bus.on("data", listener);
+        bus.on("data", listener);
+        for (let i = 0; i < 2000; ++i) {
+            bus.emit("data");
+            bus.emit("data", { n: 1 });
+        }
+        const marker = { fail: true };
+        try { bus.emit("data", marker); } catch (e) { console.log(e === marker); }
+        bus.emit("data", { n: 2 });
+        console.log(count);
+        "#,
+    );
+    assert_eq!(out.lines(), ["true", "4004"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_index_reads_preserve_accessors_holes_and_proxies() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const bus = new Emitter();
+        const snapshot = [() => console.log("first"), , null];
+        Object.setPrototypeOf(snapshot, { 1() { console.log("inherited"); } });
+        Object.defineProperty(snapshot, "2", { get() {
+            console.log("getter");
+            return () => console.log("last");
+        } });
+        bus._events.data = { slice() { return snapshot; } };
+        bus.emit("data");
+        bus._events.data.slice = () => new Proxy([() => console.log("called")], {
+            get(target, key) { console.log(key); return target[key]; }
+        });
+        bus.emit("data");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "first",
+            "inherited",
+            "getter",
+            "last",
+            "length",
+            "0",
+            "called",
+            "length"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
