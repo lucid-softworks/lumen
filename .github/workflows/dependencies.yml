@@ -16,6 +16,5 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Compare manifests and lockfiles with the base
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 -I scripts/check-dependencies.py "$BASE" HEAD
+        # The event's base SHA can be older than the checked-out merge's first parent.
+        run: python3 -I scripts/check-dependencies.py HEAD^1 HEAD
