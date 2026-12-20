@@ -3773,6 +3773,34 @@ impl Interp {
                 }
                 return;
             }
+            #[cfg(lumen_jit)]
+            JobHandler::CollectNumbers(mut values) => {
+                // No callback can observe an intermediate append. A full
+                // checkpoint may finish the run, but a host stepping one job
+                // gets exactly one append, ahead of any newly queued work.
+                let count = if draining { values.len() } else { 1 };
+                let output = job.value.as_obj().unwrap();
+                output
+                    .borrow_mut()
+                    .props
+                    .extend_packed_at(
+                        None,
+                        values
+                            .by_ref()
+                            .take(count)
+                            .map(|n| Property::plain(Value::Num(n))),
+                    )
+                    .expect("private Promise.all result is a fresh packed array");
+                if values.len() == 0 {
+                    self.resolve_promise(&job.result, job.value);
+                } else {
+                    self.microtasks.push_front(Job {
+                        handler: JobHandler::CollectNumbers(values),
+                        ..job
+                    });
+                }
+                return;
+            }
             JobHandler::Collect(last) => {
                 job.result
                     .as_obj()

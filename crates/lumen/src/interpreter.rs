@@ -1329,6 +1329,9 @@ impl Reaction {
 }
 
 pub enum JobHandler {
+    /// Consecutive, already-fulfilled numeric inputs of an unexposed map.
+    #[cfg(lumen_jit)]
+    CollectNumbers(Box<std::vec::IntoIter<f64>>),
     /// Ordered Promise.all append. Only the last job settles the aggregate.
     Collect(Option<Gc>),
     Arithmetic(crate::bytecode::promise_arrow::Arithmetic),

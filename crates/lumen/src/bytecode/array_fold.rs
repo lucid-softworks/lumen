@@ -90,7 +90,7 @@ pub(crate) fn dense_sum(i: &mut Interp, array: &Gc, len: usize, args: &[Value]) 
     i.try_batch_calls(len as u32).then_some(sum)
 }
 
-fn default_species(i: &Interp, o: &Gc) -> Option<()> {
+pub(super) fn default_species(i: &Interp, o: &Gc) -> Option<()> {
     if o.borrow().props.contains("constructor") {
         return None;
     }

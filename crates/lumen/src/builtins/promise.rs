@@ -50,6 +50,28 @@ pub(crate) fn default_then(i: &Interp, item: &Value) -> bool {
         && has_default_species(i)
 }
 
+/// No method or species lookup on a fresh intrinsic promise may run JS.
+#[cfg(lumen_jit)]
+pub(crate) fn can_collect_mapped(i: &Interp, ctor: &Value, all: &Value) -> bool {
+    let own = |obj: &Gc, name: &str, key: &str| {
+        obj.borrow()
+            .props
+            .get(name)
+            .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), key))
+    };
+    let proto = &i.extra_protos["Promise"];
+    intrinsic(i, ctor, "%PromiseCtor%")
+        && intrinsic(i, all, "%PromiseAll%")
+        && own(
+            &i.extra_protos["%PromiseCtor%"],
+            "resolve",
+            "%PromiseResolve%",
+        )
+        && own(proto, "constructor", "%PromiseCtor%")
+        && own(proto, "then", "%PromiseThen%")
+        && has_default_species(i)
+}
+
 /// start_loop has proved the original Array values/next protocol. If every
 /// element is an already-fulfilled ordinary promise, no JS can run between
 /// subscriptions. All jobs enter the queue together, in array order.
@@ -702,6 +724,12 @@ pub(super) fn install_promise(it: &mut Interp) {
         Ok(promise)
     });
     install_species(it, &ctor);
+    #[cfg(lumen_jit)]
+    {
+        let all = ctor.borrow().props.get("all").unwrap().value();
+        it.extra_protos
+            .insert("%PromiseAll%", all.as_obj().unwrap().clone());
+    }
     let then = proto.borrow().props.get("then").unwrap().value();
     it.extra_protos
         .insert("%PromiseThen%", then.as_obj().unwrap().clone());

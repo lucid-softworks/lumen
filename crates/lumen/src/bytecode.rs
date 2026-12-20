@@ -5852,6 +5852,18 @@ fn run_vm(
                 let at = stack.len() - argc as usize;
                 let with_this = matches!(op, Op::CallWithThis(..));
                 let base = at - 1 - usize::from(with_this);
+                #[cfg(lumen_jit)]
+                if with_this
+                    && argc == 1
+                    && matches!(chunk.ops.get(*pc), Some(Op::CallWithThis(1, _)))
+                {
+                    if let Some(result) = promise_arrow::map_all(i, stack) {
+                        stack.truncate(base - 2);
+                        stack.push(result);
+                        *pc += 1;
+                        continue;
+                    }
+                }
                 if draining
                     && matches!(chunk.ops.get(*pc), Some(Op::Await))
                     && i.microtasks.is_empty()

@@ -151,6 +151,26 @@ pub(crate) fn map(
     len: usize,
     result: &Value,
 ) -> Option<Completion> {
+    let values = mapped_numbers(i, cb, src, len)?;
+    let out = result.as_obj()?;
+    out.borrow_mut().props.reserve_dense_exact(len, false);
+    for value in values {
+        if let Err(e) = i.gc_check_amortized() {
+            return Some(Err(e));
+        }
+        let promise = i.new_promise();
+        i.resolve_promise(&promise, Value::Num(value));
+        out.borrow_mut().props.push_dense(Property::plain(promise));
+    }
+    Some(Ok(result.clone()))
+}
+
+fn mapped_numbers(
+    i: &Interp,
+    cb: &Value,
+    src: &Gc,
+    len: usize,
+) -> Option<impl ExactSizeIterator<Item = f64>> {
     if !(8..=4096).contains(&len) || !eligible(i) {
         return None;
     }
@@ -181,23 +201,149 @@ pub(crate) fn map(
             return None;
         }
     }
-    let out = result.as_obj()?;
-    out.borrow_mut().props.reserve_dense_exact(len, false);
-    for n in input {
-        if let Err(e) = i.gc_check_amortized() {
-            return Some(Err(e));
-        }
-        let promise = i.new_promise();
-        i.resolve_promise(&promise, Value::Num(arithmetic.apply(n)));
-        out.borrow_mut().props.push_dense(Property::plain(promise));
-    }
-    Some(Ok(result.clone()))
+    Some(input.into_iter().map(move |n| arithmetic.apply(n)))
 }
+
+/// The map result goes straight to the outer call. Neither the intermediate
+/// array nor its promises can escape when all protocol lookups are intrinsic.
+/// Both method expressions have already run, so inspect the actual callees.
+#[cfg(lumen_jit)]
+pub(super) fn map_all(i: &mut Interp, stack: &[Value]) -> Option<Value> {
+    use crate::builtins::promise;
+    use std::rc::Rc;
+    let [.., ctor, all, source, map, cb] = stack else {
+        return None;
+    };
+    if !Rc::ptr_eq(map.as_obj()?, i.extra_protos.get("%ArrayMap%")?)
+        || !promise::can_collect_mapped(i, ctor, all)
+    {
+        return None;
+    }
+    let src = source.as_obj()?;
+    if !i.ordinary_get_ptr(Rc::as_ptr(src) as usize)
+        || !Rc::ptr_eq(src.try_borrow().ok()?.proto.as_ref()?, &i.array_proto)
+    {
+        return None;
+    }
+    let len = super::array_destructure::array_length(src)?;
+    super::array_fold::default_species(i, src)?;
+    super::array_destructure::literal_iterator(i)?;
+    let values = mapped_numbers(i, cb, src, len)?;
+    if !i.try_batch_calls(len as u32 + 2) {
+        return None;
+    }
+    let result = i.new_promise();
+    // These fulfillments occupy consecutive positions in the queue. Keep
+    // just their numbers until the host steps them or drains the queue.
+    let values: Vec<_> = values.collect();
+    i.microtasks.push_back(crate::interpreter::Job {
+        handler: crate::interpreter::JobHandler::CollectNumbers(Box::new(values.into_iter())),
+        result: result.clone(),
+        value: i.make_array(Vec::new()),
+        fulfilled: true,
+    });
+    #[cfg(test)]
+    FUSED.with(|hits| hits.set(hits.get() + 1));
+    Some(result)
+}
+
+#[cfg(all(test, lumen_jit))]
+thread_local! { static FUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{interpreter::JobHandler, Completion, Engine};
+
+    #[cfg(lumen_jit)]
+    #[test]
+    fn mapped_all_queues_separate_jobs_and_resolves_after_the_last() {
+        let mut e = Engine::new();
+        e.set_tier(Tier::Bytecode);
+        e.set_tier_threshold(0);
+        let script = crate::parser::parse_script(
+            r#"
+            var log = [];
+            async function f(offset) {
+                const a = [1,2,3,4,5,6,7,8];
+                const values = await Promise.all(a.map(async x => x + offset));
+                log.push(values.reduce((a,b) => a+b, 0));
+            }
+            f(2);
+            Object.defineProperty(Array.prototype, 'then', {
+                get() { log.push(this.join('/')); return undefined; }
+            });
+            Promise.resolve().then(() => log.push("tick"));
+        "#,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        FUSED.set(0);
+        assert!(e.interp.run_program(&script).is_ok());
+        if std::env::var_os("LUMEN_NO_ARRAY_DESTRUCTURE").is_none() {
+            assert_eq!(FUSED.get(), 1);
+        }
+        for index in 0..8 {
+            let job = e.interp.microtasks.pop_front().unwrap();
+            if FUSED.get() == 1 {
+                let JobHandler::CollectNumbers(remaining) = &job.handler else {
+                    panic!("unexpected interleaving")
+                };
+                assert_eq!(remaining.len(), 8 - index);
+                assert_eq!(
+                    super::super::array_destructure::array_length(job.value.as_obj().unwrap()),
+                    Some(index)
+                );
+            }
+            e.interp.gc_collect();
+            e.interp.run_job(job, false);
+        }
+        assert_eq!(e.interp.microtasks.len(), 2);
+        e.interp.drain_microtasks();
+        assert!(
+            matches!(e.eval("log.join(',')", false).unwrap(), Completion::Value(v) if v == "3/4/5/6/7/8/9/10,tick,52")
+        );
+    }
+
+    #[test]
+    fn mapped_all_preserves_observable_intermediate_promises() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            e.eval(r#"
+                var log = [], a = [1,2,3,4,5,6,7,8];
+                async function collect() {
+                    return await Promise.all(a.map(async x => x * 2));
+                }
+                async function exercise() {
+                    await collect();
+                    const resolve = Promise.resolve;
+                    const seen = [];
+                    Promise.resolve = function(p) { seen.push(p); return resolve.call(this,p); };
+                    await collect();
+                    log.push(seen.length, seen[0] !== seen[1], seen[0] instanceof Promise);
+                    Promise.resolve = resolve;
+                    const iter = Array.prototype[Symbol.iterator];
+                    Array.prototype[Symbol.iterator] = function() {
+                        log.push(this[1] instanceof Promise);
+                        return iter.call(this);
+                    };
+                    await collect();
+                    Array.prototype[Symbol.iterator] = iter;
+                    a.constructor = { get [Symbol.species]() { log.push('species'); return Array; } };
+                    await collect();
+                    delete a.constructor;
+                    Object.defineProperty(a, 5, { get() { log.push('get'); a[7] = 12; return 6; } });
+                    log.push((await collect())[7]);
+                }
+                exercise();
+            "#, false).unwrap();
+            assert!(
+                matches!(e.eval("log.join(',')", false).unwrap(), Completion::Value(v) if v == "8,true,true,true,species,get,24")
+            );
+        }
+    }
 
     #[test]
     fn custom_capability_cannot_resolve_an_existing_chain() {
