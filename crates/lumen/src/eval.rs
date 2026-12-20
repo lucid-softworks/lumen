@@ -3617,7 +3617,7 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     self.microtasks.push_back(crate::interpreter::Job {
-                        handler: Some(runner),
+                        handler: JobHandler::Call(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
@@ -3756,20 +3756,30 @@ impl Interp {
         }
     }
 
-    /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
-    /// settlement through when there is no handler).
+    /// Run a host callback, resume an await, or settle a promise reaction.
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
-        let Some(handler) = job.handler else {
-            if let Value::Obj(obj) = &job.result {
-                use crate::coroutine::Resume;
-                let signal = if job.fulfilled {
-                    Resume::Next(job.value)
-                } else {
-                    Resume::Throw(job.value)
-                };
-                self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+        let handler = match job.handler {
+            JobHandler::Call(handler) => handler,
+            JobHandler::Callback(callback) => {
+                // Unlike a promise reaction, a callback receives no arguments
+                // and its return value is ignored, even when it is thenable.
+                if let Err(Abrupt::Throw(error)) = self.call(callback, Value::Undefined, &[]) {
+                    let _ = self.call(job.result, Value::Undefined, &[error]);
+                }
+                return;
             }
-            return;
+            JobHandler::Await => {
+                if let Value::Obj(obj) = &job.result {
+                    use crate::coroutine::Resume;
+                    let signal = if job.fulfilled {
+                        Resume::Next(job.value)
+                    } else {
+                        Resume::Throw(job.value)
+                    };
+                    self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+                }
+                return;
+            }
         };
         if handler.is_callable() {
             match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {

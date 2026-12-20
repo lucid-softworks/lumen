@@ -1307,10 +1307,11 @@ pub enum Reaction {
 impl Reaction {
     pub fn job(self, value: Value, fulfilled: bool) -> Job {
         let (handler, result) = match self {
-            Self::Then { on_f, on_r, result } => {
-                (Some(if fulfilled { on_f } else { on_r }), result)
-            }
-            Self::Await(promise) => (None, promise),
+            Self::Then { on_f, on_r, result } => (
+                JobHandler::Call(if fulfilled { on_f } else { on_r }),
+                result,
+            ),
+            Self::Await(promise) => (JobHandler::Await, promise),
         };
         Job {
             handler,
@@ -1321,10 +1322,16 @@ impl Reaction {
     }
 }
 
-/// A queued microtask: running one promise reaction.
+pub enum JobHandler {
+    Call(Value),
+    Await,
+    Callback(Value),
+}
+
+/// Host callbacks and promise reactions share the same FIFO checkpoint.
 pub struct Job {
-    /// None resumes an async function. Some(undefined) is an ordinary forwarding reaction.
-    pub handler: Option<Value>,
+    pub handler: JobHandler,
+    /// Dependent promise, or the host error reporter for a callback.
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,
@@ -2154,7 +2161,17 @@ impl Interp {
         crate::value::live_objects()
     }
 
-    /// Execute all currently queued promise reaction jobs synchronously.
+    /// Queue a zero-argument callback without a derived promise.
+    pub fn enqueue_microtask_for_host(&mut self, callback: Value, report_error: Value) {
+        self.microtasks.push_back(Job {
+            handler: JobHandler::Callback(callback),
+            result: report_error,
+            value: Value::Undefined,
+            fulfilled: true,
+        });
+    }
+
+    /// Execute all currently queued microtasks synchronously.
     pub fn drain_microtasks_for_host(&mut self) {
         self.drain_microtasks();
     }

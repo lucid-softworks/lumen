@@ -36,11 +36,16 @@ class EventEmitter {
     }
 
     if (typeof handler === "function") {
-      invoke(this, handler, args);
+      const result = Reflect.apply(handler, this, args);
+      if (result != null && this[kCapture]) captureRejection(this, result);
       return true;
     }
     // Copy so removeListener during dispatch doesn't disturb this emit.
-    for (const fn of handler.slice()) invoke(this, fn, args);
+    const listeners = handler.slice();
+    for (let i = 0; i < listeners.length; ++i) {
+      const result = Reflect.apply(listeners[i], this, args);
+      if (result != null && this[kCapture]) captureRejection(this, result);
+    }
     return true;
   }
 
@@ -221,22 +226,20 @@ function addListener(target, type, listener, prepend) {
 }
 
 function onceWrap(target, type, listener) {
-  const state = { fired: false, wrapFn: undefined };
+  let fired = false;
   function wrapped(...args) {
-    if (state.fired) return;
-    state.fired = true;
-    target.removeListener(type, state.wrapFn);
+    if (fired) return;
+    fired = true;
+    target.removeListener(type, wrapped);
     return Reflect.apply(listener, target, args);
   }
   wrapped.listener = listener;
-  state.wrapFn = wrapped;
   return wrapped;
 }
 
-function invoke(target, handler, args) {
-  const result = Reflect.apply(handler, target, args);
+function captureRejection(target, result) {
   // captureRejections: route an async listener's rejection to 'error'.
-  if (result != null && typeof result.then === "function" && target[kCapture]) {
+  if (typeof result.then === "function") {
     result.then(undefined, (err) => target.emit("error", err));
   }
 }

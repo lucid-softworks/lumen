@@ -6,7 +6,7 @@
 //! either a queued JS callback or an mpsc [`TaskCompletion`].
 //!
 //! A loop turn, in order (see [`Runtime::run_to_completion`]):
-//! 1. drain **microtasks** (promise reactions),
+//! 1. drain **microtasks** (promise reactions and queued callbacks),
 //! 2. run queued **callbacks** (`process.nextTick`, `setImmediate`),
 //! 3. fire due **timers**,
 //! 4. dispatch ready **completions** from the threadpool,
@@ -199,19 +199,6 @@ impl Runtime {
                 .eval("require('node:module').enableCompileCache()", false)
                 .expect("compile cache initialization parses");
         }
-        // queueMicrotask, via the promise queue the engine already has. Close enough to spec
-        // for v0 (a thrown callback error becomes an unhandled rejection, not a reported
-        // exception); a native microtask hook can replace it if that gap ever matters.
-        engine
-            .eval(
-                "globalThis.queueMicrotask = (cb) => {
-                    if (typeof cb !== 'function')
-                        throw new TypeError('queueMicrotask expects a function');
-                    Promise.resolve().then(cb);
-                };",
-                false,
-            )
-            .expect("shim parses");
         // The HTML error-reporting globals (WinterTC Minimum Common API §5.2): `onerror` /
         // `onunhandledrejection` global event-handler properties and `reportError`. The fire
         // helpers return whether the default report is suppressed (`onerror` returning `true`;
@@ -271,6 +258,22 @@ impl Runtime {
             )
             .expect("error-reporting shim parses");
         let global = engine.global_this();
+        // Capture the runtime's original reporter, independent of later
+        // changes to the global reportError or Promise methods.
+        struct MicrotaskReporter(Value);
+        let report = engine
+            .ctx()
+            .member_get(&global, "reportError")
+            .unwrap_or_else(|_| panic!("error reporter installed"));
+        engine.ctx().op_state().put(MicrotaskReporter(report));
+        engine.define_global("queueMicrotask", 1, |ctx, _, args| {
+            let Some(callback) = args.first().filter(|cb| cb.is_callable()) else {
+                return Err(ctx.make_error("TypeError", "queueMicrotask expects a function"));
+            };
+            let report = ctx.op_state().get::<MicrotaskReporter>().unwrap().0.clone();
+            ctx.enqueue_microtask_for_host(callback.clone(), report);
+            Ok(Value::Undefined)
+        });
         let fire_error = engine
             .ctx()
             .get_member(&global, "__lumen_fire_error")

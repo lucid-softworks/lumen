@@ -91,7 +91,7 @@ class Readable extends Stream {
     const state = this._readableState;
     if (state.flowing) return this;
     state.flowing = true;
-    queueMicrotask(() => flow(this));
+    queueMicrotask(state.flowTask ??= () => flow(this));
     return this;
   }
   pause() {
@@ -180,7 +180,7 @@ function maybeEmitEnd(stream) {
 class Writable extends Stream {
   constructor(opts = {}) {
     super();
-    this._writableState = writableState(opts);
+    this._writableState = writableState(this, opts);
     this.writable = true;
     if (typeof opts.write === "function") this._write = opts.write;
     if (typeof opts.writev === "function") this._writev = opts.writev;
@@ -250,25 +250,30 @@ class Writable extends Stream {
   }
 }
 
-function writableState(opts) {
+function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  return { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, writing: false, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  const state = { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  // Only the completion callback must be distinct for each write. A late
+  // callback for an earlier write must not complete the current one.
+  state.dispatch = () => dispatchWrite(stream, state.active);
+  state.drain = () => stream.emit("drain");
+  return state;
 }
 // Only one write may run at a time. Defer dispatch even for synchronous
 // writers so write() reports backpressure before any completion callback.
 function queueWrite(stream, entry) {
   const state = stream._writableState;
-  if (state.writing) {
+  if (state.active) {
     state.pending.push(entry);
     return;
   }
-  state.writing = true;
-  queueMicrotask(() => dispatchWrite(stream, entry));
+  state.active = entry;
+  queueMicrotask(state.dispatch);
 }
 function dispatchWrite(stream, entry) {
   const state = stream._writableState;
   if (entry.kind === "finish") {
-    state.writing = false;
+    state.active = null;
     // Let drain notifications queued by the last write run before finish.
     queueMicrotask(entry.finish);
     return;
@@ -281,7 +286,7 @@ function dispatchWrite(stream, entry) {
     if (current.kind === "batch") {
       for (const item of current.batch) completeWrite(stream, item, err);
     } else completeWrite(stream, current, err);
-    state.writing = false;
+    state.active = null;
     const pending = state.pending;
     if (pending.length) {
       const next = pending[state.pendingIndex];
@@ -310,14 +315,14 @@ function completeWrite(stream, entry, error) {
   state.length -= entry.length;
   if (error) stream.emit("error", error);
   if (entry.cb) entry.cb(error);
-  if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(() => stream.emit("drain")); }
+  if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(state.drain); }
 }
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.
 class Duplex extends Readable {
   constructor(opts = {}) {
     super(opts);
-    this._writableState = writableState(opts);
+    this._writableState = writableState(this, opts);
     this.writable = true;
     if (typeof opts.write === "function") this._write = opts.write;
     if (typeof opts.writev === "function") this._writev = opts.writev;

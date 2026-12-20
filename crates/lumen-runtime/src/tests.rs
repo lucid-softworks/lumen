@@ -46,6 +46,91 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
     }
 }
 
+#[test]
+fn microtasks_share_promise_order_and_report_callback_exceptions() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        globalThis.onerror = (message, file, line, col, error) => {
+            console.log("caught", error.message);
+            return true;
+        };
+        globalThis.onunhandledrejection = () => console.log("unexpected rejection");
+        try { queueMicrotask(1); } catch (e) { console.log(e instanceof TypeError); }
+        Promise.resolve().then(() => console.log("first"));
+        queueMicrotask(function () {
+            "use strict";
+            console.log("callback", arguments.length, this === undefined);
+            queueMicrotask(() => console.log("nested"));
+            return { get then() { console.log("unexpected then"); } };
+        });
+        Promise.resolve().then(() => console.log("second"));
+        Promise.resolve = () => { throw Error("unexpected resolve"); };
+        queueMicrotask(() => { throw Error("thrown"); });
+        queueMicrotask(() => console.log("after"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true",
+            "first",
+            "callback 0 true",
+            "second",
+            "caught thrown",
+            "after",
+            "nested"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_dispatch_preserves_snapshots_once_receivers_and_rejections() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const Emitter = require("node:events");
+        const e = new Emitter({ captureRejections: true });
+        function second() { console.log("second"); }
+        function first() { e.off("data", second); console.log("first"); }
+        e.on("data", first);
+        e.on("data", second);
+        e.emit("data");
+        e.emit("data");
+        function once(a,b) {
+            console.log("once", this === e, a, b, e.emit("one"));
+            return Promise.reject(Error("rejected"));
+        }
+        once.call = once.apply = () => { throw Error("overridden"); };
+        e.on("error", error => console.log("error", error.message));
+        e.once("one", once);
+        const raw = e.rawListeners("one")[0];
+        console.log(raw.listener === once);
+        e.emit("one", 1, 2);
+        raw();
+        const plain = new Emitter();
+        plain.on("test", () => ({ get then() { throw Error("unexpected then"); } }));
+        console.log(plain.emit("test"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "first",
+            "second",
+            "first",
+            "true",
+            "once true 1 2 false",
+            "true",
+            "error rejected"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
 /// The Phase-2 acceptance test: setTimeout + queueMicrotask + console.log complete in the
 /// right order and the loop exits by itself.
 #[test]
