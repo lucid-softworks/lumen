@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/lucid-softworks/lumen/compare/v0.1.7...v0.1.8) - 2026-12-20
+
+### Fixed
+
+- *(vm)* retain property names in the shared stub cache ([#132](https://github.com/lucid-softworks/lumen/pull/132))
+- *(runtime)* resolve six application and runtime benchmark failures ([#128](https://github.com/lucid-softworks/lumen/pull/128))
+
+### Other
+
+- *(lumen)* compile more lexical operations and skip small-scope misses ([#137](https://github.com/lucid-softworks/lumen/pull/137))
+- *(runtime)* speed up typed array searches, streams and event callbacks ([#136](https://github.com/lucid-softworks/lumen/pull/136))
+- *(promise)* reduce reaction and Promise.all overhead and compact numeric chains ([#135](https://github.com/lucid-softworks/lumen/pull/135))
+- *(lumen)* speed up private field methods, dense unshift and array searches ([#134](https://github.com/lucid-softworks/lumen/pull/134))
+- *(lumen)* speed up dense array mapping and numeric for-of loops ([#131](https://github.com/lucid-softworks/lumen/pull/131))
+- *(crypto)* accelerate SHA-256 and Ed25519 without new dependencies ([#130](https://github.com/lucid-softworks/lumen/pull/130))
+- *(lumen)* reduce TypeScript transpilation overhead ([#129](https://github.com/lucid-softworks/lumen/pull/129))
+- *(lumen)* optimize directly awaited numeric functions and local classes ([#127](https://github.com/lucid-softworks/lumen/pull/127))
+- *(runtime)* reduce JS and Node-API overhead in Vite builds ([#125](https://github.com/lucid-softworks/lumen/pull/125))
+
 ## [0.1.7](https://github.com/lucid-softworks/lumen/compare/v0.1.6...v0.1.7) - 2026-12-18
 
 ### Added
