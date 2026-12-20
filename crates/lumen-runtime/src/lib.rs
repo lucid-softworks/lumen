@@ -258,6 +258,15 @@ impl Runtime {
             )
             .expect("error-reporting shim parses");
         let global = engine.global_this();
+        // Capture the same stripper used by CommonJS before application code can replace it.
+        let strip = engine
+            .ctx()
+            .get_member(&global, "__lumenStripTypeScriptTypes")
+            .unwrap_or_else(|_| panic!("TypeScript stripper installed by lumen-node"));
+        engine.ctx().set_module_source_transform(
+            |key| key.ends_with(".ts") || key.ends_with(".mts"),
+            strip,
+        );
         // Capture the runtime's original reporter, independent of later
         // changes to the global reportError or Promise methods.
         struct MicrotaskReporter(Value);

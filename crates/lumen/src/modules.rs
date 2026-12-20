@@ -19,6 +19,12 @@ use crate::value::{Object, Property, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+#[cfg(feature = "embed")]
+struct ModuleSourceTransform {
+    matches: fn(&str) -> bool,
+    transform: Value,
+}
+
 /// How a module-namespace property reads its current value.
 #[derive(Clone)]
 pub enum NsBinding {
@@ -281,6 +287,38 @@ impl Interp {
 
     // --- Parse phase --------------------------------------------------------------------------
 
+    /// Prepare selected modules before parsing, once per canonical key. The host supplies
+    /// the source transform so the engine need not know about file types or host globals.
+    #[cfg(feature = "embed")]
+    pub fn set_module_source_transform(&mut self, matches: fn(&str) -> bool, transform: Value) {
+        self.host_state
+            .put(ModuleSourceTransform { matches, transform });
+    }
+
+    fn parse_module_source(&mut self, key: &str, source: String) -> Result<Vec<Stmt>, Abrupt> {
+        let parse = |ctx: &mut Self, text: &str| {
+            ctx.parse_cached(text, true)
+                .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
+        };
+        #[cfg(feature = "embed")]
+        if let Some(hook) = self
+            .host_state
+            .get::<ModuleSourceTransform>()
+            .filter(|h| (h.matches)(key))
+        {
+            let result = self.call(
+                hook.transform.clone(),
+                Value::Undefined,
+                &[Value::from_string(source)],
+            )?;
+            let Value::Str(js) = result else {
+                return Err(self.throw("TypeError", "module transform must return source text"));
+            };
+            return parse(self, js.as_str());
+        }
+        parse(self, &source)
+    }
+
     /// Parse `key` and, transitively, every dependency — registering each module's environment,
     /// namespace object, and export tables. No user code runs and no linking happens yet, so a later
     /// ResolveExport can see the whole graph. Idempotent per key.
@@ -296,10 +334,7 @@ impl Interp {
             Some(s) => s,
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
-        let body = self
-            .parse_cached(&src, true)
-            .map_err(|e| self.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))?;
-        let body = Rc::new(body);
+        let body = Rc::new(self.parse_module_source(key, src)?);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
