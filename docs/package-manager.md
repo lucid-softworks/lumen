@@ -1,5 +1,6 @@
 # Managing npm packages with Lumen
 
+Package management runs entirely in Rust without starting a JavaScript runtime.
 Run commands in the directory containing your project's `package.json`.
 When building from source, use `cargo build -p lumen-cli` and run
 `target/debug/lumen-cli` in place of `lumen`.
@@ -34,7 +35,9 @@ An unchanged install leaves the selected third-party lockfile byte-for-byte
 intact. Lumen uses the recorded versions and integrity hashes even when a newer
 version matches the range. Adding or removing dependencies, or installing after
 a dependency change in `package.json`, updates that same file. Other lockfiles
-stay untouched. Edits can reformat the file and remove comments.
+stay untouched. Edits can reformat the file and remove comments. The pnpm
+reader supports block mappings, sequences and inline collections. YAML anchors,
+aliases and multiline scalars are unsupported.
 
 Use `--frozen-lockfile` in CI to reject manifest changes. An invalid or
 unsupported selected lockfile causes an error. Convert legacy binary

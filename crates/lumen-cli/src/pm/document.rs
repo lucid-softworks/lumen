@@ -1,0 +1,511 @@
+//! Data formats used by npm manifests and lockfiles. Keep object order (it
+//! matters for conditional exports) and number spelling across manifest edits.
+use super::{Dependencies, Result};
+use std::{fmt::Write, ops::Index};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Object(Vec<(String, Value)>),
+    Array(Vec<Value>),
+    String(String),
+    Literal(String),
+    Null,
+}
+
+impl Index<&str> for Value {
+    type Output = Self;
+    fn index(&self, key: &str) -> &Self {
+        self.get(key).unwrap_or(&Self::Null)
+    }
+}
+
+impl Value {
+    pub fn object() -> Self {
+        Self::Object(Vec::new())
+    }
+
+    pub fn string(text: impl Into<String>) -> Self {
+        Self::String(text.into())
+    }
+
+    pub fn entries(&self) -> Result<&[(String, Value)]> {
+        match self {
+            Self::Object(map) => Ok(map),
+            _ => Err("expected a mapping".into()),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        self.entries()
+            .ok()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn section(&self, key: &str) -> Result<&[(String, Value)]> {
+        self.get(key).map_or(Ok(&[]), Self::entries)
+    }
+
+    pub fn text(&self) -> Result<&str> {
+        match self {
+            Self::String(s) => Ok(s),
+            _ => Err("expected a string".into()),
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: Self) -> Result<()> {
+        let Self::Object(map) = self else {
+            return Err("expected a mapping".into());
+        };
+        if let Some((_, item)) = map.iter_mut().find(|(k, _)| k == key) {
+            *item = value;
+        } else {
+            map.push((key.into(), value));
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        if let Self::Object(map) = self {
+            map.retain(|(k, _)| k != key);
+        }
+    }
+
+    pub fn strings(map: &Dependencies) -> Self {
+        Self::Object(
+            map.iter()
+                .map(|(name, s)| (name.clone(), Self::string(s)))
+                .collect(),
+        )
+    }
+
+    pub fn json(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, 0);
+        out.push('\n');
+        out
+    }
+
+    // Use block mappings like pnpm, quoting strings so numeric version ranges
+    // retain their type. Inline collections are valid YAML flow syntax.
+    pub fn yaml(&self) -> String {
+        fn mapping(value: &Value, out: &mut String, depth: usize) {
+            if let Value::Object(entries) = value {
+                for (key, item) in entries {
+                    out.push_str(&"  ".repeat(depth));
+                    quote(out, key);
+                    if matches!(item, Value::Object(fields) if !fields.is_empty()) {
+                        out.push_str(":\n");
+                        mapping(item, out, depth + 1);
+                    } else {
+                        out.push_str(": ");
+                        for line in item.json().lines() {
+                            out.push_str(line.trim());
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        mapping(self, &mut out, 0);
+        out
+    }
+
+    fn write(&self, out: &mut String, depth: usize) {
+        match self {
+            Self::String(s) => quote(out, s),
+            Self::Literal(s) => out.push_str(s),
+            Self::Null => out.push_str("null"),
+            Self::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        out.push_str(", ");
+                    }
+                    item.write(out, depth + 1);
+                }
+                out.push(']');
+            }
+            Self::Object(map) => {
+                out.push('{');
+                for (i, (key, value)) in map.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                    out.push_str(&"  ".repeat(depth + 1));
+                    quote(out, key);
+                    out.push_str(": ");
+                    value.write(out, depth + 1);
+                }
+                if !map.is_empty() {
+                    out.push('\n');
+                    out.push_str(&"  ".repeat(depth));
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn quote(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Json,
+    Bun,
+    Pnpm,
+}
+
+pub fn parse(source: &str, format: Format) -> Result<Value> {
+    let source = source.trim_start_matches('\u{feff}').trim();
+    if format == Format::Pnpm && !source.starts_with('{') {
+        let mut lines = source
+            .lines()
+            .filter_map(|line| {
+                let body = line.trim();
+                (!body.is_empty() && !body.starts_with('#') && body != "---")
+                    .then_some((line.len() - line.trim_start().len(), body))
+            })
+            .peekable();
+        let doc = block(&mut lines, 0)?;
+        if lines.next().is_some() {
+            return Err("unexpected YAML indentation".into());
+        }
+        return Ok(doc);
+    }
+    let mut p = Parser {
+        rest: source,
+        format,
+    };
+    let value = p.value(0)?;
+    p.space()?;
+    if !p.rest.is_empty() {
+        return Err("unexpected trailing input".into());
+    }
+    Ok(value)
+}
+
+// pnpm uses block mappings, sequences and inline flow collections. Reject
+// unsupported syntax instead of silently dropping fields on the next write.
+fn block<'a>(
+    lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+    depth: usize,
+) -> Result<Value> {
+    if depth > 96 {
+        return Err("YAML nesting too deep".into());
+    }
+    let &(indent, first) = lines.peek().ok_or("empty YAML")?;
+    let sequence = first.starts_with("- ");
+    let mut map = Vec::new();
+    let mut items = Vec::new();
+    while let Some(&(n, line)) = lines.peek() {
+        if n < indent {
+            break;
+        }
+        if n != indent {
+            return Err("unexpected YAML indentation".into());
+        }
+        lines.next();
+        let mut p = Parser {
+            rest: line,
+            format: Format::Pnpm,
+        };
+        let key = if sequence {
+            p.expect("- ")?;
+            String::new()
+        } else {
+            p.key()?
+        };
+        let value = if p.rest.is_empty() || p.rest.starts_with('#') {
+            if lines.peek().is_some_and(|(n, _)| *n > indent) {
+                block(lines, depth + 1)?
+            } else {
+                Value::Null
+            }
+        } else {
+            let value = p.value(depth)?;
+            p.space()?;
+            if !p.rest.is_empty() && !p.rest.starts_with('#') {
+                return Err("unexpected YAML value".into());
+            }
+            value
+        };
+        if sequence {
+            items.push(value);
+        } else {
+            map.push((key, value));
+        }
+    }
+    if sequence {
+        Ok(Value::Array(items))
+    } else {
+        object(map)
+    }
+}
+
+fn object(map: Vec<(String, Value)>) -> Result<Value> {
+    let mut keys = std::collections::HashSet::new();
+    for (k, _) in &map {
+        if !keys.insert(k) {
+            return Err(format!("duplicate key {k}").into());
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    format: Format,
+}
+impl<'a> Parser<'a> {
+    fn take(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, token: &str) -> Result<()> {
+        if !self.take(token) {
+            return Err(format!("expected {token}").into());
+        }
+        Ok(())
+    }
+    fn space(&mut self) -> Result<()> {
+        loop {
+            self.rest = self.rest.trim_start();
+            if self.format != Format::Bun {
+                break;
+            }
+            if self.take("//") {
+                self.rest = self.rest.split_once('\n').map_or("", |(_, r)| r);
+            } else if self.take("/*") {
+                self.rest = self.rest.split_once("*/").ok_or("unclosed comment")?.1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn key(&mut self) -> Result<String> {
+        let key = if self.format == Format::Pnpm && !self.rest.starts_with(['"', '\'']) {
+            let (key, _) = self.rest.split_once(':').ok_or("missing YAML colon")?;
+            self.rest = &self.rest[key.len()..];
+            key.trim().to_owned()
+        } else {
+            self.string()?
+        };
+        self.space()?;
+        self.expect(":")?;
+        self.space()?;
+        Ok(key)
+    }
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        if depth > 96 {
+            return Err("document nesting too deep".into());
+        }
+        self.space()?;
+        let map = self.take("{");
+        if map || self.take("[") {
+            let end = if map { "}" } else { "]" };
+            let mut entries = Vec::new();
+            let mut items = Vec::new();
+            self.space()?;
+            if !self.take(end) {
+                loop {
+                    if map {
+                        entries.push((self.key()?, self.value(depth + 1)?));
+                    } else {
+                        items.push(self.value(depth + 1)?);
+                    }
+                    self.space()?;
+                    if self.take(end) {
+                        break;
+                    }
+                    self.expect(",")?;
+                    self.space()?;
+                    if self.format != Format::Json && self.take(end) {
+                        break;
+                    }
+                }
+            }
+            return if map {
+                object(entries)
+            } else {
+                Ok(Value::Array(items))
+            };
+        }
+        if self.rest.starts_with('"')
+            || (self.format == Format::Pnpm && self.rest.starts_with('\''))
+        {
+            return Ok(Value::String(self.string()?));
+        }
+        let mut end = self.rest.find([',', ']', '}']).unwrap_or(self.rest.len());
+        if self.format == Format::Pnpm {
+            end = end.min(self.rest.find(" #").unwrap_or(end));
+        } else {
+            end = end.min(
+                self.rest
+                    .find(|c: char| c.is_whitespace() || c == '/')
+                    .unwrap_or(end),
+            );
+        }
+        let token = self.rest[..end].trim();
+        self.rest = &self.rest[end..];
+        match token {
+            "" => Err("missing value".into()),
+            "null" => Ok(Value::Null),
+            "true" | "false" => Ok(Value::Literal(token.into())),
+            _ if number(token) => Ok(Value::Literal(token.into())),
+            _ if self.format == Format::Pnpm && !token.starts_with(['!', '&', '*', '|', '>']) => {
+                Ok(Value::string(token))
+            }
+            _ => Err(format!("unsupported value {token}").into()),
+        }
+    }
+
+    fn unit(&mut self) -> Result<u16> {
+        let digits = self.rest.get(..4).ok_or("short unicode escape")?;
+        self.rest = &self.rest[4..];
+        Ok(u16::from_str_radix(digits, 16)?)
+    }
+    fn string(&mut self) -> Result<String> {
+        let single = self.format == Format::Pnpm && self.take("'");
+        if !single {
+            self.expect("\"")?;
+        }
+        let mut s = String::new();
+        loop {
+            let end = if single {
+                self.rest.find('\'')
+            } else {
+                self.rest.find(['"', '\\'])
+            }
+            .ok_or("unclosed string")?;
+            let chunk = &self.rest[..end];
+            if chunk.bytes().any(|b| b < 32) {
+                return Err("control character in string".into());
+            }
+            s.push_str(chunk);
+            self.rest = &self.rest[end..];
+            if single {
+                self.expect("'")?;
+                if self.take("'") {
+                    s.push('\'');
+                    continue;
+                }
+                break;
+            }
+            if self.take("\"") {
+                break;
+            }
+            self.expect("\\")?;
+            let c = self.rest.chars().next().ok_or("short escape")?;
+            self.rest = &self.rest[c.len_utf8()..];
+            s.push(match c {
+                '"' | '\\' | '/' => c,
+                'b' => '\x08',
+                'f' => '\x0c',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let hi = self.unit()?;
+                    let code = if (0xd800..=0xdbff).contains(&hi) {
+                        self.expect("\\u")?;
+                        let lo = self.unit()?;
+                        if !(0xdc00..=0xdfff).contains(&lo) {
+                            return Err("invalid surrogate".into());
+                        }
+                        0x10000 + ((hi as u32 - 0xd800) << 10) + (lo as u32 - 0xdc00)
+                    } else {
+                        hi as u32
+                    };
+                    char::from_u32(code).ok_or("invalid unicode escape")?
+                }
+                _ => return Err("invalid string escape".into()),
+            });
+        }
+        Ok(s)
+    }
+}
+
+fn number(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (base, exp) = s
+        .split_once(['e', 'E'])
+        .map_or((s, None), |(a, b)| (a, Some(b)));
+    let (int, frac) = base
+        .split_once('.')
+        .map_or((base, None), |(a, b)| (a, Some(b)));
+    digits(int)
+        && (int == "0" || !int.starts_with('0'))
+        && frac.is_none_or(digits)
+        && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonc_preserves_urls_unicode_numbers_and_key_order() {
+        let source = r#"{
+            // Bun allows comments and trailing commas.
+            "url": "https://example.org/a/*b*/",
+            "emoji": "\uD83D\uDE00", /* inline */
+            "exports": {"import":"./esm.js","default":"./fallback.js"},
+            "number": -1.250e+6,
+        }"#;
+        assert!(parse(source, Format::Json).is_err());
+        let doc = parse(source, Format::Bun).unwrap();
+        assert_eq!(doc["emoji"].text().unwrap(), "😀");
+        assert_eq!(doc["url"].text().unwrap(), "https://example.org/a/*b*/");
+        assert_eq!(doc["exports"].entries().unwrap()[0].0, "import");
+        assert_eq!(parse(&doc.json(), Format::Json).unwrap(), doc);
+    }
+
+    #[test]
+    fn pnpm_mapping_and_flow_round_trip() {
+        let source = "lockfileVersion: '9.0'\npackages:\n  '@scope/a@1.0.0':\n    resolution: {integrity: abc, tarball: 'https://example.org/a.tgz'}\n    cpu: [arm64, x64]\n    os:\n      - linux\n      - darwin\n";
+        let doc = parse(source, Format::Pnpm).unwrap();
+        assert_eq!(parse(&doc.yaml(), Format::Pnpm).unwrap(), doc);
+    }
+
+    #[test]
+    fn malformed_documents_fail_closed() {
+        for s in [
+            r#"{"k":1,"k":2}"#,
+            r#""\udfff""#,
+            r#"["x",]"#,
+            "/*",
+            "1e",
+            "00",
+        ] {
+            assert!(parse(s, Format::Json).is_err(), "{s}");
+        }
+        assert!(parse(&"[".repeat(200), Format::Json).is_err());
+        assert!(parse("a:\n  b: 2\n c: 3", Format::Pnpm).is_err());
+    }
+}
