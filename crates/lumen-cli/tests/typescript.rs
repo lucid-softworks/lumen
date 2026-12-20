@@ -3,27 +3,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
-#[test]
-fn runs_commonjs_typescript_entry_and_dependency() {
+fn run(entry: &str, files: &[(&str, &str)]) -> String {
     let dir = std::env::temp_dir().join(format!(
         "lumen-typescript-test-{}-{}",
         std::process::id(),
         NEXT_DIR.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("value.ts"),
-        "const value: number = 41; module.exports = value;\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("main.cts"),
-        "const value: number = require('./value'); console.log(value + 1);\n",
-    )
-    .unwrap();
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).unwrap();
+    }
 
     let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
-        .arg(dir.join("main.cts"))
+        .arg(dir.join(entry))
         .output()
         .expect("run TypeScript entry");
     let _ = std::fs::remove_dir_all(&dir);
@@ -33,5 +25,86 @@ fn runs_commonjs_typescript_entry_and_dependency() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "42");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn runs_commonjs_typescript_entry_and_dependency() {
+    let entry = "const value: number = require('./value'); console.log(value + 1);";
+    let value = "const value: number = 41; module.exports = value;";
+    assert_eq!(
+        run("main.cts", &[("value.ts", value), ("main.cts", entry)]),
+        "42"
+    );
+}
+
+#[test]
+fn mts_is_esm_even_in_a_commonjs_package() {
+    let entry = "import { n } from './dep.mts'; const sum: number = n + 1; console.log(sum);";
+    let files = [
+        ("package.json", r#"{"type":"commonjs"}"#),
+        ("main.mts", entry),
+        ("dep.mts", "export const n: number = 41;"),
+    ];
+    assert_eq!(run("main.mts", &files), "42");
+}
+
+#[test]
+fn ts_module_keeps_esm_aliases_and_drops_type_imports() {
+    let entry = r#"
+        import type { Count } from './missing.ts';
+        import { type T, value as n } from './dep.ts';
+        import raw from './dep.ts' with { type: 'text' };
+        const answer: Count = n as T;
+        console.log(answer, raw.includes(': number'));
+    "#;
+    let files = [
+        ("package.json", r#"{"type":"module"}"#),
+        ("main.ts", entry),
+        (
+            "dep.ts",
+            "export type T = number; const n: number = 42; export { n as value };",
+        ),
+    ];
+    assert_eq!(run("main.ts", &files), "42 true");
+}
+
+#[test]
+fn js_entry_imports_typescript_statically_and_dynamically() {
+    let entry = r#"
+        import * as dep from './dep.ts';
+        const again = await import('./dep.ts');
+        const { add } = await import('./late.mts');
+        console.log(again === dep, add(dep.n));
+        try { await import('./bad.mts'); } catch (e) { console.log(e.code); }
+    "#;
+    let files = [
+        ("package.json", r#"{"type":"module"}"#),
+        ("main.mjs", entry),
+        ("dep.ts", "export const n: number = 41;"),
+        (
+            "late.mts",
+            "export function add(n: number): number { return n + 1; }",
+        ),
+        ("bad.mts", "export enum E { A }"),
+    ];
+    assert_eq!(
+        run("main.mjs", &files),
+        "true 42\nERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"
+    );
+}
+
+#[test]
+fn cts_can_require_synchronous_typescript_modules() {
+    let entry = "console.log(require('./one.mts').n + require('./two.ts').n);";
+    let files = [
+        ("package.json", r#"{"type":"module"}"#),
+        ("main.cts", entry),
+        ("one.mts", "export const n: number = 20;"),
+        ("two.ts", "export const n: number = 22;"),
+    ];
+    assert_eq!(run("main.cts", &files), "42");
 }

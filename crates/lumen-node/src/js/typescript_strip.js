@@ -90,10 +90,51 @@
     throw new SyntaxError(`Unterminated '${open}' in TypeScript source`);
   }
 
+  // A module alias uses the same "as" token as a type assertion. Protect the
+  // binding clause from the later passes, erasing only explicit type specifiers.
+  function moduleClause(source, chars, mask, token) {
+    function next(i) {
+      i = skipSpace(source, i);
+      while (source[i] === "/" && mask[i]) {
+        while (mask[i]) i++;
+        i = skipSpace(source, i);
+      }
+      return i;
+    }
+    let i = next(token.end);
+    if (token.value === "import") {
+      const binding = wordAt(source, mask, i);
+      if (binding) {
+        i = next(binding.end);
+        if (source[i] !== ",") return;
+        i = next(i + 1);
+      }
+    }
+    if (source[i] === "*") {
+      const alias = wordAt(source, mask, next(i + 1));
+      if (alias && alias.value === "as") mask.fill(1, i, alias.end);
+      return;
+    }
+    if (source[i] !== "{") return;
+    const close = matching(source, mask, i, "{", "}");
+    for (let start = next(i + 1); start < close;) {
+      let end = start;
+      while (end < close && (mask[end] || source[end] !== ",")) end++;
+      const first = wordAt(source, mask, start);
+      if (first && first.value === "type") {
+        const name = wordAt(source, mask, next(first.end));
+        if (name && name.value !== "as") blankRange(chars, start, end < close ? end + 1 : end);
+      }
+      start = next(end + 1);
+    }
+    mask.fill(1, i, close + 1);
+  }
+
   function eraseDeclarations(source, chars, mask) {
     for (let i = 0; i < source.length;) {
       const token = wordAt(source, mask, i);
       if (!token) { i++; continue; }
+      if (token.value === "import" || token.value === "export") moduleClause(source, chars, mask, token);
       if (["enum", "namespace"].includes(token.value)) throw syntaxError(`TypeScript ${token.value} declarations require transformation`);
       let start = i;
       let kind = token.value;
@@ -111,7 +152,7 @@
         const end = matching(source, mask, open, "{", "}") + 1;
         blankRange(chars, start, end);
         i = end;
-      } else if (kind === "type") {
+      } else if (kind === "type" && (token.value === "export" || idStart(source[skipSpace(source, cursor)]))) {
         const end = typeEnd(source, mask, cursor, ";\n");
         blankRange(chars, start, end + (source[end] === ";" ? 1 : 0));
         i = end + 1;

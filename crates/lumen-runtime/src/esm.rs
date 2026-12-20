@@ -6,9 +6,9 @@
 //! Resolution:
 //! - `node:x` or a bare builtin name -> a synthetic re-export module (precomputed in JS, so
 //!   named imports like `import { readFileSync } from "node:fs"` work).
-//! - relative/absolute -> a file on disk (`.mjs`/`.js`/`.json`/`.cjs`, directory index,
-//!   `package.json` `main`). `.js`/`.mjs` load as real ESM; `.json` and `.cjs` get a synthetic
-//!   default-export wrapper (`.cjs` bridges through the global CommonJS `require`).
+//! - relative/absolute -> a file on disk, directory index or `package.json` main. Explicit
+//!   `.mjs`/`.mts` and `.cjs`/`.cts` extensions set the module kind. For `.js` and `.ts`,
+//!   the nearest package decides. CommonJS modules bridge through the global `require`.
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
 //!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
@@ -125,7 +125,7 @@ fn resolve(
     if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
         let base = Path::new(referrer).parent()?.join(specifier);
         let file = resolve_file_or_dir(&normalize(&base))?;
-        // A relative `.js` file is CommonJS unless its nearest package.json is `type: module` —
+        // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
         // Node's own rule. (A misresolved-as-ESM CJS file would expose no named exports.)
         let cjs = !file_is_esm(&file);
         return load_as_module(&file, cjs);
@@ -314,49 +314,40 @@ fn package_is_esm(pkg_dir: &Path) -> bool {
         .is_some_and(|t| json_string_field(&t, "type").as_deref() == Some("module"))
 }
 
-/// Turn a resolved file into `(canonical_key, source)`. `.mjs`/`.js` are real ESM; `.json`
-/// and (when `cjs_default`) `.cjs`/CJS packages get a synthetic default-export wrapper.
+/// Resolve the canonical key and source. CommonJS dependencies get a wrapper.
 fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
     let key = std::fs::canonicalize(file)
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
         .into_owned();
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-    match ext {
+    let source = match ext {
         "json" => {
             // Route through JSON.parse rather than embedding the text as an expression: an
             // object literal would give `"__proto__"` keys prototype-SETTING semantics (a
             // pollution vector), where JSON.parse creates a plain own data property — the same
             // semantics as a `with { type: "json" }` import.
             let text = std::fs::read_to_string(file).ok()?;
-            Some((
-                key,
-                format!("export default JSON.parse({});", js_string_literal(&text)),
-            ))
+            format!("export default JSON.parse({});", js_string_literal(&text))
         }
-        // `.mjs` is always ESM regardless of package type; `.cjs` is always CommonJS.
-        "mjs" => Some((key.clone(), std::fs::read_to_string(file).ok()?)),
-        // `.jsx` is JSX-over-ESM: transpile to plain JS, then load as a module.
+        "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
-            let js = crate::jsx::transform(&text).unwrap_or(text);
-            Some((key, js))
+            crate::jsx::transform(&text).unwrap_or(text)
         }
-        "cjs" => Some((key.clone(), cjs_wrapper(&key, source_of(file)))),
-        _ if cjs_default => Some((key.clone(), cjs_wrapper(&key, source_of(file)))),
-        _ => {
-            let text = std::fs::read_to_string(file).ok()?;
-            Some((key, text))
-        }
-    }
+        "cjs" | "cts" => cjs_wrapper(&key, source_of(file)),
+        _ if cjs_default => cjs_wrapper(&key, source_of(file)),
+        _ => std::fs::read_to_string(file).ok()?,
+    };
+    Some((key, source))
 }
 
-/// Whether a resolved file loads as ESM: `.mjs` always, `.cjs` never, and `.js` per the nearest
-/// enclosing `package.json` `"type"` (absent ⇒ CommonJS, Node's default).
+/// Explicit module extensions override the package type. For `.js` and `.ts`, the nearest
+/// enclosing `package.json` selects ESM with `"type": "module"`, otherwise CommonJS.
 pub fn file_is_esm(file: &Path) -> bool {
     match file.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => true,
-        Some("cjs") => false,
+        Some("mjs" | "mts") => true,
+        Some("cjs" | "cts") => false,
         _ => {
             let mut dir = file.parent();
             while let Some(d) = dir {
