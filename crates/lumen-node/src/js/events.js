@@ -1,4 +1,4 @@
-// node:events — EventEmitter. Pure JS; the base class for streams, http servers, and req/res.
+// node:events — EventEmitter. The base class for streams, http servers, and req/res.
 // Covers the surface real-world code (Express and its deps) actually uses: on/once/emit,
 // prepend variants, removeListener/removeAllListeners, listeners/rawListeners/listenerCount,
 // the `newListener`/`removeListener` meta-events, `error` throw-if-unhandled, and captureRejections
@@ -20,33 +20,6 @@ class EventEmitter {
   }
   getMaxListeners() {
     return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
-  }
-
-  emit(type, ...args) {
-    const events = this._events;
-    const handler = events === undefined ? undefined : events[type];
-
-    if (handler === undefined) {
-      // An unhandled 'error' throws (Node's defining behavior).
-      if (type === "error") {
-        const err = args[0];
-        throw err instanceof Error ? err : Object.assign(new Error(`Unhandled 'error' event`), { context: err });
-      }
-      return false;
-    }
-
-    if (typeof handler === "function") {
-      const result = Reflect.apply(handler, this, args);
-      if (result != null && this[kCapture]) captureRejection(this, result);
-      return true;
-    }
-    // Copy so removeListener during dispatch doesn't disturb this emit.
-    const listeners = handler.slice();
-    for (let i = 0; i < listeners.length; ++i) {
-      const result = Reflect.apply(listeners[i], this, args);
-      if (result != null && this[kCapture]) captureRejection(this, result);
-    }
-    return true;
   }
 
   addListener(type, listener) {
@@ -151,6 +124,19 @@ class EventEmitter {
   }
 }
 
+// Native dispatch forwards the original argument slice to each listener.
+function lookupEvent(type) { return this[type]; }
+function captureResult(result) {
+  if (this[kCapture]) captureRejection(this, result);
+}
+function unhandledError(err) {
+  throw err instanceof Error ? err : Object.assign(new Error("Unhandled 'error' event"), { context: err });
+}
+Object.defineProperty(EventEmitter.prototype, "emit", {
+  value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
+  writable: true, configurable: true
+});
+
 EventEmitter.defaultMaxListeners = kDefaultMaxListeners;
 EventEmitter.EventEmitter = EventEmitter;
 const kCapture = Symbol("kCapture");
@@ -226,13 +212,14 @@ function addListener(target, type, listener, prepend) {
 }
 
 function onceWrap(target, type, listener) {
-  let fired = false;
-  function wrapped(...args) {
-    if (fired) return;
-    fired = true;
-    target.removeListener(type, wrapped);
+  // Clear the self-reference before removal, including reentrant removal.
+  let wrapped = (...args) => {
+    const self = wrapped;
+    if (!self) return;
+    wrapped = undefined;
+    target.removeListener(type, self);
     return Reflect.apply(listener, target, args);
-  }
+  };
   wrapped.listener = listener;
   return wrapped;
 }
