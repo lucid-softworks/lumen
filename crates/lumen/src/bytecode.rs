@@ -25,6 +25,7 @@ pub(crate) mod array_destructure;
 pub(crate) mod array_fold;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
+pub(crate) mod array_search;
 mod async_inline;
 mod call_site;
 mod call_spread;

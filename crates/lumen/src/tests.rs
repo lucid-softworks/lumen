@@ -19294,3 +19294,58 @@ fn jit_arrow_cache_preserves_closure_and_lexical_state() {
     "#;
     assert!(matches!(e.eval(src, false), Ok(Completion::Value(v)) if v == "50,49,49"));
 }
+
+#[test]
+fn dense_unshift_preserves_ownership_and_observable_writes() {
+    assert_eq!(
+        run(r#"
+        const a = Array.from({length: 64}, (_,n) => n), obj = {};
+        for (let k=0; k<50; k++) {
+            if (a.unshift(obj, k) !== 66 || a.shift() !== obj || a.shift() !== k) throw 1;
+            a.splice(4, 1, a.pop());
+            a.push(k);
+        }
+        const b = [1,,3];
+        b.unshift('x');
+        if (2 in b || b[3] !== 3) throw 2;
+        const c = [1,2];
+        Object.defineProperty(c, '0', {writable:false});
+        try { c.unshift(3); throw 3 } catch(e) { if (!(e instanceof TypeError)) throw e }
+        const d = [4,5];
+        let seen = 0;
+        Object.defineProperty(Array.prototype, '2', {set(v){seen = v}, configurable:true});
+        d.unshift(6);
+        delete Array.prototype[2];
+        [a.length,a[4],c.join(''),seen,d.length,2 in d].join()
+    "#),
+        "64,48,112,5,3,false"
+    );
+}
+
+#[test]
+fn array_search_rechecks_holes_callbacks_and_proxies() {
+    assert_eq!(
+        run(r#"
+        let a = [1,2,3,4], log = '';
+        const receiver = {};
+        a.some(function(x,k,o) {
+            if (this !== receiver || o !== a || arguments.length !== 3) throw 1;
+            if (!k) { delete a[1]; a[2] = 7; a.push(5) }
+            log += x;
+        }, receiver);
+        if (a.findIndex(x => x === undefined) !== 1 || !a.includes(undefined)) throw 2;
+        let key = 5, eq = x => x === key;
+        for (let j=0; j<30; j++) if (![5].some(eq)) throw 3;
+        Object.defineProperty(a, 1, {get(){ key=7; return 6 }});
+        if (a.find(eq) !== 7) throw 4;
+        let p = new Proxy([2,,3], {
+            has(o,k){ log += 'h'+k; return k in o },
+            get(o,k){ if(k !== 'length') log += 'g'+k; return o[k] }
+        });
+        Array.prototype.every.call(p, x => x !== 3);
+        Array.prototype.includes.call(p, undefined);
+        log
+    "#),
+        "174h0g0h1h2g2g0g1"
+    );
+}

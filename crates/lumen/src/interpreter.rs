@@ -12,6 +12,7 @@ pub(crate) mod call_entry;
 mod constructor_body;
 mod deep_property;
 mod element_access;
+pub(crate) mod field_method;
 mod fresh_call;
 mod this_binding;
 pub(crate) use bindings::BindingLayout;
@@ -7328,10 +7329,18 @@ impl Interp {
         is_construct: bool,
         fn_obj: &Gc,
     ) -> Result<Value, Abrupt> {
-        #[cfg(feature = "embed")]
-        if !is_construct && func.body.native.is_some() && func.is_method {
-            if let Some(result) =
-                crate::native::properties::field_method(self, func, &closure, &this, args)
+        // Share the linked runtime's field operations with hot methods that
+        // bytecode cannot lower (notably private names and super references).
+        if !is_construct
+            && func.is_method
+            && (func.body.native.is_some()
+                || (self.tier != crate::bytecode::Tier::Interp
+                    && matches!(func.code.get(), Some(None))))
+            && !self.multi_realm()
+            && !closure.borrow().under_with
+        {
+            if let Some(result) = field_method::field_method(self, func, &closure, &this, args)
+                .or_else(|| field_method::forward_super(self, func, &closure, &this, args))
             {
                 return Ok(result);
             }

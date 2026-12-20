@@ -2356,7 +2356,7 @@ impl Interp {
         false
     }
 
-    fn peek_binding(&self, name: &str, env: &Env) -> Option<Value> {
+    pub(crate) fn peek_binding(&self, name: &str, env: &Env) -> Option<Value> {
         let mut cur = Some(env.clone());
         while let Some(s) = cur {
             let b = s.borrow();

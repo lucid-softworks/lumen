@@ -5214,6 +5214,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             if len + n > 9007199254740991 {
                 return Err(i.make_error("TypeError", "unshift result is too long"));
             }
+            if len + n <= MAX_ARRAY_OP_LEN as u64
+                && try_dense_splice(i, &o, len as usize, 0, 0, args)
+            {
+                return Ok(Value::Num((len + n) as f64));
+            }
             for k in (0..len).rev() {
                 let from = k.to_string();
                 let to = (k + n).to_string();
@@ -5329,8 +5334,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             }
         };
         let ov = Value::Obj(o.clone());
+        let direct = direct_search_array(i, &o);
         while k < len {
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
+            let v = match direct.then(|| own_search_element(&o, k as usize)).flatten() {
+                Some(v) => v,
+                None => ab(i.get_member(&ov, &k.to_string()))?,
+            };
             if same_value_zero(&v, &target) {
                 return Ok(Value::Bool(true));
             }
@@ -6191,6 +6200,18 @@ pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Res
     Ok(a)
 }
 
+fn direct_search_array(i: &Interp, o: &Gc) -> bool {
+    matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
+}
+
+fn own_search_element(o: &Gc, k: usize) -> Option<Value> {
+    o.borrow()
+        .props
+        .get_index(u32::try_from(k).ok()?)
+        .filter(|p| !p.accessor())
+        .map(Property::value)
+}
+
 fn array_find(
     i: &mut Interp,
     this: Value,
@@ -6206,14 +6227,34 @@ fn array_find(
         return Err(i.make_error("TypeError", "predicate is not callable"));
     }
     let cb_this = arg(args, 1);
+    let direct = direct_search_array(i, &o);
+    let unary = i.unary_map_arrow(&cb);
+    if direct && unary {
+        if let Some(hit) = crate::bytecode::array_search::search(i, &o, &cb, len, from_last, false)
+        {
+            return Ok(match hit {
+                Some((_, v)) if want_value => v,
+                Some((k, _)) => Value::Num(k as f64),
+                None if want_value => Value::Undefined,
+                None => Value::Num(-1.0),
+            });
+        }
+    }
     for step in 0..len {
         let k = if from_last { len - 1 - step } else { step };
-        let v = ab(i.get_member(&ov, &k.to_string()))?;
-        let r = ab(i.call(
-            cb.clone(),
-            cb_this.clone(),
-            &[v.clone(), Value::Num(k as f64), ov.clone()],
-        ))?;
+        let v = match direct.then(|| own_search_element(&o, k)).flatten() {
+            Some(v) => v,
+            None => ab(i.get_member(&ov, &k.to_string()))?,
+        };
+        let r = if unary {
+            ab(i.call_unary_map_arrow(&cb, v.clone()))?
+        } else {
+            ab(i.call(
+                cb.clone(),
+                cb_this.clone(),
+                &[v.clone(), Value::Num(k as f64), ov.clone()],
+            ))?
+        };
         if i.to_boolean(&r) {
             return Ok(if want_value { v } else { Value::Num(k as f64) });
         }
@@ -6239,16 +6280,33 @@ fn array_some_every(
     }
     let cb_this = arg(args, 1);
     let ov = Value::Obj(o.clone());
-    for k in 0..len {
-        if !ab(i.js_has_property(&ov, &k.to_string()))? {
-            continue; // skip holes
+    let direct = direct_search_array(i, &o);
+    let unary = i.unary_map_arrow(&cb);
+    if direct && unary {
+        if let Some(hit) = crate::bytecode::array_search::search(i, &o, &cb, len, false, every) {
+            return Ok(Value::Bool(hit.is_some() != every));
         }
-        let v = ab(i.get_member(&ov, &k.to_string()))?;
-        let r = ab(i.call(
-            cb.clone(),
-            cb_this.clone(),
-            &[v, Value::Num(k as f64), ov.clone()],
-        ))?;
+    }
+    for k in 0..len {
+        let v = match direct.then(|| own_search_element(&o, k)).flatten() {
+            Some(v) => v,
+            None => {
+                let key = k.to_string();
+                if !ab(i.js_has_property(&ov, &key))? {
+                    continue;
+                }
+                ab(i.get_member(&ov, &key))?
+            }
+        };
+        let r = if unary {
+            ab(i.call_unary_map_arrow(&cb, v))?
+        } else {
+            ab(i.call(
+                cb.clone(),
+                cb_this.clone(),
+                &[v, Value::Num(k as f64), ov.clone()],
+            ))?
+        };
         let b = i.to_boolean(&r);
         if every && !b {
             return Ok(Value::Bool(false));
@@ -6311,6 +6369,33 @@ fn flatten_into(
     Ok(target_index)
 }
 
+fn try_dense_splice(
+    i: &Interp,
+    o: &Gc,
+    len: usize,
+    start: usize,
+    delete_count: usize,
+    items: &[Value],
+) -> bool {
+    if i.ordinary_get_ptr(Rc::as_ptr(o) as usize) && i.array_prototypes_unshadowed() {
+        let mut array = o.borrow_mut();
+        if matches!(array.exotic, Exotic::Array)
+            && array.extensible
+            && array
+                .proto
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
+            && array
+                .props
+                .splice_dense(len, start, delete_count, items)
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     let ov = Value::Obj(o.clone());
@@ -6342,21 +6427,15 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
     ab(i.set_member(&removed, "length", Value::Num(delete_count as f64)))?;
     // Species, getters and result setters can all mutate the receiver. Prove
     // the current layout only after the last potentially observable call.
-    if i.ordinary_get_ptr(Rc::as_ptr(&o) as usize) && i.array_prototypes_unshadowed() {
-        let mut array = o.borrow_mut();
-        if matches!(array.exotic, Exotic::Array)
-            && array.extensible
-            && array
-                .proto
-                .as_ref()
-                .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
-            && array
-                .props
-                .splice_dense(len as usize, start as usize, delete_count as usize, items)
-                .is_some()
-        {
-            return Ok(removed);
-        }
+    if try_dense_splice(
+        i,
+        &o,
+        len as usize,
+        start as usize,
+        delete_count as usize,
+        items,
+    ) {
+        return Ok(removed);
     }
     let item_count = items.len() as i64;
     // Shift the trailing elements (preserving holes) to open or close the gap.
