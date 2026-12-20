@@ -75,11 +75,11 @@ impl Field<'_> {
     /// Validate it even on a hit, since the next row can have a different
     /// layout. Only the position is cached, never a value or descriptor.
     #[inline]
-    fn read(&mut self, props: &Props) -> Option<Value> {
+    fn read<'p>(&mut self, props: &'p Props) -> Option<&'p Property> {
         if let Some((slot, expected)) = &self.cached {
             if let Some((key, prop)) = props.entry_at(*slot) {
                 if Rc::ptr_eq(key, expected) {
-                    return (!prop.accessor()).then(|| prop.value());
+                    return (!prop.accessor()).then_some(prop);
                 }
             }
         }
@@ -89,7 +89,34 @@ impl Field<'_> {
             return None;
         }
         self.cached = Some((slot, key.clone()));
-        Some(prop.value())
+        Some(prop)
+    }
+
+    /// Fields are stored leaf first. Hold the containing property borrow
+    /// through each child read so no intermediate Rc needs to be cloned.
+    fn number(fields: &mut [Self], p: &Property) -> Option<f64> {
+        #[inline]
+        fn numeric(p: &Property) -> Option<f64> {
+            let bits = p.packed_bits();
+            let n = f64::from_bits(bits);
+            // Other NaN patterns encode non-number values.
+            (!n.is_nan() || bits == PACK_CANON_NAN).then_some(n)
+        }
+        let Some((field, rest)) = fields.split_last_mut() else {
+            return numeric(p);
+        };
+        p.with_object(|obj| {
+            let b = obj.borrow();
+            if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || !b.props.eager_storage() {
+                return None;
+            }
+            let child = field.read(&b.props)?;
+            if rest.is_empty() {
+                numeric(child)
+            } else {
+                Self::number(rest, child)
+            }
+        })?
     }
 }
 
@@ -139,7 +166,8 @@ impl<'a> Fold<'a> {
     /// loop's GC poll. No JS allocation or call can occur during the scan.
     /// On a miss even the first iteration is still safe to execute normally.
     pub(super) fn dense(&mut self, i: &Interp, env: &Env, array: &Gc) -> Option<Value> {
-        if i.short_circuit || !array.borrow().props.eager_storage() {
+        // Bound nested shared borrows independently of source expression depth.
+        if i.short_circuit || self.fields.len() > 16 || !array.borrow().props.eager_storage() {
             return None;
         }
         let len = crate::bytecode::array_destructure::array_length(array)?;
@@ -153,25 +181,9 @@ impl<'a> Fold<'a> {
             return None;
         };
         let complete = array.borrow().props.all_indexed_data(len, |_, element| {
-            let mut rhs = element.value();
-            for field in self.fields.iter_mut().rev() {
-                let Value::Obj(obj) = &rhs else { return false };
-                let value = {
-                    let b = obj.borrow();
-                    if !b.ic_plain.get()
-                        || !matches!(b.exotic, Exotic::None)
-                        || !b.props.eager_storage()
-                    {
-                        return false;
-                    }
-                    let Some(value) = field.read(&b.props) else {
-                        return false;
-                    };
-                    value
-                };
-                rhs = value;
-            }
-            let Value::Num(n) = rhs else { return false };
+            let Some(n) = Field::number(&mut self.fields, element) else {
+                return false;
+            };
             acc = self.op.apply(acc, n);
             true
         });
@@ -369,4 +381,51 @@ pub(super) fn run(
         }
     }
     Some(Ok(completion))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn borrowed_fields_handle_cycles_tags_and_observable_misses() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(
+                    r#"
+                const obj = {x:2}; obj.self=obj;
+                const rows = [obj, obj, {self:{x:3}}];
+                let n=0;
+                for (const r of rows) n += r.self.x;
+                if (n!==7) throw 'cycle';
+                let calls=0, seen;
+                const proto = {get x(){calls++; seen=n; $262.gc(); return 4;}};
+                rows[1]={self:Object.create(proto)};
+                rows[2].self=new Proxy({x:5},{get(t,k){calls++;return t[k]}});
+                n=0;
+                for (const r of rows) n += r.self.x;
+                if (n!==11 || calls!==2 || seen!==2) throw 'observability';
+                n=0;
+                for (const r of [{x:1},{x:'2'},{x:null},{x:false}]) n += r.x;
+                if(n!=='12nullfalse') throw 'coercion';
+                n=1;
+                for (const r of [{x:-0}]) n *= r.x;
+                if(!Object.is(n,-0)) throw 'negative zero';
+                n=0;
+                for (const r of [{x:NaN},{x:1}]) n += r.x;
+                if(!Number.isNaN(n)) throw 'NaN';
+                'ok'
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(result, Completion::Value(ref s) if s=="ok"),
+                "{tier:?}"
+            );
+        }
+    }
 }

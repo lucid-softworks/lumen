@@ -854,34 +854,36 @@ impl Object {
 
     #[inline(always)]
     fn allocate(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
-        GC_STATE.with(|current| {
-            let state = current.borrow();
-            state.live.set(state.live.get() + 1);
-            let mut reg = state.registry.borrow_mut();
-            let slot = match reg.free.pop() {
-                Some(slot) => slot,
-                None => {
-                    let slot = reg.entries.len();
-                    reg.entries.push(std::ptr::null());
-                    slot
-                }
-            };
-            let slot_u32: u32 = slot.try_into().expect("object registry exceeded u32 slots");
-            let obj = Rc::new(RefCell::new(Object {
-                proto,
-                props,
-                extensible: true,
-                call: Callable::None,
-                exotic,
-                ic_plain: Cell::new(true),
-                is_constructor: false,
-                gc_mark: Cell::new(false),
-                gc_internal: Cell::new(slot_u32),
-                gc_owner: state.clone(),
-            }));
-            reg.entries[slot] = Rc::as_ptr(&obj);
-            obj
-        })
+        GC_STATE.with(|current| Self::allocate_in(&current.borrow(), proto, props, exotic))
+    }
+
+    #[inline(always)]
+    fn allocate_in(state: &Rc<GcState>, proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
+        state.live.set(state.live.get() + 1);
+        let mut reg = state.registry.borrow_mut();
+        let slot = match reg.free.pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = reg.entries.len();
+                reg.entries.push(std::ptr::null());
+                slot
+            }
+        };
+        let slot_u32: u32 = slot.try_into().expect("object registry exceeded u32 slots");
+        let obj = Rc::new(RefCell::new(Object {
+            proto,
+            props,
+            extensible: true,
+            call: Callable::None,
+            exotic,
+            ic_plain: Cell::new(true),
+            is_constructor: false,
+            gc_mark: Cell::new(false),
+            gc_internal: Cell::new(slot_u32),
+            gc_owner: state.clone(),
+        }));
+        reg.entries[slot] = Rc::as_ptr(&obj);
+        obj
     }
 }
 
@@ -958,6 +960,13 @@ pub(crate) fn gc_context() -> GcContext {
 }
 
 impl GcContext {
+    /// Allocate within a synchronous batch without consulting TLS for each
+    /// record. No registry borrow survives the allocation or spans a GC poll.
+    #[inline]
+    pub(crate) fn plain_object(&self, proto: &Gc, props: Props) -> Gc {
+        Object::allocate_in(&self.0, Some(proto.clone()), props, Exotic::None)
+    }
+
     pub(crate) fn enter(self) -> GcContextGuard {
         GC_STATE.with(|current| GcContextGuard(Some(current.replace(self.0))))
     }

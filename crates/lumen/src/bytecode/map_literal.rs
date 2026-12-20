@@ -4,7 +4,7 @@
 use super::{Chunk, Op, Tier};
 use crate::{
     interpreter::{Completion, Env, Interp, MAX_EVAL_DEPTH},
-    value::{Callable, Exotic, Gc, Object, Props, Value},
+    value::{gc_context, Callable, Gc, Props, Value},
 };
 
 enum Field {
@@ -161,6 +161,7 @@ pub(crate) fn run(
     // The stack program consumes each nested object exactly once. Move
     // children into their parents without allocating an operand stack per row.
     let mut objects: Vec<Option<Gc>> = vec![None; plan.records.len()];
+    let heap = gc_context();
     for n in input {
         if let Err(e) = i.gc_check_amortized() {
             return Some(Err(e));
@@ -184,11 +185,7 @@ pub(crate) fn run(
                         Field::Number(k) => Value::Num(nums[k]),
                         Field::Child(k) => Value::Obj(objects[k].take().unwrap()),
                     }));
-            objects[index] = Some(Object::new_with_parts(
-                Some(i.object_proto.clone()),
-                props,
-                Exotic::None,
-            ));
+            objects[index] = Some(heap.plain_object(&i.object_proto, props));
         }
         let root = objects.last_mut().unwrap().take().unwrap();
         rows.push(Value::Obj(root));
@@ -275,5 +272,36 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Completion::Value(s) if s == "4,0,6,false"));
         assert_eq!(super::HITS.with(|n| n.get()), 1);
+    }
+    #[test]
+    fn record_batch_survives_collection_between_rows() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Bytecode);
+        engine.set_tier_threshold(0);
+        engine
+            .eval(
+                r#"
+            const input = Array.from({length:2048}, (_, i) => i);
+            const make = x => ({id:x, nested:{v:x+1}});
+            make(0);
+        "#,
+                false,
+            )
+            .unwrap();
+        let threshold = crate::value::live_objects() + 1024;
+        engine.interp.gc_next = threshold;
+        super::HITS.with(|n| n.set(0));
+        let result = engine
+            .eval(
+                r#"
+            const batch=input.map(make);
+            [batch[0].nested.v,batch[512].nested.v,batch[2047].nested.v].join(',')
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s=="1,513,2048"));
+        assert_eq!(super::HITS.with(|n| n.get()), 1);
+        assert!(engine.interp.gc_next > threshold);
     }
 }
