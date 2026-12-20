@@ -84,7 +84,14 @@ fn registry(requests: usize) -> String {
         let bytes = package(name, version, code);
         let integrity = lumen_node::sha512_base64(&bytes);
         metadata.entry(name).or_default().push(format!(r#""{version}":{{"dependencies":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{base}{path}"}}}}"#));
-        responses.insert(path, if name == "broken" { vec![0] } else { bytes });
+        responses.insert(
+            path,
+            if name == "broken" {
+                package(name, version, "tampered")
+            } else {
+                bytes
+            },
+        );
     }
     for (name, versions) in metadata {
         let latest = if name == "leaf" { "2.0.0" } else { "1.0.0" };
@@ -175,12 +182,16 @@ fn shared_files_isolated_versions_and_offline_reinstall() {
     let first = fs::metadata(a.join(file)).unwrap();
     let second = fs::metadata(b.join(file)).unwrap();
     assert_eq!((first.dev(), first.ino()), (second.dev(), second.ino()));
-    assert_eq!(first.nlink(), 3);
+    assert_eq!(first.nlink(), 2);
+    assert_eq!(
+        fs::canonicalize(a.join(file)).unwrap(),
+        fs::canonicalize(b.join(file)).unwrap()
+    );
     assert!(first.permissions().readonly());
-    assert!(!a.join("node_modules/.lumen/leaf@1.0.0").exists());
+    assert!(!a.join("node_modules/.lumen/graph/leaf@1.0.0").exists());
     cli(&b, &base, &["remove", "@scope/parent", "--offline"], true);
     assert!(!b.join("node_modules/@scope/parent").is_symlink());
-    assert!(!b.join("node_modules/.lumen/leaf@1.1.0").exists());
+    assert!(!b.join("node_modules/.lumen/graph/leaf@1.1.0").exists());
     assert!(a.join(file).is_file());
     fs::write(b.join("package.json"), manifest).unwrap();
     assert!(cli(&b, &base, &["install", "--frozen-lockfile"], false).contains("differs"));
@@ -388,4 +399,74 @@ fn unchanged_tree_repair_and_indexed_reinstall() {
     fs::remove_dir_all(tree).unwrap();
     install();
     assert_eq!(fs::read_to_string(file).unwrap(), "module.exports = 2;");
+}
+
+#[test]
+fn concurrent_projects_repair_corrupt_plan_without_network() {
+    let root = TempDir::new();
+    let seed = root.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let base = registry(4);
+    cli(&seed, &base, &["add", "@scope/parent"], true);
+    let tree = fs::canonicalize(seed.join("node_modules/.lumen/graph")).unwrap();
+    fs::write(tree.join("plan"), b"truncated").unwrap();
+    let projects: Vec<_> = (0..4)
+        .map(|i| {
+            let project = root.path().join(format!("app-{i}"));
+            fs::create_dir(&project).unwrap();
+            for file in ["package.json", "lumen.lock"] {
+                fs::copy(seed.join(file), project.join(file)).unwrap();
+            }
+            project
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for dir in &projects {
+            scope.spawn(|| {
+                cli(
+                    dir,
+                    &base,
+                    &["install", "--offline", "--frozen-lockfile"],
+                    true,
+                )
+            });
+        }
+    });
+    assert!(fs::metadata(tree.join("plan")).unwrap().len() > 88);
+    for dir in &projects {
+        assert_eq!(
+            fs::canonicalize(dir.join("node_modules/.lumen/graph")).unwrap(),
+            tree
+        );
+        assert!(dir.join("node_modules/@scope/parent/index.js").is_file());
+    }
+    assert!(cli(
+        &seed,
+        &base,
+        &["install", "--offline", "--frozen-lockfile"],
+        true
+    )
+    .contains("Already up to date"));
+    fs::write(seed.join("lumen.lock"), "invalid lock").unwrap();
+    assert!(cli(
+        &seed,
+        &base,
+        &["install", "--offline", "--frozen-lockfile"],
+        false
+    )
+    .contains("invalid lumen.lock"));
+}
+
+#[test]
+fn damaged_download_does_not_publish_staged_files() {
+    let root = TempDir::new();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(2);
+    assert!(cli(&dir, &base, &["add", "broken"], false).contains("integrity mismatch"));
+    let store = root.path().join("store");
+    for name in ["graphs", "index"] {
+        assert_eq!(fs::read_dir(store.join(name)).unwrap().count(), 0);
+    }
+    assert!(!dir.join("node_modules").exists());
 }

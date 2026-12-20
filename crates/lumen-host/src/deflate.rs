@@ -15,7 +15,7 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-fn crc32_table() -> [u32; 256] {
+const fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut n = 0;
     while n < 256 {
@@ -42,10 +42,10 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// CRC-32 continued from a prior checksum `seed` (0 to start fresh) — the form `node:zlib.crc32`
 /// exposes so callers can chain checksums across chunks.
 pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
-    let table = crc32_table();
+    static TABLE: [u32; 256] = crc32_table();
     let mut crc = seed ^ 0xffff_ffff;
     for &byte in data {
-        crc = table[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
+        crc = TABLE[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc ^ 0xffff_ffff
 }
@@ -53,45 +53,49 @@ pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
 // ---- bit reader (LSB-first, per DEFLATE) ------------------------------------------------------
 
 struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
+    data: &'a mut dyn std::io::Read,
     bit_buf: u32,
     bit_cnt: u32,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a mut dyn std::io::Read) -> Self {
         BitReader {
             data,
-            pos: 0,
             bit_buf: 0,
             bit_cnt: 0,
         }
     }
-    fn bit(&mut self) -> Result<u32, String> {
-        if self.bit_cnt == 0 {
-            if self.pos >= self.data.len() {
-                return Err("inflate: unexpected end of input".into());
+
+    fn fill(&mut self, n: u32) -> Result<(), String> {
+        while self.bit_cnt < n {
+            let mut byte = [0];
+            if self.data.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+                break;
             }
-            self.bit_buf = self.data[self.pos] as u32;
-            self.pos += 1;
-            self.bit_cnt = 8;
+            self.bit_buf |= u32::from(byte[0]) << self.bit_cnt;
+            self.bit_cnt += 8;
         }
-        let b = self.bit_buf & 1;
-        self.bit_buf >>= 1;
-        self.bit_cnt -= 1;
-        Ok(b)
+        Ok(())
     }
+
+    fn bit(&mut self) -> Result<u32, String> {
+        self.bits(1)
+    }
+
     fn bits(&mut self, n: u32) -> Result<u32, String> {
-        let mut v = 0;
-        for i in 0..n {
-            v |= self.bit()? << i;
+        self.fill(n)?;
+        if self.bit_cnt < n {
+            return Err("inflate: unexpected end of input".into());
         }
+        let v = self.bit_buf & ((1 << n) - 1);
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
         Ok(v)
     }
     fn align_to_byte(&mut self) {
-        self.bit_buf = 0;
-        self.bit_cnt = 0;
+        self.bit_buf >>= self.bit_cnt % 8;
+        self.bit_cnt -= self.bit_cnt % 8;
     }
 }
 
@@ -99,6 +103,7 @@ impl<'a> BitReader<'a> {
 
 /// Canonical Huffman decode table built from per-symbol code lengths.
 struct Huffman {
+    short: [u16; 256],
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -121,9 +126,37 @@ impl Huffman {
                 offsets[len as usize] += 1;
             }
         }
-        Huffman { counts, symbols }
+        // Lookup the common short codes in one step. Deflate stores codes MSB
+        // first inside a little-endian bit stream.
+        let mut short = [0; 256];
+        let mut code = 0usize;
+        let mut index = 0;
+        for (len, &count) in counts.iter().enumerate().take(9).skip(1) {
+            for _ in 0..count {
+                let prefix = (code as u8).reverse_bits() as usize >> (8 - len);
+                for slot in short[prefix..].iter_mut().step_by(1 << len) {
+                    *slot = (symbols[index] << 4) | len as u16;
+                }
+                code += 1;
+                index += 1;
+            }
+            code <<= 1;
+        }
+        Huffman {
+            counts,
+            symbols,
+            short,
+        }
     }
     fn decode(&self, reader: &mut BitReader) -> Result<u16, String> {
+        reader.fill(8)?;
+        let entry = self.short[(reader.bit_buf & 255) as usize];
+        let len = u32::from(entry & 15);
+        if len != 0 && len <= reader.bit_cnt {
+            reader.bit_buf >>= len;
+            reader.bit_cnt -= len;
+            return Ok(entry >> 4);
+        }
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -175,14 +208,37 @@ fn fixed_huffman() -> (Huffman, Huffman) {
     (Huffman::new(&lit_lengths), Huffman::new(&dist_lengths))
 }
 
+struct Window<'a> {
+    data: Vec<u8>,
+    sent: usize,
+    limit: usize,
+    emit: &'a mut dyn FnMut(&[u8]) -> Result<(), String>,
+}
+
+impl Window<'_> {
+    fn flush(&mut self) -> Result<(), String> {
+        (self.emit)(&self.data[self.sent..])?;
+        // Only the last 32 KiB can be referenced by subsequent matches.
+        let discard = self.data.len().saturating_sub(32768);
+        self.data.drain(..discard);
+        self.limit -= discard;
+        self.sent = self.data.len();
+        Ok(())
+    }
+}
+
 fn inflate_block(
     reader: &mut BitReader,
-    out: &mut Vec<u8>,
+    window: &mut Window,
     lit: &Huffman,
     dist: &Huffman,
-    limit: usize,
 ) -> Result<(), String> {
     loop {
+        if window.data.len() >= 65536 {
+            window.flush()?;
+        }
+        let out = &mut window.data;
+        let limit = window.limit;
         let sym = lit.decode(reader)?;
         if sym != 256 && out.len() >= limit {
             return Err("inflate: output too large".into());
@@ -207,8 +263,9 @@ fn inflate_block(
                     return Err("inflate: output too large".into());
                 }
                 let start = out.len() - distance;
-                for k in 0..length {
-                    out.push(out[start + k]);
+                let end = out.len() + length;
+                while out.len() < end {
+                    out.extend_from_within(start..out.len().min(start + end - out.len()));
                 }
             }
             _ => return Err("inflate: invalid literal/length symbol".into()),
@@ -222,40 +279,60 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn inflate_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut reader = BitReader::new(data);
     let mut out = Vec::new();
+    inflate_to(&mut BitReader::new(&mut &*data), limit, &mut |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn inflate_to(
+    reader: &mut BitReader,
+    limit: usize,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut window = Window {
+        data: Vec::with_capacity(8192),
+        sent: 0,
+        limit,
+        emit,
+    };
     loop {
         let final_block = reader.bit()?;
         let btype = reader.bits(2)?;
         match btype {
             0 => {
                 reader.align_to_byte();
-                if reader.pos + 4 > data.len() {
-                    return Err("inflate: truncated stored block".into());
+                let len = reader.bits(16)? as usize;
+                if reader.bits(16)? as usize != (len ^ 65535) {
+                    return Err("inflate: invalid stored length".into());
                 }
-                let len = data[reader.pos] as usize | ((data[reader.pos + 1] as usize) << 8);
-                reader.pos += 4; // LEN + NLEN
-                if reader.pos + len > data.len() {
-                    return Err("inflate: stored block overruns input".into());
-                }
-                if len > limit - out.len() {
+                if len > window.limit - window.data.len() {
                     return Err("inflate: output too large".into());
                 }
-                out.extend_from_slice(&data[reader.pos..reader.pos + len]);
-                reader.pos += len;
+                let start = window.data.len();
+                window.data.resize(start + len, 0);
+                reader
+                    .data
+                    .read_exact(&mut window.data[start..])
+                    .map_err(|e| e.to_string())?;
+                if window.data.len() >= 65536 {
+                    window.flush()?;
+                }
             }
             1 => {
                 let (lit, dist) = fixed_huffman();
-                inflate_block(&mut reader, &mut out, &lit, &dist, limit)?;
+                inflate_block(reader, &mut window, &lit, &dist)?;
             }
             2 => {
-                let (lit, dist) = read_dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &lit, &dist, limit)?;
+                let (lit, dist) = read_dynamic_tables(reader)?;
+                inflate_block(reader, &mut window, &lit, &dist)?;
             }
             _ => return Err("inflate: reserved block type".into()),
         }
         if final_block == 1 {
-            return Ok(out);
+            return window.flush();
         }
     }
 }
@@ -490,6 +567,55 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Stream one gzip member with bounded history and verify its trailer. The caller
+/// must keep the output private until this returns and archive integrity passes.
+pub fn gzip_stream(
+    input: &mut dyn std::io::Read,
+    limit: usize,
+    mut emit: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Read;
+    let mut input = std::io::BufReader::new(input);
+    let mut header = [0; 10];
+    input.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let flags = header[3];
+    if header[..3] != [31, 139, 8] || flags & 224 != 0 {
+        return Err("invalid gzip header".into());
+    }
+    let mut reader = BitReader::new(&mut input);
+    if flags & 4 != 0 {
+        for _ in 0..reader.bits(16)? {
+            reader.bits(8)?;
+        }
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            while reader.bits(8)? != 0 {}
+        }
+    }
+    if flags & 2 != 0 {
+        reader.bits(16)?;
+    }
+    let mut crc = 0;
+    let mut size = 0u32;
+    inflate_to(&mut reader, limit, &mut |bytes| {
+        crc = crc32_from(crc, bytes);
+        size = size.wrapping_add(bytes.len() as u32);
+        emit(bytes)
+    })?;
+    reader.align_to_byte();
+    for expected in [crc, size] {
+        let value = reader.bits(16)? | (reader.bits(16)? << 16);
+        if value != expected {
+            return Err("invalid gzip trailer".into());
+        }
+    }
+    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing gzip data".into());
+    }
+    Ok(())
+}
+
 pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     gzip_decompress_limited(data, usize::MAX)
 }
@@ -543,6 +669,25 @@ mod tests {
         assert_eq!(inflate(&deflate(data)).unwrap(), data, "raw deflate");
         assert_eq!(zlib_decompress(&zlib_compress(data)).unwrap(), data, "zlib");
         assert_eq!(gzip_decompress(&gzip_compress(data)).unwrap(), data, "gzip");
+    }
+
+    #[test]
+    fn streamed_gzip_retains_history_and_checks_trailer() {
+        let original: Vec<u8> = (0..260_000).map(|i| (i % 251) as u8).collect();
+        let mut archive = gzip_compress(&original);
+        let mut parts = Vec::new();
+        gzip_stream(&mut archive.as_slice(), original.len(), |data| {
+            parts.push(data.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(parts.len() > 2);
+        assert_eq!(parts.concat(), original);
+        assert!(gzip_stream(&mut archive.as_slice(), original.len() - 1, |_| Ok(())).is_err());
+        let trailer = archive.len() - 8;
+        archive[trailer] ^= 1;
+        assert!(gzip_stream(&mut archive.as_slice(), original.len(), |_| Ok(())).is_err());
+        assert!(gzip_stream(&mut &archive[..trailer], original.len(), |_| Ok(())).is_err());
     }
 
     #[test]

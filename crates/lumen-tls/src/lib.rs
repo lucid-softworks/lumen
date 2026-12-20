@@ -172,8 +172,7 @@ impl Api {
 
 pub struct TlsStream {
     stream: TcpStream,
-    api: Api,
-    context: *mut SslCtx,
+    api: std::sync::Arc<Context>,
     ssl: *mut Ssl,
     _alpn_config: Option<Box<AlpnConfig>>,
 }
@@ -237,7 +236,49 @@ impl TlsStream {
         protocols: &[String],
         verify_peer: bool,
     ) -> Result<Self, String> {
-        let fd = socket_fd(&stream)?;
+        ClientContext::new(verify_peer)?.handshake(stream, hostname, protocols)
+    }
+}
+
+struct Context {
+    api: Api,
+    context: *mut SslCtx,
+}
+
+// SAFETY: The library handles remain live until the last stream drops. SSL_CTX
+// configuration is frozen before sharing, and every stream owns a distinct SSL.
+unsafe impl Send for Context {}
+unsafe impl Sync for Context {}
+
+impl std::ops::Deref for Context {
+    type Target = Api;
+    fn deref(&self) -> &Api {
+        &self.api
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe { (self.api.ctx_free)(self.context) };
+    }
+}
+
+/// Reusable client configuration. Public constructors always verify peers.
+pub struct ClientContext {
+    inner: std::sync::Arc<Context>,
+    verify_peer: bool,
+}
+
+impl ClientContext {
+    pub fn verified() -> Result<Self, String> {
+        Self::new(true)
+    }
+
+    pub fn connect(&self, stream: TcpStream, hostname: &str) -> Result<TlsStream, String> {
+        self.handshake(stream, hostname, &[])
+    }
+
+    fn new(verify_peer: bool) -> Result<Self, String> {
         let api = Api::load()?;
         let method: ClientMethod = unsafe { api._ssl_lib.function("TLS_client_method")? };
         let context = unsafe { (api.ctx_new)(method()) };
@@ -249,18 +290,32 @@ impl TlsStream {
             unsafe { (api.ctx_free)(context) };
             return Err("OpenSSL could not load the system trust store".into());
         }
-        let ssl = unsafe { (api.ssl_new)(context) };
+        Ok(Self {
+            inner: std::sync::Arc::new(Context { api, context }),
+            verify_peer,
+        })
+    }
+
+    fn handshake(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        protocols: &[String],
+    ) -> Result<TlsStream, String> {
+        let fd = socket_fd(&stream)?;
+        let api = self.inner.clone();
+        let verify_peer = self.verify_peer;
+        let host = CString::new(hostname).map_err(|_| "TLS hostname contains NUL".to_string())?;
+        let ssl = unsafe { (api.ssl_new)(api.context) };
         if ssl.is_null() {
-            unsafe { (api.ctx_free)(context) };
             return Err("SSL_new failed".into());
         }
-        let host = CString::new(hostname).map_err(|_| "TLS hostname contains NUL".to_string())?;
+
         let mut alpn = Vec::new();
         for protocol in protocols {
             if protocol.is_empty() || protocol.len() > u8::MAX as usize {
                 unsafe {
                     (api.ssl_free)(ssl);
-                    (api.ctx_free)(context);
                 }
                 return Err("TLS ALPN protocol names must contain 1 to 255 bytes".into());
             }
@@ -284,7 +339,6 @@ impl TlsStream {
         {
             unsafe {
                 (api.ssl_free)(ssl);
-                (api.ctx_free)(context);
             }
             return Err("failed to configure TLS hostname or socket".into());
         }
@@ -294,7 +348,6 @@ impl TlsStream {
             let detail = api.error_queue();
             unsafe {
                 (api.ssl_free)(ssl);
-                (api.ctx_free)(context);
             }
             return Err(format!("TLS handshake failed (SSL error {code}: {detail})"));
         }
@@ -302,19 +355,19 @@ impl TlsStream {
         if verify_peer && verify != 0 {
             unsafe {
                 (api.ssl_free)(ssl);
-                (api.ctx_free)(context);
             }
             return Err(format!("TLS certificate verification failed ({verify})"));
         }
-        Ok(Self {
+        Ok(TlsStream {
             stream,
             api,
-            context,
+
             ssl,
             _alpn_config: None,
         })
     }
-
+}
+impl TlsStream {
     pub fn accept(
         stream: TcpStream,
         certificate_pem: &[u8],
@@ -418,8 +471,7 @@ impl TlsStream {
         }
         Ok(Self {
             stream,
-            api,
-            context,
+            api: std::sync::Arc::new(Context { api, context }),
             ssl,
             _alpn_config: alpn_config,
         })
@@ -586,7 +638,6 @@ impl Drop for TlsStream {
         unsafe {
             (self.api.ssl_shutdown)(self.ssl);
             (self.api.ssl_free)(self.ssl);
-            (self.api.ctx_free)(self.context);
         }
     }
 }

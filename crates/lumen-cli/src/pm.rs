@@ -2,6 +2,7 @@
 mod document;
 mod install;
 mod lockfile;
+mod plan;
 mod registry;
 mod store;
 mod version;
@@ -25,7 +26,7 @@ struct Graph {
     packages: BTreeMap<String, Package>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Package {
     tarball: String,
     integrity: String,
@@ -113,7 +114,27 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         ..Graph::default()
     };
     let mut registry = Registry::new(offline)?;
-    let (source, old) = lockfile::Source::load(&manifest, &registry.base, frozen)?;
+    let path = lockfile::select(&manifest)?;
+    let contents = if Path::new(path).try_exists()? {
+        Some(fs::read_to_string(path)?)
+    } else {
+        None
+    };
+    let store = store::root()?;
+    if install {
+        if let Some(lock) = &contents {
+            let key = plan::key(&graph.roots, &registry, path, lock);
+            if let Ok((count, pins)) = plan::load(&store.join("graphs").join(&key), &key) {
+                if install::attach(&store, &key, &pins, Vec::new())? {
+                    println!("Installed {count} packages");
+                } else {
+                    println!("Already up to date");
+                }
+                return Ok(());
+            }
+        }
+    }
+    let (source, old) = lockfile::Source::load(path, contents.as_deref(), &registry.base, frozen)?;
     for arg in names {
         let jsr = arg.starts_with("jsr:");
         let arg = arg.strip_prefix("jsr:").unwrap_or(&arg);
@@ -165,9 +186,10 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     if frozen && changed {
         return Err(format!("package.json differs from {}", source.path).into());
     }
-    let graph = registry.resolve(graph, old, frozen)?;
+    let mut build = install::Build::new(&store)?;
+    let graph = build.resolve(&store, &mut registry, graph, old, frozen)?;
     let mut updates = Vec::new();
-    if !frozen && (!install || changed || !Path::new(source.path).try_exists()?) {
+    if !frozen && (!install || changed || build.resolved_new_packages() || contents.is_none()) {
         updates.push((source.path, source.encode(&graph)?));
     }
     if !install {
@@ -178,7 +200,15 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         }
         updates.push(("package.json", manifest.json()));
     }
-    if install::apply(&graph, offline, updates, &registry.client)? {
+    let lock = updates
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, data)| data.as_str())
+        .or(contents.as_deref())
+        .ok_or("missing lockfile")?;
+    let key = plan::key(&graph.roots, &registry, path, lock);
+    build.publish(&store, &key, &graph, &registry.workers, offline)?;
+    if install::attach(&store, &key, &graph.pins, updates)? {
         println!("Installed {} packages", graph.packages.len());
     } else {
         println!("Already up to date");

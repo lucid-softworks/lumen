@@ -39,7 +39,7 @@ pub use napi::cleanup_addons;
 mod net;
 mod os;
 mod password;
-pub use password::sha512_base64;
+pub use password::{sha512_base64, Sha512};
 mod path_posix;
 mod sqlite;
 mod tls;

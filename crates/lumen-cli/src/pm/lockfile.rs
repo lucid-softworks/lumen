@@ -2,7 +2,7 @@
 use super::{
     dependencies,
     document::{Format, Value},
-    read, registry, roots, validate_name, Dependencies, Graph, Package, Result, SECTIONS,
+    registry, roots, validate_name, Dependencies, Graph, Package, Result, SECTIONS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -19,7 +19,7 @@ pub(super) struct Source {
     records: BTreeMap<String, Value>,
 }
 
-fn select(manifest: &Value) -> Result<&'static str> {
+pub(super) fn select(manifest: &Value) -> Result<&'static str> {
     let preferred = manifest["packageManager"]
         .text()
         .unwrap_or_default()
@@ -89,8 +89,12 @@ fn encode_native(graph: &Graph) -> Result<String> {
 type Queue = VecDeque<(String, String, Vec<String>)>;
 
 impl Source {
-    pub fn load(manifest: &Value, base: &str, frozen: bool) -> Result<(Self, Graph)> {
-        let path = select(manifest)?;
+    pub fn load(
+        path: &'static str,
+        contents: Option<&str>,
+        base: &str,
+        frozen: bool,
+    ) -> Result<(Self, Graph)> {
         let format = match path {
             PNPM => Format::Pnpm,
             BUN => Format::Bun,
@@ -101,13 +105,14 @@ impl Source {
             doc: Value::object(),
             records: BTreeMap::new(),
         };
-        if !Path::new(path).try_exists()? {
+        let Some(contents) = contents else {
             if frozen {
                 return Err("missing lumen.lock".into());
             }
             return Ok((source, Graph::default()));
-        }
-        source.doc = read(path, format)?;
+        };
+        source.doc =
+            super::document::parse(contents, format).map_err(|e| format!("invalid {path}: {e}"))?;
         let graph = if path == NATIVE {
             native(&source.doc)
         } else {

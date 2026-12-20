@@ -1,5 +1,5 @@
 //! Build links in a sibling directory, then swap the tree and metadata together.
-use super::{registry, store, Dependencies, Graph, Result};
+use super::{plan, registry, store, Dependencies, Graph, Package, Registry, Result};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -22,7 +22,9 @@ fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Resu
             }
             continue;
         }
-        fs::create_dir_all(dest.parent().unwrap())?;
+        if name.starts_with('@') {
+            fs::create_dir_all(dest.parent().unwrap())?;
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, dest)?;
         #[cfg(windows)]
@@ -38,8 +40,11 @@ struct Stage {
 
 impl Stage {
     fn new() -> Result<Self> {
+        Self::under(Path::new("."))
+    }
+    fn under(parent: &Path) -> Result<Self> {
         for i in 0..100 {
-            let path = PathBuf::from(format!(".lumen-{}-{i}", std::process::id()));
+            let path = parent.join(format!(".lumen-{}-{i}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => {
                     return Ok(Self {
@@ -82,29 +87,138 @@ impl Drop for Stage {
     }
 }
 
-fn stamp(tree: &Path, store: &Path, graph: &Graph) -> Result<String> {
-    use std::io::Write;
-    let mut bytes = Vec::new();
-    writeln!(bytes, "v2 {:?} {:?}", store.canonicalize()?, graph.pins)?;
-    links(tree, &graph.pins, ".lumen", true)?;
-    for (id, pkg) in &graph.packages {
-        writeln!(bytes, "{id} {} {:?}", pkg.integrity, pkg.deps)?;
-        let local = tree
-            .join(".lumen")
-            .join(id.replace('/', "+"))
-            .join("node_modules");
-        links(&local, &pkg.deps, "../..", true)?;
-        let (name, _) = id.rsplit_once('@').unwrap();
-        store::stamp(store, pkg, &local.join(name), &mut bytes)?;
-    }
-    Ok(format!("v2 {}\n", lumen_node::sha512_base64(&bytes)))
+fn materialize(
+    store: &Path,
+    tree: &Path,
+    workers: &registry::Workers,
+    id: &str,
+    pkg: &Package,
+    offline: bool,
+) -> Result<()> {
+    let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
+    let local = tree.join(id.replace('/', "+")).join("node_modules");
+    store::install(store, workers, pkg, &local.join(name), offline)
+        .map_err(|e| format!("installing {id}: {e}").into())
 }
 
-pub(super) fn apply(
-    graph: &Graph,
-    offline: bool,
+pub(super) struct Build {
+    stage: Stage,
+    ready: std::collections::BTreeSet<String>,
+}
+
+impl Build {
+    pub fn new(store: &Path) -> Result<Self> {
+        fs::create_dir_all(store.join("index"))?;
+        let graphs = store.join("graphs");
+        fs::create_dir_all(&graphs)?;
+        let stage = Stage::under(&graphs)?;
+        fs::create_dir(stage.path.join("tree"))?;
+        Ok(Self {
+            stage,
+            ready: Default::default(),
+        })
+    }
+
+    // As soon as a new version has a validated URL, download and unpack it
+    // while the resolver fetches metadata for the next dependency layer.
+    pub fn resolve(
+        &mut self,
+        store: &Path,
+        registry: &mut Registry,
+        graph: Graph,
+        old: Graph,
+        frozen: bool,
+    ) -> Result<Graph> {
+        use std::sync::{mpsc, Mutex};
+        let (send, receive) = mpsc::channel::<(String, Package)>();
+        let queue = Mutex::new(receive);
+        let tree = self.stage.path.join("tree");
+        let workers = registry.workers.clone();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let result = registry.resolve(graph, old, frozen, |id, pkg| {
+                if handles.len() < workers.jobs {
+                    handles.push(scope.spawn(|| -> Result<()> {
+                        loop {
+                            let next = queue.lock().unwrap().recv();
+                            let Ok((id, pkg)) = next else { return Ok(()) };
+                            materialize(store, &tree, &workers, &id, &pkg, false)?;
+                        }
+                    }));
+                }
+                self.ready.insert(id.to_owned());
+                send.send((id.to_owned(), pkg.clone()))
+                    .map_err(|_| "download queue closed")?;
+                Ok(())
+            });
+            drop(send);
+            for handle in handles {
+                handle.join().map_err(|_| "download worker failed")??;
+            }
+            result
+        })
+    }
+
+    pub fn resolved_new_packages(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    pub fn publish(
+        mut self,
+        store: &Path,
+        key: &str,
+        graph: &Graph,
+        workers: &registry::Workers,
+        offline: bool,
+    ) -> Result<()> {
+        let tree = self.stage.path.join("tree");
+        let jobs = if offline { workers.files } else { workers.jobs };
+        registry::parallel(jobs, graph.packages.iter().collect(), |(id, pkg)| {
+            if !self.ready.contains(id) {
+                materialize(store, &tree, workers, id, pkg, offline)?;
+            }
+            let local = tree.join(id.replace('/', "+")).join("node_modules");
+            links(&local, &pkg.deps, "../..", false)
+        })?;
+        plan::write(store, &tree, key, graph)?;
+        let graphs = store.join("graphs");
+        let dest = graphs.join(key);
+        // Serialize only publication and repair. Racing cold installs share
+        // the winner's complete tree and discard their own staging area.
+        #[cfg(unix)]
+        let _guard = publication_lock(&graphs)?;
+        if dest.try_exists()? {
+            if plan::load(&dest, key).is_ok() {
+                return Ok(());
+            }
+            self.stage
+                .rename(dest.clone(), self.stage.path.join("damaged"))?;
+        }
+        self.stage.rename(tree, dest)?;
+        self.stage.moves.clear();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn publication_lock(dir: &Path) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let file = fs::File::open(dir)?;
+    // SAFETY: LOCK_EX on a live directory descriptor, released by close.
+    if unsafe { flock(file.as_raw_fd(), 2) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+pub(super) fn attach(
+    store: &Path,
+    key: &str,
+    pins: &Dependencies,
     updates: Vec<(&str, String)>,
-    client: &lumen_web::RegistryClient,
 ) -> Result<bool> {
     let modules = Path::new("node_modules");
     if let Ok(meta) = modules.symlink_metadata() {
@@ -115,30 +229,24 @@ pub(super) fn apply(
             return Err("unmanaged node_modules. Move it aside before installing".into());
         }
     }
-    let store = store::root()?;
-    if updates.is_empty() {
-        if let Ok(previous) = fs::read_to_string(modules.join(".lumen/installed")) {
-            if stamp(modules, &store, graph).is_ok_and(|current| current == previous) {
-                return Ok(false);
-            }
-        }
+    let shared = store.join("graphs").join(key);
+    if updates.is_empty()
+        && fs::read_to_string(modules.join(".lumen/installed")).is_ok_and(|id| id == key)
+        && fs::read_link(modules.join(".lumen/graph")).is_ok_and(|p| p == shared)
+        && links(modules, pins, ".lumen/graph", true).is_ok()
+    {
+        return Ok(false);
     }
     let mut stage = Stage::new()?;
     let tree = stage.path.join(modules);
-    let virtual_store = tree.join(".lumen");
-    fs::create_dir_all(&virtual_store)?;
-    registry::parallel(graph.packages.iter().collect(), |(id, pkg)| {
-        let (name, _) = id.rsplit_once('@').unwrap();
-        let local = virtual_store.join(id.replace('/', "+")).join(modules);
-        store::install(&store, client, pkg, &local.join(name), offline)
-            .map_err(|e| format!("installing {id}: {e}"))?;
-        links(&local, &pkg.deps, "../..", false)
-    })?;
-    links(&tree, &graph.pins, ".lumen", false)?;
-    fs::write(
-        virtual_store.join("installed"),
-        stamp(&tree, &store, graph)?,
-    )?;
+    let local = tree.join(".lumen");
+    fs::create_dir_all(&local)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(shared, local.join("graph"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(shared, local.join("graph"))?;
+    links(&tree, pins, ".lumen/graph", false)?;
+    fs::write(local.join("installed"), key)?;
     for (name, contents) in &updates {
         fs::write(stage.path.join(name), contents)?;
     }

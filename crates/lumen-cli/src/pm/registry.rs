@@ -8,15 +8,61 @@ use super::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
     thread,
 };
 
+fn limit(name: &str, default: usize) -> Result<usize> {
+    match env::var(name) {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| format!("{name} must be between 1 and 64").into()),
+        Err(_) => Ok(default),
+    }
+}
+
+pub(super) struct Gate {
+    slots: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl Gate {
+    fn new(n: usize) -> Self {
+        Self {
+            slots: Mutex::new(n),
+            ready: Condvar::new(),
+        }
+    }
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let mut slots = self
+            .ready
+            .wait_while(self.slots.lock().unwrap(), |n| *n == 0)
+            .unwrap();
+        *slots -= 1;
+        drop(slots);
+        let result = f();
+        *self.slots.lock().unwrap() += 1;
+        self.ready.notify_one();
+        result
+    }
+}
+
+pub(super) struct Workers {
+    pub network: Gate,
+    pub disk: Gate,
+    pub jobs: usize,
+    pub files: usize,
+    pub client: lumen_web::RegistryClient,
+}
+
 pub(super) fn parallel<T: Send, U: Send>(
+    limit: usize,
     jobs: Vec<T>,
     run: impl Fn(T) -> Result<U> + Sync,
 ) -> Result<Vec<U>> {
-    let count = jobs.len().min(12);
+    let count = jobs.len().min(limit);
     if count <= 1 {
         return jobs.into_iter().map(run).collect();
     }
@@ -24,7 +70,7 @@ pub(super) fn parallel<T: Send, U: Send>(
     thread::scope(|scope| {
         let workers: Vec<_> = (0..count)
             .map(|_| {
-                scope.spawn(|| {
+                scope.spawn(|| -> Result<Vec<U>> {
                     let mut results = Vec::new();
                     loop {
                         let Some(job) = jobs.lock().unwrap().next() else {
@@ -32,7 +78,7 @@ pub(super) fn parallel<T: Send, U: Send>(
                         };
                         results.push(run(job)?);
                     }
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(results)
+                    Ok(results)
                 })
             })
             .collect();
@@ -104,19 +150,28 @@ pub(super) fn id(name: &str, pin: &str) -> String {
 
 pub(super) struct Registry {
     pub base: String,
-    jsr: String,
+    pub jsr: String,
     offline: bool,
-    pub client: lumen_web::RegistryClient,
+    pub workers: Arc<Workers>,
     metadata: BTreeMap<String, Value>,
 }
 
 impl Registry {
     pub fn new(offline: bool) -> Result<Self> {
+        let cores = thread::available_parallelism().map_or(4, usize::from);
+        let jobs = limit("LUMEN_NETWORK_CONCURRENCY", (cores * 2).clamp(8, 32))?;
+        let files = limit("LUMEN_FS_CONCURRENCY", cores.min(8))?;
         Ok(Self {
             base: endpoint("LUMEN_REGISTRY", "https://registry.npmjs.org")?,
             jsr: endpoint("LUMEN_JSR_REGISTRY", "https://npm.jsr.io")?,
             offline,
-            client: Default::default(),
+            workers: Arc::new(Workers {
+                jobs,
+                files,
+                network: Gate::new(jobs),
+                disk: Gate::new(files),
+                client: Default::default(),
+            }),
             metadata: BTreeMap::new(),
         })
     }
@@ -143,12 +198,14 @@ impl Registry {
         if self.offline && !missing.is_empty() {
             return Err(format!("offline cache miss for {}", missing.first().unwrap()).into());
         }
-        let docs = parallel(missing.into_iter().collect(), |name| {
+        let docs = parallel(self.workers.jobs, missing.into_iter().collect(), |name| {
             let url = format!("{}{}", self.origin(&name), name.replace('/', "%2f"));
-            let bytes = self.client.get(
-                &url,
-                "application/vnd.npm.install-v1+json, application/json",
-            )?;
+            let bytes = self.workers.network.run(|| {
+                self.workers.client.get(
+                    &url,
+                    "application/vnd.npm.install-v1+json, application/json",
+                )
+            })?;
             let doc = document::parse(std::str::from_utf8(&bytes)?, Format::Json)
                 .map_err(|e| format!("invalid metadata for {name}: {e}"))?;
             Ok((name, doc))
@@ -199,7 +256,13 @@ impl Registry {
         })
     }
 
-    pub fn resolve(&mut self, mut graph: Graph, mut old: Graph, frozen: bool) -> Result<Graph> {
+    pub fn resolve(
+        &mut self,
+        mut graph: Graph,
+        mut old: Graph,
+        frozen: bool,
+        mut download: impl FnMut(&str, &Package) -> Result<()>,
+    ) -> Result<Graph> {
         let mut requested = std::mem::take(&mut graph.pins);
         let mut unlocked = Dependencies::new();
         for (name, range) in graph.roots.iter().flatten() {
@@ -246,6 +309,7 @@ impl Registry {
                 if graph.packages.contains_key(&id) {
                     continue;
                 }
+                let new = !old.packages.contains_key(&id);
                 let pkg = match old.packages.remove(&id) {
                     Some(pkg) => {
                         pending.extend(pkg.deps.clone());
@@ -259,6 +323,9 @@ impl Registry {
                 };
                 if !pkg.tarball.starts_with(self.origin(name)) {
                     return Err(format!("tarball outside configured registry for {id}").into());
+                }
+                if new {
+                    download(&id, &pkg)?;
                 }
                 graph.packages.insert(id, pkg);
             }

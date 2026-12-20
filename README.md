@@ -39,8 +39,8 @@ lumen install --frozen-lockfile --offline
 lumen remove is-odd @types/is-odd
 ```
 
-Lumen hard-links files from a shared content-addressed store and uses relative
-symlinks to expose each package's dependencies. See the [package manager guide](docs/package-manager.md)
+Lumen hard-links content-addressed files into shared dependency trees.
+Projects with identical resolutions can reuse a tree through symlinks. See the [package manager guide](docs/package-manager.md)
 for store configuration and current limitations.
 
 ## Start a server

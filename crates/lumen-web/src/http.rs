@@ -80,12 +80,12 @@ fn one_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
-    exchange(method, u, headers, body, connect(u)?, None)
+    exchange(method, u, headers, body, connect(u, None)?, None)
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
 
-fn connect(u: &url::Url) -> Result<Connection, String> {
+fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
     let stream = TcpStream::connect((u.host.trim_matches(['[', ']']), port))
         .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
@@ -93,9 +93,18 @@ fn connect(u: &url::Url) -> Result<Connection, String> {
     stream.set_write_timeout(Some(TIMEOUT)).ok();
 
     let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
+        let host = u.host.trim_matches(['[', ']']);
         Box::new(
-            lumen_tls::TlsStream::connect(stream, u.host.trim_matches(['[', ']']))
-                .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
+            match pool {
+                Some(pool) => pool
+                    .tls
+                    .get_or_init(lumen_tls::ClientContext::verified)
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .connect(stream, host),
+                None => lumen_tls::TlsStream::connect(stream, host),
+            }
+            .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
         )
     } else {
         Box::new(stream)
@@ -103,15 +112,17 @@ fn connect(u: &url::Url) -> Result<Connection, String> {
     Ok(BufReader::new(stream))
 }
 
+type Consumer<'a> = dyn FnMut(&mut dyn Read) -> std::io::Result<()> + 'a;
+
 fn exchange(
     method: &str,
     u: &url::Url,
     headers: &[(String, String)],
     body: Option<&[u8]>,
     mut reader: Connection,
-    pool: Option<&RegistryClient>,
+    registry: Option<(&RegistryClient, &mut Consumer<'_>)>,
 ) -> Result<HttpResponse, String> {
-    let connection = if pool.is_some() {
+    let connection = if registry.is_some() {
         "keep-alive"
     } else {
         "close"
@@ -180,15 +191,41 @@ fn exchange(
         }
     }
 
-    let body = read_body(&mut reader, &headers_out, method, status)
-        .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
-    if let Some(pool) = pool {
-        let framed = match header(&headers_out, "transfer-encoding") {
-            Some(v) => v.eq_ignore_ascii_case("chunked"),
-            None => {
-                header(&headers_out, "content-length").and_then(|s| s.parse::<usize>().ok())
-                    == Some(body.len())
+    let mut body = Vec::new();
+    if let Some((pool, consume)) = registry {
+        let length = header(&headers_out, "content-length").and_then(|s| s.parse::<u64>().ok());
+        let encoding = header(&headers_out, "transfer-encoding");
+        let framed = if status != 200 {
+            false
+        } else if let (Some(len), None) = (length, &encoding) {
+            if len > MAX_BODY {
+                return Err("response body too large".into());
             }
+            let mut input = (&mut reader).take(len);
+            consume(&mut input).map_err(|e| e.to_string())?;
+            if input.limit() != 0 {
+                return Err("incomplete registry response".into());
+            }
+            true
+        } else if encoding
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+        {
+            let mut chunks = Chunked::new(&mut reader);
+            consume(&mut chunks).map_err(|e| e.to_string())?;
+            if !chunks.done {
+                return Err("incomplete chunked response".into());
+            }
+            true
+        } else if encoding.is_some() {
+            return Err("unsupported registry transfer encoding".into());
+        } else {
+            let mut input = (&mut reader).take(MAX_BODY + 1);
+            consume(&mut input).map_err(|e| e.to_string())?;
+            if input.limit() == 0 {
+                return Err("response body too large".into());
+            }
+            false
         };
         let close = headers_out.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("connection")
@@ -203,6 +240,9 @@ fn exchange(
                 .or_default()
                 .push(reader);
         }
+    } else {
+        body = read_body(&mut reader, &headers_out, method, status)
+            .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
     }
     Ok(HttpResponse {
         status,
@@ -242,45 +282,100 @@ fn read_body(
     Ok(body)
 }
 
-pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
-        let size = usize::from_str_radix(
-            size_line.trim_end().split(';').next().unwrap_or("").trim(),
-            16,
-        )
-        .map_err(|_| std::io::Error::other(format!("bad chunk size {size_line:?}")))?;
-        if size == 0 {
-            // Trailer section (usually just the final CRLF).
-            loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 || trailer.trim_end().is_empty() {
-                    return Ok(body);
+struct Chunked<'a, R> {
+    reader: &'a mut R,
+    remaining: usize,
+    budget: u64,
+    done: bool,
+}
+
+impl<'a, R: BufRead> Chunked<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            budget: MAX_BODY,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for Chunked<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Error;
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut line = String::new();
+            self.reader.read_line(&mut line)?;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| Error::other("invalid chunk size"))?;
+            if size == 0 {
+                loop {
+                    line.clear();
+                    if self.reader.read_line(&mut line)? == 0 {
+                        return Err(Error::other("truncated chunk trailer"));
+                    }
+                    if line.trim_end().is_empty() {
+                        self.done = true;
+                        return Ok(0);
+                    }
                 }
             }
+            self.budget = self
+                .budget
+                .checked_sub(size as u64)
+                .ok_or_else(|| Error::other("response body too large"))?;
+            self.remaining = size;
         }
-        if body.len() as u64 + size as u64 > MAX_BODY {
-            return Err(std::io::Error::other("response body too large"));
+        let limit = buf.len().min(self.remaining);
+        let n = self.reader.read(&mut buf[..limit])?;
+        if n == 0 {
+            return Err(Error::other("truncated chunk"));
         }
-        let start = body.len();
-        body.resize(start + size, 0);
-        reader.read_exact(&mut body[start..])?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = [0; 2];
+            self.reader.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(Error::other("invalid chunk terminator"));
+            }
+        }
+        Ok(n)
     }
+}
+
+pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    Chunked::new(reader).read_to_end(&mut body)?;
+    Ok(body)
 }
 
 /// Per-install pool. Only completed, framed GET responses can return a
 /// connection to the same origin. Redirects never leave the configured registry.
 #[derive(Default)]
 pub struct RegistryClient {
+    tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
     idle: std::sync::Mutex<std::collections::HashMap<String, Vec<Connection>>>,
 }
 
 impl RegistryClient {
     pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
+        let mut data = Vec::new();
+        self.get_stream(target, accept, |input| {
+            input.read_to_end(&mut data).map(|_| ())
+        })?;
+        Ok(data)
+    }
+
+    /// Stream framed downloads directly to a consumer. Never replay a partial delivery.
+    pub fn get_stream(
+        &self,
+        target: &str,
+        accept: &str,
+        consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         if target.chars().chain(accept.chars()).any(char::is_control) {
             return Err("unexpected control character in request".into());
         }
@@ -295,16 +390,24 @@ impl RegistryClient {
             .unwrap()
             .get_mut(&url.origin())
             .and_then(Vec::pop);
-        let send = |conn| exchange("GET", &url, &headers, None, conn, Some(self));
-        // An idle connection may have expired at the server. Retry this GET once.
+        let mut consumer = Some(consume);
+        let send = |conn, callback: &mut Consumer<'_>| {
+            exchange("GET", &url, &headers, None, conn, Some((self, callback)))
+        };
+        let mut receive = |conn| send(conn, &mut |reader| consumer.take().unwrap()(reader));
         let response = match cached {
-            Some(conn) => send(conn).or_else(|_| send(connect(&url)?))?,
-            None => send(connect(&url)?)?,
+            Some(conn) => match receive(conn) {
+                Err(_) if consumer.is_some() => send(connect(&url, Some(self))?, &mut |r| {
+                    consumer.take().unwrap()(r)
+                })?,
+                result => result?,
+            },
+            None => receive(connect(&url, Some(self))?)?,
         };
         if response.status != 200 {
             return Err(format!("{target}: HTTP {}", response.status));
         }
-        Ok(response.body)
+        Ok(())
     }
 }
 

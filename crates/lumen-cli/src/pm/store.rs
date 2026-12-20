@@ -67,8 +67,10 @@ pub(super) fn root() -> Result<PathBuf> {
         None => PathBuf::from(env::var_os("HOME").ok_or("set HOME or LUMEN_STORE_DIR")?)
             .join(".lumen/store/v1"),
     };
-    fs::create_dir_all(store.join("index"))?;
-    Ok(store)
+    if !store.is_dir() {
+        fs::create_dir_all(&store)?;
+    }
+    Ok(store.canonicalize()?)
 }
 
 fn key(integrity: &str) -> Result<String> {
@@ -116,26 +118,72 @@ fn files(body: &str) -> impl Iterator<Item = Result<(&str, &Path)>> {
     })
 }
 
-fn link(store: &Path, target: &Path, body: &str, verify: bool) -> Result<()> {
+// Resolve the two long common prefixes once per indexed package.
+#[cfg(target_os = "linux")]
+struct Linker(fs::File, fs::File);
+
+#[cfg(target_os = "linux")]
+impl Linker {
+    fn new(store: &Path, target: &Path) -> io::Result<Self> {
+        Ok(Self(fs::File::open(store)?, fs::File::open(target)?))
+    }
+    fn link(&self, source: &Path, dest: &Path) -> io::Result<()> {
+        use std::{
+            ffi::{c_char, CString},
+            os::{fd::AsRawFd, unix::ffi::OsStrExt},
+        };
+        extern "C" {
+            fn linkat(
+                from: i32,
+                source: *const c_char,
+                to: i32,
+                dest: *const c_char,
+                flags: i32,
+            ) -> i32;
+        }
+        let source = CString::new(source.as_os_str().as_bytes())?;
+        let dest = CString::new(dest.as_os_str().as_bytes())?;
+        // SAFETY: the directory descriptors and both NUL-terminated paths live through the call.
+        if unsafe {
+            linkat(
+                self.0.as_raw_fd(),
+                source.as_ptr(),
+                self.1.as_raw_fd(),
+                dest.as_ptr(),
+                0,
+            )
+        } == 0
+        {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+fn link(store: &Path, target: &Path, body: &str) -> Result<()> {
+    fs::create_dir_all(target)?;
+    #[cfg(target_os = "linux")]
+    let linker = Linker::new(store, target)?;
+    let mut dirs = std::collections::HashSet::new();
     for entry in files(body) {
         let (key, suffix) = entry?;
-        let source = store.join(&key[..2]).join(key);
-        if verify
-            && (!intact(&source, key.ends_with(".exec"))
-                || digest(&fs::read(&source)?) != key.strip_suffix(".exec").unwrap_or(key))
+        let relative = Path::new(&key[..2]).join(key);
+        let source = store.join(&relative);
+        if !intact(&source, key.ends_with(".exec"))
+            || digest(&fs::read(&source)?) != key.strip_suffix(".exec").unwrap_or(key)
         {
             return Err("damaged store entry".into());
         }
-        let dest = target.join(suffix);
-        let parent = dest.parent().unwrap();
-        if !parent.is_dir() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = suffix.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if dirs.insert(parent) {
+                fs::create_dir_all(target.join(parent))?;
+            }
         }
-        fs::hard_link(&source, &dest).map_err(|e| {
-            format!(
-                "cannot hard-link {dest:?}: {e}. Set LUMEN_STORE_DIR on the project's filesystem"
-            )
-        })?;
+        #[cfg(target_os = "linux")]
+        linker.link(&relative, suffix)?;
+        #[cfg(not(target_os = "linux"))]
+        fs::hard_link(source, target.join(suffix))?;
     }
     if !target.join("package.json").is_file() {
         return Err("missing package.json in archive".into());
@@ -145,14 +193,14 @@ fn link(store: &Path, target: &Path, body: &str, verify: bool) -> Result<()> {
 
 pub(super) fn install(
     store: &Path,
-    client: &lumen_web::RegistryClient,
+    workers: &super::registry::Workers,
     pkg: &Package,
     target: &Path,
     offline: bool,
 ) -> Result<()> {
     let archive = key(&pkg.integrity)?;
     if let Ok(body) = index(store, &archive) {
-        if link(store, target, &body, true).is_ok() {
+        if workers.disk.run(|| link(store, target, &body)).is_ok() {
             return Ok(());
         }
         // A damaged entry may have left partial links in the staging tree.
@@ -161,21 +209,32 @@ pub(super) fn install(
         }
     }
     let path = store.join(format!("{archive}.tgz"));
-    let bytes = match fs::read(&path) {
-        Ok(data) if digest(&data) == archive => data,
-        _ if offline => return Err("offline cache miss".into()),
-        _ => {
-            let data = client.get(&pkg.tarball, "*/*")?;
-            if digest(&data) != archive {
-                return Err("integrity mismatch".into());
-            }
-            publish(&path, &data, false)?;
-            data
-        }
-    };
-    let tar = lumen_host::deflate::gzip_decompress_limited(&bytes, 512 << 20)?;
-    let body = unpack(store, &tar)?;
-    link(store, target, &body, false)?;
+    let mut tar = Tar::default();
+    if let Some(data) = fs::read(&path).ok().filter(|data| digest(data) == archive) {
+        tar.extract(target, &mut data.as_slice(), &workers.disk)?;
+    } else if offline {
+        return Err("offline cache miss".into());
+    } else {
+        let mut bytes = Vec::new();
+        workers.network.run(|| {
+            workers.client.get_stream(&pkg.tarball, "*/*", |input| {
+                let mut input = Download {
+                    input,
+                    bytes: &mut bytes,
+                    hash: Default::default(),
+                };
+                let result = tar.extract(target, &mut input, &workers.disk);
+                // Drain even a malformed archive so integrity errors take precedence.
+                io::copy(&mut input, &mut io::sink())?;
+                if input.hash.finish_base64().replace('/', "_") != archive {
+                    return Err(io::Error::other("integrity mismatch"));
+                }
+                result.map_err(io::Error::other)
+            })
+        })?;
+        publish(&path, &bytes, false)?;
+    }
+    let body = workers.disk.run(|| tar.commit(store, target))?;
     let checksum = digest(format!("{archive}\n{body}").as_bytes());
     publish(
         &store.join("index").join(archive),
@@ -184,29 +243,14 @@ pub(super) fn install(
     )
 }
 
-// Verify installed files using metadata only. An altered or missing file
-// invalidates the fast path and forces a verified relink.
-pub(super) fn stamp(store: &Path, pkg: &Package, target: &Path, bytes: &mut Vec<u8>) -> Result<()> {
+pub(super) fn entries(
+    store: &Path,
+    pkg: &Package,
+    mut visit: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     let body = index(store, &key(&pkg.integrity)?)?;
     for entry in files(&body) {
-        let (_, suffix) = entry?;
-        let meta = target.join(suffix).symlink_metadata()?;
-        if !meta.is_file() {
-            return Err("expected an installed file".into());
-        }
-        bytes.extend(meta.len().to_le_bytes());
-        bytes.extend(
-            meta.modified()?
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-                .to_le_bytes(),
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            bytes.extend(meta.ino().to_le_bytes());
-            bytes.extend(meta.mode().to_le_bytes());
-        }
+        visit(entry?.1)?;
     }
     Ok(())
 }
@@ -236,15 +280,123 @@ fn relative(path: &Path) -> Result<(&std::ffi::OsStr, &Path)> {
     Ok((root, tail))
 }
 
-fn unpack(store: &Path, mut tar: &[u8]) -> Result<String> {
-    let mut body = String::new();
-    let mut root = None;
-    let mut long_path = None;
-    while !tar.is_empty() {
-        let header = tar.get(..512).ok_or("truncated tar header")?;
-        if header.iter().all(|&b| b == 0) {
-            break;
+struct Download<'a> {
+    input: &'a mut dyn io::Read,
+    bytes: &'a mut Vec<u8>,
+    hash: lumen_node::Sha512,
+}
+
+impl io::Read for Download<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+// Extract into the private staging directory. No file is visible through
+// the store index or an installed tree until the full archive is verified.
+#[derive(Default)]
+struct Tar {
+    body: String,
+    root: Option<std::ffi::OsString>,
+    long_path: Option<String>,
+    dirs: std::collections::HashSet<PathBuf>,
+    done: bool,
+}
+
+enum Payload {
+    File {
+        out: fs::File,
+        hash: Box<lumen_node::Sha512>,
+        path: String,
+        executable: bool,
+    },
+    LongName(Vec<u8>),
+    Pax(Vec<u8>),
+    Directory,
+}
+
+impl Payload {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::File { out, hash, .. } => {
+                out.write_all(data)?;
+                hash.update(data);
+            }
+            Self::LongName(bytes) | Self::Pax(bytes) => bytes.extend_from_slice(data),
+            Self::Directory => {}
         }
+        Ok(())
+    }
+}
+
+impl Tar {
+    fn extract(
+        &mut self,
+        target: &Path,
+        input: &mut dyn io::Read,
+        disk: &super::registry::Gate,
+    ) -> Result<()> {
+        let mut header = Vec::with_capacity(512);
+        let mut current: Option<Payload> = None;
+        let mut left = 0;
+        let mut padding = 0;
+        lumen_host::deflate::gzip_stream(input, 512 << 20, |mut chunk| {
+            // Hold a disk slot only while consuming inflated bytes, never
+            // while waiting for the next network read.
+            disk.run(|| -> Result<()> {
+                while !chunk.is_empty() && !self.done {
+                    if padding > 0 {
+                        let n = padding.min(chunk.len());
+                        padding -= n;
+                        chunk = &chunk[n..];
+                    } else if let Some(payload) = &mut current {
+                        let n = left.min(chunk.len());
+                        payload.write(&chunk[..n])?;
+                        left -= n;
+                        chunk = &chunk[n..];
+                        if left == 0 {
+                            self.finish(current.take().unwrap())?;
+                            padding = (512 - octal(&header[124..136])? % 512) % 512;
+                            header.clear();
+                        }
+                    } else {
+                        let n = (512 - header.len()).min(chunk.len());
+                        header.extend_from_slice(&chunk[..n]);
+                        chunk = &chunk[n..];
+                        if header.len() == 512 {
+                            if header.iter().all(|&b| b == 0) {
+                                self.done = true;
+                                header.clear();
+                                break;
+                            }
+                            left = octal(&header[124..136])?;
+                            let entry = self.begin(target, &header, left)?;
+                            if left == 0 {
+                                self.finish(entry)?;
+                                header.clear();
+                            } else {
+                                current = Some(entry);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
+        })?;
+        if !header.is_empty() || padding != 0 {
+            return Err("truncated tar entry".into());
+        }
+        if !target.join("package.json").is_file() {
+            return Err("missing package.json in archive".into());
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, target: &Path, header: &[u8], size: usize) -> Result<Payload> {
         let sum: usize = header
             .iter()
             .enumerate()
@@ -259,64 +411,111 @@ fn unpack(store: &Path, mut tar: &[u8]) -> Result<String> {
         if sum != octal(&header[148..156])? {
             return Err("invalid tar checksum".into());
         }
-        let size = octal(&header[124..136])?;
-        tar = &tar[512..];
-        let data = tar.get(..size).ok_or("truncated tar body")?;
-        tar = tar
-            .get(size.next_multiple_of(512)..)
-            .ok_or("truncated tar padding")?;
         match header[156] {
-            b'L' => {
-                long_path = Some(field(data)?.to_owned());
-                continue;
-            }
-            b'x' => {
-                for line in std::str::from_utf8(data)?.lines() {
-                    if let Some((_, value)) = line.split_once(" path=") {
-                        long_path = Some(value.to_owned());
-                    }
-                }
-                continue;
-            }
-            b'5' => {
-                long_path = None;
-                continue;
-            }
+            b'L' | b'x' if size > 1 << 20 => return Err("oversized tar metadata".into()),
+            b'L' => return Ok(Payload::LongName(Vec::new())),
+            b'x' => return Ok(Payload::Pax(Vec::new())),
+            b'5' => return Ok(Payload::Directory),
             0 | b'0' => (),
             _ => return Err("unsupported archive entry".into()),
         }
         let name = field(&header[..100])?;
         let prefix = field(&header[345..500])?;
-        let path = long_path.take().unwrap_or_else(|| {
+        let path = self.long_path.take().unwrap_or_else(|| {
             if prefix.is_empty() {
                 name.into()
             } else {
                 format!("{prefix}/{name}")
             }
         });
-        let (first, _) = relative(Path::new(&path))?;
-        if root.get_or_insert_with(|| first.to_owned()) != first {
+        let (first, suffix) = relative(Path::new(&path))?;
+        if self.root.get_or_insert_with(|| first.to_owned()) != first {
             return Err("multiple archive roots".into());
         }
         if path.contains(['\n', '\r', '\t', '\0']) {
             return Err("unsafe archive filename".into());
         }
         let executable = octal(&header[100..108])? & 0o111 != 0;
-        let mut file = digest(data);
-        if executable {
-            file.push_str(".exec");
+        let dest = target.join(suffix);
+        let parent = dest.parent().unwrap();
+        if self.dirs.insert(parent.to_owned()) {
+            fs::create_dir_all(parent)?;
         }
-        let source = store.join(&file[..2]).join(&file);
-        fs::create_dir_all(source.parent().unwrap())?;
-        if !intact(&source, executable) || fs::read(&source)? != data {
-            publish(&source, data, executable)?;
-        }
-        body.push_str(&file);
-        body.push('\t');
-        body.push_str(&path);
-        body.push('\n');
+        Ok(Payload::File {
+            out: fs::File::create_new(&dest)?,
+            hash: Default::default(),
+            path,
+            executable,
+        })
     }
-    Ok(body)
+
+    fn finish(&mut self, payload: Payload) -> Result<()> {
+        match payload {
+            Payload::LongName(bytes) => self.long_path = Some(field(&bytes)?.to_owned()),
+            Payload::Pax(bytes) => {
+                for line in std::str::from_utf8(&bytes)?.lines() {
+                    if let Some((_, value)) = line.split_once(" path=") {
+                        self.long_path = Some(value.to_owned());
+                    }
+                }
+            }
+            Payload::Directory => self.long_path = None,
+            Payload::File {
+                out,
+                hash,
+                path,
+                executable,
+            } => {
+                let mut file = hash.finish_base64().replace('/', "_");
+                if executable {
+                    file.push_str(".exec");
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    out.set_permissions(fs::Permissions::from_mode(if executable {
+                        0o555
+                    } else {
+                        0o444
+                    }))?;
+                }
+                self.body.push_str(&file);
+                self.body.push('\t');
+                self.body.push_str(&path);
+                self.body.push('\n');
+                drop(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(self, store: &Path, target: &Path) -> Result<String> {
+        for entry in files(&self.body) {
+            let (key, suffix) = entry?;
+            let path = target.join(suffix);
+            let blob = store.join(&key[..2]).join(key);
+            let mut linked = fs::hard_link(&path, &blob);
+            if matches!(&linked, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                fs::create_dir_all(blob.parent().unwrap())?;
+                linked = fs::hard_link(&path, &blob);
+            }
+            match linked {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let executable = key.ends_with(".exec");
+                    if !intact(&blob, executable)
+                        || digest(&fs::read(&blob)?) != key.strip_suffix(".exec").unwrap_or(key)
+                    {
+                        publish(&blob, &fs::read(&path)?, executable)?;
+                    }
+                    fs::remove_file(&path)?;
+                    fs::hard_link(&blob, &path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(self.body)
+    }
 }
 
 #[test]

@@ -70,27 +70,43 @@ rewrite.
 ## Shared storage
 
 The default store is `~/.lumen/store/v1`. Set `LUMEN_STORE_DIR` to an
-absolute directory on the same filesystem as your project if necessary.
-Hard links must be supported. There is no copy fallback.
+absolute directory to relocate it. The store filesystem must support hard
+links. Projects use symlinks and can live on another filesystem.
 
-Lumen verifies the SHA-512 integrity of each compressed archive before use.
-It caches archives for offline installs and stores extracted files by content
-hash and executable status. Projects hard-link those files into
-`node_modules/.lumen/<package>@<version>/node_modules/<package>`. Relative
-symlinks expose direct dependencies at the project root and transitive
-dependencies alongside their consumers, so different versions can coexist.
+The store holds verified archives, content-addressed files and complete
+dependency trees under `graphs/`. Each graph contains hard links to the files
+and relative symlinks from each package to its own dependencies. Different
+versions can coexist. A project's `node_modules/.lumen/graph` symlink points
+to its shared graph by absolute path. Direct dependencies link through it.
+Run `lumen install` again after relocating the store.
 
-Lumen uses up to 12 workers and reuses HTTP connections within each registry.
-A checksummed index maps each verified archive to its extracted files.
-Reinstalls verify stored files against the index and hard-link them directly.
-Missing or damaged entries trigger recovery from the archive or a new download.
-Offline mode requires enough cached data to complete that recovery.
+A binary install plan records the root pins and file and link metadata for
+the resolved tree. Its key covers the selected lockfile's name and contents,
+the manifest dependency requests and both registry endpoints. Projects with
+matching inputs reuse the same package directories. Reinstalling after
+deleting `node_modules` only recreates the project's links when the plan
+and shared files validate. The plan is disposable and stays in the store.
 
-Treat installed files as read-only. Changing permissions and writing in place
-can affect every project sharing the inode. The unchanged install check reads
-file metadata and link targets and skips hashing file contents.
-Reinstall affected projects to refresh their links. Removing a dependency leaves
-shared files and archives available to other projects.
+Treat the store as trusted, private to your user and read-only to projects.
+The fast path checks file metadata without rehashing contents. Changing a
+shared file or adding files in a shared directory can affect other projects.
+A damaged plan or a changed or missing tracked file triggers a rebuild.
+Lumen verifies cached file hashes against checksummed archive indexes,
+then falls back to verified archives or a new download. Offline recovery
+requires sufficient cached data. Removing a dependency leaves shared graphs
+and files available to other projects. There is no automatic garbage collection.
+
+## Download and installation concurrency
+
+Lumen downloads packages during dependency resolution. It shares the TLS
+trust configuration within an install and reuses connections per origin.
+Lumen hashes the compressed stream and extracts into staging as data
+arrives, including chunked HTTP responses. Only verified packages enter the shared file index.
+
+The default network limit is twice the available CPU count, bounded between
+8 and 32. Indexed linking and store publication use up to 8 workers, limited
+by the available CPUs. Set `LUMEN_NETWORK_CONCURRENCY` and
+`LUMEN_FS_CONCURRENCY` independently to integers from 1 to 64.
 
 ## Current scope
 
