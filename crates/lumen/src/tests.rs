@@ -16367,6 +16367,40 @@ fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
 }
 
 #[test]
+fn gc_traces_proxy_targets_and_handlers_and_reclaims_cycles() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.proxies.len();
+    let result = engine
+        .eval(
+            r#"
+        function get(target, key) { return target[key] + this.offset; }
+        function build() {
+            const target = {}, handler = {}, both = {};
+            target.proxy = new Proxy(target, {});
+            handler.proxy = new Proxy({}, handler);
+            both.proxy = new Proxy(both, both);
+            return new Proxy({ n: 40 }, { get, offset: 2 });
+        }
+        let retained = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.proxies.len(), initial + 4);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial + 1);
+    let result = engine
+        .eval("let answer = retained.n; retained = null; answer", false)
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial);
+}
+
+#[test]
 fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
     let mut engine = Engine::new();
     engine.interp.gc_collect();

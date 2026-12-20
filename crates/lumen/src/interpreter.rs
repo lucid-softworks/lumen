@@ -4886,6 +4886,16 @@ impl Interp {
             });
         }
 
+        // The proxy owns both side-table slots, even when they point to the same object.
+        // A revoked proxy has a null handler.
+        fn proxy_edges((target, handler): &(Value, Value)) -> impl Iterator<Item = &Gc> {
+            [target, handler].into_iter().filter_map(Value::as_obj)
+        }
+        for object in self.proxies.values().flat_map(proxy_edges) {
+            let b = object.borrow();
+            b.gc_internal.set(b.gc_internal.get() + 1);
+        }
+
         // A pin is bookkeeping, not a real holder: count it like an internal reference so a
         // pinned-but-unreachable object is still collectable (the sweep evicts its entries).
         for o in self.gc_pins.values() {
@@ -4963,6 +4973,11 @@ impl Interp {
                         for value in values {
                             mark(value);
                         }
+                    }
+                }
+                if !self.proxies.is_empty() && !o.borrow().ic_plain.get() {
+                    if let Some(proxy) = self.proxies.get(&ptr) {
+                        proxy_edges(proxy).for_each(&mut mark);
                     }
                 }
                 if let Some(data) = self.map_data.get(&ptr) {
