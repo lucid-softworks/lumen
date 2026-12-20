@@ -197,11 +197,11 @@ pub(super) fn install(
     pkg: &Package,
     target: &Path,
     offline: bool,
-) -> Result<()> {
+) -> Result<String> {
     let archive = key(&pkg.integrity)?;
     if let Ok(body) = index(store, &archive) {
         if workers.disk.run(|| link(store, target, &body)).is_ok() {
-            return Ok(());
+            return Ok(body);
         }
         // A damaged entry may have left partial links in the staging tree.
         if target.exists() {
@@ -240,16 +240,12 @@ pub(super) fn install(
         &store.join("index").join(archive),
         format!("{checksum}\n{body}").as_bytes(),
         false,
-    )
+    )?;
+    Ok(body)
 }
 
-pub(super) fn entries(
-    store: &Path,
-    pkg: &Package,
-    mut visit: impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
-    let body = index(store, &key(&pkg.integrity)?)?;
-    for entry in files(&body) {
+pub(super) fn entries(body: &str, mut visit: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    for entry in files(body) {
         visit(entry?.1)?;
     }
     Ok(())

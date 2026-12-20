@@ -12,6 +12,15 @@ use std::{
     thread,
 };
 
+// Leave room for the root requests and cap speculative work even when
+// the user raises the network limit for large downloads.
+fn preconnect_count(roots: usize, jobs: usize) -> usize {
+    if roots < 2 {
+        return 0;
+    }
+    jobs.saturating_sub(roots).min(28)
+}
+
 fn limit(name: &str, default: usize) -> Result<usize> {
     match env::var(name) {
         Ok(value) => value
@@ -353,9 +362,9 @@ impl Registry {
                     }
                     // Overlap handshakes with the first registry round trip.
                     // Only warm origins we already need, under the same network limit.
-                    if first_batch && waiting.len() >= 2 {
-                        let spare = workers.jobs.saturating_sub(waiting.len()).min(8);
-                        for name in waiting.keys().cycle().take(spare.min(waiting.len() * 3)) {
+                    if first_batch {
+                        let spare = preconnect_count(waiting.len(), workers.jobs);
+                        for name in waiting.keys().cycle().take(spare) {
                             let origin = self.origin(name).to_owned();
                             let workers = &workers;
                             if origin.starts_with("https://") {
@@ -456,6 +465,21 @@ impl Registry {
             }
             Ok(())
         })?;
+        // Release registry documents while the last archives are in flight.
+        self.metadata.clear();
         Ok(graph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preconnect_count;
+
+    #[test]
+    fn preconnects_use_only_spare_slots() {
+        assert_eq!(preconnect_count(1, 32), 0);
+        assert_eq!(preconnect_count(4, 2), 0);
+        assert_eq!(preconnect_count(3, 8), 5);
+        assert_eq!(preconnect_count(3, 64), 28);
     }
 }

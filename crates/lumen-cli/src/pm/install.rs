@@ -94,16 +94,19 @@ fn materialize(
     id: &str,
     pkg: &Package,
     offline: bool,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
-    let local = tree.join(id.replace('/', "+")).join("node_modules");
-    store::install(store, workers, pkg, &local.join(name), offline)
-        .map_err(|e| format!("installing {id}: {e}").into())
+    let target = PathBuf::from(id.replace('/', "+"))
+        .join("node_modules")
+        .join(name);
+    let body = store::install(store, workers, pkg, &tree.join(&target), offline)
+        .map_err(|e| format!("installing {id}: {e}"))?;
+    workers.disk.run(|| plan::package(tree, &target, &body))
 }
 
 pub(super) struct Build {
     stage: Stage,
-    ready: std::collections::BTreeSet<String>,
+    ready: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 impl Build {
@@ -138,22 +141,26 @@ impl Build {
             let mut handles = Vec::new();
             let result = registry.resolve(graph, old, frozen, |id, pkg| {
                 if handles.len() < workers.jobs {
-                    handles.push(scope.spawn(|| -> Result<()> {
+                    handles.push(scope.spawn(|| -> Result<Vec<_>> {
+                        let mut ready = Vec::new();
                         loop {
                             let next = queue.lock().unwrap().recv();
-                            let Ok((id, pkg)) = next else { return Ok(()) };
-                            materialize(store, &tree, &workers, &id, &pkg, false)?;
+                            let Ok((id, pkg)) = next else {
+                                return Ok(ready);
+                            };
+                            let records = materialize(store, &tree, &workers, &id, &pkg, false)?;
+                            ready.push((id, records));
                         }
                     }));
                 }
-                self.ready.insert(id.to_owned());
                 send.send((id.to_owned(), pkg.clone()))
                     .map_err(|_| "download queue closed")?;
                 Ok(())
             });
             drop(send);
             for handle in handles {
-                handle.join().map_err(|_| "download worker failed")??;
+                self.ready
+                    .extend(handle.join().map_err(|_| "download worker failed")??);
             }
             result
         })
@@ -173,14 +180,21 @@ impl Build {
     ) -> Result<()> {
         let tree = self.stage.path.join("tree");
         let jobs = if offline { workers.files } else { workers.jobs };
-        registry::parallel(jobs, graph.packages.iter().collect(), |(id, pkg)| {
-            if !self.ready.contains(id) {
-                materialize(store, &tree, workers, id, pkg, offline)?;
-            }
+        let remaining = registry::parallel(jobs, graph.packages.iter().collect(), |(id, pkg)| {
+            let records = if self.ready.contains_key(id) {
+                None
+            } else {
+                Some((
+                    id.clone(),
+                    materialize(store, &tree, workers, id, pkg, offline)?,
+                ))
+            };
             let local = tree.join(id.replace('/', "+")).join("node_modules");
-            links(&local, &pkg.deps, "../..", false)
+            links(&local, &pkg.deps, "../..", false)?;
+            Ok(records)
         })?;
-        plan::write(store, &tree, key, graph)?;
+        self.ready.extend(remaining.into_iter().flatten());
+        plan::write(&tree, key, graph, &self.ready)?;
         let graphs = store.join("graphs");
         let dest = graphs.join(key);
         // Serialize only publication and repair. Racing cold installs share

@@ -151,7 +151,7 @@ fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, St
     Ok(BufReader::new(stream))
 }
 
-type Consumer<'a> = dyn FnMut(&mut dyn Read) -> std::io::Result<()> + 'a;
+type Consumer<'a> = dyn FnMut(&mut dyn Read, Option<&str>) -> std::io::Result<()> + 'a;
 
 fn exchange(
     method: &str,
@@ -234,6 +234,7 @@ fn exchange(
     if let Some((pool, consume)) = registry {
         let length = header(&headers_out, "content-length").and_then(|s| s.parse::<u64>().ok());
         let encoding = header(&headers_out, "transfer-encoding");
+        let coding = header(&headers_out, "content-encoding");
         let framed = if status != 200 {
             false
         } else if let (Some(len), None) = (length, &encoding) {
@@ -241,7 +242,7 @@ fn exchange(
                 return Err("response body too large".into());
             }
             let mut input = (&mut reader).take(len);
-            consume(&mut input).map_err(|e| e.to_string())?;
+            consume(&mut input, coding.as_deref()).map_err(|e| e.to_string())?;
             if input.limit() != 0 {
                 return Err("incomplete registry response".into());
             }
@@ -251,7 +252,7 @@ fn exchange(
             .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
         {
             let mut chunks = Chunked::new(&mut reader);
-            consume(&mut chunks).map_err(|e| e.to_string())?;
+            consume(&mut chunks, coding.as_deref()).map_err(|e| e.to_string())?;
             if !chunks.done {
                 return Err("incomplete chunked response".into());
             }
@@ -260,7 +261,7 @@ fn exchange(
             return Err("unsupported registry transfer encoding".into());
         } else {
             let mut input = (&mut reader).take(MAX_BODY + 1);
-            consume(&mut input).map_err(|e| e.to_string())?;
+            consume(&mut input, coding.as_deref()).map_err(|e| e.to_string())?;
             if input.limit() == 0 {
                 return Err("response body too large".into());
             }
@@ -423,25 +424,20 @@ impl RegistryClient {
 
     pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
         let mut data = Vec::new();
-        let response = self.receive(target, accept, true, |input| {
-            input.read_to_end(&mut data).map(|_| ())
-        })?;
-        match header(&response.headers, "content-encoding").as_deref() {
+        self.receive(target, accept, true, |input, coding| match coding {
             Some(value) if value.eq_ignore_ascii_case("gzip") => {
-                let mut decoded = Vec::new();
-                lumen_host::deflate::gzip_stream(
-                    &mut data.as_slice(),
-                    MAX_BODY as usize,
-                    |chunk| {
-                        decoded.extend_from_slice(chunk);
-                        Ok(())
-                    },
-                )?;
-                Ok(decoded)
+                lumen_host::deflate::gzip_stream(input, MAX_BODY as usize, |chunk| {
+                    data.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .map_err(std::io::Error::other)
             }
-            None | Some("identity") => Ok(data),
-            _ => Err("unsupported registry content encoding".into()),
-        }
+            None | Some("identity") => input.read_to_end(&mut data).map(|_| ()),
+            _ => Err(std::io::Error::other(
+                "unsupported registry content encoding",
+            )),
+        })?;
+        Ok(data)
     }
 
     /// Stream framed downloads directly to a consumer. Never replay a partial delivery.
@@ -451,7 +447,7 @@ impl RegistryClient {
         accept: &str,
         consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
     ) -> Result<(), String> {
-        self.receive(target, accept, false, consume).map(|_| ())
+        self.receive(target, accept, false, |input, _| consume(input))
     }
 
     fn receive(
@@ -459,8 +455,8 @@ impl RegistryClient {
         target: &str,
         accept: &str,
         gzip: bool,
-        consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
-    ) -> Result<HttpResponse, String> {
+        consume: impl FnOnce(&mut dyn Read, Option<&str>) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         if target.chars().chain(accept.chars()).any(char::is_control) {
             return Err("unexpected control character in request".into());
         }
@@ -482,12 +478,18 @@ impl RegistryClient {
         let send = |conn, callback: &mut Consumer<'_>| {
             exchange("GET", &url, &headers, None, conn, Some((self, callback)))
         };
-        let mut receive = |conn| send(conn, &mut |reader| consumer.take().unwrap()(reader));
+        let mut receive = |conn| {
+            send(conn, &mut |reader, coding| {
+                consumer.take().unwrap()(reader, coding)
+            })
+        };
         let response = match cached {
             Some(conn) => match receive(conn) {
-                Err(_) if consumer.is_some() => send(connect(&url, Some(self))?, &mut |r| {
-                    consumer.take().unwrap()(r)
-                })?,
+                Err(_) if consumer.is_some() => {
+                    send(connect(&url, Some(self))?, &mut |r, coding| {
+                        consumer.take().unwrap()(r, coding)
+                    })?
+                }
                 result => result?,
             },
             None => receive(connect(&url, Some(self))?)?,
@@ -495,7 +497,7 @@ impl RegistryClient {
         if response.status != 200 {
             return Err(format!("{target}: HTTP {}", response.status));
         }
-        Ok(response)
+        Ok(())
     }
 }
 
@@ -533,6 +535,44 @@ mod tests {
                 path.as_bytes()
             );
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn registry_streams_chunked_gzip_and_checks_the_trailer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut data = lumen_host::deflate::gzip_compress(b"metadata");
+            for _ in 0..2 {
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                let writer = reader.get_mut();
+                write!(writer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n").unwrap();
+                for chunk in data.chunks(7) {
+                    write!(writer, "{:x}\r\n", chunk.len()).unwrap();
+                    writer.write_all(chunk).unwrap();
+                    writer.write_all(b"\r\n").unwrap();
+                }
+                writer.write_all(b"0\r\n\r\n").unwrap();
+                *data.last_mut().unwrap() ^= 1;
+            }
+        });
+        let client = RegistryClient::default();
+        assert_eq!(client.get(&base, "*/*").unwrap(), b"metadata");
+        assert!(client
+            .get(&base, "*/*")
+            .unwrap_err()
+            .contains("invalid gzip trailer"));
         server.join().unwrap();
     }
 

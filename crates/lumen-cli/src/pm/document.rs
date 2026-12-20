@@ -263,7 +263,16 @@ fn block<'a>(
 }
 
 fn object(map: Vec<(String, Value)>) -> Result<Value> {
-    let mut keys = std::collections::HashSet::new();
+    // Most registry objects are small. Check them without a hash allocation.
+    if map.len() <= 8 {
+        for (i, (key, _)) in map.iter().enumerate() {
+            if map[..i].iter().any(|(other, _)| other == key) {
+                return Err(format!("duplicate key {key}").into());
+            }
+        }
+        return Ok(Value::Object(map));
+    }
+    let mut keys = std::collections::HashSet::with_capacity(map.len());
     for (k, _) in &map {
         if !keys.insert(k) {
             return Err(format!("duplicate key {k}").into());
@@ -497,6 +506,7 @@ mod tests {
     fn malformed_documents_fail_closed() {
         for s in [
             r#"{"k":1,"k":2}"#,
+            r#"{"k":1,"a":0,"b":0,"c":0,"d":0,"e":0,"f":0,"g":0,"k":2}"#,
             r#""\udfff""#,
             r#"["x",]"#,
             "/*",

@@ -2,6 +2,7 @@
 //! invalid record sends the installer through the normal resolver.
 use super::{registry, store, validate_name, version, Dependencies, Graph, Registry, Result};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -68,7 +69,25 @@ fn checksum(key: &str, data: &[u8]) -> String {
     hash.finish_base64()
 }
 
-pub(super) fn write(store: &Path, tree: &Path, key: &str, graph: &Graph) -> Result<()> {
+fn record(tree: &Path, path: &Path, data: &mut Vec<u8>) -> Result<()> {
+    put(data, path.to_str().ok_or("invalid path")?)?;
+    metadata(&tree.join(path), data)
+}
+
+// Use the verified index already in memory in the package worker. File
+// metadata is final even while other dependency edges are being resolved.
+pub(super) fn package(tree: &Path, target: &Path, body: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(body.len());
+    store::entries(body, |suffix| record(tree, &target.join(suffix), &mut data))?;
+    Ok(data)
+}
+
+pub(super) fn write(
+    tree: &Path,
+    key: &str,
+    graph: &Graph,
+    records: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     let mut data = Vec::new();
     data.extend(u32::try_from(graph.packages.len())?.to_le_bytes());
     data.extend(u32::try_from(graph.pins.len())?.to_le_bytes());
@@ -76,17 +95,12 @@ pub(super) fn write(store: &Path, tree: &Path, key: &str, graph: &Graph) -> Resu
         put(&mut data, name)?;
         put(&mut data, pin)?;
     }
-    let mut record = |path: &Path| {
-        put(&mut data, path.to_str().ok_or("invalid path")?)?;
-        metadata(&tree.join(path), &mut data)
-    };
     for (id, pkg) in &graph.packages {
         let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
         for name in pkg.deps.keys() {
-            record(&local.join(name))?;
+            record(tree, &local.join(name), &mut data)?;
         }
-        let target = local.join(id.rsplit_once('@').unwrap().0);
-        store::entries(store, pkg, |suffix| record(&target.join(suffix)))?;
+        data.extend_from_slice(records.get(id).ok_or("missing package file records")?);
     }
     data.extend(checksum(key, &data).as_bytes());
     fs::write(tree.join("plan"), data)?;
