@@ -948,9 +948,12 @@ pub struct Chunk {
     pub(crate) jit: std::cell::OnceCell<Option<Rc<crate::jit::JitCode>>>,
 }
 
+type PropertySite<'a> = (&'a Rc<str>, &'a std::cell::Cell<IcState>);
+
 #[derive(Clone, Copy)]
 struct ArgumentsForwarder {
     initializer: u32,
+    apply: u32,
     initializer_cache: u32,
     apply_cache: u32,
 }
@@ -6837,7 +6840,7 @@ impl Chunk {
     #[inline]
     pub(crate) fn jit_arguments_apply_forwarder(
         &self,
-    ) -> Option<(&str, &std::cell::Cell<IcState>, &std::cell::Cell<IcState>)> {
+    ) -> Option<(PropertySite<'_>, PropertySite<'_>)> {
         let plan = self.arguments_forwarder.get_or_init(|| {
             let [Op::GetPropThis(initializer, initializer_cache), Op::GetMethod(apply, apply_cache), Op::LoadThis, Op::LoadLocal(arguments), Op::CallWithThis(2, _), Op::Pop, Op::ReturnUndef] =
                 self.ops.as_slice()
@@ -6847,15 +6850,21 @@ impl Chunk {
             (self.arguments_slot == Some(*arguments) && &*self.names[*apply as usize] == "apply")
                 .then_some(ArgumentsForwarder {
                     initializer: *initializer,
+                    apply: *apply,
                     initializer_cache: *initializer_cache,
                     apply_cache: *apply_cache,
                 })
         });
         let plan = plan.as_ref()?;
         Some((
-            &self.names[plan.initializer as usize],
-            &self.caches[plan.initializer_cache as usize],
-            &self.caches[plan.apply_cache as usize],
+            (
+                &self.names[plan.initializer as usize],
+                &self.caches[plan.initializer_cache as usize],
+            ),
+            (
+                &self.names[plan.apply as usize],
+                &self.caches[plan.apply_cache as usize],
+            ),
         ))
     }
 
@@ -6929,7 +6938,7 @@ impl Chunk {
         apply: &crate::value::Gc,
         runtime_chunk: Rc<Chunk>,
     ) {
-        let Some((_, init_path, apply_path)) = self.jit_arguments_apply_forwarder() else {
+        let Some(((_, init_path), (_, apply_path))) = self.jit_arguments_apply_forwarder() else {
             return;
         };
         let mut entries = self.arguments_forwarder_runtime.borrow_mut();

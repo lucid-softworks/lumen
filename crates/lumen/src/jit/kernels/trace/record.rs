@@ -323,7 +323,7 @@ impl Record<'_> {
                     }
                     let obj = V::Local(self.locals.len());
                     self.locals.push((proto, vec![]));
-                    if let Some((init, _, _)) = c.jit_arguments_apply_forwarder() {
+                    if let Some(((init, _), _)) = c.jit_arguments_apply_forwarder() {
                         let func = self.field(obj, init)?;
                         let apply = self.field(func, "apply")?.obj()?;
                         self.pin(apply);

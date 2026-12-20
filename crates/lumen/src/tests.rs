@@ -8149,6 +8149,47 @@ fn async_tail_return_survives_leaked_tco() {
 }
 
 #[test]
+fn property_stubs_keep_names_alive_across_sites() {
+    use crate::bytecode::{IcState, PROP_IC_WAYS};
+    use crate::value::Value;
+    use std::{cell::Cell, rc::Rc};
+
+    let site = || [const { Cell::new(IcState::EMPTY) }; PROP_IC_WAYS];
+    for write_first in [false, true] {
+        let mut engine = Engine::new();
+        engine.eval("var key = 1, KEY = 2;", false).unwrap();
+        let i = &mut engine.interp;
+        let object = Value::Obj(i.global.clone());
+        let mut name: Rc<str> = Rc::from("key");
+        if write_first {
+            assert!(i
+                .set_prop_ic(&object, &name, Value::Num(3.0), &site()[0])
+                .is_ok());
+        } else {
+            assert!(matches!(
+                i.get_prop_ic(&object, &name, &site()[0]),
+                Ok(Value::Num(1.0))
+            ));
+        }
+
+        // Model an allocator reusing a dead site's name address without
+        // relying on allocator behavior. Only a retained key forces a copy.
+        Rc::make_mut(&mut name).make_ascii_uppercase();
+        assert!(matches!(
+            i.get_prop_ic(&object, &name, &site()[0]),
+            Ok(Value::Num(2.0))
+        ));
+        assert!(i
+            .set_prop_ic(&object, &name, Value::Num(4.0), &site()[0])
+            .is_ok());
+        let expected = if write_first { "3,4" } else { "1,4" };
+        assert!(
+            matches!(engine.eval("key + ',' + KEY", false), Ok(Completion::Value(v)) if v == expected)
+        );
+    }
+}
+
+#[test]
 fn bytecode_property_inline_cache() {
     // Exercise the GetProp/SetProp inline caches under the bytecode tier: repeated access at one
     // site across same- and different-shaped objects (slot revalidation), accessor shadowing (must

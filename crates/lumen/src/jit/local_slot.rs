@@ -49,7 +49,7 @@ pub(crate) unsafe fn get_property(
     slots_packed: bool,
     slot: usize,
     slot_name: &str,
-    name: &str,
+    name: &std::rc::Rc<str>,
     cache: &Cell<IcState>,
 ) -> Result<Value, Abrupt> {
     #[cfg(test)]

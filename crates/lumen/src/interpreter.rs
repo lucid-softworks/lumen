@@ -767,34 +767,16 @@ fn pattern_has_expr(pat: &Pattern) -> bool {
     }
 }
 
-/// One megamorphic-stub-cache entry (see [`Interp::stub_cache`]): the derived resolution for a
-/// (receiver shape, site name pointer) pair. `name` is the identity of the *site's* interned
-/// name `Rc<str>` data pointer — two sites reading the same property text through different
-/// `Rc`s simply use separate entries. The default (`name: 0`) can't match a real probe.
-#[derive(Clone, Copy)]
-pub(crate) struct StubEntry {
-    pub(crate) name: usize,
-    pub(crate) st: crate::bytecode::IcState,
+/// Keep the site's name alive while its address is a cache key. A compiled
+/// function can be dropped before the next lookup, allowing an unrelated
+/// property name to reuse its allocation and match the same receiver shape.
+#[derive(Clone)]
+struct StubEntry {
+    name: Rc<str>,
+    st: crate::bytecode::IcState,
 }
 
-impl Default for StubEntry {
-    fn default() -> StubEntry {
-        StubEntry {
-            name: 0,
-            st: crate::bytecode::IcState {
-                recv_shape: 0,
-                holder_shape: 0,
-                slot: 0,
-                depth: crate::bytecode::IC_EMPTY,
-                mid_ok: 0,
-                mid_shape: 0,
-                mid2_shape: 0,
-            },
-        }
-    }
-}
-
-/// Stub-cache capacity (power of two). 4096 × 24-byte entries = 96 KiB.
+/// Stub-cache capacity (power of two).
 const STUB_CACHE_SIZE: usize = 4096;
 
 /// The table index for a (receiver shape, name pointer) pair. The name pointer's low bits are
@@ -1001,7 +983,7 @@ pub struct Interp {
     /// of re-walking the chain with hashed key lookups. Entries are validated by the same live
     /// shape probe as the per-site ways, so stale entries are misses, never wrong hits — the
     /// table needs no invalidation.
-    pub(crate) stub_cache: Vec<std::cell::Cell<StubEntry>>,
+    stub_cache: RefCell<Vec<Option<StubEntry>>>,
     // Overflow for shared initialization sites with many distinct prototypes.
     // Own the name so recycled chunk addresses cannot alias a different key.
     creation_cache: Vec<Option<(Rc<str>, crate::bytecode::IcState)>>,
@@ -1693,7 +1675,7 @@ impl Interp {
                 .unwrap_or(8),
             compile_cache: None,
             vm_pool: Vec::new(),
-            stub_cache: vec![std::cell::Cell::new(StubEntry::default()); STUB_CACHE_SIZE],
+            stub_cache: RefCell::new(vec![None; STUB_CACHE_SIZE]),
             frame_pool: FramePool(Vec::new()),
             creation_pins: Default::default(),
             creation_cache: Vec::new(),
@@ -2856,7 +2838,7 @@ impl Interp {
     pub(crate) fn get_prop_ic(
         &mut self,
         base: &Value,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<Value, Abrupt> {
         match base {
@@ -2869,8 +2851,8 @@ impl Interp {
             // on the wrapper prototype chain — cache that walk too. `length` and numeric keys
             // have primitive-specific handling in get_member; symbols get description handling.
             Value::Str(_) | Value::Num(_) | Value::Bool(_)
-                if name != "length"
-                    && name != "description"
+                if name.as_ref() != "length"
+                    && name.as_ref() != "description"
                     && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) =>
             {
                 let proto = match base {
@@ -2927,6 +2909,21 @@ impl Interp {
         matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::StrWrap(_)) && b.ic_plain.get()
     }
 
+    #[inline]
+    fn stub_lookup(&self, shape: u32, name: &Rc<str>) -> Option<crate::bytecode::IcState> {
+        let cache = self.stub_cache.borrow();
+        let entry = cache[stub_slot(shape, name)].as_ref()?;
+        (entry.st.recv_shape == shape && Rc::ptr_eq(&entry.name, name)).then_some(entry.st)
+    }
+
+    #[inline]
+    fn stub_insert(&self, name: &Rc<str>, st: crate::bytecode::IcState) {
+        self.stub_cache.borrow_mut()[stub_slot(st.recv_shape, name)] = Some(StubEntry {
+            name: name.clone(),
+            st,
+        });
+    }
+
     /// The `GetProp`/`GetMethod` inline-cache fast path; `None` means "take the slow path".
     ///
     /// The prototype chain is walked by raw pointer with no `Gc` clones: every object on it is
@@ -2937,7 +2934,7 @@ impl Interp {
     pub(crate) fn try_ic_get(
         &self,
         o: &Gc,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         let shape = o.borrow().props.shape();
@@ -2949,10 +2946,9 @@ impl Interp {
                 }
             }
         }
-        let e = self.stub_cache[stub_slot(shape, name)].get();
-        if e.name == name.as_ptr() as usize && e.st.recv_shape == shape {
-            if let Some(v) = self.ic_shape_probe(o, name, e.st) {
-                self.ic_insert(cache, e.st);
+        if let Some(st) = self.stub_lookup(shape, name) {
+            if let Some(v) = self.ic_shape_probe(o, name, st) {
+                self.ic_insert(cache, st);
                 return Some(v);
             }
         }
@@ -3112,7 +3108,7 @@ impl Interp {
     fn ic_get_rederive(
         &self,
         o: &Gc,
-        name: &str,
+        name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
@@ -3133,10 +3129,7 @@ impl Interp {
         // The site and the megamorphic stub must carry the same proof.
         let publish = |st| {
             self.ic_insert(cache, st);
-            self.stub_cache[stub_slot(recv_shape, name)].set(StubEntry {
-                name: name.as_ptr() as usize,
-                st,
-            });
+            self.stub_insert(name, st);
         };
         let mut shapes = [0; IC_MAX_DEPTH as usize + 1];
         // Both missing keys and deep reads require an entirely ordinary chain.
@@ -3378,16 +3371,15 @@ impl Interp {
         // hashed existence scan below. Promote into way 1 like the get path does.
         {
             let shape = b.props.shape();
-            let e = self.stub_cache[stub_slot(shape, name)].get();
-            if e.name == name.as_ptr() as usize && e.st.recv_shape == shape && e.st.depth == 0 {
-                if let Some((_, p)) = b.props.entry_at(e.st.slot as usize) {
+            if let Some(st) = self.stub_lookup(shape, name).filter(|st| st.depth == 0) {
+                if let Some((_, p)) = b.props.entry_at(st.slot as usize) {
                     if !p.accessor() && p.writable() {
                         b.props
-                            .entry_at_mut(e.st.slot as usize)
+                            .entry_at_mut(st.slot as usize)
                             .unwrap()
                             .1
                             .set_value(std::mem::take(v));
-                        self.ic_insert(cache, e.st);
+                        self.ic_insert(cache, st);
                         return true;
                     }
                 }
@@ -3418,10 +3410,7 @@ impl Interp {
                 let st = st.with_short_key(name);
                 self.ic_insert(cache, st);
                 // Mirror into the stub cache (see the probe above).
-                self.stub_cache[stub_slot(shape, name)].set(StubEntry {
-                    name: name.as_ptr() as usize,
-                    st,
-                });
+                self.stub_insert(name, st);
                 true
             }
             None => self.try_ic_create(o, b, name, v, cache),
@@ -6463,7 +6452,7 @@ impl Interp {
         args: *mut Value,
         argc: usize,
     ) -> Option<Result<Value, Abrupt>> {
-        let (initializer_name, initializer_cache, apply_cache) =
+        let ((initializer_name, initializer_cache), (apply_name, apply_cache)) =
             chunk.jit_arguments_apply_forwarder()?;
         // Reuse the exact property feedback owned by the elided bytecode body. The IC probe
         // walks prototype links by borrowed raw pointer, validates every live shape/descriptor,
@@ -6476,7 +6465,7 @@ impl Interp {
         // Reuse the body's own `GetMethod("apply")` feedback too. Its shape guards prove there
         // is no own shadow, validate the live prototype link, and read the inherited slot by
         // index; an override/prototype swap/accessor/exotic still declines before arguments move.
-        let apply = self.try_ic_get(initializer_obj, "apply", apply_cache)?;
+        let apply = self.try_ic_get(initializer_obj, apply_name, apply_cache)?;
         let Value::Obj(apply_obj) = &apply else {
             return None;
         };
