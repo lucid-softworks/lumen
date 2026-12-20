@@ -3,6 +3,7 @@
 use super::{
     dependencies,
     document::{self, Format, Value},
+    extras::{self, Extras},
     validate_name, version, Dependencies, Graph, Package, Result,
 };
 use std::{
@@ -159,7 +160,7 @@ fn request<'a>(name: &str, spec: &'a str) -> Result<(String, &'a str)> {
         }
         return Ok((jsr_name(name)?, range));
     }
-    if let Some(target) = spec.strip_prefix("npm:").filter(|s| s.starts_with("@jsr/")) {
+    if let Some(target) = spec.strip_prefix("npm:") {
         let (target, range) = target
             .rsplit_once('@')
             .filter(|(n, _)| !n.is_empty())
@@ -172,12 +173,7 @@ fn request<'a>(name: &str, spec: &'a str) -> Result<(String, &'a str)> {
 
 // Preserve the local import name while keying the store by registry identity.
 pub(super) fn parts<'a>(name: &'a str, pin: &'a str) -> (&'a str, &'a str) {
-    if pin.starts_with("@jsr/") {
-        if let Some((target, version)) = pin.rsplit_once('@') {
-            return (target, version);
-        }
-    }
-    (name, pin)
+    pin.rsplit_once('@').unwrap_or((name, pin))
 }
 
 pub(super) fn id(name: &str, pin: &str) -> String {
@@ -188,7 +184,7 @@ pub(super) fn id(name: &str, pin: &str) -> String {
 pub(super) struct Registry {
     pub base: String,
     pub jsr: String,
-    offline: bool,
+    pub offline: bool,
     pub workers: Arc<Workers>,
     metadata: BTreeMap<String, Value>,
 }
@@ -196,8 +192,8 @@ pub(super) struct Registry {
 impl Registry {
     pub fn new(offline: bool) -> Result<Self> {
         let cores = thread::available_parallelism().map_or(4, usize::from);
-        let jobs = limit("LUMEN_NETWORK_CONCURRENCY", (cores * 2).clamp(8, 32))?;
-        let files = limit("LUMEN_FS_CONCURRENCY", cores.min(8))?;
+        let jobs = limit("LUMEN_NETWORK_CONCURRENCY", (cores * 4).clamp(8, 64))?;
+        let files = limit("LUMEN_FS_CONCURRENCY", cores.min(12))?;
         Ok(Self {
             base: endpoint("LUMEN_REGISTRY", "https://registry.npmjs.org")?,
             jsr: endpoint("LUMEN_JSR_REGISTRY", "https://npm.jsr.io")?,
@@ -227,8 +223,45 @@ impl Registry {
                 .client
                 .get(url, "application/vnd.npm.install-v1+json, application/json")
         })?;
-        document::parse(std::str::from_utf8(&bytes)?, Format::Json)
-            .map_err(|e| format!("invalid metadata for {url}: {e}").into())
+        let mut doc = document::parse(std::str::from_utf8(&bytes)?, Format::Json)
+            .map_err(|e| format!("invalid metadata for {url}: {e}"))?;
+        // Registry documents include every release. Strip unrelated fields
+        // on the fetch worker, while retaining every selectable version.
+        let Value::Object(fields) = &mut doc else {
+            return Err("invalid package metadata".into());
+        };
+        fields.retain(|(key, _)| matches!(key.as_str(), "versions" | "dist-tags"));
+        for (key, versions) in fields {
+            if key != "versions" {
+                continue;
+            }
+            let Value::Object(releases) = versions else {
+                return Err("invalid versions".into());
+            };
+            for (_, record) in releases {
+                let Value::Object(items) = record else {
+                    continue;
+                };
+                items.retain(|(key, _)| {
+                    matches!(
+                        key.as_str(),
+                        "dependencies"
+                            | "optionalDependencies"
+                            | "peerDependencies"
+                            | "peerDependenciesMeta"
+                            | "os"
+                            | "cpu"
+                            | "dist"
+                    )
+                });
+                if let Some((_, Value::Object(dist))) =
+                    items.iter_mut().find(|(key, _)| key == "dist")
+                {
+                    dist.retain(|(key, _)| matches!(key.as_str(), "integrity" | "tarball"));
+                }
+            }
+        }
+        Ok(doc)
     }
 
     pub fn prefetch_latest(&mut self, names: impl Iterator<Item = String>) -> Result<()> {
@@ -284,8 +317,12 @@ impl Registry {
             .get(name)
             .ok_or_else(|| format!("incomplete lockfile for {name}@{version}"))?;
         let record = &doc["versions"][version];
+        let extras = Extras::read(record)?;
+        let mut ranges = dependencies(record, "dependencies")?;
+        ranges.retain(|name, _| !extras.optional.contains_key(name));
         Ok(Package {
-            ranges: dependencies(record, "dependencies")?,
+            extras,
+            ranges,
             tarball: record["dist"]["tarball"].text()?.into(),
             integrity: record["dist"]["integrity"].text()?.into(),
             deps: Dependencies::new(),
@@ -297,7 +334,7 @@ impl Registry {
         mut graph: Graph,
         mut old: Graph,
         frozen: bool,
-        mut download: impl FnMut(&str, &Package) -> Result<()>,
+        mut download: impl FnMut(&str, &Package, bool) -> Result<()>,
     ) -> Result<Graph> {
         let mut requested = std::mem::take(&mut graph.pins);
         let mut unlocked = Dependencies::new();
@@ -321,6 +358,8 @@ impl Registry {
                     return Err(format!("wrong registry pin for {name}").into());
                 }
                 graph.pins.insert(name.clone(), pin);
+            } else if graph.roots[2].contains_key(name) && old.roots[2].get(name) == Some(range) {
+                continue;
             } else if frozen {
                 return Err(format!("missing resolution for {name}").into());
             } else {
@@ -345,6 +384,8 @@ impl Registry {
             name,
             range,
         }));
+        let mut peers = Vec::<(String, String, String, bool)>::new();
+        let mut selections = BTreeMap::<(String, String), String>::new();
         let mut waiting = BTreeMap::<String, Vec<Edge>>::new();
         let workers = Arc::clone(&self.workers);
         let (jobs, inputs) = mpsc::channel::<(String, String)>();
@@ -358,7 +399,50 @@ impl Registry {
             loop {
                 let Some(edge) = pending.pop_front() else {
                     if waiting.is_empty() {
-                        break;
+                        if peers.is_empty() {
+                            break;
+                        }
+                        // Resolve peers after ordinary edges, so all compatible
+                        // root and transitive providers are known regardless of
+                        // registry response order.
+                        let mut providers = BTreeMap::<&str, Vec<&str>>::new();
+                        for id in graph.packages.keys() {
+                            let (name, pin) = id.rsplit_once('@').unwrap();
+                            providers.entry(name).or_default().push(pin);
+                        }
+                        let mut links = Vec::new();
+                        for (parent, name, range, optional) in peers.drain(..) {
+                            let pin = graph
+                                .pins
+                                .get(&name)
+                                .map(String::as_str)
+                                .filter(|p| extras::compatible(p, &range))
+                                .or_else(|| {
+                                    version::highest(
+                                        providers.get(name.as_str())?.iter().copied(),
+                                        &range,
+                                    )
+                                    .ok()
+                                });
+                            if let Some(pin) = pin {
+                                links.push((parent, name, pin.to_owned()));
+                            } else if !optional {
+                                pending.push_back(Edge::Range {
+                                    parent: Some(parent),
+                                    name,
+                                    range,
+                                });
+                            }
+                        }
+                        for (parent, name, pin) in links {
+                            graph
+                                .packages
+                                .get_mut(&parent)
+                                .unwrap()
+                                .deps
+                                .insert(name, pin);
+                        }
+                        continue;
                     }
                     // Overlap handshakes with the first registry round trip.
                     // Only warm origins we already need, under the same network limit.
@@ -376,8 +460,19 @@ impl Registry {
                     }
                     first_batch = false;
                     let (name, result): (String, Result<Value>) = responses.recv()?;
+                    let edges = waiting.remove(&name).unwrap();
+                    if result.is_err()
+                        && edges.iter().all(|edge| match edge {
+                            Edge::Range { parent, name, .. } => {
+                                graph.optional(parent.as_deref(), name)
+                            }
+                            _ => false,
+                        })
+                    {
+                        continue;
+                    }
                     self.metadata.insert(name.clone(), result?);
-                    pending.extend(waiting.remove(&name).unwrap());
+                    pending.extend(edges);
                     continue;
                 };
                 let (alias, pin) = match edge {
@@ -419,7 +514,27 @@ impl Registry {
                             }
                             continue;
                         }
-                        let pin = self.select(&name, &range)?;
+                        let optional = graph.optional(parent.as_deref(), &name);
+                        let key = (name.clone(), range.clone());
+                        let pin = if let Some(pin) = selections.get(&key) {
+                            pin.clone()
+                        } else {
+                            match self.select(&name, &range) {
+                                Ok(pin) => {
+                                    selections.insert(key, pin.clone());
+                                    pin
+                                }
+                                Err(_) if optional => continue,
+                                Err(e) => return Err(e),
+                            }
+                        };
+                        if optional
+                            && !extras::supported(
+                                &self.metadata[&target]["versions"][parts(&name, &pin).1],
+                            )
+                        {
+                            continue;
+                        }
                         let pins = match parent {
                             Some(id) => &mut graph.packages.get_mut(&id).unwrap().deps,
                             None => &mut graph.pins,
@@ -447,13 +562,28 @@ impl Registry {
                 if !pkg.tarball.starts_with(self.origin(name)) {
                     return Err(format!("tarball outside configured registry for {id}").into());
                 }
+                download(&id, &pkg, new)?;
                 if new {
-                    download(&id, &pkg)?;
-                    pending.extend(pkg.ranges.iter().map(|(name, range)| Edge::Range {
-                        parent: Some(id.clone()),
-                        name: name.clone(),
-                        range: range.clone(),
-                    }));
+                    for (peer, range) in &pkg.extras.peers {
+                        if peer != name
+                            && !pkg.ranges.contains_key(peer)
+                            && !pkg.extras.optional.contains_key(peer)
+                        {
+                            peers.push((
+                                id.clone(),
+                                peer.clone(),
+                                range.clone(),
+                                pkg.extras.optional_peers.contains(peer),
+                            ));
+                        }
+                    }
+                    pending.extend(pkg.ranges.iter().chain(&pkg.extras.optional).map(
+                        |(name, range)| Edge::Range {
+                            parent: Some(id.clone()),
+                            name: name.clone(),
+                            range: range.clone(),
+                        },
+                    ));
                 } else {
                     pending.extend(
                         pkg.deps
@@ -466,7 +596,15 @@ impl Registry {
             Ok(())
         })?;
         // Release registry documents while the last archives are in flight.
-        self.metadata.clear();
+        if self.metadata.len() >= 128 {
+            let docs = std::mem::take(&mut self.metadata).into_values().collect();
+            parallel(workers.files, docs, |doc| {
+                drop(doc);
+                Ok(())
+            })?;
+        } else {
+            self.metadata.clear();
+        }
         Ok(graph)
     }
 }

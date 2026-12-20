@@ -2,6 +2,7 @@
 use super::{
     dependencies,
     document::{Format, Value},
+    extras::{self, Extras},
     registry, roots, validate_name, Dependencies, Graph, Package, Result, SECTIONS,
 };
 use std::{
@@ -17,6 +18,7 @@ pub(super) struct Source {
     pub path: &'static str,
     doc: Value,
     records: BTreeMap<String, Value>,
+    positions: BTreeMap<String, usize>,
 }
 
 pub(super) fn select(manifest: &Value) -> Result<&'static str> {
@@ -58,6 +60,7 @@ fn native(doc: &Value) -> Result<Graph> {
                 tarball: record["tarball"].text()?.into(),
                 integrity: record["integrity"].text()?.into(),
                 ranges: dependencies(record, "ranges")?,
+                extras: Extras::read(record)?,
                 deps: dependencies(record, "deps")?,
             },
         );
@@ -77,6 +80,7 @@ fn encode_native(graph: &Graph) -> Result<String> {
         entry.set("tarball", Value::string(&pkg.tarball))?;
         entry.set("ranges", Value::strings(&pkg.ranges))?;
         entry.set("deps", Value::strings(&pkg.deps))?;
+        pkg.extras.write(&mut entry, false)?;
         packages.push((id.clone(), entry));
     }
     let mut doc = Value::object();
@@ -104,6 +108,7 @@ impl Source {
             path,
             doc: Value::object(),
             records: BTreeMap::new(),
+            positions: BTreeMap::new(),
         };
         let Some(contents) = contents else {
             if frozen {
@@ -116,10 +121,30 @@ impl Source {
         let graph = if path == NATIVE {
             native(&source.doc)
         } else {
-            source.import(base)
+            source.positions = source
+                .doc
+                .section("packages")?
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| (k.clone(), i))
+                .collect();
+            source.import(base, frozen)
         }
         .map_err(|e| format!("invalid {path}: {e}"))?;
+        if frozen {
+            // A frozen install never re-encodes the original document.
+            source.doc = Value::Null;
+            source.records.clear();
+        }
+        source.positions.clear();
         Ok((source, graph))
+    }
+
+    // Keep document order for edits, but avoid a linear scan for each
+    // candidate along each hoisted dependency's ancestor chain.
+    fn record(&self, path: &str) -> Option<&Value> {
+        let index = *self.positions.get(path)?;
+        Some(&self.doc["packages"].entries().ok()?[index].1)
     }
 
     fn root_keys(&self) -> (&'static str, &'static str) {
@@ -157,14 +182,14 @@ impl Source {
             queue.push_back((
                 name.into(),
                 version.clone(),
-                vec![registry::id(name, reference)],
+                vec![format!("{name}@{reference}")],
             ));
             return Ok(version);
         }
         for n in (0..=parents.len()).rev() {
             let mut chain = parents[..n].to_vec();
             let path = self.child(chain.last().map_or("", String::as_str), name);
-            if let Some(record) = self.doc["packages"].get(&path) {
+            if let Some(record) = self.record(&path) {
                 let version = if self.path == BUN {
                     let Value::Array(fields) = record else {
                         return Err("invalid Bun record".into());
@@ -172,7 +197,7 @@ impl Source {
                     let id = fields.first().ok_or("empty Bun record")?.text()?;
                     if let Some(pin) = id.strip_prefix(&format!("{name}@")) {
                         pin.to_owned()
-                    } else if id.starts_with("@jsr/") {
+                    } else if id.starts_with("@jsr/") || reference.starts_with("npm:") {
                         id.to_owned()
                     } else {
                         return Err("unsupported Bun package".into());
@@ -180,7 +205,7 @@ impl Source {
                 } else {
                     let version = record["version"].text()?;
                     match record["name"].text() {
-                        Ok(target) if target.starts_with("@jsr/") && target != name => {
+                        Ok(target) if target != name => {
                             format!("{target}@{version}")
                         }
                         _ => version.to_owned(),
@@ -194,7 +219,36 @@ impl Source {
         Err(format!("missing locked package {name}").into())
     }
 
-    fn import(&mut self, base: &str) -> Result<Graph> {
+    fn optional_pin(
+        &self,
+        name: &str,
+        reference: &str,
+        parents: &[String],
+        queue: &mut Queue,
+    ) -> Result<Option<String>> {
+        let mut next = Queue::new();
+        let Ok(pin) = self.lookup(name, reference, parents, &mut next) else {
+            return Ok(None);
+        };
+        let location = next[0].2.last().unwrap();
+        let id = registry::id(name, &pin);
+        let Some(record) = self.record(if self.path == PNPM { &id } else { location }) else {
+            return Ok(None);
+        };
+        let meta = match record {
+            Value::Array(fields) if self.path == BUN => {
+                fields.get(2).ok_or("incomplete Bun record")?
+            }
+            _ => record,
+        };
+        if !extras::supported(meta) {
+            return Ok(None);
+        }
+        queue.extend(next);
+        Ok(Some(pin))
+    }
+
+    fn import(&mut self, base: &str, frozen: bool) -> Result<Graph> {
         let version = &self.doc["lockfileVersion"];
         let supported = match self.path {
             PNPM => version.text()? == "9.0",
@@ -211,15 +265,29 @@ impl Source {
         let mut queue = Queue::new();
         for (section, requests) in SECTIONS.into_iter().zip(&mut graph.roots) {
             for (name, entry) in root.section(section)? {
+                if section == "dependencies" && root["optionalDependencies"].get(name).is_some() {
+                    continue;
+                }
+                if section == "peerDependencies"
+                    && (graph.pins.contains_key(name) || extras::optional_peer(root, name))
+                {
+                    continue;
+                }
                 let (spec, reference) = if self.path == PNPM {
                     (entry["specifier"].text()?, entry["version"].text()?)
                 } else {
-                    (entry.text()?, "")
+                    (entry.text()?, entry.text()?)
                 };
                 requests.insert(name.clone(), spec.into());
-                graph
-                    .pins
-                    .insert(name.clone(), self.lookup(name, reference, &[], &mut queue)?);
+                if section == "optionalDependencies" {
+                    if let Some(pin) = self.optional_pin(name, reference, &[], &mut queue)? {
+                        graph.pins.insert(name.clone(), pin);
+                    }
+                } else {
+                    graph
+                        .pins
+                        .insert(name.clone(), self.lookup(name, reference, &[], &mut queue)?);
+                }
             }
         }
         let mut seen = BTreeSet::new();
@@ -230,7 +298,9 @@ impl Source {
             }
             let (name, version) = registry::parts(&name, &version);
             let id = format!("{name}@{version}");
-            let record = &self.doc["packages"][if self.path == PNPM { &id } else { location }];
+            let record = self
+                .record(if self.path == PNPM { &id } else { location })
+                .ok_or("missing package record")?;
             let (meta, integrity, url) = match self.path {
                 PNPM => (
                     &self.doc["snapshots"][location],
@@ -256,7 +326,15 @@ impl Source {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{base}{name}/-/{filename}-{version}.tgz"));
-            let ranges = dependencies(meta, "dependencies")?;
+            let mut ranges = dependencies(meta, "dependencies")?;
+            let mut extras = Extras::read(meta)?;
+            if self.path == PNPM {
+                // Snapshots already include resolved peer edges.
+                let declared = Extras::read(record)?;
+                extras.peers = declared.peers;
+                extras.optional_peers = declared.optional_peers;
+            }
+            ranges.retain(|name, _| !extras.optional.contains_key(name));
             let mut deps = Dependencies::new();
             for (child, reference) in &ranges {
                 deps.insert(
@@ -264,7 +342,35 @@ impl Source {
                     self.lookup(child, reference, &parents, &mut queue)?,
                 );
             }
+            for (child, reference) in &extras.optional {
+                if let Some(pin) = self.optional_pin(child, reference, &parents, &mut queue)? {
+                    deps.insert(child.clone(), pin);
+                }
+            }
+            if self.path != PNPM {
+                for (child, range) in &extras.peers {
+                    if deps.contains_key(child) || child == name {
+                        continue;
+                    }
+                    let mut next = Queue::new();
+                    let pin = self.lookup(child, range, &parents, &mut next);
+                    if extras.optional_peers.contains(child)
+                        && !pin.as_ref().is_ok_and(|v| extras::compatible(v, range))
+                    {
+                        continue;
+                    }
+                    let pin = pin?;
+                    if !extras::compatible(&pin, range) {
+                        return Err(
+                            format!("incompatible peer {child}@{pin} for {id} ({range})").into(),
+                        );
+                    }
+                    deps.insert(child.clone(), pin);
+                    queue.extend(next);
+                }
+            }
             let package = Package {
+                extras,
                 tarball,
                 integrity: integrity.text()?.into(),
                 ranges,
@@ -274,7 +380,9 @@ impl Source {
                 return Err(format!("conflicting dependency contexts for {id}").into());
             }
             graph.packages.insert(id.clone(), package);
-            self.records.insert(id, record.clone());
+            if !frozen {
+                self.records.insert(id, record.clone());
+            }
         }
         Ok(graph)
     }
@@ -296,6 +404,9 @@ impl Source {
         }
         let mut root = self.doc[group][key].clone();
         for (section, ranges) in SECTIONS.into_iter().zip(&graph.roots) {
+            if section == "peerDependencies" {
+                continue;
+            }
             root.remove(section);
             if ranges.is_empty() {
                 continue;
@@ -305,7 +416,10 @@ impl Source {
                 for (name, range) in ranges {
                     let mut pin = Value::object();
                     pin.set("specifier", Value::string(range))?;
-                    pin.set("version", Value::string(&graph.pins[name]))?;
+                    let Some(version) = graph.pins.get(name) else {
+                        continue;
+                    };
+                    pin.set("version", Value::string(version))?;
                     entries.push((name.clone(), pin));
                 }
                 Value::Object(entries)
@@ -354,6 +468,7 @@ impl Source {
                 resolution.set("tarball", Value::string(&pkg.tarball))?;
                 let mut record = Value::object();
                 record.set("resolution", resolution)?;
+                pkg.extras.write(&mut record, false)?;
                 record
             };
             packages.push((id.clone(), entry));
@@ -361,8 +476,16 @@ impl Source {
                 .get(id)
                 .cloned()
                 .unwrap_or_else(Value::object);
-            if !pkg.deps.is_empty() {
-                snapshot.set("dependencies", Value::strings(&pkg.deps))?;
+            let (optional, regular): (Dependencies, Dependencies) = pkg
+                .deps
+                .clone()
+                .into_iter()
+                .partition(|(n, _)| pkg.extras.optional.contains_key(n));
+            if !regular.is_empty() {
+                snapshot.set("dependencies", Value::strings(&regular))?;
+            }
+            if !optional.is_empty() {
+                snapshot.set("optionalDependencies", Value::strings(&optional))?;
             }
             snapshots.push((id.clone(), snapshot));
         }
@@ -404,7 +527,9 @@ impl Source {
         let mut production = BTreeSet::new();
         let mut pending: Vec<_> = graph.roots[0]
             .keys()
-            .map(|name| (name, &graph.pins[name]))
+            .chain(graph.roots[2].keys())
+            .chain(graph.roots[3].keys())
+            .filter_map(|name| graph.pins.get(name).map(|v| (name, v)))
             .collect();
         while let Some((name, pin)) = pending.pop() {
             let id = registry::id(name, pin);
@@ -422,6 +547,7 @@ impl Source {
                 if !pkg.ranges.is_empty() {
                     meta.set("dependencies", Value::strings(&pkg.ranges))?;
                 }
+                pkg.extras.write(&mut meta, self.path == BUN)?;
                 if self.path == BUN {
                     Value::Array(vec![
                         Value::string(&id),
@@ -431,7 +557,7 @@ impl Source {
                     ])
                 } else {
                     let (target, version) = id.rsplit_once('@').unwrap();
-                    if target.starts_with("@jsr/") && !path.ends_with(target) {
+                    if !path.ends_with(target) {
                         meta.set("name", Value::string(target))?;
                     }
                     meta.set("version", Value::string(version))?;

@@ -21,6 +21,25 @@ If another tool created a nonempty `node_modules`, move it aside first.
 When the graph, dependency links and installed file metadata match the last
 install, Lumen keeps the existing tree. Otherwise it stages a replacement.
 
+## Peers and optional dependencies
+
+Lumen links compatible peer providers from the project or dependency graph.
+During fresh resolution it prefers a compatible direct pin, then the highest
+compatible provider already resolved. It fetches a missing required peer
+from the registry. Optional peers are linked only when a suitable provider
+is present. A frozen install follows the selected lockfile's pins.
+
+Optional dependencies take precedence over regular requests with the same
+name. Lumen filters optional packages by npm OS and CPU constraints.
+A failed optional download can be omitted if no required path needs it.
+The native lock captures the selected packages for the current platform.
+When moving to a different target, resolve from the manifest again to
+include that target's optional packages.
+
+A version has one shared set of links per graph. Conflicting peer contexts
+for the same version cannot be represented. Use the originating manager
+for those lockfiles. Lumen does not run native build scripts.
+
 ## JSR packages
 
 Use `lumen add jsr:@std/assert` or specify a range with
@@ -117,22 +136,25 @@ from the verified index while other packages are still downloading.
 After the downloads finish, Lumen closes the registry connections while
 publishing the shared graph.
 
-The default network limit is twice the available CPU count, bounded between
-8 and 32. Indexed linking and store publication use up to 8 workers, limited
-by the available CPUs. Large cached plans use up to four of the configured
-filesystem workers to check metadata. Set `LUMEN_NETWORK_CONCURRENCY` and
+The default network limit is four times the available CPU count, bounded
+between 8 and 64. Indexed linking and store publication use up to 12 workers,
+limited by the available CPUs. Each block of the cached plan shares a path
+prefix and covers up to 128 files. Workers check the block digests and
+every tracked file in parallel. Set `LUMEN_NETWORK_CONCURRENCY` and
 `LUMEN_FS_CONCURRENCY` independently to integers from 1 to 64.
 
 ## Current scope
 
-Lumen reads public npm and JSR registry metadata and follows regular dependencies.
-Set `LUMEN_REGISTRY` to an HTTPS registry serving its own tarballs with
-SHA-512 integrity metadata. Loopback HTTP on 127.0.0.1 is supported for testing.
-Redirects, private registry authentication, Git, local dependencies, non-JSR aliases,
+Lumen reads public npm and JSR registry metadata and accepts npm package
+aliases. Set `LUMEN_REGISTRY` to an HTTPS registry serving its own tarballs
+with SHA-512 integrity metadata. Loopback HTTP on 127.0.0.1 is supported for
+testing. Redirects, private registry authentication, Git, local dependencies
 and workspaces are unsupported.
 
-Lumen skips lifecycle scripts, peer and optional dependency resolution, and
-executable shims. Packages relying on those features may be incomplete.
-Archives must contain regular files under a single directory and cannot include
-links or bundled `node_modules`. Downloads are limited to 32 MiB each and
+Lumen skips lifecycle scripts and executable shims. Packages relying on
+those features may be incomplete. Archives must contain regular files
+under a single directory. Lumen accepts nested test fixtures, global PAX
+comments and repeated files with identical contents and executable flags.
+Links, traversal, conflicting duplicate files and a package's top-level
+`node_modules` remain blocked. Downloads are limited to 32 MiB each and
 expanded package files to 512 MiB per archive.

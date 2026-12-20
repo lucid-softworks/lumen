@@ -94,7 +94,7 @@ fn materialize(
     id: &str,
     pkg: &Package,
     offline: bool,
-) -> Result<Vec<u8>> {
+) -> Result<plan::Records> {
     let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
     let target = PathBuf::from(id.replace('/', "+"))
         .join("node_modules")
@@ -106,7 +106,8 @@ fn materialize(
 
 pub(super) struct Build {
     stage: Stage,
-    ready: std::collections::BTreeMap<String, Vec<u8>>,
+    changed: bool,
+    ready: std::collections::BTreeMap<String, plan::Records>,
 }
 
 impl Build {
@@ -118,6 +119,7 @@ impl Build {
         fs::create_dir(stage.path.join("tree"))?;
         Ok(Self {
             stage,
+            changed: false,
             ready: Default::default(),
         })
     }
@@ -137,10 +139,13 @@ impl Build {
         let queue = Mutex::new(receive);
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
+        let offline = registry.offline;
+        let jobs = if offline { workers.files } else { workers.jobs };
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            let result = registry.resolve(graph, old, frozen, |id, pkg| {
-                if handles.len() < workers.jobs {
+            let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
+                self.changed |= new;
+                if handles.len() < jobs {
                     handles.push(scope.spawn(|| -> Result<Vec<_>> {
                         let mut ready = Vec::new();
                         loop {
@@ -148,7 +153,7 @@ impl Build {
                             let Ok((id, pkg)) = next else {
                                 return Ok(ready);
                             };
-                            let records = materialize(store, &tree, &workers, &id, &pkg, false)?;
+                            let records = materialize(store, &tree, &workers, &id, &pkg, offline);
                             ready.push((id, records));
                         }
                     }));
@@ -158,16 +163,39 @@ impl Build {
                 Ok(())
             });
             drop(send);
+            let mut graph = result?;
+            let mut failures = std::collections::BTreeMap::new();
             for handle in handles {
-                self.ready
-                    .extend(handle.join().map_err(|_| "download worker failed")??);
+                for (id, records) in handle.join().map_err(|_| "download worker failed")?? {
+                    match records {
+                        Ok(records) => {
+                            self.ready.insert(id, records);
+                        }
+                        Err(error) => {
+                            failures.insert(id, error);
+                        }
+                    }
+                }
             }
-            result
+            if !failures.is_empty() {
+                graph.prune_optional(failures)?;
+                for entry in fs::read_dir(&tree)? {
+                    let entry = entry?;
+                    if !graph
+                        .packages
+                        .keys()
+                        .any(|id| entry.file_name() == id.replace('/', "+").as_str())
+                    {
+                        fs::remove_dir_all(entry.path())?;
+                    }
+                }
+            }
+            Ok(graph)
         })
     }
 
     pub fn resolved_new_packages(&self) -> bool {
-        !self.ready.is_empty()
+        self.changed
     }
 
     pub fn publish(
@@ -180,32 +208,20 @@ impl Build {
     ) -> Result<()> {
         let tree = self.stage.path.join("tree");
         let files = workers.files;
-        // Once downloads have completed, only local links remain.
-        let jobs = if offline || self.ready.len() == graph.packages.len() {
-            files
-        } else {
-            workers.jobs
-        };
-        let remaining = registry::parallel(jobs, graph.packages.iter().collect(), |(id, pkg)| {
-            let records = if self.ready.contains_key(id) {
-                None
-            } else {
-                Some((
-                    id.clone(),
-                    materialize(store, &tree, &workers, id, pkg, offline)?,
-                ))
-            };
-            let local = tree.join(id.replace('/', "+")).join("node_modules");
-            links(&local, &pkg.deps, "../..", false)?;
-            Ok(records)
-        })?;
         std::thread::scope(|scope| {
             // Close registry sockets and release TLS state during publication.
             if !offline {
                 scope.spawn(move || drop(workers));
             }
-            self.ready.extend(remaining.into_iter().flatten());
-            plan::write(&tree, key, graph, &self.ready)?;
+            let link_records =
+                registry::parallel(files, graph.packages.iter().collect(), |(id, pkg)| {
+                    let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
+                    links(&tree.join(&local), &pkg.deps, "../..", false)?;
+                    Ok((id.as_str(), plan::Records::links(&tree, &local, &pkg.deps)?))
+                })?
+                .into_iter()
+                .collect();
+            plan::write(&tree, key, graph, &self.ready, &link_records)?;
             let graphs = store.join("graphs");
             let dest = graphs.join(key);
             // Serialize only publication and repair. Racing cold installs share

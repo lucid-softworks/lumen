@@ -42,10 +42,37 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// CRC-32 continued from a prior checksum `seed` (0 to start fresh) — the form `node:zlib.crc32`
 /// exposes so callers can chain checksums across chunks.
 pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
-    static TABLE: [u32; 256] = crc32_table();
+    // Slicing by eight removes the per-byte dependency chain on large
+    // decompressed buffers. The tail also handles small incremental writes.
+    static TABLE: [[u32; 256]; 8] = {
+        let mut tables = [crc32_table(); 8];
+        let mut row = 1;
+        while row < 8 {
+            let mut i = 0;
+            while i < 256 {
+                let prev = tables[row - 1][i];
+                tables[row][i] = (prev >> 8) ^ tables[0][(prev & 255) as usize];
+                i += 1;
+            }
+            row += 1;
+        }
+        tables
+    };
     let mut crc = seed ^ 0xffff_ffff;
-    for &byte in data {
-        crc = TABLE[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for bytes in &mut chunks {
+        let v = (crc ^ u32::from_le_bytes(bytes[..4].try_into().unwrap())).to_le_bytes();
+        crc = TABLE[7][v[0] as usize]
+            ^ TABLE[6][v[1] as usize]
+            ^ TABLE[5][v[2] as usize]
+            ^ TABLE[4][v[3] as usize]
+            ^ TABLE[3][bytes[4] as usize]
+            ^ TABLE[2][bytes[5] as usize]
+            ^ TABLE[1][bytes[6] as usize]
+            ^ TABLE[0][bytes[7] as usize];
+    }
+    for &byte in chunks.remainder() {
+        crc = TABLE[0][((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc ^ 0xffff_ffff
 }
@@ -53,7 +80,7 @@ pub fn crc32_from(seed: u32, data: &[u8]) -> u32 {
 // ---- bit reader (LSB-first, per DEFLATE) ------------------------------------------------------
 
 struct BitReader<'a> {
-    data: &'a mut dyn std::io::Read,
+    data: std::io::BufReader<&'a mut dyn std::io::Read>,
     bit_buf: u32,
     bit_cnt: u32,
 }
@@ -61,20 +88,30 @@ struct BitReader<'a> {
 impl<'a> BitReader<'a> {
     fn new(data: &'a mut dyn std::io::Read) -> Self {
         BitReader {
-            data,
+            data: std::io::BufReader::new(data),
             bit_buf: 0,
             bit_cnt: 0,
         }
     }
 
     fn fill(&mut self, n: u32) -> Result<(), String> {
+        use std::io::BufRead;
         while self.bit_cnt < n {
-            let mut byte = [0];
-            if self.data.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+            let bytes = self.data.fill_buf().map_err(|e| e.to_string())?;
+            if bytes.is_empty() {
                 break;
             }
-            self.bit_buf |= u32::from(byte[0]) << self.bit_cnt;
-            self.bit_cnt += 8;
+            // All callers request at most 16 bits. Read two adjacent bytes
+            // without dispatching through Read for each compressed byte.
+            if bytes.len() >= 2 && self.bit_cnt <= 16 {
+                self.bit_buf |= u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) << self.bit_cnt;
+                self.data.consume(2);
+                self.bit_cnt += 16;
+            } else {
+                self.bit_buf |= u32::from(bytes[0]) << self.bit_cnt;
+                self.data.consume(1);
+                self.bit_cnt += 8;
+            }
         }
         Ok(())
     }
@@ -103,7 +140,7 @@ impl<'a> BitReader<'a> {
 
 /// Canonical Huffman decode table built from per-symbol code lengths.
 struct Huffman {
-    short: [u16; 256],
+    short: [u16; 512],
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -128,12 +165,12 @@ impl Huffman {
         }
         // Lookup the common short codes in one step. Deflate stores codes MSB
         // first inside a little-endian bit stream.
-        let mut short = [0; 256];
+        let mut short = [0; 512];
         let mut code = 0usize;
         let mut index = 0;
-        for (len, &count) in counts.iter().enumerate().take(9).skip(1) {
+        for (len, &count) in counts.iter().enumerate().take(10).skip(1) {
             for _ in 0..count {
-                let prefix = (code as u8).reverse_bits() as usize >> (8 - len);
+                let prefix = code.reverse_bits() >> (usize::BITS as usize - len);
                 for slot in short[prefix..].iter_mut().step_by(1 << len) {
                     *slot = (symbols[index] << 4) | len as u16;
                 }
@@ -149,8 +186,8 @@ impl Huffman {
         }
     }
     fn decode(&self, reader: &mut BitReader) -> Result<u16, String> {
-        reader.fill(8)?;
-        let entry = self.short[(reader.bit_buf & 255) as usize];
+        reader.fill(9)?;
+        let entry = self.short[(reader.bit_buf & 511) as usize];
         let len = u32::from(entry & 15);
         if len != 0 && len <= reader.bit_cnt {
             reader.bit_buf >>= len;
@@ -313,9 +350,16 @@ fn inflate_to(
                 }
                 let start = window.data.len();
                 window.data.resize(start + len, 0);
+                use std::io::Read;
+                // A two-byte refill can have prefetched stored payload.
+                let mut offset = start;
+                while reader.bit_cnt >= 8 && offset < window.data.len() {
+                    window.data[offset] = reader.bits(8)? as u8;
+                    offset += 1;
+                }
                 reader
                     .data
-                    .read_exact(&mut window.data[start..])
+                    .read_exact(&mut window.data[offset..])
                     .map_err(|e| e.to_string())?;
                 if window.data.len() >= 65536 {
                     window.flush()?;
@@ -575,14 +619,16 @@ pub fn gzip_stream(
     mut emit: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::io::Read;
-    let mut input = std::io::BufReader::new(input);
+    let mut reader = BitReader::new(input);
     let mut header = [0; 10];
-    input.read_exact(&mut header).map_err(|e| e.to_string())?;
+    reader
+        .data
+        .read_exact(&mut header)
+        .map_err(|e| e.to_string())?;
     let flags = header[3];
     if header[..3] != [31, 139, 8] || flags & 224 != 0 {
         return Err("invalid gzip header".into());
     }
-    let mut reader = BitReader::new(&mut input);
     if flags & 4 != 0 {
         for _ in 0..reader.bits(16)? {
             reader.bits(8)?;
@@ -610,7 +656,7 @@ pub fn gzip_stream(
             return Err("invalid gzip trailer".into());
         }
     }
-    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+    if reader.bit_cnt != 0 || reader.data.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
         return Err("trailing gzip data".into());
     }
     Ok(())
@@ -664,6 +710,27 @@ pub fn gzip_decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc_matches_bytewise_updates_at_all_chunk_boundaries() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(crc32(b"123456789"), 0xcbf43926);
+        let expected = bytes
+            .iter()
+            .fold(0, |crc, b| crc32_from(crc, std::slice::from_ref(b)));
+        for i in 0..=bytes.len() {
+            assert_eq!(crc32_from(crc32(&bytes[..i]), &bytes[i..]), expected);
+        }
+    }
+
+    #[test]
+    fn stored_blocks_drain_prefetched_bytes_and_gzip_rejects_extra_input() {
+        let raw = [0, 1, 0, 254, 255, b'a', 1, 2, 0, 253, 255, b'b', b'c'];
+        assert_eq!(inflate(&raw).unwrap(), b"abc");
+        let mut gzip = gzip_compress(b"abc");
+        gzip.push(0);
+        assert!(gzip_stream(&mut gzip.as_slice(), 3, |_| Ok(())).is_err());
+    }
 
     fn roundtrip(data: &[u8]) {
         assert_eq!(inflate(&deflate(data)).unwrap(), data, "raw deflate");

@@ -244,11 +244,8 @@ pub(super) fn install(
     Ok(body)
 }
 
-pub(super) fn entries(body: &str, mut visit: impl FnMut(&Path) -> Result<()>) -> Result<()> {
-    for entry in files(body) {
-        visit(entry?.1)?;
-    }
-    Ok(())
+pub(super) fn entries(body: &str) -> impl Iterator<Item = Result<&Path>> {
+    files(body).map(|entry| entry.map(|(_, path)| path))
 }
 
 fn field(bytes: &[u8]) -> Result<&str> {
@@ -266,10 +263,10 @@ fn relative(path: &Path) -> Result<(&std::ffi::OsStr, &Path)> {
         return Err("unsafe archive path".into());
     };
     let tail = parts.as_path();
+    // Keep the package's dependency directory reserved. Nested fixtures
+    // (e.g. resolve's tests) are ordinary files inside the package.
     if tail.as_os_str().is_empty()
-        || !tail
-            .components()
-            .all(|c| matches!(c,Component::Normal(s) if !s.eq_ignore_ascii_case("node_modules")))
+        || !tail.components().enumerate().all(|(i,c)| matches!(c,Component::Normal(s) if i != 0 || !s.eq_ignore_ascii_case("node_modules")))
     {
         return Err("unsafe archive path".into());
     }
@@ -309,6 +306,11 @@ enum Payload {
         path: String,
         executable: bool,
     },
+    Duplicate {
+        dest: PathBuf,
+        hash: Box<lumen_node::Sha512>,
+        executable: bool,
+    },
     LongName(Vec<u8>),
     Pax(Vec<u8>),
     Directory,
@@ -321,6 +323,7 @@ impl Payload {
                 out.write_all(data)?;
                 hash.update(data);
             }
+            Self::Duplicate { hash, .. } => hash.update(data),
             Self::LongName(bytes) | Self::Pax(bytes) => bytes.extend_from_slice(data),
             Self::Directory => {}
         }
@@ -408,9 +411,12 @@ impl Tar {
             return Err("invalid tar checksum".into());
         }
         match header[156] {
-            b'L' | b'x' if size > 1 << 20 => return Err("oversized tar metadata".into()),
+            b'L' | b'x' | b'g' if size > 1 << 20 => return Err("oversized tar metadata".into()),
             b'L' => return Ok(Payload::LongName(Vec::new())),
             b'x' => return Ok(Payload::Pax(Vec::new())),
+            // Global PAX comments (e.g. git archive commit IDs) do not
+            // specify a file. Never use global records as a pathname.
+            b'g' => return Ok(Payload::Directory),
             b'5' => return Ok(Payload::Directory),
             0 | b'0' => (),
             _ => return Err("unsupported archive entry".into()),
@@ -437,8 +443,19 @@ impl Tar {
         if self.dirs.insert(parent.to_owned()) {
             fs::create_dir_all(parent)?;
         }
+        let out = match fs::File::create_new(&dest) {
+            Ok(out) => out,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && intact(&dest, executable) => {
+                return Ok(Payload::Duplicate {
+                    dest,
+                    hash: Default::default(),
+                    executable,
+                })
+            }
+            Err(e) => return Err(e.into()),
+        };
         Ok(Payload::File {
-            out: fs::File::create_new(&dest)?,
+            out,
             hash: Default::default(),
             path,
             executable,
@@ -456,6 +473,17 @@ impl Tar {
                 }
             }
             Payload::Directory => self.long_path = None,
+            Payload::Duplicate {
+                dest,
+                hash,
+                executable,
+            } => {
+                if !intact(&dest, executable)
+                    || hash.finish_base64() != sha512_base64(&fs::read(dest)?)
+                {
+                    return Err("conflicting duplicate archive entry".into());
+                }
+            }
             Payload::File {
                 out,
                 hash,
@@ -520,6 +548,8 @@ fn archive_paths_stay_inside_one_package_root() {
         ("fixture/package.json", true),
         ("fixture/../outside", false),
         ("fixture/node_modules/other", false),
+        ("fixture/test/node_modules/other", true),
+        ("fixture/test/node_modules/../../escape", false),
         ("/absolute/package.json", false),
     ] {
         assert_eq!(relative(Path::new(path)).is_ok(), accepted);

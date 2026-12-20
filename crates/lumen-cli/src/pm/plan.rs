@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(super) fn key(
-    roots: &[Dependencies; 2],
+    roots: &[Dependencies; 4],
     registry: &Registry,
     path: &str,
     contents: &str,
@@ -16,8 +16,11 @@ pub(super) fn key(
     let mut hash = lumen_node::Sha512::default();
     hash.update(
         format!(
-            "graph-v1 {roots:?} {:?} {:?} {path}\n",
-            registry.base, registry.jsr
+            "graph-v2 {roots:?} {}/{} {:?} {:?} {path}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            registry.base,
+            registry.jsr
         )
         .as_bytes(),
     );
@@ -69,50 +72,108 @@ fn checksum(key: &str, data: &[u8]) -> String {
     hash.finish_base64()
 }
 
-fn record(tree: &Path, path: &Path, data: &mut Vec<u8>) -> Result<()> {
-    put(data, path.to_str().ok_or("invalid path")?)?;
-    metadata(&tree.join(path), data)
+// Each block has one common path prefix and at most 128 entries. Small
+// packages share a worker queue with blocks from much larger packages.
+#[derive(Default)]
+pub(super) struct Records(Vec<(String, Vec<u8>)>);
+
+impl Records {
+    fn push(&mut self, block: Vec<u8>) {
+        self.0.push((checksum("", &block), block));
+    }
+    pub fn links(base: &Path, dir: &Path, deps: &Dependencies) -> Result<Self> {
+        records(base, dir, deps.keys().map(|name| Ok(Path::new(name))))
+    }
 }
 
-// Use the verified index already in memory in the package worker. File
-// metadata is final even while other dependency edges are being resolved.
-pub(super) fn package(tree: &Path, target: &Path, body: &str) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(body.len());
-    store::entries(body, |suffix| record(tree, &target.join(suffix), &mut data))?;
-    Ok(data)
+fn records<'a>(
+    tree: &Path,
+    base: &Path,
+    entries: impl Iterator<Item = Result<&'a Path>>,
+) -> Result<Records> {
+    let mut blocks = Records::default();
+    let root = tree.join(base);
+    let mut block = Vec::new();
+    for (i, entry) in entries.enumerate() {
+        if i % 128 == 0 {
+            if !block.is_empty() {
+                blocks.push(std::mem::take(&mut block));
+            }
+            put(&mut block, base.to_str().ok_or("invalid path")?)?;
+        }
+        let entry = entry?;
+        put(&mut block, entry.to_str().ok_or("invalid path")?)?;
+        metadata(&root.join(entry), &mut block)?;
+    }
+    if !block.is_empty() {
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+pub(super) fn package(tree: &Path, target: &Path, body: &str) -> Result<Records> {
+    records(tree, target, store::entries(body))
 }
 
 pub(super) fn write(
     tree: &Path,
     key: &str,
     graph: &Graph,
-    records: &BTreeMap<String, Vec<u8>>,
+    packages: &BTreeMap<String, Records>,
+    links: &BTreeMap<&str, Records>,
 ) -> Result<()> {
-    let mut data = Vec::new();
-    data.extend(u32::try_from(graph.packages.len())?.to_le_bytes());
-    data.extend(u32::try_from(graph.pins.len())?.to_le_bytes());
+    let mut header = Vec::new();
+    header.extend(u32::try_from(graph.packages.len())?.to_le_bytes());
+    header.extend(u32::try_from(graph.pins.len())?.to_le_bytes());
     for (name, pin) in &graph.pins {
-        put(&mut data, name)?;
-        put(&mut data, pin)?;
+        put(&mut header, name)?;
+        put(&mut header, pin)?;
     }
-    for (id, pkg) in &graph.packages {
-        let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
-        for name in pkg.deps.keys() {
-            record(tree, &local.join(name), &mut data)?;
+    let mut payload = Vec::new();
+    for id in graph.packages.keys() {
+        let files = packages.get(id).ok_or("missing package file records")?;
+        for (hash, block) in links[id.as_str()].0.iter().chain(&files.0) {
+            header.extend(u32::try_from(block.len())?.to_le_bytes());
+            header.extend(hash.as_bytes());
+            payload.push(block);
         }
-        data.extend_from_slice(records.get(id).ok_or("missing package file records")?);
     }
-    data.extend(checksum(key, &data).as_bytes());
-    fs::write(tree.join("plan"), data)?;
+    // Bind the ordered block digests, sizes, and direct pins to the lock.
+    let hash = checksum(key, &header);
+    let mut out =
+        std::io::BufWriter::with_capacity(128 * 1024, fs::File::create(tree.join("plan"))?);
+    use std::io::Write;
+    out.write_all(&u32::try_from(header.len())?.to_le_bytes())?;
+    out.write_all(&header)?;
+    out.write_all(hash.as_bytes())?;
+    for block in payload {
+        out.write_all(block)?;
+    }
+    out.flush()?;
     Ok(())
+}
+
+fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let (data, rest) = input.split_at_checked(len).ok_or("truncated plan")?;
+    *input = rest;
+    Ok(data)
+}
+
+fn path<'a>(input: &mut &'a [u8]) -> Result<&'a Path> {
+    let file = Path::new(text(input)?);
+    if file.as_os_str().is_empty() || !file.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("invalid cached path".into());
+    }
+    Ok(file)
 }
 
 pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dependencies)> {
     let data = fs::read(tree.join("plan"))?;
-    let (mut input, hash) = data
-        .split_at_checked(data.len().saturating_sub(88))
-        .ok_or("invalid plan")?;
-    if checksum(key, input).as_bytes() != hash {
+    let mut payload = data.as_slice();
+    let size = number(&mut payload)? as usize;
+    let mut input = take(&mut payload, size)?;
+    if checksum(key, input).as_bytes() != take(&mut payload, 88)? {
         return Err("invalid install plan".into());
     }
     let count = number(&mut input)?;
@@ -128,49 +189,33 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
         }
         pins.insert(name.to_owned(), pin.to_owned());
     }
-    // Divide large plans into contiguous groups of metadata reads. A warm
-    // install still checks every file and symlink, even when offline.
-    const STAT_SIZE: usize = if cfg!(unix) { 36 } else { 24 };
-    let mut records = Vec::with_capacity(input.len() / (STAT_SIZE + 48));
+    let mut blocks = Vec::with_capacity(input.len() / 92);
     while !input.is_empty() {
-        let file = Path::new(text(&mut input)?);
-        if !file.components().all(|c| matches!(c, Component::Normal(_))) {
-            return Err("invalid cached path".into());
-        }
-        let (expected, rest) = input
-            .split_at_checked(STAT_SIZE)
-            .ok_or("truncated metadata")?;
-        records.push((file, expected));
-        input = rest;
+        let size = number(&mut input)? as usize;
+        blocks.push((take(&mut input, 88)?, take(&mut payload, size)?));
     }
-    let threads = workers.min(4).min((records.len() / 160).max(1));
-    let size = records.len().div_ceil(threads).max(1);
-    let check = |group: &[(&Path, &[u8])]| -> Result<()> {
-        let mut path = PathBuf::with_capacity(tree.as_os_str().len() + 128);
-        let mut buf = Vec::with_capacity(STAT_SIZE);
-        for (file, expected) in group {
-            path.clear();
-            path.push(tree);
-            path.push(file);
+    if !payload.is_empty() {
+        return Err("unexpected plan data".into());
+    }
+    // Validate checksums and file metadata together in parallel. Every
+    // tracked file is still checked, including edits inside a directory.
+    let jobs = workers.min((data.len() / 12_288).max(1));
+    registry::parallel(jobs, blocks, |(hash, mut block)| {
+        if checksum("", block).as_bytes() != hash {
+            return Err("invalid plan block".into());
+        }
+        let base = tree.join(path(&mut block)?);
+        let mut file = PathBuf::with_capacity(base.as_os_str().len() + 128);
+        let mut buf = Vec::with_capacity(36);
+        while !block.is_empty() {
+            file.clear();
+            file.push(&base);
+            file.push(path(&mut block)?);
             buf.clear();
-            metadata(&path, &mut buf)?;
-            if buf.as_slice() != *expected {
+            metadata(&file, &mut buf)?;
+            if buf.as_slice() != take(&mut block, buf.len())? {
                 return Err("changed virtual store".into());
             }
-        }
-        Ok(())
-    };
-    std::thread::scope(|scope| -> Result<()> {
-        let mut chunks = records.chunks(size);
-        let first = chunks.next().unwrap_or_default();
-        let handles: Vec<_> = chunks
-            .map(|group| scope.spawn(move || check(group)))
-            .collect();
-        check(first)?;
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| "plan validation worker failed")??;
         }
         Ok(())
     })?;

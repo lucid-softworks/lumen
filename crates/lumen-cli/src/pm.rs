@@ -1,5 +1,6 @@
 //! Package commands run directly on the host, without starting a JS realm.
 mod document;
+mod extras;
 mod install;
 mod lockfile;
 mod plan;
@@ -17,13 +18,27 @@ pub const USAGE: &str = "lumen-cli install [--frozen-lockfile] [--offline]
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Dependencies = BTreeMap<String, String>;
-const SECTIONS: [&str; 2] = ["dependencies", "devDependencies"];
+const SECTIONS: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+];
 
 #[derive(Default)]
 struct Graph {
-    roots: [Dependencies; 2],
+    roots: [Dependencies; 4],
     pins: Dependencies,
     packages: BTreeMap<String, Package>,
+}
+
+impl Graph {
+    fn optional(&self, parent: Option<&str>, name: &str) -> bool {
+        match parent {
+            Some(id) => self.packages[id].extras.optional.contains_key(name),
+            None => self.roots[2].contains_key(name),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -32,6 +47,7 @@ struct Package {
     integrity: String,
     ranges: Dependencies,
     deps: Dependencies,
+    extras: extras::Extras,
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -66,12 +82,20 @@ fn dependencies(value: &Value, key: &str) -> Result<Dependencies> {
         .collect()
 }
 
-fn roots(value: &Value) -> Result<[Dependencies; 2]> {
+fn roots(value: &Value) -> Result<[Dependencies; 4]> {
     value.entries()?;
-    Ok([
-        dependencies(value, SECTIONS[0])?,
-        dependencies(value, SECTIONS[1])?,
-    ])
+    let mut prod = dependencies(value, SECTIONS[0])?;
+    let dev = dependencies(value, SECTIONS[1])?;
+    let optional = dependencies(value, SECTIONS[2])?;
+    prod.retain(|name, _| !optional.contains_key(name));
+    let mut peers = dependencies(value, SECTIONS[3])?;
+    peers.retain(|name, _| {
+        !prod.contains_key(name)
+            && !dev.contains_key(name)
+            && !optional.contains_key(name)
+            && !extras::optional_peer(value, name)
+    });
+    Ok([prod, dev, optional, peers])
 }
 
 fn read(path: &str, format: Format) -> Result<Value> {
@@ -164,9 +188,13 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         let explicit = arg.rsplit_once('@').filter(|(name, _)| !name.is_empty());
         let (name, range) = explicit.unwrap_or((arg, "latest"));
         validate_name(name)?;
-        let [prod, development] = &mut graph.roots;
-        let present = prod.remove(name).or(development.remove(name));
+        let [prod, development, optional, peers] = &mut graph.roots;
+        let present = prod
+            .remove(name)
+            .or(development.remove(name))
+            .or(optional.remove(name));
         if add {
+            peers.remove(name);
             if range.is_empty() {
                 return Err("empty package version".into());
             }
@@ -216,7 +244,8 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         updates.push((source.path, source.encode(&graph)?));
     }
     if !install {
-        for (key, section) in SECTIONS.into_iter().zip(&graph.roots) {
+        // Editing install requests must leave the package’s public peer declarations intact.
+        for (key, section) in SECTIONS.into_iter().take(3).zip(&graph.roots) {
             if !section.is_empty() || manifest.get(key).is_some() {
                 manifest.set(key, Value::strings(section))?;
             }

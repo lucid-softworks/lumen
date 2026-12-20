@@ -33,16 +33,21 @@ impl Drop for TempDir {
 }
 
 fn package(name: &str, version: &str, code: &str) -> Vec<u8> {
-    let mut tar = Vec::new();
     let manifest = format!(
         r#"{{"name":"{name}","version":"{version}","scripts":{{"postinstall":"exit 1"}}}}"#
     );
-    for (path, contents) in [
-        ("package/package.json", manifest.as_str()),
-        ("package/index.js", code),
-    ] {
+    archive(&[
+        ("package/package.json", manifest.as_str(), b'0'),
+        ("package/index.js", code, b'0'),
+    ])
+}
+
+fn archive(entries: &[(&str, &str, u8)]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for &(path, contents, kind) in entries {
         let mut header = [0u8; 512];
         header[..path.len()].copy_from_slice(path.as_bytes());
+        header[156] = kind;
         header[100..107].copy_from_slice(b"0000644");
         header[124..135].copy_from_slice(format!("{:011o}", contents.len()).as_bytes());
         header[148..156].fill(b' ');
@@ -79,11 +84,26 @@ fn registry(requests: usize) -> String {
             "module.exports = require('leaf');",
         ),
         ("broken", "1.0.0", "{}", "bad"),
+        (
+            "consumer",
+            "1.0.0",
+            "{}",
+            "module.exports = require('leaf');",
+        ),
+        ("native", "1.0.0", "{}", "ok"),
+        ("foreign", "1.0.0", "{}", "wrong platform"),
     ] {
         let path = format!("/{name}-{version}.tgz");
         let bytes = package(name, version, code);
         let integrity = lumen_node::sha512_base64(&bytes);
-        metadata.entry(name).or_default().push(format!(r#""{version}":{{"dependencies":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{base}{path}"}}}}"#));
+        let extra = match name {
+            "consumer" => {
+                r#""peerDependencies":{"leaf":"^1","absent":"*"},"peerDependenciesMeta":{"absent":{"optional":true}},"optionalDependencies":{"native":"1","foreign":"1"},"#
+            }
+            "foreign" => r#""os":["nonexistent"],"#,
+            _ => "",
+        };
+        metadata.entry(name).or_default().push(format!(r#""{version}":{{"dependencies":{deps},{extra}"dist":{{"integrity":"sha512-{integrity}","tarball":"{base}{path}"}}}}"#));
         responses.insert(
             path,
             if name == "broken" {
@@ -599,4 +619,141 @@ fn resolves_children_while_an_unrelated_root_is_pending() {
     );
     server.join().unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("3 packages"));
+}
+
+#[test]
+fn peers_and_optional_edges_survive_offline_replay() {
+    let root = TempDir::new();
+    let dir = root.path().join("peer");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(7);
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"consumer":"1","leaf":"1.0.0"}}"#,
+    )
+    .unwrap();
+    cli(&dir, &base, &["install"], true);
+    let modules = dir.join("node_modules");
+    let peers = modules.join("consumer/../leaf");
+    // Follow the actual package directory before walking to its siblings.
+    assert_eq!(
+        fs::canonicalize(&peers).unwrap(),
+        fs::canonicalize(modules.join("leaf")).unwrap()
+    );
+    assert!(modules.join("consumer/../native/package.json").exists());
+    assert!(!modules.join("consumer/../foreign").exists());
+    assert!(!modules.join("consumer/../absent").exists());
+    let plan = modules.join(".lumen/graph/plan");
+    let mut bytes = fs::read(&plan).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&plan, &bytes).unwrap();
+    cli(
+        &dir,
+        &base,
+        &["install", "--frozen-lockfile", "--offline"],
+        true,
+    );
+    assert!(modules.join("consumer/../native/package.json").exists());
+    assert_ne!(fs::read(plan).unwrap(), bytes);
+}
+
+#[test]
+fn missing_required_peer_is_installed_and_failed_optional_is_pruned() {
+    let root = TempDir::new();
+    let dir = root.path().join("peer");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"consumer":"1"},"optionalDependencies":{"broken":"1"}}"#,
+    )
+    .unwrap();
+    cli(&dir, &registry(9), &["install"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("node_modules/consumer/../leaf/index.js")).unwrap(),
+        "module.exports = 11;"
+    );
+    assert!(!dir.join("node_modules/broken").exists());
+}
+
+#[test]
+fn archive_metadata_nested_fixtures_and_duplicate_paths() {
+    for (name, link, kind, contents, success) in [
+        ("valid", "package/./index.js", b'0', "ok", true),
+        ("conflict", "package/./index.js", b'0', "different", false),
+        ("escape", "package/../outside", b'0', "bad", false),
+        ("link", "package/path", b'2', "", false),
+        (
+            "bundled",
+            "package/node_modules/foo/index.js",
+            b'0',
+            "bad",
+            false,
+        ),
+    ] {
+        let root = TempDir::new();
+        let dir = root.path().join("project");
+        fs::create_dir(&dir).unwrap();
+        let archive = archive(&[
+            ("pax_global_header", "14 comment=ok\n", b'g'),
+            ("package/package.json", "{}", b'0'),
+            ("package/test/node_modules/fixture/index.js", "test", b'0'),
+            ("package/index.js", "ok", b'0'),
+            (link, contents, kind),
+        ]);
+        let hash = lumen_node::sha512_base64(&archive);
+        let store = root.path().join("store");
+        fs::create_dir(&store).unwrap();
+        fs::write(
+            store.join(format!("{}.tgz", hash.replace('/', "_"))),
+            archive,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"dependencies":{{"{name}":"1"}}}}"#),
+        )
+        .unwrap();
+        let base = "http://127.0.0.1:1";
+        fs::write(dir.join("lumen.lock"),format!(r#"{{"roots":{{"dependencies":{{"{name}":"1"}}}},"pins":{{"{name}":"1.0.0"}},"packages":{{"{name}@1.0.0":{{"tarball":"{base}/file.tgz","integrity":"sha512-{hash}","deps":{{}}}}}}}}"#)).unwrap();
+        cli(
+            &dir,
+            base,
+            &["install", "--offline", "--frozen-lockfile"],
+            success,
+        );
+        assert_eq!(dir.join("node_modules").exists(), success);
+        if success {
+            assert_eq!(
+                fs::read_to_string(dir.join("node_modules/valid/index.js")).unwrap(),
+                "ok"
+            );
+            assert!(dir
+                .join("node_modules/valid/test/node_modules/fixture/index.js")
+                .exists());
+        }
+    }
+}
+
+#[test]
+fn root_peers_and_optional_requests_remain_separate() {
+    let root = TempDir::new();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(4);
+    fs::write(dir.join("package.json"),r#"{"peerDependencies":{"leaf":"^1","missing":"*"},"peerDependenciesMeta":{"missing":{"optional":true}},"optionalDependencies":{"native":"1"}}"#).unwrap();
+    cli(&dir, &base, &["install"], true);
+    assert!(dir.join("node_modules/leaf/package.json").exists());
+    assert!(dir.join("node_modules/native/package.json").exists());
+    assert!(!dir.join("node_modules/missing").exists());
+    cli(&dir, &base, &["remove", "native"], true);
+    assert!(!dir.join("node_modules/native").exists());
+    assert!(fs::read_to_string(dir.join("package.json"))
+        .unwrap()
+        .contains("missing"));
+    cli(
+        &dir,
+        &base,
+        &["install", "--frozen-lockfile", "--offline"],
+        true,
+    );
 }
