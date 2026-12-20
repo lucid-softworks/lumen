@@ -243,6 +243,18 @@ fn comparison(f: &Function) -> Option<bool> {
     .then_some(sign(yes)? == 1)
 }
 
+/// A primitive sum can be folded in source order, with no observable
+/// parameter binding, index reads or implicit conversions.
+pub(super) fn sum_arrow(f: &Function) -> Option<()> {
+    if !f.is_arrow || f.params.len() != 2 {
+        return None;
+    }
+    let a = param(f, 0)?;
+    let b = param(f, 1)?;
+    let (left, right) = binary(returned(f)?, "+")?;
+    (a != b && named(left, a) && named(right, b)).then_some(())
+}
+
 fn fold(e: &Expr, acc: &str, item: impl Fn(&Expr) -> bool) -> Option<Fold> {
     let (sum, truncate) = if let Some((v, z)) = binary(e, "|") {
         if integer(z)? != 0 {

@@ -5570,6 +5570,10 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 "Array.prototype.reduce callback is not callable",
             ));
         }
+        #[cfg(lumen_jit)]
+        if let Some(sum) = crate::bytecode::array_fold::dense_sum(i, &o, len, args) {
+            return Ok(Value::Num(sum));
+        }
         let ov = Value::Obj(o.clone());
         let mut k = 0;
         let mut acc;

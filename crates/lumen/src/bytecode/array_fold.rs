@@ -50,6 +50,46 @@ fn own(o: &Gc, key: &str) -> Option<Gc> {
     p.value().as_obj().cloned()
 }
 
+/// Dense arrays returned to JS (including Promise.all results) cannot use
+/// the private-array pipeline. Validate own numeric data without invoking any
+/// getters, so a miss can restart the ordinary reduce from the beginning.
+pub(crate) fn dense_sum(i: &mut Interp, array: &Gc, len: usize, args: &[Value]) -> Option<f64> {
+    use crate::value::{Callable, Exotic};
+    if !(8..=4096).contains(&len)
+        || i.tier == super::Tier::Interp
+        || i.multi_realm()
+        || super::jit_opstat_enabled()
+        || super::jit_callstat_enabled()
+    {
+        return None;
+    }
+    let mut sum = args.get(1)?.as_num_opt()?;
+    let callback = args.first()?.as_obj()?.try_borrow().ok()?;
+    let Callable::User(user) = &callback.call else {
+        return None;
+    };
+    parse::sum_arrow(&user.func)?;
+    let b = array.try_borrow().ok()?;
+    if !matches!(b.exotic, Exotic::Array)
+        || !b.ic_plain.get()
+        || !b.props.eager_storage()
+        || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+    {
+        return None;
+    }
+    // Keep the left fold, including IEEE rounding and signed zero.
+    if !b.props.all_indexed_data(len, |_, p| {
+        let Value::Num(n) = p.value() else {
+            return false;
+        };
+        sum += n;
+        true
+    }) {
+        return None;
+    }
+    i.try_batch_calls(len as u32).then_some(sum)
+}
+
 fn default_species(i: &Interp, o: &Gc) -> Option<()> {
     if o.borrow().props.contains("constructor") {
         return None;
