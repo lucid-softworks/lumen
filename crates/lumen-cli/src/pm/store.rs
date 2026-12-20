@@ -514,11 +514,21 @@ impl Tar {
     }
 
     fn commit(self, store: &Path, target: &Path) -> Result<String> {
+        #[cfg(target_os = "linux")]
+        let linker = Linker::new(target, store)?;
         for entry in files(&self.body) {
             let (key, suffix) = entry?;
+            let relative = Path::new(&key[..2]).join(key);
+            #[cfg(target_os = "linux")]
+            let linked = linker.link(suffix, &relative);
+            #[cfg(not(target_os = "linux"))]
+            let linked = fs::hard_link(target.join(suffix), store.join(&relative));
+            if linked.is_ok() {
+                continue;
+            }
+            let mut linked = linked;
             let path = target.join(suffix);
-            let blob = store.join(&key[..2]).join(key);
-            let mut linked = fs::hard_link(&path, &blob);
+            let blob = store.join(relative);
             if matches!(&linked, Err(e) if e.kind() == io::ErrorKind::NotFound) {
                 fs::create_dir_all(blob.parent().unwrap())?;
                 linked = fs::hard_link(&path, &blob);

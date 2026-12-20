@@ -141,6 +141,8 @@ impl<'a> BitReader<'a> {
 /// Canonical Huffman decode table built from per-symbol code lengths.
 struct Huffman {
     short: [u16; 512],
+    first_long_code: usize,
+    first_long_index: usize,
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -180,6 +182,8 @@ impl Huffman {
             code <<= 1;
         }
         Huffman {
+            first_long_code: code,
+            first_long_index: index,
             counts,
             symbols,
             short,
@@ -194,19 +198,25 @@ impl Huffman {
             reader.bit_cnt -= len;
             return Ok(entry >> 4);
         }
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0i32;
-        for len in 1..16 {
-            code |= reader.bit()? as i32;
-            let count = self.counts[len] as i32;
-            if code - first < count {
-                return Ok(self.symbols[(index + (code - first)) as usize]);
+        // The nine-bit table ruled out every short code. Read the
+        // remaining prefix once and compare it in canonical bit order.
+        reader.fill(15)?;
+        let prefix = (reader.bit_buf as u16).reverse_bits() as usize;
+        let mut first = self.first_long_code;
+        let mut index = self.first_long_index;
+        for len in 10..=15 {
+            if reader.bit_cnt < len {
+                return Err("inflate: unexpected end of input".into());
+            }
+            let offset = (prefix >> (16 - len)).wrapping_sub(first);
+            let count = self.counts[len as usize] as usize;
+            if offset < count {
+                reader.bit_buf >>= len;
+                reader.bit_cnt -= len;
+                return Ok(self.symbols[index + offset]);
             }
             index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
+            first = (first + count) << 1;
         }
         Err("inflate: invalid Huffman code".into())
     }
@@ -710,6 +720,23 @@ pub fn gzip_decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_codes_consume_only_the_matching_bits() {
+        // One symbol at each length, then a second 15-bit symbol.
+        let table = Huffman::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]);
+        for len in 1..=15 {
+            let bytes = ((1u16 << (len - 1)) - 1).to_le_bytes();
+            let mut input = bytes.as_slice();
+            let mut reader = BitReader::new(&mut input);
+            assert_eq!(table.decode(&mut reader).unwrap(), len - 1);
+            assert_eq!(table.decode(&mut reader).unwrap(), 0);
+        }
+        let mut input = &[255, 255][..];
+        let mut reader = BitReader::new(&mut input);
+        assert_eq!(table.decode(&mut reader).unwrap(), 15);
+        assert!(table.decode(&mut reader).is_err());
+    }
 
     #[test]
     fn crc_matches_bytewise_updates_at_all_chunk_boundaries() {

@@ -2,7 +2,7 @@
 //! including when different parents require different versions.
 use super::{
     dependencies,
-    document::{self, Format, Value},
+    document::Metadata,
     extras::{self, Extras},
     validate_name, version, Dependencies, Graph, Package, Result,
 };
@@ -36,6 +36,7 @@ fn limit(name: &str, default: usize) -> Result<usize> {
 pub(super) struct Gate {
     slots: Mutex<Slots>,
     ready: Condvar,
+    priority_ready: Condvar,
 }
 
 struct Slots {
@@ -51,6 +52,7 @@ impl Gate {
                 priority_waiters: 0,
             }),
             ready: Condvar::new(),
+            priority_ready: Condvar::new(),
         }
     }
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -64,8 +66,12 @@ impl Gate {
         if priority {
             slots.priority_waiters += 1;
         }
-        let mut slots = self
-            .ready
+        let ready = if priority {
+            &self.priority_ready
+        } else {
+            &self.ready
+        };
+        let mut slots = ready
             .wait_while(slots, |s| {
                 s.available == 0 || (!priority && s.priority_waiters != 0)
             })
@@ -78,8 +84,8 @@ impl Gate {
         let result = f();
         let mut slots = self.slots.lock().unwrap();
         slots.available += 1;
-        if slots.priority_waiters != 0 {
-            self.ready.notify_all();
+        if slots.priority_waiters >= slots.available {
+            self.priority_ready.notify_one();
         } else {
             self.ready.notify_one();
         }
@@ -186,7 +192,7 @@ pub(super) struct Registry {
     pub jsr: String,
     pub offline: bool,
     pub workers: Arc<Workers>,
-    metadata: BTreeMap<String, Value>,
+    metadata: BTreeMap<String, Metadata>,
 }
 
 impl Registry {
@@ -217,51 +223,14 @@ impl Registry {
         }
     }
 
-    fn fetch(workers: &Workers, url: &str) -> Result<Value> {
+    fn fetch(workers: &Workers, url: &str) -> Result<Metadata> {
         let bytes = workers.network.schedule(true, || {
             workers
                 .client
                 .get(url, "application/vnd.npm.install-v1+json, application/json")
         })?;
-        let mut doc = document::parse(std::str::from_utf8(&bytes)?, Format::Json)
-            .map_err(|e| format!("invalid metadata for {url}: {e}"))?;
-        // Registry documents include every release. Strip unrelated fields
-        // on the fetch worker, while retaining every selectable version.
-        let Value::Object(fields) = &mut doc else {
-            return Err("invalid package metadata".into());
-        };
-        fields.retain(|(key, _)| matches!(key.as_str(), "versions" | "dist-tags"));
-        for (key, versions) in fields {
-            if key != "versions" {
-                continue;
-            }
-            let Value::Object(releases) = versions else {
-                return Err("invalid versions".into());
-            };
-            for (_, record) in releases {
-                let Value::Object(items) = record else {
-                    continue;
-                };
-                items.retain(|(key, _)| {
-                    matches!(
-                        key.as_str(),
-                        "dependencies"
-                            | "optionalDependencies"
-                            | "peerDependencies"
-                            | "peerDependenciesMeta"
-                            | "os"
-                            | "cpu"
-                            | "dist"
-                    )
-                });
-                if let Some((_, Value::Object(dist))) =
-                    items.iter_mut().find(|(key, _)| key == "dist")
-                {
-                    dist.retain(|(key, _)| matches!(key.as_str(), "integrity" | "tarball"));
-                }
-            }
-        }
-        Ok(doc)
+        Metadata::parse(String::from_utf8(bytes)?)
+            .map_err(|e| format!("invalid metadata for {url}: {e}").into())
     }
 
     pub fn prefetch_latest(&mut self, names: impl Iterator<Item = String>) -> Result<()> {
@@ -293,15 +262,15 @@ impl Registry {
             .metadata
             .get(&target)
             .ok_or("missing package metadata")?;
-        let versions = &doc["versions"];
-        let version = if let Some(tag) = doc["dist-tags"].get(range) {
+        let versions = &doc.versions;
+        let version = if let Some(tag) = doc.tags.get(range) {
             let version = tag.text()?;
-            if versions.get(version).is_none() {
+            if !versions.iter().any(|(v, _)| v == version) {
                 return Err(format!("missing {name}@{version}").into());
             }
             version
         } else {
-            version::highest(versions.entries()?.iter().map(|(k, _)| k.as_str()), range)
+            version::highest(versions.iter().map(|(k, _)| k.as_str()), range)
                 .map_err(|e| format!("resolving {name}@{range}: {e}"))?
         };
         Ok(if name == target {
@@ -316,7 +285,7 @@ impl Registry {
             .metadata
             .get(name)
             .ok_or_else(|| format!("incomplete lockfile for {name}@{version}"))?;
-        let record = &doc["versions"][version];
+        let record = &doc.record(version)?;
         let extras = Extras::read(record)?;
         let mut ranges = dependencies(record, "dependencies")?;
         ranges.retain(|name, _| !extras.optional.contains_key(name));
@@ -366,6 +335,20 @@ impl Registry {
                 unlocked.insert(name.clone(), range.clone());
             }
         }
+        // Platform binaries often sit deep in a frozen graph. Queue these
+        // optional archives first, but only after normal reachability and
+        // registry checks. Preserve breadth-first order for other downloads.
+        let mut priority = BTreeSet::new();
+        if frozen && !self.offline && old.packages.len() > self.workers.jobs {
+            for pkg in old.packages.values() {
+                for name in pkg.extras.optional.keys() {
+                    if let Some(pin) = pkg.deps.get(name) {
+                        priority.insert(id(name, pin));
+                    }
+                }
+            }
+        }
+        let mut deferred = Vec::new();
         enum Edge {
             Locked(String, String),
             Range {
@@ -459,7 +442,7 @@ impl Registry {
                         }
                     }
                     first_batch = false;
-                    let (name, result): (String, Result<Value>) = responses.recv()?;
+                    let (name, result): (String, Result<Metadata>) = responses.recv()?;
                     let edges = waiting.remove(&name).unwrap();
                     if result.is_err()
                         && edges.iter().all(|edge| match edge {
@@ -530,7 +513,7 @@ impl Registry {
                         };
                         if optional
                             && !extras::supported(
-                                &self.metadata[&target]["versions"][parts(&name, &pin).1],
+                                &self.metadata[&target].record(parts(&name, &pin).1)?,
                             )
                         {
                             continue;
@@ -562,7 +545,11 @@ impl Registry {
                 if !pkg.tarball.starts_with(self.origin(name)) {
                     return Err(format!("tarball outside configured registry for {id}").into());
                 }
-                download(&id, &pkg, new)?;
+                if priority.is_empty() || priority.contains(&id) {
+                    download(&id, &pkg, new)?;
+                } else {
+                    deferred.push(id.clone());
+                }
                 if new {
                     for (peer, range) in &pkg.extras.peers {
                         if peer != name
@@ -595,16 +582,11 @@ impl Registry {
             }
             Ok(())
         })?;
-        // Release registry documents while the last archives are in flight.
-        if self.metadata.len() >= 128 {
-            let docs = std::mem::take(&mut self.metadata).into_values().collect();
-            parallel(workers.files, docs, |doc| {
-                drop(doc);
-                Ok(())
-            })?;
-        } else {
-            self.metadata.clear();
+        for key in deferred {
+            download(&key, &graph.packages[&key], false)?;
         }
+        // Release registry documents while the last archives are in flight.
+        self.metadata.clear();
         Ok(graph)
     }
 }

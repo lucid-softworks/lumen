@@ -1,7 +1,11 @@
 //! Data formats used by npm manifests and lockfiles. Keep object order (it
 //! matters for conditional exports) and number spelling across manifest edits.
 use super::{Dependencies, Result};
-use std::{fmt::Write, ops::Index};
+use std::{
+    borrow::Cow,
+    fmt::Write,
+    ops::{Index, Range},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -281,11 +285,130 @@ fn object(map: Vec<(String, Value)>) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
+// Registry responses describe every historical release. Validate the whole
+// document once, but materialize only the records the resolver selects.
+pub(super) struct Metadata {
+    source: String,
+    pub tags: Value,
+    pub versions: Vec<(String, Range<usize>)>,
+}
+
+impl Metadata {
+    pub fn parse(source: String) -> Result<Self> {
+        let mut tags = Value::Null;
+        let mut versions = Vec::new();
+        let source_end = source.trim_end().len();
+        let mut parser = Parser {
+            rest: source.trim_start_matches('\u{feff}').trim(),
+            format: Format::Json,
+        };
+        parser.fields(|p, key| {
+            match key {
+                "versions" => p.fields(|p, version| {
+                    let start = source_end - p.rest.len();
+                    p.skip_json(2)?;
+                    versions.push((version.to_owned(), start..source_end - p.rest.len()));
+                    Ok(())
+                })?,
+                "dist-tags" => tags = p.value(1)?,
+                _ => p.skip_json(1)?,
+            }
+            Ok(())
+        })?;
+        if !parser.rest.is_empty() {
+            return Err("unexpected trailing metadata".into());
+        }
+        Ok(Self {
+            source,
+            tags,
+            versions,
+        })
+    }
+
+    pub fn record(&self, version: &str) -> Result<Value> {
+        let (_, span) = self
+            .versions
+            .iter()
+            .find(|(v, _)| v == version)
+            .ok_or("missing release")?;
+        parse(&self.source[span.clone()], Format::Json)
+    }
+}
+
 struct Parser<'a> {
     rest: &'a str,
     format: Format,
 }
 impl<'a> Parser<'a> {
+    fn json_string(&mut self) -> Result<Cow<'a, str>> {
+        let input = self.rest.strip_prefix('"').ok_or("expected string")?;
+        let end = input
+            .bytes()
+            .position(|b| b == b'"' || b == b'\\' || b < 32)
+            .ok_or("unclosed string")?;
+        if input.as_bytes()[end] == b'"' {
+            self.rest = &input[end + 1..];
+            Ok(Cow::Borrowed(&input[..end]))
+        } else {
+            self.string().map(Cow::Owned)
+        }
+    }
+
+    fn fields(&mut self, mut visit: impl FnMut(&mut Self, &str) -> Result<()>) -> Result<()> {
+        self.expect("{")?;
+        self.space()?;
+        if self.take("}") {
+            return Ok(());
+        }
+        let mut keys = std::collections::HashSet::new();
+        loop {
+            let key = self.json_string()?;
+            self.space()?;
+            self.expect(":")?;
+            self.space()?;
+            visit(self, &key)?;
+            if !keys.insert(key) {
+                return Err("duplicate metadata key".into());
+            }
+            self.space()?;
+            if self.take("}") {
+                return Ok(());
+            }
+            self.expect(",")?;
+            self.space()?;
+        }
+    }
+
+    fn skip_json(&mut self, depth: usize) -> Result<()> {
+        if depth > 96 {
+            return Err("document nesting too deep".into());
+        }
+        if self.rest.starts_with('{') {
+            return self.fields(|p, _| p.skip_json(depth + 1));
+        }
+        if self.take("[") {
+            self.space()?;
+            if self.take("]") {
+                return Ok(());
+            }
+            loop {
+                self.skip_json(depth + 1)?;
+                self.space()?;
+                if self.take("]") {
+                    return Ok(());
+                }
+                self.expect(",")?;
+                self.space()?;
+            }
+        }
+        if self.rest.starts_with('"') {
+            self.json_string()?;
+        } else {
+            self.value(depth)?;
+        }
+        Ok(())
+    }
+
     fn take(&mut self, token: &str) -> bool {
         if let Some(rest) = self.rest.strip_prefix(token) {
             self.rest = rest;
@@ -477,6 +600,33 @@ fn number(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_spans_preserve_release_order_and_escaped_strings() {
+        let raw = r#" {"note":"λ", "versions":{"2.0.0":{"nested":[true,null,12]},
+            "1.0.\u0030":{"name":"a\"}b"}},"dist-tags":{"latest":"1.0.0"}}  "#;
+        let doc = Metadata::parse(format!("\u{feff}{raw}")).unwrap();
+        let full = parse(raw, Format::Json).unwrap();
+        assert_eq!(doc.versions[0].0, "2.0.0");
+        assert_eq!(doc.tags, full["dist-tags"]);
+        for (version, _) in &doc.versions {
+            assert_eq!(doc.record(version).unwrap(), full["versions"][version]);
+        }
+    }
+
+    #[test]
+    fn registry_rejects_invalid_unselected_fields() {
+        for raw in [
+            r#"{"versions":{"old":{"x":1,"\u0078":2}}}"#,
+            r#"{"versions":{"old":[false,]}}"#,
+            r#"{"versions":{"old":"\uD800"}}"#,
+            r#"{"versions":{}} []"#,
+        ] {
+            assert!(Metadata::parse(raw.into()).is_err());
+        }
+        let deep = format!(r#"{{"ignored":{}null{}}}"#, "[".repeat(96), "]".repeat(96));
+        assert!(Metadata::parse(deep).is_err());
+    }
 
     #[test]
     fn jsonc_preserves_urls_unicode_numbers_and_key_order() {
