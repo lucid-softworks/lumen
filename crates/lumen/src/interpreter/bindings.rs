@@ -60,14 +60,22 @@ impl DeferredBindings {
 enum VarStorage {
     Deferred(Box<DeferredBindings>),
     Template(Rc<BindingLayout>, Vec<Binding>),
-    Small(Vec<(std::rc::Rc<str>, Binding)>),
+    // A lossy membership mask skips linear scans of intervening scopes.
+    // A hit always checks the full key. Deletions can leave stale bits.
+    Small(Vec<(std::rc::Rc<str>, Binding)>, u64),
     Large(crate::fasthash::FastMap<std::rc::Rc<str>, Binding>),
+}
+
+#[inline]
+fn name_bit(name: &str) -> u64 {
+    let first = name.as_bytes().first().copied().unwrap_or(0);
+    1u64.wrapping_shl(u32::from(first) ^ (name.len() as u32).wrapping_mul(17))
 }
 
 impl Default for VarMap {
     fn default() -> Self {
         Self {
-            map: VarStorage::Small(Vec::new()),
+            map: VarStorage::Small(Vec::new(), 0),
             generation: std::cell::Cell::new(0),
         }
     }
@@ -237,7 +245,7 @@ impl VarMap {
             return;
         }
         let VarStorage::Template(layout, values) =
-            std::mem::replace(&mut self.map, VarStorage::Small(Vec::new()))
+            std::mem::replace(&mut self.map, VarStorage::Small(Vec::new(), 0))
         else {
             unreachable!()
         };
@@ -247,7 +255,7 @@ impl VarMap {
     pub(crate) fn with_capacity(capacity: usize) -> VarMap {
         VarMap {
             map: if capacity <= SMALL_VAR_MAP_CAPACITY {
-                VarStorage::Small(Vec::with_capacity(capacity))
+                VarStorage::Small(Vec::with_capacity(capacity), 0)
             } else {
                 VarStorage::Large(crate::fasthash::FastMap::with_capacity_and_hasher(
                     capacity,
@@ -284,7 +292,8 @@ impl VarMap {
                 let slot = layout.slot(&k).expect("existing layout binding");
                 Some(std::mem::replace(&mut values[slot], v))
             }
-            VarStorage::Small(entries) => {
+            VarStorage::Small(entries, mask) => {
+                *mask |= name_bit(&k);
                 if let Some((_, old)) = entries.iter_mut().find(|(name, _)| **name == *k) {
                     return Some(std::mem::replace(old, v));
                 }
@@ -310,7 +319,7 @@ impl VarMap {
         self.bump();
         self.make_dynamic();
         match &mut self.map {
-            VarStorage::Small(entries) => entries
+            VarStorage::Small(entries, _) => entries
                 .iter()
                 .position(|(name, _)| &**name == k)
                 .map(|index| entries.swap_remove(index).1),
@@ -321,17 +330,20 @@ impl VarMap {
     pub fn clear(&mut self) {
         self.bump();
         match &mut self.map {
-            VarStorage::Small(entries) => entries.clear(),
+            VarStorage::Small(entries, mask) => {
+                *mask = 0;
+                entries.clear();
+            }
             VarStorage::Large(entries) => entries.clear(),
             VarStorage::Deferred(_) | VarStorage::Template(..) => {
-                self.map = VarStorage::Small(Vec::new())
+                self.map = VarStorage::Small(Vec::new(), 0)
             }
         }
     }
     /// In-place binding write: entries don't move, so the generation stays (see the type docs).
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Binding> {
         match &mut self.map {
-            VarStorage::Small(entries) => entries
+            VarStorage::Small(entries, _) => entries
                 .iter_mut()
                 .find(|(name, _)| &**name == k)
                 .map(|(_, binding)| binding),
@@ -342,7 +354,8 @@ impl VarMap {
     }
     pub fn get(&self, k: &str) -> Option<&Binding> {
         match &self.map {
-            VarStorage::Small(entries) => entries
+            VarStorage::Small(_, mask) if mask & name_bit(k) == 0 => None,
+            VarStorage::Small(entries, _) => entries
                 .iter()
                 .find(|(name, _)| &**name == k)
                 .map(|(_, binding)| binding),
@@ -363,7 +376,7 @@ impl VarMap {
                     .enumerate()
                     .map(move |(i, k)| (k, d.at(i))),
             )),
-            VarStorage::Small(entries) => VarIter::Small(entries.iter()),
+            VarStorage::Small(entries, _) => VarIter::Small(entries.iter()),
             VarStorage::Large(entries) => VarIter::Large(entries.iter()),
             VarStorage::Template(layout, values) => {
                 VarIter::Template(layout.names.iter().zip(values.iter()))
@@ -373,7 +386,7 @@ impl VarMap {
     pub fn keys(&self) -> VarKeys<'_> {
         match &self.map {
             VarStorage::Deferred(d) => VarKeys::Template(d.layout.names.iter()),
-            VarStorage::Small(entries) => VarKeys::Small(entries.iter()),
+            VarStorage::Small(entries, _) => VarKeys::Small(entries.iter()),
             VarStorage::Large(entries) => VarKeys::Large(entries.keys()),
             VarStorage::Template(layout, _) => VarKeys::Template(layout.names.iter()),
         }
@@ -382,7 +395,7 @@ impl VarMap {
     pub(crate) fn resident_values(&self) -> VarValues<'_> {
         match &self.map {
             VarStorage::Deferred(d) => VarValues::Deferred(d.slots.iter()),
-            VarStorage::Small(entries) => VarValues::Small(entries.iter()),
+            VarStorage::Small(entries, _) => VarValues::Small(entries.iter()),
             VarStorage::Large(entries) => VarValues::Large(entries.values()),
             VarStorage::Template(_, values) => VarValues::Template(values.iter()),
         }
@@ -390,5 +403,29 @@ impl VarMap {
     /// Byte offset of the generation counter within a `VarMap` (for the JIT's inline template).
     pub(crate) fn generation_offset() -> usize {
         std::mem::offset_of!(VarMap, generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_scope_filter_survives_collisions_removal_and_promotion() {
+        let mut vars = VarMap::default();
+        let binding = |n| Binding::data(Value::Num(n), true, true);
+        assert_eq!(name_bit("aa"), name_bit("ab"));
+        vars.insert("aa", binding(1.0));
+        vars.insert("ab", binding(2.0));
+        vars.remove("aa");
+        assert!(vars.get("aa").is_none());
+        assert!(matches!(vars.get("ab").unwrap().value, Value::Num(2.0)));
+        vars.clear();
+        for key in ["", "α", "β", "a", "b", "c", "d", "e", "f"] {
+            vars.insert(key, binding(3.0));
+            assert!(vars.contains_key(key));
+        }
+        assert!(vars.contains_key("α"));
+        assert!(!vars.contains_key("ab"));
     }
 }

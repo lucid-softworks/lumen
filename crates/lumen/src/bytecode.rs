@@ -2172,14 +2172,15 @@ fn compile_inner(
         log_bail("fn", "generator");
         return None;
     }
-    let mut plain_inputs = true;
+    let mut has_rest_or_ident_default = false;
     let mut has_objects = false;
     for (k, p) in func.params.iter().enumerate() {
         if p.rest && (k + 1 != func.params.len() || p.default.is_some()) {
             log_bail("params", "invalid rest parameter layout");
             return None;
         }
-        plain_inputs &= !p.rest && p.default.is_none();
+        has_rest_or_ident_default |=
+            p.rest || (p.default.is_some() && matches!(p.pattern, Pattern::Ident(_)));
         match &p.pattern {
             Pattern::Ident(_) => {}
             Pattern::Object(obj)
@@ -2198,10 +2199,10 @@ fn compile_inner(
             }
         }
     }
-    if has_objects && !plain_inputs {
+    if has_objects && has_rest_or_ident_default {
         log_bail(
             "params",
-            "object pattern with rest or parameter initializer",
+            "object pattern with rest or identifier initializer",
         );
         return None;
     }
@@ -2345,6 +2346,11 @@ fn compile_inner(
                     let slot = c.fresh_slot(name);
                     c.scope_bind(name, slot, false);
                 }
+            }
+            // Initialize the positional input immediately before destructuring it,
+            // so earlier getters run before later parameter defaults.
+            if let Some(default) = &p.default {
+                c.parameter_default(input as u16, default, None).ok()?;
             }
             c.emit(Op::LoadLocal(input as u16));
             c.destructure_store(&p.pattern, DeclKind::Let).ok()?;
@@ -3254,8 +3260,8 @@ impl Compiler {
     /// nullish pops what the link would have consumed and jumps to a shared pad that pushes the
     /// chain's `undefined` result (skipping every later link, key expression, and argument, per
     /// spec). Non-optional links compile as usual. Supported spine: Member/Index reads and
-    /// Member-callee method calls; anything else (optional `delete`, `?.()` on a plain callee,
-    /// private names, `super`) bails to the tree-walker.
+    /// method calls and optional calls of local bindings. Free callees, private names
+    /// and `super` stay on the tree-walker.
     fn opt_chain(&mut self, e: &Expr, shorts: &mut Vec<usize>) -> CResult {
         match e {
             Expr::Member {
@@ -3283,6 +3289,23 @@ impl Compiler {
                 }
                 self.expr(index)?;
                 self.emit(Op::GetElem);
+                Ok(())
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional: true,
+            } if matches!(&**callee, Expr::Ident(n) if n != "eval" && self.home(n).is_some()) => {
+                // A local binding has no receiver. Test it before evaluating
+                // arguments, and skip the rest of the chain on a nullish value.
+                self.expr(callee)?;
+                self.opt_link(1, shorts);
+                if self.call_args(args)? {
+                    self.emit(Op::CallSpread(args.len() as u16));
+                } else {
+                    let cc = self.new_call_cache();
+                    self.emit(Op::Call(args.len() as u16, cc));
+                }
                 Ok(())
             }
             Expr::Call {
@@ -4826,6 +4849,41 @@ impl Compiler {
     fn assign(&mut self, op: &str, target: &Expr, value: &Expr) -> CResult {
         if matches!(op, "&&=" | "||=" | "??=") {
             return self.logical_assign(op, target, value);
+        }
+        // Flat object assignment to mutable local slots. Leave the RHS on
+        // the stack as the expression result. A getter can throw or observe
+        // earlier stores, so interleave reads and writes in source order.
+        if let ("=", Expr::Object(props)) = (op, target) {
+            self.expr(value)?;
+            self.emit(Op::DestructureGuard);
+            for prop in props {
+                let PropDef::KeyValue {
+                    key,
+                    value: Expr::Ident(name),
+                } = prop
+                else {
+                    return Err(Bail);
+                };
+                let Some(Home::Slot(slot, false)) = self.home(name) else {
+                    return Err(Bail);
+                };
+                let key = match key {
+                    PropKey::Ident(k) => self.name_idx(k),
+                    PropKey::Str(k) => self.name_idx(k),
+                    _ => return Err(Bail),
+                };
+                self.emit(Op::Dup);
+                let cache = self.new_cache(key);
+                self.emit(Op::GetProp(key, cache));
+                // StoreLocal also initializes declarations. Check TDZ here
+                // at PutValue, after the potentially observable GetV.
+                if self.tdz_slots.contains(&slot) {
+                    self.emit(Op::LoadLocal(slot));
+                    self.emit(Op::Pop);
+                }
+                self.emit(Op::StoreLocal(slot));
+            }
+            return Ok(());
         }
         match target {
             Expr::Ident(name) => match self.home(name) {
