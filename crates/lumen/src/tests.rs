@@ -19686,3 +19686,20 @@ fn array_search_rechecks_holes_callbacks_and_proxies() {
         "174h0g0h1h2g2g0g1"
     );
 }
+
+#[test]
+fn regex_decimal_escape_overflow() {
+    // Both 2^32 + 1 and 2^64 + 1 would wrap to a valid capture index.
+    for digits in ["4294967297", "18446744073709551617"] {
+        let pattern = format!(r"(a)\{digits}");
+        for flags in ["u", "v"] {
+            assert!(crate::regex::Regex::validate(&pattern, flags).is_err());
+        }
+        assert_eq!(run(&format!("/{pattern}/.test('aa')")), "false");
+    }
+    // Annex B consumes the octal prefix and leaves the trailing digits.
+    assert_eq!(
+        run(r"/(a)\18446744073709551617/.test('a\x018446744073709551617')"),
+        "true"
+    );
+}
