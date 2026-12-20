@@ -1475,15 +1475,21 @@ impl Interp {
         }
         if of {
             // Step the iterator lazily; close it if the loop exits early (break/return/throw).
-            let (iter, next) = self.get_iterator(&rhs)?;
-            let iter_close = iter.clone();
+            use crate::bytecode::array_iterator_step;
+            let (iter, next) = array_iterator_step::start_loop(self, rhs)?;
+            let mut slots = [iter, next];
             let mut exhausted = false;
             // A failure in the iteration step itself (next throwing, a non-object result, or a
             // `value` getter throwing) marks the iterator done: it is NOT closed.
             let mut step_failed = false;
             let reuse = matches!(decl, Some(DeclKind::Let | DeclKind::Const))
                 && matches!(left, Pattern::Ident(_));
-            let collection = self.collection_next_intrinsic(&next);
+            let mut fold = if reuse {
+                numeric_for::Fold::parse(left, body)
+            } else {
+                None
+            };
+            let collection = self.collection_next_intrinsic(&slots[1]);
             let entry_names = match (left, mode) {
                 (Pattern::Array(elems), BindMode::Lexical(constant))
                     if collection && dispose.is_none() =>
@@ -1529,8 +1535,18 @@ impl Interp {
             let mut spare: Option<Env> = None;
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
+                // Only a deferred intrinsic iterator starts with a numeric
+                // index. A custom iterator must observe every next() call.
+                if let (Some(fold), Value::Num(0.0), Value::Obj(array)) =
+                    (&mut fold, &slots[0], &slots[1])
+                {
+                    if let Some(result) = fold.dense(me, env, array) {
+                        exhausted = true;
+                        return Ok(LoopStep::Done(result));
+                    }
+                }
                 let step = if collection {
-                    match me.collection_step(&iter).map_err(Abrupt::Throw)? {
+                    match me.collection_step(&slots[0]).map_err(Abrupt::Throw)? {
                         Some((k, Some(v))) => {
                             // An entries() array is fresh. Recheck its iterator and
                             // close behavior each time, since the body may change them.
@@ -1555,9 +1571,9 @@ impl Interp {
                         None => None,
                     }
                 } else {
-                    match crate::bytecode::array_iterator_step::try_yield(me, &iter, &next) {
-                        Some(value) => Some(value),
-                        None => me.iterator_step(&iter, &next)?,
+                    match array_iterator_step::step(me, &mut slots, 0, 1) {
+                        Some(result) => result,
+                        None => me.iterator_step(&slots[0], &slots[1])?,
                     }
                 };
                 let v = match step {
@@ -1568,6 +1584,9 @@ impl Interp {
                     }
                 };
                 step_failed = false;
+                if let Some(value) = fold.as_ref().and_then(|f| f.step(me, env, &v)) {
+                    return Ok(LoopStep::Continue(value));
+                }
                 // A plain identifier is initialized before any user code can run.
                 // Reuse its slot only if the previous body left no closure or
                 // child environment referring to it. Patterns may run defaults
@@ -1587,6 +1606,7 @@ impl Interp {
                 Ok(LoopStep::Continue(bv))
             });
             if !(exhausted || step_failed && result.is_err()) {
+                let iter_close = array_iterator_step::for_close(self, &slots, 0);
                 match &result {
                     // A throw completion swallows close errors; every other completion (normal,
                     // break, return) propagates them and requires an Object result.

@@ -118,6 +118,7 @@ impl PackedValue {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn pack(value: Value) -> PackedValue {
         let bits = match value {
             Value::Undefined => PACK_UNDEFINED,

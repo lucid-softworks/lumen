@@ -8650,6 +8650,108 @@ fn bytecode_try_catch() {
 }
 
 #[test]
+fn jit_map_unary_arrow_preserves_identity_captures_and_throws() {
+    assert_eq!(
+        run_jit(
+            r#"
+            let calls=0, stop=-1;
+            const rows=Array.from({length:64}, (_,i)=>({i}));
+            const project=row=>{
+                calls++;
+                if(row.i===stop) throw row;
+                return {row, read:()=>row.i};
+            };
+            const out=rows.map(project);
+            stop=27;
+            let caught;
+            try { rows.map(project); } catch(e) { caught=e; }
+            $262.gc();
+            [out[0].row===rows[0], out[42].read(), caught===rows[27], calls].join(',')
+        "#
+        ),
+        "true,42,true,92"
+    );
+}
+
+#[test]
+fn jit_map_preserves_full_arguments_and_lexical_receiver() {
+    assert_eq!(
+        run_jit(
+            r#"
+            const a=[1,2,3];
+            function run(k) {
+                const lexical=a.map(x=>this.n+x+arguments[0], {n:100});
+                const rest=a.map((...args)=>args[2]===a && args[1]);
+                const ordinary=a.map(function(x){return this.n+x+arguments.length}, {n:2});
+                const proxy=a.map(new Proxy(x=>x, {apply(t,self,args){
+                    return self.n+args.length+args[1];
+                }}), {n:10});
+                return [lexical,rest,ordinary,proxy].join('|');
+            }
+            run.call({n:4}, 5)
+        "#
+        ),
+        "10,11,12|0,1,2|6,7,8|13,14,15"
+    );
+}
+
+#[test]
+fn array_map_keeps_cycles_alive_across_gc_and_holes() {
+    assert_eq!(
+        run(r#"
+            const rows=Array.from({length:64}, (_,i)=>i);
+            const out=rows.map((v,k,src)=>{
+                if(k===30) { delete src[32]; $262.gc(); }
+                if(k===40) $262.gc();
+                const row={v};
+                row.self=row;
+                return row;
+            });
+            $262.gc();
+            const d=Object.getOwnPropertyDescriptor(out, '31');
+            [out.length, out[0].self===out[0], out[31].self.v, 32 in out,
+             out[33].self.v, d.writable, d.enumerable, d.configurable].join(',')
+        "#),
+        "64,true,31,false,33,true,true,true"
+    );
+}
+
+#[test]
+fn array_map_observes_changes_after_dense_prefix() {
+    assert_eq!(
+        run(r#"
+            const a = [1, 2, 3, 4, 5];
+            Object.setPrototypeOf(a, { 3: 40 });
+            const b = Array.prototype.map.call(a, (v, k, src) => {
+                if (k === 0) {
+                    delete src[1];
+                    Object.defineProperty(src, 2, { get() { return 30 } });
+                    delete src[3];
+                    src[4] = 50;
+                }
+                return { v };
+            });
+            [b.length, b[0].v, 1 in b, b[2].v, b[3].v, b[4].v].join(',')
+        "#),
+        "5,1,false,30,40,50"
+    );
+}
+
+#[test]
+fn array_map_custom_species_observes_each_write() {
+    assert_eq!(
+        run(r#"
+            const a = [1, 2, 3];
+            const out = {};
+            a.constructor = { [Symbol.species]: function() { return out } };
+            const b = a.map((v, k) => k ? out[k - 1] + v : v);
+            [b === out, b[0], b[1], b[2]].join(',')
+        "#),
+        "true,1,3,6"
+    );
+}
+
+#[test]
 fn array_species() {
     assert_eq!(run("[1,2,3].map(x=>x*2).join(',')"), "2,4,6");
     assert_eq!(run("[1,2,3,4].filter(x=>x%2===0).join(',')"), "2,4");
@@ -8794,6 +8896,101 @@ fn jit_resets_lexical_slots_on_every_loop_entry() {
         total
     "#;
     assert_eq!(run_jit(script), "1600");
+}
+
+#[test]
+fn for_of_numeric_updates_preserve_operand_order_and_completion() {
+    assert_eq!(
+        run(r#"
+            let sum = 1, reads = 0;
+            const rows = [
+                {p:{x:2}},
+                {p:{get x(){ reads++; sum = 100; return 4; }}},
+                {p:new Proxy({x:8}, {get(o,k){ reads++; return o[k]; }})},
+                {p:{x:16}}, {p:{x:'!'}}, {p:{x:32}}
+            ];
+            for (const row of rows) sum += row.p.x;
+            [sum, reads].join(',')
+        "#),
+        "31!32,2"
+    );
+    assert_eq!(run("let n=2; for (let v of [3,4]) { n *= v; }"), "24");
+    assert_eq!(run("let n=2; for (let n of [3,4]) n += n; n"), "2");
+    assert_eq!(throws("const n=2; for (let v of [3]) n += v"), "TypeError");
+}
+
+#[test]
+fn dense_for_of_rechecks_field_positions_and_descriptors() {
+    assert_eq!(
+        run(r#"
+            function row(n) { return {id:99, meta:{x:n, y:100}}; }
+            const a=[row(1), row(2), {meta:{y:100,x:4}, id:99}, row(8)];
+            let sum=0, reads=0;
+            for (const r of a) sum += r.meta.x;
+            const first=sum;
+            Object.defineProperty(a[1].meta,'x',{get(){reads++;return 20}});
+            sum=0;
+            for (const r of a) sum += r.meta.x;
+            [first,sum,reads].join(',')
+        "#),
+        "15,33,1"
+    );
+}
+
+#[test]
+fn dense_for_of_updates_preserve_order_and_fall_back_before_observable_reads() {
+    assert_eq!(
+        run("let n=0; for (const r of [{x:1e20},{x:-1e20},{x:3}]) n += r.x;"),
+        "3"
+    );
+    assert_eq!(run("let n=5; for (const x of []) n += x;"), "undefined");
+    assert_eq!(
+        run(r#"
+            let total=1, reads=0, seen;
+            const rows=[{x:2}, {x:3}, , {x:4}];
+            const parent=Object.create(Array.prototype);
+            Object.defineProperty(parent, 2, {get(){
+                reads++;
+                seen=total;
+                rows.push({x:5});
+                return {x:10};
+            }});
+            Object.setPrototypeOf(rows, parent);
+            for (const row of rows) total += row.x;
+            [total, reads, seen].join(',')
+        "#),
+        "25,1,6"
+    );
+    assert_eq!(
+        run(r#"
+            let n=0;
+            const a=[1,2,3];
+            a[Symbol.iterator]=function*(){ yield 9; yield 8; };
+            for (let v of a) n += v;
+            n
+        "#),
+        "17"
+    );
+}
+
+#[test]
+fn for_of_numeric_updates_observe_iterator_effects_and_close_on_error() {
+    assert_eq!(
+        run(r#"
+            let sum=0, closed=0;
+            function* rows() {
+                try {
+                    yield {x:1};
+                    sum *= 10;
+                    yield {x:2};
+                    yield null;
+                } finally { closed++; }
+            }
+            try { for (const row of rows()) sum += row.x; }
+            catch (e) { [sum, closed, e.name].join(','); }
+        "#),
+        "12,1,TypeError"
+    );
 }
 
 #[test]

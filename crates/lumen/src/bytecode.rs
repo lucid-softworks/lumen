@@ -52,6 +52,7 @@ mod iterator_entry;
 pub(crate) mod literal_factory;
 #[cfg(test)]
 mod logical_assignment;
+pub(crate) mod map_literal;
 mod name_path;
 pub(crate) use name_path::jit::load_cached as jit_load_cached_name;
 pub(crate) use name_path::jit::probe_outer as jit_probe_outer;

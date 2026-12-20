@@ -26,7 +26,17 @@ pub(super) fn start(
     input: Value,
 ) -> Result<(Value, Value), crate::interpreter::Abrupt> {
     // Opt-in iterator feedback observes the native exhaustion call.
-    if chunk.iterator_entry_feedback.is_none() && can_defer(i, &input).is_some() {
+    if chunk.iterator_entry_feedback.is_some() {
+        return i.get_iterator(&input);
+    }
+    start_loop(i, input)
+}
+
+pub(crate) fn start_loop(
+    i: &mut Interp,
+    input: Value,
+) -> Result<(Value, Value), crate::interpreter::Abrupt> {
+    if can_defer(i, &input).is_some() {
         return Ok((Value::Num(0.0), input));
     }
     i.get_iterator(&input)
@@ -51,7 +61,7 @@ fn can_defer(i: &Interp, input: &Value) -> Option<()> {
     Rc::ptr_eq(next.as_obj()?, i.extra_protos.get(ENABLED_NEXT)?).then_some(())
 }
 
-pub(super) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
+pub(crate) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
     let s = slot as usize;
     match slots[s] {
         Value::Num(index) => {
@@ -62,7 +72,7 @@ pub(super) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
 }
 
 // Outer None requests the protocol path. Inner None signals exhaustion.
-pub(super) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
+pub(crate) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
     let (s, n) = (it as usize, next as usize);
     let Value::Num(index) = slots[s] else {
         return try_yield(i, &slots[s], &slots[n]).map(Some);
@@ -88,7 +98,7 @@ pub(super) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Optio
 
 /// Some is a yielded owned value, including Undefined. None has no visible effects:
 /// execute the original iterator_step. Exhaustion deliberately remains on that path.
-pub(crate) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
+fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
     let expected = i.extra_protos.get(ENABLED_NEXT)?;
     if !matches!(captured_next, Value::Obj(actual) if Rc::ptr_eq(actual, expected)) {
         return None;
@@ -148,7 +158,7 @@ fn own_array_step(target: &crate::value::Gc, index: u32) -> Option<Option<Value>
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
-    let length = b.props.get("length")?;
+    let length = b.props.length_property()?;
     if length.accessor() {
         return None;
     }
@@ -223,6 +233,30 @@ mod tests {
             assert(log==='4286'&&error==='body');
         "#,
             4,
+        );
+    }
+
+    #[test]
+    fn close_after_getter_fallback_uses_the_advanced_iterator() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()), next=proto.next;
+            var reads=0, closed=0, remaining;
+            function scan(a) {
+                for (const row of a) {
+                    if (row === 1) {
+                        Object.defineProperty(a, 1, {get(){reads++;return 2;}});
+                        proto.next=function(){throw 'replacement';};
+                        proto.return=function(){closed++;remaining=next.call(this).value;return {};};
+                    } else break;
+                }
+            }
+            scan([1,0,3]);
+            proto.next=next;
+            delete proto.return;
+            assert(reads===1 && closed===1 && remaining===3);
+        "#,
+            1,
         );
     }
 
