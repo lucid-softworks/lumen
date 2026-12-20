@@ -2929,7 +2929,7 @@ impl Interp {
                 if !object.ic_plain.get() || !matches!(object.exotic, Exotic::None) {
                     break;
                 }
-                if let Some(p) = object.props.get(name) {
+                if let Some(p) = object.props.get_keyed(name) {
                     if p.accessor() {
                         break;
                     }

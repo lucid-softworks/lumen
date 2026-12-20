@@ -101,9 +101,19 @@ impl Column {
     }
 }
 
+/// Only maps with a hash index pay for enumeration metadata. The slot
+/// hint is always checked against the live key. The cached strings own no
+/// object edges and are discarded whenever the key-to-slot map changes.
+#[derive(Clone, Default)]
+pub(in crate::value) struct NamedIndex {
+    pub(super) slots: crate::fasthash::FastMap<Rc<str>, usize>,
+    pub(super) hint: std::cell::Cell<usize>,
+    pub(super) strings: OnceCell<Box<[OnceCell<crate::lstr::LStr>]>>,
+}
+
 #[derive(Clone, Default)]
 pub(in crate::value) struct DenseBuffers {
-    pub(in crate::value) index: OnceCell<Box<crate::fasthash::FastMap<Rc<str>, usize>>>,
+    pub(in crate::value) index: OnceCell<Box<NamedIndex>>,
     pub(in crate::value) packed: Option<Box<Vec<Property>>>,
     pub(super) inline_packed: InlinePacked,
     pub(in crate::value) elems: Vec<u32>,
@@ -176,12 +186,9 @@ impl DenseStorage {
     pub(in crate::value) fn index_mut(
         &mut self,
     ) -> Option<&mut crate::fasthash::FastMap<Rc<str>, usize>> {
-        self.0
-            .as_mut()
-            .map(Rc::make_mut)?
-            .index
-            .get_mut()
-            .map(Box::as_mut)
+        let index = Rc::make_mut(self.0.as_mut()?).index.get_mut()?;
+        index.strings.take();
+        Some(&mut index.slots)
     }
     /// Keep short stacks in the sidecar's existing inline storage. Detach
     /// shared literal storage before writing, including on the first pop.
@@ -261,10 +268,7 @@ impl DenseStorage {
             dense.packed.is_some() || dense.inline_packed.len != 0 || dense.column.is_some()
         })
     }
-    pub(in crate::value) fn set_index(
-        &mut self,
-        index: Option<Box<crate::fasthash::FastMap<Rc<str>, usize>>>,
-    ) {
+    pub(in crate::value) fn set_index(&mut self, index: Option<Box<NamedIndex>>) {
         if let Some(index) = index {
             self.buffers_mut().index = index.into();
         } else if let Some(d) = self.0.as_mut().map(Rc::make_mut) {

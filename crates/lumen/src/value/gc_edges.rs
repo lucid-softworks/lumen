@@ -85,13 +85,22 @@ impl Property {
         self.packed.tag() == PACK_EMPTY
     }
 
-    fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
+    /// Borrow the object payload only for the callback. The property
+    /// remains its owner and the callback cannot return the borrowed handle.
+    #[inline(always)]
+    pub(crate) fn with_object<R>(&self, visit: impl FnOnce(&Gc) -> R) -> Option<R> {
         if self.packed.tag() == PACK_OBJ {
             // read_word reconstructs the handle owned by the property. Never
             // release that owner or let the borrowed handle escape the visit.
             let owner = std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<Gc>() });
-            edge(&owner);
+            Some(visit(&owner))
+        } else {
+            None
         }
+    }
+
+    fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
+        self.with_object(&mut *edge);
         if let Some(Value::Obj(object)) = self.getter() {
             edge(object);
         }

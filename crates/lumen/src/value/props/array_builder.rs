@@ -1,4 +1,4 @@
-//! Shared bounded packed-array construction from owned values.
+//! Shared packed-array construction from owned values.
 use super::shapes::{fn_key, shape_transition, ARRAY_LENGTH_SHAPE, SHAPE_EMPTY};
 use super::storage::{DenseBuffers, DenseStorage, InlinePacked, INLINE_PACKED_CAPACITY};
 use super::{Props, NO_SLOT};
@@ -18,10 +18,16 @@ impl Props {
         Self::packed_array_from_values((0..len).map(|index| unsafe { items.add(index).read() }))
     }
 
-    /// Construct at most 32 elements without per-index keys or incremental insertion.
+    /// Construct packed elements without per-index keys or incremental insertion.
     pub(crate) fn packed_array_from_values(values: impl ExactSizeIterator<Item = Value>) -> Props {
+        assert!(values.len() <= 32);
+        Self::packed_builtin_array(values)
+    }
+
+    /// Owned builtin results can also use the heap-backed packed representation
+    /// above the literal and raw-stack builder limit.
+    pub(crate) fn packed_builtin_array(values: impl ExactSizeIterator<Item = Value>) -> Props {
         let len = values.len();
-        assert!(len <= 32);
         let inline = len <= INLINE_PACKED_CAPACITY;
         let (inline_packed, packed) = if inline {
             let inline = InlinePacked::from_values(values);

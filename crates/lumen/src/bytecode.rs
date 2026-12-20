@@ -5497,9 +5497,8 @@ fn run_vm(
             }
             Op::DestructureArr(n) => {
                 let v = pop!();
-                if let Some(values) = array_destructure::try_dense(i, &v, n) {
-                    stack.extend(values);
-                } else {
+                if array_destructure::try_dense_into(i, &v, n, |value| stack.push(value)).is_none()
+                {
                     let (it, nx) = i.get_iterator(&v)?;
                     let mut done = false;
                     for _ in 0..n {
@@ -10052,11 +10051,7 @@ unsafe fn jit_exec_inner(
         }
         Op::DestructureArr(n) => {
             let v = pop!();
-            if let Some(values) = array_destructure::try_dense(i, &v, n) {
-                for value in values {
-                    push!(value);
-                }
-            } else {
+            if array_destructure::try_dense_into(i, &v, n, |value| push!(value)).is_none() {
                 let (it, nx) = i.get_iterator(&v)?;
                 let mut done = false;
                 for _ in 0..n {

@@ -120,6 +120,7 @@ pub(super) fn step(
         unreachable!("private cursor")
     };
     loop {
+        let position = index as usize;
         let key = keys
             .borrow()
             .props
@@ -131,8 +132,18 @@ pub(super) fn step(
         let Value::Str(name) = &key else {
             unreachable!("enumeration key is a string")
         };
-        if matches!(base, Value::Obj(_)) && !i.js_has_property(&base, name)? {
-            continue;
+        if let Value::Obj(obj) = &base {
+            // Most snapshots still have the own key. A deletion may expose
+            // an inherited property or a proxy, so misses need [[HasProperty]].
+            let own = {
+                let b = obj.borrow();
+                b.ic_plain.get()
+                    && matches!(b.exotic, crate::value::Exotic::None)
+                    && b.props.contains_enumerated(name, position)
+            };
+            if !own && !i.js_has_property(&base, name)? {
+                continue;
+            }
         }
         return Ok(Some(key));
     }
@@ -185,5 +196,43 @@ mod tests {
             crate::jit_ir::RegionIr::build_loop(&chunk, &cfg, header),
             Err(crate::jit_ir::IrError::UnmodeledLocalEffect { .. })
         ));
+    }
+
+    #[test]
+    fn deleted_key_rechecks_inherited_proxy_before_yielding() {
+        use crate::{bytecode::Tier, Completion, Engine};
+        for tier in [Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(
+                    r#"
+                let log='';
+                const parent=new Proxy({b:2},{has(t,k){
+                    log+=k; $262.gc(); return k in t;
+                }});
+                function scan(o) {
+                    let keys='';
+                    for (const k in o) {
+                        keys+=k;
+                        if (k==='a') {
+                            delete o.b; delete o.c;
+                            Object.setPrototypeOf(o,parent);
+                        }
+                    }
+                    return keys;
+                }
+                const o={a:1,b:1,c:1,get d(){throw 'unexpected read'}};
+                scan(o)+'/'+log
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(result,Completion::Value(v) if v=="abd/bc"),
+                "{tier:?}"
+            );
+        }
     }
 }

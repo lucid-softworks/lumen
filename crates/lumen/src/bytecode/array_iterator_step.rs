@@ -51,7 +51,7 @@ fn can_defer(i: &Interp, input: &Value) -> Option<()> {
     {
         return None;
     }
-    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let key = crate::builtins::well_known_key(i, "iterator")?;
     let method = plain_lookup(array, &key)??;
     if !Rc::ptr_eq(method.as_obj()?, original_values(i)?) {
         return None;
@@ -74,19 +74,10 @@ pub(crate) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
 // Outer None requests the protocol path. Inner None signals exhaustion.
 pub(crate) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
     let (s, n) = (it as usize, next as usize);
-    let Value::Num(index) = slots[s] else {
+    if !matches!(slots[s], Value::Num(_)) {
         return try_yield(i, &slots[s], &slots[n]).map(Some);
-    };
-    debug_assert_eq!(s + 1, n);
-    let array = slots[n].as_obj().expect("deferred array");
-    if let Some(result) = own_array_step(array, index as u32) {
-        if result.is_some() {
-            slots[s] = Value::Num(index + 1.0);
-            #[cfg(test)]
-            SUCCESSES.with(|n| n.set(n.get() + 1));
-        } else {
-            slots[n] = Value::Undefined;
-        }
+    }
+    if let Some(result) = deferred_step(slots, it, next) {
         return Some(result);
     }
     // A hole or getter can run arbitrary JS. Resume at this index with
@@ -94,6 +85,63 @@ pub(crate) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Optio
     slots[s] = for_close(i, slots, it);
     slots[n] = Value::Obj(i.extra_protos[ENABLED_NEXT].clone());
     None
+}
+
+/// Dedicated helper for wide JIT frames. On a miss the original opcode
+/// still owns both slots and performs all iterator protocol operations.
+///
+/// # Safety
+/// Same stack and frame requirements as `jit_exec`. IterStepL reserves
+/// two output slots for the value and the continue flag.
+pub(crate) unsafe extern "C" fn jit_step(
+    ctx: *mut crate::jit::JitCtx,
+    pc: u32,
+    sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let frame = unsafe { &mut *ctx };
+    if !frame.slots_packed && !frame.opstat_enabled {
+        let chunk = unsafe { &*frame.chunk };
+        let super::Op::IterStepL(it, next) = chunk.ops[pc as usize] else {
+            unreachable!("expected iterator step")
+        };
+        let slots = unsafe { std::slice::from_raw_parts_mut(frame.slots, frame.n_slots) };
+        if let Some(value) = deferred_step(slots, it, next) {
+            // This path cannot call JS, throw or collect. Preserve inline
+            // frame location tracking just as the generic helper does.
+            unsafe { chunk.record_jit_inline_location(frame, pc as usize) };
+            let more = value.is_some();
+            unsafe {
+                sp.write(value.unwrap_or(Value::Undefined));
+                sp.add(1).write(Value::Bool(more));
+                return crate::jit::SpFlag {
+                    sp: sp.add(2),
+                    flag: 0,
+                };
+            }
+        }
+    }
+    unsafe { super::jit_exec(ctx, pc, sp) }
+}
+
+/// The iterator and array are both rooted in the frame. A miss leaves
+/// both slots untouched for the full protocol, including IteratorClose.
+#[inline(always)]
+fn deferred_step(slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
+    let (s, n) = (it as usize, next as usize);
+    let Value::Num(index) = slots[s] else {
+        return None;
+    };
+    debug_assert_eq!(s + 1, n);
+    let array = slots[n].as_obj().expect("deferred array");
+    let result = own_array_step(array, index as u32)?;
+    if result.is_some() {
+        slots[s] = Value::Num(index + 1.0);
+        #[cfg(test)]
+        SUCCESSES.with(|n| n.set(n.get() + 1));
+    } else {
+        slots[n] = Value::Undefined;
+    }
+    Some(result)
 }
 
 /// Some is a yielded owned value, including Undefined. None has no visible effects:
@@ -153,33 +201,28 @@ fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Valu
     Some(value)
 }
 
+#[inline(always)]
 fn own_array_step(target: &crate::value::Gc, index: u32) -> Option<Option<Value>> {
     let b = target.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
+    // An Array exotic cannot have an own index at or beyond its length.
+    // Probe live storage first, so only misses need to distinguish a hole
+    // (resume the full protocol) from exhaustion. Accessors also resume.
+    if let Some(element) = b.props.get_index(index) {
+        if element.accessor() || element.is_hole() {
+            return None;
+        }
+        return Some(Some(element.value()));
+    }
     let length = b.props.length_property()?;
     if length.accessor() {
         return None;
     }
-    let Value::Num(length) = length.value() else {
-        return None;
-    };
-    if !length.is_finite() || length.fract() != 0.0 || length > u32::MAX as f64 || length < 0.0 {
-        return None;
-    }
-    if f64::from(index) >= length {
-        return Some(None);
-    }
-    let element = b.props.get_index(index)?;
-    if element.accessor() {
-        return None;
-    }
-    let value = element.value();
-    if matches!(value, Value::Empty) {
-        return None;
-    }
-    Some(Some(value))
+    // Non-number packed tags are NaNs and fail the exact u32 round trip.
+    let length = f64::from_bits(length.packed_bits());
+    (f64::from(length as u32) == length && f64::from(index) >= length).then_some(None)
 }
 
 #[cfg(test)]

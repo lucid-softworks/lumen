@@ -9,17 +9,32 @@ impl Interp {
         *COMPACT.get_or_init(|| std::env::var_os("LUMEN_NO_COMPACT_BUILTIN_ARRAYS").is_none())
     }
 
+    /// Build a fresh entry without a temporary heap vector for the two values.
+    pub(crate) fn make_entry_pair(&self, key: Value, value: Value) -> Value {
+        if !Self::compact_builtin_arrays() {
+            return self.make_array(vec![key, value]);
+        }
+        let props = Props::packed_array_from_values([key, value].into_iter());
+        Value::Obj(Object::new_with_parts(
+            Some(self.array_proto.clone()),
+            props,
+            Exotic::Array,
+        ))
+    }
+
     pub fn make_array(&self, items: Vec<Value>) -> Value {
-        if (1..=32).contains(&items.len()) && Self::compact_builtin_arrays() {
-            let props = Props::packed_array_from_values(items.into_iter());
+        let len = items.len();
+        let numeric = len > 32 && items.iter().all(|v| matches!(v, Value::Num(_)));
+        // Large nonnumeric arrays already use packed storage. Build them in bulk
+        // while preserving the dense numeric mirror for larger number arrays.
+        if len > 0 && !numeric && Self::compact_builtin_arrays() {
+            let props = Props::packed_builtin_array(items.into_iter());
             let obj = Object::new_with_parts(Some(self.array_proto.clone()), props, Exotic::Array);
             #[cfg(test)]
             COMPACT_ARRAYS.with(|n| n.set(n.get() + 1));
             return Value::Obj(obj);
         }
         let obj = Object::new(Some(self.array_proto.clone()));
-        let len = items.len();
-        let numeric = items.iter().all(|v| matches!(v, Value::Num(_)));
         {
             let mut b = obj.borrow_mut();
             b.props.mark_array();

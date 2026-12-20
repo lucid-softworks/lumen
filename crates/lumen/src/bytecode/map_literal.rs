@@ -4,7 +4,7 @@
 use super::{Chunk, Op, Tier};
 use crate::{
     interpreter::{Completion, Env, Interp, MAX_EVAL_DEPTH},
-    value::{Callable, Exotic, Gc, Object, Props, Value},
+    value::{gc_context, Callable, Gc, Props, Value},
 };
 
 enum Field {
@@ -154,10 +154,14 @@ pub(crate) fn run(
     let out = result.as_obj()?;
     #[cfg(test)]
     HITS.with(|n| n.set(n.get() + 1));
-    out.borrow_mut().props.reserve_dense_exact(len, false);
+    // The fresh species result cannot escape during this pure plan. Keep
+    // completed rows as external Rc roots across polls, then publish the
+    // packed array once, without borrowing its sidecar for each append.
+    let mut rows = Vec::with_capacity(len);
     // The stack program consumes each nested object exactly once. Move
     // children into their parents without allocating an operand stack per row.
     let mut objects: Vec<Option<Gc>> = vec![None; plan.records.len()];
+    let heap = gc_context();
     for n in input {
         if let Err(e) = i.gc_check_amortized() {
             return Some(Err(e));
@@ -181,17 +185,12 @@ pub(crate) fn run(
                         Field::Number(k) => Value::Num(nums[k]),
                         Field::Child(k) => Value::Obj(objects[k].take().unwrap()),
                     }));
-            objects[index] = Some(Object::new_with_parts(
-                Some(i.object_proto.clone()),
-                props,
-                Exotic::None,
-            ));
+            objects[index] = Some(heap.plain_object(&i.object_proto, props));
         }
         let root = objects.last_mut().unwrap().take().unwrap();
-        out.borrow_mut()
-            .props
-            .push_dense(crate::value::Property::plain(Value::Obj(root)));
+        rows.push(Value::Obj(root));
     }
+    out.borrow_mut().props = Props::packed_builtin_array(rows.into_iter());
     Some(Ok(result.clone()))
 }
 #[cfg(test)]
@@ -262,6 +261,10 @@ mod tests {
             const a = input.map(make);
             const b = input.map(make);
             a[3].left.a=42;
+            b[3].right.parent=b; $262.gc();
+            if (b[3].right.parent!==b || b.length!==64 || Object.keys(b).length!==64) throw 5;
+            const d=Object.getOwnPropertyDescriptor(b,"length");
+            if (!d.writable || d.enumerable || d.configurable) throw 6;
             [b[3].left.a,b[3].right.b.v,b[3].z,a[3].right.b===b[3].right.b].join(',')
         "#,
                 false,
@@ -269,5 +272,36 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Completion::Value(s) if s == "4,0,6,false"));
         assert_eq!(super::HITS.with(|n| n.get()), 1);
+    }
+    #[test]
+    fn record_batch_survives_collection_between_rows() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Bytecode);
+        engine.set_tier_threshold(0);
+        engine
+            .eval(
+                r#"
+            const input = Array.from({length:2048}, (_, i) => i);
+            const make = x => ({id:x, nested:{v:x+1}});
+            make(0);
+        "#,
+                false,
+            )
+            .unwrap();
+        let threshold = crate::value::live_objects() + 1024;
+        engine.interp.gc_next = threshold;
+        super::HITS.with(|n| n.set(0));
+        let result = engine
+            .eval(
+                r#"
+            const batch=input.map(make);
+            [batch[0].nested.v,batch[512].nested.v,batch[2047].nested.v].join(',')
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s=="1,513,2048"));
+        assert_eq!(super::HITS.with(|n| n.get()), 1);
+        assert!(engine.interp.gc_next > threshold);
     }
 }
