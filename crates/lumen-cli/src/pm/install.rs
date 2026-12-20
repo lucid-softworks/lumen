@@ -1,11 +1,12 @@
 //! Build links in a sibling directory, then swap the tree and metadata together.
-use super::{plan, registry, store, Dependencies, Graph, Package, Registry, Result};
+use super::{plan, registry, store, Dependencies, Graph, Registry, Result};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
 fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Result<()> {
+    let mut last_scope = None;
     for (name, version) in deps {
         let dest = modules.join(name);
         let (target_name, version) = registry::parts(name, version);
@@ -22,8 +23,11 @@ fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Resu
             }
             continue;
         }
-        if name.starts_with('@') {
-            fs::create_dir_all(dest.parent().unwrap())?;
+        if let Some((scope, _)) = name.split_once('/') {
+            if last_scope != Some(scope) {
+                fs::create_dir_all(dest.parent().unwrap())?;
+                last_scope = Some(scope);
+            }
         }
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, dest)?;
@@ -87,21 +91,11 @@ impl Drop for Stage {
     }
 }
 
-fn materialize(
-    store: &Path,
-    tree: &Path,
-    workers: &registry::Workers,
-    id: &str,
-    pkg: &Package,
-    offline: bool,
-) -> Result<plan::Records> {
+fn package_path(id: &str) -> Result<PathBuf> {
     let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
-    let target = PathBuf::from(id.replace('/', "+"))
+    Ok(PathBuf::from(id.replace('/', "+"))
         .join("node_modules")
-        .join(name);
-    let body = store::install(store, workers, pkg, &tree.join(&target), offline)
-        .map_err(|e| format!("installing {id}: {e}"))?;
-    workers.disk.run(|| plan::package(tree, &target, &body))
+        .join(name))
 }
 
 pub(super) struct Build {
@@ -135,7 +129,7 @@ impl Build {
         frozen: bool,
     ) -> Result<Graph> {
         use std::sync::{mpsc, Mutex};
-        let (send, receive) = mpsc::channel::<(String, Package)>();
+        let (send, receive) = mpsc::channel::<(String, String, String)>();
         let queue = Mutex::new(receive);
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
@@ -145,32 +139,92 @@ impl Build {
         } else {
             workers.archive_jobs(frozen, old.packages.len())
         };
+        if !offline {
+            workers.tune_network(jobs);
+        }
+        let (deliver, incoming) =
+            mpsc::sync_channel::<(String, String, PathBuf, Result<store::Source>)>(
+                workers.files * 2,
+            );
+        let incoming = Mutex::new(incoming);
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+            let mut downloads = Vec::new();
+            let mut extractors = Vec::new();
             let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
                 self.changed |= new;
-                if handles.len() < jobs {
-                    handles.push(scope.spawn(|| -> Result<Vec<_>> {
+                if extractors.len() < workers.files {
+                    extractors.push(scope.spawn(|| {
                         let mut ready = Vec::new();
                         loop {
-                            let next = queue.lock().unwrap().recv();
-                            let Ok((id, pkg)) = next else {
-                                return Ok(ready);
+                            let next = incoming.lock().unwrap().recv();
+                            let Ok((id, integrity, target, source)) = next else {
+                                return ready;
                             };
-                            let records = materialize(store, &tree, &workers, &id, &pkg, offline);
+                            let records = source
+                                .and_then(|source| {
+                                    let body = store::install(
+                                        store,
+                                        &workers,
+                                        &integrity,
+                                        &tree.join(&target),
+                                        source,
+                                    )?;
+                                    workers.disk.run(|| plan::package(&tree, &target, &body))
+                                })
+                                .map_err(|e| format!("installing {id}: {e}").into());
                             ready.push((id, records));
                         }
                     }));
                 }
-                send.send((id.to_owned(), pkg.clone()))
+                if downloads.len() < jobs {
+                    let deliver = deliver.clone();
+                    let (queue, workers, tree) = (&queue, &workers, &tree);
+                    downloads.push(scope.spawn(move || -> Result<()> {
+                        loop {
+                            let next = queue.lock().unwrap().recv();
+                            let Ok((id, tarball, integrity)) = next else {
+                                return Ok(());
+                            };
+                            let target = package_path(&id)?;
+                            let fetch = store::fetch(
+                                store,
+                                workers,
+                                &tarball,
+                                &integrity,
+                                &tree.join(&target),
+                                offline,
+                                |source| {
+                                    deliver
+                                        .send((
+                                            id.clone(),
+                                            integrity.clone(),
+                                            target.clone(),
+                                            Ok(source),
+                                        ))
+                                        .map_err(|_| io::Error::other("extraction queue closed"))
+                                },
+                            );
+                            if let Err(e) = fetch {
+                                deliver
+                                    .send((id, integrity, target, Err(e)))
+                                    .map_err(|_| "extraction queue closed")?;
+                            }
+                        }
+                    }));
+                }
+                send.send((id.to_owned(), pkg.tarball.clone(), pkg.integrity.clone()))
                     .map_err(|_| "download queue closed")?;
                 Ok(())
             });
             drop(send);
+            drop(deliver);
             let mut graph = result?;
             let mut failures = std::collections::BTreeMap::new();
-            for handle in handles {
-                for (id, records) in handle.join().map_err(|_| "download worker failed")?? {
+            for handle in downloads {
+                handle.join().map_err(|_| "download worker failed")??;
+            }
+            for handle in extractors {
+                for (id, records) in handle.join().map_err(|_| "extraction worker failed")? {
                     match records {
                         Ok(records) => {
                             self.ready.insert(id, records);

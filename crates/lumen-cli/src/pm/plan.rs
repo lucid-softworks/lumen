@@ -4,7 +4,7 @@ use super::{registry, store, validate_name, version, Dependencies, Graph, Regist
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 pub(super) fn key(
@@ -169,8 +169,22 @@ fn path<'a>(input: &mut &'a [u8]) -> Result<&'a Path> {
 }
 
 pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dependencies)> {
-    let data = fs::read(tree.join("plan"))?;
-    let mut payload = data.as_slice();
+    let plan = tree.join("plan");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let mapping = super::linux::Mapping::open(&fs::File::open(&plan)?)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let mapped = mapping.as_ref().map(super::linux::Mapping::bytes);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+    let mapped: Option<&[u8]> = None;
+    let owned;
+    let data = match mapped {
+        Some(bytes) => bytes,
+        None => {
+            owned = fs::read(plan)?;
+            &owned
+        }
+    };
+    let mut payload = data;
     let size = number(&mut payload)? as usize;
     let mut input = take(&mut payload, size)?;
     if checksum(key, input).as_bytes() != take(&mut payload, 88)? {
@@ -200,22 +214,57 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
     // Validate checksums and file metadata together in parallel. Every
     // tracked file is still checked, including edits inside a directory.
     let jobs = workers.min((data.len() / 12_288).max(1));
-    registry::parallel(jobs, blocks, |(hash, mut block)| {
-        if checksum("", block).as_bytes() != hash {
-            return Err("invalid plan block".into());
-        }
-        let base = tree.join(path(&mut block)?);
-        let mut file = PathBuf::with_capacity(base.as_os_str().len() + 128);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let root = fs::File::open(tree)?;
+    // Shared immutable blocks need no per-job mutex or result collection.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let check = || -> Result<()> {
         let mut buf = Vec::with_capacity(36);
-        while !block.is_empty() {
-            file.clear();
-            file.push(&base);
-            file.push(path(&mut block)?);
-            buf.clear();
-            metadata(&file, &mut buf)?;
-            if buf.as_slice() != take(&mut block, buf.len())? {
-                return Err("changed virtual store".into());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let mut relative = Vec::with_capacity(256);
+        while let Some(&(hash, mut block)) =
+            blocks.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            if checksum("", block).as_bytes() != hash {
+                return Err("invalid plan block".into());
             }
+            let base = path(&mut block)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            let prefix = {
+                relative.clear();
+                relative.extend(base.as_os_str().as_encoded_bytes());
+                relative.push(b'/');
+                relative.len()
+            };
+            while !block.is_empty() {
+                let entry = path(&mut block)?;
+                buf.clear();
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                {
+                    relative.truncate(prefix);
+                    relative.extend(entry.as_os_str().as_encoded_bytes());
+                    if relative.contains(&0) {
+                        return Err("invalid cached path".into());
+                    }
+                    relative.push(0);
+                    if super::linux::metadata(&root, &relative, &mut buf).is_err() {
+                        metadata(&tree.join(base).join(entry), &mut buf)?;
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+                metadata(&tree.join(base).join(entry), &mut buf)?;
+                if buf.as_slice() != take(&mut block, buf.len())? {
+                    return Err("changed virtual store".into());
+                }
+            }
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (1..jobs).map(|_| scope.spawn(check)).collect();
+        check()?;
+        for handle in handles {
+            handle.join().map_err(|_| "plan worker failed")??;
         }
         Ok(())
     })?;

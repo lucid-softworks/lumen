@@ -40,20 +40,70 @@ pub(super) struct Gate {
 }
 
 struct Slots {
-    available: usize,
+    active: usize,
+    limit: usize,
+    tuning: Option<Tuning>,
     priority_waiters: usize,
+}
+
+// Compare full windows of completions, not individual slow requests. Only
+// reduce concurrency when higher latency buys no additional throughput.
+struct Tuning {
+    ceiling: usize,
+    started: std::time::Instant,
+    elapsed: std::time::Duration,
+    samples: usize,
+    previous: Option<(f64, f64)>,
+}
+
+impl Tuning {
+    fn observe(&mut self, limit: usize, latency: std::time::Duration) -> usize {
+        self.samples += 1;
+        self.elapsed += latency;
+        if self.samples < limit {
+            return limit;
+        }
+        let mean = self.elapsed.as_secs_f64() / self.samples as f64;
+        let rate = self.samples as f64 / self.started.elapsed().as_secs_f64().max(1e-6);
+        self.started = std::time::Instant::now();
+        self.elapsed = Default::default();
+        self.samples = 0;
+        let Some((prior, throughput)) = self.previous.replace((mean, rate)) else {
+            return limit;
+        };
+        if mean > prior * 1.35 && rate < throughput * 1.05 {
+            (limit - limit / 5).max(self.ceiling / 2)
+        } else if mean < prior * 1.1 && rate >= throughput * 0.9 {
+            (limit + 4).min(self.ceiling)
+        } else {
+            limit
+        }
+    }
 }
 
 impl Gate {
     fn new(n: usize) -> Self {
         Self {
             slots: Mutex::new(Slots {
-                available: n,
+                active: 0,
+                limit: n,
+                tuning: None,
                 priority_waiters: 0,
             }),
             ready: Condvar::new(),
             priority_ready: Condvar::new(),
         }
+    }
+    pub fn adapt(&self, ceiling: usize) {
+        let mut slots = self.slots.lock().unwrap();
+        slots.limit = ceiling;
+        slots.tuning = Some(Tuning {
+            ceiling,
+            started: std::time::Instant::now(),
+            elapsed: Default::default(),
+            samples: 0,
+            previous: None,
+        });
     }
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         self.schedule(false, f)
@@ -73,21 +123,32 @@ impl Gate {
         };
         let mut slots = ready
             .wait_while(slots, |s| {
-                s.available == 0 || (!priority && s.priority_waiters != 0)
+                s.active >= s.limit || (!priority && s.priority_waiters != 0)
             })
             .unwrap();
         if priority {
             slots.priority_waiters -= 1;
         }
-        slots.available -= 1;
+        slots.active += 1;
+        let started = slots.tuning.as_ref().map(|_| std::time::Instant::now());
         drop(slots);
         let result = f();
         let mut slots = self.slots.lock().unwrap();
-        slots.available += 1;
-        if slots.priority_waiters >= slots.available {
-            self.priority_ready.notify_one();
-        } else {
-            self.ready.notify_one();
+        slots.active -= 1;
+        let limit = slots.limit;
+        if let (Some(start), Some(tuning)) = (started, &mut slots.tuning) {
+            slots.limit = tuning.observe(limit, start.elapsed());
+        }
+        if slots.limit > limit {
+            self.priority_ready.notify_all();
+            self.ready.notify_all();
+        } else if slots.active < slots.limit {
+            if slots.priority_waiters != 0 {
+                self.priority_ready.notify_one();
+            }
+            if slots.priority_waiters < slots.limit - slots.active {
+                self.ready.notify_one();
+            }
         }
         result
     }
@@ -103,6 +164,12 @@ pub(super) struct Workers {
 }
 
 impl Workers {
+    pub fn tune_network(&self, jobs: usize) {
+        if self.automatic_jobs && jobs >= 8 {
+            self.network.adapt(jobs);
+        }
+    }
+
     pub fn archive_jobs(&self, frozen: bool, packages: usize) -> usize {
         if frozen && self.automatic_jobs {
             // Amortize handshakes across several archives on smaller graphs.
@@ -285,7 +352,7 @@ impl Registry {
             }
             version
         } else {
-            version::highest(versions.iter().map(|(k, _)| k.as_str()), range)
+            doc.highest(range)
                 .map_err(|e| format!("resolving {name}@{range}: {e}"))?
         };
         Ok(if name == target {
@@ -375,7 +442,10 @@ impl Registry {
             }
         }
         let mut deferred = Vec::new();
+        let speculate = !frozen && !self.offline && old.packages.is_empty();
+        let mut probed = BTreeSet::new();
         enum Edge {
+            Probe(String),
             Locked(String, String),
             Range {
                 parent: Option<String>,
@@ -475,54 +545,60 @@ impl Registry {
                             Edge::Range { parent, name, .. } => {
                                 graph.optional(parent.as_deref(), name)
                             }
+                            Edge::Probe(_) => true,
                             _ => false,
                         })
                     {
                         continue;
                     }
                     self.metadata.insert(name.clone(), result?);
-                    pending.extend(edges);
+                    pending.extend(
+                        edges
+                            .into_iter()
+                            .filter(|edge| !matches!(edge, Edge::Probe(_))),
+                    );
                     continue;
                 };
+                // Probe only metadata. Provider selection still waits for all
+                // ordinary edges, and failed speculative requests alone are
+                // ignored. Real requests join the same in-flight lookup.
+                let target = match &edge {
+                    Edge::Probe(target) => Some(target.clone()),
+                    Edge::Range { name, range, .. } => Some(request(name, range)?.0),
+                    Edge::Locked(..) => None,
+                };
+                if let Some(target) = target.as_ref().filter(|t| !self.metadata.contains_key(*t)) {
+                    if self.offline {
+                        return Err(format!("offline cache miss for {target}").into());
+                    }
+                    let queue = waiting.entry(target.clone()).or_default();
+                    queue.push(edge);
+                    if queue.len() == 1 {
+                        if threads < workers.jobs && threads < waiting.len() {
+                            threads += 1;
+                            scope.spawn(|| loop {
+                                let next = inputs.lock().unwrap().recv();
+                                let Ok((target, url)) = next else { break };
+                                let result = Self::fetch(&workers, &url);
+                                if completed.send((target, result)).is_err() {
+                                    break;
+                                }
+                            });
+                        }
+                        let url = format!("{}{}", self.origin(target), target.replace('/', "%2f"));
+                        jobs.send((target.clone(), url))?;
+                    }
+                    continue;
+                }
                 let (alias, pin) = match edge {
+                    Edge::Probe(_) => continue,
                     Edge::Locked(alias, pin) => (alias, pin),
                     Edge::Range {
                         parent,
                         name,
                         range,
                     } => {
-                        let (target, _) = request(&name, &range)?;
-                        if !self.metadata.contains_key(&target) {
-                            if self.offline {
-                                return Err(format!("offline cache miss for {target}").into());
-                            }
-                            let queue = waiting.entry(target.clone()).or_default();
-                            queue.push(Edge::Range {
-                                parent,
-                                name,
-                                range,
-                            });
-                            if queue.len() == 1 {
-                                if threads < workers.jobs && threads < waiting.len() {
-                                    threads += 1;
-                                    scope.spawn(|| loop {
-                                        let next = inputs.lock().unwrap().recv();
-                                        let Ok((target, url)) = next else { break };
-                                        let result = Self::fetch(&workers, &url);
-                                        if completed.send((target, result)).is_err() {
-                                            break;
-                                        }
-                                    });
-                                }
-                                let url = format!(
-                                    "{}{}",
-                                    self.origin(&target),
-                                    target.replace('/', "%2f")
-                                );
-                                jobs.send((target, url))?;
-                            }
-                            continue;
-                        }
+                        let target = target.unwrap();
                         let optional = graph.optional(parent.as_deref(), &name);
                         let key = (name.clone(), range.clone());
                         let pin = if let Some(pin) = selections.get(&key) {
@@ -583,12 +659,19 @@ impl Registry {
                             && !pkg.ranges.contains_key(peer)
                             && !pkg.extras.optional.contains_key(peer)
                         {
-                            peers.push((
-                                id.clone(),
-                                peer.clone(),
-                                range.clone(),
-                                pkg.extras.optional_peers.contains(peer),
-                            ));
+                            let optional = pkg.extras.optional_peers.contains(peer);
+                            if speculate
+                                && !optional
+                                && !graph.pins.contains_key(peer)
+                                && !self.metadata.contains_key(peer)
+                                && !waiting.contains_key(peer)
+                                && probed.insert(peer.clone())
+                            {
+                                if let Ok((target, _)) = request(peer, range) {
+                                    pending.push_back(Edge::Probe(target));
+                                }
+                            }
+                            peers.push((id.clone(), peer.clone(), range.clone(), optional));
                         }
                     }
                     pending.extend(pkg.ranges.iter().chain(&pkg.extras.optional).map(
@@ -622,6 +705,30 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::preconnect_count;
+
+    #[test]
+    fn automatic_concurrency_backs_off_then_recovers_within_budget() {
+        use std::time::{Duration, Instant};
+        let mut tuning = super::Tuning {
+            ceiling: 40,
+            started: Instant::now(),
+            elapsed: Duration::ZERO,
+            samples: 0,
+            previous: None,
+        };
+        let mut window = |limit: usize, previous, ms| {
+            tuning.previous = Some(previous);
+            tuning.started = Instant::now() - Duration::from_secs(1);
+            for _ in 1..limit {
+                assert_eq!(tuning.observe(limit, Duration::from_millis(ms)), limit);
+            }
+            tuning.observe(limit, Duration::from_millis(ms))
+        };
+        assert_eq!(window(40, (0.01, 100.), 30), 32);
+        assert_eq!(window(20, (0.01, 100.), 30), 20);
+        assert_eq!(window(32, (0.03, 1.), 10), 36);
+        assert_eq!(window(40, (0.03, 1.), 10), 40);
+    }
 
     #[test]
     fn frozen_archive_jobs_respect_explicit_and_machine_limits() {

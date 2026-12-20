@@ -109,6 +109,10 @@ the manifest dependency requests and both registry endpoints. Projects with
 matching inputs reuse the same package directories. Reinstalling after
 deleting `node_modules` only recreates the project's links when the plan
 and shared files validate. The plan is disposable and stays in the store.
+On glibc Linux x86-64, Lumen maps plans of at least 64 KiB read-only and
+checks file metadata relative to the graph directory. Lumen replaces
+published graphs by rename. Do not truncate or edit a plan in place
+during an install.
 
 Treat the store as trusted, private to your user and read-only to projects.
 The fast path checks file metadata without rehashing contents. Changing a
@@ -125,8 +129,14 @@ As each registry response arrives, Lumen resolves the package and starts
 its download and child lookups. Parents requesting different versions of
 the same package share one metadata fetch. Lumen validates the entire
 response, indexes releases by byte range and parses individual records
-on demand. During an install, Lumen caches
-DNS results and reuses connections by origin. Each registry resolves
+on demand. It caches parsed semantic versions per package. On x86-64,
+SSE2 scans JSON strings for escapes, quotes and control characters.
+When starting without a resolved graph, Lumen can fetch metadata for a
+missing required peer while ordinary dependencies resolve. It still waits
+for the complete set of providers before choosing a peer version. Optional
+peers alone do not trigger lookups.
+
+During an install, Lumen caches DNS results and reuses connections by origin. Each registry resolves
 independently. New connections rotate through the first group of addresses
 of the same IP family, keeping the remaining addresses as fallbacks. When several connections are
 idle, Lumen first tries the one that returned its last HTTP status line
@@ -140,21 +150,26 @@ priority over queued archives. When a frozen lockfile contains more packages
 than network slots, Lumen queues reachable optional packages first so large
 platform binaries can download alongside the rest of the graph. It queues
 the roots next and interleaves their direct children before deeper packages.
-Lumen hashes the compressed stream and extracts into staging as data
-arrives, including chunked HTTP responses. After 512 KiB of inflated data,
-a separate worker hashes and writes files while the download thread
-continues decompression. The queue holds at most three chunks per active
-archive. The worker finishes before verification and publication.
-Only verified packages enter
-the shared file index. Each worker builds its part of the cached install plan
-from the verified index while other packages are still downloading.
+
+Download workers pass archives to a separate extraction pool. Archives
+smaller than 128 KiB transfer in one piece. Larger archives stream through
+a bounded queue of up to four 128 KiB chunks each. The extractor requires
+successful HTTP completion and checks the compressed SHA-512 digest before
+publishing files. After 512 KiB of inflated data, a writer can hash and
+stage files while decompression continues, with up to three chunks queued.
+Each extractor builds its part of the cached install plan from the verified
+index while other packages are still downloading.
 After the downloads finish, Lumen closes the registry connections while
 publishing the shared graph.
 
 The default network limit is four times the available CPU count, bounded
 between 8 and 64. Frozen installs also limit archive workers to one per six
 locked packages, rounded up with a minimum budget of 40, subject to that
-network limit. An explicit `LUMEN_NETWORK_CONCURRENCY` overrides this sizing.
+network limit. Lumen compares average request time and completions per
+second across consecutive batches. It can lower the active limit to half
+the starting budget when latency rises without a throughput gain, and
+raise it again as performance recovers. An explicit
+`LUMEN_NETWORK_CONCURRENCY` disables both automatic adjustments.
 Indexed linking and store publication use up to 12 workers,
 limited by the available CPUs. Each block of the cached plan shares a path
 prefix and covers up to 128 files. Workers check the block digests and

@@ -537,8 +537,16 @@ fn chunked_archive_spans_multiple_inflate_windows() {
     fs::create_dir(&dir).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let code = "abcdefg".repeat(50_000);
+    // Keep the compressed response above the network handoff threshold.
+    let mut state = 1u32;
+    let code: String = (0..350_000)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from(b' ' + (state >> 26) as u8)
+        })
+        .collect();
     let bytes = package("big", "1.0.0", &code);
+    assert!(bytes.len() > 128 << 10);
     let hash = lumen_node::sha512_base64(&bytes);
     let metadata = format!(
         r#"{{"versions":{{"1.0.0":{{"dist":{{"integrity":"sha512-{hash}","tarball":"{base}/big.tgz"}}}}}}}}"#
@@ -574,6 +582,15 @@ fn chunked_archive_spans_multiple_inflate_windows() {
 
 #[test]
 fn resolves_children_while_an_unrelated_root_is_pending() {
+    concurrent_lookup(false);
+}
+
+#[test]
+fn prefetches_required_peers_before_selecting_the_transitive_provider() {
+    concurrent_lookup(true);
+}
+
+fn concurrent_lookup(peer: bool) {
     use std::{sync::mpsc, time::Duration};
     let root = TempDir::new();
     let dir = root.path().join("app");
@@ -618,9 +635,14 @@ fn resolves_children_while_an_unrelated_root_is_pending() {
             } else {
                 r#"{"child":"1"}"#
             };
+            let section = if peer && name == "fast" {
+                "peerDependencies"
+            } else {
+                "dependencies"
+            };
             let integrity = lumen_node::sha512_base64(&bytes);
             let data = format!(
-                r#"{{"versions":{{"1.0.0":{{"dependencies":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{server_base}/{name}.tgz"}}}}}}}}"#
+                r#"{{"versions":{{"1.0.0":{{"{section}":{deps},"dist":{{"integrity":"sha512-{integrity}","tarball":"{server_base}/{name}.tgz"}}}}}}}}"#
             );
             let compressed = lumen_host::deflate::gzip_compress(data.as_bytes());
             let respond = move || {
@@ -712,6 +734,47 @@ fn missing_required_peer_is_installed_and_failed_optional_is_pruned() {
         "module.exports = 11;"
     );
     assert!(!dir.join("node_modules/broken").exists());
+}
+
+#[test]
+fn large_plan_checks_nested_files_and_recovers_offline() {
+    let root = TempDir::new();
+    let dir = root.path().join("project");
+    let store = root.path().join("store");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&store).unwrap();
+    let names: Vec<_> = (0..1500)
+        .map(|i| format!("package/sub/file-{i}.js"))
+        .collect();
+    let mut entries = vec![("package/package.json", "{}", b'0')];
+    entries.extend(names.iter().map(|name| (name.as_str(), "same", b'0')));
+    let bytes = archive(&entries);
+    let hash = lumen_node::sha512_base64(&bytes);
+    fs::write(store.join(format!("{}.tgz", hash.replace('/', "_"))), bytes).unwrap();
+    let base = "http://127.0.0.1:1";
+    fs::write(dir.join("package.json"), r#"{"dependencies":{"many":"1"}}"#).unwrap();
+    fs::write(dir.join("lumen.lock"),format!(r#"{{"roots":{{"dependencies":{{"many":"1"}}}},"pins":{{"many":"1.0.0"}},"packages":{{"many@1.0.0":{{"tarball":"{base}/many.tgz","integrity":"sha512-{hash}","deps":{{}}}}}}}}"#)).unwrap();
+    let install = || {
+        cli(
+            &dir,
+            base,
+            &["install", "--offline", "--frozen-lockfile"],
+            true,
+        )
+    };
+    install();
+    let plan = dir.join("node_modules/.lumen/graph/plan");
+    assert!(fs::metadata(&plan).unwrap().len() > 64 << 10);
+    assert!(install().contains("Already up to date"));
+    let nested = dir.join("node_modules/many/sub/file-1400.js");
+    fs::remove_file(&nested).unwrap();
+    install();
+    assert_eq!(fs::read_to_string(nested).unwrap(), "same");
+    let mut damaged = fs::read(&plan).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&plan, &damaged).unwrap();
+    install();
+    assert_ne!(fs::read(plan).unwrap(), damaged);
 }
 
 #[test]

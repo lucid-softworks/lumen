@@ -1,11 +1,14 @@
 //! Content-addressed hard-link store and restricted npm tar reader.
-use super::{Package, Result};
+use super::Result;
 use lumen_node::sha512_base64;
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 fn intact(path: &Path, executable: bool) -> bool {
@@ -204,48 +207,141 @@ fn link(store: &Path, target: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install(
+pub(super) enum Source {
+    Linked(String),
+    Cached(Vec<u8>),
+    Downloaded(Vec<u8>),
+    Streaming(Chunks),
+}
+
+// A closed channel is never a successful EOF. Only the network worker can
+// confirm the entire HTTP response was received, including chunk framing.
+pub(super) struct Chunks {
+    current: io::Cursor<Vec<u8>>,
+    remaining: mpsc::Receiver<io::Result<Vec<u8>>>,
+    done: bool,
+}
+
+impl Read for Chunks {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.current.read(buf)?;
+            if n != 0 || buf.is_empty() || self.done {
+                return Ok(n);
+            }
+            let next = self
+                .remaining
+                .recv()
+                .map_err(|_| io::Error::other("download interrupted"))??;
+            self.done = next.is_empty();
+            self.current = io::Cursor::new(next);
+        }
+    }
+}
+
+pub(super) fn fetch(
     store: &Path,
     workers: &super::registry::Workers,
-    pkg: &Package,
+    tarball: &str,
+    integrity: &str,
     target: &Path,
     offline: bool,
-) -> Result<String> {
-    let archive = key(&pkg.integrity)?;
+    mut dispatch: impl FnMut(Source) -> io::Result<()>,
+) -> Result<()> {
+    let archive = key(integrity)?;
     if let Ok(body) = index(store, &archive) {
         if workers.disk.run(|| link(store, target, &body)).is_ok() {
-            return Ok(body);
+            return Ok(dispatch(Source::Linked(body))?);
         }
-        // A damaged entry may have left partial links in the staging tree.
         if target.exists() {
             fs::remove_dir_all(target)?;
         }
     }
     let path = store.join(format!("{archive}.tgz"));
-    let mut tar = Tar::default();
     if let Some(data) = fs::read(&path).ok().filter(|data| digest(data) == archive) {
-        tar.extract(target, &mut data.as_slice(), &workers.disk)?;
-    } else if offline {
+        return Ok(dispatch(Source::Cached(data))?);
+    }
+    if offline {
         return Err("offline cache miss".into());
-    } else {
-        let mut bytes = Vec::new();
-        workers.network.run(|| {
-            workers.client.get_stream(&pkg.tarball, "*/*", |input| {
-                let mut input = Download {
-                    input,
-                    bytes: &mut bytes,
-                    hash: Default::default(),
-                };
-                let result = tar.extract(target, &mut input, &workers.disk);
-                // Drain even a malformed archive so integrity errors take precedence.
-                io::copy(&mut input, &mut io::sink())?;
-                if input.hash.finish_base64().replace('/', "_") != archive {
-                    return Err(io::Error::other("integrity mismatch"));
+    }
+
+    // Hand off small responses in one piece. Larger downloads overlap
+    // extraction with network reads, with at most four queued chunks.
+    const CHUNK: usize = 128 << 10;
+    let mut first = Vec::new();
+    let mut stream = None;
+    let result = workers.network.run(|| {
+        workers.client.get_stream(tarball, "*/*", |input| {
+            input.take(CHUNK as u64).read_to_end(&mut first)?;
+            if first.len() < CHUNK {
+                return Ok(());
+            }
+            let (tx, rx) = mpsc::sync_channel(4);
+            dispatch(Source::Streaming(Chunks {
+                current: io::Cursor::new(std::mem::take(&mut first)),
+                remaining: rx,
+                done: false,
+            }))?;
+            stream = Some(tx);
+            loop {
+                let mut chunk = Vec::with_capacity(CHUNK);
+                input.take(CHUNK as u64).read_to_end(&mut chunk)?;
+                if chunk.is_empty() {
+                    return Ok(());
                 }
-                result.map_err(io::Error::other)
-            })
-        })?;
-        publish(&path, &bytes, false)?;
+                stream
+                    .as_ref()
+                    .unwrap()
+                    .send(Ok(chunk))
+                    .map_err(|_| io::Error::other("extractor closed"))?;
+            }
+        })
+    });
+    if let Some(tx) = stream {
+        // The extractor owns this job now, including any transport error.
+        let _ = tx.send(result.map(|_| Vec::new()).map_err(io::Error::other));
+    } else {
+        result?;
+        dispatch(Source::Downloaded(first))?;
+    }
+    Ok(())
+}
+
+pub(super) fn install(
+    store: &Path,
+    workers: &super::registry::Workers,
+    integrity: &str,
+    target: &Path,
+    source: Source,
+) -> Result<String> {
+    let archive = key(integrity)?;
+    let path = store.join(format!("{archive}.tgz"));
+    let mut tar = Tar::default();
+    match source {
+        Source::Linked(body) => return Ok(body),
+        Source::Cached(data) => tar.extract(target, &mut data.as_slice(), &workers.disk)?,
+        Source::Downloaded(bytes) => {
+            if digest(&bytes) != archive {
+                return Err("integrity mismatch".into());
+            }
+            tar.extract(target, &mut bytes.as_slice(), &workers.disk)?;
+            publish(&path, &bytes, false)?;
+        }
+        Source::Streaming(mut chunks) => {
+            let mut bytes = Vec::new();
+            let mut input = Download {
+                input: &mut chunks,
+                bytes: &mut bytes,
+                hash: Default::default(),
+            };
+            let result = tar.extract(target, &mut input, &workers.disk);
+            io::copy(&mut input, &mut io::sink())?;
+            if input.hash.finish_base64().replace('/', "_") != archive {
+                return Err("integrity mismatch".into());
+            }
+            result?;
+            publish(&path, &bytes, false)?;
+        }
     }
     let body = workers.disk.run(|| tar.commit(store, target))?;
     let checksum = digest(format!("{archive}\n{body}").as_bytes());
@@ -305,6 +401,8 @@ impl io::Read for Download<'_> {
 // the store index or an installed tree until the full archive is verified.
 #[derive(Default)]
 struct Tar {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    directory: Option<fs::File>,
     body: String,
     root: Option<std::ffi::OsString>,
     long_path: Option<String>,
@@ -490,16 +588,28 @@ impl Tar {
             return Err("unsafe archive filename".into());
         }
         let executable = octal(&header[100..108])? & 0o111 != 0;
-        let dest = target.join(suffix);
-        let parent = dest.parent().unwrap();
-        if self.dirs.insert(parent.to_owned()) {
-            fs::create_dir_all(parent)?;
+        let parent = suffix.parent().unwrap();
+        if !self.dirs.contains(parent) {
+            fs::create_dir_all(target.join(parent))?;
+            self.dirs.insert(parent.to_owned());
         }
-        let out = match fs::File::create_new(&dest) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let opened = {
+            if self.directory.is_none() {
+                self.directory = Some(fs::File::open(target)?);
+            }
+            super::linux::create(self.directory.as_ref().unwrap(), suffix)
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+        let opened = fs::File::create_new(target.join(suffix));
+        let out = match opened {
             Ok(out) => out,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && intact(&dest, executable) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && intact(&target.join(suffix), executable) =>
+            {
                 return Ok(Payload::Duplicate {
-                    dest,
+                    dest: target.join(suffix),
                     hash: Default::default(),
                     executable,
                 })
@@ -643,4 +753,24 @@ fn large_archive_handoff_preserves_order_and_writer_errors() {
 
     gzip.pop();
     assert!(unpack_stream(&mut gzip.as_slice(), |_| Ok(())).is_err());
+}
+
+#[test]
+fn transfer_needs_confirmed_http_completion() {
+    for finished in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(Ok(vec![3, 4])).unwrap();
+        if finished {
+            tx.send(Ok(Vec::new())).unwrap();
+        }
+        drop(tx);
+        let mut input = Chunks {
+            current: io::Cursor::new(vec![1, 2]),
+            remaining: rx,
+            done: false,
+        };
+        let mut bytes = Vec::new();
+        assert_eq!(input.read_to_end(&mut bytes).is_ok(), finished);
+        assert_eq!(bytes, [1, 2, 3, 4]);
+    }
 }

@@ -290,6 +290,7 @@ fn object(map: Vec<(String, Value)>) -> Result<Value> {
 pub(super) struct Metadata {
     source: String,
     pub tags: Value,
+    releases: std::sync::OnceLock<super::version::Releases>,
     pub versions: Vec<(String, Range<usize>)>,
 }
 
@@ -320,9 +321,17 @@ impl Metadata {
         }
         Ok(Self {
             source,
+            releases: Default::default(),
             tags,
             versions,
         })
+    }
+
+    pub fn highest(&self, range: &str) -> Result<&str> {
+        let releases = self.releases.get_or_init(|| {
+            super::version::Releases::new(self.versions.iter().map(|(v, _)| v.as_str()))
+        });
+        Ok(&self.versions[releases.select(range)?].0)
     }
 
     pub fn record(&self, version: &str) -> Result<Value> {
@@ -335,6 +344,38 @@ impl Metadata {
     }
 }
 
+// Find the boundary of a borrowed JSON string. Escapes and control
+// characters go through the normal decoder, including surrogate checks.
+fn string_boundary(input: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline on x86-64. Each unaligned load reads
+        // exactly one complete 16-byte chunk within input.
+        unsafe {
+            let quote = _mm_set1_epi8(b'"' as i8);
+            let slash = _mm_set1_epi8(b'\\' as i8);
+            let control = _mm_set1_epi8(31);
+            for chunk in input.chunks_exact(16) {
+                let bytes = _mm_loadu_si128(chunk.as_ptr().cast());
+                let special =
+                    _mm_or_si128(_mm_cmpeq_epi8(bytes, quote), _mm_cmpeq_epi8(bytes, slash));
+                let low = _mm_cmpeq_epi8(_mm_min_epu8(bytes, control), bytes);
+                let mask = _mm_movemask_epi8(_mm_or_si128(special, low));
+                if mask != 0 {
+                    return Some(offset + mask.trailing_zeros() as usize);
+                }
+                offset += 16;
+            }
+        }
+    }
+    input[offset..]
+        .iter()
+        .position(|&b| b == b'"' || b == b'\\' || b < 32)
+        .map(|i| offset + i)
+}
+
 struct Parser<'a> {
     rest: &'a str,
     format: Format,
@@ -342,10 +383,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn json_string(&mut self) -> Result<Cow<'a, str>> {
         let input = self.rest.strip_prefix('"').ok_or("expected string")?;
-        let end = input
-            .bytes()
-            .position(|b| b == b'"' || b == b'\\' || b < 32)
-            .ok_or("unclosed string")?;
+        let end = string_boundary(input.as_bytes()).ok_or("unclosed string")?;
         if input.as_bytes()[end] == b'"' {
             self.rest = &input[end + 1..];
             Ok(Cow::Borrowed(&input[..end]))
@@ -600,6 +638,20 @@ fn number(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_scanner_handles_unaligned_unicode_and_chunk_boundaries() {
+        for i in 0..80 {
+            let mut bytes = vec![0xc3; i];
+            assert_eq!(string_boundary(&bytes), None);
+            for special in [b'"', b'\\', 0, 31] {
+                bytes.push(special);
+                bytes.extend_from_slice(b"0123456789abcdef");
+                assert_eq!(string_boundary(&bytes), Some(i));
+                bytes.truncate(i);
+            }
+        }
+    }
 
     #[test]
     fn registry_spans_preserve_release_order_and_escaped_strings() {

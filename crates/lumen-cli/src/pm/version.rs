@@ -191,16 +191,42 @@ fn parse(range: &str) -> Result<Vec<Vec<Bound>>> {
         .collect()
 }
 
+fn satisfies(version: &Version, alternatives: &[Vec<Bound>]) -> bool {
+    alternatives.iter().any(|bounds| {
+        let mut allowed = version.pre.is_empty();
+        bounds.iter().all(|b| b.accepts(version, &mut allowed)) && allowed
+    })
+}
+
+// Reuse parsed releases across all parents of one registry package. Sort
+// newest first, retaining the last spelling when versions compare equal.
+pub(super) struct Releases(Vec<(Version, usize)>);
+
+impl Releases {
+    pub fn new<'a>(versions: impl Iterator<Item = &'a str>) -> Self {
+        let mut releases: Vec<_> = versions
+            .enumerate()
+            .filter_map(|(i, text)| Some((exact(text)?, i)))
+            .collect();
+        releases.sort_unstable_by(|a, b| b.cmp(a));
+        Self(releases)
+    }
+
+    pub fn select(&self, range: &str) -> Result<usize> {
+        let alternatives = parse(range)?;
+        self.0
+            .iter()
+            .find(|(v, _)| satisfies(v, &alternatives))
+            .map(|(_, i)| *i)
+            .ok_or_else(|| format!("no version satisfies {range}").into())
+    }
+}
+
 pub fn highest<'a>(versions: impl Iterator<Item = &'a str>, range: &str) -> Result<&'a str> {
     let alternatives = parse(range)?;
     versions
         .filter_map(|s| Some((exact(s)?, s)))
-        .filter(|(version, _)| {
-            alternatives.iter().any(|bounds| {
-                let mut allowed = version.pre.is_empty();
-                bounds.iter().all(|b| b.accepts(version, &mut allowed)) && allowed
-            })
-        })
+        .filter(|(version, _)| satisfies(version, &alternatives))
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, s)| s)
         .ok_or_else(|| format!("no version satisfies {range}").into())
@@ -209,6 +235,17 @@ pub fn highest<'a>(versions: impl Iterator<Item = &'a str>, range: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_index_matches_scan_including_build_ties() {
+        let names = ["invalid", "1.0.0+a", "1.0.0+b", "2.0.0-beta.3", "2.0.1"];
+        let index = Releases::new(names.iter().copied());
+        for range in ["*", "^1", "^2", "2.0.0-beta.3", "~1 || ^2"] {
+            let expected = highest(names.iter().copied(), range).unwrap();
+            assert_eq!(names[index.select(range).unwrap()], expected);
+        }
+        assert!(index.select(">=3").is_err());
+    }
+
     #[test]
     fn npm_ranges() {
         let versions = [
