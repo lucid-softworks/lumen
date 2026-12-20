@@ -120,12 +120,7 @@ pub fn extension() -> Extension {
             (
                 "__zlib",
                 ops![
-                    "deflate" (1) => op_zlib_deflate,
-                    "inflate" (1) => op_zlib_inflate,
-                    "deflateRaw" (1) => op_zlib_deflate_raw,
-                    "inflateRaw" (1) => op_zlib_inflate_raw,
-                    "gzip" (1) => op_zlib_gzip,
-                    "gunzip" (1) => op_zlib_gunzip,
+                    "bindSync" (3) => op_zlib_bind,
                     "brotliCompress" (1) => op_zlib_brotli_compress,
                     "brotliDecompress" (1) => op_zlib_brotli_decompress,
                     "zstdCompress" (1) => op_zlib_zstd_compress,
@@ -1084,24 +1079,66 @@ fn zlib_decompress_op(
     }
 }
 
-fn op_zlib_deflate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_compress_op(ctx, a, lumen_host::deflate::zlib_compress)
+// Bind the realm's Buffer prototype once. A private output allocation can
+// be reused after copying into the fresh Buffer returned to the caller.
+fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    use lumen_host::deflate::*;
+    let [Value::Str(name), proto, convert] = args else {
+        return Err(ctx.make_error("TypeError", "invalid codec binding"));
+    };
+    let codec: fn(&[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
+        "deflate" => |data, out| {
+            zlib_compress_into(data, out);
+            Ok(())
+        },
+        "gzip" => |data, out| {
+            gzip_compress_into(data, out);
+            Ok(())
+        },
+        "deflateRaw" => |data, out| {
+            deflate_into(data, out);
+            Ok(())
+        },
+        "inflate" => zlib_decompress_into,
+        "gunzip" => gzip_decompress_into,
+        "inflateRaw" => inflate_into,
+        _ => return Err(ctx.make_error("TypeError", "unknown codec")),
+    };
+    let proto = proto.clone();
+    let convert = convert.clone();
+    Ok(ctx.new_native_fn(
+        &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let input = args.first().unwrap_or(&Value::Undefined);
+            let converted;
+            let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
+                bytes
+            } else {
+                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                let Some(bytes) = ctx.uint8array_bytes(&converted) else {
+                    return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
+                };
+                bytes
+            };
+            thread_local! {
+                static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut out = OUTPUT.take();
+            if let Err(e) = codec(&bytes, &mut out) {
+                return Err(ctx.make_error("Error", e));
+            }
+            // Transfer large allocations into the Buffer. Only small
+            // results benefit from keeping the scratch space for reuse.
+            if out.len() >= 32 * 1024 || out.capacity() > 256 * 1024 {
+                return ctx.make_owned_uint8array_with_proto(out, &proto);
+            }
+            let result = ctx.make_uint8array_with_proto(&out, &proto);
+            out.clear();
+            OUTPUT.set(out);
+            result
+        })
+    ))
 }
-fn op_zlib_inflate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_decompress_op(ctx, a, lumen_host::deflate::zlib_decompress)
-}
-fn op_zlib_deflate_raw(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_compress_op(ctx, a, lumen_host::deflate::deflate)
-}
-fn op_zlib_inflate_raw(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_decompress_op(ctx, a, lumen_host::deflate::inflate)
-}
-fn op_zlib_gzip(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_compress_op(ctx, a, lumen_host::deflate::gzip_compress)
-}
-fn op_zlib_gunzip(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    zlib_decompress_op(ctx, a, lumen_host::deflate::gzip_decompress)
-}
+
 fn op_zlib_brotli_compress(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     zlib_compress_op(ctx, a, lumen_host::brotli::brotli_compress)
 }

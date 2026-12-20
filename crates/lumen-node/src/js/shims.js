@@ -653,9 +653,8 @@ __builtins.set("tty", {
 // Transform-stream forms, plus the full constants/codes tables.
 {
   const codecs = {
-    gzip: __zlib.gzip, gunzip: __zlib.gunzip,
-    deflate: __zlib.deflate, inflate: __zlib.inflate,
-    deflateRaw: __zlib.deflateRaw, inflateRaw: __zlib.inflateRaw,
+    gzip: null, gunzip: null, deflate: null, inflate: null,
+    deflateRaw: null, inflateRaw: null,
     brotliCompress: __zlib.brotliCompress, brotliDecompress: __zlib.brotliDecompress,
     zstdCompress: __zlib.zstdCompress, zstdDecompress: __zlib.zstdDecompress,
   };
@@ -715,7 +714,7 @@ __builtins.set("tty", {
 
   for (const [name, fn] of Object.entries(codecs)) {
     const cap = name[0].toUpperCase() + name.slice(1);
-    const syncFn = sync(fn);
+    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf);
     zlib[`${name}Sync`] = syncFn;
     zlib[name] = asyncOf(syncFn);
     // Gzip / Gunzip / Deflate / Inflate / DeflateRaw / InflateRaw (+ their create* factories).
