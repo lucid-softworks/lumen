@@ -858,6 +858,25 @@ fn byte_sum(i: &Interp, info: &TaInfo, len: usize, args: &[Value]) -> Option<Val
     ))
 }
 
+/// Skip blocks with no match using a vectorizable reduction. Only the
+/// matching block (or the short tail) needs a byte-by-byte position search.
+fn byte_position(bytes: &[u8], needle: u8) -> Option<usize> {
+    const BLOCK: usize = 32;
+    let mut blocks = bytes.chunks_exact(BLOCK);
+    for (index, block) in blocks.by_ref().enumerate() {
+        if block.iter().fold(false, |hit, &b| hit | (b == needle)) {
+            return block
+                .iter()
+                .position(|&b| b == needle)
+                .map(|p| index * BLOCK + p);
+        }
+    }
+    let tail = blocks.remainder();
+    tail.iter()
+        .position(|&b| b == needle)
+        .map(|p| bytes.len() - tail.len() + p)
+}
+
 fn ta_search(
     i: &mut Interp,
     info: &TaInfo,
@@ -922,7 +941,7 @@ fn ta_search(
         let pos = if last {
             bytes.iter().rposition(|&b| b == byte)
         } else {
-            bytes.iter().position(|&b| b == byte)
+            byte_position(bytes, byte)
         };
         pos.map(|p| range.start + p)
     } else {
@@ -1664,6 +1683,23 @@ impl Interp {
         bytes: &[u8],
         proto: &Value,
     ) -> Result<Value, Value> {
+        self.byte_view_with_proto(std::borrow::Cow::Borrowed(bytes), proto)
+    }
+
+    /// Adopt a host allocation as a fresh view without copying its contents.
+    pub fn make_owned_uint8array_with_proto(
+        &mut self,
+        bytes: Vec<u8>,
+        proto: &Value,
+    ) -> Result<Value, Value> {
+        self.byte_view_with_proto(std::borrow::Cow::Owned(bytes), proto)
+    }
+
+    fn byte_view_with_proto(
+        &mut self,
+        bytes: std::borrow::Cow<'_, [u8]>,
+        proto: &Value,
+    ) -> Result<Value, Value> {
         let Some(proto) = proto.as_obj() else {
             return Err(self.make_error("TypeError", "Expected a byte array prototype"));
         };
@@ -1683,7 +1719,7 @@ impl Interp {
             Some(proto.clone()),
             info,
             buffer,
-            Some(bytes.to_vec()),
+            Some(bytes.into_owned()),
         ))
     }
 }
