@@ -142,6 +142,102 @@ pub(super) fn then(
     Some(result)
 }
 
+/// Recognize a loop whose only effect is replacing a local promise with
+/// its next link. A deferred iterator proves that values/next are intrinsic.
+/// No intermediate promise escapes, and each captured operand is a number.
+pub(super) fn chain_loop(
+    i: &mut Interp,
+    chunk: &Chunk,
+    pc: usize,
+    slots: &mut [Value],
+    iter: u16,
+    next: u16,
+) -> Option<usize> {
+    if !matches!(slots[iter as usize], Value::Num(0.0)) {
+        return None;
+    }
+    let [Op::JumpIfFalse(exit), Op::StoreLocal(item), Op::PushHandler(_), Op::LoadLocal(chain), Op::GetMethod(name, _), Op::MakeLoopClosure(f, _, capture), Op::CallWithThis(1, _), Op::StoreLocal(dest), Op::PopHandler, Op::Jump(head), Op::IterAbortL(close), Op::Pop, ..] =
+        chunk.ops.get(pc..)?
+    else {
+        return None;
+    };
+    if *head as usize != pc - 1
+        || *exit as usize != pc + 11
+        || *close != iter
+        || chain != dest
+        || item != capture
+        || item == chain
+        || &*chunk.names[*name as usize] != "then"
+        || !eligible(i)
+    {
+        return None;
+    }
+    let func = &chunk.funcs[*f as usize];
+    if func.is_async {
+        return None;
+    }
+    let mut captured = false;
+    let mut arithmetic = Arithmetic::parse(func, |name| {
+        captured = &*chunk.slot_names[*item as usize] == name;
+        captured.then_some(0.0)
+    })?;
+    let source = &slots[*chain as usize];
+    let mut value = {
+        let b = source.as_obj()?.try_borrow().ok()?;
+        let Exotic::Promise(state) = &b.exotic else {
+            return None;
+        };
+        if state.status != 1 {
+            return None;
+        }
+        state.value.as_num_opt()?
+    };
+    if !crate::builtins::promise::default_then(i, source) {
+        return None;
+    }
+    let array = slots[next as usize].as_obj()?;
+    let len = super::array_destructure::array_length(array)?;
+    if !(8..=4096).contains(&len) {
+        return None;
+    }
+    // Fold in JS evaluation order. Only the final settlement is visible,
+    // and it must wait for every link's position in the microtask queue.
+    let mut last = 0.0;
+    {
+        let b = array.try_borrow().ok()?;
+        if !b.props.eager_storage()
+            || !b.props.all_indexed_data(len, |_, p| {
+                let Value::Num(n) = p.value() else {
+                    return false;
+                };
+                last = n;
+                if captured {
+                    arithmetic.other = n;
+                }
+                value = arithmetic.apply(value);
+                true
+            })
+        {
+            return None;
+        }
+    }
+    if !i.try_batch_calls(2 * len as u32) {
+        return None;
+    }
+    let result = i.new_promise();
+    i.microtasks.push_back(crate::interpreter::Job {
+        handler: crate::interpreter::JobHandler::NumericChain(len as u32),
+        result: result.clone(),
+        value: Value::Num(value),
+        fulfilled: true,
+    });
+    slots[*chain as usize] = result;
+    slots[*item as usize] = Value::Num(last);
+    slots[iter as usize] = Value::Num(len as f64);
+    slots[next as usize] = Value::Undefined;
+    Some(*exit as usize + 1)
+}
+
 /// A pure async arrow with no suspension returns a fresh fulfilled promise
 /// per input. Preflight the entire array before committing the first result.
 pub(crate) fn map(
@@ -385,6 +481,83 @@ mod tests {
         assert!(add
             .evaluate(&mut e.interp, Value::BigInt(1i64.into()))
             .is_err());
+    }
+
+    #[test]
+    fn numeric_chains_yield_to_each_other_at_every_link() {
+        let mut e = Engine::new();
+        e.set_tier(Tier::Bytecode);
+        e.set_tier_threshold(0);
+        let script = crate::parser::parse_script(
+            r#"
+            var log = [], numbers = [1,2,3,4,5,6,7,8];
+            async function chain(seed) {
+                let p = Promise.resolve(seed);
+                for (const n of numbers) p = p.then(x => n - x);
+                log.push(await p);
+            }
+            chain(3);
+            chain(7);
+            numbers[2] = 900;
+            Promise.resolve().then(() => log.push('tick'));
+            "#,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(e.interp.run_program(&script).is_ok());
+        for remaining in (1..=8).rev() {
+            for expected in [7.0, 11.0] {
+                let job = e.interp.microtasks.pop_front().unwrap();
+                if std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_none() {
+                    assert!(matches!(job.handler, JobHandler::NumericChain(n) if n == remaining));
+                    assert_eq!(job.value.as_num_opt(), Some(expected));
+                }
+                e.interp.gc_collect();
+                e.interp.run_job(job, false);
+            }
+            if remaining == 8 {
+                let tick = e.interp.microtasks.pop_front().unwrap();
+                e.interp.run_job(tick, true);
+            }
+        }
+        e.interp.drain_microtasks();
+        assert!(
+            matches!(e.eval("log.join(',')", false).unwrap(), Completion::Value(v) if v == "tick,7,11")
+        );
+    }
+
+    #[test]
+    fn numeric_chain_guard_misses_preserve_iteration_and_rejections() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            e.eval(r#"
+                var log = [];
+                async function chain(p, a) {
+                    for (const n of a) p = p.then(x => x + n);
+                    return await p;
+                }
+                async function exercise() {
+                    const a = [1,2,3,4,5,6,7,8];
+                    const p = Promise.resolve(1);
+                    p.constructor = {get [Symbol.species]() { log.push('species'); return Promise; }};
+                    log.push(await chain(p, a));
+                    try { await chain(Promise.reject('bad'), a); } catch (e) { log.push(e); }
+                    const pending = Promise.withResolvers();
+                    const result = chain(pending.promise, a);
+                    pending.resolve('x');
+                    log.push(await result);
+                    Object.defineProperty(a, 6, {get() { log.push('get'); a[7] = 10; return 7; }});
+                    log.push(await chain(Promise.resolve(0), a));
+                    a[Symbol.iterator] = function*() { yield 100; yield 200; };
+                    log.push(await chain(Promise.resolve(1), a));
+                }
+                exercise();
+            "#, false).unwrap();
+            assert!(matches!(e.eval("log.join(',')", false).unwrap(),
+                Completion::Value(v) if v == "species,37,bad,x12345678,get,38,301"));
+        }
     }
 
     #[test]

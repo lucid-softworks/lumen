@@ -1329,6 +1329,8 @@ impl Reaction {
 }
 
 pub enum JobHandler {
+    /// Remaining turns before a pure numeric chain can settle.
+    NumericChain(u32),
     /// Consecutive, already-fulfilled numeric inputs of an unexposed map.
     #[cfg(lumen_jit)]
     CollectNumbers(Box<std::vec::IntoIter<f64>>),

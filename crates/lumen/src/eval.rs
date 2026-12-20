@@ -3756,9 +3756,37 @@ impl Interp {
 
     /// Run one promise-reaction job (settle `job.result` from the handler, or pass the
     /// settlement through when there is no handler).
-    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
+    pub(crate) fn run_job(&mut self, mut job: crate::interpreter::Job, draining: bool) {
         let handler = match job.handler {
             JobHandler::Call(handler) => handler,
+            JobHandler::NumericChain(mut remaining) => {
+                // Each link enqueues its successor at the tail. Only consume
+                // multiple turns during an uninterrupted full checkpoint.
+                loop {
+                    if draining && self.microtasks.is_empty() && self.try_batch_calls(remaining) {
+                        break;
+                    }
+                    if job.fulfilled {
+                        if let Err(Abrupt::Throw(e)) = self.gc_check_amortized() {
+                            job.value = e;
+                            job.fulfilled = false;
+                        }
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                    if !draining || !self.microtasks.is_empty() {
+                        self.microtasks.push_back(Job {
+                            handler: JobHandler::NumericChain(remaining),
+                            ..job
+                        });
+                        return;
+                    }
+                }
+                self.settle(&job.result, job.value, job.fulfilled);
+                return;
+            }
             JobHandler::Arithmetic(op) => {
                 if !job.fulfilled {
                     self.reject_promise(&job.result, job.value);

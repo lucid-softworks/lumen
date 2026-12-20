@@ -5965,6 +5965,10 @@ fn run_vm(
                 stack.push(nx);
             }
             Op::IterStepL(is, ns) => {
+                if let Some(exit) = promise_arrow::chain_loop(i, chunk, *pc, slots, is, ns) {
+                    *pc = exit;
+                    continue;
+                }
                 // The pure fast path borrows rooted slots; only fallback crosses a callback.
                 let stepped = match array_iterator_step::step(i, slots, is, ns) {
                     Some(value) => value,
