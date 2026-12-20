@@ -1392,9 +1392,11 @@ impl Parser {
             },
             _ => return Ok(atom),
         };
-        // A lookbehind can never be quantified; a lookahead only outside Unicode mode
-        // (the Annex B QuantifiableAssertion carve-out).
-        if matches!(atom, Node::LookBehind(..)) || (self.unicode && matches!(atom, Node::Look(..)))
+        // Annex B allows only lookaheads to be quantified, and only outside Unicode mode.
+        if matches!(
+            atom,
+            Node::Start | Node::End | Node::WordB(_) | Node::LookBehind(..)
+        ) || (self.unicode && matches!(atom, Node::Look(..)))
         {
             return Err("quantifier on an assertion".into());
         }
@@ -1429,7 +1431,8 @@ impl Parser {
             self.pos = save;
             return Ok(None);
         }
-        let min: usize = digits.parse().unwrap_or(0);
+        // Both bounds contain only digits. On overflow, saturate above any possible input length.
+        let min = digits.parse().unwrap_or(usize::MAX);
         let max = if self.peek() == Some(',') {
             self.bump();
             let mut d2 = String::new();
@@ -1444,7 +1447,7 @@ impl Parser {
             if d2.is_empty() {
                 None
             } else {
-                Some(d2.parse().unwrap_or(min))
+                Some(d2.parse().unwrap_or(usize::MAX))
             }
         } else {
             Some(min)
@@ -3453,50 +3456,24 @@ impl<I: ReInput> Matcher<I> {
                         false
                     };
                 }
-                Inst::Look { negate, prog: sub } => {
-                    let negate = *negate;
-                    let sub = sub.clone();
+                Inst::Look { negate, prog: sub } | Inst::LookBehind { negate, prog: sub } => {
                     let saved = self.caps.clone();
-                    // A nested lookahead always matches forward, even inside a lookbehind body.
-                    let saved_back = std::mem::replace(&mut self.back, false);
-                    let matched = self.run(&sub, 0, pos);
+                    // Each assertion sets its own direction, even inside another lookaround.
+                    let behind = matches!(prog[pc], Inst::LookBehind { .. });
+                    let saved_back = std::mem::replace(&mut self.back, behind);
+                    let matched = self.run(sub, 0, pos);
                     self.back = saved_back;
-                    return if negate {
+                    if *negate {
                         self.caps = saved;
-                        if matched {
-                            false
-                        } else {
-                            self.run(prog, pc + 1, pos)
-                        }
-                    } else if matched {
-                        self.run(prog, pc + 1, pos)
-                    } else {
-                        self.caps = saved;
-                        false
-                    };
-                }
-                Inst::LookBehind { negate, prog: sub } => {
-                    let negate = *negate;
-                    let sub = sub.clone();
-                    let saved = self.caps.clone();
-                    // The body (compiled from the reversed AST) matches RIGHT-TO-LEFT from `pos`, so
-                    // alternative order, greed, and captures follow the spec's backwards semantics.
-                    let saved_back = std::mem::replace(&mut self.back, true);
-                    let matched = self.run(&sub, 0, pos);
-                    self.back = saved_back;
-                    return if negate {
-                        self.caps = saved;
-                        if matched {
-                            false
-                        } else {
-                            self.run(prog, pc + 1, pos)
-                        }
-                    } else if matched {
-                        self.run(prog, pc + 1, pos)
-                    } else {
-                        self.caps = saved;
-                        false
-                    };
+                        return !matched && self.run(prog, pc + 1, pos);
+                    }
+                    // Positive captures are visible to the continuation, but must be discarded
+                    // if we backtrack past the assertion.
+                    if matched && self.run(prog, pc + 1, pos) {
+                        return true;
+                    }
+                    self.caps = saved;
+                    return false;
                 }
             }
         }
