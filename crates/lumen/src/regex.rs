@@ -519,6 +519,8 @@ enum Node {
 }
 
 struct Parser {
+    nesting: usize,
+    stack_base: usize,
     chars: Vec<char>,
     /// Total capturing groups in the whole pattern (prescanned): Annex B decides decimal escapes
     /// (backreference vs legacy octal) against this count.
@@ -894,6 +896,8 @@ impl Regex {
         let elems = pattern_elements(unicode, pattern);
         let total_groups = count_capture_groups(&elems);
         let mut p = Parser {
+            nesting: 0,
+            stack_base: stack_position(),
             chars: elems,
             pos: 0,
             total_groups,
@@ -930,8 +934,9 @@ impl Regex {
         resolve_named_backrefs(&mut ast, &p.names);
         // Wrap the whole match in group-0 saves.
         let mut prog = vec![Inst::Save(0)];
-        let mut nmarks = 0usize;
-        compile(&ast, &mut prog, &mut nmarks)?;
+        let mut lowering = Lowering::default();
+        compile(&ast, &mut prog, &mut lowering)?;
+        let nmarks = lowering.marks;
         prog.push(Inst::Save(1));
         prog.push(Inst::Match);
         Ok(CompiledPattern {
@@ -1322,7 +1327,23 @@ thread_local! {
 // Parser
 // ---------------------------------------------------------------------------------------------
 
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::ptr::addr_of!(marker) as usize
+}
+
 impl Parser {
+    // Keep a depth limit even on platforms where stack addresses are unreliable.
+    // Debug builds have larger frames and can hit the byte limit first.
+    fn enter(&mut self) -> Result<(), String> {
+        if self.nesting >= 500 || self.stack_base.abs_diff(stack_position()) > 1024 * 1024 {
+            return Err("regular expression nested too deeply".into());
+        }
+        self.nesting += 1;
+        Ok(())
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -1335,6 +1356,13 @@ impl Parser {
     }
 
     fn parse_alt(&mut self) -> Result<Node, String> {
+        self.enter()?;
+        let result = self.parse_alt_inner();
+        self.nesting -= 1;
+        result
+    }
+
+    fn parse_alt_inner(&mut self) -> Result<Node, String> {
         let mut branches = vec![self.parse_concat()?];
         while self.peek() == Some('|') {
             self.bump();
@@ -1612,6 +1640,13 @@ impl Parser {
     }
 
     fn parse_class_set_expression(&mut self) -> Result<ClassSet, String> {
+        self.enter()?;
+        let result = self.parse_class_set_expression_inner();
+        self.nesting -= 1;
+        result
+    }
+
+    fn parse_class_set_expression_inner(&mut self) -> Result<ClassSet, String> {
         // Empty class.
         if self.peek() == Some(']') {
             return Ok(ClassSet::default());
@@ -2379,7 +2414,18 @@ fn push_class_atom(cc: &mut CharClass, a: ClassAtom) {
 // Compiler
 // ---------------------------------------------------------------------------------------------
 
-fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), String> {
+#[derive(Default)]
+struct Lowering {
+    marks: usize,
+    nodes: usize,
+}
+
+fn compile(node: &Node, prog: &mut Vec<Inst>, lowering: &mut Lowering) -> Result<(), String> {
+    // Count each unrolled copy, including work inside assertion subprograms.
+    lowering.nodes += 1;
+    if lowering.nodes > 500_000 {
+        return Err("regular expression too large".into());
+    }
     match node {
         Node::Empty => {}
         Node::Char(c) => prog.push(Inst::Char(*c)),
@@ -2407,12 +2453,12 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
                 opt(add.1, remove.1),
                 opt(add.2, remove.2),
             ));
-            compile(inner, prog, nmarks)?;
+            compile(inner, prog, lowering)?;
             prog.push(Inst::PopFlags);
         }
         Node::Concat(v) => {
             for n in v {
-                compile(n, prog, nmarks)?;
+                compile(n, prog, lowering)?;
             }
         }
         Node::Alt(v) => {
@@ -2422,13 +2468,13 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
                     let sp = prog.len();
                     prog.push(Inst::Split(0, 0));
                     let a_start = prog.len();
-                    compile(alt, prog, nmarks)?;
+                    compile(alt, prog, lowering)?;
                     jmp_ends.push(prog.len());
                     prog.push(Inst::Jmp(0));
                     let next = prog.len();
                     prog[sp] = Inst::Split(a_start, next);
                 } else {
-                    compile(alt, prog, nmarks)?;
+                    compile(alt, prog, lowering)?;
                 }
             }
             let end = prog.len();
@@ -2440,14 +2486,14 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
             if let Some(i) = idx {
                 prog.push(Inst::Save(2 * i));
             }
-            compile(inner, prog, nmarks)?;
+            compile(inner, prog, lowering)?;
             if let Some(i) = idx {
                 prog.push(Inst::Save(2 * i + 1));
             }
         }
         Node::Look(negate, inner) => {
             let mut sub = Vec::new();
-            compile(inner, &mut sub, nmarks)?;
+            compile(inner, &mut sub, lowering)?;
             sub.push(Inst::Match);
             prog.push(Inst::Look {
                 negate: *negate,
@@ -2457,7 +2503,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
         Node::LookBehind(negate, inner) => {
             // The body is compiled from the REVERSED AST and executed right-to-left.
             let mut sub = Vec::new();
-            compile(&reverse_node(inner), &mut sub, nmarks)?;
+            compile(&reverse_node(inner), &mut sub, lowering)?;
             sub.push(Inst::Match);
             prog.push(Inst::LookBehind {
                 negate: *negate,
@@ -2465,7 +2511,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
             });
         }
         Node::Repeat(inner, min, max, greedy) => {
-            compile_repeat(inner, *min, *max, *greedy, prog, nmarks)?
+            compile_repeat(inner, *min, *max, *greedy, prog, lowering)?
         }
     }
     Ok(())
@@ -2477,7 +2523,7 @@ fn compile_repeat(
     max: Option<usize>,
     greedy: bool,
     prog: &mut Vec<Inst>,
-    nmarks: &mut usize,
+    lowering: &mut Lowering,
 ) -> Result<(), String> {
     // Fast path: a repeated single-character atom consumes iteratively (no per-character
     // recursion), so arbitrarily large counts (up to 2^53-1) cost nothing to compile.
@@ -2496,33 +2542,33 @@ fn compile_repeat(
     }
     // RepeatMatcher clears the captures inside the atom at the start of every iteration.
     let span = cap_span(inner);
-    let body_with_clear = |prog: &mut Vec<Inst>, nmarks: &mut usize| -> Result<(), String> {
+    let body_with_clear = |prog: &mut Vec<Inst>, lowering: &mut Lowering| -> Result<(), String> {
         if let Some((lo, hi)) = span {
             prog.push(Inst::ClearCaps(lo, hi));
         }
-        compile(inner, prog, nmarks)
+        compile(inner, prog, lowering)
     };
     for _ in 0..min {
-        body_with_clear(prog, nmarks)?;
+        body_with_clear(prog, lowering)?;
     }
     // Optional iterations enforce the RepeatMatcher empty-iteration rule: an iteration that
     // consumes nothing fails, backtracking into the body's other alternatives or out of the loop.
     // Mark ids are globally unique across the whole pattern (nested sub-programs included).
-    fn next_mark(nmarks: &mut usize) -> usize {
-        let id = *nmarks;
-        *nmarks += 1;
+    fn next_mark(lowering: &mut Lowering) -> usize {
+        let id = lowering.marks;
+        lowering.marks += 1;
         id
     }
     match max {
         None => {
             // Greedy: L1: Split(body, end); body; Jmp(L1); end.
-            let id = next_mark(nmarks);
+            let id = next_mark(lowering);
             let l1 = prog.len();
             let sp = prog.len();
             prog.push(Inst::Split(0, 0));
             let body = prog.len();
             prog.push(Inst::SetMark(id));
-            body_with_clear(prog, nmarks)?;
+            body_with_clear(prog, lowering)?;
             prog.push(Inst::CheckProgress(id));
             prog.push(Inst::Jmp(l1));
             let end = prog.len();
@@ -2547,7 +2593,7 @@ fn compile_repeat(
             let extra = m.saturating_sub(min);
             let mut splits = Vec::new();
             for _ in 0..extra {
-                let id = needs_mark.then(|| next_mark(nmarks));
+                let id = needs_mark.then(|| next_mark(lowering));
                 let sp = prog.len();
                 prog.push(Inst::Split(0, 0));
                 let body = prog.len();
@@ -2555,7 +2601,7 @@ fn compile_repeat(
                 if let Some(id) = id {
                     prog.push(Inst::SetMark(id));
                 }
-                body_with_clear(prog, nmarks)?;
+                body_with_clear(prog, lowering)?;
                 if let Some(id) = id {
                     prog.push(Inst::CheckProgress(id));
                 }
@@ -4045,6 +4091,25 @@ mod internal_engine_diagnostics {
             sticky.exec_text_shared(&text, 10).unwrap()[0],
             Some((10, 16))
         );
+    }
+
+    #[test]
+    fn compilation_limits_cover_groups_sets_and_unrolled_assertions() {
+        for (open, close, flags) in [("(", ")", ""), ("(?=", ")", ""), ("[", "]", "v")] {
+            let nested = |n| format!("{}a{}", open.repeat(n), close.repeat(n));
+            assert!(super::Regex::new(&nested(12), flags).is_ok());
+            let pattern = nested(100_000);
+            assert!(super::Regex::validate(&pattern, flags)
+                .unwrap_err()
+                .contains("nested too deeply"));
+            assert!(super::Regex::new(&pattern, flags).is_err());
+        }
+        let large = "(?:(?=(?:ab){1000})){1000}";
+        assert_eq!(
+            super::Regex::validate(large, "").unwrap_err(),
+            "regular expression too large"
+        );
+        assert!(super::Regex::new("(?:ab){1000}", "").is_ok());
     }
 }
 
