@@ -12,7 +12,7 @@ use crate::jit::{C_EQ, C_NE, C_VS};
 pub(super) enum Event {
     Bind(usize),
     Branch(u8, usize),
-    Call(usize),
+    Call { label: usize, returns_miss: bool },
     Helper(usize),
 }
 pub(crate) struct Asm {
@@ -46,7 +46,18 @@ impl Asm {
     }
     pub(crate) fn rel32(&mut self, l: usize) {
         assert_eq!(self.code.pop(), Some(0xe8));
-        self.event(Event::Call(l))
+        self.event(Event::Call {
+            label: l,
+            returns_miss: true,
+        })
+    }
+    /// Region calls unwind directly on failure. They leave w12 unspecified,
+    /// so a subsequent unsigned branch must use the comparison flags.
+    pub(crate) fn region_call(&mut self, label: usize) {
+        self.event(Event::Call {
+            label,
+            returns_miss: false,
+        })
     }
     pub(crate) fn helper(&mut self, f: usize) {
         self.event(Event::Helper(f))
@@ -68,7 +79,7 @@ impl Asm {
         a.mov(6, 1);
         a.mov(1, 3);
         let mut start = 0;
-        let mut called = false;
+        let mut check_miss = false;
         let mut product = false;
         for (end, ev) in self
             .patches
@@ -95,12 +106,15 @@ impl Asm {
                     a.bind(labels[l]);
                     bound[l] = true;
                 }
-                Event::Call(l) => {
+                Event::Call {
+                    label: l,
+                    returns_miss,
+                } => {
                     a.stp_pre(30, 31, -16);
                     a.bl_label(labels[l]);
                     used[l] = true;
                     a.ldp_post(30, 31, 16);
-                    called = true;
+                    check_miss = returns_miss;
                 }
                 Event::Helper(f) => {
                     a.stp_pre(7, 30, -16);
@@ -119,7 +133,7 @@ impl Asm {
                     let target = labels[l];
                     match cc {
                         0 => a.b(target),
-                        0x82 | 0x83 if called => {
+                        0x82 | 0x83 if check_miss => {
                             if cc == 0x82 {
                                 a.cbnz(12, false, target)
                             } else {
@@ -129,7 +143,7 @@ impl Asm {
                         0x80 if product => a.b_cond(C_NE, target),
                         _ => a.b_cond(condition(cc)?, target),
                     }
-                    called = false;
+                    check_miss = false;
                     product = false;
                 }
             }
