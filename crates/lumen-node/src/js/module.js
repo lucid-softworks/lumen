@@ -38,14 +38,21 @@ function loadAsFile(p) {
 
 // Resolve nested require conditions before legacy package entry points.
 function resolveExports(target) {
-  if (typeof target === "string") return target;
-  if (!target || typeof target !== "object") return null;
-  for (const key of [".", "require", "node", "default"]) {
-    if (!Object.hasOwn(target, key)) continue;
-    const entry = resolveExports(target[key]);
-    if (entry) return entry;
+  if (typeof target === "string" || target === null) return target;
+  if (Array.isArray(target)) {
+    for (const choice of target) {
+      const entry = resolveExports(choice);
+      if (entry != null) return entry;
+    }
+    return null;
   }
-  return null;
+  if (typeof target !== "object" || !target) return undefined;
+  for (const key of Object.keys(target)) {
+    if (![".", "require", "node", "module-sync", "default"].includes(key)) continue;
+    const entry = resolveExports(target[key]);
+    if (entry !== undefined) return entry;
+  }
+  return undefined;
 }
 
 function loadAsDirectory(dir) {
@@ -68,34 +75,67 @@ function loadAsDirectory(dir) {
   return loadAsFile(path.join(dir, "index"));
 }
 
-// LOAD_NODE_MODULES: walk node_modules from `start` up to the filesystem root.
+// An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
+function packageExport(map, key) {
+  if (typeof map === "string" || Array.isArray(map) ||
+      !Object.keys(map).some(k => k.startsWith("."))) {
+    return key === "." ? resolveExports(map) : null;
+  }
+  if (Object.hasOwn(map, key)) return resolveExports(map[key]);
+  let best, capture;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf("*");
+    if (star < 0 || star !== pattern.lastIndexOf("*")) continue;
+    const end = pattern.slice(star + 1);
+    if (key.length < pattern.length || !key.startsWith(pattern.slice(0, star)) ||
+        !key.endsWith(end)) continue;
+    if (best && (best.indexOf("*") > star ||
+        (best.indexOf("*") === star && best.length >= pattern.length))) continue;
+    best = pattern;
+    capture = key.slice(star, key.length - end.length);
+  }
+  const entry = best && resolveExports(map[best]);
+  return entry && entry.replaceAll("*", () => capture);
+}
+
+// Share package exports and legacy file/directory resolution between local and global roots.
 function loadNodeModules(name, start) {
   const parts = name.split("/");
   const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
-  const subpath = "./" + parts.join("/");
-  let dir = start;
-  while (true) {
-    if (path.basename(dir) !== "node_modules") {
-      // A package may ship legacy files at the same path as an exports key.
-      // Prefer its explicit CommonJS target over those files.
-      const root = path.join(dir, "node_modules", pkg);
-      const manifest = path.join(root, "package.json");
-      if (parts.length && __node.isFile(manifest)) {
-        const map = JSON.parse(__node.readText(manifest)).exports;
-        if (map && Object.hasOwn(map, subpath)) {
-          const entry = resolveExports(map[subpath]);
-          if (entry && entry.startsWith("./") && !entry.split("/").includes(".."))
-            return readIfFile(path.join(root, entry));
+  const key = parts.length ? "./" + parts.join("/") : ".";
+  function inRoot(base) {
+    const root = path.join(base, pkg);
+    const manifest = path.join(root, "package.json");
+    if (__node.isFile(manifest)) {
+      const map = JSON.parse(__node.readText(manifest)).exports;
+      if (map != null) {
+        const entry = packageExport(map, key);
+        if (!entry) {
+          throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
+            { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
         }
+        if (!entry.startsWith("./") || entry.slice(2).split(/[\/\\]/).some(p =>
+            p === ".." || p === "." || p.toLowerCase() === "node_modules")) {
+          throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
+            { code: "ERR_INVALID_PACKAGE_TARGET" });
+        }
+        const target = path.join(root, entry);
+        if (readIfFile(target)) return target;
+        throw Object.assign(new Error(`Cannot find module '${target}'`), { code: "MODULE_NOT_FOUND" });
       }
-      const candidate = path.join(dir, "node_modules", name);
-      const found = loadAsFile(candidate) || loadAsDirectory(candidate);
-      if (found) return found;
     }
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
+    const candidate = path.join(base, name);
+    return loadAsFile(candidate) || loadAsDirectory(candidate);
   }
+  for (const base of nodeModulePaths(start)) {
+    const found = inRoot(base);
+    if (found) return found;
+  }
+  for (const base of globalModulePaths()) {
+    const found = inRoot(base);
+    if (found) return found;
+  }
+  return null;
 }
 
 let bundledPaths;
@@ -522,7 +562,7 @@ function _resolveLookupPaths(request, parent) {
   const spec = String(request);
   if (isBuiltin(spec)) return null;
   if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) return null;
-  return nodeModulePaths(parentDir(parent));
+  return nodeModulePaths(parentDir(parent)).concat(globalModulePaths());
 }
 
 // Module.runMain(): run the process entry point (process.argv[1]) as the main module.
@@ -679,10 +719,9 @@ Module._nodeModulePaths = nodeModulePaths;
 Module._resolveFilename = _resolveFilename;
 Module._resolveLookupPaths = _resolveLookupPaths;
 Module._load = _load;
-Module._initPaths = function () {};
+Module._initPaths = function () { configuredPaths = readGlobalPaths(); };
 Module._preloadModules = function () {};
-// _cache mirrors the live require cache; globalPaths is computed on access because process.env is
-// populated by the runtime *after* this glue runs (so reading HOME eagerly here would miss it).
+// _cache mirrors the live require cache.
 Object.defineProperty(Module, "_cache", {
   enumerable: true,
   get() {
@@ -691,16 +730,20 @@ Object.defineProperty(Module, "_cache", {
     return obj;
   },
 });
-Object.defineProperty(Module, "globalPaths", {
-  enumerable: true,
-  get() {
-    const home = process.env.HOME || process.env.USERPROFILE || "";
-    const list = [];
-    if (process.env.NODE_PATH) list.push(...process.env.NODE_PATH.split(path.delimiter).filter(Boolean));
-    if (home) list.push(path.join(home, ".node_modules"), path.join(home, ".node_libraries"));
-    return list;
-  },
-});
+// process.env is populated after this glue runs. Snapshot on first use; _initPaths refreshes it.
+let configuredPaths;
+function globalModulePaths() {
+  return configuredPaths ??= readGlobalPaths();
+}
+
+function readGlobalPaths() {
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const list = process.env.NODE_PATH?.split(path.delimiter).filter(Boolean) || [];
+  if (home) list.push(path.join(home, ".node_modules"), path.join(home, ".node_libraries"));
+  return list;
+}
+
+Object.defineProperty(Module, "globalPaths", { enumerable: true, get: () => globalModulePaths().slice() });
 
 __builtins.set("module", Module);
 __builtins.set("node:module", Module);
