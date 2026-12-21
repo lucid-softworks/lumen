@@ -22,6 +22,7 @@ enum Storage {
     Pending(Pending),
     Function(FunctionEntries),
     Graph(Box<DeferredGraph>),
+    Suffix(std::vec::IntoIter<Entry>),
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -313,6 +314,9 @@ impl Entries {
     #[inline]
     pub(super) fn len(&self) -> usize {
         if self.len == 0 {
+            if let Storage::Suffix(v) = &self.storage {
+                return v.len();
+            }
             if let Storage::Graph(g) = &self.storage {
                 return g.keys.len();
             }
@@ -326,8 +330,26 @@ impl Entries {
         self.len
     }
 
+    // Keep the live suffix contiguous and drop each removed key/value immediately.
+    // Like pending literals, publish zero physical length to native slot probes.
+    pub(super) fn remove_front(&mut self) -> bool {
+        if let Storage::Heap(v) = &mut self.storage {
+            self.storage = Storage::Suffix(std::mem::take(v).into_iter());
+            self.len = 0;
+        }
+        if let Storage::Suffix(v) = &mut self.storage {
+            return v.next().is_some();
+        }
+        false
+    }
+
     #[cold]
     fn resolve(&mut self) {
+        if let Storage::Suffix(v) = &mut self.storage {
+            self.len = v.len();
+            self.storage = Storage::Heap(v.collect());
+            return;
+        }
         if let Storage::Graph(g) = &mut self.storage {
             g.materialize();
             let v = g.ready.take().unwrap();
@@ -351,6 +373,7 @@ impl Entries {
         match &self.storage {
             Storage::Inline(_) => N,
             Storage::Heap(v) => v.capacity(),
+            Storage::Suffix(v) => v.len(),
             Storage::Pending(p) => p.template.fields.len(),
             Storage::Function(_) => 3,
             Storage::Graph(g) => g.keys.len(),
@@ -375,7 +398,7 @@ impl Entries {
     fn grow_and_push(&mut self, item: Entry) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         } else {
@@ -391,7 +414,7 @@ impl Entries {
     pub(super) fn pop(&mut self) -> Option<Entry> {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -402,14 +425,16 @@ impl Entries {
         match &mut self.storage {
             Storage::Inline(a) => Some(unsafe { a[self.len].assume_init_read() }),
             Storage::Heap(v) => v.pop(),
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
         }
     }
 
     pub(super) fn reserve_exact(&mut self, extra: usize) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -441,7 +466,7 @@ impl Entries {
     pub(super) fn clear(&mut self) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             *self = Self::with_capacity(0);
             return;
@@ -454,14 +479,16 @@ impl Entries {
     pub(super) fn remove(&mut self, index: usize) -> Entry {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
         assert!(index < self.len);
         let removed = match &mut self.storage {
             Storage::Heap(v) => v.remove(index),
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
             Storage::Inline(a) => {
                 let old = unsafe { a[index].assume_init_read() };
                 a[index..self.len].rotate_left(1);
@@ -475,7 +502,7 @@ impl Entries {
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -516,6 +543,7 @@ impl Deref for Entries {
         match &self.storage {
             Storage::Inline(a) => unsafe { slice::from_raw_parts(a.as_ptr().cast(), self.len) },
             Storage::Heap(v) => v,
+            Storage::Suffix(v) => v.as_slice(),
             Storage::Pending(p) => p.materialize(),
             Storage::Function(f) => f.materialize(),
             Storage::Graph(g) => g.materialize(),
@@ -528,7 +556,7 @@ impl DerefMut for Entries {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -537,7 +565,9 @@ impl DerefMut for Entries {
                 slice::from_raw_parts_mut(a.as_mut_ptr().cast(), self.len)
             },
             Storage::Heap(v) => v,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -594,7 +624,10 @@ mod tests {
             let payload = match &map.storage {
                 Storage::Inline(a) => std::ptr::from_ref(a).cast::<u8>(),
                 Storage::Heap(v) => std::ptr::from_ref(v).cast::<u8>(),
-                Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+                Storage::Pending(_)
+                | Storage::Function(_)
+                | Storage::Graph(_)
+                | Storage::Suffix(_) => unreachable!(),
             };
             assert_eq!(tag.wrapping_add(8), payload);
             assert_eq!(unsafe { *tag }, u8::from(n > N));

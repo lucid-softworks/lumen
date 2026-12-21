@@ -241,6 +241,22 @@ impl Props {
             return false;
         };
         self.note_structural();
+        #[cfg(target_arch = "x86_64")]
+        if i == 0
+            && self.elems.len() == 0
+            && self.elems.index.get().is_some()
+            && canonical_index(key).is_none()
+            && self.entries.remove_front()
+        {
+            let index = self.elems.buffers_mut().index.get_mut().unwrap();
+            index.strings.take();
+            index.slots.remove(key);
+            index.front += 1;
+            self.shape = shape_fresh();
+            self.len_slot.set(NO_SLOT);
+            self.proto_slot.set(NO_SLOT);
+            return true;
+        }
         self.entries.remove(i);
         // Slots shifted — deopt to a fresh shape id (see remove_indices_from). Array maps skip
         // this for ELEMENT keys: their shape tracks named keys only, and array entry slots are
