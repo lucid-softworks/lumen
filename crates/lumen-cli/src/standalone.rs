@@ -101,7 +101,7 @@ pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         return Err(format!("{} already exists", output.display()));
     }
     let esm = super::is_esm_entry(path);
-    let mut runtime = lumen_runtime::Runtime::new();
+    let mut runtime = super::start_runtime(None);
     if native {
         let (rust, image) = runtime
             .compile_native(path, esm)

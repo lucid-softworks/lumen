@@ -66,7 +66,8 @@ impl RuntimeBuilder {
     }
 
     pub fn build(self) -> Result<Runtime, String> {
-        let mut runtime = Runtime::configured(None, Some(&self.names));
+        let mut runtime =
+            Runtime::configured(None, Some(&self.names)).map_err(|e| e.to_string())?;
         let available = runtime.builtin_names();
         for name in &self.names {
             if !available.split(',').any(|n| n == name) {
@@ -143,12 +144,20 @@ impl Runtime {
 
     /// Apply a CLI override before running any extension initialization scripts.
     pub fn with_tier(tier: Option<lumen_host::Tier>) -> Runtime {
+        Self::try_with_tier(tier).expect("failed to start runtime worker pool")
+    }
+
+    /// Like with_tier, returning worker creation errors to the caller.
+    pub fn try_with_tier(tier: Option<lumen_host::Tier>) -> std::io::Result<Runtime> {
         Self::configured(tier, None)
     }
 
-    fn configured(tier: Option<lumen_host::Tier>, allowed: Option<&[String]>) -> Runtime {
+    fn configured(
+        tier: Option<lumen_host::Tier>,
+        allowed: Option<&[String]>,
+    ) -> std::io::Result<Runtime> {
         let (tx, rx) = mpsc::channel();
-        let pool = ThreadPool::new(POOL_SIZE, tx.clone());
+        let pool = ThreadPool::try_new(POOL_SIZE, tx.clone())?;
         let mut engine = Engine::new();
         let tier = tier.or_else(|| {
             // Engine::new already handles explicit LUMEN_TIER settings.
@@ -343,7 +352,7 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
-        Runtime {
+        Ok(Runtime {
             rejections: Rejections::Report,
             process,
             engine,
@@ -351,7 +360,7 @@ impl Runtime {
             completions: rx,
             fire_error,
             fire_rejection,
-        }
+        })
     }
 
     /// The engine, for embedder access beyond script evaluation (defining globals, etc.).
