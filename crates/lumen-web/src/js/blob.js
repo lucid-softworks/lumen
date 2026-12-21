@@ -140,9 +140,11 @@ class FormData {
     this[kEntries] = [];
   }
   append(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.append requires a name and value");
     this[kEntries].push([String(name), toEntryValue(value, filename)]);
   }
   set(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.set requires a name and value");
     name = String(name);
     const v = toEntryValue(value, filename);
     const out = [];
@@ -161,19 +163,23 @@ class FormData {
     this[kEntries] = out;
   }
   get(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.get requires a name");
     name = String(name);
     const e = this[kEntries].find(([n]) => n === name);
     return e ? e[1] : null;
   }
   getAll(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.getAll requires a name");
     name = String(name);
     return this[kEntries].filter(([n]) => n === name).map(([, v]) => v);
   }
   has(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.has requires a name");
     name = String(name);
     return this[kEntries].some(([n]) => n === name);
   }
   delete(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.delete requires a name");
     name = String(name);
     this[kEntries] = this[kEntries].filter(([n]) => n !== name);
   }
