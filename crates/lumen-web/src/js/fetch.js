@@ -327,6 +327,9 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    if (["CONNECT", "TRACE", "TRACK"].includes(this.method)) {
+      throw new TypeError("forbidden request method");
+    }
     const credentials = init.credentials;
     this[kCredentials] = credentials === undefined
       ? (input instanceof Request ? input[kCredentials] : "same-origin")
@@ -387,6 +390,12 @@ class Response {
       throw new RangeError(`invalid response status ${this.status}`);
     }
     this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) {
+      throw new TypeError("invalid response statusText");
+    }
+    if (body != null && [204, 205, 304].includes(this.status)) {
+      throw new TypeError("response status cannot have a body");
+    }
     this.headers = new Headers(init.headers);
     this.url = "";
     this.redirected = false;
