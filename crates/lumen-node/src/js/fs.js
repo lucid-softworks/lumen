@@ -230,17 +230,15 @@ const nodeFs = {
   futimesSync(fd, atime, mtime) {
     __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
   },
-  // Read a whole file descriptor to a Buffer, from position 0 (helper for readFileSync(fd)).
+  // Read through EOF from the descriptor's current position without closing it.
   readvBytes(fd) {
     const chunks = [];
     let total = 0;
-    let pos = 0;
     while (true) {
-      const bytes = __fs_native.preadSync(fd, 65536, pos);
+      const bytes = __fs_native.preadSync(fd, 65536, -1);
       if (bytes.length === 0) break;
       chunks.push(Buffer.from(bytes));
       total += bytes.length;
-      pos += bytes.length;
     }
     return Buffer.concat(chunks, total);
   },
