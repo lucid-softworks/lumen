@@ -1,0 +1,41 @@
+name: LLM authorship
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  authorship:
+    name: Confirm LLM authorship
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the Disclosure section
+        shell: python
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          import os
+          import re
+
+          body = re.sub(r"<!--.*?(?:-->|\Z)", "", os.environ["PR_BODY"], flags=re.S)
+          statement = "I confirm that an LLM generated this change, including all code and tests."
+          in_disclosure = False
+          fence = None
+          for line in body.splitlines():
+              line = line.rstrip()
+              if fence:
+                  if line.lstrip().startswith(fence) and not line.lstrip().strip(fence[0]):
+                      fence = None
+                  continue
+              if match := re.match(r" {0,3}(`{3,}|~{3,})", line):
+                  fence = match[1]
+                  continue
+              if line.startswith("#"):
+                  in_disclosure = line == "## Disclosure"
+              elif in_disclosure and line in (f"- [x] {statement}", f"- [X] {statement}"):
+                  break
+          else:
+              print(f"::error::Under '## Disclosure', confirm LLM authorship with '- [x] {statement}'")
+              raise SystemExit(1)
