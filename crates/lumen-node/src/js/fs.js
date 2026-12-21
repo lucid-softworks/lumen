@@ -50,6 +50,26 @@ function makeDirent(name, kind, parentPath) {
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
+function outOfRange(name, requirement, received) {
+  const err = new RangeError(
+    `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
+  );
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+function validateReadBounds(buffer, offset, length) {
+  if (typeof offset !== "number" || !Number.isInteger(offset)) {
+    throw outOfRange("offset", "an integer", offset);
+  }
+  if (offset < 0 || offset > buffer.length) {
+    throw outOfRange("offset", `>= 0 && <= ${buffer.length}`, offset);
+  }
+  if (typeof length !== "number" || Number.isNaN(length) || length < 0 || length > buffer.length - offset) {
+    throw outOfRange("length", `>= 0 && <= ${buffer.length - offset}`, length);
+  }
+}
+
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
 function toPath(p) {
@@ -290,12 +310,14 @@ const nodeFs = {
     // Options-object overload: readSync(fd, buffer, { offset, length, position }).
     if (offset != null && typeof offset === "object") {
       const o = offset;
-      offset = o.offset || 0;
+      offset = o.offset == null ? 0 : o.offset;
       length = o.length == null ? buffer.length - offset : o.length;
       position = o.position == null ? null : o.position;
+    } else {
+      offset = offset == null ? 0 : offset;
+      if (length == null) length = buffer.length - offset;
     }
-    offset = offset || 0;
-    if (length == null) length = buffer.length - offset;
+    validateReadBounds(buffer, offset, length);
     const pos = position == null ? -1 : position;
     const bytes = __fs_native.preadSync(fd, length, pos);
     buffer.set(bytes, offset);
@@ -437,12 +459,13 @@ nodeFs.read = function (fd, a, b, c, d, e) {
     cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.length; position = null;
   } else if (a != null && typeof a === "object" && !ArrayBuffer.isView(a)) {
     const o = a; buffer = o.buffer || Buffer.alloc(16384);
-    offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
+    offset = o.offset == null ? 0 : o.offset; length = o.length == null ? buffer.length - offset : o.length;
     position = o.position == null ? null : o.position; cb = b;
   } else {
-    buffer = a; offset = b || 0; length = c == null ? buffer.length - offset : c;
+    buffer = a; offset = b == null ? 0 : b; length = c == null ? buffer.length - offset : c;
     position = d == null ? null : d; cb = e;
   }
+  validateReadBounds(buffer, offset, length);
   process.nextTick(() => {
     try { const n = nodeFs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); }
     catch (err) { cb(err); }
@@ -968,7 +991,7 @@ class FileHandle {
       try {
         if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
           const o = buffer; buffer = o.buffer || Buffer.alloc(16384);
-          offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
+          offset = o.offset == null ? 0 : o.offset; length = o.length == null ? buffer.length - offset : o.length;
           position = o.position == null ? null : o.position;
         }
         const bytesRead = nodeFs.readSync(this.fd, buffer, offset, length, position);
