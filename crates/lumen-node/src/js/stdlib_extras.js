@@ -732,10 +732,13 @@ __builtins.set("sys", __builtins.get("util"));
   // Real state, no real source-map support yet: toggle the flag setSourceMapsEnabled reads back.
   proc.setSourceMapsEnabled = function (val) { proc.sourceMapsEnabled = !!val; };
 
-  // Native OS process counters. Heap-specific fields stay zero until the engine exposes allocator
-  // accounting, while RSS/CPU/resource counters are real getrusage(2) measurements.
+  // The managed heap has no byte counter yet. ArrayBuffer storage is one known
+  // part of external memory; RSS/CPU/resource counters come from native metrics.
   const metrics = () => proc._nativeMetrics();
-  const memoryUsage = () => ({ rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
+  const memoryUsage = () => {
+    const arrayBuffers = __node.arrayBufferStorageBytes();
+    return { rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: arrayBuffers, arrayBuffers };
+  };
   memoryUsage.rss = () => metrics()[0];
   proc.memoryUsage = memoryUsage;
   proc.availableMemory = () => metrics()[14];
