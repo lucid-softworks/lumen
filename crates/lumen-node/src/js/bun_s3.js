@@ -49,6 +49,12 @@
     if (config.sessionToken && !presign) headers["x-amz-security-token"] = config.sessionToken;
     const payloadHash = presign ? "UNSIGNED-PAYLOAD" : hexHash(payload);
     if (!presign) { headers["x-amz-content-sha256"] = payloadHash; headers["x-amz-date"] = time; }
+    // Reuse the payload digest for the signed S3 checksum. Object Lock
+    // requires a checksum in addition to the SigV4 payload hash.
+    if (!presign && method === "PUT") {
+      headers["x-amz-checksum-sha256"] = Buffer.from(payloadHash, "hex").toString("base64");
+      headers["x-amz-sdk-checksum-algorithm"] = "SHA256";
+    }
     const headerNames = Object.keys(headers).sort();
     const signedHeaders = headerNames.join(";");
     const canonicalHeaders = headerNames.map(name => `${name}:${String(headers[name]).trim().replace(/\s+/g, " ")}\n`).join("");
