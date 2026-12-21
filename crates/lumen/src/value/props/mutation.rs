@@ -5,6 +5,32 @@ use crate::value::{canonical_index, Property, Value};
 use std::rc::Rc;
 
 impl Props {
+    pub(crate) fn set_array_integrity(&mut self, freeze: bool) {
+        self.note_descriptor_change();
+        if freeze {
+            // The numeric mirror assumes all indexed data is writable.
+            self.mirror_invalidate();
+        }
+        let restrict = |p: &mut Property| {
+            p.set_configurable(false);
+            if freeze && !p.accessor() {
+                p.set_writable(false);
+            }
+        };
+        if let Some(packed) = self.elems.packed_slice_mut() {
+            for p in packed {
+                if !p.is_hole() {
+                    restrict(p);
+                }
+            }
+        }
+        for (key, p) in self.entries.iter_mut() {
+            if !crate::interpreter::Interp::is_private_key(key) {
+                restrict(p);
+            }
+        }
+    }
+
     /// Whether adding `key` should create the string-key hash index. Dense array elements already
     /// have O(1) lookup through `elems`, so counting them toward the generic-map threshold creates
     /// a redundant hash table for every modest-sized array. Sparse elements, however, may
