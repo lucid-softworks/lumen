@@ -75,7 +75,7 @@ impl Pools {
         let mut backup = None;
         // Only hedge a public, idempotent registry GET before headers. Never
         // open a new connection for a backup or replay delivered body bytes.
-        let delay = origin.delay();
+        let delay = origin.delay(gzip);
         let eligible = self.hedge
             && origin.credits.load(Relaxed) != 0
             && matches!(url.host.as_str(), "registry.npmjs.org" | "npm.jsr.io")
@@ -128,6 +128,7 @@ impl Pools {
             return Err("response body too large".into());
         }
         origin.observe(start.elapsed());
+        primary.start_body(start.elapsed(), headers.length.unwrap_or(0));
         Ok(Some(Response {
             request: primary,
             coding: headers.coding,
@@ -165,6 +166,20 @@ impl Origin {
             return None;
         }
         let at = self.next.fetch_add(1, Relaxed) % self.lanes.len();
+        // Rotate the starting point for ties. Start each connection once,
+        // then prefer the least predicted delay among negotiated sockets.
+        if self.lanes[at].get().is_some() {
+            return self
+                .lanes
+                .iter()
+                .cycle()
+                .skip(at)
+                .take(self.lanes.len())
+                .filter_map(|s| s.get()?.as_ref())
+                .filter(|l| !l.dead.load(Relaxed))
+                .min_by_key(|l| l.cost())
+                .cloned();
+        }
         self.lanes[at]
             .get_or_init(|| {
                 let opened = Lane::connect(pool, url);
@@ -186,12 +201,18 @@ impl Origin {
             },
             Relaxed,
         );
-        if self.completed.fetch_add(1, Relaxed) % 64 == 63 {
+        if self.completed.fetch_add(1, Relaxed) % 24 == 23 {
             self.credits.store(1, Relaxed);
         }
     }
-    fn delay(&self) -> Duration {
-        Duration::from_millis((self.latency.load(Relaxed) * 4).clamp(60, 1000) as u64)
+    fn delay(&self, metadata: bool) -> Duration {
+        // A metadata stall holds up a whole dependency level.
+        let ms = self.latency.load(Relaxed);
+        Duration::from_millis(if metadata {
+            (ms * 2).clamp(35, 350)
+        } else {
+            (ms * 3).clamp(45, 600)
+        } as u64)
     }
     fn spare(&self, primary: &Arc<Lane>) -> Option<Arc<Lane>> {
         if self.credits.load(Relaxed) == 0 {
@@ -201,11 +222,17 @@ impl Origin {
             .lanes
             .iter()
             .filter_map(|slot| slot.get()?.as_ref())
-            .find(|l| !Arc::ptr_eq(l, primary) && l.busy.load(Relaxed) == 0)?;
+            .filter(|l| {
+                !Arc::ptr_eq(l, primary) && !l.dead.load(Relaxed) && l.busy.load(Relaxed) < 3
+            })
+            .min_by_key(|l| l.cost())?;
         if self.hedging.swap(true, Relaxed) {
             return None;
         }
-        self.credits.store(0, Relaxed);
+        if self.credits.swap(0, Relaxed) == 0 {
+            self.hedging.store(false, Relaxed);
+            return None;
+        }
         Some(other.clone())
     }
 }
@@ -214,6 +241,10 @@ struct Lane {
     commands: mpsc::Sender<Command>,
     notify: ready::Notify,
     busy: AtomicUsize,
+    header_ms: AtomicUsize,
+    bytes_left: AtomicUsize,
+    bytes_per_ms: AtomicUsize,
+    dead: Arc<AtomicBool>,
 }
 type Token = Arc<()>;
 struct Reply {
@@ -233,7 +264,25 @@ enum Command {
     Stop,
 }
 
+fn smooth(metric: &AtomicUsize, sample: usize) {
+    let old = metric.load(Relaxed);
+    metric.store(
+        if old == 0 {
+            sample
+        } else {
+            (old * 7 + sample).div_ceil(8)
+        },
+        Relaxed,
+    );
+}
+
 impl Lane {
+    fn cost(&self) -> usize {
+        let latency = self.header_ms.load(Relaxed).max(1);
+        let queued = self.bytes_left.load(Relaxed) / self.bytes_per_ms.load(Relaxed).max(1024);
+        latency + self.busy.load(Relaxed) * (latency / 4 + 2) + queued.min(250)
+    }
+
     fn connect(pool: &RegistryClient, url: &url::Url) -> Result<Self, String> {
         let tcp = super::tcp(url, Some(pool))?;
         let (notify, ready) = ready::Ready::new(&tcp).map_err(|e| e.to_string())?;
@@ -257,10 +306,14 @@ impl Lane {
             return Err("HTTP/2 not negotiated".into());
         }
         let (commands, rx) = mpsc::channel();
+        let dead = Arc::new(AtomicBool::new(false));
+        let closed = dead.clone();
         std::thread::Builder::new()
             .name("registry-h2".into())
             .spawn(move || {
-                if let Err(error) = wire::run(stream, ready, rx) {
+                let result = wire::run(stream, ready, rx);
+                closed.store(true, Relaxed);
+                if let Err(error) = result {
                     if std::env::var_os("LUMEN_HTTP_TRACE").is_some() {
                         eprintln!("registry HTTP/2: {error}");
                     }
@@ -271,6 +324,10 @@ impl Lane {
             commands,
             notify,
             busy: 0.into(),
+            header_ms: 0.into(),
+            bytes_left: 0.into(),
+            bytes_per_ms: 0.into(),
+            dead,
         })
     }
     fn send(&self, cmd: Command) -> bool {
@@ -294,6 +351,9 @@ impl Lane {
             lane: self.clone(),
             token,
             finished: false,
+            remaining: 0,
+            received: 0,
+            since: Instant::now(),
         })
     }
 }
@@ -306,11 +366,36 @@ struct Request {
     lane: Arc<Lane>,
     token: Token,
     finished: bool,
+    remaining: usize,
+    received: usize,
+    since: Instant,
+}
+impl Request {
+    fn start_body(&mut self, elapsed: Duration, len: usize) {
+        smooth(
+            &self.lane.header_ms,
+            elapsed.as_millis().clamp(1, 1000) as usize,
+        );
+        self.since = Instant::now();
+        self.remaining = len;
+        self.lane.bytes_left.fetch_add(len, Relaxed);
+    }
+    fn advance(&mut self, n: usize) {
+        self.received += n;
+        let credited = n.min(self.remaining);
+        self.remaining -= credited;
+        self.lane.bytes_left.fetch_sub(credited, Relaxed);
+    }
 }
 impl Drop for Request {
     fn drop(&mut self) {
         if !self.finished {
             self.lane.send(Command::Cancel(self.token.clone()));
+        }
+        self.lane.bytes_left.fetch_sub(self.remaining, Relaxed);
+        if self.finished && self.received >= 16384 {
+            let rate = self.received / self.since.elapsed().as_millis().clamp(1, 60000) as usize;
+            smooth(&self.lane.bytes_per_ms, rate);
         }
         self.lane.busy.fetch_sub(1, Relaxed);
     }
@@ -342,6 +427,7 @@ impl Read for Response {
                 .body
                 .recv_timeout(TIMEOUT)
                 .map_err(|_| io::Error::other("incomplete HTTP/2 body"))?;
+            self.request.advance(next.len());
             self.done = next.is_empty();
             self.request.finished = self.done;
             self.chunk = io::Cursor::new(next);
@@ -365,18 +451,18 @@ mod tests {
     fn hedge_budget_does_not_accumulate_or_ignore_latency() {
         let origin = Origin::new(64);
         assert_eq!(origin.lanes.len(), 8);
-        assert_eq!(origin.delay(), Duration::from_millis(60));
-        for _ in 0..63 {
+        assert_eq!(origin.delay(false), Duration::from_millis(45));
+        for _ in 0..23 {
             origin.observe(Duration::from_millis(40));
         }
         assert_eq!(origin.credits.load(Relaxed), 0);
-        assert_eq!(origin.delay(), Duration::from_millis(160));
+        assert_eq!(origin.delay(false), Duration::from_millis(120));
         origin.observe(Duration::from_millis(40));
         assert_eq!(origin.credits.load(Relaxed), 1);
         for _ in 0..128 {
             origin.observe(Duration::from_secs(2));
         }
         assert_eq!(origin.credits.load(Relaxed), 1);
-        assert_eq!(origin.delay(), Duration::from_secs(1));
+        assert_eq!(origin.delay(false), Duration::from_millis(600));
     }
 }

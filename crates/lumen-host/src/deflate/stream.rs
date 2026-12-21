@@ -83,20 +83,42 @@ impl CodeReader for BitReader<'_> {
     }
 }
 
+/// A decoded span with up to 32 KiB of private DEFLATE history.
+/// The consumer can borrow the span or transfer its backing allocation
+/// to a worker in exchange for a recycled buffer.
+pub struct DecodedChunk<'a> {
+    data: &'a mut Vec<u8>,
+    start: usize,
+}
+impl DecodedChunk<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[self.start..]
+    }
+    pub fn exchange(self, mut spare: Vec<u8>) -> (Vec<u8>, usize) {
+        spare.clear();
+        spare.extend_from_slice(&self.data[self.data.len().saturating_sub(32768)..]);
+        (std::mem::replace(self.data, spare), self.start)
+    }
+}
+
 struct Window<'a> {
     data: Vec<u8>,
     sent: usize,
     limit: usize,
-    emit: &'a mut dyn FnMut(&[u8]) -> Result<(), String>,
+    emit: &'a mut dyn FnMut(DecodedChunk<'_>) -> Result<(), String>,
 }
 
 impl Window<'_> {
     fn flush(&mut self) -> Result<(), String> {
-        (self.emit)(&self.data[self.sent..])?;
+        let before = self.data.len();
+        (self.emit)(DecodedChunk {
+            data: &mut self.data,
+            start: self.sent,
+        })?;
         // Only the last 32 KiB can be referenced by subsequent matches.
         let discard = self.data.len().saturating_sub(32768);
         self.data.drain(..discard);
-        self.limit -= discard;
+        self.limit -= before - self.data.len();
         self.sent = self.data.len();
         Ok(())
     }
@@ -151,7 +173,7 @@ fn inflate_block(
 fn inflate_to(
     reader: &mut BitReader,
     limit: usize,
-    emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    emit: &mut dyn FnMut(DecodedChunk<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     thread_local! {
         static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -220,6 +242,15 @@ pub fn gzip_stream(
     limit: usize,
     mut emit: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    gzip_chunks(input, limit, |chunk| emit(chunk.bytes()))
+}
+
+/// Like gzip_stream, with ownership transfer for pipelined consumers.
+pub fn gzip_chunks(
+    input: &mut dyn std::io::Read,
+    limit: usize,
+    mut emit: impl FnMut(DecodedChunk<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::Read;
     let mut reader = BitReader::new(input);
     let mut header = [0; 10];
@@ -256,8 +287,8 @@ pub fn gzip_stream(
     let mut crc = 0;
     let mut size = 0u32;
     inflate_to(&mut reader, limit, &mut |bytes| {
-        crc = crc32_from(crc, bytes);
-        size = size.wrapping_add(bytes.len() as u32);
+        crc = crc32_from(crc, bytes.bytes());
+        size = size.wrapping_add(bytes.bytes().len() as u32);
         emit(bytes)
     })?;
     reader.align_to_byte();
@@ -353,5 +384,27 @@ mod tests {
         gzip_stream(&mut data.as_slice(), 6, |_| Ok(())).unwrap();
         data[10] ^= 1;
         assert!(gzip_stream(&mut data.as_slice(), 6, |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn exchanged_buffers_preserve_history_limits_and_crc() {
+    let bytes: Vec<u8> = (0..900_000).map(|i| (i % 251) as u8).collect();
+    let gz = super::gzip_compress(&bytes);
+    for limit in [bytes.len(), bytes.len() - 1] {
+        let mut spare = Vec::new();
+        let mut out = Vec::new();
+        let res = gzip_chunks(&mut gz.as_slice(), limit, |chunk| {
+            let (data, start) = chunk.exchange(std::mem::take(&mut spare));
+            out.extend_from_slice(&data[start..]);
+            spare = data;
+            Ok(())
+        });
+        if limit == bytes.len() {
+            res.unwrap();
+            assert_eq!(out, bytes);
+        } else {
+            assert!(res.is_err());
+        }
     }
 }

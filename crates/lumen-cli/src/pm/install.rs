@@ -98,6 +98,45 @@ fn package_path(id: &str) -> Result<PathBuf> {
         .join(name))
 }
 
+// Largest jobs first, preserving resolver order for equal estimates.
+type ArchiveJob = (usize, std::cmp::Reverse<usize>, String, String, String);
+
+#[derive(Default)]
+struct ArchiveQueue {
+    pending: std::collections::BinaryHeap<ArchiveJob>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Downloads {
+    queue: std::sync::Mutex<ArchiveQueue>,
+    ready: std::sync::Condvar,
+}
+
+impl Downloads {
+    fn enqueue(&self, job: ArchiveJob) {
+        self.queue.lock().unwrap().pending.push(job);
+        self.ready.notify_one();
+    }
+    fn take(&self) -> Option<ArchiveJob> {
+        self.ready
+            .wait_while(self.queue.lock().unwrap(), |q| {
+                q.pending.is_empty() && !q.closed
+            })
+            .unwrap()
+            .pending
+            .pop()
+    }
+    fn close(&self, discard: bool) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.closed = true;
+        if discard {
+            queue.pending.clear();
+        }
+        self.ready.notify_all();
+    }
+}
+
 pub(super) struct Build {
     stage: Stage,
     changed: bool,
@@ -131,8 +170,8 @@ impl Build {
         frozen: bool,
     ) -> Result<Graph> {
         use std::sync::{mpsc, Mutex};
-        let (send, receive) = mpsc::channel::<(String, String, String)>();
-        let queue = Mutex::new(receive);
+        let queue = Downloads::default();
+        let history = store.join("index").read_dir()?.next().is_some();
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
         let offline = registry.offline;
@@ -154,7 +193,7 @@ impl Build {
         std::thread::scope(|scope| {
             let mut downloads = Vec::new();
             let mut extractors = Vec::new();
-            let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
+            let result = registry.resolve(graph, old, frozen, |id, pkg, new, cost| {
                 self.changed |= new;
                 scheduled += 1;
                 if extractors.len() < workers.extractors(scheduled) {
@@ -165,6 +204,9 @@ impl Build {
                         let Ok((id, integrity, target, source)) = next else {
                             return;
                         };
+                        if source.is_ok() {
+                            workers.network.backlog(false, workers.files);
+                        }
                         let records = source
                             .and_then(|source| {
                                 let body = store::install(
@@ -187,8 +229,7 @@ impl Build {
                     let (queue, workers, tree) = (&queue, &workers, &tree);
                     downloads.push(scope.spawn(move || -> Result<()> {
                         loop {
-                            let next = queue.lock().unwrap().recv();
-                            let Ok((id, tarball, integrity)) = next else {
+                            let Some((_, _, id, tarball, integrity)) = queue.take() else {
                                 return Ok(());
                             };
                             let target = package_path(&id)?;
@@ -200,6 +241,7 @@ impl Build {
                                 &tree.join(&target),
                                 offline,
                                 |source| {
+                                    workers.network.backlog(true, workers.files);
                                     deliver
                                         .send((
                                             id.clone(),
@@ -218,11 +260,21 @@ impl Build {
                         }
                     }));
                 }
-                send.send((id.to_owned(), pkg.tarball.clone(), pkg.integrity.clone()))
-                    .map_err(|_| "download queue closed")?;
+                let estimate = if history && cost == 0 {
+                    store::estimate(store, &pkg.integrity)
+                } else {
+                    cost
+                };
+                queue.enqueue((
+                    estimate,
+                    std::cmp::Reverse(scheduled),
+                    id.to_owned(),
+                    pkg.tarball.clone(),
+                    pkg.integrity.clone(),
+                ));
                 Ok(())
             });
-            drop(send);
+            queue.close(result.is_err());
             drop(deliver);
             drop(finished);
             let mut graph = result?;
@@ -402,4 +454,23 @@ fn failed_swap_restores_previous_files() {
             .is_err());
     }
     assert_eq!(fs::read_to_string(original).unwrap(), "old");
+}
+
+#[test]
+fn downloads_prefer_cost_and_preserve_order_for_ties() {
+    let queue = Downloads::default();
+    for (i, cost) in [0, 25, 50, 25].into_iter().enumerate() {
+        queue.enqueue((
+            cost,
+            std::cmp::Reverse(i),
+            i.to_string(),
+            String::new(),
+            String::new(),
+        ));
+    }
+    queue.close(false);
+    let ids: Vec<_> = std::iter::from_fn(|| queue.take())
+        .map(|job| job.2)
+        .collect();
+    assert_eq!(ids, ["2", "1", "3", "0"]);
 }

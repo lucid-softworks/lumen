@@ -7,7 +7,7 @@ mod encode;
 mod stream;
 use std::cell::RefCell;
 use std::sync::OnceLock;
-pub use stream::gzip_stream;
+pub use stream::{gzip_chunks, gzip_stream, DecodedChunk};
 
 // ---- checksums --------------------------------------------------------------------------------
 
