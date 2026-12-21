@@ -1411,6 +1411,8 @@ pub struct ClassInfo {
     pub field_env: Env,
     /// True if the class has an `extends` clause (derived: `this` is set up by `super()`).
     pub derived: bool,
+    /// A synthesized derived constructor only forwards the original arguments.
+    pub implicit_super: bool,
     /// Instance initializers registered by decorators via `context.addInitializer`, run on each new
     /// instance after its fields are set, with `this` = the instance.
     pub instance_initializers: Vec<Value>,
