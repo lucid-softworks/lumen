@@ -10,6 +10,10 @@ class TextEncoder {
 }
 
 class TextDecoder {
+  // The incomplete sequence held back by the last streaming call, if any.
+  #pending = null;
+  // Whether this stream has produced output, after which U+FEFF is ordinary text.
+  #started = false;
   constructor(label = "utf-8", options = {}) {
     const l = String(label).toLowerCase();
     if (l !== "utf-8" && l !== "utf8" && l !== "unicode-1-1-utf-8") {
@@ -20,14 +24,32 @@ class TextDecoder {
     this.fatal = !!options.fatal;
     this.ignoreBOM = !!options.ignoreBOM;
   }
-  decode(input) {
-    if (input === undefined) return "";
-    if (input instanceof ArrayBuffer) input = new Uint8Array(input);
-    else if (input instanceof DataView) {
+  decode(input, options) {
+    const stream = !!options?.stream;
+    if (input === undefined) input = new Uint8Array(0);
+    else if (input instanceof ArrayBuffer) input = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input)) {
       input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else throw new TypeError("TextDecoder.decode expects a BufferSource");
+    if (this.#pending) {
+      const joined = new Uint8Array(this.#pending.length + input.length);
+      joined.set(this.#pending);
+      joined.set(input, this.#pending.length);
+      input = joined;
+      this.#pending = null;
     }
+    if (stream) {
+      const held = __encoding.incompleteSuffix(input);
+      if (held) {
+        // Copy the tail because the caller may reuse its buffer for the next chunk.
+        this.#pending = input.slice(input.length - held);
+        input = input.subarray(0, input.length - held);
+      }
+    }
+    const atStart = !this.#started;
+    this.#started = stream && (this.#started || input.length > 0);
     let s = __encoding.decode(input, this.fatal);
-    if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    if (atStart && !this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
   }
 }
