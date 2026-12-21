@@ -64,21 +64,30 @@ fn try_dense_with_limit(
 
     let outputs = {
         let b = array.borrow();
-        let mut outputs = Vec::with_capacity(len);
-        // Validate the entire walk before cloning anything. Holes and accessors can
-        // consult the prototype chain or execute JS, so they stay on the slow path.
-        for index in 0..len {
-            let Some(property) = b.props.get_index(index as u32) else {
+        if len > LIMIT {
+            // The dense range reader validates own data slots and copies a
+            // packed run directly. Other layouts retain the iterator fallback.
+            let Some(values) = b.props.dense_range(0, len) else {
                 return Ok(None);
             };
-            if property.accessor() {
-                return Ok(None);
+            values
+        } else {
+            let mut outputs = Vec::with_capacity(len);
+            // Validate the entire walk before cloning anything. Holes and accessors can
+            // consult the prototype chain or execute JS, so they stay on the slow path.
+            for index in 0..len {
+                let Some(property) = b.props.get_index(index as u32) else {
+                    return Ok(None);
+                };
+                if property.accessor() {
+                    return Ok(None);
+                }
             }
+            for index in 0..len {
+                outputs.push(b.props.get_index(index as u32).unwrap().value());
+            }
+            outputs
         }
-        for index in 0..len {
-            outputs.push(b.props.get_index(index as u32).unwrap().value());
-        }
-        outputs
     };
 
     // The replaced protocol calls values once, then next once per element and once

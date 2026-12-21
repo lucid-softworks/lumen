@@ -117,6 +117,18 @@ pub(super) fn append_items(array: Value, values: Vec<Value>) -> Value {
             unreachable!("private literal length")
         };
         let mut index = length as usize;
+        // A failed packed extension leaves the iterator untouched, so sparse
+        // destinations still receive every element through the ordinary path.
+        let mut values = values.into_iter();
+        if values.len() > 16
+            && object
+                .props
+                .extend_packed_at(Some(index), values.by_ref().map(Property::plain))
+                .is_some()
+        {
+            drop(object);
+            return array;
+        }
         for value in values {
             // Create own properties; inherited indexed setters must never run.
             let property = Property::plain(value);
@@ -144,6 +156,33 @@ pub(super) fn append_items(array: Value, values: Vec<Value>) -> Value {
 mod tests {
     use super::*;
     use crate::{Completion, Engine};
+
+    #[test]
+    fn large_spreads_preserve_prefix_and_shallow_copy_semantics() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(
+                    r#"
+                function copy(xs) { return [0, ...xs, 99]; }
+                const xs = Array.from({length: 64}, (_, i) => ({i}));
+                const ys = copy(xs);
+                xs[0].i = 42;
+                xs[1] = null;
+                ys.length === 66 && ys[0] === 0 && ys[1].i === 42 &&
+                    ys[2].i === 1 && ys[65] === 99
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(
+                matches!(result, Completion::Value(ref v) if v == "true"),
+                "{tier:?}"
+            );
+        }
+    }
 
     #[test]
     fn literal_appends_preserve_dense_and_sparse_storage() {
