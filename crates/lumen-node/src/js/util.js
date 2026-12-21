@@ -151,9 +151,21 @@ function deprecate(fn, msg, code) {
 
 const kCustomPromisify = Symbol.for("nodejs.util.promisify.custom");
 
+function markPromisified(fn) {
+  // A second promisify() must return this promise implementation, not wait for another callback.
+  return Object.defineProperty(fn, kCustomPromisify, {
+    value: fn, enumerable: false, writable: false, configurable: true,
+  });
+}
+
 function promisify(original) {
   if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
-  if (original[kCustomPromisify]) return original[kCustomPromisify];
+  const custom = original[kCustomPromisify];
+  if (custom) {
+    if (typeof custom !== "function")
+      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "util.promisify.custom" property must be of type function');
+    return markPromisified(custom);
+  }
   function fn(...args) {
     return new Promise((resolve, reject) => {
       original.call(this, ...args, (err, ...values) => {
@@ -163,7 +175,7 @@ function promisify(original) {
     });
   }
   Object.setPrototypeOf(fn, Object.getPrototypeOf(original));
-  return fn;
+  return markPromisified(fn);
 }
 promisify.custom = kCustomPromisify;
 
