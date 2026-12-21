@@ -84,8 +84,24 @@ function loadAsDirectory(dir) {
   return loadAsFile(path.join(dir, "index"));
 }
 
-// Classify only whole dot segments without decoding while selecting the target.
+// Check complete path segments before selecting a target. Decoding here is only
+// for recognizing reserved names; the original target is still used for lookup.
 const PACKAGE_EXPORT_DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
+
+const decodePackageSegment = decodeURIComponent;
+
+function invalidPackageExportSegment(segment) {
+  if (PACKAGE_EXPORT_DOT_SEGMENT.test(segment) || segment.toLowerCase() === "node_modules") {
+    return true;
+  }
+  if (!segment.includes("%")) return false;
+  try {
+    return decodePackageSegment(segment).toLowerCase() === "node_modules";
+  } catch {
+    // Leave malformed escapes to the existing URL-to-path conversion step.
+    return false;
+  }
+}
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
 function packageExport(map, key, manifest) {
@@ -94,8 +110,8 @@ function packageExport(map, key, manifest) {
     return resolveExports(target, value => {
       const entry = typeof value === "string" &&
         (capture === undefined ? value : value.replaceAll("*", () => capture));
-      if (!entry || !entry.startsWith("./") || entry.slice(2).split(/[\/\\]/).some(p =>
-          PACKAGE_EXPORT_DOT_SEGMENT.test(p) || p.toLowerCase() === "node_modules")) {
+      if (!entry || !entry.startsWith("./") ||
+          entry.slice(2).split(/[\/\\]/).some(invalidPackageExportSegment)) {
         throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
           { code: "ERR_INVALID_PACKAGE_TARGET" });
       }
@@ -161,7 +177,7 @@ function loadNodeModules(name, start) {
           throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
             { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
         }
-        const target = entry.includes("%")
+        const target = /[%?#]/.test(entry)
           ? packageExportFilename(root, entry, manifest)
           : path.join(root, entry);
         if (readIfFile(target)) return target;

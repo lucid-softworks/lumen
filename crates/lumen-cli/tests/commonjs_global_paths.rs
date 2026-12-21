@@ -148,7 +148,7 @@ fn export_arrays_select_targets_before_checking_files() {
 }
 
 #[test]
-fn package_exports_open_encoded_filenames_at_either_root() {
+fn package_export_urls_resolve_filenames_at_either_root() {
     let dir =
         std::env::temp_dir().join(format!("lumen export filenames # % {}", std::process::id()));
     let app = dir.join("app");
@@ -166,6 +166,10 @@ fn package_exports_open_encoded_filenames_at_either_root() {
                 Some(("literal%name.cjs", 44)),
             ),
             ("missing", "./absent%20file.cjs", None),
+            ("query", "./query.cjs?x=1", Some(("query.cjs", 45))),
+            ("fragment", "./fragment.cjs#x", Some(("fragment.cjs", 46))),
+            ("missing-query", "./missing-query.cjs?x=1", None),
+            ("missing-fragment", "./missing-fragment.cjs#x", None),
         ] {
             let package = root.join(format!("{prefix}-{name}"));
             fs::create_dir_all(&package).unwrap();
@@ -184,7 +188,8 @@ fn package_exports_open_encoded_filenames_at_either_root() {
         app.join("check.cjs"),
         r#"
         for (const prefix of ['local', 'global']) {
-            for (const name of ['dot', 'space', 'percent', 'missing']) {
+            for (const name of ['dot', 'space', 'percent', 'missing',
+                                'query', 'fragment', 'missing-query', 'missing-fragment']) {
                 try { console.log(require(prefix + '-' + name)); }
                 catch (err) { console.log(err.code); }
             }
@@ -200,8 +205,21 @@ fn package_exports_open_encoded_filenames_at_either_root() {
         .unwrap();
     fs::remove_dir_all(dir).unwrap();
     assert!(output.status.success(), "{output:?}");
+    let expected = [
+        "41",
+        "43",
+        "44",
+        "MODULE_NOT_FOUND",
+        "45",
+        "46",
+        "MODULE_NOT_FOUND",
+        "MODULE_NOT_FOUND",
+    ];
     assert_eq!(
-        output.stdout,
-        b"41\n43\n44\nMODULE_NOT_FOUND\n41\n43\n44\nMODULE_NOT_FOUND\n"
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        expected.repeat(2)
     );
 }
