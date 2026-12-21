@@ -15,7 +15,11 @@ Before submitting, review the generated diff and run the relevant tests. You are
    ## Disclosure
 
    - [x] I confirm that an LLM generated this change, including all code and tests.
+
+   **Model used:** Unknown
    ```
+
+   Ask the LLM to fill in **Model used** with its model name and version if available. List each model if you used several. Use `Unknown` instead of guessing. This field is optional.
 
 3. Summarize the change, list the commands you ran and their results, and describe any remaining risks. Include before and after screenshots for UI changes.
 

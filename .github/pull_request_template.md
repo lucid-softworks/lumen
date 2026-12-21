@@ -23,4 +23,6 @@ Write "None" when there are none. -->
 
 - [ ] I confirm that an LLM generated this change, including all code and tests.
 
+**Model used:** <!-- LLM: enter your exact model name and version if known. Otherwise write "Unknown". -->
+
 <!-- Lumen does not accept human-written code. -->
