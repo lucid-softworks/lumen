@@ -11,6 +11,32 @@ const params = new URLSearchParams(pairs());
 assert.deepEqual(params.getAll("topic"), ["js", "rust"]);
 assert.equal(params.toString(), "topic=js&topic=rust");
 
+const steps = [];
+let key = "before";
+function* changingPair() {
+  yield {
+    toString() {
+      steps.push("convert key");
+      return key;
+    },
+  };
+  steps.push("resume after key");
+  key = "after";
+  yield {
+    toString() {
+      steps.push("convert value");
+      return "1";
+    },
+  };
+  steps.push("resume after value");
+}
+assert.equal(
+  new URLSearchParams([changingPair()]).toString(),
+  "before=1",
+  "convert the yielded key before resuming the pair",
+);
+assert.deepEqual(steps, ["convert key", "resume after key", "convert value", "resume after value"]);
+
 const clone = new URLSearchParams(params);
 params.append("topic", "go");
 assert.deepEqual(clone.getAll("topic"), ["js", "rust"]);

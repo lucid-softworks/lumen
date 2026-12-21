@@ -62,13 +62,15 @@ class URLSearchParams {
         // Reuse the retrieved method with its original receiver.
         const entries = { [Symbol.iterator]: () => Reflect.apply(iterator, init, []) };
         for (const pair of entries) {
-          const tuple = pair !== null && (typeof pair === "object" || typeof pair === "function")
-            ? [...pair]
-            : [];
+          const tuple = [];
+          if (pair !== null && (typeof pair === "object" || typeof pair === "function")) {
+            // Convert each item before advancing the iterator, which can mutate it.
+            for (const item of pair) tuple.push(String(item));
+          }
           if (tuple.length !== 2) {
             throw new TypeError("URLSearchParams: each init pair needs exactly two items");
           }
-          this._list.push([String(tuple[0]), String(tuple[1])]);
+          this._list.push(tuple);
         }
       }
     }
