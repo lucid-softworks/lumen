@@ -67,6 +67,7 @@ pub fn extension() -> Extension {
                     "readBytes" (1) => op_read_bytes,
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
+                    "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
@@ -209,6 +210,14 @@ fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
 fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     Ok(Value::Bool(Path::new(&p).is_file()))
+}
+
+fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let names = match args {
+        [cutoff, Value::Num(limit), ..] => ctx.stack_frame_names_above(cutoff, *limit as usize),
+        _ => Vec::new(),
+    };
+    Ok(ctx.make_array(names))
 }
 
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

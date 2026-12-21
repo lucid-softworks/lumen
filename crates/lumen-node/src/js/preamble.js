@@ -22,20 +22,14 @@ if (typeof globalThis.global === "undefined") {
   globalThis.global = globalThis;
 }
 
-// V8's `Error.captureStackTrace` / `Error.prepareStackTrace` / CallSite API. The engine does not
-// implement these (grep confirms: no such symbol), and this preamble runs once — so we define them
-// outright rather than guarding on `typeof`. They are pervasive in the Node ecosystem: http-errors
-// and depd build Error subclasses with captureStackTrace, and depd reads *structured* frames
-// (a `prepareStackTrace` hook receiving CallSite objects it calls `.getFileName()`/`.getLineNumber()`
-// on). lumen has no per-frame source info, so we hand back placeholder CallSites — enough that the
-// deprecation machinery runs (with a `<lumen>` location) instead of crashing. `.stack` stays a
-// normal string when no custom `prepareStackTrace` hook is installed.
+// Explicit capture snapshots function names now and formats them when stack is read.
+// Reflected frames have no source positions, so keep the fallback location for CallSites.
 Error.stackTraceLimit = 10;
-const makeCallSite = () => ({
+const makeCallSite = name => ({
   getThis: () => undefined,
   getTypeName: () => null,
   getFunction: () => undefined,
-  getFunctionName: () => null,
+  getFunctionName: () => name,
   getMethodName: () => null,
   getFileName: () => "<lumen>",
   getLineNumber: () => 0,
@@ -46,16 +40,27 @@ const makeCallSite = () => ({
   isNative: () => false,
   isConstructor: () => false,
   isAsync: () => false,
-  toString: () => "<lumen>:0:0",
+  toString: () => name ? `${name} (<lumen>:0:0)` : "<lumen>:0:0",
 });
-Error.captureStackTrace = function (target, _ctorOpt) {
-  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, makeCallSite);
+Error.captureStackTrace = function captureStackTrace(target, ctorOpt) {
+  const cutoff = typeof ctorOpt === "function" ? ctorOpt : captureStackTrace;
+  const limit = Error.stackTraceLimit;
+  const sites = typeof limit === "number" ? __node.stackFrameNames(cutoff, limit) : undefined;
+  if (sites) {
+    for (let i = 0; i < sites.length; i++) sites[i] = makeCallSite(sites[i]);
+  }
   Object.defineProperty(target, "stack", {
     configurable: true,
     get() {
+      if (!sites) return undefined;
       const prepare = Error.prepareStackTrace;
       if (typeof prepare === "function") return prepare(target, sites);
-      return `${target.name || "Error"}: ${target.message || ""}\n    at <lumen>:0:0`;
+      const name = target.name || "Error";
+      const message = target.message;
+      const header = message ? `${name}: ${message}` : name;
+      let frames = "";
+      for (let i = 0; i < sites.length; i++) frames += `\n    at ${sites[i]}`;
+      return header + frames;
     },
     set(value) {
       Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
