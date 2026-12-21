@@ -372,6 +372,7 @@ function on(emitter, event, options = {}) {
     else error = err;
     cleanup();
     finished = true;
+    for (const p of pending.splice(0)) p.resolve({ value: undefined, done: true });
   };
   const onClose = () => iterator.return();
   const onAbort = () => onError(abortErr(signal));
