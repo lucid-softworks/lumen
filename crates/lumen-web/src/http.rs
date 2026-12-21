@@ -26,12 +26,33 @@ const MAX_REDIRECTS: usize = 5;
 /// Response-body cap so a hostile server can't balloon the worker (32 MiB).
 const MAX_BODY: u64 = 32 << 20;
 
+#[derive(Debug)]
+pub(crate) enum FetchError {
+    Refused(String),
+    Other(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+// Registry clients use the same connection helpers but expose plain diagnostics.
+impl From<FetchError> for String {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::Refused(message) | FetchError::Other(message) => message,
+        }
+    }
+}
+
 pub(crate) fn request(
     method: &str,
     target: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, FetchError> {
     let mut method = method.to_ascii_uppercase();
     let mut target = target.to_string();
     let mut body = body.map(|b| b.to_vec());
@@ -39,7 +60,7 @@ pub(crate) fn request(
         let u = url::parse(&target, None)?;
         match u.scheme.as_str() {
             "http" | "https" => {}
-            other => return Err(format!("fetch: unsupported scheme '{other}'")),
+            other => return Err(format!("fetch: unsupported scheme '{other}'").into()),
         }
         let response = one_request(&method, &u, headers, body.as_deref())?;
         match response.status {
@@ -67,7 +88,7 @@ pub(crate) fn request(
             }
         }
     }
-    Err(format!("fetch '{target}': too many redirects"))
+    Err(format!("fetch '{target}': too many redirects").into())
 }
 
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -82,14 +103,14 @@ fn one_request(
     u: &url::Url,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
-    exchange(method, u, headers, body, connect(u, None)?, None)
+) -> Result<HttpResponse, FetchError> {
+    exchange(method, u, headers, body, connect(u, None)?, None).map_err(Into::into)
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
 type IdleConnections = HashMap<String, Vec<(Duration, Connection)>>;
 
-fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String> {
+fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, FetchError> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
     let address = (u.host.trim_matches(['[', ']']), port);
     let stream = match pool {
@@ -115,7 +136,14 @@ fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String>
         }
         None => TcpStream::connect(address),
     }
-    .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
+    .map_err(|e| {
+        let message = format!("fetch '{}': connect: {e}", u.href());
+        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+            FetchError::Refused(message)
+        } else {
+            FetchError::Other(message)
+        }
+    })?;
     if pool.is_some() {
         stream.set_nodelay(true).ok();
     }
@@ -125,7 +153,7 @@ fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String>
     Ok(stream)
 }
 
-fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
+fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, FetchError> {
     let stream = tcp(u, pool)?;
     let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
         let host = u.host.trim_matches(['[', ']']);
