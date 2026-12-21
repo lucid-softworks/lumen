@@ -33,8 +33,40 @@
     if (typeof value === "object") return JSON.stringify(value);
     return String(value);
   }
+  // Parse PostgreSQL's text array format, including nested dimensions,
+  // escaped delimiters and the distinction between NULL and "NULL".
+  function decodeArray(text, element) {
+    let pos = text.indexOf("{");
+    function array() {
+      if (text[pos++] !== "{") throw new Error("Invalid PostgreSQL array");
+      const result = [];
+      while (pos < text.length && text[pos] !== "}") {
+        if (text[pos] === "{") result.push(array());
+        else {
+          const quoted = text[pos] === '"';
+          if (quoted) pos++;
+          let value = "";
+          while (pos < text.length) {
+            const ch = text[pos];
+            if (quoted ? ch === '"' : ch === "," || ch === "}") break;
+            if (ch === "\\") pos++;
+            value += text[pos++];
+          }
+          if (quoted) pos++;
+          result.push(!quoted && value === "NULL" ? null : decode(value, element));
+        }
+        if (text[pos] === ",") pos++;
+        else if (text[pos] !== "}") throw new Error("Invalid PostgreSQL array separator");
+      }
+      if (text[pos++] !== "}") throw new Error("Unterminated PostgreSQL array");
+      return result;
+    }
+    return array();
+  }
+
   function decode(value, oid) {
     if (value === null) return null;
+    if (oid === 1009) return decodeArray(value, 25);
     if (oid === 16) return value === "t";
     if ([20, 21, 23, 26].includes(oid)) { const number = Number(value); return Number.isSafeInteger(number) ? number : BigInt(value); }
     if ([700, 701, 1700].includes(oid)) return Number(value);
@@ -53,6 +85,7 @@
 
   class PgConnection {
     constructor(config) {
+      this.arrayElements = new Map();
       this.config = config; this.socket = null; this.buffer = Buffer.alloc(0); this.messages = [];
       this.waiter = null; this.connected = false; this.connecting = null; this.tail = null;
     }
@@ -170,6 +203,7 @@
     }
     async _readRows(mode) {
       let columns = [], rows = [], command = "", error;
+      const custom = new Map();
       for (;;) {
         const message = await this._next();
         if (message.type === "T") {
@@ -186,6 +220,12 @@
             const length = s32(message.payload, offset); offset += 4;
             if (length < 0) values.push(null); else { values.push(message.payload.toString("utf8", offset, offset + length)); offset += length; }
           }
+          for (let index = 0; index < columns.length; index++) {
+            const { oid, name } = columns[index];
+            if (oid < 16384 || values[index] === null || !/^[{\[]/.test(values[index])) continue;
+            if (!custom.has(oid)) custom.set(oid, []);
+            custom.get(oid).push([rows.length, mode === "values" ? index : name]);
+          }
           if (mode === "values") rows.push(values.map((value, index) => decode(value, columns[index] && columns[index].oid)));
           else { const row = {}; for (let index = 0; index < values.length; index++) row[columns[index].name] = decode(values[index], columns[index].oid); rows.push(row); }
         } else if (message.type === "C") command = message.payload.toString("utf8", 0, message.payload.length - 1);
@@ -193,6 +233,21 @@
         else if (message.type === "Z") break;
       }
       if (error) throw error;
+      // Query the catalog only after ReadyForQuery. Use this connection
+      // directly so temporary domains resolve and the query queue cannot deadlock.
+      for (const [oid, cells] of custom) {
+        if (!this.arrayElements.has(oid)) {
+          const types = await this._query(
+            "SELECT COALESCE(NULLIF(e.typbasetype, 0), e.oid) AS element " +
+            "FROM pg_catalog.pg_type a JOIN pg_catalog.pg_type e ON e.typarray = a.oid " +
+            "WHERE a.oid = $1 AND e.typdelim = ','", [oid], "values", false);
+          this.arrayElements.set(oid, types.length ? types[0][0] : 0);
+        }
+        const element = this.arrayElements.get(oid);
+        if (element) {
+          for (const [row, key] of cells) rows[row][key] = decodeArray(rows[row][key], element);
+        }
+      }
       rows.command = command.split(" ", 1)[0];
       const count = Number(command.split(" ").pop()); rows.count = Number.isFinite(count) ? count : rows.length;
       return rows;
