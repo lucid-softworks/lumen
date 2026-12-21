@@ -152,5 +152,43 @@ fn primitive_rejection_uses_intrinsic_string() {
         Promise.reject(42);
     "#);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"ERR_UNHANDLED_REJECTION unhandledRejection\n");
+    assert_eq!(
+        output.stdout,
+        b"ERR_UNHANDLED_REJECTION unhandledRejection\n"
+    );
+}
+
+#[test]
+fn tcp_listener_exception_stops_the_cli_before_later_timers() {
+    let output = run(r#"
+        const net = require("node:net");
+        const server = net.createServer();
+        server.listen(0, "127.0.0.1", () => {
+            const port = server.address().port;
+            server.close(() => {
+                const client = net.connect(port, "127.0.0.1");
+                client.on("error", e => {
+                    console.log("listener", e.code);
+                    throw Error("stop");
+                });
+                client.on("close", () => console.log("close"));
+                setTimeout(() => console.log("late"), 100);
+            });
+        });
+    "#);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"listener ECONNREFUSED\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Uncaught Error: stop"));
+}
+
+#[test]
+fn handled_microtask_exception_allows_timers_to_run() {
+    let output = run(r#"
+        process.on("uncaughtExceptionMonitor", (_, origin) => console.log(origin));
+        process.on("uncaughtException", e => console.log(e.message));
+        queueMicrotask(() => { throw Error("handled"); });
+        setTimeout(() => console.log("continued"), 0);
+    "#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"uncaughtException\nhandled\ncontinued\n");
 }
