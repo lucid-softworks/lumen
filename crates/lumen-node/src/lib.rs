@@ -60,6 +60,7 @@ pub fn extension() -> Extension {
             (
                 "__node",
                 ops![
+                    "vmTimeout" (2) => op_vm_timeout,
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
@@ -69,6 +70,8 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "vmHas" (2) => op_vm_has,
+                    "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
                     "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
@@ -212,6 +215,25 @@ fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     Ok(Value::Bool(Path::new(&p).is_file()))
 }
 
+fn op_vm_timeout(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [callback, Value::Num(ms), ..] = args else {
+        return Err(ctx.make_error("TypeError", "Expected a numeric timeout"));
+    };
+    if ms.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(ms) {
+        return Err(ctx.make_error("RangeError", "timeout must be a positive uint32"));
+    }
+    ctx.invoke_with_timeout(callback.clone(), *ms as u32)
+        .unwrap_or_else(|| {
+            let error = ctx.make_error("Error", format!("Script execution timed out after {ms}ms"));
+            ctx.member_set(
+                &error,
+                "code",
+                Value::Str("ERR_SCRIPT_EXECUTION_TIMEOUT".into()),
+            )?;
+            Err(error)
+        })
+}
+
 fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let names = match args {
         [cutoff, Value::Num(limit), ..] => ctx.stack_frame_names_above(cutoff, *limit as usize),
@@ -224,6 +246,17 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
     ))
+}
+
+fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(true))
+}
+
+fn op_vm_get(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    match args {
+        [target, key, ..] => ctx.sandbox_get(target, key),
+        _ => Ok(Value::Undefined),
+    }
 }
 
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

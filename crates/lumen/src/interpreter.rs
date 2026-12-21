@@ -573,10 +573,21 @@ pub fn nearest_var_env(env: &Env) -> Env {
     }
 }
 
-/// A non-local completion. Expressions only raise `Throw`; the rest flow out of statements.
+thread_local! {
+    // RegExp runs on the JS thread without an interpreter reference.
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn deadline_elapsed() -> bool {
+    DEADLINE
+        .get()
+        .is_some_and(|end| std::time::Instant::now() >= end)
+}
+
 /// Fallback interrupt flag when no external interrupt source is attached.
 static NO_INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A non-local completion. Expressions only raise `Throw`; the rest flow out of statements.
 pub enum Abrupt {
     Throw(Value),
     Return(Value),
@@ -2181,6 +2192,26 @@ impl Interp {
         crate::builtins::json_is_array(self, v)
     }
 
+    /// Read a sandbox binding with live global fallback. The scope claims
+    /// every identifier, so no name can be masked by @@unscopables.
+    pub fn sandbox_get(&mut self, target: &Value, key: &Value) -> Result<Value, Value> {
+        let read = |ctx: &mut Self, name: &str| {
+            if ctx.js_has_property(target, name).map_err(abrupt_value)? {
+                ctx.member_get(target, name)
+            } else {
+                ctx.member_get(&ctx.global_this(), name)
+            }
+        };
+        if let Value::Str(name) = key {
+            return read(self, name);
+        }
+        let name = self.to_property_key(key).map_err(abrupt_value)?;
+        if crate::builtins::well_known_key(self, "unscopables").as_deref() == Some(name.as_str()) {
+            return Ok(Value::Undefined);
+        }
+        read(self, &name)
+    }
+
     pub fn has_own_value(&mut self, obj: &Value, key: &Value) -> Result<bool, Value> {
         let key = self.to_property_key(key).map_err(abrupt_value)?;
         crate::builtins::has_own_property_trapped(self, obj, &key)
@@ -2375,12 +2406,33 @@ impl Interp {
         self.interrupt = Some(flag);
     }
 
+    /// Invoke under the earliest enclosing deadline. None indicates timeout.
+    pub fn invoke_with_timeout(
+        &mut self,
+        callback: Value,
+        millis: u32,
+    ) -> Option<Result<Value, Value>> {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(millis.into());
+        let outer = DEADLINE.get();
+        DEADLINE.set(Some(outer.map_or(end, |d| d.min(end))));
+        // Compiled back edges only poll the worker flag. Use bytecode safepoints here.
+        let tier = self.tier;
+        if tier == crate::bytecode::Tier::Jit {
+            self.tier = crate::bytecode::Tier::Bytecode;
+        }
+        let result = self.invoke(callback, Value::Undefined, &[]);
+        self.tier = tier;
+        DEADLINE.set(outer);
+        (std::time::Instant::now() < end).then_some(result)
+    }
+
     /// Whether an external interrupt (e.g. `Worker.terminate()`) has been requested.
     #[inline]
     pub fn is_interrupted(&self) -> bool {
         // SAFETY: `interrupt_ptr` points either to the `'static` `NO_INTERRUPT` or to the
         // `Arc<AtomicBool>` owned by `self.interrupt` for the entire lifetime of `self`.
-        unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
+        deadline_elapsed()
+            || unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
     }
 
     #[inline]
