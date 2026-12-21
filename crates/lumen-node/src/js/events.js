@@ -89,7 +89,7 @@ class EventEmitter {
       return this;
     }
     if (arguments.length === 0) {
-      for (const key of Object.keys(events)) {
+      for (const key of Reflect.ownKeys(events)) {
         if (key === "removeListener") continue;
         this.removeAllListeners(key);
       }
