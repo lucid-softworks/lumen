@@ -124,6 +124,7 @@ fn main() -> ExitCode {
     match standalone::embedded() {
         Ok(Some(image)) => {
             let mut runtime = Runtime::new();
+            runtime.throw_unhandled_rejections();
             if let Err(e) = runtime.run_aot(&image) {
                 return report_error(1, format!("Uncaught {e}"));
             }
@@ -186,6 +187,9 @@ fn main() -> ExitCode {
     }
 
     let mut runtime = Runtime::with_tier(tier);
+    if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
+        runtime.throw_unhandled_rejections();
+    }
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
     }
