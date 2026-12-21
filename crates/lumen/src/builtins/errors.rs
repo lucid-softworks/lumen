@@ -48,7 +48,10 @@ pub(super) fn install_errors(it: &mut Interp) {
     let get_stack = it.make_native("get stack", 0, |i, this, _| {
         let frames = match &this {
             Value::Obj(o) => match &o.borrow().exotic {
-                Exotic::Error(frames) => frames.clone(),
+                Exotic::Error(frames) => match frames.as_ref() {
+                    Some(lines) => lines.clone(),
+                    None => return Ok(Value::Undefined),
+                },
                 _ => return Ok(Value::Undefined),
             },
             _ => {
@@ -73,7 +76,12 @@ pub(super) fn install_errors(it: &mut Interp) {
         } else {
             format!("{name}: {msg}")
         };
-        Ok(Value::from_string(format!("{head}{frames}")))
+        let mut text = head;
+        for name in frames.iter() {
+            text.push_str("\n    at ");
+            text.push_str(name.as_deref().unwrap_or("<anonymous>"));
+        }
+        Ok(Value::from_string(text))
     });
     // set stack: SetterThatIgnoresPrototypeProperties(this, %Error.prototype%, "stack", v).
     let set_stack = it.make_native("set stack", 1, |i, this, a| {

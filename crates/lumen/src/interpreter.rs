@@ -1629,6 +1629,11 @@ impl Interp {
     }
 }
 
+/// Per-realm Error constructors registered by an embedder that opts into V8 stack limits.
+#[cfg(feature = "embed")]
+#[derive(Default)]
+struct ErrorStackSources(HashMap<usize, Gc>);
+
 impl RealmState {
     fn snapshot_clone(&self) -> RealmState {
         RealmState {
@@ -1860,18 +1865,39 @@ impl Interp {
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Rc<str> {
-        let mut out = String::new();
-        for frame in self.reflected_frames().iter().rev() {
+    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+        #[cfg(feature = "embed")]
+        let limit = match self
+            .host_state
+            .get::<ErrorStackSources>()
+            .and_then(|sources| sources.0.get(&(Rc::as_ptr(&self.global) as usize)))
+        {
+            Some(ctor) => match ctor
+                .try_borrow()
+                .ok()?
+                .props
+                .get("stackTraceLimit")
+                .map(Property::value)
+            {
+                // The cast truncates and saturates: negative values and NaN become zero.
+                Some(Value::Num(n)) => n as usize,
+                // V8 reads only an own numeric data property; do not invoke user code here.
+                _ => return None,
+            },
+            None => usize::MAX,
+        };
+        #[cfg(not(feature = "embed"))]
+        let limit = usize::MAX;
+        let mut names = Vec::new();
+        for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
-            out.push_str("\n    at ");
             let b = callee.borrow();
-            match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
-                _ => out.push_str("<anonymous>"),
-            }
+            names.push(match b.props.get("name").map(|p| p.value()) {
+                Some(Value::Str(s)) if !s.is_empty() => Some(Rc::from(&*s)),
+                _ => None,
+            });
         }
-        Rc::from(out.as_str())
+        Some(names.into())
     }
 
     pub fn throw(&self, kind: &str, message: impl Into<String>) -> Abrupt {
@@ -2229,6 +2255,42 @@ impl Interp {
     pub fn is_proxy_value(&self, v: &Value) -> bool {
         self.object_addr(v)
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
+    }
+
+    /// Opt this realm into the host's V8 Error.stackTraceLimit policy. Hold the intrinsic,
+    /// not a mutable global binding or Error.prototype.constructor.
+    #[cfg(feature = "embed")]
+    pub fn enable_error_stack_limits_for_host(&mut self, constructor: &Value) {
+        if let Some(ctor) = constructor.as_obj() {
+            if !self.host_state.has::<ErrorStackSources>() {
+                self.host_state.put(ErrorStackSources::default());
+            }
+            self.host_state
+                .get_mut::<ErrorStackSources>()
+                .unwrap()
+                .0
+                .insert(Rc::as_ptr(&self.global) as usize, ctor.clone());
+        }
+    }
+
+    /// Frame names captured when this error was created, without evaluating its JS properties.
+    #[cfg(feature = "embed")]
+    pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
+        let object = value.as_obj()?;
+        match &object.borrow().exotic {
+            Exotic::Error(frames) => {
+                let names = frames.as_ref().as_ref()?;
+                Some(
+                    self.make_array(
+                        names
+                            .iter()
+                            .map(|name| name.clone().map_or(Value::Null, Value::str))
+                            .collect(),
+                    ),
+                )
+            }
+            _ => None,
+        }
     }
 
     /// Run lumen's cycle collector and return the number of reclaimed heap objects.

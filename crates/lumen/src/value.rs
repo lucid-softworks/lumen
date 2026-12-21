@@ -786,12 +786,13 @@ pub enum Exotic {
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
-    /// An error object. Carries the captured call-stack frames as a preformatted string (the
+    /// An error object. Carries the captured call-stack frames as a list of names (the
     /// `\n    at <fn>` lines, empty when thrown at top level), snapshotted at construction; the
     /// `Error.prototype.stack` getter prepends the live `name: message` head. name/message live as
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
-    Error(Box<Rc<str>>),
+    /// `None` means capture was disabled, distinct from a captured stack with zero frames.
+    Error(Box<Option<ErrorFrames>>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
@@ -800,6 +801,8 @@ pub enum Exotic {
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
 }
+
+pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
 
 impl Exotic {
     pub(crate) fn str_wrap(value: crate::lstr::LStr) -> Exotic {
@@ -810,7 +813,7 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Rc<str>) -> Exotic {
+    pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
         Exotic::Error(Box::new(stack))
     }
 }
