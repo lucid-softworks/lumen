@@ -250,11 +250,90 @@ fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
 
 fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
-    if fd.is_finite() && fd >= 0.0 {
-        // Drop closes the file once the last Rc clone (a read/write mid-flight) is gone.
-        ctx.resource_table().close(fd as u32);
-    }
+    // Only the table owns a live file between ops: all descriptor ops are synchronous.
+    // Remove the entry before closing, even if the OS reports a write-back failure.
+    close_fd_with(ctx, fd, close_file)
+}
+
+fn close_fd_with(
+    ctx: &mut Ctx,
+    fd: f64,
+    close: impl FnOnce(File) -> std::io::Result<()>,
+) -> Result<Value, Value> {
+    let handle = if (0.0..=f64::from(u32::MAX)).contains(&fd) && fd.fract() == 0.0 {
+        ctx.resource_table().get::<FsHandle>(fd as u32)
+    } else {
+        None
+    };
+    let Some(handle) = handle else {
+        let error = ctx.make_error("Error", "EBADF: bad file descriptor, close");
+        ctx.member_set(&error, "code", Value::str("EBADF"))?;
+        ctx.member_set(&error, "syscall", Value::str("close"))?;
+        return Err(error);
+    };
+    ctx.resource_table().close(fd as u32);
+    let file = std::rc::Rc::try_unwrap(handle)
+        .map_err(|_| ctx.make_error("Error", "cannot close a borrowed file"))?
+        .into_inner();
+    close(file).map_err(|e| {
+        // Preserve common close(2)/CloseHandle failures without a new OS crate.
+        let code = match e.raw_os_error() {
+            #[cfg(unix)]
+            Some(9) => "EBADF",
+            #[cfg(unix)]
+            Some(28) => "ENOSPC",
+            #[cfg(target_os = "linux")]
+            Some(122) => "EDQUOT",
+            #[cfg(target_os = "macos")]
+            Some(69) => "EDQUOT",
+            #[cfg(windows)]
+            Some(6) => "EBADF",
+            #[cfg(windows)]
+            Some(39 | 112) => "ENOSPC",
+            _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
+            _ => "EIO",
+        };
+        let error = io_error(ctx, "close", "fd", e);
+        let _ = ctx.member_set(&error, "code", Value::str(code));
+        let _ = ctx.member_set(&error, "syscall", Value::str("close"));
+        error
+    })?;
     Ok(Value::Undefined)
+}
+
+#[cfg(unix)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    extern "C" {
+        fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: take ownership from File exactly once. Never retry a possibly released fd.
+    if unsafe { close(file.into_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: this is an owned file handle, not a borrowed or pseudo handle.
+    if unsafe { CloseHandle(file.into_raw_handle()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn close_file(file: File) -> std::io::Result<()> {
+    drop(file);
+    Ok(())
 }
 
 // ---- positional / fd-based ops (back node:fs fd surface + FileHandle) ----
@@ -622,5 +701,28 @@ fn decode_write(
     {
         Ok(()) => Ok(Vec::new()),
         Err(message) => Err(ctx.make_error("Error", message)),
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn failed_close_reports_eio_and_removes_the_descriptor() {
+        let mut engine = lumen_host::Engine::new();
+        let ctx = engine.ctx();
+        let path = std::env::temp_dir().join(format!("lumen-close-error-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
+        let result = close_fd_with(ctx, rid.into(), |file| {
+            drop(file);
+            Err(std::io::Error::other("simulated write-back failure"))
+        });
+        std::fs::remove_file(path).unwrap();
+        let error = result.err().expect("the close error must reach JS");
+        assert!(!ctx.resource_table().has(rid));
+        assert!(matches!(ctx.member_get(&error, "code"), Ok(Value::Str(s)) if &*s == "EIO"));
+        assert!(matches!(ctx.member_get(&error, "syscall"), Ok(Value::Str(s)) if &*s == "close"));
     }
 }
