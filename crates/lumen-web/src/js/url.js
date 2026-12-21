@@ -54,15 +54,23 @@ class URLSearchParams {
       this._list = formDecode(init);
     } else if (init instanceof URLSearchParams) {
       this._list = init._list.map((p) => [...p]);
-    } else if (Array.isArray(init)) {
-      for (const pair of init) {
-        if (!pair || pair.length !== 2) {
-          throw new TypeError("URLSearchParams: each init pair needs exactly two items");
+    } else if (init && (typeof init === "object" || typeof init === "function")) {
+      const iterator = init[Symbol.iterator];
+      if (iterator == null) {
+        for (const k of Object.keys(init)) this._list.push([k, String(init[k])]);
+      } else {
+        // Reuse the retrieved method with its original receiver.
+        const entries = { [Symbol.iterator]: () => Reflect.apply(iterator, init, []) };
+        for (const pair of entries) {
+          const tuple = pair !== null && (typeof pair === "object" || typeof pair === "function")
+            ? [...pair]
+            : [];
+          if (tuple.length !== 2) {
+            throw new TypeError("URLSearchParams: each init pair needs exactly two items");
+          }
+          this._list.push([String(tuple[0]), String(tuple[1])]);
         }
-        this._list.push([String(pair[0]), String(pair[1])]);
       }
-    } else if (init && typeof init === "object") {
-      for (const k of Object.keys(init)) this._list.push([k, String(init[k])]);
     }
   }
   _changed() {
