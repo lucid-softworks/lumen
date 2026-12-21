@@ -729,6 +729,32 @@ fn spawn_blocking_completion_settles_on_the_loop() {
 }
 
 #[test]
+fn console_renders_empty_array_metadata() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const rows = [];
+        rows.command = "INSERT";
+        rows.count = 1;
+        Object.defineProperty(rows, "hidden", { value: 7 });
+        console.log("result", rows);
+        Object.defineProperty(rows, "extra", { enumerable: true, get() { throw Error("getter"); } });
+        console.log(rows);
+        console.log("ordinary", [1, 2]);
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "result [ command: 'INSERT', count: 1 ]",
+            "[ command: 'INSERT', count: 1, extra: [Getter] ]",
+            "ordinary 1,2"
+        ]
+    );
+}
+
+#[test]
 fn console_streams_and_renders_common_values() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
