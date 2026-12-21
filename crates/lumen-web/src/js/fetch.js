@@ -1,4 +1,4 @@
-// Headers/Request/Response + fetch over the native __http.request op. Bodies are buffered; a body
+// Headers/Request/Response + fetch over the native __http.request op. Network reads are lazy. A body
 // can be consumed once, either through `text()`/`json()`/… or by reading its `.body` ReadableStream
 // (see streams.js). The two share one "consumed" flag.
 
@@ -77,6 +77,64 @@ class Headers {
 
 const kRequestMode = Symbol("requestMode");
 const kCredentials = Symbol("requestCredentials");
+const kNetwork = Symbol("networkBody");
+
+// Clones share the read promise at their current position. A branch only
+// retains chunks that it has not passed yet. No reads start until pull().
+function networkStream(owner) {
+  let pending = Promise.resolve();
+  return new ReadableStream({
+    pull(controller) {
+      owner[kConsumed] = true;
+      pending = pending.then(async () => {
+        const cursor = owner[kNetwork];
+        if (!cursor) return;
+        try {
+          if (!cursor.result) {
+            cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
+              [bytes, read ? {read, shared: cursor.shared} : null]);
+          }
+          const [bytes, next] = await cursor.result;
+          if (!owner[kNetwork]) return;
+          owner[kNetwork] = next;
+          if (bytes.length) controller.enqueue(cursor.shared ? bytes.slice() : bytes);
+          if (!next) controller.close();
+        } catch (error) {
+          owner[kNetwork] = null;
+          controller.error(error);
+        }
+      });
+      return pending;
+    },
+    cancel() {
+      owner[kConsumed] = true;
+      const cursor = owner[kNetwork];
+      owner[kNetwork] = null;
+      if (cursor && !cursor.shared && !cursor.result) cursor.read();
+    },
+  });
+}
+
+async function consumeNetwork(stream) {
+  const reader = stream.getReader();
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    size += value.length;
+    parts.push(value);
+  }
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
 const kConsumed = Symbol("bodyConsumed");
 const kBodyStream = Symbol("bodyStream");
 // A user-supplied ReadableStream body, kept un-drained until the body is actually consumed or
@@ -146,6 +204,11 @@ function bodyMixin(proto) {
   };
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
+    if (this[kNetwork]) {
+      if (this.body.locked) throw new TypeError("body is locked");
+      this[kConsumed] = true;
+      return consumeNetwork(this.body);
+    }
     this[kConsumed] = true;
     this._materialize();
     return this._bodyBytes || new Uint8Array(0);
@@ -168,6 +231,10 @@ function bodyMixin(proto) {
   Object.defineProperty(proto, "body", {
     configurable: true,
     get() {
+      if (this[kNetwork] !== undefined) {
+        if (!this[kBodyStream]) this[kBodyStream] = networkStream(this);
+        return this[kBodyStream];
+      }
       if (this[kSourceStream] !== undefined) return this[kSourceStream];
       if (this._bodyBytes === undefined) return null;
       if (this[kBodyStream] === undefined) this[kBodyStream] = makeBodyStream(this);
@@ -338,6 +405,11 @@ class Response {
       statusText: this.statusText,
       headers: this.headers,
     });
+    if (this[kNetwork]) {
+      if (this.body.locked) throw new TypeError("body is locked");
+      this[kNetwork].shared = true;
+      r[kNetwork] = this[kNetwork];
+    }
     r.url = this.url;
     r.redirected = this.redirected;
     return r;
@@ -399,11 +471,12 @@ function fetch(input, init = {}) {
         if (settled) return; // aborted first
         settled = true;
         if (signal) signal.removeEventListener("abort", onAbort);
-        const response = new Response(raw.body, {
+        const response = new Response(null, {
           status: raw.status,
           statusText: raw.statusText,
           headers: raw.headers,
         });
+        if (raw.readBody) response[kNetwork] = {read: raw.readBody};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
         resolve(response);
