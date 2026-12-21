@@ -62,6 +62,8 @@ Open [localhost on port 3847](http://127.0.0.1:3847) to see the response.
 
 ## Contributing
 
+**We only accept LLM-generated changes.** We do not accept human-written code, including tests. See the [contribution guide](CONTRIBUTING.md) for the required authorship declaration and PR checklist.
+
 **We build Lumen from scratch.** From the parser and JIT to the runtime APIs, we implement features ourselves. We don’t accept PRs that add external dependencies. The PR check flags new packages in Cargo and npm manifests and lockfiles, including transitive dependencies.
 
 See the [development guide](docs/development.md) for build instructions, engine internals, conformance tests and benchmarks.
