@@ -61,7 +61,16 @@ function formatValue(value, options, seen, depth) {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      const items = value.map((v) => formatValue(v, options, seen, depth + 1));
+      const items = Array.prototype.map.call(value, (v) => formatValue(v, options, seen, depth + 1));
+      for (const key of Object.keys(value)) {
+        if (String(key >>> 0) === key && Number(key) < value.length) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (!descriptor) continue;
+        const label = /^[A-Za-z_$][\w$]*$/.test(key) ? key : "'" + key.replace(/'/g, "\\'") + "'";
+        const text = "value" in descriptor ? formatValue(descriptor.value, options, seen, depth + 1)
+          : descriptor.get ? "[Getter]" : "[Setter]";
+        items.push(label + ": " + text);
+      }
       return `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
     }
     if (value instanceof Map) {
