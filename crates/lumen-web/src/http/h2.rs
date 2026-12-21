@@ -19,8 +19,19 @@ use std::{
 #[derive(Default)]
 pub(super) struct Pools {
     origins: Mutex<HashMap<String, Arc<Origin>>>,
+    connectors: Mutex<Vec<std::thread::JoinHandle<()>>>,
     limit: usize,
     hedge: bool,
+}
+
+impl Drop for Pools {
+    fn drop(&mut self) {
+        // Finish TLS setup before dropping the lanes. OpenSSL process-exit
+        // cleanup must never race a connector or a socket owner's thread exit.
+        for connector in self.connectors.get_mut().unwrap().drain(..) {
+            let _ = connector.join();
+        }
+    }
 }
 
 impl Pools {
@@ -245,10 +256,17 @@ impl Origin {
         let desired = (2 + active.div_ceil(3)).min(self.limit);
         // Do not serialize the first requests behind the slowest handshake.
         while !state.disabled && state.ready.len() + state.opening < desired {
-            let (origin, pool, url) = (self.clone(), pool.clone(), url.clone());
+            let connectors = &pool.multiplex.connectors;
+            // Share DNS, trust roots and idle HTTP/1.1 sockets without
+            // retaining the pool that joins this connector.
+            let pool = RegistryClient {
+                multiplex: Default::default(),
+                ..pool.clone()
+            };
+            let (origin, url) = (self.clone(), url.clone());
             let slot = state.ready.len() + state.opening;
             state.opening += 1;
-            if std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("registry-connect".into())
                 .spawn(move || {
                     let conn = Lane::connect(&pool, &url, slot);
@@ -259,12 +277,13 @@ impl Origin {
                         Err(_) => s.disabled = true,
                     }
                     origin.available.notify_all();
-                })
-                .is_err()
-            {
-                state.opening -= 1;
-                state.disabled = true;
-                break;
+                }) {
+                Ok(handle) => connectors.lock().unwrap().push(handle),
+                Err(_) => {
+                    state.opening -= 1;
+                    state.disabled = true;
+                    break;
+                }
             }
         }
         let state = self
@@ -354,6 +373,7 @@ impl Origin {
 }
 
 struct Lane {
+    owner: Option<std::thread::JoinHandle<()>>,
     commands: mpsc::Sender<Command>,
     notify: ready::Notify,
     busy: AtomicUsize,
@@ -433,7 +453,7 @@ impl Lane {
         let (commands, rx) = mpsc::channel();
         let dead = Arc::new(AtomicBool::new(false));
         let closed = dead.clone();
-        std::thread::Builder::new()
+        let owner = std::thread::Builder::new()
             .name("registry-h2".into())
             .spawn(move || {
                 let result = wire::run(stream, ready, rx);
@@ -446,6 +466,7 @@ impl Lane {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            owner: Some(owner),
             commands,
             notify,
             busy: 0.into(),
@@ -488,6 +509,9 @@ impl Lane {
 impl Drop for Lane {
     fn drop(&mut self) {
         self.send(Command::Stop);
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
     }
 }
 struct Request {
@@ -575,6 +599,41 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_pool_joins_connectors_and_socket_owners() {
+        let pool = Pools::default();
+        let origin = Arc::new(Origin::new(8));
+        pool.origins
+            .lock()
+            .unwrap()
+            .insert("test".into(), origin.clone());
+        let (done, exit) = mpsc::channel();
+        let connector = std::thread::spawn(move || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (notify, ready) = ready::Ready::new(&socket).unwrap();
+            let (commands, rx) = mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                assert!(matches!(rx.recv(), Ok(Command::Stop)));
+                drop(ready);
+                done.send(()).unwrap();
+            });
+            origin.lanes.lock().unwrap().ready.push(Arc::new(Lane {
+                owner: Some(owner),
+                commands,
+                notify,
+                busy: 0.into(),
+                header_ms: 0.into(),
+                bytes_left: 0.into(),
+                bytes_per_ms: 0.into(),
+                dead: Default::default(),
+            }));
+        });
+        pool.connectors.lock().unwrap().push(connector);
+        drop(pool);
+        assert_eq!(exit.try_recv(), Ok(()));
+    }
 
     #[test]
     fn hedge_budget_does_not_accumulate_or_ignore_latency() {
