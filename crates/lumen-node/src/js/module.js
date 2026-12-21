@@ -84,7 +84,7 @@ function loadAsDirectory(dir) {
   return loadAsFile(path.join(dir, "index"));
 }
 
-// Classify only whole dot segments. Do not decode the target used for file lookup.
+// Classify only whole dot segments without decoding while selecting the target.
 const PACKAGE_EXPORT_DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
@@ -122,6 +122,29 @@ function packageExport(map, key, manifest) {
   return best && select(map[best], capture);
 }
 
+function packageExportFilename(root, entry, manifest) {
+  const base = new URL(pathToFileUrl(path.resolve(root) + path.sep));
+  const url = new URL(entry, base);
+  const invalid = () => Object.assign(new Error(`Invalid package export path in ${manifest}`),
+    { code: "ERR_INVALID_MODULE_SPECIFIER" });
+  if (url.protocol !== base.protocol || url.host !== base.host ||
+      !url.pathname.startsWith(base.pathname) ||
+      /%(?:2f|5c)/i.test(url.pathname.slice(base.pathname.length))) {
+    throw invalid();
+  }
+  // Convert only the pathname; query and fragment are not part of the filename.
+  const basePath = fileUrlToPath("file://" + base.pathname);
+  const targetPath = fileUrlToPath("file://" + url.pathname);
+  if (!targetPath.startsWith(basePath)) throw invalid();
+  const relative = targetPath.slice(basePath.length);
+  if (relative.split("/").some(part => part === "." || part === ".." ||
+      part.toLowerCase() === "node_modules" || part.includes("\0") ||
+      (path.sep === "\\" && (/[<>:"|?*]/.test(part) || /[ .]$/.test(part))))) {
+    throw invalid();
+  }
+  return path.join(root, relative);
+}
+
 // Share package exports and legacy file/directory resolution between local and global roots.
 function loadNodeModules(name, start) {
   const parts = name.split("/");
@@ -138,7 +161,9 @@ function loadNodeModules(name, start) {
           throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
             { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
         }
-        const target = path.join(root, entry);
+        const target = entry.includes("%")
+          ? packageExportFilename(root, entry, manifest)
+          : path.join(root, entry);
         if (readIfFile(target)) return target;
         throw Object.assign(new Error(`Cannot find module '${target}'`), { code: "MODULE_NOT_FOUND" });
       }

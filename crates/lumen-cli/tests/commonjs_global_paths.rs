@@ -146,3 +146,62 @@ fn export_arrays_select_targets_before_checking_files() {
         expected.repeat(2)
     );
 }
+
+#[test]
+fn package_exports_open_encoded_filenames_at_either_root() {
+    let dir =
+        std::env::temp_dir().join(format!("lumen export filenames # % {}", std::process::id()));
+    let app = dir.join("app");
+    let global = dir.join("global");
+    for (prefix, root) in [
+        ("local", app.join("node_modules")),
+        ("global", global.clone()),
+    ] {
+        for (name, target, file) in [
+            ("dot", "./name%2efile.cjs", Some(("name.file.cjs", 41))),
+            ("space", "./space%20file.cjs", Some(("space file.cjs", 43))),
+            (
+                "percent",
+                "./literal%25name.cjs",
+                Some(("literal%name.cjs", 44)),
+            ),
+            ("missing", "./absent%20file.cjs", None),
+        ] {
+            let package = root.join(format!("{prefix}-{name}"));
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                format!(r#"{{"exports":["{target}","./good.cjs"]}}"#),
+            )
+            .unwrap();
+            fs::write(package.join("good.cjs"), "module.exports = 42").unwrap();
+            if let Some((filename, value)) = file {
+                fs::write(package.join(filename), format!("module.exports = {value}")).unwrap();
+            }
+        }
+    }
+    fs::write(
+        app.join("check.cjs"),
+        r#"
+        for (const prefix of ['local', 'global']) {
+            for (const name of ['dot', 'space', 'percent', 'missing']) {
+                try { console.log(require(prefix + '-' + name)); }
+                catch (err) { console.log(err.code); }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .env("NODE_PATH", global)
+        .current_dir(&app)
+        .arg("check.cjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"41\n43\n44\nMODULE_NOT_FOUND\n41\n43\n44\nMODULE_NOT_FOUND\n"
+    );
+}
