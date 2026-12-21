@@ -29,6 +29,8 @@
   // Lumen tracks every heap object. Object storage is variable-sized, so the byte count is a
   // conservative shallow estimate while objectCount and collection deltas are exact.
   const BASE_OBJECT_BYTES = 128;
+  const BlobClass = globalThis.Blob;
+  const blobSize = BlobClass && Object.getOwnPropertyDescriptor(BlobClass.prototype, "size").get;
   let peakHeap = 0;
   const heapSize = () => __node.heapObjectCount() * BASE_OBJECT_BYTES;
   const memoryUsage = () => {
@@ -40,7 +42,7 @@
   const heapStats = () => ({
     heapSize: heapSize(),
     heapCapacity: heapSize(),
-    extraMemorySize: 0,
+    extraMemorySize: __node.arrayBufferStorageBytes(),
     objectCount: __node.heapObjectCount(),
     protectedObjectCount: 0,
     globalObjectCount: 0,
@@ -70,7 +72,13 @@
       if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
         return value.byteLength + BASE_OBJECT_BYTES;
       }
-      return BASE_OBJECT_BYTES + Reflect.ownKeys(value).length * 32;
+      const wrapper = BASE_OBJECT_BYTES + Reflect.ownKeys(value).length * 32;
+      if (blobSize && value instanceof BlobClass) {
+        // Blob and File own a normalized byte array. A size override on a subclass
+        // is not a measure of its storage; a forged prototype has no backing slot.
+        try { return wrapper + blobSize.call(value); } catch {}
+      }
+      return wrapper;
     },
     percentAvailableMemoryInUse: () => {
       if (!globalThis.process || !process.memoryUsage || !process.availableMemory) return 0;

@@ -2193,6 +2193,22 @@ impl Interp {
         crate::value::live_objects()
     }
 
+    /// Bytes held by this realm's ArrayBuffer backing stores, not its views. Shared
+    /// buffers have local length placeholders but share one process-wide allocation.
+    pub fn array_buffer_storage_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.array_buffers
+            .iter()
+            .map(|(ptr, bytes)| match self.shared_buffers.get(ptr) {
+                None => bytes.capacity(),
+                Some(id) if seen.insert(*id) => {
+                    shared_mem_get(*id).map_or(0, |block| block.lock().unwrap().capacity())
+                }
+                Some(_) => 0,
+            })
+            .sum()
+    }
+
     /// Queue a zero-argument callback without a derived promise.
     pub fn enqueue_microtask_for_host(&mut self, callback: Value, report_error: Value) {
         self.microtasks.push_back(Job {
