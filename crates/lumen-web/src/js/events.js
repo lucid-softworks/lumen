@@ -112,6 +112,8 @@ class EventTarget {
       }
     }
     event.currentTarget = null;
+    event._propagationStopped = false;
+    event._immediateStopped = false;
     return !event.defaultPrevented;
   }
 }
