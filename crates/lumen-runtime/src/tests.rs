@@ -2157,6 +2157,30 @@ fn node_buffer() {
 }
 
 #[test]
+fn node_buffer_from_arraybuffer_shares_storage() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        const buf = Buffer.from(bytes.buffer, 1, 2);
+        console.log(Buffer.isBuffer(buf), buf.buffer === bytes.buffer, buf.byteOffset, buf.length);
+        buf[0] = 9;
+        bytes[2] = 8;
+        console.log(bytes.join(), buf.join());
+        console.log(Buffer.from(bytes.buffer, 2).join(), Buffer.from(bytes.buffer, 2, 0).length);
+        const copy = Buffer.from(bytes.subarray(1, 3));
+        copy[0] = 7;
+        console.log(bytes[1], copy[0]);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true true 1 2", "1,9,8,4 9,8", "8,4 0", "9 7"]
+    );
+}
+
+#[test]
 fn node_buffer_base64_matches_node() {
     let (mut rt, out, _err) = test_runtime();
     // Generated with Node 24.22.2: short tails, padding, junk, URL-safe alphabet,
