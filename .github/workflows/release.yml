@@ -92,6 +92,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Generate binary checksums
+        run: (cd dist && sha256sum -- lumen-* > SHA256SUMS)
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
