@@ -20,6 +20,8 @@ use lumen_host::{ops, Ctx, OpDecl, Value};
 
 /// The op table registered under the `__crypto` namespace (captured by `preamble.js`).
 pub const CRYPTO_OPS: &[OpDecl] = ops![
+    "hasAead" (1) => |_, _, args| Ok(Value::Bool(native_mode(args).available())),
+    "nativeAead" (7) => op_native_aead,
     "aesEcb" (3) => op_aes_ecb,
     "aesCbc" (4) => op_aes_cbc,
     "aesCtr" (3) => op_aes_ctr,
@@ -704,6 +706,35 @@ fn bytes_arg(ctx: &Ctx, args: &[Value], idx: usize) -> Option<Vec<u8>> {
 
 fn make_aes(ctx: &mut Ctx, key: &[u8]) -> Result<Aes, Value> {
     Aes::new(key).ok_or_else(|| ctx.make_error("Error", "Invalid AES key length"))
+}
+
+fn native_mode(args: &[Value]) -> lumen_tls::aead::Mode {
+    if matches!(args.first(), Some(Value::Bool(true))) {
+        lumen_tls::aead::Mode::Ccm
+    } else {
+        lumen_tls::aead::Mode::Ocb
+    }
+}
+
+fn op_native_aead(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let buffer = |index| {
+        bytes_arg(ctx, args, index)
+            .ok_or_else(|| ctx.make_error("TypeError", "Expected cipher buffer"))
+    };
+    let key = buffer(1)?;
+    let iv = buffer(2)?;
+    let aad = buffer(3)?;
+    let input = buffer(4)?;
+    let len = args.get(5).and_then(Value::as_num_opt).unwrap_or_default() as usize;
+    let tag = if matches!(args.get(6), Some(Value::Null)) {
+        None
+    } else {
+        Some(buffer(6)?)
+    };
+    let result = native_mode(args)
+        .process(&key, &iv, &aad, &input, len, tag.as_deref())
+        .map_err(|message| ctx.make_error("Error", &message))?;
+    ctx.make_uint8array(&result)
 }
 
 fn op_aes_ecb(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
