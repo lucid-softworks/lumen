@@ -18,6 +18,7 @@ fn form_data_iteration_tracks_mutations() {
         for (const method of ["entries", "keys", "values", Symbol.iterator]) {
             const form = formABC();
             const cursor = form[method]();
+            if (!(cursor instanceof Iterator)) throw new Error("iterator does not inherit Iterator.prototype");
             if (cursor[Symbol.iterator]() !== cursor) throw new Error("iterator is not iterable");
             const select = (key, value) => method === "keys" ? key : method === "values" ? value : [key, value];
             same(cursor.next().value, select("a", "1"), "first entry");
@@ -28,6 +29,18 @@ fn form_data_iteration_tracks_mutations() {
             same(cursor.next().done, true, "at end");
             form.append("e", "5");
             same(cursor.next(), { value: select("e", "5"), done: false }, "continue after append");
+
+            const helperForm = formABC();
+            const helperCursor = helperForm[method]();
+            same(helperCursor.map((value, index) => {
+                if (index === 0) {
+                    helperForm.delete("b");
+                    helperForm.set("c", "33");
+                    helperForm.append("d", "4");
+                }
+                return [index, value];
+            }).toArray(), [[0, select("a", "1")], [1, select("c", "33")], [2, select("d", "4")]], "live map");
+            same(helperForm[method]().toArray(), [select("a", "1"), select("c", "33"), select("d", "4")], "direct toArray");
         }
         const form = formABC();
         const calls = [];

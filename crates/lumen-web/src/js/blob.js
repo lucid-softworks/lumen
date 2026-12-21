@@ -105,6 +105,7 @@ class File extends Blob {
 }
 
 const kEntries = Symbol("formEntries");
+const formDataIteratorPrototype = Iterator.prototype;
 
 // A FormData entry value is either a string or a File (a Blob value is wrapped in a File).
 function toEntryValue(value, filename) {
@@ -123,6 +124,7 @@ function toEntryValue(value, filename) {
 function makeFormDataIterator(form, kind) {
   let index = 0;
   return {
+    __proto__: formDataIteratorPrototype,
     next() {
       const entries = form[kEntries];
       if (index >= entries.length) return { value: undefined, done: true };
@@ -130,7 +132,6 @@ function makeFormDataIterator(form, kind) {
       const result = kind === "key" ? name : kind === "value" ? value : [name, value];
       return { value: result, done: false };
     },
-    [Symbol.iterator]() { return this; },
   };
 }
 
