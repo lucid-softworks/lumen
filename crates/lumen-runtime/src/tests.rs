@@ -1051,6 +1051,32 @@ fn bun_mmap_tracks_file_reads_and_shared_writes() {
 }
 
 #[test]
+fn bun_sqlite_attach_honors_readonly_uri() {
+    let dir = TempDir::new("sqlite-attach");
+    let path = dir.path("fixture.db");
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+        const {{ Database }} = require("bun:sqlite");
+        const fixture = new Database({path:?}, {{create: true}});
+        fixture.exec("CREATE TABLE t(v); INSERT INTO t VALUES(42)");
+        fixture.close();
+        const db = new Database(":memory:");
+        const uri = require("node:url").pathToFileURL({path:?}).href + "?mode=ro";
+        db.run("ATTACH DATABASE ? AS aux", [uri]);
+        console.log(db.query("SELECT v FROM aux.t").get().v);
+        try {{ db.exec("INSERT INTO aux.t VALUES(43)"); }}
+        catch (e) {{ console.log(e.message.includes("readonly")); }}
+        db.close();
+    "#
+        ),
+    );
+    assert_eq!(out.lines(), ["42", "true"]);
+}
+
+#[test]
 fn bun_sqlite_file_control_reaches_native_sqlite() {
     let dir = TempDir::new("sqlite-file-control");
     let database = dir.path("control.sqlite");

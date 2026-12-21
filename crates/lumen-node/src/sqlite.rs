@@ -28,6 +28,8 @@ use crate::dylib::DynLib;
 
 // ---- SQLite result / type constants ----------------------------------------------------------
 
+// URI recognition for ATTACH is inherited from the original sqlite3_open_v2 call.
+const SQLITE_OPEN_URI: c_int = 0x40;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
@@ -418,7 +420,7 @@ fn op_open(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let path = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    let flags = arg_i32(args, 1);
+    let flags = arg_i32(args, 1) | SQLITE_OPEN_URI;
     ensure_api(ctx)?;
 
     let c_path = std::ffi::CString::new(path.clone())
@@ -1068,7 +1070,7 @@ fn op_deserialize(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
             (api.open_v2)(
                 path.as_ptr() as *const c_char,
                 &mut db,
-                2 | 4,
+                2 | 4 | SQLITE_OPEN_URI,
                 std::ptr::null(),
             )
         }
