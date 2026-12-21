@@ -4,14 +4,14 @@
 //! on in lumen-node.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 use lumen_host::{
     ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
 };
 
-use crate::console::ConsoleOut;
+use crate::console::{write_output, OutputCounts};
 
 /// Process-start monotonic reference for `hrtime()`.
 struct ProcStart {
@@ -70,6 +70,10 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    "bytesWritten" (1) => |ctx, _, args| {
+                        let to_err = matches!(args.first(), Some(Value::Bool(true)));
+                        Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
+                    },
                     "writeStdout" (1) => op_write_stdout,
                     "writeStderr" (1) => op_write_stderr,
                     "readStdin" (2) => op_read_stdin,
@@ -131,6 +135,7 @@ const JS_INIT: &str = r#"(() => {
   });
 
   const makeStream = (writeFn, fd) => ({
+    get bytesWritten() { return proc.bytesWritten(fd === 2); },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
     isTTY: false,
@@ -361,17 +366,7 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
         Some(b) => b,
         None => ctx.coerce_string(arg)?.as_bytes().to_vec(),
     };
-    let sinks = ctx
-        .host_mut::<ConsoleOut>()
-        .expect("console state installed");
-    let sink = if to_err {
-        &mut sinks.err
-    } else {
-        &mut sinks.out
-    };
-    // A broken pipe shouldn't crash the runtime (matches console's behavior).
-    let _ = sink.write_all(&bytes);
-    let _ = sink.flush();
+    write_output(ctx, &bytes, to_err);
     Ok(Value::Undefined)
 }
 
