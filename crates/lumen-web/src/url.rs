@@ -5,7 +5,7 @@
 //! quirks.
 
 /// Parsed components. `port` is `None` when absent or the scheme default.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Url {
     pub scheme: String,
     pub username: String,
