@@ -25,6 +25,12 @@ const __servers = new Map(); // serverId -> { handler, onError, resolveFinished 
 // connection id under this symbol so Lumen.upgradeWebSocket(request) can hand the socket over.
 const __conn = Symbol("lumen.serve.connection");
 
+// Response.error() has status 0 and cannot be written to an HTTP connection.
+function __isHttpResponse(response) {
+  return response instanceof Response && Number.isInteger(response.status)
+    && response.status >= 100 && response.status <= 599;
+}
+
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
 async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
@@ -58,19 +64,22 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
     // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
     // to respond with (the 101 already went out in the upgrade op).
     if (conn.upgraded) return;
-    if (!(response instanceof Response)) {
+    if (!__isHttpResponse(response)) {
       throw new TypeError("serve handler did not return a Response");
     }
   } catch (err) {
     if (conn && conn.upgraded) return; // handler threw after handing the socket over
+    response = undefined;
     if (entry.onError) {
       try {
         response = await entry.onError(err);
       } catch {
-        response = new Response("Internal Server Error", { status: 500 });
+        // User error handling failed; send the generic response below.
       }
     } else {
       console.error(err);
+    }
+    if (!__isHttpResponse(response)) {
       response = new Response("Internal Server Error", { status: 500 });
     }
   }
