@@ -5,7 +5,7 @@ class TextEncoder {
     return "utf-8";
   }
   encode(input = "") {
-    return __encoding.encode(String(input));
+    return __encoding.encode(input);
   }
 }
 
