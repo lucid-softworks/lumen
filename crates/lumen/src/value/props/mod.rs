@@ -151,7 +151,11 @@ impl Props {
     }
 
     pub(crate) fn has_drop_children(&self) -> bool {
-        !self.entries.is_empty() || self.elems.0.is_some()
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        let has_entries = self.entries.has_drop_children();
+        #[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
+        let has_entries = !self.entries.is_empty();
+        has_entries || self.elems.0.is_some()
     }
 
     pub(crate) fn new() -> Props {
