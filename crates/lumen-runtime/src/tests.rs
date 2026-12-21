@@ -210,6 +210,37 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
 }
 
 #[test]
+fn event_remove_all_notifies_for_symbol_listeners() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const symbol = Symbol("data");
+        const removed = [];
+        function plain() {}
+        function first() {}
+        function last() {}
+        bus.on("plain", plain);
+        bus.on(symbol, first);
+        bus.once(symbol, last);
+        bus.on("removeListener", (event, listener) => {
+            if (event === "plain" && listener === plain) removed.push("plain");
+            else if (event === symbol && listener === last) removed.push("symbol last");
+            else if (event === symbol && listener === first) removed.push("symbol first");
+            else removed.push("unexpected");
+        });
+        console.log(bus.removeAllListeners() === bus);
+        console.log(removed.join(", "));
+        console.log(bus.eventNames().length);
+        "#,
+    );
+    assert_eq!(out.lines(), ["true", "plain, symbol last, symbol first", "0"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
