@@ -1,7 +1,7 @@
 name: Nightly
 
 # Builds lumen in release mode for each supported platform and publishes the binaries to a rolling
-# `nightly` prerelease (the tag is recreated on every run). Windows ships the engine only;
+# `nightly` prerelease (the tag follows the published build). Windows ships the engine only;
 # Unix platforms ship both binaries:
 #   lumen-<target-triple>      — the bare engine shell (realm intrinsics only; the test262.fyi
 #                                harness downloads this and reads the commit from target_commitish)
@@ -15,10 +15,10 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
-# Let an active run finish replacing the rolling release before another starts.
+# Finish the active publish and retain only the newest pending build.
 concurrency:
   group: lumen-nightly
-  queue: max
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -92,6 +92,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.ref == 'refs/heads/main'
     needs: build
     permissions:
       contents: write
@@ -102,16 +103,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Recreate the rolling nightly release
+      - name: Publish the rolling nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release delete nightly --yes --cleanup-tag || true
-          # Tag deletion propagates asynchronously; give it a moment so the recreate lands on
-          # $GITHUB_SHA instead of resurrecting the old tag.
-          sleep 10
-          gh release create nightly dist/* \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "nightly (${GITHUB_SHA:0:7})" \
-            --notes "Automated nightly build of ${GITHUB_SHA}."
+        run: python3 scripts/publish-nightly.py
