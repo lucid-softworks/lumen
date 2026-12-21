@@ -8,7 +8,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
   actions: write   # dispatch release.yml for the tag it creates
 
 concurrency:
@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Tag the merged release
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
@@ -30,13 +31,24 @@ jobs:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Use the app only for PRs so CI starts automatically. Keep tag creation
+      # on GITHUB_TOKEN to avoid triggering the release build twice.
+      - name: Create release PR token
+        if: steps.release-plz.outputs.releases_created == 'false'
+        id: release-app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Open or update the release PR
         if: steps.release-plz.outputs.releases_created == 'false'
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
         with:
           command: release-pr
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.release-app.outputs.token }}
       # Tags created above use GITHUB_TOKEN, whose events never start `push`-triggered workflows
       # (recursive-trigger protection) — so kick the Release build via workflow_dispatch, which is
       # exempt from that rule.
