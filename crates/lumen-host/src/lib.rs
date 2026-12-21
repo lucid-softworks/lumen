@@ -16,7 +16,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
@@ -234,12 +234,14 @@ struct Task {
     work: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
 }
 
+type WorkSender = Arc<Mutex<Option<mpsc::Sender<Task>>>>;
+
 /// A fixed pool of std worker threads running blocking work (`std::fs`, blocking
 /// `std::net`); completions come back over the `mpsc` channel given at construction. This is
 /// the whole async-I/O story until (if ever) a hand-rolled readiness reactor on raw platform
 /// syscalls is explicitly authorized — never via a crate.
 pub struct ThreadPool {
-    work_tx: Option<mpsc::Sender<Task>>,
+    work_tx: WorkSender,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -269,7 +271,7 @@ impl ThreadPool {
             })
             .collect();
         ThreadPool {
-            work_tx: Some(work_tx),
+            work_tx: Arc::new(Mutex::new(Some(work_tx))),
             workers,
         }
     }
@@ -281,30 +283,30 @@ impl ThreadPool {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        self.work_tx
-            .as_ref()
-            .expect("pool shut down")
-            .send(Task {
+        submit(
+            &self.work_tx,
+            Task {
                 id,
                 work: Box::new(work),
-            })
-            .expect("worker threads gone");
+            },
+        );
     }
 
     /// A cloneable spawn handle. The runtime puts one in [`OpState`], which is how a native fn
     /// (holding only `&mut Ctx`) reaches the pool.
     pub fn handle(&self) -> SpawnHandle {
         SpawnHandle {
-            work_tx: self.work_tx.clone().expect("pool shut down"),
+            work_tx: Arc::clone(&self.work_tx),
         }
     }
 }
 
 /// [`ThreadPool::spawn_blocking`] as an [`OpState`]-storable handle, so op crates can spawn
-/// blocking work from inside a native fn.
+/// blocking work from inside a native fn. Retaining a handle does not keep its pool
+/// open. Submitting after the pool closes panics, as with a closed work channel.
 #[derive(Clone)]
 pub struct SpawnHandle {
-    work_tx: mpsc::Sender<Task>,
+    work_tx: WorkSender,
 }
 
 impl SpawnHandle {
@@ -313,13 +315,26 @@ impl SpawnHandle {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        self.work_tx
-            .send(Task {
+        submit(
+            &self.work_tx,
+            Task {
                 id,
                 work: Box::new(work),
-            })
-            .expect("worker threads gone");
+            },
+        );
     }
+}
+
+fn submit(work_tx: &WorkSender, task: Task) {
+    let result = {
+        let sender = work_tx.lock().expect("worker sender poisoned");
+        match sender.as_ref() {
+            Some(tx) => tx.send(task),
+            None => Err(mpsc::SendError(task)),
+        }
+    };
+    // A rejected task can own resources with destructors. Release the lock first.
+    result.expect("worker threads gone");
 }
 
 /// Sends [`TaskCompletion`]s straight to the loop from a *dedicated* thread, bypassing the fixed
@@ -451,9 +466,10 @@ impl TaskRegistry {
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // Closing the work channel ends each worker's recv loop; join so no worker outlives
-        // the runtime that owns the completion receiver.
-        self.work_tx.take();
+        // Stop admitting work even if callers still hold handles. Drop the sender
+        // outside the lock and let workers drain the jobs already accepted.
+        let sender = self.work_tx.lock().expect("worker sender poisoned").take();
+        drop(sender);
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
