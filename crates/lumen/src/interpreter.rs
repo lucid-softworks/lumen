@@ -3116,8 +3116,14 @@ impl Interp {
     ) -> Result<Value, Abrupt> {
         match base {
             Value::Obj(o) => {
-                if let Some(v) = self.try_ic_get(o, name, cache) {
+                let mut getter = None;
+                if let Some(v) = self.lookup_ic(o, name, cache, &mut getter) {
                     return Ok(v);
+                }
+                // The walk has released all object borrows. Invoke the live
+                // getter with the original receiver, without a second lookup.
+                if let Some(getter) = getter {
+                    return self.call(getter, base.clone(), &[]);
                 }
             }
             // Primitive receivers: named non-index reads (`"x".replace`, `(1).toFixed`) resolve
@@ -3210,6 +3216,17 @@ impl Interp {
         name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
+        self.lookup_ic(o, name, cache, &mut None)
+    }
+
+    #[inline(always)]
+    fn lookup_ic(
+        &self,
+        o: &Gc,
+        name: &Rc<str>,
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+        getter: &mut Option<Value>,
+    ) -> Option<Value> {
         let shape = o.borrow().props.shape();
         for k in 0..crate::bytecode::PROP_IC_WAYS {
             let st = self.ic_way(cache, k).get();
@@ -3225,7 +3242,7 @@ impl Interp {
                 return Some(v);
             }
         }
-        self.ic_get_rederive(o, name, cache)
+        self.ic_get_rederive(o, name, cache, getter)
     }
 
     /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
@@ -3383,6 +3400,7 @@ impl Interp {
         o: &Gc,
         name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        getter: &mut Option<Value>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
         type ObjCell = std::cell::RefCell<Object>;
@@ -3418,7 +3436,12 @@ impl Interp {
                 if let Some(slot) = b.props.slot_of(name) {
                     let (_, p) = b.props.entry_at(slot).unwrap();
                     if p.accessor() {
-                        return None; // getter — must run through [[Get]]
+                        // Never publish an accessor as a data IC. Preserve
+                        // legacy Function reflection and exotic receiver rules.
+                        if plain_chain && !matches!(name.as_ref(), "caller" | "arguments") {
+                            *getter = p.getter().cloned();
+                        }
+                        return None;
                     }
                     let v = p.value();
                     if depth >= 4 {

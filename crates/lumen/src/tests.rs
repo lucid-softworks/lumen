@@ -19896,3 +19896,24 @@ fn regexp_iterative_backtracking() {
     assert_eq!(run(r#"/(?<=^(a|b)*?)c/.exec('abc')[1]"#), "a");
     assert_eq!(run(r#"/^(?=(a+))a*b\1$/.test('aaba')"#), "false");
 }
+
+#[test]
+fn inherited_getter_rechecks_the_live_receiver() {
+    assert_eq!(
+        run(r#"
+            let calls = 0;
+            const proto = {get host() {
+                calls++;
+                if (calls === 200) Object.defineProperty(this, "host", {value: "own"});
+                return this.parts.host;
+            }};
+            const url = Object.create(proto);
+            url.parts = {host: "first"};
+            function read() { return url.host; }
+            for (let i=0; i<199; i++) read();
+            url.parts = {host: "second"};
+            [read(), read(), calls].join(",");
+        "#),
+        "second,own,200"
+    );
+}
