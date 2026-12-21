@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/lucid-softworks/lumen/compare/v0.1.9...v0.1.10) - 2026-12-21
+
+### Fixed
+
+- *(lumen)* preserve async caller names across await and forwarding ([#422](https://github.com/lucid-softworks/lumen/pull/422))
+
 ## [0.1.9](https://github.com/lucid-softworks/lumen/compare/v0.1.8...v0.1.9) - 2026-12-21
 
 ### Added
