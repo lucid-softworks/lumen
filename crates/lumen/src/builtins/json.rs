@@ -82,17 +82,7 @@ pub(super) fn install_json(it: &mut Interp) {
         // SerializeJSONProperty starts from a wrapper holder `{ "": value }`.
         let wrapper = i.new_object();
         set_data(&wrapper, "", value);
-        let mut seen = Vec::new();
-        if json_str(
-            i,
-            &Value::Obj(wrapper),
-            "",
-            &opts,
-            &gap,
-            "",
-            &mut seen,
-            &mut out,
-        )? {
+        if json_stringify_iter(i, &Value::Obj(wrapper), &opts, &gap, &mut out)? {
             Ok(Value::from_string(out))
         } else {
             Ok(Value::Undefined)
@@ -411,17 +401,42 @@ fn internalize_json_property(
     ))
 }
 
-/// Append a property value, returning false when the caller must omit it.
-fn json_str(
+enum StringifyFrame {
+    Array {
+        holder: Value,
+        ptr: usize,
+        len: usize,
+        next_idx: usize,
+    },
+    Object {
+        holder: Value,
+        ptr: usize,
+        keys: Vec<String>,
+        next_idx: usize,
+        start: usize,
+    },
+}
+
+enum PropOutcome {
+    Wrote,
+    Omitted,
+    Pushed,
+}
+
+/// Serialize one property (`SerializeJSONProperty`). Primitives and `JSON.rawJSON` write directly
+/// into `out`; nested arrays/objects push a frame onto `stack` so arbitrarily deep acyclic graphs
+/// serialize iteratively without consuming native call-stack frames.
+fn serialize_json_prop(
     i: &mut Interp,
     holder: &Value,
     key: &str,
     opts: &JsonOpts,
     gap: &str,
-    indent: &str,
-    seen: &mut Vec<usize>,
+    indent: &mut String,
+    seen: &mut crate::fasthash::FastSet<usize>,
+    stack: &mut Vec<StringifyFrame>,
     out: &mut String,
-) -> Result<bool, Value> {
+) -> Result<PropOutcome, Value> {
     // SerializeJSONProperty: fetch the value, then apply toJSON, then the function replacer.
     let mut value = ab(i.get_member(holder, key))?;
     if matches!(value, Value::Obj(_) | Value::BigInt(_)) {
@@ -445,7 +460,7 @@ fn json_str(
     if let Value::Obj(o) = &value {
         if let Some(Value::Str(raw)) = o.borrow().props.get("\u{0}raw_json").map(|p| p.value()) {
             out.push_str(&raw);
-            return Ok(true);
+            return Ok(PropOutcome::Wrote);
         }
     }
     // A primitive-wrapper object re-coerces through ToNumber/ToString (so an overridden
@@ -463,25 +478,36 @@ fn json_str(
         }
     }
     match &value {
-        Value::Undefined | Value::Empty | Value::Sym(_) => return Ok(false),
-        Value::BigInt(_) => {
-            return Err(i.make_error("TypeError", "Do not know how to serialize a BigInt"))
+        Value::Undefined | Value::Empty | Value::Sym(_) => Ok(PropOutcome::Omitted),
+        Value::BigInt(_) => Err(i.make_error("TypeError", "Do not know how to serialize a BigInt")),
+        Value::Null => {
+            out.push_str("null");
+            Ok(PropOutcome::Wrote)
         }
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Num(n) if !n.is_finite() => out.push_str("null"),
-        Value::Num(n) => out.push_str(&i.num_to_str(*n)),
-        Value::Str(s) => write_json_quote(out, s),
+        Value::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Num(n) if !n.is_finite() => {
+            out.push_str("null");
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Num(n) => {
+            out.push_str(&i.num_to_str(*n));
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Str(s) => {
+            write_json_quote(out, s);
+            Ok(PropOutcome::Wrote)
+        }
         Value::Obj(o) => {
             if !matches!(o.borrow().call, Callable::None) {
-                return Ok(false); // functions are omitted
+                return Ok(PropOutcome::Omitted); // functions are omitted
             }
             let ptr = Rc::as_ptr(o) as usize;
-            if seen.contains(&ptr) {
+            if !seen.insert(ptr) {
                 return Err(i.make_error("TypeError", "Converting circular structure to JSON"));
             }
-            seen.push(ptr);
-            let new_indent = format!("{indent}{gap}");
             // IsArray sees through proxies; key enumeration / length use proxy-aware operations.
             let is_array = json_is_array(i, &value)?;
             let is_proxy = proxy_pair(i, &value).is_some();
@@ -492,23 +518,13 @@ fn json_str(
                     i.array_length(o)
                 };
                 out.push('[');
-                for k in 0..len {
-                    if k != 0 {
-                        out.push(',');
-                    }
-                    if !gap.is_empty() {
-                        out.push('\n');
-                        out.push_str(&new_indent);
-                    }
-                    if !json_str(i, &value, &k.to_string(), opts, gap, &new_indent, seen, out)? {
-                        out.push_str("null");
-                    }
-                }
-                if len != 0 && !gap.is_empty() {
-                    out.push('\n');
-                    out.push_str(indent);
-                }
-                out.push(']');
+                indent.push_str(gap);
+                stack.push(StringifyFrame::Array {
+                    holder: value,
+                    ptr,
+                    len,
+                    next_idx: 0,
+                });
             } else {
                 // An array replacer restricts the keys (in its order); else all enumerable keys.
                 let keys: Vec<String> = match &opts.keys {
@@ -524,7 +540,106 @@ fn json_str(
                 };
                 out.push('{');
                 let start = out.len();
-                for k in &keys {
+                indent.push_str(gap);
+                stack.push(StringifyFrame::Object {
+                    holder: value,
+                    ptr,
+                    keys,
+                    next_idx: 0,
+                    start,
+                });
+            }
+            Ok(PropOutcome::Pushed)
+        }
+    }
+}
+
+/// Iterative `SerializeJSONProperty` driver starting from the `{ "": value }` wrapper.
+/// Returns `false` when the top-level value is omitted (`JSON.stringify` returns `undefined`).
+fn json_stringify_iter(
+    i: &mut Interp,
+    wrapper: &Value,
+    opts: &JsonOpts,
+    gap: &str,
+    out: &mut String,
+) -> Result<bool, Value> {
+    let mut seen = crate::fasthash::FastSet::default();
+    let mut stack = Vec::new();
+    let mut indent = String::new();
+
+    match serialize_json_prop(
+        i,
+        wrapper,
+        "",
+        opts,
+        gap,
+        &mut indent,
+        &mut seen,
+        &mut stack,
+        out,
+    )? {
+        PropOutcome::Omitted => return Ok(false),
+        PropOutcome::Wrote => return Ok(true),
+        PropOutcome::Pushed => {}
+    }
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            StringifyFrame::Array {
+                holder,
+                len,
+                next_idx,
+                ..
+            } => {
+                if *next_idx < *len {
+                    let k = *next_idx;
+                    *next_idx += 1;
+                    if k != 0 {
+                        out.push(',');
+                    }
+                    if !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    let holder = holder.clone();
+                    let key = k.to_string();
+                    if matches!(
+                        serialize_json_prop(
+                            i,
+                            &holder,
+                            &key,
+                            opts,
+                            gap,
+                            &mut indent,
+                            &mut seen,
+                            &mut stack,
+                            out,
+                        )?,
+                        PropOutcome::Omitted
+                    ) {
+                        out.push_str("null");
+                    }
+                } else if let Some(StringifyFrame::Array { ptr, len, .. }) = stack.pop() {
+                    seen.remove(&ptr);
+                    indent.truncate(indent.len() - gap.len());
+                    if len != 0 && !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    out.push(']');
+                }
+            }
+            StringifyFrame::Object {
+                holder,
+                keys,
+                next_idx,
+                start,
+                ..
+            } => {
+                if *next_idx < keys.len() {
+                    let idx = *next_idx;
+                    *next_idx += 1;
+                    let start = *start;
                     // An omitted property takes its comma, indentation and key with it.
                     let checkpoint = out.len();
                     if checkpoint != start {
@@ -532,24 +647,41 @@ fn json_str(
                     }
                     if !gap.is_empty() {
                         out.push('\n');
-                        out.push_str(&new_indent);
+                        out.push_str(&indent);
                     }
-                    write_json_quote(out, k);
+                    let key = keys[idx].clone();
+                    write_json_quote(out, &key);
                     out.push(':');
                     if !gap.is_empty() {
                         out.push(' ');
                     }
-                    if !json_str(i, &value, k, opts, gap, &new_indent, seen, out)? {
+                    let holder = holder.clone();
+                    if matches!(
+                        serialize_json_prop(
+                            i,
+                            &holder,
+                            &key,
+                            opts,
+                            gap,
+                            &mut indent,
+                            &mut seen,
+                            &mut stack,
+                            out,
+                        )?,
+                        PropOutcome::Omitted
+                    ) {
                         out.truncate(checkpoint);
                     }
+                } else if let Some(StringifyFrame::Object { ptr, start, .. }) = stack.pop() {
+                    seen.remove(&ptr);
+                    indent.truncate(indent.len() - gap.len());
+                    if out.len() != start && !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    out.push('}');
                 }
-                if out.len() != start && !gap.is_empty() {
-                    out.push('\n');
-                    out.push_str(indent);
-                }
-                out.push('}');
             }
-            seen.pop();
         }
     }
     Ok(true)

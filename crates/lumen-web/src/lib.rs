@@ -19,9 +19,8 @@
 //!   `serve((request) => Response)` convention of Deno/Bun/Workers). v1 is single-accept,
 //!   `Connection: close`, buffered bodies, http only — see `server.rs` for what's deferred.
 //! - [~] Streams: `ReadableStream` (default reader, async iteration, `getReader`/`cancel`/
-//!   `values`) backing Request/Response `.body` over the buffered bytes; no BYOB/byte streams,
-//!   `tee()`, piping, `WritableStream`, or `TransformStream` yet. Bodies remain buffered, so a
-//!   stream used as a body must produce its data synchronously.
+//!   `values`) backing Request/Response bodies. Network response streams pull on demand.
+//!   Uploads still require a synchronously readable source.
 //! - [ ] `Blob` / `File` / `FormData`, `URLPattern`, `TextEncoderStream`/`TextDecoderStream`,
 //!   `crypto.subtle` beyond digest, `WebSocket`, compression streams
 
@@ -425,6 +424,50 @@ pub(crate) fn read_header_pairs(ctx: &mut Ctx, v: &Value) -> Result<Vec<(String,
     Ok(out)
 }
 
+// Each callback owns exactly one continuation. Unread bodies hold no worker
+// thread or registry task. Dropping the callback releases its connection.
+fn body_reader(ctx: &Ctx, body: http::ResponseBody) -> Value {
+    let slot = std::cell::RefCell::new(Some(body));
+    ctx.new_native_fn(
+        "readBody",
+        2,
+        std::rc::Rc::new(move |ctx, _, args| {
+            let Some(body) = slot.take() else {
+                return Err(ctx.make_error("TypeError", "body already read"));
+            };
+            let [resolve, reject, ..] = args else {
+                // Cancellation drops this reader without scheduling I/O.
+                return Ok(Value::Undefined);
+            };
+            let id = ctx.host_mut::<TaskRegistry>().unwrap().register(
+                resolve.clone(),
+                Some(reject.clone()),
+                decode_chunk,
+            );
+            ctx.op_state()
+                .get::<SpawnHandle>()
+                .unwrap()
+                .clone()
+                .spawn_blocking(id, move || Box::new(body.next_chunk()));
+            Ok(Value::Undefined)
+        }),
+    )
+}
+
+fn decode_chunk(
+    ctx: &mut Ctx,
+    payload: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    type Chunk = Result<(Vec<u8>, Option<http::ResponseBody>), String>;
+    let (bytes, rest) = (*payload.downcast::<Chunk>().expect("body chunk"))
+        .map_err(|message| ctx.make_error("TypeError", message))?;
+    let data = ctx.make_uint8array(&bytes)?;
+    let next = rest
+        .map(|body| body_reader(ctx, body))
+        .unwrap_or(Value::Null);
+    Ok(vec![ctx.make_array(vec![data, next])])
+}
+
 /// Build the raw-response object the JS glue wraps into a `Response`.
 fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     let result = *payload
@@ -445,7 +488,8 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         .collect();
     let headers = ctx.make_array(pairs);
     let _ = ctx.set_member(&obj, "headers", headers);
-    let body = ctx.make_uint8array(&response.body)?;
-    let _ = ctx.set_member(&obj, "body", body);
+    if let Some(body) = response.body {
+        ctx.member_set(&obj, "readBody", body_reader(ctx, body))?;
+    }
     Ok(vec![obj])
 }
