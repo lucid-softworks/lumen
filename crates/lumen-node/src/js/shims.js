@@ -216,7 +216,14 @@
 // Classic (non-percent-strict) parse/stringify. `qs`/body-parser can use `querystring` for simple
 // bodies; Express's default query parser is `qs` (its own package), so this is the fallback path.
 {
-  const qsUnescape = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  function qsUnescape(s, decodeSpaces) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return unescapeBuffer(s, decodeSpaces).toString();
+    }
+  }
+  const decodeFormComponent = (s) => qsUnescape(s.replace(/\+/g, " "));
   const qsEscape = (s) => encodeURIComponent(s);
 
   function parse(str, sep = "&", eq = "=") {
@@ -226,8 +233,8 @@
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = qsUnescape(part); v = ""; }
-      else { k = qsUnescape(part.slice(0, idx)); v = qsUnescape(part.slice(idx + eq.length)); }
+      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
+      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length)); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
