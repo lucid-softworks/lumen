@@ -25,6 +25,17 @@ Before submitting, review the generated diff and run the relevant tests. You are
 
 The **Confirm LLM authorship** check requires both the checked box and the model name in the same Disclosure section. Editing the description reruns the check. Update the disclosure if you use another model for later commits.
 
+## Retrying CI
+
+If a check looks flaky, post a new comment on the open PR targeting `main`. Put the command on its own, with no other text.
+
+- `/rerun-ci 156911847229` retries one unsuccessful job and its dependent jobs. Replace the number with the ID after `/job/` in the check's GitHub Actions URL.
+- `/rerun-ci` asks GitHub to rerun failed jobs and their dependents in the latest unsuccessful JIT, workspace, Windows runtime, scripts and dependency runs.
+
+PR authors get one retry per workflow run, even when targeting a single job. People with write access can retry again. A 👍 means GitHub accepted a retry. A 👎 means no eligible job matched.
+
+Only completed runs for the current commit on the PR where you comment qualify. If GitHub omits the PR number for a fork, the source branch must uniquely identify this PR across open and closed PRs. Ask a maintainer for help if you reused a branch.
+
 ## Development
 
 Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
