@@ -60,6 +60,7 @@ pub(super) fn emit(
     ops: &[Op],
     fallback: usize,
     exit: usize,
+    interrupted: usize,
 ) {
     let mut bitwise = false;
     for &op in ops {
@@ -179,7 +180,19 @@ pub(super) fn emit(
             }
         }
     }
+    let bail_interrupt = a.label();
+    // rcx is reserved scratch (not in GP); check interrupt_flag on the loop back-edge.
+    a.bytes(&[0x49, 0x8b, 0x8c, 0x24]);
+    a.bytes(&(crate::jit::JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+    a.bytes(&[0x80, 0x39, 0x00]);
+    a.jcc(0x85, bail_interrupt);
     a.jmp(start);
+    a.bind(bail_interrupt);
+    for &s in &plan.slots {
+        a.bytes(&[0xf2]);
+        rr(a, &[0x0f, 0x2a], plan.reg(s), local(s));
+    }
+    a.jmp(interrupted);
     a.bind(finish);
     for &s in &plan.slots {
         a.bytes(&[0xf2]);

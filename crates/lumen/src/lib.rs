@@ -195,7 +195,9 @@ impl Engine {
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
         // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.finish_agent_turn();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -308,7 +310,9 @@ impl Engine {
     ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
-        self.interp.finish_agent_turn();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),
@@ -392,6 +396,16 @@ impl Engine {
     /// or the rejection reason if top-level await failed.
     pub fn module_namespace(&self, key: &str) -> Result<Option<embed::Value>, embed::Value> {
         self.interp.settled_namespace(key)
+    }
+
+    /// Attach a shared cooperative interrupt flag (e.g. from `Worker.terminate()`).
+    pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.interp.set_interrupt_flag(flag);
+    }
+
+    /// Whether the engine's interrupt flag has been triggered.
+    pub fn is_interrupted(&self) -> bool {
+        self.interp.is_interrupted()
     }
 
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via

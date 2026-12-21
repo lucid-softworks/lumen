@@ -65,7 +65,10 @@ struct WorkerEntry {
     /// `None` once terminated (dropping the sender unblocks the worker's inbox receive).
     to_worker: Option<Sender<ToWorker>>,
     dispatch: Value,
+    /// Graceful loop stop (set by `self.close()`, `process.exit()`, and `terminate()`).
     stop: Arc<AtomicBool>,
+    /// Forceful engine interrupt (set by `terminate()` and `process.exit()`, NOT `self.close()`).
+    interrupt: Arc<AtomicBool>,
     /// Whether this worker's main-side inbox keeps the main loop alive (`worker.unref()` clears).
     keep_alive: bool,
     /// The currently armed inbox task, so `setRef` can re-mark it in flight.
@@ -106,12 +109,16 @@ struct WorkerSpec {
 /// `("message", u8array)`, `("error", string)`, or `("exit", code)`. `opts` (node mode):
 /// `{ node: true, eval: bool, init: Uint8Array }`.
 pub(crate) fn op_worker_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
-    op_worker_spawn_with(ctx, args, |spec, to_worker_rx, to_main_tx, stop| {
-        std::thread::Builder::new()
-            .name(format!("lumen-worker-{}", spec.thread_id))
-            .spawn(move || run_worker(spec, to_worker_rx, to_main_tx, stop))
-            .map(drop)
-    })
+    op_worker_spawn_with(
+        ctx,
+        args,
+        |spec, to_worker_rx, to_main_tx, stop, interrupt| {
+            std::thread::Builder::new()
+                .name(format!("lumen-worker-{}", spec.thread_id))
+                .spawn(move || run_worker(spec, to_worker_rx, to_main_tx, stop, interrupt))
+                .map(drop)
+        },
+    )
 }
 
 fn op_worker_spawn_with(
@@ -121,6 +128,7 @@ fn op_worker_spawn_with(
         WorkerSpec,
         Receiver<ToWorker>,
         Sender<ToMain>,
+        Arc<AtomicBool>,
         Arc<AtomicBool>,
     ) -> std::io::Result<()>,
 ) -> Result<Value, Value> {
@@ -150,6 +158,7 @@ fn op_worker_spawn_with(
     let (to_worker_tx, to_worker_rx) = channel::<ToWorker>();
     let (to_main_tx, to_main_rx) = channel::<ToMain>();
     let stop = Arc::new(AtomicBool::new(false));
+    let interrupt = Arc::new(AtomicBool::new(false));
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
 
     let spec = WorkerSpec {
@@ -161,8 +170,14 @@ fn op_worker_spawn_with(
         thread_id,
     };
     // An early worker message can wait in the channel until the inbox is armed.
-    launch(spec, to_worker_rx, to_main_tx, Arc::clone(&stop))
-        .map_err(|e| ctx.make_error("Error", format!("cannot spawn worker thread: {e}")))?;
+    launch(
+        spec,
+        to_worker_rx,
+        to_main_tx,
+        Arc::clone(&stop),
+        Arc::clone(&interrupt),
+    )
+    .map_err(|e| ctx.make_error("Error", format!("cannot spawn worker thread: {e}")))?;
 
     let id = {
         let reg = registry(ctx);
@@ -174,6 +189,7 @@ fn op_worker_spawn_with(
                 to_worker: Some(to_worker_tx),
                 dispatch,
                 stop,
+                interrupt,
                 keep_alive: true,
                 inbox_task: None,
             },
@@ -211,7 +227,7 @@ mod launch_tests {
             callback,
         ];
 
-        let error = match op_worker_spawn_with(ctx, &args, |_, _, _, _| {
+        let error = match op_worker_spawn_with(ctx, &args, |_, _, _, _, _| {
             Err(std::io::Error::other("simulated launch error"))
         }) {
             Err(error) => error,
@@ -259,6 +275,7 @@ pub(crate) fn op_worker_terminate(
     };
     if let Some(w) = registry(ctx).workers.get_mut(&id) {
         w.stop.store(true, Ordering::SeqCst);
+        w.interrupt.store(true, Ordering::SeqCst);
         w.to_worker = None; // drops the sender, unblocking the worker's inbox receive
     }
     Ok(Value::Undefined)
@@ -358,7 +375,10 @@ fn decode_main_inbox(
 /// code, and the inbox ref bookkeeping (Node's parentPort ref semantics).
 struct WorkerSelf {
     to_main: Sender<ToMain>,
+    /// Graceful loop stop (cancels queued turns after the current synchronous turn finishes).
     stop: Arc<AtomicBool>,
+    /// Forceful engine interrupt (unwinds active JS/Wasm immediately).
+    interrupt: Arc<AtomicBool>,
     exit_code: Option<i32>,
     /// Whether the armed inbox keeps the worker loop alive. Web workers: always (a worker waits
     /// for messages until closed). Node workers: only while parentPort has a 'message' listener.
@@ -373,12 +393,15 @@ fn run_worker(
     to_worker_rx: Receiver<ToWorker>,
     to_main_tx: Sender<ToMain>,
     stop: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
 ) {
     let mut rt = Runtime::new();
+    rt.engine().set_interrupt_flag(Arc::clone(&interrupt));
     lumen_host::install(rt.engine(), &[worker_scope_extension()]);
     rt.engine().ctx().op_state().put(WorkerSelf {
         to_main: to_main_tx.clone(),
         stop: Arc::clone(&stop),
+        interrupt: Arc::clone(&interrupt),
         exit_code: None,
         keep_alive: !spec.is_node,
         inbox_task: None,
@@ -412,7 +435,14 @@ fn run_worker(
         WORKER_SCOPE_JS
     };
     if rt.engine().eval(boot, false).is_err() {
-        let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        if !interrupt.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        }
+        let _ = to_main_tx.send(ToMain::Exited(1));
+        return;
+    }
+
+    if interrupt.load(Ordering::SeqCst) {
         let _ = to_main_tx.send(ToMain::Exited(1));
         return;
     }
@@ -443,18 +473,22 @@ fn run_worker(
         rt.eval_worker_entry(&source, &spec.entry, spec.is_module)
     };
     if let Err(e) = entry_result {
-        let _ = to_main_tx.send(ToMain::Error(e));
-        if spec.is_node {
-            // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
-            let _ = to_main_tx.send(ToMain::Exited(1));
-            return;
+        if !interrupt.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error(e));
+            if spec.is_node {
+                // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
+                let _ = to_main_tx.send(ToMain::Exited(1));
+                return;
+            }
         }
     }
 
-    // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
-    // inbox unref'd, until nothing else is pending (a natural exit).
-    arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
-    rt.run_worker_loop(&stop);
+    if !stop.load(Ordering::SeqCst) {
+        // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
+        // inbox unref'd, until nothing else is pending (a natural exit).
+        arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
+        rt.run_worker_loop(&stop);
+    }
 
     let code = rt
         .engine()
@@ -462,7 +496,11 @@ fn run_worker(
         .op_state()
         .get::<WorkerSelf>()
         .and_then(|w| w.exit_code)
-        .unwrap_or(if stop.load(Ordering::SeqCst) { 1 } else { 0 });
+        .unwrap_or(if interrupt.load(Ordering::SeqCst) {
+            1
+        } else {
+            0
+        });
     let _ = to_main_tx.send(ToMain::Exited(code));
 }
 
@@ -553,13 +591,14 @@ fn op_wself_close(ctx: &mut Ctx, _t: Value, _args: &[Value]) -> Result<Value, Va
     Ok(Value::Undefined)
 }
 
-/// `__wself.exit(code)` — node `process.exit(code)` inside a worker: record the code and stop the
-/// loop (cooperatively — the current synchronous JS runs to its end first; see the module docs).
+/// `__wself.exit(code)` — node `process.exit(code)` inside a worker: record the code and stop
+/// immediately via the worker's interrupt flag.
 fn op_wself_exit(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let code = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as i32;
     if let Some(w) = ctx.host_mut::<WorkerSelf>() {
         w.exit_code = Some(code);
         w.stop.store(true, Ordering::SeqCst);
+        w.interrupt.store(true, Ordering::SeqCst);
     }
     Ok(Value::Undefined)
 }
@@ -792,9 +831,18 @@ mod tests {
         let (to_worker_tx, to_worker_rx) = channel();
         let (to_main_tx, to_main_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker =
-            std::thread::spawn(move || run_worker(spec, to_worker_rx, to_main_tx, worker_stop));
+        let worker_interrupt = Arc::clone(&interrupt);
+        let worker = std::thread::spawn(move || {
+            run_worker(
+                spec,
+                to_worker_rx,
+                to_main_tx,
+                worker_stop,
+                worker_interrupt,
+            )
+        });
 
         let deadline = Duration::from_secs(5);
         let online = to_main_rx.recv_timeout(deadline);

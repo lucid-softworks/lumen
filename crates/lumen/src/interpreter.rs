@@ -574,6 +574,9 @@ pub fn nearest_var_env(env: &Env) -> Env {
 }
 
 /// A non-local completion. Expressions only raise `Throw`; the rest flow out of statements.
+/// Fallback interrupt flag when no external interrupt source is attached.
+static NO_INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub enum Abrupt {
     Throw(Value),
     Return(Value),
@@ -581,6 +584,9 @@ pub enum Abrupt {
     /// (`Value::Empty` when none), per the spec's UpdateEmpty bookkeeping.
     Break(Option<String>, Value),
     Continue(Option<String>, Value),
+    /// Uncatchable host termination (e.g. `Worker.terminate()`): bypasses all `try`/`catch`/
+    /// `finally` and `using` handlers.
+    Terminate,
 }
 
 pub type Completion = Result<Value, Abrupt>;
@@ -1199,6 +1205,13 @@ pub struct Interp {
     pub(crate) temporal_cal: crate::fasthash::FastMap<usize, std::rc::Rc<str>>,
     /// The microtask queue (drained after the main script by [`crate::Engine::eval`]).
     pub(crate) microtasks: std::collections::VecDeque<Job>,
+    /// External cooperative interrupt flag (e.g. from `Worker.terminate()`). Kept alive here so
+    /// `interrupt_ptr` remains valid for the lifetime of `Interp`.
+    #[allow(dead_code)]
+    pub(crate) interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Cached non-null pointer to the active interrupt flag (`&NO_INTERRUPT` when `interrupt` is
+    /// `None`). Always valid for the lifetime of `Interp`.
+    pub(crate) interrupt_ptr: *const std::sync::atomic::AtomicBool,
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
@@ -1757,6 +1770,8 @@ impl Interp {
             temporal: Default::default(),
             temporal_cal: Default::default(),
             microtasks: std::collections::VecDeque::new(),
+            interrupt: None,
+            interrupt_ptr: &NO_INTERRUPT,
             host_state: Default::default(),
             generators: Default::default(),
             gc_next: GC_TRIGGER,
@@ -2350,6 +2365,33 @@ impl Interp {
         Value::Obj(Object::new(proto))
     }
 
+    /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
+    #[cfg(feature = "embed")]
+    pub(crate) fn set_interrupt_flag(
+        &mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.interrupt_ptr = std::sync::Arc::as_ptr(&flag);
+        self.interrupt = Some(flag);
+    }
+
+    /// Whether an external interrupt (e.g. `Worker.terminate()`) has been requested.
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        // SAFETY: `interrupt_ptr` points either to the `'static` `NO_INTERRUPT` or to the
+        // `Arc<AtomicBool>` owned by `self.interrupt` for the entire lifetime of `self`.
+        unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    #[inline]
+    pub(crate) fn check_interrupt(&self) -> Result<(), Abrupt> {
+        if self.is_interrupted() {
+            Err(Abrupt::Terminate)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Invoke a native callable (bare `fn` or data-carrying closure) — the shared body for the
     /// call/construct/super dispatch paths.
     pub(crate) fn dispatch_native(
@@ -2357,14 +2399,20 @@ impl Interp {
         call: &Callable,
         this: Value,
         args: &[Value],
-    ) -> Result<Value, Value> {
-        match call {
+    ) -> Result<Value, Abrupt> {
+        let res = match call {
             Callable::Native(f) => f(self, this, args),
             Callable::NativeData(data) => {
                 let f = data.func.clone();
                 f(self, this, args)
             }
             _ => unreachable!("dispatch_native on a non-native callable"),
+        };
+        match res {
+            Ok(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Ok(v) => Ok(v),
+            Err(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Err(e) => Err(Abrupt::Throw(e)),
         }
     }
 
@@ -4779,6 +4827,7 @@ impl Interp {
     }
 
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {
+        self.check_interrupt()?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
         if scope_registry_len() > self.scope_gc_next {
@@ -5364,9 +5413,9 @@ impl Interp {
         }
         let r = match call {
             Callable::None => Err(self.throw("TypeError", "value is not a function")),
-            Callable::Native(_) | Callable::NativeData(_) => self
-                .dispatch_native(&call, this, args)
-                .map_err(Abrupt::Throw),
+            Callable::Native(_) | Callable::NativeData(_) => {
+                self.dispatch_native(&call, this, args)
+            }
             Callable::User(user) => {
                 // A class constructor cannot be [[Call]]ed. (Empty-map guard: this runs on every
                 // single call, and most programs define no classes.)
@@ -6173,7 +6222,12 @@ impl Interp {
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
         let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-        let mut r = nf(self, receiver, args_ref).map_err(Abrupt::Throw);
+        let mut r = match nf(self, receiver, args_ref) {
+            Ok(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Ok(v) => Ok(v),
+            Err(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Err(e) => Err(Abrupt::Throw(e)),
+        };
         self.constructing = saved_ctor;
         self.new_target = saved_nt;
         while r.is_ok() {
@@ -6770,9 +6824,7 @@ impl Interp {
             let saved_ctor = std::mem::replace(&mut self.constructing, true);
             let saved_nt = std::mem::replace(&mut self.new_target, callee.clone());
             let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-            let r = self
-                .dispatch_native(&call, Value::Undefined, args_ref)
-                .map_err(Abrupt::Throw);
+            let r = self.dispatch_native(&call, Value::Undefined, args_ref);
             self.constructing = saved_ctor;
             self.new_target = saved_nt;
             unsafe {
@@ -8546,9 +8598,7 @@ impl Interp {
                 let saved_nt = self.new_target.clone();
                 self.constructing = true;
                 self.new_target = new_target;
-                let r = self
-                    .dispatch_native(&call, Value::Undefined, args)
-                    .map_err(Abrupt::Throw);
+                let r = self.dispatch_native(&call, Value::Undefined, args);
                 self.constructing = saved;
                 self.new_target = saved_nt;
                 r
