@@ -164,7 +164,7 @@ packages with more children and grandchildren. Direct child order breaks ties.
 
 Download workers pass archives to a separate extraction pool that grows
 as the number of scheduled packages increases. On x86-64 with PCLMULQDQ,
-gzip uses hardware-assisted CRC-32 for chunks of at least 512 bytes. Archives
+gzip uses hardware-assisted CRC-32 for chunks of at least 128 bytes. Archives
 smaller than 128 KiB transfer in one piece. Larger archives stream through
 a bounded queue of up to four 128 KiB chunks each. The extractor requires
 successful HTTP completion and checks the compressed SHA-512 digest before

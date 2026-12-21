@@ -306,7 +306,7 @@ mod tests {
                     let input = crate::lstr::LStr::from(crate::jstr::from_units(&s));
                     let text = ReText::new_rc(false, &input);
                     for at in [0, n / 2, n, n + 1] {
-                        let expected = re.exec_text_shared(&text, at);
+                        let expected = re.exec_text_shared(&text, at).unwrap();
                         let mut caps = [UNSET; SLOTS];
                         let found = p.find(&re, &s, at, &mut caps).unwrap();
                         assert_eq!(found, expected.is_some(), "{pattern}/{flags} {at} {s:?}");

@@ -5527,7 +5527,7 @@ fn run_vm(
                         format!("cannot delete property '{prop}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, prop, strict)?;
+                let v = i.delete_prop_with(&base, prop, strict)?;
                 stack.push(v);
             }
             Op::DeleteElem(strict) => {
@@ -5540,7 +5540,7 @@ fn run_vm(
                         format!("cannot delete property '{key}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, &key, strict)?;
+                let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
             Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {
@@ -7537,11 +7537,13 @@ pub(crate) unsafe fn jit_literal_test(
     let Value::Str(input) = value else {
         return false;
     };
+    // Decline before committing the fused call so ordinary execution can throw.
+    let Ok(matched) = crate::builtins::test_literal(i, re, &input) else { return false };
     i.gc_tick = tick;
     if let Some(slot) = destination {
         *ctx.slots.add(slot as usize) = Value::Undefined;
     }
-    sp.write(Value::Bool(crate::builtins::test_literal(i, re, &input)));
+    sp.write(Value::Bool(matched));
     true
 }
 }
@@ -10080,7 +10082,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{prop}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, prop, strict)?;
+            let v = i.delete_prop_with(&base, prop, strict)?;
             push!(v);
         }
         Op::DeleteElem(strict) => {
@@ -10093,7 +10095,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{key}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, &key, strict)?;
+            let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
         Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {

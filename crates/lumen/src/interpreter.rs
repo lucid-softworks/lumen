@@ -2471,6 +2471,22 @@ impl Interp {
         self.to_string(v).map(|s| (&s).into()).map_err(abrupt_value)
     }
 
+    /// Borrow a Uint8Array view for a synchronous host operation. Shared
+    /// buffers need a snapshot because another agent may write concurrently.
+    pub fn uint8array_bytes(&self, v: &Value) -> Option<std::borrow::Cow<'_, [u8]>> {
+        use std::borrow::Cow;
+        let info = self.typed_arrays.get(&(Rc::as_ptr(v.as_obj()?) as usize))?;
+        if !matches!(info.kind, crate::value::TaKind::U8) {
+            return None;
+        }
+        let buf = self.array_buffers.get(&info.buffer)?;
+        let len = Self::ta_view_len(info, buf.len())?;
+        if self.shared_buffers.contains_key(&info.buffer) {
+            return self.ta_read_bytes(info, 0, len).map(Cow::Owned);
+        }
+        Some(Cow::Borrowed(&buf[info.offset..info.offset + len]))
+    }
+
     /// The bytes a TypedArray view covers (`None` when `v` isn't a typed array or its buffer
     /// is detached). The embedder's binary bridge: encoders/crypto/fetch move bytes through
     /// this.

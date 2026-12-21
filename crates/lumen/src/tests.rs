@@ -7678,6 +7678,23 @@ fn regex_lookaround_capture_rollback() {
 }
 
 #[test]
+fn regex_decimal_escape_overflow() {
+    // Both 2^32 + 1 and 2^64 + 1 would wrap to a valid capture index.
+    for digits in ["4294967297", "18446744073709551617"] {
+        let pattern = format!(r"(a)\{digits}");
+        for flags in ["u", "v"] {
+            assert!(crate::regex::Regex::validate(&pattern, flags).is_err());
+        }
+        assert_eq!(run(&format!("/{pattern}/.test('aa')")), "false");
+    }
+    // Annex B consumes the octal prefix and leaves the trailing digits.
+    assert_eq!(
+        run(r"/(a)\18446744073709551617/.test('a\x018446744073709551617')"),
+        "true"
+    );
+}
+
+#[test]
 fn regex_huge_counts() {
     assert_eq!(run("/a{99999999999999999999}/.test('')"), "false");
     assert_eq!(run("/a{99999999999999999999}/.test('aaa')"), "false");
@@ -11072,6 +11089,46 @@ fn sort_comparator_validation() {
     assert_eq!(run("[3,1,2].sort((a,b)=>a-b).join(',')"), "1,2,3");
     assert_eq!(run("[3,1,2].sort(undefined).join(',')"), "1,2,3");
 }
+
+#[test]
+fn sort_singleton_observes_length_only() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const receiver = new Proxy([7], {
+                get(target, key) { log.push(key); return target[key]; },
+                has() { throw "unexpected has"; },
+                set() { throw "unexpected write"; }
+            });
+            const result = Array.prototype.sort.call(receiver);
+            [result === receiver, ...log].join(',')
+        "#),
+        "true,length"
+    );
+    assert_eq!(run("Object.freeze([7]).sort()[0]"), "7");
+}
+
+#[test]
+fn sort_rechecks_typed_array_indices_when_deleting_holes() {
+    assert_eq!(
+        run(r#"
+            const buffer = new ArrayBuffer(2, {maxByteLength: 3});
+            const view = new Uint8Array(buffer);
+            view.set([7, 5]);
+            Object.defineProperty(view, "length", {value: 3});
+            let error;
+            try {
+                Array.prototype.sort.call(view, (a, b) => {
+                    buffer.resize(3);
+                    return a - b;
+                });
+            } catch (e) { error = e.name; }
+            [error, view[0], view[1], view[2]].join(',')
+        "#),
+        "TypeError,5,7,0"
+    );
+}
+
 #[test]
 fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll(/a/g,'b')"), "bbb");
@@ -12199,6 +12256,47 @@ fn array_sort_holes_and_delete() {
 }
 
 #[test]
+fn sort_keeps_equal_keys_stable_during_a_nested_sort() {
+    assert_eq!(
+        run(r#"
+            const records = [2, 1, 2, 1, 1].map((key, id) => ({ key, id }));
+            let nested, calls = 0;
+            const copy = records.toSorted((a, b) => {
+                if (++calls === 4) {
+                    nested = new Uint8Array([3, 1, 5, 2, 4]).sort((x, y) => (x & 1) - (y & 1));
+                }
+                return a.key - b.key;
+            });
+            [copy.map(x => x.id).join(''), records.map(x => x.id).join(''), nested.join('')].join('|')
+        "#),
+        "13402|01234|24315"
+    );
+}
+
+#[test]
+fn sort_stops_on_throw_without_writing_back_the_snapshot() {
+    assert_eq!(
+        run(r#"
+            const marker = {};
+            for (const a of [[5, 4, 3, 2, 1], new Int32Array([5, 4, 3, 2, 1])]) {
+                let calls = 0;
+                try {
+                    a.sort((x, y) => {
+                        if (++calls === 4) throw marker;
+                        return x - y;
+                    });
+                    throw "missing exception";
+                } catch (e) {
+                    if (e !== marker || calls !== 4 || a.join('') !== '54321') throw "bad sort";
+                }
+            }
+            "ok"
+        "#),
+        "ok"
+    );
+}
+
+#[test]
 fn array_flat_flatmap_holes() {
     // flatMap validates the callback and skips holes; flat skips holes too.
     assert_eq!(
@@ -12825,6 +12923,13 @@ fn typedarray_sort_semantics() {
     assert_eq!(
         run("var a=new Float64Array([NaN,1,-0]); a.sort(); 1/a[0]"),
         "-Infinity"
+    );
+    assert_eq!(
+        run(r#"
+            const a = new Float64Array([-NaN, 0, Infinity, NaN, -0, -Infinity]).toSorted();
+            [a[0], 1 / a[1], 1 / a[2], a[3], a[4], a[5]].join(',')
+        "#),
+        "-Infinity,-Infinity,Infinity,Infinity,NaN,NaN"
     );
     // toSorted/toReversed return a new same-type array without mutating the source.
     assert_eq!(
@@ -19685,4 +19790,44 @@ fn array_search_rechecks_holes_callbacks_and_proxies() {
     "#),
         "174h0g0h1h2g2g0g1"
     );
+}
+
+#[test]
+fn regexp_exhaustion_is_neither_a_miss_nor_a_success() {
+    // Each individual start is cheap. Together the suffix scans exceed the budget.
+    assert_eq!(
+        run(r#"let s = "a".repeat(7000), r = /a+b/g, errors = 0;
+            r.lastIndex = 1;
+            for (let n = 0; n < 2; n++) {
+                try { r.exec(s); } catch (e) { if (e instanceof RangeError) errors++; }
+            }
+            [errors, r.lastIndex, r.exec("aaaa") === null, r.lastIndex].join(",")"#),
+        "2,1,true,0"
+    );
+    // Exhausting the inner search cannot satisfy a negative assertion.
+    assert_eq!(
+        run(r#"try { /^(?!a+a+b)/.test("a".repeat(7000)) } catch (e) { e.name }"#),
+        "RangeError"
+    );
+}
+
+#[test]
+fn regexp_iterative_backtracking() {
+    assert_eq!(
+        run(r#"let s = 'ab'.repeat(50000) + 'c';
+            let m = /^(a|b)*bc$/.exec(s);
+            [m[0].length, m[1]].join(',')"#),
+        "100001,a"
+    );
+    assert_eq!(
+        run(r#"let s = 'a'.repeat(100000) + 'b';
+            /^(a|b)*?b$/.exec(s)[1]"#),
+        "a"
+    );
+    assert_eq!(
+        run(r#"/^(?:(?=(a+))(?i:b)|(?<=(?!x))(a+?))a$/.exec('aaa').slice(1).join(',')"#),
+        ",aa"
+    );
+    assert_eq!(run(r#"/(?<=^(a|b)*?)c/.exec('abc')[1]"#), "a");
+    assert_eq!(run(r#"/^(?=(a+))a*b\1$/.test('aaba')"#), "false");
 }

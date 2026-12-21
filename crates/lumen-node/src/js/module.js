@@ -421,25 +421,28 @@ function wrap(source) {
   return wrapper[0] + source + wrapper[1];
 }
 
+function loadAsEsm(module, filename) {
+  const namespace = __requireEsm(filename);
+  if (namespace === undefined) return false;
+  module.exports = namespace;
+  return true;
+}
+
+function loadTypeScript(module, filename) {
+  if (!filename.endsWith(".cts") && loadAsEsm(module, filename)) return;
+  compileCommonJS(module, filename, stripTypeScriptTypes(__node.readText(filename), { sourceUrl: filename }));
+}
+
 // Node's per-extension loaders. loadModule() above dispatches through these, so replacing or
 // wrapping an entry (as ts-node / pirates do) actually takes effect — real behavior, not a stub.
 const _extensions = {
   ".js": function (module, filename) {
-    if (filename.endsWith(".mjs") || filename.endsWith(".js")) {
-      const namespace = __requireEsm(filename);
-      if (namespace !== undefined) {
-        module.exports = namespace;
-        return;
-      }
-    }
+    if ((filename.endsWith(".mjs") || filename.endsWith(".js")) && loadAsEsm(module, filename)) return;
     compileCommonJS(module, filename, __node.readText(filename));
   },
-  ".ts": function (module, filename) {
-    compileCommonJS(module, filename, stripTypeScriptTypes(__node.readText(filename), { sourceUrl: filename }));
-  },
-  ".cts": function (module, filename) {
-    compileCommonJS(module, filename, stripTypeScriptTypes(__node.readText(filename), { sourceUrl: filename }));
-  },
+  ".ts": loadTypeScript,
+  ".mts": loadTypeScript,
+  ".cts": loadTypeScript,
   ".json": function (module, filename) {
     module.exports = JSON.parse(__node.readText(filename));
   },

@@ -303,7 +303,7 @@ impl Call {
         k: usize,
         entry: Option<&'a mut Option<Entry>>,
         pending: &mut Pending<'a>,
-    ) {
+    ) -> Option<()> {
         let s = self.subject.get(k).expect("validated string");
         let global = match &self.effect {
             Effect::Search(global) => *global,
@@ -317,17 +317,17 @@ impl Call {
             }
             Effect::Split => {
                 pending.publish(i);
-                return builtins::discard_split_matches(i, &self.re, &s);
+                return builtins::discard_split_matches(i, &self.re, &s).ok();
             }
             Effect::Stateful(obj) => {
                 pending.publish(i);
-                builtins::regexp_exec_discard_direct(i, obj, &self.re, &s);
-                return;
+                builtins::regexp_exec_discard_direct(i, obj, &self.re, &s).ok()?;
+                return Some(());
             }
         };
         let Some(slot) = entry.filter(|_| s.len() <= 4096) else {
             pending.publish(i);
-            return builtins::regexp_discard_matches(i, &self.re, &s, global);
+            return builtins::regexp_discard_matches(i, &self.re, &s, global).ok();
         };
         if !slot.as_ref().is_some_and(|e| {
             LStr::ptr_eq(&e.input, &s)
@@ -338,7 +338,7 @@ impl Call {
                 None
             } else {
                 let text = i.re_text(self.re.unicode, &s);
-                builtins::last_match_span(&self.re, &text, global)
+                builtins::last_match_span(&self.re, &text, global).ok()?
             };
             *slot = Some(Entry {
                 input: s.clone(),
@@ -351,6 +351,7 @@ impl Call {
         if let Some((whole, start)) = hit.span {
             pending.0 = Some((&self.re, &hit.input, whole, start));
         }
+        Some(())
     }
 }
 
@@ -525,6 +526,19 @@ pub(super) fn run(
         }
     }
     // Every search runs in source order, even for aliases of the same RegExp.
+    // A failed speculative batch replays through ordinary JS. Save observable
+    // state before any call, including aliased lastIndex properties.
+    let saved_last = i.regexp_last.clone();
+    let cursors: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match &call.effect {
+            Effect::Stateful(obj) | Effect::GlobalReplace(obj) => Some((
+                obj,
+                obj.borrow().props.get("lastIndex").unwrap().value().clone(),
+            )),
+            _ => None,
+        })
+        .collect();
     let mut cache = std::mem::take(&mut i.regexp_spans);
     let mut entries = cache
         .entries(key, range.len().saturating_mul(calls.len()))
@@ -532,7 +546,18 @@ pub(super) fn run(
     let mut pending = Pending::default();
     for k in range {
         for c in &calls {
-            c.apply(i, k, entries.next(), &mut pending);
+            if c.apply(i, k, entries.next(), &mut pending).is_none() {
+                for (obj, value) in cursors {
+                    obj.borrow_mut()
+                        .props
+                        .get_mut("lastIndex")
+                        .unwrap()
+                        .set_value(value);
+                }
+                i.regexp_last = saved_last;
+                i.regexp_spans = cache;
+                return None;
+            }
         }
     }
     pending.publish(i);

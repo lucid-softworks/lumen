@@ -1533,32 +1533,10 @@ pub(crate) fn reflect_ordinary_get(
     }
 }
 
-/// DeletePropertyOrThrow(O, P): [[Delete]] and throw a TypeError if it returns false. An absent
-/// property deletes successfully (returns true), matching the spec used by Array mutators.
+/// DeletePropertyOrThrow uses the same [[Delete]] as a strict delete expression.
+/// A comparator or getter may have changed which indices exist.
 fn delete_or_throw(i: &mut Interp, holder: &Value, key: &str) -> Result<(), Value> {
-    if let Some((target, handler)) = proxy_pair(i, holder) {
-        let ok = ab(i.proxy_delete(target, handler, key))?;
-        if !ok {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        return Ok(());
-    }
-    if let Value::Obj(o) = holder {
-        let present = o.borrow().props.contains(key);
-        if !present {
-            return Ok(());
-        }
-        let configurable = o
-            .borrow()
-            .props
-            .get(key)
-            .map(|p| p.configurable())
-            .unwrap_or(true);
-        if !configurable {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        o.borrow_mut().props.remove(key);
-    }
+    ab(i.delete_prop_with(holder, key, true))?;
     Ok(())
 }
 
@@ -1973,16 +1951,19 @@ fn regexp_exec_abstract(i: &mut Interp, r: &Value, s: crate::lstr::LStr) -> Resu
     regexp_exec(i, r.clone(), &[Value::Str(s)])
 }
 
-/// Coerce `v` to a RegExp object (returning it unchanged if already one).
-/// All non-overlapping matches of `re` in `text`, each as capture spans (element indices).
+fn regexp_exhausted(i: &Interp) -> Value {
+    i.make_error("RangeError", "regular expression execution limit exceeded")
+}
+
+/// All non-overlapping matches as capture spans in element indices.
 fn regex_find_all(
     re: &crate::regex::Regex,
     text: &crate::regex::ReText,
-) -> Vec<Vec<Option<(usize, usize)>>> {
+) -> Result<Vec<Vec<Option<(usize, usize)>>>, crate::regex::Exhausted> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos <= text.len() {
-        match re.exec_text_shared(text, pos) {
+        match re.exec_text_shared(text, pos)? {
             None => break,
             Some(caps) => {
                 let (a, b) = caps[0].unwrap();
@@ -1994,7 +1975,7 @@ fn regex_find_all(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// ToLength of a value (clamped to a non-negative integer).
@@ -2058,7 +2039,11 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match i.regexp_captures.exec(&re, &text, last, true) {
+    match i
+        .regexp_captures
+        .exec(&re, &text, last, true)
+        .map_err(|_| regexp_exhausted(i))?
+    {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
@@ -2184,7 +2169,7 @@ pub(crate) fn regexp_exec_discard_fast(
         return None;
     };
     let re = direct_exec_program(i, obj)?;
-    Some(Ok(regexp_exec_discard_direct(i, obj, &re, input)))
+    Some(regexp_exec_discard_direct(i, obj, &re, input))
 }
 
 /// Check the method lookup as well as the object's internal matcher and lastIndex.
@@ -2226,7 +2211,7 @@ pub(crate) fn regexp_exec_discard_direct(
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> bool {
+) -> Result<bool, Value> {
     let use_last = re.global || re.sticky;
     let read_units = if use_last {
         let b = obj.borrow();
@@ -2253,24 +2238,29 @@ pub(crate) fn regexp_exec_discard_direct(
         if use_last {
             set_last(0);
         }
-        return false;
+        return Ok(false);
     }
     let last = text.elem_at_unit(last_units);
-    match re.find_text_shared(&text, last) {
-        None => {
-            if use_last {
-                set_last(0);
+    Ok(
+        match re
+            .find_text_shared(&text, last)
+            .map_err(|_| regexp_exhausted(i))?
+        {
+            None => {
+                if use_last {
+                    set_last(0);
+                }
+                false
             }
-            false
-        }
-        Some(whole @ (_, end)) => {
-            if use_last {
-                set_last(text.unit_index(end));
+            Some(whole @ (_, end)) => {
+                if use_last {
+                    set_last(text.unit_index(end));
+                }
+                update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
+                true
             }
-            update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            true
-        }
-    }
+        },
+    )
 }
 
 /// Whether a fresh RegExp literal's inherited `exec` lookup is the untouched intrinsic. A fused
@@ -2319,24 +2309,24 @@ pub(crate) fn test_literal(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) -> bool {
+) -> Result<bool, crate::regex::Exhausted> {
     // For short ASCII text, element and UTF-16 indices coincide. Search
     // the existing bytes without retaining every streaming input in the
     // prepared-subject table. Legacy captures can be reconstructed lazily.
     if input.ascii_hint() && input.len() <= 64 {
         let text = crate::regex::ReText::new_rc(re.unicode, input);
-        if let Some(whole) = re.exec_text_shared(&text, 0).and_then(|caps| caps[0]) {
+        if let Some(whole) = re.exec_text_shared(&text, 0)?.and_then(|caps| caps[0]) {
             publish_legacy_match(i, re, whole, 0, None, input);
-            return true;
+            return Ok(true);
         }
     } else {
         let text = i.re_text(re.unicode, input);
-        if let Some(whole) = re.find_text_shared(&text, 0) {
+        if let Some(whole) = re.find_text_shared(&text, 0)? {
             update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Execute the matcher side of a fresh RegExp literal whose `exec` result and wrapper identity
@@ -2348,7 +2338,10 @@ pub(crate) fn regexp_literal_exec_discard(
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
     let text = i.re_text(re.unicode, input);
-    if let Some(whole) = re.find_text_shared(&text, 0) {
+    if let Some(whole) = re
+        .find_text_shared(&text, 0)
+        .map_err(|_| Abrupt::Throw(regexp_exhausted(i)))?
+    {
         update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
     }
     Ok(())
@@ -2420,8 +2413,7 @@ pub(crate) fn regexp_literal_replace_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
-    regexp_discard_matches(i, re, input, re.global);
-    Ok(())
+    regexp_discard_matches(i, re, input, re.global).map_err(Abrupt::Throw)
 }
 
 /// With no callbacks or intermediate observers only the final success updates legacy statics.
@@ -2430,14 +2422,17 @@ pub(crate) fn regexp_discard_matches(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
     global: bool,
-) {
+) -> Result<(), Value> {
     if re.rejects_start(input) {
-        return;
+        return Ok(());
     }
     let text = i.re_text(re.unicode, input);
-    if let Some((whole, search_start)) = last_match_span(re, &text, global) {
+    if let Some((whole, search_start)) =
+        last_match_span(re, &text, global).map_err(|_| regexp_exhausted(i))?
+    {
         update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
     }
+    Ok(())
 }
 
 /// The search offset is needed to reconstruct captures on a later legacy static read.
@@ -2445,17 +2440,17 @@ pub(crate) fn last_match_span(
     re: &crate::regex::Regex,
     text: &crate::regex::ReText,
     global: bool,
-) -> Option<((usize, usize), usize)> {
+) -> crate::regex::Search<((usize, usize), usize)> {
     let mut position = 0;
     let mut last = None;
-    while let Some((start, end)) = re.find_text_shared(text, position) {
+    while let Some((start, end)) = re.find_text_shared(text, position)? {
         last = Some(((start, end), position));
         if !global || (start == end && end == text.len()) {
             break;
         }
         position = end + usize::from(start == end);
     }
-    last
+    Ok(last)
 }
 
 /// Live builtin-identity guards for a dead-result `string.match(/literal/)` fusion.
@@ -2716,7 +2711,8 @@ pub(super) fn flush_regexp_legacy(i: &mut Interp) {
     };
     let text = m.text.unwrap_or_else(|| i.re_text(false, &m.input));
     if let Some((re, start)) = m.lazy_captures.take() {
-        if let Some(captures) = re.exec_text_shared(&text, start) {
+        // Replay a previously successful search with identical input and budget.
+        if let Ok(Some(captures)) = re.exec_text_shared(&text, start) {
             m.caps.clear();
             m.caps.extend_from_slice(&captures);
         }
@@ -5866,6 +5862,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let o = arr_to_object(i, &this)?;
         let len = ab(i.checked_array_len(&o))?;
+        if len <= 1 {
+            return Ok(Value::Obj(o));
+        }
         // SortIndexedProperties: read only the present indices (holes are skipped, not read).
         let mut items = Vec::new();
         for k in 0..len {
@@ -5875,7 +5874,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let item_count = items.len();
         merge_sort(i, &mut items, &cmp)?;
-        let ov = Value::Obj(o.clone());
+        let ov = Value::Obj(o);
         // Set(O, k, v, true): a failed write (non-writable element) always throws.
         for (k, v) in items.into_iter().enumerate() {
             let ok = ab(i.set_member_recv(&ov, &k.to_string(), v, ov.clone()))?;
@@ -6551,37 +6550,56 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn merge_sort(i: &mut Interp, items: &mut [Value], cmp: &Value) -> Result<(), Value> {
-    let n = items.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let mid = n / 2;
-    let mut left = items[..mid].to_vec();
-    let mut right = items[mid..].to_vec();
-    merge_sort(i, &mut left, cmp)?;
-    merge_sort(i, &mut right, cmp)?;
-    let (mut a, mut b, mut k) = (0, 0, 0);
-    while a < left.len() && b < right.len() {
-        if compare_values(i, cmp, &left[a], &right[b])? != Ordering::Greater {
-            items[k] = left[a].clone();
-            a += 1;
-        } else {
-            items[k] = right[b].clone();
-            b += 1;
+    merge_sort_by(items, |a, b| {
+        Ok(compare_values(i, cmp, a, b)? == Ordering::Greater)
+    })
+}
+
+/// Stable sort of a private snapshot. The caller writes back only on success.
+/// Keep the split and comparison order observable by JS comparators.
+fn merge_sort_by(
+    items: &mut [Value],
+    mut greater: impl FnMut(&Value, &Value) -> Result<bool, Value>,
+) -> Result<(), Value> {
+    fn sort(
+        items: &mut [Value],
+        scratch: &mut Vec<Value>,
+        greater: &mut impl FnMut(&Value, &Value) -> Result<bool, Value>,
+    ) -> Result<(), Value> {
+        if items.len() < 2 {
+            return Ok(());
         }
-        k += 1;
+        if let [a, b] = items {
+            if greater(a, b)? {
+                std::mem::swap(a, b);
+            }
+            return Ok(());
+        }
+        let mid = items.len() / 2;
+        let (left, right) = items.split_at_mut(mid);
+        sort(left, scratch, greater)?;
+        sort(right, scratch, greater)?;
+
+        // Moving out the left run opens exactly enough space for the merge.
+        // The write cursor stays behind the unread right run until the left
+        // run is exhausted, when any remaining right elements are in place.
+        scratch.extend(left.iter_mut().map(std::mem::take));
+        let (mut out, mut right) = (0, mid);
+        for value in scratch.drain(..) {
+            while right < items.len() && greater(&value, &items[right])? {
+                items.swap(out, right);
+                out += 1;
+                right += 1;
+            }
+            items[out] = value;
+            out += 1;
+        }
+        Ok(())
     }
-    while a < left.len() {
-        items[k] = left[a].clone();
-        a += 1;
-        k += 1;
-    }
-    while b < right.len() {
-        items[k] = right[b].clone();
-        b += 1;
-        k += 1;
-    }
-    Ok(())
+
+    let capacity = if items.len() > 2 { items.len() / 2 } else { 0 };
+    let mut scratch = Vec::with_capacity(capacity);
+    sort(items, &mut scratch, &mut greater)
 }
 
 fn compare_values(i: &mut Interp, cmp: &Value, a: &Value, b: &Value) -> Result<Ordering, Value> {
@@ -9115,7 +9133,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
             let text = i.re_text(re.unicode, &s);
             let mut parts = Vec::new();
             let mut last = 0;
-            'outer: for caps in regex_find_all(&re, &text) {
+            'outer: for caps in regex_find_all(&re, &text).map_err(|_| regexp_exhausted(i))? {
                 let (a, b) = caps[0].unwrap();
                 // Skip a zero-width match at the very start or end of the string.
                 if a == b && (b == 0 || a >= text.len()) {

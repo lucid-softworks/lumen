@@ -16,7 +16,7 @@ pub(super) fn regexp_test(i: &mut Interp, this: Value, a: &[Value]) -> Result<Va
     {
         if let Value::Obj(obj) = &this {
             if let Some(re) = inherited_exec_program(i, obj) {
-                return Ok(Value::Bool(regexp_exec_discard_direct(i, obj, &re, &s)));
+                return regexp_exec_discard_direct(i, obj, &re, &s).map(Value::Bool);
             }
         }
     }
@@ -648,9 +648,9 @@ pub(super) fn re_sym_replace_discard_direct(
             .get_mut("lastIndex")
             .expect("guarded lastIndex")
             .set_value(Value::Num(0.0));
-        regexp_discard_matches(i, re, input, true);
+        regexp_discard_matches(i, re, input, true)?;
     } else {
-        regexp_exec_discard_direct(i, obj, re, input);
+        regexp_exec_discard_direct(i, obj, re, input)?;
     }
     Ok(Value::Undefined)
 }
@@ -742,6 +742,13 @@ pub(super) fn replace_literal(
         }
         let Some((start, end)) = (pos <= text.len())
             .then(|| re.find_text_shared(&text, pos))
+            .transpose()
+            .map_err(|_| {
+                if re.global && matched {
+                    set_index(text.unit_index(pos));
+                }
+                regexp_exhausted(i)
+            })?
             .flatten()
         else {
             if re.sticky && !re.global {
@@ -1062,8 +1069,7 @@ pub(super) fn re_sym_split_discard_fast(
     } else {
         re
     };
-    discard_split_matches(i, &search_re, input);
-    Some(Ok(Value::Undefined))
+    Some(discard_split_matches(i, &search_re, input).map(|_| Value::Undefined))
 }
 
 pub(crate) fn direct_split_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
@@ -1184,8 +1190,8 @@ pub(crate) fn discard_split_matches(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
-) {
-    split_matches(i, re, input, None);
+) -> Result<(), Value> {
+    split_matches(i, re, input, None)
 }
 
 /// Search in matcher elements so empty matches advance one code point in
@@ -1196,15 +1202,18 @@ fn split_matches(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
     mut output: Option<&mut Vec<Value>>,
-) {
+) -> Result<(), Value> {
     let text = i.re_text(re.unicode, input);
     if text.len() == 0 {
-        if let Some(whole) = re.find_text_shared(&text, 0) {
+        if let Some(whole) = re
+            .find_text_shared(&text, 0)
+            .map_err(|_| regexp_exhausted(i))?
+        {
             update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
         } else if let Some(out) = output {
             out.push(Value::Str(input.clone()));
         }
-        return;
+        return Ok(());
     }
     // Only intrinsic, unlimited splits reach here. With no captures the
     // pieces are disjoint primitive strings. Keep at most one small result,
@@ -1220,7 +1229,7 @@ fn split_matches(
                     if let Some((span, start)) = cache.last {
                         update_regexp_legacy_statics_lazy(i, re, span, start, &text, input);
                     }
-                    return;
+                    return Ok(());
                 }
                 repeated = true;
             } else {
@@ -1235,7 +1244,10 @@ fn split_matches(
     let mut q = 0;
     while q < text.len() {
         let captures = if output.is_some() && re.ngroups != 0 {
-            let Some(caps) = re.exec_text_shared(&text, q) else {
+            let Some(caps) = re
+                .exec_text_shared(&text, q)
+                .map_err(|_| regexp_exhausted(i))?
+            else {
                 break;
             };
             Some(caps)
@@ -1244,7 +1256,9 @@ fn split_matches(
         };
         let whole = match &captures {
             Some(caps) => caps[0],
-            None => re.find_text_shared(&text, q),
+            None => re
+                .find_text_shared(&text, q)
+                .map_err(|_| regexp_exhausted(i))?,
         };
         let Some((a, e)) = whole else { break };
         if a == text.len() {
@@ -1279,6 +1293,7 @@ fn split_matches(
             i.regexp_split.last = last;
         }
     }
+    Ok(())
 }
 
 pub(super) fn re_sym_split(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
@@ -1291,7 +1306,7 @@ pub(super) fn re_sym_split(i: &mut Interp, this: Value, a: &[Value]) -> Result<V
         if let Value::Obj(obj) = &this {
             if let Some(re) = direct_split_program(i, obj).filter(|re| !re.sticky) {
                 let mut out = Vec::new();
-                split_matches(i, &re, &s, Some(&mut out));
+                split_matches(i, &re, &s, Some(&mut out))?;
                 return Ok(i.make_array(out));
             }
         }
