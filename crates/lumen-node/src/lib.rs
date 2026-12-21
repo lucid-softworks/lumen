@@ -68,6 +68,7 @@ pub fn extension() -> Extension {
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "isProxy" (1) => op_is_proxy,
+                    "enableErrorStackLimits" (1) => op_enable_error_stack_limits,
                     "errorFrames" (1) => op_error_frames,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
@@ -215,6 +216,17 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
     ))
+}
+
+fn op_enable_error_stack_limits(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some(ctor) = args.first() {
+        ctx.enable_error_stack_limits_for_host(ctor);
+    }
+    Ok(Value::Undefined)
 }
 
 fn op_error_frames(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

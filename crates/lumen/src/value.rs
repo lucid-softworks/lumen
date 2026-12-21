@@ -791,7 +791,8 @@ pub enum Exotic {
     /// `Error.prototype.stack` getter prepends the live `name: message` head. name/message live as
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
-    Error(Box<Rc<str>>),
+    /// `None` means capture was disabled, distinct from a captured stack with zero frames.
+    Error(Box<Option<Rc<str>>>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
@@ -807,7 +808,7 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Rc<str>) -> Exotic {
+    pub(crate) fn error(stack: Option<Rc<str>>) -> Exotic {
         Exotic::Error(Box::new(stack))
     }
 }

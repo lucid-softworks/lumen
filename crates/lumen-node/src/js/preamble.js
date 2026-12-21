@@ -31,6 +31,7 @@ if (typeof globalThis.global === "undefined") {
 // deprecation machinery runs (with a `<lumen>` location) instead of crashing. `.stack` stays a
 // normal string when no custom `prepareStackTrace` hook is installed.
 Error.stackTraceLimit = 10;
+__node.enableErrorStackLimits(Error);
 const makeCallSite = (name = null) => ({
   getThis: () => undefined,
   getTypeName: () => null,
@@ -60,15 +61,15 @@ Object.defineProperty(Error.prototype, "stack", {
     if (!isNativeError(this)) return nativeStack.get.call(this);
     if (formattedStacks.has(this)) return formattedStacks.get(this);
     if (preparingStack) return nativeStack.get.call(this);
+    const frames = __node.errorFrames(this);
+    if (frames === undefined) return undefined;
     preparingStack = true;
     try {
       const prepare = Error.prepareStackTrace;
       let result;
       if (typeof prepare === "function") {
         // Use the captured frames, never the name/message getters or the stack of this getter.
-        const names = __node.errorFrames(this).split("\n    at ").slice(1);
-        const limit = Error.stackTraceLimit;
-        const sites = names.slice(0, typeof limit === "number" ? Math.max(0, limit) : 0)
+        const sites = frames.split("\n    at ").slice(1)
           .map(name => makeCallSite(name === "<anonymous>" ? null : name));
         result = Reflect.apply(prepare, Error, [this, sites]);
       } else {

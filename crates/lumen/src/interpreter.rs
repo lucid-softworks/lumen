@@ -1602,6 +1602,11 @@ impl Interp {
     }
 }
 
+/// Per-realm Error constructors registered by an embedder that opts into V8 stack limits.
+#[cfg(feature = "embed")]
+#[derive(Default)]
+struct ErrorStackSources(HashMap<usize, Gc>);
+
 impl RealmState {
     fn snapshot_clone(&self) -> RealmState {
         RealmState {
@@ -1830,9 +1835,34 @@ impl Interp {
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Rc<str> {
+    fn capture_stack(&self) -> Option<Rc<str>> {
+        #[cfg(feature = "embed")]
+        let limit = match self
+            .host_state
+            .get::<ErrorStackSources>()
+            .and_then(|sources| sources.0.get(&(Rc::as_ptr(&self.global) as usize)))
+        {
+            Some(ctor) => match ctor
+                .try_borrow()
+                .ok()?
+                .props
+                .get("stackTraceLimit")
+                .map(Property::value)
+            {
+                // The cast truncates and saturates: negative values and NaN become zero.
+                Some(Value::Num(n)) => n as usize,
+                // V8 reads only an own numeric data property; do not invoke user code here.
+                _ => return None,
+            },
+            None => usize::MAX,
+        };
+        #[cfg(not(feature = "embed"))]
+        let limit = usize::MAX;
+        if limit == 0 {
+            return Some(Rc::from(""));
+        }
         let mut out = String::new();
-        for frame in self.reflected_frames().iter().rev() {
+        for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
             out.push_str("\n    at ");
             let b = callee.borrow();
@@ -1841,7 +1871,7 @@ impl Interp {
                 _ => out.push_str("<anonymous>"),
             }
         }
-        Rc::from(out.as_str())
+        Some(Rc::from(out.as_str()))
     }
 
     pub fn throw(&self, kind: &str, message: impl Into<String>) -> Abrupt {
@@ -2181,12 +2211,28 @@ impl Interp {
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
     }
 
+    /// Opt this realm into the host's V8 Error.stackTraceLimit policy. Hold the intrinsic,
+    /// not a mutable global binding or Error.prototype.constructor.
+    #[cfg(feature = "embed")]
+    pub fn enable_error_stack_limits_for_host(&mut self, constructor: &Value) {
+        if let Some(ctor) = constructor.as_obj() {
+            if !self.host_state.has::<ErrorStackSources>() {
+                self.host_state.put(ErrorStackSources::default());
+            }
+            self.host_state
+                .get_mut::<ErrorStackSources>()
+                .unwrap()
+                .0
+                .insert(Rc::as_ptr(&self.global) as usize, ctor.clone());
+        }
+    }
+
     /// Frame lines captured when this error was created, without evaluating its JS properties.
     #[cfg(feature = "embed")]
     pub fn error_frames_for_host(&self, value: &Value) -> Option<Rc<str>> {
         let object = value.as_obj()?;
         match &object.borrow().exotic {
-            Exotic::Error(frames) => Some(Rc::clone(frames)),
+            Exotic::Error(frames) => frames.as_ref().clone(),
             _ => None,
         }
     }

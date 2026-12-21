@@ -1,8 +1,18 @@
 use std::process::Command;
 
+fn assert_script_passes(script: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .expect("run Lumen");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pass");
+}
+
 #[test]
 fn ordinary_errors_use_the_prepare_stack_trace_hook_on_first_read() {
-    let script = r#"
+    assert_script_passes(
+        r#"
         function origin() { return new TypeError("sample"); }
         const err = origin();
         let calls = 0;
@@ -42,11 +52,46 @@ fn ordinary_errors_use_the_prepare_stack_trace_hook_on_first_read() {
         if (retry.stack !== undefined || retry.stack !== undefined || retries !== 1)
             throw new Error("formatting must recover after throwing and cache undefined");
         console.log("pass");
-    "#;
-    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
-        .args(["-e", script])
-        .output()
-        .expect("run Lumen");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pass");
+    "#,
+    );
+}
+
+#[test]
+fn ordinary_errors_capture_the_limit_before_the_formatter_is_read() {
+    assert_script_passes(
+        r#"
+        function capture() { return new Error("probe"); }
+        function outer() { return capture(); }
+        function expect(actual, expected) {
+            if (actual !== expected) throw new Error(actual + " !== " + expected);
+        }
+
+        Error.stackTraceLimit = 1;
+        const one = outer();
+        Error.stackTraceLimit = 0;
+        const zero = outer();
+        Error.prepareStackTrace = (_, frames) => frames.map(f => f.getFunctionName()).join(",");
+        expect(one.stack, "capture");
+        Error.stackTraceLimit = 5;
+        expect(zero.stack, "");
+
+        Error.stackTraceLimit = 1;
+        const plain = outer();
+        delete Error.prepareStackTrace;
+        Error.stackTraceLimit = 0;
+        expect(plain.stack.split("\n").length, 2);
+
+        let reads = 0;
+        Object.defineProperty(Error, "stackTraceLimit", {
+            configurable: true,
+            get() { reads++; return 2; },
+        });
+        const disabled = outer();
+        Object.defineProperty(Error, "stackTraceLimit", {value: 2});
+        Error.prepareStackTrace = () => "should not run";
+        expect(disabled.stack, undefined);
+        expect(reads, 0);
+        console.log("pass");
+    "#,
+    );
 }
