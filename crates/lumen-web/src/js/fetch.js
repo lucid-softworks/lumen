@@ -13,15 +13,24 @@ function normalizeHeaderName(name) {
 class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
-    if (init instanceof Headers) {
-      for (const [k, v] of init) this.append(k, v);
-    } else if (Array.isArray(init)) {
-      for (const pair of init) {
-        if (!pair || pair.length !== 2) throw new TypeError("Headers: init pair needs two items");
-        this.append(pair[0], pair[1]);
-      }
-    } else if (init && typeof init === "object") {
+    if (init === undefined) return;
+    if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+      throw new TypeError("Headers: expected a record or an iterable of pairs");
+    }
+    const method = init[Symbol.iterator];
+    if (method == null) {
       for (const k of Object.keys(init)) this.append(k, init[k]);
+      return;
+    }
+    // Preserve the iterable overload without looking up a user-defined getter twice.
+    const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+    for (const pair of pairs) {
+      if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
+        throw new TypeError("Headers: init pair must be an iterable object");
+      }
+      const values = [...pair];
+      if (values.length !== 2) throw new TypeError("Headers: init pair needs two items");
+      this.append(values[0], values[1]);
     }
   }
   append(name, value) {
