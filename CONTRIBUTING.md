@@ -16,14 +16,14 @@ Before submitting, review the generated diff and run the relevant tests. You are
 
    - [x] I confirm that an LLM generated this change, including all code and tests.
 
-   **Model used:** Unknown
+   **Model used:** <!-- Enter the model name here. -->
    ```
 
-   Ask the LLM to fill in **Model used** with its model name and version if available. List each model if you used several. Use `Unknown` instead of guessing. This field is optional.
+   **Model used** is required. Ask the LLM to identify itself or check your session history. Include the version when available. If you used several models, list them on the same line. Do not guess or use placeholders such as `Unknown`, `N/A` or `Unspecified`.
 
 3. Summarize the change, list the commands you ran and their results, and describe any remaining risks. Include before and after screenshots for UI changes.
 
-The **Confirm LLM authorship** check fails if the box is missing, unchecked or outside the Disclosure section. Editing the description reruns the check. Recheck the statement after adding commits.
+The **Confirm LLM authorship** check requires both the checked box and the model name in the same Disclosure section. Editing the description reruns the check. Update the disclosure if you use another model for later commits.
 
 ## Development
 
