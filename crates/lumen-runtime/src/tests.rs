@@ -3311,6 +3311,12 @@ fn node_sqlite_sync_statements() {
         if (process.getBuiltinModule("sqlite") !== undefined ||
             process.getBuiltinModule("node:sqlite").DatabaseSync !== DatabaseSync) throw Error("prefix");
         const db = new DatabaseSync(":memory:");
+        db.exec("CREATE TABLE blobs (c)");
+        const bytes = new Uint8Array([7,8,9]);
+        const put = db.prepare("INSERT INTO blobs VALUES (?)");
+        for (const value of [bytes, bytes.buffer, new ArrayBuffer(0), null]) put.run(value);
+        const rows = db.prepare("SELECT typeof(c) AS kind, hex(c) AS data FROM blobs ORDER BY rowid").all();
+        console.log(rows.map(r => r.kind + "/" + r.data).join(","));
         db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, price INTEGER)");
         const insert = db.prepare("INSERT INTO items VALUES (?, ?)");
         for (let i=0; i<16; ++i) insert.run(i, i+1);
@@ -3321,7 +3327,15 @@ fn node_sqlite_sync_statements() {
         console.log(db.isOpen, require("module").isBuiltin("sqlite"));
     "#,
     );
-    assert_eq!(out.lines(), ["true 5 true", "true 136", "false false"]);
+    assert_eq!(
+        out.lines(),
+        [
+            "blob/070809,blob/070809,blob/,null/",
+            "true 5 true",
+            "true 136",
+            "false false"
+        ]
+    );
 }
 
 #[test]
