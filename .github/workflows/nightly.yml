@@ -21,7 +21,7 @@ concurrency:
   queue: max
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -49,6 +49,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust compilations
         uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
@@ -59,7 +61,7 @@ jobs:
           pr-comment: false
       - name: Set the nightly version suffix
         run: echo "LUMEN_VERSION_SUFFIX=-nightly (${GITHUB_SHA:0:7})" >> "$GITHUB_ENV"
-      - run: cargo build --release -p lumen --bin lumen
+      - run: cargo build --locked --release -p lumen --bin lumen
       # The runtime's TLS backend is Unix-only.
       - if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: actions/setup-node@v5
@@ -73,7 +75,7 @@ jobs:
           bash scripts/build-profiled-cli.sh --portable
           cp target/profiled-cli/lumen-cli target/release/lumen-cli
       - if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-gnu'
-        run: cargo build --release -p lumen-cli --bin lumen-cli
+        run: cargo build --locked --release -p lumen-cli --bin lumen-cli
       - run: cp target/release/lumen${{ matrix.ext }} lumen-${{ matrix.target }}${{ matrix.ext }}
       - if: runner.os != 'Windows'
         run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
@@ -91,6 +93,8 @@ jobs:
 
   publish:
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

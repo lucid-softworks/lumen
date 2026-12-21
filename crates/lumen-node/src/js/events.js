@@ -89,7 +89,7 @@ class EventEmitter {
       return this;
     }
     if (arguments.length === 0) {
-      for (const key of Object.keys(events)) {
+      for (const key of Reflect.ownKeys(events)) {
         if (key === "removeListener") continue;
         this.removeAllListeners(key);
       }
@@ -112,12 +112,19 @@ class EventEmitter {
   rawListeners(type) {
     return this._events === undefined ? [] : unwrapListeners(this._events[type], false);
   }
-  listenerCount(type) {
+  listenerCount(type, listener) {
     if (this._events === undefined) return 0;
     const ev = this._events[type];
-    if (typeof ev === "function") return 1;
-    if (ev !== undefined) return ev.length;
-    return 0;
+    if (ev === undefined) return 0;
+    if (typeof ev === "function") {
+      return listener == null || listener === ev || listener === ev.listener ? 1 : 0;
+    }
+    if (listener == null) return ev.length;
+    let matching = 0;
+    for (const registered of ev) {
+      if (listener === registered || listener === registered.listener) matching++;
+    }
+    return matching;
   }
   eventNames() {
     return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
