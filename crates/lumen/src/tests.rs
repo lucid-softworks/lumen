@@ -12634,6 +12634,25 @@ fn reflect_completeness() {
 }
 
 #[test]
+fn array_integrity_preserves_holes_and_accessors() {
+    assert_eq!(
+        run(r#"
+            let seen = 0;
+            const a = [1,,3], key = Symbol();
+            a[key] = 4;
+            Object.defineProperty(a, "x", {set(v) { seen = v; }, configurable: true});
+            Object.seal(a);
+            a[0] = 8;
+            Object.freeze(a);
+            a.x = 7;
+            [a[0], 1 in a, seen, Object.isFrozen(a), Reflect.set(a,key,9),
+             Reflect.set(a,0,9), Reflect.set(a,"length",0)].join(",");
+        "#),
+        "8,false,7,true,false,false,false"
+    );
+}
+
+#[test]
 fn object_freeze_seal_integrity() {
     assert_eq!(
         run("var o=Object.freeze({a:1}); [Object.isFrozen(o), Object.isExtensible(o)].join(',')"),
