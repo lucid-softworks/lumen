@@ -1091,6 +1091,40 @@ fn web_event_redispatch_resets_propagation() {
 }
 
 #[test]
+fn web_event_reentrant_dispatch_rejects_the_active_event() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const outer = new EventTarget();
+        const inner = new EventTarget();
+        const event = new Event("ping");
+        inner.addEventListener("ping", () => console.log("inner"));
+        outer.addEventListener("ping", (e) => {
+            e.stopImmediatePropagation();
+            try {
+                inner.dispatchEvent(e);
+                console.log("unexpected redispatch");
+            } catch (error) {
+                console.log(error instanceof DOMException, error.name);
+            }
+            console.log(e.currentTarget === outer);
+            inner.dispatchEvent(new Event("ping"));
+        });
+        outer.addEventListener("ping", () => console.log("unexpected sibling"));
+        outer.dispatchEvent(event);
+        console.log(event.currentTarget === null);
+        inner.dispatchEvent(event);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true InvalidStateError", "true", "inner", "true", "inner"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn web_events_and_abort() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
