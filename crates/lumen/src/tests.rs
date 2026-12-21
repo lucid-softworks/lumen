@@ -13330,6 +13330,71 @@ fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
 }
 
 #[test]
+fn regexp_callback_collects_before_running_user_code() {
+    assert_eq!(
+        run(r#"
+        let r = /[ab]/g, log = [];
+        r.lastIndex = 9;
+        let result = "a-b".replace(r, function(m, pos, input) {
+            log.push(m, pos, input, arguments.length, r.lastIndex, RegExp.lastMatch);
+            r.lastIndex = 7;
+            r.exec = () => { throw "late exec"; };
+            return {toString() { log.push("str"); /z/.exec("z"); return pos; }};
+        });
+        [result, ...log, r.lastIndex].join("|")
+        "#),
+        "0-2|a|0|a-b|3|0|b|str|b|2|a-b|3|7|z|str|7"
+    );
+    assert_eq!(
+        run(r#"
+        let r = /./g, seen = [];
+        try {
+            "abc".replace(r, m => {
+                seen.push(m);
+                if (m === "b") throw "stop";
+                return m;
+            });
+        } catch (e) { seen.push(e, r.lastIndex, RegExp.lastMatch); }
+        seen.join("|")
+        "#),
+        "a|b|stop|0|c"
+    );
+}
+
+#[test]
+fn regexp_callback_preserves_utf16_offsets_and_sticky_state() {
+    assert_eq!(
+        run(r#"
+        let out = [], sticky = /b/y;
+        sticky.lastIndex = 2;
+        out.push("😀b".replace(sticky, (m, p) => p + ":" + sticky.lastIndex),
+                 "😀b".replace(sticky, () => { throw "unexpected"; }), sticky.lastIndex);
+        let units = [];
+        out.push("😀".replace(/(?:)/gu, (_, pos) => pos),
+                 "😀".replace(/(?:)/g, (_, pos) => { units.push(pos); return ""; }),
+                 units.join(","));
+        out.join("|")
+        "#),
+        "😀2:3|😀b|0|0😀2|😀|0,1,2"
+    );
+}
+
+#[test]
+fn regexp_callback_respects_captures_and_custom_exec() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, calls = 0;
+        r.exec = () => { calls++; return null; };
+        let s = "a".replace(r, () => { throw "unexpected"; });
+        let t = "a1b".replace(/(?<letter>[ab])(\d)?/g,
+            (m, a, b, p, input, groups) => [groups.letter, a, b === undefined, p, input].join(":"));
+        [s, calls, t].join("|")
+        "#),
+        "a|1|a:a:false:0:a1bb:b:true:2:a1b"
+    );
+}
+
+#[test]
 fn regexp_replacement_rechecks_exec_after_coercion_and_observes_last_index() {
     assert_eq!(
         run(r#"
