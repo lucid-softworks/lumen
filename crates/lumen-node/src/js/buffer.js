@@ -95,8 +95,7 @@ class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
     if (value instanceof ArrayBuffer) {
-      const u = length === undefined ? new Uint8Array(value, encOrOffset || 0) : new Uint8Array(value, encOrOffset || 0, length);
-      return new Buffer(u);
+      return new Buffer(value, encOrOffset || 0, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (Array.isArray(value) || (value && typeof value.length === "number")) {
@@ -178,7 +177,7 @@ class Buffer extends Uint8Array {
     return n;
   }
   slice(start, end) {
-    return new Buffer(this.subarray(start, end));
+    return this.subarray(start, end);
   }
   equals(other) {
     if (!(other instanceof Uint8Array) || other.length !== this.length) return false;

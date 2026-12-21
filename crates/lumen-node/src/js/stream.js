@@ -188,9 +188,15 @@ class Writable extends Stream {
   }
   _write(chunk, encoding, cb) { cb(); }
 
+  _destroyedWriteError() { return destroyedWriteError(this._writableState); }
+
   write(chunk, encoding, cb) {
     if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
+    if (state.cancelFileWrites && state.destroyed) {
+      if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
+      return false;
+    }
     if (state.ended) {
       const err = new Error("write after end");
       if (cb) queueMicrotask(() => cb(err)); else this.emit("error", err);
@@ -214,15 +220,23 @@ class Writable extends Stream {
     if (typeof chunk === "function") { cb = chunk; chunk = null; }
     else if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
+    if (state.cancelFileWrites && state.destroyed) {
+      if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
+      return this;
+    }
     if (chunk != null) this.write(chunk, encoding);
     if (state.ended) return this;
     state.ended = true;
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
-    queueWrite(this, { kind: "finish", finish: () => {
+    queueWrite(this, { kind: "finish", cb, finish: () => {
       if (state.finished) return;
       const done = () => { state.finished = true; if (cb) cb(); this.emit("finish"); };
-      if (this._final) this._final((err) => { if (err) this.emit("error", err); else done(); });
+      if (this._final) this._final((err) => {
+        if (!err) done();
+        else if (state.cancelFileWrites) { this.destroy(err); if (cb) cb(err); }
+        else this.emit("error", err);
+      });
       else done();
     } });
     return this;
@@ -245,9 +259,47 @@ class Writable extends Stream {
     state.destroyed = true;
     if (err) { state.errored = err; if (this._readableState) this._readableState.errored = err; }
     this.writable = false;
-    queueMicrotask(() => { if (err) this.emit("error", err); this.emit("close"); });
+    if (state.cancelFileWrites) queueMicrotask(() => finishFileDestroy(this, state, err));
+    else queueMicrotask(() => { if (err) this.emit("error", err); this.emit("close"); });
     return this;
   }
+}
+
+function destroyedWriteError(state) {
+  return state.errored || Object.assign(new Error("Cannot write to a destroyed stream"), { code: "ERR_STREAM_DESTROYED" });
+}
+
+// Only the synchronous filesystem writer opts in. A generic async writer would also
+// need to wait for its in-flight I/O. The active callback can still be on-stack at destroy().
+function finishFileDestroy(stream, state, originalError) {
+  const entries = (state.active ? [state.active] : [])
+    .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
+  state.active = null;
+  state.pending = [];
+  state.pendingIndex = 0;
+  state.corkBuffer = [];
+  state.corked = 0;
+  state.length = 0;
+  state.needDrain = false;
+
+  let terminalError = originalError;
+  try { stream._closeOwnedFd(); }
+  catch (closeError) { terminalError = terminalError || closeError; }
+  if (terminalError) state.errored = terminalError;
+  const canceled = destroyedWriteError(state);
+  const rejectCallback = (entry) => {
+    const cb = entry.cb;
+    entry.cb = null;
+    if (cb) queueMicrotask(() => cb(canceled));
+  };
+  for (const entry of entries) {
+    if (entry.kind === "batch") entry.batch.forEach(rejectCallback);
+    else rejectCallback(entry);
+  }
+  queueMicrotask(() => {
+    try { if (terminalError) stream.emit("error", terminalError); }
+    finally { stream.emit("close"); }
+  });
 }
 
 function writableState(stream, opts) {
@@ -255,8 +307,12 @@ function writableState(stream, opts) {
   const state = { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
   // Only the completion callback must be distinct for each write. A late
   // callback for an earlier write must not complete the current one.
-  state.dispatch = () => dispatchWrite(stream, state.active);
-  state.drain = () => stream.emit("drain");
+  state.dispatch = () => {
+    if (state.active && !(state.cancelFileWrites && state.destroyed)) dispatchWrite(stream, state.active);
+  };
+  state.drain = () => {
+    if (!(state.cancelFileWrites && state.destroyed)) stream.emit("drain");
+  };
   return state;
 }
 // Only one write may run at a time. Defer dispatch even for synchronous
@@ -273,9 +329,18 @@ function queueWrite(stream, entry) {
 function dispatchWrite(stream, entry) {
   const state = stream._writableState;
   if (entry.kind === "finish") {
-    state.active = null;
-    // Let drain notifications queued by the last write run before finish.
-    queueMicrotask(entry.finish);
+    // Let drain notifications queued by the last write run before finish. File
+    // writers retain the entry until then so cancellation can settle its callback.
+    if (state.cancelFileWrites) {
+      queueMicrotask(() => {
+        if (state.destroyed) return;
+        state.active = null;
+        entry.finish();
+      });
+    } else {
+      state.active = null;
+      queueMicrotask(entry.finish);
+    }
     return;
   }
   const done = err => {
@@ -313,8 +378,16 @@ function dispatchWrite(stream, entry) {
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
   state.length -= entry.length;
-  if (error) stream.emit("error", error);
-  if (entry.cb) entry.cb(error);
+  if (state.cancelFileWrites) {
+    const cb = entry.cb;
+    entry.cb = null;
+    if (error && !state.destroyed) stream.destroy(error);
+    if (cb) cb(error);
+    if (state.destroyed) return;
+  } else {
+    if (error) stream.emit("error", error);
+    if (entry.cb) entry.cb(error);
+  }
   if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(state.drain); }
 }
 

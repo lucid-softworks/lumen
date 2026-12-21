@@ -30,7 +30,7 @@ use std::time::Instant;
 use lumen_host::{ops, sha256, Ctx, Extension, OpState, SpawnHandle, TaskRegistry, Value};
 
 mod http;
-pub use http::RegistryClient;
+pub use http::{PendingArchive, RegistryClient};
 mod server;
 mod sha1;
 mod sse;

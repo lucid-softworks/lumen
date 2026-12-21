@@ -224,6 +224,13 @@ struct UdpEntry {
     pending: Option<TaskId>,
 }
 
+impl Drop for UdpEntry {
+    fn drop(&mut self) {
+        // A pending recv still owns its socket reference after the registry goes away.
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 pub struct DgramRegistry {
     next: u64,
@@ -1165,9 +1172,7 @@ fn decode_send(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
 fn op_udp_close(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u64(args, 0);
     if let Some(reg) = ctx.host_mut::<DgramRegistry>() {
-        if let Some(e) = reg.sockets.remove(&sid) {
-            e.closed.store(true, Ordering::SeqCst);
-        }
+        drop(reg.sockets.remove(&sid));
     }
     Ok(Value::Undefined)
 }
@@ -1826,4 +1831,30 @@ fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> bool {
 #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
 fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_dgram_registry_signals_pending_receivers() {
+        let mut registry = DgramRegistry::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        registry.sockets.insert(
+            0,
+            UdpEntry {
+                socket: Arc::new(socket),
+                closed: Arc::clone(&closed),
+                kind6: false,
+                unref: true,
+                pending: None,
+            },
+        );
+
+        assert!(!closed.load(Ordering::SeqCst));
+        drop(registry);
+        assert!(closed.load(Ordering::SeqCst));
+    }
 }
