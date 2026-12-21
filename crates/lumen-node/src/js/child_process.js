@@ -26,6 +26,13 @@ function envPairs(env) {
   return Object.keys(env).map((k) => [k, String(env[k])]);
 }
 
+// Pipe methods are chainable, like the Socket instances returned by Node.
+function pipeHandle(stream, childId, fd) {
+  stream.ref = function () { __child.setRef(childId, fd, true); return this; };
+  stream.unref = function () { __child.setRef(childId, fd, false); return this; };
+  return stream;
+}
+
 function makeReadable(childId, which, onIpcMessage) {
   const { Readable } = __builtins.get("stream");
   const stream = new Readable({ read() {} });
@@ -61,12 +68,12 @@ function makeReadable(childId, which, onIpcMessage) {
       }
     }
   })().catch((e) => stream.destroy(e));
-  return stream;
+  return pipeHandle(stream, childId, which);
 }
 
 function makeWritable(childId) {
   const { Writable } = __builtins.get("stream");
-  return new Writable({
+  const stream = new Writable({
     write(chunk, enc, cb) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8");
       __child.write(childId, bytes, () => cb(), (e) => cb(e));
@@ -76,6 +83,7 @@ function makeWritable(childId) {
       cb();
     },
   });
+  return pipeHandle(stream, childId, 0);
 }
 
 class ChildProcess extends EventEmitter {
@@ -107,13 +115,10 @@ class ChildProcess extends EventEmitter {
     return __child.kill(this._id, typeof signal === "number" ? signal : 0);
   }
   ref() {
-    __child.ref(this._id);
+    __child.setRef(this._id, 3, true);
   }
   unref() {
-    // Detach from the event loop's keep-alive count (Node semantics), so a long-lived service
-    // child (esbuild) doesn't block process exit once the main work is done. esbuild toggles
-    // ref/unref per request, so both must be real.
-    __child.unref(this._id);
+    __child.setRef(this._id, 3, false);
   }
   send(message, sendHandle, options, callback) {
     if (typeof sendHandle === "function") callback = sendHandle;

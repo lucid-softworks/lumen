@@ -22,11 +22,17 @@ struct ChildProc {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     stdout: ReadStream,
     stderr: ReadStream,
-    /// `child.unref()` was called — its pending reads/waits must not keep the loop alive.
+    // stdin, stdout, stderr and the child process have independent event-loop references.
+    refs: [ChildRef; 4],
+}
+
+const PROCESS: usize = 3;
+
+// Each stream issues at most one read or write at a time; wait is issued once.
+#[derive(Clone, Copy, Default)]
+struct ChildRef {
     unref: bool,
-    /// Task ids of this child's in-flight reads/waits, so `unref()` can retroactively mark the
-    /// ones registered before it was called (esbuild issues a read + wait, *then* unrefs).
-    pending_tasks: Vec<TaskId>,
+    task: Option<TaskId>,
 }
 
 #[derive(Default)]
@@ -40,8 +46,7 @@ pub const CHILD_OPS: &[OpDecl] = ops![
     "read" (4) => op_read,
     "write" (4) => op_write,
     "wait" (3) => op_wait,
-    "unref" (1) => op_unref,
-    "ref" (1) => op_ref,
+    "setRef" (3) => op_set_ref,
     "kill" (2) => op_kill,
     "closeStdin" (1) => op_close_stdin,
     "execSync" (4) => op_exec_sync,
@@ -146,8 +151,7 @@ fn op_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         stdout: Arc::new(Mutex::new(stdout)),
         stderr: Arc::new(Mutex::new(stderr)),
         child: Arc::new(Mutex::new(child)),
-        unref: false,
-        pending_tasks: Vec::new(),
+        refs: [ChildRef::default(); 4],
     };
     let reg = ctx
         .host_mut::<ChildRegistry>()
@@ -190,26 +194,21 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let which = args.get(1).and_then(Value::as_num_opt).unwrap_or(1.0) as u32;
     let (resolve, reject) = take_resolve_reject(ctx, args.get(2), args.get(3))?;
 
-    let (handle, unref) = ctx
+    let handle = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
         .map(|p| {
-            let h = if which == 2 {
+            if which == 2 {
                 p.stderr.clone()
             } else {
                 p.stdout.clone()
-            };
-            (h, p.unref)
+            }
         })
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     let id = reg.register(resolve, Some(reject), decode_read);
-    // The task inherits the child's current ref state; `child.ref()`/`unref()` can toggle it later.
-    if unref {
-        reg.set_unref(id);
-    }
-    track_child_task(ctx, child_id, id);
+    track_child_task(ctx, child_id, if which == 2 { 2 } else { 1 }, id);
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stream lock");
         let result: Result<Vec<u8>, String> = match guard.as_mut() {
@@ -261,6 +260,8 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         Some(reject),
         decode_ok,
     );
+    // Like a libuv write request, an in-flight write keeps the loop alive until its
+    // callback settles, independently of whether the idle stdin handle is ref'd.
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stdin lock");
         let result: Result<(), String> = match guard.as_mut() {
@@ -289,18 +290,15 @@ fn decode_ok(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Ve
 fn op_wait(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let child_id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
     let (resolve, reject) = take_resolve_reject(ctx, args.get(1), args.get(2))?;
-    let (handle, unref) = ctx
+    let handle = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
-        .map(|p| (p.child.clone(), p.unref))
+        .map(|p| p.child.clone())
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     let id = reg.register(resolve, Some(reject), decode_exit);
-    if unref {
-        reg.set_unref(id);
-    }
-    track_child_task(ctx, child_id, id);
+    track_child_task(ctx, child_id, PROCESS, id);
     completions(ctx).run_blocking(id, move || {
         // Poll try_wait(), releasing the child lock between checks, so `kill()` can acquire it (a
         // blocking wait() would hold the lock for the child's whole life and deadlock kill).
@@ -330,30 +328,36 @@ fn decode_exit(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     }
 }
 
-/// Remember a child's in-flight task so `unref()` can mark it later (see [`ChildProc::pending_tasks`]).
-fn track_child_task(ctx: &mut Ctx, child_id: u32, task: TaskId) {
+/// A new operation inherits its handle's current state. Completed task IDs are harmless:
+/// TaskRegistry ignores them, and the next operation simply replaces the slot.
+fn track_child_task(ctx: &mut Ctx, child_id: u32, handle: usize, task: TaskId) {
     if let Some(p) = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get_mut(&child_id))
     {
-        p.pending_tasks.push(task);
+        let state = &mut p.refs[handle];
+        state.task = Some(task);
+        if state.unref {
+            ctx.host_mut::<TaskRegistry>()
+                .expect("registry")
+                .set_unref(task);
+        }
     }
 }
 
-/// Set the child's ref state and apply it to every in-flight read/wait. esbuild toggles this per
-/// request (`refCount`): the persistent service child is unref'd while idle so it doesn't block
-/// exit, and ref'd during a transform so the loop waits for the response.
-fn set_child_ref(ctx: &mut Ctx, child_id: u32, unref: bool) {
-    let pending = ctx
+/// Toggle just this handle, including any already-pending operation.
+fn op_set_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
+    let child_id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
+    let handle = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.0) as i32;
+    let unref = matches!(args.get(2), Some(Value::Bool(false)));
+    if let Some(state) = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get_mut(&child_id))
-        .map(|p| {
-            p.unref = unref;
-            p.pending_tasks.clone()
-        })
-        .unwrap_or_default();
-    if let Some(reg) = ctx.host_mut::<TaskRegistry>() {
-        for id in pending {
+        .and_then(|p| p.refs.get_mut(handle as usize))
+    {
+        state.unref = unref;
+        if let Some(id) = state.task {
+            let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
             if unref {
                 reg.set_unref(id);
             } else {
@@ -361,19 +365,6 @@ fn set_child_ref(ctx: &mut Ctx, child_id: u32, unref: bool) {
             }
         }
     }
-}
-
-/// `(childId)` — `child.unref()`.
-fn op_unref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
-    let child_id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
-    set_child_ref(ctx, child_id, true);
-    Ok(Value::Undefined)
-}
-
-/// `(childId)` — `child.ref()`.
-fn op_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
-    let child_id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
-    set_child_ref(ctx, child_id, false);
     Ok(Value::Undefined)
 }
 
