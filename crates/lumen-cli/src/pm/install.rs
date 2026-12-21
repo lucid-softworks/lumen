@@ -98,6 +98,155 @@ fn package_path(id: &str) -> Result<PathBuf> {
         .join(name))
 }
 
+// Largest jobs first, preserving resolver order for equal estimates.
+type ArchiveJob = (usize, std::cmp::Reverse<usize>, String, String, String);
+
+#[derive(Default)]
+struct ArchiveQueue {
+    pending: std::collections::BinaryHeap<ArchiveJob>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Downloads {
+    queue: std::sync::Mutex<ArchiveQueue>,
+    ready: std::sync::Condvar,
+}
+
+type Delivery = std::sync::mpsc::SyncSender<(String, String, PathBuf, Result<store::Source>)>;
+
+struct Pending {
+    request: lumen_web::PendingArchive,
+    transfer: registry::Transfer,
+    job: ArchiveJob,
+    path: PathBuf,
+}
+
+impl Downloads {
+    fn dispatch(
+        &self,
+        store: &Path,
+        workers: &registry::Workers,
+        tree: &Path,
+        offline: bool,
+        deliver: &Delivery,
+    ) -> Result<()> {
+        use std::task::Poll;
+        let send = |id: String, integrity: String, path: PathBuf, source: Result<store::Source>| {
+            if source.is_ok() {
+                workers.network.backlog(true, workers.files);
+            }
+            deliver
+                .send((id, integrity, path, source))
+                .map_err(|_| io::Error::other("extraction queue closed"))
+        };
+        let fallback = |id: String, url: String, integrity: String, path: PathBuf| -> Result<()> {
+            if let Err(e) = store::transfer(workers, &url, |source| {
+                send(id.clone(), integrity.clone(), path.clone(), Ok(source))
+            }) {
+                send(id, integrity, path, Err(e))?;
+            }
+            Ok(())
+        };
+        let mut pending = Vec::<Pending>::new();
+        let mut waiting = None;
+        loop {
+            let tail = {
+                let q = self.queue.lock().unwrap();
+                q.closed && q.pending.is_empty() && workers.network.draining()
+            };
+            let mut index = 0;
+            while index < pending.len() {
+                let Poll::Ready(response) = pending[index].request.poll_archive(tail) else {
+                    index += 1;
+                    continue;
+                };
+                let Pending {
+                    job: (_, _, id, url, integrity),
+                    transfer,
+                    path,
+                    request,
+                } = pending.swap_remove(index);
+                drop(request);
+                match response {
+                    Ok(Some(body)) => send(
+                        id,
+                        integrity,
+                        path,
+                        Ok(store::Source::Streaming(body, Some(transfer))),
+                    )?,
+                    Ok(None) => fallback(id, url, integrity, path)?,
+                    Err(e) => send(id, integrity, path, Err(e.into()))?,
+                }
+            }
+            if waiting.is_none() {
+                let next = if pending.is_empty() {
+                    self.take()
+                } else {
+                    self.queue.lock().unwrap().pending.pop()
+                };
+                if let Some(job) = next {
+                    let path = package_path(&job.2)?;
+                    match store::cached(store, workers, &job.4, &tree.join(&path), offline) {
+                        Ok(None) => waiting = Some((job, path)),
+                        Ok(Some(source)) => {
+                            send(job.2, job.4, path, Ok(source))?;
+                            continue;
+                        }
+                        Err(e) => {
+                            send(job.2, job.4, path, Err(e))?;
+                            continue;
+                        }
+                    }
+                } else if pending.is_empty() {
+                    return Ok(());
+                }
+            }
+            if waiting.is_some() {
+                if let Some(transfer) = workers.network.archive() {
+                    let (job, path) = waiting.take().unwrap();
+                    match workers.client.start_archive(&job.3) {
+                        Ok(Some(request)) => pending.push(Pending {
+                            request,
+                            transfer,
+                            job,
+                            path,
+                        }),
+                        Ok(None) => fallback(job.2, job.3, job.4, path)?,
+                        Err(e) => send(job.2, job.4, path, Err(e.into()))?,
+                    }
+                    continue;
+                }
+            }
+            // Headers unpark the owner. The timer also revisits queue
+            // admission, transport failure and slow-request deadlines.
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn enqueue(&self, job: ArchiveJob) {
+        self.queue.lock().unwrap().pending.push(job);
+        self.ready.notify_one();
+    }
+    fn take(&self) -> Option<ArchiveJob> {
+        self.ready
+            .wait_while(self.queue.lock().unwrap(), |q| {
+                q.pending.is_empty() && !q.closed
+            })
+            .unwrap()
+            .pending
+            .pop()
+    }
+    fn close(&self, discard: bool) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.closed = true;
+        if discard {
+            queue.pending.clear();
+        }
+        self.ready.notify_all();
+    }
+}
+
 pub(super) struct Build {
     stage: Stage,
     changed: bool,
@@ -131,11 +280,14 @@ impl Build {
         frozen: bool,
     ) -> Result<Graph> {
         use std::sync::{mpsc, Mutex};
-        let (send, receive) = mpsc::channel::<(String, String, String)>();
-        let queue = Mutex::new(receive);
+        let queue = Downloads::default();
+        let history = store.join("index").read_dir()?.next().is_some();
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
         let offline = registry.offline;
+        workers
+            .blobs
+            .get_or_init(|| std::sync::Arc::new(store::Blobs::new(store, history)));
         let jobs = if offline {
             workers.files
         } else {
@@ -154,7 +306,7 @@ impl Build {
         std::thread::scope(|scope| {
             let mut downloads = Vec::new();
             let mut extractors = Vec::new();
-            let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
+            let result = registry.resolve(graph, old, frozen, |id, pkg, new, cost| {
                 self.changed |= new;
                 scheduled += 1;
                 if extractors.len() < workers.extractors(scheduled) {
@@ -165,6 +317,9 @@ impl Build {
                         let Ok((id, integrity, target, source)) = next else {
                             return;
                         };
+                        if source.is_ok() {
+                            workers.network.backlog(false, workers.files);
+                        }
                         let records = source
                             .and_then(|source| {
                                 let body = store::install(
@@ -182,47 +337,31 @@ impl Build {
                         }
                     }));
                 }
-                if downloads.len() < jobs {
+                // A dispatcher multiplexes several outstanding streams. Keep
+                // enough independent workers for cache hits and HTTP/1.1.
+                if downloads.len() < if offline { jobs } else { jobs.min(8) } {
                     let deliver = deliver.clone();
                     let (queue, workers, tree) = (&queue, &workers, &tree);
-                    downloads.push(scope.spawn(move || -> Result<()> {
-                        loop {
-                            let next = queue.lock().unwrap().recv();
-                            let Ok((id, tarball, integrity)) = next else {
-                                return Ok(());
-                            };
-                            let target = package_path(&id)?;
-                            let fetch = store::fetch(
-                                store,
-                                workers,
-                                &tarball,
-                                &integrity,
-                                &tree.join(&target),
-                                offline,
-                                |source| {
-                                    deliver
-                                        .send((
-                                            id.clone(),
-                                            integrity.clone(),
-                                            target.clone(),
-                                            Ok(source),
-                                        ))
-                                        .map_err(|_| io::Error::other("extraction queue closed"))
-                                },
-                            );
-                            if let Err(e) = fetch {
-                                deliver
-                                    .send((id, integrity, target, Err(e)))
-                                    .map_err(|_| "extraction queue closed")?;
-                            }
-                        }
-                    }));
+                    downloads
+                        .push(scope.spawn(move || {
+                            queue.dispatch(store, workers, tree, offline, &deliver)
+                        }));
                 }
-                send.send((id.to_owned(), pkg.tarball.clone(), pkg.integrity.clone()))
-                    .map_err(|_| "download queue closed")?;
+                let estimate = if history && cost == 0 {
+                    store::estimate(store, &pkg.integrity)
+                } else {
+                    cost
+                };
+                queue.enqueue((
+                    estimate,
+                    std::cmp::Reverse(scheduled),
+                    id.to_owned(),
+                    pkg.tarball.clone(),
+                    pkg.integrity.clone(),
+                ));
                 Ok(())
             });
-            drop(send);
+            queue.close(result.is_err());
             drop(deliver);
             drop(finished);
             let mut graph = result?;
@@ -402,4 +541,23 @@ fn failed_swap_restores_previous_files() {
             .is_err());
     }
     assert_eq!(fs::read_to_string(original).unwrap(), "old");
+}
+
+#[test]
+fn downloads_prefer_cost_and_preserve_order_for_ties() {
+    let queue = Downloads::default();
+    for (i, cost) in [0, 25, 50, 25].into_iter().enumerate() {
+        queue.enqueue((
+            cost,
+            std::cmp::Reverse(i),
+            i.to_string(),
+            String::new(),
+            String::new(),
+        ));
+    }
+    queue.close(false);
+    let ids: Vec<_> = std::iter::from_fn(|| queue.take())
+        .map(|job| job.2)
+        .collect();
+    assert_eq!(ids, ["2", "1", "3", "0"]);
 }

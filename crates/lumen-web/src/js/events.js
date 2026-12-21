@@ -49,6 +49,8 @@ class CustomEvent extends Event {
   }
 }
 
+const dispatchingEvents = new WeakSet();
+
 class EventTarget {
   constructor() {
     this._listeners = new Map();
@@ -89,30 +91,40 @@ class EventTarget {
     if (!(event instanceof Event)) {
       throw new TypeError("dispatchEvent expects an Event");
     }
-    event.target = this;
-    event.currentTarget = this;
-    const list = this._listeners.get(event.type);
-    if (list) {
-      for (const entry of [...list]) {
-        if (event._immediateStopped) break;
-        if (entry.removed) continue;
-        if (entry.once) {
-          this.removeEventListener(event.type, entry.callback, { capture: entry.capture });
-        }
-        try {
-          if (typeof entry.callback === "function") {
-            entry.callback.call(this, event);
-          } else if (entry.callback && typeof entry.callback.handleEvent === "function") {
-            entry.callback.handleEvent(event);
+    if (dispatchingEvents.has(event)) {
+      throw new DOMException("The event is already being dispatched", "InvalidStateError");
+    }
+    dispatchingEvents.add(event);
+    try {
+      event.target = this;
+      event.currentTarget = this;
+      const list = this._listeners.get(event.type);
+      if (list) {
+        for (const entry of [...list]) {
+          if (event._immediateStopped) break;
+          if (entry.removed) continue;
+          if (entry.once) {
+            this.removeEventListener(event.type, entry.callback, { capture: entry.capture });
           }
-        } catch (e) {
-          // A listener throwing must not break dispatch (the spec "reports" the exception).
-          console.error("Uncaught (in event listener)", e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+          try {
+            if (typeof entry.callback === "function") {
+              entry.callback.call(this, event);
+            } else if (entry.callback && typeof entry.callback.handleEvent === "function") {
+              entry.callback.handleEvent(event);
+            }
+          } catch (e) {
+            // A listener throwing must not break dispatch (the spec "reports" the exception).
+            console.error("Uncaught (in event listener)", e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+          }
         }
       }
+      return !event.defaultPrevented;
+    } finally {
+      dispatchingEvents.delete(event);
+      event.currentTarget = null;
+      event._propagationStopped = false;
+      event._immediateStopped = false;
     }
-    event.currentTarget = null;
-    return !event.defaultPrevented;
   }
 }
 
