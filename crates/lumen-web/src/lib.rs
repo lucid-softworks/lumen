@@ -74,6 +74,7 @@ pub fn extension() -> Extension {
                     "encode" (1) => op_encode,
                     "decode" (2) => op_decode,
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
+                    "incompleteSuffix" (1) => op_incomplete_suffix,
                 ],
             ),
             ("__url", ops!["parse" (2) => op_url_parse]),
@@ -239,6 +240,19 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
             String::from_utf8_lossy(&bytes).into_owned(),
         ))
     }
+}
+
+/// `(u8array)` -> how many trailing bytes begin a UTF-8 sequence that more input could complete.
+fn op_incomplete_suffix(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().unwrap_or(&Value::Undefined);
+    let Some(bytes) = ctx.typed_array_bytes(v) else {
+        return Err(ctx.make_error("TypeError", "TextDecoder.decode expects a BufferSource"));
+    };
+    let held = (1..=bytes.len().min(3)).find(|&n| {
+        std::str::from_utf8(&bytes[bytes.len() - n..])
+            .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+    });
+    Ok(Value::Num(held.unwrap_or(0) as f64))
 }
 
 // ---- url ----
