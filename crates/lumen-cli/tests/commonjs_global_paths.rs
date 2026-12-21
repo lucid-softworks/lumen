@@ -70,3 +70,66 @@ fn node_path_resolves_after_local_packages_and_respects_exports() {
         ]
     );
 }
+
+#[test]
+fn export_arrays_select_targets_before_checking_files() {
+    let dir = std::env::temp_dir().join(format!("lumen-export-arrays-{}", std::process::id()));
+    let app = dir.join("app");
+    let global = dir.join("global");
+    for (prefix, root) in [
+        ("local", app.join("node_modules")),
+        ("global", global.clone()),
+    ] {
+        for (name, exports) in [
+            ("fallback", r#"["invalid","./good.cjs"]"#),
+            ("missing", r#"["./absent.cjs","./good.cjs"]"#),
+            ("invalid", r#"["invalid"]"#),
+            ("null-first", r#"[null,"./good.cjs"]"#),
+            ("null-last", r#"["invalid",null]"#),
+        ] {
+            let package = root.join(format!("{prefix}-{name}"));
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                format!(r#"{{"exports":{exports}}}"#),
+            )
+            .unwrap();
+            fs::write(package.join("good.cjs"), "module.exports = 42").unwrap();
+        }
+    }
+    fs::write(
+        app.join("check.cjs"),
+        r#"
+        for (const prefix of ['local', 'global']) {
+            for (const name of ['fallback', 'missing', 'invalid', 'null-first', 'null-last']) {
+                try { console.log(require(prefix + '-' + name)); }
+                catch (error) { console.log(error.code); }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .env("NODE_PATH", &global)
+        .current_dir(&app)
+        .arg("check.cjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let expected = [
+        "42",
+        "MODULE_NOT_FOUND",
+        "ERR_INVALID_PACKAGE_TARGET",
+        "42",
+        "ERR_PACKAGE_PATH_NOT_EXPORTED",
+    ];
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        expected.repeat(2)
+    );
+}

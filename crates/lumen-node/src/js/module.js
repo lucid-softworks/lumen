@@ -37,19 +37,28 @@ function loadAsFile(p) {
 }
 
 // Resolve nested require conditions before legacy package entry points.
-function resolveExports(target) {
-  if (typeof target === "string" || target === null) return target;
+function resolveExports(target, select = value => typeof value === "string" ? value : undefined) {
+  if (target === null) return null;
+  if (typeof target !== "object") return select(target);
   if (Array.isArray(target)) {
+    if (!target.length) return null;
+    let last;
     for (const choice of target) {
-      const entry = resolveExports(choice);
-      if (entry != null) return entry;
+      try {
+        const entry = resolveExports(choice, select);
+        if (entry != null) return entry;
+        if (entry === null) last = null;
+      } catch (error) {
+        if (error.code !== "ERR_INVALID_PACKAGE_TARGET") throw error;
+        last = error;
+      }
     }
-    return null;
+    if (last) throw last;
+    return last;
   }
-  if (typeof target !== "object" || !target) return undefined;
   for (const key of Object.keys(target)) {
     if (![".", "require", "node", "module-sync", "default"].includes(key)) continue;
-    const entry = resolveExports(target[key]);
+    const entry = resolveExports(target[key], select);
     if (entry !== undefined) return entry;
   }
   return undefined;
@@ -76,12 +85,25 @@ function loadAsDirectory(dir) {
 }
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
-function packageExport(map, key) {
+function packageExport(map, key, manifest) {
+  // Select a valid target before probing the filesystem: a missing file is not a fallback.
+  function select(target, capture) {
+    return resolveExports(target, value => {
+      const entry = typeof value === "string" &&
+        (capture === undefined ? value : value.replaceAll("*", () => capture));
+      if (!entry || !entry.startsWith("./") || entry.slice(2).split(/[\/\\]/).some(p =>
+          p === ".." || p === "." || p.toLowerCase() === "node_modules")) {
+        throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
+          { code: "ERR_INVALID_PACKAGE_TARGET" });
+      }
+      return entry;
+    });
+  }
   if (typeof map === "string" || Array.isArray(map) ||
       !Object.keys(map).some(k => k.startsWith("."))) {
-    return key === "." ? resolveExports(map) : null;
+    return key === "." ? select(map) : null;
   }
-  if (Object.hasOwn(map, key)) return resolveExports(map[key]);
+  if (Object.hasOwn(map, key)) return select(map[key]);
   let best, capture;
   for (const pattern of Object.keys(map)) {
     const star = pattern.indexOf("*");
@@ -94,8 +116,7 @@ function packageExport(map, key) {
     best = pattern;
     capture = key.slice(star, key.length - end.length);
   }
-  const entry = best && resolveExports(map[best]);
-  return entry && entry.replaceAll("*", () => capture);
+  return best && select(map[best], capture);
 }
 
 // Share package exports and legacy file/directory resolution between local and global roots.
@@ -109,15 +130,10 @@ function loadNodeModules(name, start) {
     if (__node.isFile(manifest)) {
       const map = JSON.parse(__node.readText(manifest)).exports;
       if (map != null) {
-        const entry = packageExport(map, key);
+        const entry = packageExport(map, key, manifest);
         if (!entry) {
           throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
             { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
-        }
-        if (!entry.startsWith("./") || entry.slice(2).split(/[\/\\]/).some(p =>
-            p === ".." || p === "." || p.toLowerCase() === "node_modules")) {
-          throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
-            { code: "ERR_INVALID_PACKAGE_TARGET" });
         }
         const target = path.join(root, entry);
         if (readIfFile(target)) return target;
