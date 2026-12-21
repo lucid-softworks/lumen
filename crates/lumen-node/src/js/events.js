@@ -190,9 +190,11 @@ function addListener(target, type, listener, prepend) {
     target._eventsCount = 0;
   }
 
-  // 'newListener' fires before the add, with the raw (possibly onceWrapped) listener.
+  // 'newListener' fires before registration and receives the unwrapped listener.
   if (events.newListener !== undefined) {
     target.emit("newListener", type, listener.listener || listener);
+    // A handler can remove the remaining listeners and replace the table.
+    events = target._events;
   }
 
   let existing = events[type];
