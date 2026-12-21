@@ -14,8 +14,21 @@ jobs:
       - name: Validate title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          RELEASE_PR: >-
+            ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+                github.base_ref == 'main' &&
+                startsWith(github.head_ref, 'release-plz-') &&
+                github.event.pull_request.user.login == 'lumen-releases[bot]' }}
         run: |
-          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          if [[ "$RELEASE_PR" == true ]]; then
+            if [[ ! "$PR_TITLE" =~ ^chore\(lumen\):\ release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Expected chore(lumen): release vX.Y.Z"
+              exit 1
+            fi
+            exit 0
+          fi
+          # Only types with a published section in cliff.toml.
+          types='docs|example|feat|fix|perf|refactor|revert'
           pattern="^($types)(\\([^()[:space:]]+\\))?!?: [^[:space:]]"
           if [[ ! "$PR_TITLE" =~ $pattern ]]; then
             echo "::error::Use type(scope): description, e.g. perf(lumen): optimize constructor initialization. Scope and ! are optional."
