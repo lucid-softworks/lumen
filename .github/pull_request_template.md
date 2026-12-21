@@ -1,3 +1,7 @@
+- [ ] I confirm that an LLM generated this change, including all code and tests.
+
+<!-- Lumen does not accept human-written code. Check the box above and keep it on the first line. -->
+
 ## Summary
 
 <!-- Describe the problem, the resulting behavior, and why this approach fits.

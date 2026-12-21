@@ -1,0 +1,24 @@
+name: LLM authorship
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  authorship:
+    name: Confirm LLM authorship
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the first line of the PR description
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          first_line=${PR_BODY%%$'\n'*}
+          expected='- [x] I confirm that an LLM generated this change, including all code and tests.'
+          case "${first_line%$'\r'}" in
+            "$expected"|"${expected/\[x\]/[X]}") exit 0 ;;
+          esac
+          echo "::error::Lumen does not accept human-written code. If an LLM generated the entire change, put this checked box on the first line of the PR description: $expected"
+          exit 1
