@@ -326,6 +326,15 @@ impl Entries {
         self.len
     }
 
+    pub(super) fn has_drop_children(&self) -> bool {
+        match &self.storage {
+            Storage::Inline(_) => self.len > 0,
+            Storage::Heap(v) => !v.is_empty(),
+            Storage::Pending(_) | Storage::Graph(_) => true,
+            Storage::Function(f) => f.ready.get().is_some(),
+        }
+    }
+
     #[cold]
     fn resolve(&mut self) {
         if let Storage::Graph(g) = &mut self.storage {
@@ -630,6 +639,9 @@ impl ArmEntries {
             Some(Deferred::Literal(p)) => p.template.fields.len(),
             Some(Deferred::Graph(g)) => g.keys.len(),
         }
+    }
+    pub(super) fn has_drop_children(&self) -> bool {
+        !self.items.is_empty() || self.deferred.is_some()
     }
     pub(super) fn clear(&mut self) {
         self.deferred = None;
