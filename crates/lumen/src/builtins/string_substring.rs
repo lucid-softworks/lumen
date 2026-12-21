@@ -47,6 +47,11 @@ fn substring<const ASCII: bool>(
         Some(chars) => {
             #[cfg(test)]
             UTF16_CALLS.with(|calls| calls.set(calls.get() + 1));
+            if crate::jstr::byte_slice_pays(a as usize, b as usize) {
+                if let Some((x, y)) = crate::jstr::unit_range_bytes(&s, a as usize, b as usize) {
+                    return Ok(Value::str(&s[x..y]));
+                }
+            }
             Ok(Value::from_string(crate::jstr::from_units(
                 &chars[a as usize..b as usize],
             )))
