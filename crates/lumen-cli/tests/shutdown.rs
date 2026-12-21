@@ -31,3 +31,35 @@ fn normal_exit_finishes_pending_work_and_flushes_partial_output() {
     assert!(output.stdout.iter().all(|byte| *byte == b'x'));
     assert_eq!(output.stderr, b"pending");
 }
+
+#[test]
+fn natural_exit_uses_the_final_status_without_restarting_the_loop() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            const p = process;
+            p.on("exit", (code) => {
+                console.log("exit", code);
+                p.exitCode = 43;
+                setTimeout(() => console.log("late"), 0);
+            });
+            setTimeout(() => { p.exitCode = 42; console.log("drained"); }, 0);
+            globalThis.process = {};
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(43), "{output:?}");
+    assert_eq!(output.stdout, b"drained\nexit 42\n");
+}
+
+#[test]
+fn natural_exit_defaults_to_zero() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", "process.once('exit', code => console.log(code));"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"0\n");
+}

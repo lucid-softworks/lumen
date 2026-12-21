@@ -104,6 +104,7 @@ pub struct Runtime {
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     fire_error: Value,
     fire_rejection: Value,
+    process: Value,
 }
 
 impl Drop for Runtime {
@@ -297,7 +298,12 @@ impl Runtime {
                 false,
             )
             .expect("shim cleanup");
+        let process = engine
+            .ctx()
+            .member_get(&global, "process")
+            .unwrap_or_else(|_| panic!("process installed"));
         Runtime {
+            process,
             engine,
             pool,
             completions: rx,
@@ -309,6 +315,33 @@ impl Runtime {
     /// The engine, for embedder access beyond script evaluation (defining globals, etc.).
     pub fn engine(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// The CLI's final synchronous exit notification, after the entry has drained.
+    /// Exit listeners may change the status but cannot start another turn of the loop.
+    pub fn emit_process_exit(&mut self) -> Result<i32, String> {
+        fn exit_code(ctx: &mut Ctx, process: &Value) -> Result<i32, Value> {
+            match ctx.member_get(process, "exitCode")? {
+                Value::Undefined | Value::Null => Ok(0),
+                v => Ok(ctx.coerce_number(&v)? as i32),
+            }
+        }
+
+        let process = &self.process;
+        let result = (|| {
+            let ctx = self.engine.ctx();
+            ctx.member_set(process, "_exiting", Value::Bool(true))?;
+            let code = exit_code(ctx, process)?;
+            let emit = ctx.member_get(process, "emit")?;
+            self.engine.call_function(
+                &emit,
+                process.clone(),
+                &[Value::str("exit"), Value::Num(code.into())],
+            )?;
+            self.engine.run_microtasks();
+            exit_code(self.engine.ctx(), process)
+        })();
+        result.map_err(|e| describe_error(self.engine.ctx(), &e))
     }
 
     /// Run `path` as a CommonJS program entry (`require.main === module`, with `__dirname`/

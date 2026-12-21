@@ -127,7 +127,7 @@ fn main() -> ExitCode {
             if let Err(e) = runtime.run_aot(&image) {
                 return report_error(1, format!("Uncaught {e}"));
             }
-            return ExitCode::SUCCESS;
+            return finish_runtime(runtime);
         }
         Ok(None) => {}
         Err(e) => die(1, &format!("cannot read launcher: {e}")),
@@ -222,13 +222,21 @@ fn main() -> ExitCode {
     if let Err(message) = result {
         return report_error(1, message);
     }
+    finish_runtime(runtime)
+}
+
+fn finish_runtime(mut runtime: Runtime) -> ExitCode {
+    let code = match runtime.emit_process_exit() {
+        Ok(code) => code,
+        Err(error) => return report_error(1, format!("Uncaught {error}")),
+    };
     // All runtime resources and worker threads are cleaned up before final process exit.
     // Cached free allocation blocks can then be reclaimed with the process address space.
     drop(runtime);
     #[cfg(not(target_arch = "wasm32"))]
-    lumen_host::ClassAlloc::exit(0);
+    lumen_host::ClassAlloc::exit(code);
     #[cfg(target_arch = "wasm32")]
-    ExitCode::SUCCESS
+    ExitCode::from(code as u8)
 }
 
 /// Evaluate + loop to quiescence; uncaught top-level throws exit 1 (console output already
