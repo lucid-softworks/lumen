@@ -1119,62 +1119,83 @@ function tomlScalar(tok) {
   if (tok === "nan") return NaN;
   return tok;
 }
-function tomlParseValue(s, i) {
-  while (i < s.length && /\s/.test(s[i])) i++;
+// Malformed values throw the same SyntaxError messages as Bun. Before this, an unclosed array kept
+// consuming the following lines as elements, so `b = [1, 2` swallowed `c = 3` as a string.
+function tomlError(msg) {
+  return new SyntaxError("TOML Parse error: " + msg);
+}
+function tomlFound(s, j) {
+  return j < s.length ? `'${s[j]}'` : "end of file";
+}
+function tomlSkipWs(s, j) {
+  while (j < s.length && /\s/.test(s[j])) j++;
+  return j;
+}
+// `inContainer` ends a bare token at whitespace so `[1 2]` reports the missing comma. The one bare
+// value that holds a space is a date followed by a time, which stays one token.
+function tomlParseValue(s, i, inContainer) {
+  i = tomlSkipWs(s, i);
   const ch = s[i];
   if (ch === '"' || ch === "'") {
     // triple-quoted?
     if (s.slice(i, i + 3) === ch + ch + ch) {
       const end = s.indexOf(ch + ch + ch, i + 3);
-      const raw = s.slice(i + 3, end === -1 ? s.length : end);
-      return [raw.replace(/^\r?\n/, ""), (end === -1 ? s.length : end + 3)];
+      if (end === -1) throw tomlError("Unterminated string");
+      return [s.slice(i + 3, end).replace(/^\r?\n/, ""), end + 3];
     }
     let j = i + 1, out = "";
-    while (j < s.length && s[j] !== ch) {
+    while (j < s.length && s[j] !== ch && s[j] !== "\n") {
       if (ch === '"' && s[j] === "\\") {
         const n = s[j + 1];
         out += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n === '"' ? '"' : n === "\\" ? "\\" : n;
         j += 2;
       } else { out += s[j++]; }
     }
+    if (s[j] !== ch) {
+      throw tomlError(ch === '"' ? "Unterminated string; newlines must be escaped in basic strings"
+        : "Unterminated string; literal strings cannot contain newlines");
+    }
     return [out, j + 1];
   }
   if (ch === "[") {
     const arr = [];
-    let j = i + 1;
-    for (;;) {
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === "]") return [arr, j + 1];
-      if (j >= s.length) throw new SyntaxError("Unterminated TOML array");
-      const [v, nj] = tomlParseValue(s, j);
+    let j = tomlSkipWs(s, i + 1);
+    while (s[j] !== "]") {
+      if (j >= s.length) throw tomlError("Unterminated array; expected ']'");
+      if (s[j] === ",") throw tomlError("Expected a value but found ','");
+      const [v, nj] = tomlParseValue(s, j, true);
       arr.push(v);
-      j = nj;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === "]") return [arr, j + 1];
-      if (s[j] !== ",") throw new SyntaxError("Expected ',' or ']' in TOML array");
-      j++;
+      j = tomlSkipWs(s, nj);
+      if (s[j] === ",") j = tomlSkipWs(s, j + 1);
+      else if (s[j] !== "]") throw tomlError(`Expected ',' or ']' in an array but found ${tomlFound(s, j)}`);
     }
+    return [arr, j + 1];
   }
   if (ch === "{") {
     const obj = {};
-    let j = i + 1;
-    while (j < s.length) {
-      while (j < s.length && (/\s/.test(s[j]) || s[j] === ",")) j++;
-      if (s[j] === "}") { j++; break; }
+    let j = tomlSkipWs(s, i + 1);
+    while (s[j] !== "}") {
+      if (j >= s.length) throw tomlError("Unterminated inline table; expected '}'");
+      if (s[j] === ",") throw tomlError("Expected a key but found ','");
       let k = "";
-      while (j < s.length && s[j] !== "=" && s[j] !== "}") k += s[j++];
-      if (s[j] === "=") j++;
-      const [v, nj] = tomlParseValue(s, j);
+      while (j < s.length && s[j] !== "=" && s[j] !== "}" && s[j] !== ",") k += s[j++];
+      if (s[j] !== "=") throw tomlError(`Expected '=' after a key but found ${tomlFound(s, j)}`);
+      const [v, nj] = tomlParseValue(s, j + 1, true);
       obj[k.trim().replace(/^["']|["']$/g, "")] = v;
-      j = nj;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === ",") j++;
-      else if (s[j] === "}") { j++; break; }
+      j = tomlSkipWs(s, nj);
+      if (s[j] === ",") j = tomlSkipWs(s, j + 1);
+      else if (s[j] !== "}") throw tomlError(`Expected ',' or '}' in an inline table but found ${tomlFound(s, j)}`);
     }
-    return [obj, j];
+    return [obj, j + 1];
   }
   let j = i;
-  while (j < s.length && !",]}\n".includes(s[j])) j++;
+  const stop = inContainer ? ",]}" : ",]}\n";
+  while (j < s.length && !stop.includes(s[j]) && !(inContainer && /\s/.test(s[j]))) j++;
+  if (inContainer && s[j] === " " && /^\d{4}-\d{2}-\d{2}$/.test(s.slice(i, j)) && /^ \d{2}:/.test(s.slice(j, j + 4))) {
+    j++;
+    while (j < s.length && !stop.includes(s[j]) && !/\s/.test(s[j])) j++;
+  }
+  if (j === i) throw tomlError(`Expected a value but found ${tomlFound(s, j)}`);
   return [tomlScalar(s.slice(i, j)), j];
 }
 function tomlNav(root, keys, isArray) {
@@ -1218,6 +1239,7 @@ function parseTOML(src) {
     if (eq === -1) continue;
     let keyPart = line.slice(0, eq).trim();
     let valPart = line.slice(eq + 1).trim();
+    if (!valPart) throw tomlError("Missing value after '='; values must be on the same line");
     while (!tomlBalanced(valPart) && li + 1 < lines.length) { li++; valPart += "\n" + stripTomlComment(lines[li]); }
     const keys = splitDottedKey(keyPart);
     const target = keys.length > 1 ? tomlNav(cur, keys.slice(0, -1), false) : cur;
