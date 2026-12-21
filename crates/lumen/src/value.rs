@@ -943,6 +943,23 @@ impl Drop for Object {
             }
             state.dropping_promises.take();
         }
+        // A deeply nested acyclic object/array graph can own its entire chain through `props`.
+        // Drain those owners iteratively so dropping deep trees never overflows the native stack.
+        if self.props.has_drop_children() {
+            let props = std::mem::take(&mut self.props);
+            if let Some(queue) = state.dropping_props.borrow_mut().as_mut() {
+                queue.push(props);
+                return;
+            }
+            state.dropping_props.replace(Some(Vec::new()));
+            drop(props);
+            loop {
+                let next = state.dropping_props.borrow_mut().as_mut().unwrap().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            state.dropping_props.take();
+        }
     }
 }
 
@@ -958,6 +975,7 @@ struct GcRegistry {
 struct GcState {
     registry: RefCell<GcRegistry>,
     dropping_promises: RefCell<Option<Vec<Exotic>>>,
+    dropping_props: RefCell<Option<Vec<Props>>>,
     live: Cell<i64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
@@ -971,6 +989,7 @@ thread_local! {
         }),
         live: Cell::new(0),
         dropping_promises: RefCell::new(None),
+        dropping_props: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

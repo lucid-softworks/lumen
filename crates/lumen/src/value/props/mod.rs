@@ -150,6 +150,10 @@ impl Props {
             && self.entries.len() + count <= shapes::INDEX_THRESHOLD
     }
 
+    pub(crate) fn has_drop_children(&self) -> bool {
+        !self.entries.is_empty() || self.elems.0.is_some()
+    }
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }
