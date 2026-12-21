@@ -781,6 +781,42 @@ fn node_crypto_argon2_sync_and_async_match_rfc9106() {
 }
 
 #[test]
+fn node_util_parse_args_supports_negative_booleans() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { parseArgs } = require("node:util");
+        const options = { color: { type: "boolean", default: true } };
+        const opts = { allowNegative: true, options };
+        console.log(parseArgs({ ...opts, args: ["--no-color"] }).values.color);
+        console.log(parseArgs({ ...opts, args: ["--no-color", "--color"] }).values.color);
+        const token = parseArgs({ ...opts, args: ["--no-color"], tokens: true }).tokens[0];
+        console.log(token.name, token.rawName, token.value === undefined);
+        console.log(parseArgs({ allowNegative: true, strict: false, args: ["--no-other"] }).values.other);
+        console.log(parseArgs({ allowNegative: true, options: { "no-color": { type: "string" } }, args: ["--no-color=red"] }).values["no-color"]);
+        for (const config of [{ options, args: ["--no-color"] }, { ...opts, args: ["--no-color=false"] }]) {
+            try { parseArgs(config); console.log("unexpected"); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "false",
+            "true",
+            "color --no-color true",
+            "false",
+            "red",
+            "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+            "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn node_util_types_detects_proxies_and_key_objects() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
@@ -1134,6 +1170,36 @@ fn web_url_search_params_use_form_percent_encoding() {
             "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
         ]
     );
+}
+
+#[test]
+fn web_url_search_params_value_overloads() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const url = new URL("https://example.test/?mode=fast&mode=slow&z=last&mode=fast&nil=null&nil=other");
+        const params = url.searchParams;
+        console.log("has", params.has("mode", "slow"), params.has("mode", "missing"), params.has("mode", undefined), params.has("nil", null));
+        params.delete("mode", "fast");
+        console.log("partial", url.search);
+        params.delete("nil", null);
+        console.log("null", url.search);
+        params.delete("mode", undefined);
+        params.delete("nil");
+        console.log("all", url.search, params.delete.length, params.has.length);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "has true false true true",
+            "partial ?mode=slow&z=last&nil=null&nil=other",
+            "null ?mode=slow&z=last&nil=other",
+            "all ?z=last 1 1",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
