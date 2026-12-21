@@ -634,18 +634,33 @@ __builtins.set("tty", {
 });
 
 // ---- node:async_hooks -------------------------------------------------------------------------
-// A no-op AsyncResource / hook surface. lumen has no async-context tracking; on-finished/raw-body
-// use `AsyncResource.bind` only to preserve context we don't model, so binding is identity.
+// Track explicit synchronous resource scopes, including nested and bound calls.
 {
   let nextId = 1;
+  const root = {};
+  let current = null;
   class AsyncResource {
-    constructor(type) { this.type = type; this._id = nextId++; }
-    runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); }
-    bind(fn) { return fn; }
+    constructor(type, options = {}) {
+      this.type = type;
+      this._id = nextId++;
+      this._trigger = typeof options === "number" ? options : (options.triggerAsyncId ?? current?._id ?? 0);
+    }
+    runInAsyncScope(fn, thisArg, ...args) {
+      const previous = current;
+      current = this;
+      try { return Reflect.apply(fn, thisArg, args); }
+      finally { current = previous; }
+    }
+    bind(fn, thisArg) {
+      const resource = this;
+      return function (...args) {
+        return resource.runInAsyncScope(fn, thisArg === undefined ? this : thisArg, ...args);
+      };
+    }
     emitDestroy() { return this; }
     asyncId() { return this._id; }
-    triggerAsyncId() { return 0; }
-    static bind(fn) { return fn; }
+    triggerAsyncId() { return this._trigger; }
+    static bind(fn, type, thisArg) { return new AsyncResource(type || fn.name).bind(fn, thisArg); }
   }
   __builtins.set("async_hooks", {
     AsyncResource,
@@ -667,9 +682,9 @@ __builtins.set("tty", {
       RANDOMBYTESREQUEST: 58, RANDOMPRIMEREQUEST: 59, SCRYPTREQUEST: 60, SIGNREQUEST: 61,
       TLSWRAP: 62, VERIFYREQUEST: 63,
     }),
-    executionAsyncId: () => 0,
-    triggerAsyncId: () => 0,
-    executionAsyncResource: () => ({}),
+    executionAsyncId: () => current?._id ?? 0,
+    triggerAsyncId: () => current?._trigger ?? 0,
+    executionAsyncResource: () => current || root,
     createHook: () => ({ enable() { return this; }, disable() { return this; } }),
     AsyncLocalStorage: class AsyncLocalStorage {
       run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
