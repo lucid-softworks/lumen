@@ -451,6 +451,29 @@ fn timer_promises_ref_false_does_not_keep_the_loop_alive() {
 }
 
 #[test]
+fn node_timers_immediate_dispose_cancels_callback() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { setImmediate } = require("node:timers");
+        const canceled = setImmediate(() => console.log("unexpected"));
+        console.log("dispose", canceled[Symbol.dispose]() === undefined);
+        canceled[Symbol.dispose]();
+        setImmediate((tag) => console.log(tag), "kept");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "dispose true",
+            "kept",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn next_tick_and_set_immediate_run_before_timers() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
