@@ -1114,6 +1114,19 @@ fn ta_native(
                 .ok_or_else(|| i.make_error("TypeError", "TypedArray is out of bounds"))?;
             let start = start.min(curlen);
             let end = end.min(curlen);
+            // Buffer and other byte views can repeat one converted byte.
+            // Keep shared memory on the synchronized element-store path.
+            if start < end
+                && info.kind.elsize() == 1
+                && !i.shared_buffers.contains_key(&info.buffer)
+            {
+                if let (Value::Num(n), Some(buf)) = (&value, i.array_buffers.get_mut(&info.buffer)) {
+                    let mut bytes = [0; 8];
+                    info.kind.write_into(*n, &mut bytes);
+                    buf[info.offset + start..info.offset + end].fill(bytes[0]);
+                    return Ok(this.clone());
+                }
+            }
             for k in start..end {
                 ab(i.ta_store(&info, k, &value))?;
             }
