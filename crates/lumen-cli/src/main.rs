@@ -116,6 +116,11 @@ fn pin_current_cpu() -> std::io::Result<()> {
     Ok(())
 }
 
+fn start_runtime(tier: Option<lumen_host::Tier>) -> Runtime {
+    Runtime::try_with_tier(tier)
+        .unwrap_or_else(|e| die(1, &format!("cannot start runtime worker pool: {e}")))
+}
+
 fn main() -> ExitCode {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     title::prepare();
@@ -127,7 +132,7 @@ fn main() -> ExitCode {
     }
     match standalone::embedded() {
         Ok(Some(image)) => {
-            let mut runtime = Runtime::new();
+            let mut runtime = start_runtime(None);
             runtime.throw_unhandled_rejections();
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             title::install(runtime.engine());
@@ -192,7 +197,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut runtime = Runtime::with_tier(tier);
+    let mut runtime = start_runtime(tier);
     if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
         runtime.throw_unhandled_rejections();
     }
