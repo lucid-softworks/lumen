@@ -90,6 +90,24 @@ function stringWidth(str, _opts) {
 }
 
 // ---- deepEquals / deepMatch -------------------------------------------------------------------
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+
+function arrayBufferLength(value) {
+  if (!(value instanceof ArrayBuffer)) return null;
+  // Objects inheriting from ArrayBuffer.prototype may lack the actual buffer slot.
+  try {
+    return arrayBufferByteLength.call(value);
+  } catch {
+    return null;
+  }
+}
+
+function equalBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function deepEquals(a, b, strict) {
   return eq(a, b, !!strict, new Set());
 }
@@ -97,6 +115,12 @@ function eq(a, b, strict, seen) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
     return !strict && a == b && typeof a === typeof b ? a === b : a === b;
+  }
+  const aBufferLength = arrayBufferLength(a), bBufferLength = arrayBufferLength(b);
+  if (aBufferLength !== null || bBufferLength !== null) {
+    if (aBufferLength !== bBufferLength) return false;
+    // A detached buffer has zero bytes, and constructing a view of it throws.
+    return aBufferLength === 0 || equalBytes(new Uint8Array(a), new Uint8Array(b));
   }
   if (seen.has(a)) return true;
   seen.add(a);
@@ -110,10 +134,7 @@ function eq(a, b, strict, seen) {
     return true;
   }
   if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    const ua = toU8(a), ub = toU8(b);
-    if (ua.length !== ub.length) return false;
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
+    return equalBytes(toU8(a), toU8(b));
   }
   if (a instanceof Map || b instanceof Map) {
     if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
