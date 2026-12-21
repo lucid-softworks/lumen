@@ -719,13 +719,25 @@ impl Runtime {
                 if first_turn {
                     first_turn = false;
                     for (cb, args) in self.take_due_timers() {
+                        if self.engine.is_interrupted() {
+                            return;
+                        }
                         progressed = true;
-                        self.fire(&cb, &args);
+                        self.fire_with_rejections(&cb, &args);
+                        if self.rejections == Rejections::Fatal {
+                            return;
+                        }
                     }
                 }
                 for (cb, args) in self.take_immediates() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
-                    self.fire(&cb, &args);
+                    self.fire_with_rejections(&cb, &args);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 for (cb, args) in self.take_due_timers() {
                     progressed = true;
