@@ -39,9 +39,31 @@ asset="lumen-cli-$target"
 url="https://github.com/$REPO/releases/download/$RELEASE/$asset"
 
 bold "Installing lumen ($target, $RELEASE release)"
-mkdir -p "$BIN_DIR"
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  sha256=(shasum -a 256)
+else
+  error "sha256sum or shasum is required"
+fi
+
+tmp_dir="$(mktemp -d)"
+tmp="$tmp_dir/lumen"
+manifest="$tmp_dir/SHA256SUMS"
+trap 'rm -f "$tmp" "$manifest"; rmdir "$tmp_dir"' EXIT
+
+manifest_url="https://github.com/$REPO/releases/download/$RELEASE/SHA256SUMS"
+if ! curl -fsSL "$manifest_url" -o "$manifest"; then
+  error "could not download SHA256SUMS for '$RELEASE'; no binary was installed"
+fi
+if ! expected="$(LC_ALL=C awk -v name="$asset" '
+  $2 == name { count++; if (NF == 2) digest = $1; else invalid = 1 }
+  END {
+    if (count != 1 || invalid || length(digest) != 64 || digest ~ /[^0-9a-f]/) exit 1
+    print digest
+  }' "$manifest")"; then
+  error "SHA256SUMS must contain exactly one valid checksum for $asset"
+fi
 
 printf 'downloading %s ...\n' "$url"
 if ! curl -fSL --progress-bar "$url" -o "$tmp"; then
@@ -53,6 +75,14 @@ if head -c 4 "$tmp" | grep -q '<'; then
   error "downloaded file is not a binary (got an HTML page — the asset may be missing)"
 fi
 
+if ! checksum="$("${sha256[@]}" < "$tmp")"; then
+  error "could not calculate the SHA-256 checksum for $asset"
+fi
+if [ "${checksum%% *}" != "$expected" ]; then
+  error "SHA-256 checksum mismatch for $asset; no binary was installed (retry if nightly just changed)"
+fi
+
+mkdir -p "$BIN_DIR"
 install -m 755 "$tmp" "$BIN_DIR/lumen"
 green "installed lumen -> $BIN_DIR/lumen"
 "$BIN_DIR/lumen" --version >/dev/null 2>&1 || true

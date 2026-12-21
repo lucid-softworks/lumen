@@ -98,6 +98,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Generate binary checksums
+        run: (cd dist && sha256sum -- lumen-* > SHA256SUMS)
       - name: Recreate the rolling nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
