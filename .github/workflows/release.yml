@@ -84,10 +84,20 @@ jobs:
 
   publish:
     needs: build
+    if: github.ref_type == 'tag'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            crates/lumen/CHANGELOG.md
+            scripts/release-notes.sh
+      - name: Extract release notes from the tagged changelog
+        run: bash scripts/release-notes.sh "$GITHUB_REF_NAME" < crates/lumen/CHANGELOG.md > release-notes.md
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -96,4 +106,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md

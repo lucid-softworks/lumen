@@ -2,6 +2,7 @@
 # we never publish to crates.io — release-plz only manages versions + CHANGELOGs from Conventional
 # Commits.
 [workspace]
+changelog_config = "cliff.toml"
 publish = false              # do not push any crate to crates.io
 git_release_enable = false   # the binary GitHub release is created by release.yml on the tag
 git_tag_name = "v{{ version }}"   # so the Release workflow's `v*` trigger fires
