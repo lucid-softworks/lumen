@@ -23,6 +23,9 @@ class TextDecoder {
   decode(input) {
     if (input === undefined) return "";
     if (input instanceof ArrayBuffer) input = new Uint8Array(input);
+    else if (input instanceof DataView) {
+      input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
     let s = __encoding.decode(input, this.fatal);
     if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
