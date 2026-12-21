@@ -95,8 +95,7 @@ class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
     if (value instanceof ArrayBuffer) {
-      const u = length === undefined ? new Uint8Array(value, encOrOffset || 0) : new Uint8Array(value, encOrOffset || 0, length);
-      return new Buffer(u);
+      return new Buffer(value, encOrOffset || 0, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (Array.isArray(value) || (value && typeof value.length === "number")) {
