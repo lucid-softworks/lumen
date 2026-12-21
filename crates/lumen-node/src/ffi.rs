@@ -165,6 +165,12 @@ fn plain_error(ctx: &mut Ctx, msg: impl Into<String>) -> Value {
     ctx.make_error("Error", msg.into())
 }
 
+fn loader_error(ctx: &mut Ctx, msg: String) -> Value {
+    let err = plain_error(ctx, msg);
+    let _ = ctx.set_member(&err, "code", Value::str("ERR_DLOPEN_FAILED"));
+    err
+}
+
 /// Convert a JS value used as a pointer/cstring/function argument into a raw address, matching
 /// Bun's acceptance rules: numbers are addresses, typed arrays contribute their backing pointer,
 /// null/undefined are 0, and strings/bigints are refused with Bun's exact messages.
@@ -317,7 +323,7 @@ pub fn op_dlopen(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Valu
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
     let lib = DynLib::open(&path)
-        .map_err(|e| plain_error(ctx, format!("cannot open library '{path}': {e}")))?;
+        .map_err(|e| loader_error(ctx, format!("cannot open library '{path}': {e}")))?;
     let st = ffi_state(ctx);
     st.libs.push(Some(lib));
     Ok(Value::Num((st.libs.len() - 1) as f64))
@@ -338,7 +344,7 @@ pub fn op_dlsym(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     };
     match addr {
         Some(p) => Ok(Value::Num(p as usize as f64)),
-        None => Err(plain_error(ctx, format!("symbol \"{name}\" not found"))),
+        None => Err(loader_error(ctx, format!("symbol \"{name}\" not found"))),
     }
 }
 
