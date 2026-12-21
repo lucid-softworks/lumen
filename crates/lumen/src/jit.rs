@@ -2465,7 +2465,7 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
-                if (*t as usize) < pc {
+                if (*t as usize) <= pc {
                     a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
                     a.ldrb_imm(16, 16, 0);
                     a.cbnz(16, false, l_interrupt);

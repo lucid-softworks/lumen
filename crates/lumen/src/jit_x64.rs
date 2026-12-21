@@ -2532,7 +2532,7 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
-                if (*target as usize) < pc {
+                if (*target as usize) <= pc {
                     // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
                     a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());

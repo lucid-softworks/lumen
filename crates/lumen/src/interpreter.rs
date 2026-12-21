@@ -2366,7 +2366,7 @@ impl Interp {
     }
 
     /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
-    #[cfg(any(feature = "embed", test))]
+    #[cfg(feature = "embed")]
     pub(crate) fn set_interrupt_flag(
         &mut self,
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,

@@ -290,7 +290,7 @@ fn web_worker_terminate_stops_busy_js_loop() {
 
     let source = format!(
         r#"
-        const w = new Worker({path});
+        const w = new Worker({path:?});
         w.onerror = e => console.log("error", e.message);
         w.onmessage = e => {{
             if (e.data === "ready") {{
@@ -303,7 +303,7 @@ fn web_worker_terminate_stops_busy_js_loop() {
             }}
         }};
     "#,
-        path = format!("{:?}", script.to_string_lossy())
+        path = script.to_string_lossy()
     );
     let lines = run_script(&source);
     let _ = std::fs::remove_dir_all(&dir);
@@ -347,4 +347,107 @@ fn worker_terminate_stops_jit_hot_array_loop() {
     );
     // 1024 / 16 = 64 repetitions of sum(1..=16) = 136 => 8704
     assert_eq!(lines, ["ready:8704", "exit 1", "terminated 1 true"]);
+}
+
+#[test]
+#[ignore]
+fn jit_self_jumping_infinite_loop_child() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            function spin(run) {
+                if (run) for (;;);
+            }
+            // Warm past the default JIT tier-up threshold so spin() is compiled natively.
+            for (let i = 0; i < 200; i++) spin(false);
+            parentPort.postMessage("ready");
+            spin(true);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1 true"]);
+}
+
+#[test]
+fn worker_terminate_stops_jit_self_jumping_infinite_loop() {
+    // Force JIT tier in an isolated subprocess with a hard 5s kill timeout so a regression
+    // cannot hang CI.
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "jit_self_jumping_infinite_loop_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("LUMEN_TIER", "jit")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn subprocess");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("JIT self-jumping infinite loop subprocess did not terminate within 5s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().expect("collect child output");
+    assert!(
+        status.success(),
+        "subprocess failed ({status}):\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn web_worker_close_finishes_current_turn_and_cancels_timers() {
+    let dir = std::env::temp_dir().join(format!("lumen-web-worker-close-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("close.js");
+    std::fs::write(
+        &script,
+        r#"
+        setTimeout(() => postMessage("timer"), 0);
+        close();
+        postMessage("finished");
+    "#,
+    )
+    .unwrap();
+
+    let source = format!(
+        r#"
+        const w = new Worker({path:?});
+        w.onerror = e => console.log("error", e.message);
+        w.onmessage = e => console.log("msg", e.data);
+    "#,
+        path = script.to_string_lossy()
+    );
+    let lines = run_script(&source);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(lines, ["msg finished"]);
 }
