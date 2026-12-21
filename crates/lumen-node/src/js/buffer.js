@@ -23,10 +23,10 @@ function bytesFromString(str, enc) {
       return out;
     }
     case "hex": {
-      const clean = str.replace(/[^0-9a-fA-F]/g, "");
-      const n = clean.length >> 1;
+      const prefix = str.match(/^[0-9a-fA-F]*/)[0];
+      const n = Math.floor(prefix.length / 2);
       const out = new Uint8Array(n);
-      for (let i = 0; i < n; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+      for (let i = 0; i < n; i++) out[i] = parseInt(prefix.substr(i * 2, 2), 16);
       return out;
     }
     case "base64":
@@ -142,6 +142,7 @@ class Buffer extends Uint8Array {
   }
   static byteLength(str, enc) {
     if (typeof str !== "string") return str.byteLength ?? str.length ?? 0;
+    if (normEncoding(enc) === "hex") return Math.floor(str.length / 2);
     return bytesFromString(str, enc).length;
   }
   static concat(list, totalLength) {
