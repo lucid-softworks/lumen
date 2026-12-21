@@ -506,6 +506,10 @@ function isNodeStream(x) {
 // Readable.from, so `pipeline(asyncIterable, transform, writable, cb)` works like Node's.
 function pipeline(...args) {
   const cb = typeof args[args.length - 1] === "function" ? args.pop() : () => {};
+  return runPipeline(args, cb, false);
+}
+
+function runPipeline(args, cb, drainOutput) {
   const parts = args.flat();
   if (parts.length < 2) throw new Error("pipeline requires at least 2 streams");
 
@@ -535,6 +539,8 @@ function pipeline(...args) {
         break;
       }
       current = Readable.from(result);
+      // Promise callers cannot consume the returned readable, so drain it for finished().
+      if (isLast && drainOutput) current.resume();
       nodes.push(current);
     } else {
       current.pipe(part);
@@ -553,7 +559,7 @@ const streamPromises = {
     return new Promise((resolve, reject) => finished(stream, opts || {}, (err) => (err ? reject(err) : resolve())));
   },
   pipeline(...args) {
-    return new Promise((resolve, reject) => pipeline(...args, (err) => (err ? reject(err) : resolve())));
+    return new Promise((resolve, reject) => runPipeline(args, (err) => (err ? reject(err) : resolve()), true));
   },
 };
 

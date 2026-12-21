@@ -435,8 +435,7 @@ __builtins.set("sys", __builtins.get("util"));
   __builtins.set("stream/promises", {
     finished: (s, opts) =>
       new Promise((resolve, reject) => stream.finished(s, opts || {}, (err) => (err ? reject(err) : resolve()))),
-    pipeline: (...args) =>
-      new Promise((resolve, reject) => stream.pipeline(...args, (err) => (err ? reject(err) : resolve()))),
+    pipeline: stream.promises.pipeline,
   });
 }
 
