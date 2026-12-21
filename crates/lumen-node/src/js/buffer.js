@@ -178,7 +178,7 @@ class Buffer extends Uint8Array {
     return n;
   }
   slice(start, end) {
-    return new Buffer(this.subarray(start, end));
+    return this.subarray(start, end);
   }
   equals(other) {
     if (!(other instanceof Uint8Array) || other.length !== this.length) return false;

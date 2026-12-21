@@ -258,6 +258,9 @@ class Request {
     this[kConsumed] = false;
   }
   clone() {
+    if (this[kConsumed] && (this._bodyBytes !== undefined || this[kSourceStream] !== undefined)) {
+      throw new TypeError("cannot clone a used Request");
+    }
     this._materialize(); // can't tee a deferred stream; buffer it, then both share the bytes
     return new Request(this.url, {
       method: this.method,
@@ -290,6 +293,7 @@ class Response {
   }
   clone() {
     if (this[kConsumed]) throw new TypeError("cannot clone a used Response");
+    if (this.type === "error" && this.status === 0) return Response.error();
     this._materialize();
     const r = new Response(this._bodyBytes, {
       status: this.status,

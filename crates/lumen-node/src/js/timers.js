@@ -38,6 +38,7 @@
     ref() { return this; }
     unref() { return this; }
     hasRef() { return true; }
+    [Symbol.dispose]() { clearImmediate(this); }
   }
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');

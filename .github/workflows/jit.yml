@@ -54,8 +54,8 @@ jobs:
       # Wait for MSVC hashes instead of letting the first executables bypass caching.
       KACHE_NATIVE_RUNTIME_WARMUP: '0'
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Cache Rust compilations
         if: matrix.os != 'windows-11-arm'
         uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
@@ -69,7 +69,7 @@ jobs:
           pr-comment: false
       - name: Restore and save compiler cache
         if: matrix.os != 'windows-11-arm'
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ env.KACHE_CACHE_DIR }}
           key: kache-jit-v2.1.1-opt${{ env.CARGO_PROFILE_TEST_OPT_LEVEL }}-debug1-cgu256-ltooff${{ runner.os == 'Windows' && '-msvc-sync' || '' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
@@ -104,11 +104,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
       CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-apple-darwin
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: nextest
       - name: Download V8 benchmark test fixtures
@@ -124,7 +124,7 @@ jobs:
           done
       - name: Build x86_64 test archive
         run: cargo nextest archive -p lumen --target x86_64-apple-darwin --archive-file lumen-x86_64-apple-darwin.tar.zst
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lumen-x86_64-apple-darwin
           path: lumen-x86_64-apple-darwin.tar.zst
@@ -138,11 +138,11 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: nextest
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: lumen-x86_64-apple-darwin
       - name: Run tests (shard ${{ matrix.shard }}/3)

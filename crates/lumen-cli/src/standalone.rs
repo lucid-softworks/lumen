@@ -44,6 +44,14 @@ pub fn embedded() -> io::Result<Option<Vec<u8>>> {
     Ok(Some(image))
 }
 
+// A separate value must not swallow the next flag. Attached values can be literal
+// dash-prefixed names, such as `--outfile=--app`.
+fn option_value(flag: &str, value: Option<String>, attached: bool) -> Result<String, String> {
+    value
+        .filter(|value| !value.is_empty() && (attached || value == "-" || !value.starts_with('-')))
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
 pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut output = None;
     let mut entry = None;
@@ -58,13 +66,17 @@ pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--compile" if !compile => compile = true,
             "--native" if !native => native = true,
-            "--target" if target.is_none() => target = Some(args.next().ok_or(USAGE)?),
-            _ if arg.starts_with("--target=") && target.is_none() => {
-                target = Some(arg[9..].to_string())
+            "--target" if target.is_none() => {
+                target = Some(option_value(&arg, args.next(), false)?);
             }
-            "--outfile" | "-o" if output.is_none() => output = Some(args.next().ok_or(USAGE)?),
+            _ if arg.starts_with("--target=") && target.is_none() => {
+                target = Some(option_value("--target", Some(arg[9..].into()), true)?);
+            }
+            "--outfile" | "-o" if output.is_none() => {
+                output = Some(option_value(&arg, args.next(), false)?);
+            }
             _ if arg.starts_with("--outfile=") && output.is_none() => {
-                output = Some(arg[10..].into())
+                output = Some(option_value("--outfile", Some(arg[10..].into()), true)?);
             }
             _ if !arg.starts_with('-') && entry.is_none() => entry = Some(arg),
             _ => return Err(USAGE.into()),
