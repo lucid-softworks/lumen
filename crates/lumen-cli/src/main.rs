@@ -261,7 +261,10 @@ fn is_esm_entry(path: &str) -> bool {
         // JSX files use ESM imports (`import React …`); run them through the module graph so the
         // runtime's `.jsx` transpile hook applies.
         Some("jsx") => true,
-        _ => lumen_runtime::file_is_esm(p),
+        // Bare and relative entries must also see package scopes above the current directory.
+        _ => p
+            .canonicalize()
+            .is_ok_and(|entry| lumen_runtime::file_is_esm(&entry)),
     }
 }
 
