@@ -900,7 +900,7 @@ fn bun_jsc_uses_live_heap_gc_and_microtask_instrumentation() {
         const v8Snapshot = Bun.generateHeapSnapshot("v8");
         const parsed = JSON.parse(v8Snapshot);
         const jscSnapshot = Bun.generateHeapSnapshot();
-        console.log(parsed.snapshot.node_count === 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
+        console.log(parsed.snapshot.node_count > 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
         console.log(Bun.gc() >= 0, Bun.shrink() >= 0);
         "#,
     );

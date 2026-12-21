@@ -1726,9 +1726,10 @@ async function build(options) {
   return { success: logs.length === 0, outputs, logs };
 }
 
-function heapSnapshotData() {
+function heapSnapshotData(v8 = false) {
   const objectCount = __node.heapObjectCount();
   const estimatedBytes = objectCount * 128;
+  const graph = v8 ? __node.heapGraph() : null;
   return {
     snapshot: {
       meta: {
@@ -1741,20 +1742,20 @@ function heapSnapshotData() {
         sample_fields: ["timestamp_us", "last_assigned_id"],
         location_fields: ["object_index", "script_id", "line", "column"],
       },
-      node_count: 1,
-      edge_count: 0,
+      node_count: graph ? graph[0].length / 7 : 1,
+      edge_count: graph ? graph[1].length / 3 : 0,
       trace_function_count: 0,
       lumen_object_count: objectCount,
     },
-    nodes: [0, 0, 1, estimatedBytes, 0, 0, 0],
-    edges: [], trace_function_infos: [], trace_tree: [], samples: [], locations: [],
-    strings: [`(Lumen heap: ${objectCount} live objects)`],
+    nodes: graph ? graph[0] : [0, 0, 1, estimatedBytes, 0, 0, 0],
+    edges: graph ? graph[1] : [], trace_function_infos: [], trace_tree: [], samples: [], locations: [],
+    strings: graph ? graph[2] : [`(Lumen heap: ${objectCount} live objects)`],
   };
 }
 
 function generateHeapSnapshot(format = "jsc", outputFormat) {
   if (format === "v8") {
-    const json = JSON.stringify(heapSnapshotData());
+    const json = JSON.stringify(heapSnapshotData(true));
     if (outputFormat === "arraybuffer") {
       const bytes = Buffer.from(json);
       return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);

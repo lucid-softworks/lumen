@@ -71,6 +71,7 @@ pub fn extension() -> Extension {
                     "isProxy" (1) => op_is_proxy,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
+                    "heapGraph" (0) => op_heap_graph,
                     "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
                     "glibcVersionRuntime" (0) => op_glibc_version_runtime,
                     "enableCompileCache" (1) => op_enable_compile_cache,
@@ -228,6 +229,10 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
 
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ctx.collect_garbage_for_host() as f64))
+}
+
+fn op_heap_graph(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(ctx.heap_graph())
 }
 
 fn op_heap_object_count(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
