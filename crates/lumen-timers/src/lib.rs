@@ -23,7 +23,10 @@ pub fn extension() -> Extension {
             "clearInterval" (1) => op_clear_timer,
             "setImmediate" (1) => op_set_immediate,
         ],
-        namespaces: &[("__timers", ops!["setRef" (2) => op_set_ref])],
+        namespaces: &[(
+            "__timers",
+            ops!["setRef" (2) => op_set_ref, "cancelImmediate" (1) => op_cancel_immediate],
+        )],
         state_init: Some(|state| {
             state.put(Timers::default());
             state.put(Immediates::default());
@@ -109,7 +112,8 @@ impl Timers {
         let retain_limit = self.entries.len().saturating_mul(2).saturating_add(32);
         if self.heap.len() > retain_limit {
             let entries = &self.entries;
-            self.heap.retain(|Reverse((_, id))| entries.contains_key(id));
+            self.heap
+                .retain(|Reverse((_, id))| entries.contains_key(id));
             self.heap.shrink_to_fit();
         }
     }
@@ -217,6 +221,22 @@ fn op_clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
             let timers = ctx.host_mut::<Timers>().expect("timers state installed");
             timers.clear(id as u64);
         }
+    }
+    Ok(Value::Undefined)
+}
+
+// Remove cancelled wrappers before the runtime decides whether an unref'd
+// timer is kept alive by pending work. Already-dispatched wrappers check JS state.
+fn op_cancel_immediate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(target) = args.first().and_then(Value::as_obj) {
+        ctx.host_mut::<Immediates>()
+            .unwrap()
+            .0
+            .retain(|(callback, _)| {
+                !callback
+                    .as_obj()
+                    .is_some_and(|o| std::rc::Rc::ptr_eq(o, target))
+            });
     }
     Ok(Value::Undefined)
 }

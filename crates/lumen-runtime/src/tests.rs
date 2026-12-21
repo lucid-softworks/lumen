@@ -638,6 +638,21 @@ fn already_due_timer_runs_before_startup_immediate() {
 }
 
 #[test]
+fn live_immediate_keeps_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        require("node:timers").setImmediate(() => console.log("immediate"));
+        setTimeout(() => console.log("timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn cleared_immediate_does_not_keep_due_unref_timer_alive() {
     let (mut rt, out, err) = test_runtime();
     wait_for_scheduled_timer_without_pumping_loop(

@@ -579,8 +579,27 @@ impl Runtime {
             self.engine.run_microtasks();
             self.report_unhandled_rejections();
             loop {
-                let mut progressed = self.run_callback_phases(first_turn);
-                first_turn = false;
+                let mut progressed = false;
+                for (cb, args) in self.take_queued_callbacks() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args) in self.take_due_timers() {
+                        progressed = true;
+                        self.fire(&cb, &args);
+                    }
+                }
+                for (cb, args) in self.take_immediates() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
+                for (cb, args) in self.take_due_timers() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
                 while let Ok(done) = self.completions.try_recv() {
                     progressed = true;
                     self.dispatch(done);
@@ -691,8 +710,27 @@ impl Runtime {
             self.engine.run_microtasks();
             self.report_unhandled_rejections();
             loop {
-                let mut progressed = self.run_callback_phases(first_turn);
-                first_turn = false;
+                let mut progressed = false;
+                for (cb, args) in self.take_queued_callbacks() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args) in self.take_due_timers() {
+                        progressed = true;
+                        self.fire(&cb, &args);
+                    }
+                }
+                for (cb, args) in self.take_immediates() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
+                for (cb, args) in self.take_due_timers() {
+                    progressed = true;
+                    self.fire(&cb, &args);
+                }
                 while let Ok(done) = self.completions.try_recv() {
                     progressed = true;
                     self.dispatch(done);
@@ -746,43 +784,12 @@ impl Runtime {
         !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
     }
 
-    fn run_callback_phases(&mut self, first_turn: bool) -> bool {
-        let callbacks = self.take_queued_callbacks();
-        let mut progressed = !callbacks.is_empty();
-        for (cb, args) in callbacks {
-            self.fire(&cb, &args);
-        }
-        let mut immediates = self.take_immediates();
-        // libuv's default mode gives due timers one pass before its regular loop. Take the
-        // immediate batch first so pending wrappers, including cleared handles, don't newly
-        // keep otherwise unreferenced timers alive.
-        if first_turn {
-            progressed |= self.fire_due_timers();
-            immediates.extend(self.take_immediates());
-        }
-        progressed |= !immediates.is_empty();
-        for (cb, args) in immediates {
-            self.fire(&cb, &args);
-        }
-        progressed |= self.fire_due_timers();
-        progressed
-    }
-
     fn take_immediates(&mut self) -> Vec<(Value, Vec<Value>)> {
         self.engine
             .ctx()
             .host_mut::<lumen_timers::Immediates>()
             .map(lumen_timers::Immediates::take)
             .unwrap_or_default()
-    }
-
-    fn fire_due_timers(&mut self) -> bool {
-        let timers = self.take_due_timers();
-        let progressed = !timers.is_empty();
-        for (cb, args) in timers {
-            self.fire(&cb, &args);
-        }
-        progressed
     }
 
     fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>)> {
