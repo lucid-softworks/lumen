@@ -781,6 +781,42 @@ fn node_crypto_argon2_sync_and_async_match_rfc9106() {
 }
 
 #[test]
+fn node_util_parse_args_supports_negative_booleans() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { parseArgs } = require("node:util");
+        const options = { color: { type: "boolean", default: true } };
+        const opts = { allowNegative: true, options };
+        console.log(parseArgs({ ...opts, args: ["--no-color"] }).values.color);
+        console.log(parseArgs({ ...opts, args: ["--no-color", "--color"] }).values.color);
+        const token = parseArgs({ ...opts, args: ["--no-color"], tokens: true }).tokens[0];
+        console.log(token.name, token.rawName, token.value === undefined);
+        console.log(parseArgs({ allowNegative: true, strict: false, args: ["--no-other"] }).values.other);
+        console.log(parseArgs({ allowNegative: true, options: { "no-color": { type: "string" } }, args: ["--no-color=red"] }).values["no-color"]);
+        for (const config of [{ options, args: ["--no-color"] }, { ...opts, args: ["--no-color=false"] }]) {
+            try { parseArgs(config); console.log("unexpected"); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "false",
+            "true",
+            "color --no-color true",
+            "false",
+            "red",
+            "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+            "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn node_util_types_detects_proxies_and_key_objects() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
