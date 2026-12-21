@@ -49,7 +49,7 @@ pub const CHILD_OPS: &[OpDecl] = ops![
     "setRef" (3) => op_set_ref,
     "kill" (2) => op_kill,
     "closeStdin" (1) => op_close_stdin,
-    "execSync" (4) => op_exec_sync,
+    "execSync" (5) => op_exec_sync,
 ];
 
 // ---- helpers ----------------------------------------------------------------------------------
@@ -91,6 +91,27 @@ fn opt_string(ctx: &mut Ctx, v: Option<&Value>) -> Option<String> {
     }
 }
 
+fn apply_environment(ctx: &mut Ctx, command: &mut Command, env_pairs: &Value) -> Result<(), Value> {
+    // env: an array of [k, v] pairs *replaces* the environment (Node semantics); absent = inherit.
+    if env_pairs.as_obj().is_some() {
+        if let Ok(Value::Num(n)) = ctx.get_member(env_pairs, "length") {
+            command.env_clear();
+            for i in 0..(n as usize) {
+                let pair = ctx
+                    .get_member(env_pairs, &i.to_string())
+                    .unwrap_or(Value::Undefined);
+                let k = ctx.get_member(&pair, "0").unwrap_or(Value::Undefined);
+                let v = ctx.get_member(&pair, "1").unwrap_or(Value::Undefined);
+                command.env(
+                    ctx.coerce_string(&k)?.to_string(),
+                    ctx.coerce_string(&v)?.to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_command(
     ctx: &mut Ctx,
     cmd: &str,
@@ -106,23 +127,7 @@ fn build_command(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    // env: an array of [k, v] pairs *replaces* the environment (Node semantics); absent = inherit.
-    if env_pairs.as_obj().is_some() {
-        if let Ok(Value::Num(n)) = ctx.get_member(&env_pairs, "length") {
-            command.env_clear();
-            for i in 0..(n as usize) {
-                let pair = ctx
-                    .get_member(&env_pairs, &i.to_string())
-                    .unwrap_or(Value::Undefined);
-                let k = ctx.get_member(&pair, "0").unwrap_or(Value::Undefined);
-                let v = ctx.get_member(&pair, "1").unwrap_or(Value::Undefined);
-                command.env(
-                    ctx.coerce_string(&k)?.to_string(),
-                    ctx.coerce_string(&v)?.to_string(),
-                );
-            }
-        }
-    }
+    apply_environment(ctx, &mut command, &env_pairs)?;
     let s = |i: usize| stdio.get(i).cloned().unwrap_or_else(|| "pipe".to_string());
     Ok((command, [s(0), s(1), s(2)]))
 }
@@ -395,7 +400,7 @@ fn op_close_stdin(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Undefined)
 }
 
-/// `(cmd, argsArray, inputBytesOrNull, cwd) -> { stdout, stderr, status }`. Synchronous: spawns,
+/// `(cmd, argsArray, inputBytesOrNull, cwd, envPairs) -> { stdout, stderr, status }`. Synchronous: spawns,
 /// writes optional stdin, waits, and captures output — for `execFileSync`/`spawnSync`/`execSync`.
 fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let cmd = ctx
@@ -406,6 +411,7 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     let cwd = opt_string(ctx, args.get(3));
 
     let mut command = Command::new(&cmd);
+    apply_environment(ctx, &mut command, args.get(4).unwrap_or(&Value::Undefined))?;
     command
         .args(&arg_list)
         .stdout(Stdio::piped())
@@ -418,9 +424,16 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| ctx.make_error("Error", format!("spawn {cmd}: {e}")))?;
+    let mut child = command.spawn().map_err(|e| {
+        let error = ctx.make_error("Error", format!("spawnSync {cmd}: {e}"));
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => "ENOENT",
+            std::io::ErrorKind::PermissionDenied => "EACCES",
+            _ => return error,
+        };
+        let _ = ctx.member_set(&error, "code", Value::Str(code.into()));
+        error
+    })?;
     if let Some(input) = input {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&input); // dropping stdin here signals EOF

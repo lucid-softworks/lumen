@@ -293,7 +293,17 @@ function spawnSync(command, args, options) {
     cmd = shell;
   }
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync(cmd, argv, input, options.cwd);
+  const env = envPairs(options.env ?? process.env);
+  let res;
+  try {
+    res = __child.execSync(cmd, argv, input, options.cwd, env);
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
+    error.path = cmd;
+    error.spawnargs = argv;
+    error.syscall = "spawnSync " + cmd;
+    return { error, pid: 0, status: null, signal: null, output: null, stdout: null, stderr: null };
+  }
   return makeSyncResult(res, options.encoding);
 }
 
