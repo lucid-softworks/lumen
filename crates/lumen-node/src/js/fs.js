@@ -682,8 +682,44 @@ nodeFs.opendir = function (path, options, cb) {
 // ---- openAsBlob ----
 nodeFs.openAsBlob = function (path, options) {
   try {
-    const bytes = __node.readBytes(toPath(path));
-    return Promise.resolve(new Blob([bytes], { type: (options && options.type) || "" }));
+    const file = pathMod().resolve(toPath(path));
+    const original = nodeFs.statSync(file);
+    function checkFile() {
+      let current;
+      try { current = nodeFs.statSync(file); } catch { /* removed or inaccessible */ }
+      if (!current || current.dev !== original.dev || current.ino !== original.ino ||
+          current.size !== original.size || current.mtimeMs !== original.mtimeMs ||
+          current.ctimeMs !== original.ctimeMs) {
+        throw new DOMException("The backing file has changed", "NotReadableError");
+      }
+    }
+    // Keep the buffered Blob representation, including for slices, but check
+    // the original file when a consumer actually reads the snapshot.
+    class FileBlob extends Blob {
+      async text() { checkFile(); return super.text(); }
+      async arrayBuffer() { checkFile(); return super.arrayBuffer(); }
+      async bytes() { checkFile(); return super.bytes(); }
+      slice(start, end, type) {
+        const part = super.slice(start, end, type);
+        return new FileBlob([part], { type: part.type });
+      }
+      stream() {
+        return new ReadableStream({
+          pull: controller => {
+            try {
+              checkFile();
+              const chunk = super.stream().getReader()._readSync();
+              if (!chunk.done) controller.enqueue(chunk.value);
+              controller.close();
+            } catch (error) {
+              controller.error(error);
+            }
+          },
+        });
+      }
+    }
+    const bytes = __node.readBytes(file);
+    return Promise.resolve(new FileBlob([bytes], { type: (options && options.type) || "" }));
   } catch (e) {
     return Promise.reject(e);
   }
