@@ -526,31 +526,49 @@ nodeFs.glob = function (pattern, options, cb) {
 };
 
 // ---- opendir / Dir ----
+function dirClosedError() {
+  const error = new Error("Directory handle was closed");
+  error.code = "ERR_DIR_CLOSED";
+  return error;
+}
+
 class Dir {
   constructor(path, entries) {
     this.path = path;
     this._entries = entries;
     this._i = 0;
-    this._closed = false;
   }
   readSync() {
+    if (this._entries === null) throw dirClosedError();
     if (this._i >= this._entries.length) return null;
     return this._entries[this._i++];
   }
   read(cb) {
-    const next = this._i < this._entries.length ? this._entries[this._i++] : null;
-    if (cb) { process.nextTick(() => cb(null, next)); return; }
-    return Promise.resolve(next);
+    if (cb) {
+      const next = this.readSync();
+      process.nextTick(() => cb(null, next));
+      return;
+    }
+    if (this._entries === null) return Promise.reject(dirClosedError());
+    return Promise.resolve(this.readSync());
   }
-  closeSync() { this._closed = true; }
+  closeSync() {
+    if (this._entries === null) throw dirClosedError();
+    this._entries = null;
+  }
   close(cb) {
-    this._closed = true;
-    if (cb) { process.nextTick(() => cb(null)); return; }
-    return Promise.resolve();
+    const error = this._entries === null ? dirClosedError() : null;
+    this._entries = null;
+    if (cb) { process.nextTick(() => cb(error)); return; }
+    return error ? Promise.reject(error) : Promise.resolve();
   }
   async *[Symbol.asyncIterator]() {
-    let e;
-    while ((e = this.readSync()) !== null) yield e;
+    try {
+      let entry;
+      while ((entry = await this.read()) !== null) yield entry;
+    } finally {
+      await this.close();
+    }
   }
 }
 function opendirSyncImpl(path) {
