@@ -237,6 +237,7 @@ impl Runtime {
                 };
                 {
                     const ErrorClass = Error;
+                    const stringify = String;
                     const isError = ErrorClass.isError;
                     const hasOwn = Object.hasOwn;
                     function suppressedWebRejection(promise, reason) {
@@ -274,7 +275,7 @@ impl Runtime {
                         if (!isError(reason) &&
                             !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
                             const detail = reason !== null && (typeof reason === 'object' || typeof reason === 'function')
-                                ? typeof reason : String(reason);
+                                ? typeof reason : stringify(reason);
                             err = new ErrorClass('Unhandled promise rejection: ' + detail);
                             err.name = 'UnhandledPromiseRejection';
                             err.code = 'ERR_UNHANDLED_REJECTION';
@@ -623,16 +624,16 @@ impl Runtime {
                 return;
             }
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
             loop {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
                     progressed = true;
-                    self.fire(&cb, &args);
+                    self.fire_with_rejections(&cb, &args);
                 }
                 for (cb, args) in self.take_due_timers() {
                     progressed = true;
-                    self.fire(&cb, &args);
+                    self.fire_with_rejections(&cb, &args);
                 }
                 while let Ok(done) = self.completions.try_recv() {
                     progressed = true;
@@ -741,7 +742,7 @@ impl Runtime {
             // Run everything already runnable. Each JS entry is followed by a microtask
             // checkpoint, matching the "after every macrotask" model.
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
             if self.rejections == Rejections::Fatal {
                 return;
             }
@@ -749,14 +750,14 @@ impl Runtime {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
                     progressed = true;
-                    self.fire(&cb, &args);
+                    self.fire_with_rejections(&cb, &args);
                     if self.rejections == Rejections::Fatal {
                         return;
                     }
                 }
                 for (cb, args) in self.take_due_timers() {
                     progressed = true;
-                    self.fire(&cb, &args);
+                    self.fire_with_rejections(&cb, &args);
                     if self.rejections == Rejections::Fatal {
                         return;
                     }
@@ -862,7 +863,7 @@ impl Runtime {
                 self.report_uncaught(&error);
             }
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
             return;
         }
         let entry = self
@@ -874,14 +875,25 @@ impl Runtime {
             return; // cancelled while in flight
         };
         match (entry.decode)(self.engine.ctx(), done.result) {
-            Ok(args) => self.fire(&entry.on_ok, &args),
+            Ok(args) => self.fire_with_rejections(&entry.on_ok, &args),
             Err(e) => match &entry.on_err {
-                Some(reject) => self.fire(reject, std::slice::from_ref(&e)),
+                Some(reject) => self.fire_with_rejections(reject, std::slice::from_ref(&e)),
                 None => self.report_uncaught(&e),
             },
         }
         self.engine.run_microtasks();
-        self.report_unhandled_rejections();
+        self.rejection_checkpoint();
+    }
+
+    fn fire_with_rejections(&mut self, callback: &Value, args: &[Value]) {
+        if self.rejections == Rejections::Report {
+            return self.fire(callback, args);
+        }
+        if let Err(e) = self.engine.call_function(callback, Value::Undefined, args) {
+            self.report_uncaught(&e);
+        }
+        self.engine.run_microtasks();
+        self.rejection_checkpoint();
     }
 
     /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
@@ -912,19 +924,30 @@ impl Runtime {
     /// Report promises rejected without a handler (Node prints `Uncaught (in promise) …`). Called
     /// after each microtask checkpoint; a rejection handled in the same checkpoint won't appear.
     fn report_unhandled_rejections(&mut self) {
-        if self.rejections == Rejections::Fatal {
-            return;
-        }
-        let cli = self.rejections == Rejections::Throw;
-        let proc = if cli {
-            self.process.clone()
-        } else {
-            Value::Undefined
-        };
-        loop {
-            if cli {
-                self.drain_cli_ticks();
+        for (promise, reason) in self.engine.take_unhandled_rejections_full() {
+            // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
+            // suppresses the default report.
+            let fire = self.fire_rejection.clone();
+            if let Ok(Value::Bool(true)) =
+                self.engine
+                    .call_function(&fire, Value::Undefined, &[promise, reason.clone()])
+            {
+                continue;
             }
+            let text = console::describe_error(self.engine.ctx(), &reason);
+            console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+        }
+    }
+
+    fn rejection_checkpoint(&mut self) {
+        match self.rejections {
+            Rejections::Report => return self.report_unhandled_rejections(),
+            Rejections::Fatal => return,
+            Rejections::Throw => {}
+        }
+        let proc = self.process.clone();
+        loop {
+            self.drain_cli_ticks();
             let pending = self.engine.take_unhandled_rejections_full();
             if pending.is_empty() {
                 return;
@@ -940,21 +963,15 @@ impl Runtime {
                 ) {
                     Ok(Value::Bool(true)) => continue,
                     Err(handler_error) => handler_error,
-                    Ok(err) if self.rejections == Rejections::Throw => err,
-                    _ => reason,
+                    Ok(err) => err,
                 };
                 let text = console::describe_error(self.engine.ctx(), &unhandled);
                 console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
-                if self.rejections == Rejections::Throw {
-                    self.rejections = Rejections::Fatal;
-                    let _ =
-                        self.engine
-                            .ctx()
-                            .member_set(&self.process, "exitCode", Value::Num(1.0));
-                    return;
-                }
-            }
-            if !cli {
+                self.rejections = Rejections::Fatal;
+                let _ = self
+                    .engine
+                    .ctx()
+                    .member_set(&self.process, "exitCode", Value::Num(1.0));
                 return;
             }
             // Rejection listeners can schedule more reactions or next ticks.
