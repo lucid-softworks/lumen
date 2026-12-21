@@ -6,6 +6,7 @@ mod install;
 mod linux;
 mod lockfile;
 mod plan;
+mod pool;
 mod registry;
 mod store;
 mod version;
