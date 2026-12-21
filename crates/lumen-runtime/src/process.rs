@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lumen_host::{
     ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
@@ -14,7 +14,43 @@ use lumen_host::{
 use crate::console::ConsoleOut;
 
 /// Process-start monotonic reference for `hrtime()`.
-struct ProcStart(Instant);
+struct ProcStart {
+    start: Instant,
+    origin: Duration,
+}
+
+impl ProcStart {
+    fn new() -> Self {
+        let start = Instant::now();
+        // Calibrate once so even a failed clock query leaves intervals
+        // consistent. Instant uses CLOCK_MONOTONIC on Linux.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let origin = {
+            #[repr(C)]
+            struct Timespec {
+                seconds: i64,
+                nanos: i64,
+            }
+            extern "C" {
+                fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+            }
+            const CLOCK_MONOTONIC: i32 = 1;
+            let mut time = Timespec {
+                seconds: 0,
+                nanos: 0,
+            };
+            // SAFETY: LP64 Linux timespec contains two signed longs.
+            if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } == 0 {
+                Duration::new(time.seconds as u64, time.nanos as u32)
+            } else {
+                Duration::ZERO
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let origin = Duration::ZERO;
+        Self { start, origin }
+    }
+}
 
 pub(crate) fn extension() -> Extension {
     Extension {
@@ -61,7 +97,7 @@ pub(crate) fn extension() -> Extension {
                 ],
             ),
         ],
-        state_init: Some(|state: &mut OpState| state.put(ProcStart(Instant::now()))),
+        state_init: Some(|state: &mut OpState| state.put(ProcStart::new())),
         js_init: Some(JS_INIT),
         js_init_snapshot: None,
     }
@@ -127,7 +163,7 @@ const JS_INIT: &str = r#"(() => {
   process.hrtime = hrtime;
 
   // Seconds (fractional) since process start, from the same monotonic clock hrtime uses.
-  process.uptime = () => { const t = raw(); return t[0] + t[1] / 1e9; };
+  process.uptime = () => { const t = raw(true); return t[0] + t[1] / 1e9; };
 
   process.version = "v20.11.0";
   process.versions = { node: "20.11.0", lumen: "0.1.1", v8: "0.0.0" };
@@ -339,14 +375,16 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
     Ok(Value::Undefined)
 }
 
-/// `[seconds, nanoseconds]` elapsed since process start, from a monotonic clock (Node's
+/// `[seconds, nanoseconds]` from a monotonic clock (Node's
 /// `process.hrtime()` contract). The js_init wrapper handles the optional `prev` diff + `.bigint`.
-fn op_hrtime(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+fn op_hrtime(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let start = ctx
         .host_mut::<ProcStart>()
-        .expect("process start installed")
-        .0;
-    let e = start.elapsed();
+        .expect("process start installed");
+    let mut e = start.start.elapsed();
+    if !matches!(args.first(), Some(Value::Bool(true))) {
+        e += start.origin;
+    }
     Ok(ctx.make_array(vec![
         Value::Num(e.as_secs() as f64),
         Value::Num(e.subsec_nanos() as f64),
