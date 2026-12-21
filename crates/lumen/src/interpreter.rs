@@ -2181,6 +2181,16 @@ impl Interp {
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
     }
 
+    /// Frame lines captured when this error was created, without evaluating its JS properties.
+    #[cfg(feature = "embed")]
+    pub fn error_frames_for_host(&self, value: &Value) -> Option<Rc<str>> {
+        let object = value.as_obj()?;
+        match &object.borrow().exotic {
+            Exotic::Error(frames) => Some(Rc::clone(frames)),
+            _ => None,
+        }
+    }
+
     /// Run lumen's cycle collector and return the number of reclaimed heap objects.
     pub fn collect_garbage_for_host(&mut self) -> i64 {
         let before = crate::value::live_objects();

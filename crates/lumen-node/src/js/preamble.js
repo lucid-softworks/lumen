@@ -31,11 +31,11 @@ if (typeof globalThis.global === "undefined") {
 // deprecation machinery runs (with a `<lumen>` location) instead of crashing. `.stack` stays a
 // normal string when no custom `prepareStackTrace` hook is installed.
 Error.stackTraceLimit = 10;
-const makeCallSite = () => ({
+const makeCallSite = (name = null) => ({
   getThis: () => undefined,
   getTypeName: () => null,
   getFunction: () => undefined,
-  getFunctionName: () => null,
+  getFunctionName: () => name,
   getMethodName: () => null,
   getFileName: () => "<lumen>",
   getLineNumber: () => 0,
@@ -46,10 +46,43 @@ const makeCallSite = () => ({
   isNative: () => false,
   isConstructor: () => false,
   isAsync: () => false,
-  toString: () => "<lumen>:0:0",
+  toString: () => name || "<lumen>:0:0",
+});
+// The native accessor owns the default rendering. Interpose only in the Node runtime, so
+// plain engine users keep the original Error.prototype.stack and its brand checks.
+const nativeStack = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+const isNativeError = Error.isError;
+const formattedStacks = new WeakMap();
+let preparingStack = false;
+Object.defineProperty(Error.prototype, "stack", {
+  ...nativeStack,
+  get() {
+    if (!isNativeError(this)) return nativeStack.get.call(this);
+    if (formattedStacks.has(this)) return formattedStacks.get(this);
+    if (preparingStack) return nativeStack.get.call(this);
+    preparingStack = true;
+    try {
+      const prepare = Error.prepareStackTrace;
+      let result;
+      if (typeof prepare === "function") {
+        // Use the captured frames, never the name/message getters or the stack of this getter.
+        const names = __node.errorFrames(this).split("\n    at ").slice(1);
+        const limit = Error.stackTraceLimit;
+        const sites = names.slice(0, typeof limit === "number" ? Math.max(0, limit) : 0)
+          .map(name => makeCallSite(name === "<anonymous>" ? null : name));
+        result = Reflect.apply(prepare, Error, [this, sites]);
+      } else {
+        result = nativeStack.get.call(this);
+      }
+      formattedStacks.set(this, result);
+      return result;
+    } finally {
+      preparingStack = false;
+    }
+  },
 });
 Error.captureStackTrace = function (target, _ctorOpt) {
-  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, makeCallSite);
+  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, () => makeCallSite());
   Object.defineProperty(target, "stack", {
     configurable: true,
     get() {
