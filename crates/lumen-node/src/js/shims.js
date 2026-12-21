@@ -223,7 +223,12 @@
       return unescapeBuffer(s, decodeSpaces).toString();
     }
   }
-  const decodeFormComponent = (s) => qsUnescape(s.replace(/\+/g, " "));
+  function decodeFormComponent(s, isValue = false) {
+    const text = s.replace(/\+/g, " ");
+    // Node's form parser skips '+' while detecting an encoded byte in values, but not in keys.
+    const encoded = isValue ? /%\+*[0-9a-f]\+*[0-9a-f]/i : /%[0-9a-f]{2}/i;
+    return encoded.test(s) ? qsUnescape(text) : text;
+  }
   const qsEscape = (s) => encodeURIComponent(s);
 
   function parse(str, sep = "&", eq = "=") {
@@ -234,7 +239,7 @@
       const idx = part.indexOf(eq);
       let k, v;
       if (idx < 0) { k = decodeFormComponent(part); v = ""; }
-      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length)); }
+      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
