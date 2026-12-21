@@ -587,7 +587,7 @@ async function write(dest, data) {
   else if (typeof Response !== "undefined" && data instanceof Response) bytes = Buffer.from(new Uint8Array(await data.arrayBuffer()));
   else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) bytes = Buffer.from(toU8(data));
   else if (Array.isArray(data)) bytes = Buffer.concat(data.map((d) => Buffer.from(toU8(d))));
-  else bytes = Buffer.from(String(data), "utf8");
+  else throw new TypeError("Unsupported data for Bun.write");
   nodeFs.writeFileSync(path, bytes);
   return bytes.length;
 }
