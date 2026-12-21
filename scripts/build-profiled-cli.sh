@@ -33,11 +33,13 @@ if [[ ! -x "$pgo_profdata" ]]; then
   exit 1
 fi
 pgo_directory="$(node -e 'console.log(require("node:path").resolve(process.argv[1]))' "${1:-target/profiled-cli}")"
-if [[ -e "$pgo_directory" ]]; then
+# Reserve the output root rather than checking for it and then reusing it.
+mkdir -p -- "$(dirname -- "$pgo_directory")"
+if ! mkdir -- "$pgo_directory"; then
   echo "Choose a new output directory; refusing to mix profiles in $pgo_directory" >&2
   exit 1
 fi
-mkdir -p "$pgo_directory/raw"
+mkdir -- "$pgo_directory/raw"
 export LUMEN_PGO_DIR="$pgo_directory"
 export CARGO_TARGET_DIR="$pgo_directory/build"
 printf 'features=default\ntier=default\nflags=%q\n' "$pgo_flags" > "$pgo_directory/config.txt"
