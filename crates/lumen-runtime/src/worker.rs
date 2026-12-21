@@ -374,10 +374,17 @@ fn run_worker(
         // A node CJS worker file is the realm's main module (require.main, __filename, ...).
         rt.start_main(&spec.entry)
     } else {
-        match std::fs::read_to_string(&spec.entry) {
-            Ok(source) => rt.eval_worker_entry(&source, &spec.entry, spec.is_module),
-            Err(e) => Err(format!("cannot load worker script {}: {e}", spec.entry)),
-        }
+        let source = match std::fs::read_to_string(&spec.entry) {
+            Ok(source) => source,
+            Err(e) => {
+                // No entry ran, so there is no worker to keep alive for incoming messages.
+                let msg = format!("cannot load worker script {}: {e}", spec.entry);
+                let _ = to_main_tx.send(ToMain::Error(msg));
+                let _ = to_main_tx.send(ToMain::Exited(1));
+                return;
+            }
+        };
+        rt.eval_worker_entry(&source, &spec.entry, spec.is_module)
     };
     if let Err(e) = entry_result {
         let _ = to_main_tx.send(ToMain::Error(e));
@@ -704,3 +711,49 @@ const NODE_WORKER_SCOPE_JS: &str = r#"
   globalThis.__workerDispatchMessage = hook(wself, threadId, initBytes);
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn missing_web_worker_entry_reports_error_then_exits() {
+        // Cargo.toml is a regular file: no child can exist at this path.
+        let entry = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("Cargo.toml")
+            .join("worker.mjs")
+            .to_string_lossy()
+            .into_owned();
+        let spec = WorkerSpec {
+            entry,
+            is_module: true,
+            is_node: false,
+            is_eval: false,
+            init: None,
+            thread_id: 1,
+        };
+        let (to_worker_tx, to_worker_rx) = channel();
+        let (to_main_tx, to_main_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker =
+            std::thread::spawn(move || run_worker(spec, to_worker_rx, to_main_tx, worker_stop));
+
+        let deadline = Duration::from_secs(5);
+        let online = to_main_rx.recv_timeout(deadline);
+        let error = to_main_rx.recv_timeout(deadline);
+        let exit = to_main_rx.recv_timeout(deadline);
+
+        // Do teardown before asserting, so a regression cannot leave an inbox thread behind.
+        stop.store(true, Ordering::SeqCst);
+        drop(to_worker_tx);
+        worker.join().unwrap();
+
+        assert!(matches!(online, Ok(ToMain::Online)));
+        assert!(
+            matches!(error, Ok(ToMain::Error(message)) if message.starts_with("cannot load worker script"))
+        );
+        assert!(matches!(exit, Ok(ToMain::Exited(1))));
+    }
+}
