@@ -696,18 +696,19 @@ fn literal_replace_target(
     ))
 }
 
-/// String replacements without substitutions can copy the unmatched ranges
-/// directly. The matcher uses elements (code points in Unicode mode, UTF-16
-/// units otherwise), so advancing one element handles empty matches in both.
-pub(super) fn replace_literal(
+/// Scan an intrinsic RegExp without building JS result arrays. The visitor
+/// must not run JS: lastIndex writes are coalesced until the scan ends.
+/// One element advances an empty match by a code point in Unicode mode
+/// and by a UTF-16 unit otherwise.
+fn visit_replace_matches(
     i: &mut Interp,
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     first_unit: usize,
     input: &crate::lstr::LStr,
-    replacement: &crate::lstr::LStr,
-) -> Result<Value, Value> {
-    let text = i.re_text(re.unicode, input);
+    text: &Rc<crate::regex::ReText>,
+    mut visit: impl FnMut(usize, usize),
+) -> Result<(), Value> {
     let size = text.unit_index(text.len());
     let mut pos = if first_unit > size {
         text.len() + 1
@@ -721,13 +722,9 @@ pub(super) fn replace_literal(
             .expect("checked data property")
             .set_value(Value::Num(n as f64));
     };
-    let reuse = re.global && first_unit == 0 && input.len() <= 64 && replacement.len() <= 64;
-    let mut cached = None;
-    let mut output = String::new();
-    let mut next = 0;
     let mut matched = false;
     loop {
-        // A global literal replacement enters with lastIndex zero and
+        // A global replacement enters with lastIndex zero and
         // terminates at zero. No JS runs between matches, so publish an
         // intermediate offset only on an abrupt allocation-limit exit.
         if let Err(error) = ab(i.gc_check_amortized()) {
@@ -741,7 +738,7 @@ pub(super) fn replace_literal(
             return Err(error);
         }
         let Some((start, end)) = (pos <= text.len())
-            .then(|| re.find_text_shared(&text, pos))
+            .then(|| re.find_text_shared(text, pos))
             .transpose()
             .map_err(|_| {
                 if re.global && matched {
@@ -756,7 +753,77 @@ pub(super) fn replace_literal(
             }
             break;
         };
-        update_regexp_legacy_statics_lazy(i, re, (start, end), pos, &text, input);
+        update_regexp_legacy_statics_lazy(i, re, (start, end), pos, text, input);
+        visit(start, end);
+        matched = true;
+        if !re.global {
+            if re.sticky {
+                set_index(text.unit_index(end));
+            }
+            break;
+        }
+        pos = end + usize::from(start == end);
+    }
+    Ok(())
+}
+
+/// Collect first: a replacer may change exec, recompile the expression or
+/// run another match. With no captures only the match ranges are needed.
+fn replace_callback(
+    i: &mut Interp,
+    obj: &Gc,
+    re: &Rc<crate::regex::Regex>,
+    first_unit: usize,
+    input: &crate::lstr::LStr,
+    callback: &Value,
+) -> Result<Value, Value> {
+    let text = i.re_text(re.unicode, input);
+    let mut ranges = Vec::new();
+    visit_replace_matches(i, obj, re, first_unit, input, &text, |start, end| {
+        ranges.push((start, end));
+    })?;
+    if ranges.is_empty() {
+        return Ok(Value::Str(input.clone()));
+    }
+    let mut output = String::with_capacity(input.len().min(256));
+    let mut next = 0;
+    for (start, end) in ranges {
+        let args = [
+            Value::Str(text.capture_string(start, end)),
+            Value::Num(text.unit_index(start) as f64),
+            Value::Str(input.clone()),
+        ];
+        let result = ab(i.call(callback.clone(), Value::Undefined, &args))?;
+        let replacement = ab(i.to_string(&result))?;
+        text.append_slice(&mut output, next, start);
+        output.push_str(&replacement);
+        if output.len() > MAX_STR_LEN {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        next = end;
+    }
+    text.append_slice(&mut output, next, text.len());
+    Ok(Value::from_string(
+        crate::jstr::canonicalize(&output).unwrap_or(output),
+    ))
+}
+
+/// Copy unmatched ranges directly for replacements without substitutions.
+pub(super) fn replace_literal(
+    i: &mut Interp,
+    obj: &Gc,
+    re: &Rc<crate::regex::Regex>,
+    first_unit: usize,
+    input: &crate::lstr::LStr,
+    replacement: &crate::lstr::LStr,
+) -> Result<Value, Value> {
+    let text = i.re_text(re.unicode, input);
+    let reuse = re.global && first_unit == 0 && input.len() <= 64 && replacement.len() <= 64;
+    let mut cached = None;
+    let mut output = String::new();
+    let mut next = 0;
+    let mut matched = false;
+    visit_replace_matches(i, obj, re, first_unit, input, &text, |start, end| {
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
         if reuse && !matched {
@@ -771,14 +838,7 @@ pub(super) fn replace_literal(
         }
         matched = true;
         next = end;
-        if !re.global {
-            if re.sticky {
-                set_index(text.unit_index(end));
-            }
-            break;
-        }
-        pos = end + usize::from(start == end);
-    }
+    })?;
     if !matched {
         return Ok(Value::Str(input.clone()));
     }
@@ -809,13 +869,19 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     // Coercion above may have changed the receiver or its prototype. Only
     // skip the flags getter and its eight property reads after checking both.
     let literal = !functional && !repl_str.contains('$');
-    if literal && !i.multi_realm() && i.depth + 2 < crate::interpreter::MAX_EVAL_DEPTH {
+    if (literal || functional)
+        && !i.multi_realm()
+        && i.depth + 2 < crate::interpreter::MAX_EVAL_DEPTH
+    {
         if let Value::Obj(obj) = &this {
-            if let Some((re, first)) =
-                direct_replace_target(i, obj).filter(|_| literal_match_dependencies_canonical(i))
-            {
+            if let Some((re, first)) = direct_replace_target(i, obj).filter(|(re, _)| {
+                (!functional || re.ngroups == 0) && literal_match_dependencies_canonical(i)
+            }) {
                 if re.global {
                     set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
+                }
+                if functional {
+                    return replace_callback(i, obj, &re, first, &s, &repl);
                 }
                 return replace_literal(i, obj, &re, first, &s, &repl_str);
             }
