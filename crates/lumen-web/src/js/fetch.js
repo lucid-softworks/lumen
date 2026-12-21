@@ -446,6 +446,7 @@ function fetch(input, init = {}) {
       reject(e);
       return;
     }
+    const dispatcher = init?.dispatcher;
     const signal = request.signal;
     if (signal && signal.aborted) {
       reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
@@ -464,12 +465,83 @@ function fetch(input, init = {}) {
       return;
     }
     let settled = false;
+    let cancelDispatch;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
+      const reason = signal.reason || new DOMException("The operation was aborted", "AbortError");
+      reject(reason);
+      if (cancelDispatch) cancelDispatch(reason);
     };
     if (signal) signal.addEventListener("abort", onAbort);
+
+    // A supplied dispatcher owns the entire exchange. Never retry directly
+    // on a dispatch error, since that can bypass the caller's connection policy.
+    if (dispatcher != null) {
+      const chunks = [];
+      let size = 0;
+      let response;
+      const finish = () => {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+      const fail = cause => {
+        if (settled) return;
+        finish();
+        const error = new TypeError("fetch failed");
+        error.cause = cause;
+        reject(error);
+      };
+      const decode = value => typeof value === "string" ? value : new TextDecoder().decode(value);
+      try {
+        const url = new URL(request.url);
+        dispatcher.dispatch({
+          origin: url.origin, path: url.pathname + url.search, method: request.method,
+          headers: headerPairs.flat(), body: bodyBytes,
+        }, {
+          onConnect(abort) {
+            cancelDispatch = abort;
+            if (settled && signal?.aborted) abort(signal.reason);
+          },
+          onHeaders(status, raw, resume, statusText) {
+            if (status < 200) return true;
+            try {
+              const headers = new Headers();
+              for (let i = 0; i < raw.length; i += 2) headers.append(decode(raw[i]), decode(raw[i + 1]));
+              response = new Response(null, { status, statusText, headers });
+              response.url = request.url;
+            } catch (error) { fail(error); }
+            return true;
+          },
+          onData(chunk) {
+            if (settled) return true;
+            size += chunk.length;
+            if (size > 32 * 1024 * 1024) {
+              const error = new RangeError("response body exceeds 32 MiB");
+              fail(error);
+              if (cancelDispatch) cancelDispatch(error);
+              return false;
+            }
+            chunks.push(new Uint8Array(chunk));
+            return true;
+          },
+          onComplete() {
+            if (settled) return;
+            if (!response) return fail(new TypeError("dispatcher omitted response headers"));
+            if (request.method !== "HEAD" && ![204, 205, 304].includes(response.status)) {
+              const bytes = new Uint8Array(size);
+              let offset = 0;
+              for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+              response._bodyBytes = bytes;
+            }
+            finish();
+            resolve(response);
+          },
+          onError: fail,
+        });
+      } catch (error) { fail(error); }
+      return;
+    }
 
     __http.request(
       request.method,
