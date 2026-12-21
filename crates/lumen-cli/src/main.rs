@@ -11,6 +11,8 @@
 
 mod pm;
 mod standalone;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod title;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
@@ -115,6 +117,8 @@ fn pin_current_cpu() -> std::io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    title::prepare();
     #[cfg(target_os = "linux")]
     if std::env::var("LUMEN_CPU_AFFINITY").as_deref() == Ok("current") {
         if let Err(e) = pin_current_cpu() {
@@ -125,6 +129,8 @@ fn main() -> ExitCode {
         Ok(Some(image)) => {
             let mut runtime = Runtime::new();
             runtime.throw_unhandled_rejections();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            title::install(runtime.engine());
             if let Err(e) = runtime.run_aot(&image) {
                 return report_error(1, format!("Uncaught {e}"));
             }
@@ -190,6 +196,8 @@ fn main() -> ExitCode {
     if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
         runtime.throw_unhandled_rejections();
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    title::install(runtime.engine());
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
     }
