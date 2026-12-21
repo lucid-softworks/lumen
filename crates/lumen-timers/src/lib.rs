@@ -40,7 +40,7 @@ struct Entry {
 }
 
 /// The timer heap. Cancellation is lazy: `clear*` removes the entry; stale heap nodes are
-/// skipped (and popped) when they surface, so `clearTimeout` is O(1).
+/// skipped when they surface, with occasional compaction to reclaim stale nodes.
 #[derive(Default)]
 pub struct Timers {
     next_id: u64,
@@ -56,6 +56,12 @@ impl Timers {
         delay: Duration,
         repeat: bool,
     ) -> u64 {
+        // Repeating timers must advance their next deadline after each firing.
+        let delay = if repeat {
+            delay.max(Duration::from_millis(1))
+        } else {
+            delay
+        };
         self.next_id += 1;
         let id = self.next_id;
         self.entries.insert(
@@ -72,7 +78,24 @@ impl Timers {
     }
 
     fn clear(&mut self, id: u64) {
-        self.entries.remove(&id);
+        if self.entries.remove(&id).is_some() {
+            self.compact_cancelled();
+        }
+    }
+
+    fn compact_cancelled(&mut self) {
+        if self.entries.is_empty() {
+            self.heap = BinaryHeap::new();
+            return;
+        }
+
+        // Keep small removals cheap; rebuild only when stale nodes accumulate.
+        let retain_limit = self.entries.len().saturating_mul(2).saturating_add(32);
+        if self.heap.len() > retain_limit {
+            let entries = &self.entries;
+            self.heap.retain(|Reverse((_, id))| entries.contains_key(id));
+            self.heap.shrink_to_fit();
+        }
     }
 
     /// Unreferenced timers may still fire while other work keeps the loop alive, but must not
@@ -119,6 +142,7 @@ impl Timers {
                 }
             }
         }
+        self.compact_cancelled();
         due
     }
 }
@@ -209,6 +233,30 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_timers_dont_accumulate_behind_a_live_interval() {
+        let mut timers = Timers::default();
+        let period = Duration::from_secs(60);
+        let id = timers.schedule(Value::Undefined, vec![], period, true);
+        timers.set_ref(id, false);
+        let deadline = timers.next_deadline().unwrap();
+
+        for _ in 0..128 {
+            let later = timers.schedule(Value::Undefined, vec![], period * 2, false);
+            timers.clear(later);
+        }
+
+        assert_eq!(timers.entries.len(), 1);
+        assert!(timers.heap.len() <= 34);
+        assert!(!timers.has_pending());
+        assert_eq!(timers.next_deadline(), Some(deadline));
+        assert_eq!(timers.take_due(deadline).len(), 1);
+        assert_eq!(timers.next_deadline(), Some(deadline + period));
+
+        timers.clear(id);
+        assert!(timers.heap.is_empty());
+    }
+
+    #[test]
     fn ref_and_cancel_are_independent_and_intervals_preserve_reference_state() {
         let mut timers = Timers::default();
         let id = timers.schedule(Value::Undefined, vec![], Duration::from_secs(1), true);
@@ -223,5 +271,21 @@ mod tests {
         timers.set_ref(id, true);
         assert!(!timers.has_pending());
         assert!(timers.next_deadline().is_none());
+    }
+
+    #[test]
+    fn repeating_timers_keep_a_positive_period() {
+        for (requested, expected) in [
+            (Duration::ZERO, Duration::from_millis(1)),
+            (Duration::from_micros(500), Duration::from_millis(1)),
+            (Duration::from_millis(4), Duration::from_millis(4)),
+        ] {
+            let mut timers = Timers::default();
+            let id = timers.schedule(Value::Undefined, vec![], requested, true);
+            assert_eq!(timers.entries[&id].repeat, Some(expected));
+            let first = timers.next_deadline().unwrap();
+            assert_eq!(timers.take_due(first).len(), 1);
+            assert_eq!(timers.next_deadline(), Some(first + expected));
+        }
     }
 }
