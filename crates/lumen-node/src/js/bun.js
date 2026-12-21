@@ -83,7 +83,9 @@ function stringWidth(str, _opts) {
   let w = 0;
   for (const ch of s) {
     const cp = ch.codePointAt(0);
-    if (cp === 0 || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x0300 && cp <= 0x036f)) continue;
+    // Nonprinting C0 and C1 controls (including DEL) occupy no terminal columns.
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) continue;
+    if ((cp >= 0x200b && cp <= 0x200f) || (cp >= 0x0300 && cp <= 0x036f)) continue;
     w += isWide(cp) ? 2 : 1;
   }
   return w;
