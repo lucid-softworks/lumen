@@ -47,6 +47,52 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
 }
 
 #[test]
+fn weakref_keeps_objects_only_through_the_current_turn() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        function temporary() {
+            const o = {};
+            o.self = o;
+            return new WeakRef(o);
+        }
+        async function asyncRef() {
+            let o = {};
+            const ref = new WeakRef(o);
+            await Promise.resolve();
+            o = null;
+            return ref;
+        }
+        let live = { n: 42 };
+        const reachable = new WeakRef(live), cycle = temporary();
+        asyncRef().then(ref => {
+            Bun.gc(true);
+            console.log("microtask", !!cycle.deref(), !!ref.deref());
+            setTimeout(() => {
+                Bun.gc(true);
+                console.log("later", cycle.deref(), ref.deref(), reachable.deref() === live);
+                live = null;
+                Bun.gc(true);
+                console.log("same turn", reachable.deref().n);
+                setTimeout(() => { Bun.gc(true); console.log("released", reachable.deref()); }, 0);
+            }, 0);
+        });
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "microtask true true",
+            "later undefined undefined true",
+            "same turn 42",
+            "released undefined",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn microtasks_share_promise_order_and_report_callback_exceptions() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(

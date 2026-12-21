@@ -3730,6 +3730,9 @@ impl Interp {
                 }
             });
             for f in due {
+                // Each host timer starts a new turn, after the preceding microtasks.
+                self.drain_microtasks();
+                self.kept_targets.borrow_mut().clear();
                 let _ = self.call(f, Value::Undefined, &[]);
                 resolved_any = true;
             }
@@ -3745,6 +3748,11 @@ impl Interp {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    pub(crate) fn finish_agent_turn(&mut self) {
+        self.run_agent_event_loop();
+        self.kept_targets.borrow_mut().clear();
     }
 
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
