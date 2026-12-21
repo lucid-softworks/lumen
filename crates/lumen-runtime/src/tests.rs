@@ -2170,6 +2170,21 @@ fn worker_bidirectional_conversation() {
 }
 
 #[test]
+fn worker_entry_error_includes_parent_realm_error() {
+    let lines = worker_drive(
+        &[("fail.js", r#"throw new Error("example");"#)],
+        r#"
+        const w = new Worker("{DIR}/fail.js");
+        w.onerror = e => {
+            console.log(e.message, e.error instanceof Error, e.error?.message);
+            w.terminate();
+        };
+        "#,
+    );
+    assert_eq!(lines, ["Error: example true example"]);
+}
+
+#[test]
 fn worker_error_propagates_to_onerror() {
     let lines = worker_drive(
         &[(
@@ -2178,11 +2193,14 @@ fn worker_error_propagates_to_onerror() {
         )],
         r#"
         const w = new Worker("{DIR}/boom.mjs", { type: "module" });
-        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent); w.terminate(); };
+        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent, e.error instanceof RangeError, e.error?.message); w.terminate(); };
         w.postMessage(42);
         "#,
     );
-    assert_eq!(lines, ["onerror Uncaught RangeError: bad: 42 true"]);
+    assert_eq!(
+        lines,
+        ["onerror Uncaught RangeError: bad: 42 true true bad: 42"]
+    );
 }
 
 #[test]

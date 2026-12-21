@@ -695,6 +695,15 @@ const WORKER_JS: &str = r#"
   const serialize = globalThis.__serializeForClone;
   const deserialize = globalThis.__deserializeClone;
 
+  // The worker channel carries diagnostics as text. Rebuild standard
+  // exceptions in the parent realm without looking up arbitrary globals.
+  const errorTypes = { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError };
+  function workerError(message) {
+    const match = /^(?:Uncaught )?([A-Za-z]+Error|Error): ([\s\S]*)$/.exec(message);
+    if (!match || !Object.prototype.hasOwnProperty.call(errorTypes, match[1])) return undefined;
+    return new errorTypes[match[1]](match[2]);
+  }
+
   class Worker extends EventTarget {
     #id;
     #terminated = false;
@@ -733,7 +742,7 @@ const WORKER_JS: &str = r#"
         catch { this.#fire("messageerror", new MessageEvent("messageerror", {})); return; }
         this.#fire("message", new MessageEvent("message", { data }));
       } else if (kind === "error") {
-        this.#fire("error", new ErrorEvent("error", { message: args[0] }));
+        this.#fire("error", new ErrorEvent("error", { message: args[0], error: workerError(args[0]) }));
       } else if (kind === "exit") {
         this.#terminated = true;
       }
