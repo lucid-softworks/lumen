@@ -135,11 +135,8 @@ impl Session {
             let (tx, body) = mpsc::channel();
             stream.expected = h.length;
             stream.body = Some(tx);
-            let _ = stream.job.reply.send(Reply {
-                token: stream.job.token.clone(),
-                headers: h,
-                body,
-            });
+            let _ = stream.job.reply.send(Reply { headers: h, body });
+            stream.job.wake.unpark();
         }
         if end {
             self.end(id)?;
@@ -330,6 +327,7 @@ mod tests {
         let token = Arc::new(());
         let (reply, rx) = mpsc::channel();
         s.command(Command::Start(Job {
+            wake: std::thread::current(),
             token: token.clone(),
             block: vec![],
             reply,
