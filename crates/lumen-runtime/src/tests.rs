@@ -747,6 +747,25 @@ fn console_streams_and_renders_common_values() {
 }
 
 #[test]
+fn process_streams_count_bytes_independently() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { stdout, stderr } = process;
+        if (stdout.bytesWritten !== 0 || stderr.bytesWritten !== 0) throw Error("initial");
+        stdout.write("é");
+        stdout.end(Buffer.from("ab"));
+        stderr.write("xyz");
+        console.log(stdout.bytesWritten, stderr.bytesWritten);
+        console.error(stdout.bytesWritten, stderr.bytesWritten);
+    "#,
+    );
+    assert_eq!(out.lines(), ["éab4 3"]);
+    assert_eq!(err.lines(), ["xyz8 3"]);
+}
+
+#[test]
 fn process_basics() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
