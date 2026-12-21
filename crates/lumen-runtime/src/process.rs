@@ -1,4 +1,4 @@
-//! Minimal `process`: argv/env/platform snapshots, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
+//! Minimal `process`: argv, env, platform, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
 //! and `stdout`/`stderr` writable streams. Enough for scripts to orient themselves and for the
 //! Node ecosystem (morgan et al.) to log and time; the fuller `node:process` surface is layered
 //! on in lumen-node.
@@ -37,6 +37,8 @@ pub(crate) fn extension() -> Extension {
                     "writeStderr" (1) => op_write_stderr,
                     "readStdin" (2) => op_read_stdin,
                     "hrtime" (0) => op_hrtime,
+                    "envSnapshot" (0) => op_env_snapshot,
+                    "updateEnv" (2) => op_update_env,
                     "chdir" (1) => op_chdir,
                     "abort" (0) => op_abort,
                     "kill" (2) => op_kill,
@@ -74,6 +76,22 @@ const JS_INIT: &str = r#"(() => {
   const metrics = proc.metrics;
   delete globalThis.__proc;
   const process = globalThis.process;
+
+  // Wrap the populated snapshot so startup never writes inherited values back.
+  process.env = new Proxy(proc.envSnapshot(), {
+    set(target, key, value) {
+      if (typeof key === "symbol") return Reflect.set(target, key, value);
+      const text = String(value);
+      if (!Reflect.set(target, key, text)) return false;
+      proc.updateEnv(key, text);
+      return true;
+    },
+    deleteProperty(target, key) {
+      if (!Reflect.deleteProperty(target, key)) return false;
+      if (typeof key === "string") proc.updateEnv(key);
+      return true;
+    },
+  });
 
   const makeStream = (writeFn, fd) => ({
     write(chunk) { writeFn(chunk); return true; },
@@ -159,7 +177,7 @@ const JS_INIT: &str = r#"(() => {
   };
 })();"#;
 
-/// The data properties (`argv`, `env`, `platform`) — snapshots taken at startup, like Node's.
+/// The data properties (`argv`, `platform`) — snapshots taken at startup, like Node's.
 /// Runs after `install` because it needs the `process` object that install created.
 pub(crate) fn install_data_props(engine: &mut Engine) {
     let global = engine.global_this();
@@ -198,13 +216,6 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         .to_string();
     let _ = ctx.set_member(&process, "title", Value::from_string(title));
 
-    let env = ctx.new_object();
-    let env = Value::Obj(env);
-    for (k, v) in std::env::vars() {
-        let _ = ctx.set_member(&env, &k, Value::from_string(v));
-    }
-    let _ = ctx.set_member(&process, "env", env);
-
     let platform = match std::env::consts::OS {
         "macos" => "darwin", // Node's name for it
         other => other,
@@ -220,6 +231,32 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         other => other,
     };
     let _ = ctx.set_member(&process, "arch", Value::str(arch));
+}
+
+fn op_env_snapshot(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let env = Value::Obj(ctx.new_object());
+    for (key, value) in std::env::vars() {
+        let _ = ctx.set_member(&env, &key, Value::from_string(value));
+    }
+    Ok(env)
+}
+
+fn op_update_env(_ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(key)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let key = key.as_str();
+    // Invalid environment entries would panic in std::env. Keep them JS-only.
+    if !key.is_empty() && !key.contains(['=', '\0']) {
+        match args.get(1) {
+            Some(Value::Str(value)) if !value.as_str().contains('\0') => {
+                std::env::set_var(key, value.as_str());
+            }
+            None => std::env::remove_var(key),
+            _ => {}
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 /// `(chunk)` — write raw bytes to stdout (no trailing newline, unlike `console.log`). A typed
