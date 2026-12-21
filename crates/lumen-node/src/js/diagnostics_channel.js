@@ -54,8 +54,7 @@ class Channel {
   }
 
   runStores(context, fn, thisArg, ...args) {
-    // Apply each bound store's context for the duration of fn. lumen's AsyncLocalStorage is a
-    // simple enterWith, which is all this needs.
+    // Apply each bound store's context for the duration of fn.
     let run = () => Reflect.apply(fn, thisArg, args);
     for (const [store, transform] of this._stores) {
       const value = transform ? transform(context) : context;

@@ -83,8 +83,10 @@ impl Arithmetic {
     }
 }
 
+/// Every fused path here skips promises or jobs that promise hooks would observe.
 fn eligible(i: &Interp) -> bool {
     i.tier != Tier::Interp
+        && i.promise_hooks.is_none()
         && !i.multi_realm()
         && i.depth + 1 < MAX_EVAL_DEPTH
         && i.pending_tail.is_none()

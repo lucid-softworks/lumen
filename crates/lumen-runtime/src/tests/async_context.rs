@@ -1,0 +1,545 @@
+use super::{eval_ok, test_runtime};
+use lumen_host::{Completion, Tier, Value};
+use std::process::Command;
+
+fn node_output(source: &str) -> String {
+    let output = Command::new("node")
+        .args(["-e", source])
+        .output()
+        .expect("Node.js is required for async context differential tests");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("Node output is UTF-8")
+}
+
+fn assert_matches_node(source: &str) {
+    let expected = node_output(source);
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let (mut runtime, output, errors) = test_runtime();
+        runtime.engine().set_tier(tier);
+        runtime.engine().set_tier_threshold(0);
+        eval_ok(&mut runtime, source);
+        assert_eq!(output.lines().join("\n") + "\n", expected, "{tier:?}");
+        assert!(errors.lines().is_empty(), "{tier:?}: {:?}", errors.lines());
+    }
+}
+
+#[test]
+fn async_local_storage_matches_node_without_promise_hooks() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let source = format!(
+        "const fixturePath = {:?};\n{}",
+        path.to_str().unwrap(),
+        include_str!("fixtures/async_context.js"),
+    );
+    assert_matches_node(&source);
+}
+
+#[test]
+fn async_resources_and_hooks_match_node() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const hooks = require('node:async_hooks');
+        const storage = new hooks.AsyncLocalStorage();
+        const labels = new Map();
+        const events = [];
+        const hook = hooks.createHook({
+            init(id, type, trigger, resource) {
+                if (type === 'Parent' || type === 'Child') {
+                    labels.set(id, type);
+                    events.push(['init', type, labels.get(trigger) || 'root']);
+                }
+            },
+            before(id) { if (labels.has(id)) events.push(['before', labels.get(id)]); },
+            after(id) { if (labels.has(id)) events.push(['after', labels.get(id)]); },
+            destroy(id) { if (labels.has(id)) events.push(['destroy', labels.get(id)]); },
+        }).enable();
+        assert.equal(hook.enable(), hook);
+        const parent = storage.run('parent', () => new hooks.AsyncResource('Parent'));
+        let child;
+        parent.runInAsyncScope(() => {
+            assert.equal(hooks.executionAsyncId(), parent.asyncId());
+            assert.equal(hooks.triggerAsyncId(), parent.triggerAsyncId());
+            assert.equal(hooks.executionAsyncResource(), parent);
+            assert.equal(storage.getStore(), 'parent');
+            child = new hooks.AsyncResource('Child', { requireManualDestroy: true });
+        });
+        assert.equal(child.triggerAsyncId(), parent.asyncId());
+        assert.throws(() => child.runInAsyncScope(() => { throw new Error('expected'); }));
+        assert.equal(storage.getStore(), undefined);
+        const receiver = { value: 4 };
+        function add(value) { return this.value + value; }
+        const bound = child.bind(add, receiver);
+        assert.equal(bound.length, 1);
+        assert.equal(bound(3), 7);
+        assert.equal(bound.asyncResource, child);
+        parent.emitDestroy().emitDestroy();
+        child.emitDestroy();
+        setTimeout(() => {
+            hook.disable();
+            console.log(JSON.stringify(events));
+        }, 5);
+    "#,
+    );
+}
+
+#[test]
+fn v8_promise_hooks_match_node_traces() {
+    let scenarios = include_str!("../../../lumen/src/tests/fixtures/promise_hooks.js");
+    let source = format!(
+        r#"
+        globalThis.installHooks = callbacks => require('node:v8').promiseHooks.createHook(callbacks);
+        {scenarios}
+        const names = Object.keys(scenarios);
+        function step() {{
+            const name = names.shift();
+            if (name === undefined) return;
+            runScenario(name);
+            setImmediate(() => {{ console.log(report(name)); step(); }});
+        }}
+        step();
+    "#
+    );
+    assert_matches_node(&source);
+}
+
+#[test]
+fn promise_destruction_is_delivered_after_gc_without_retaining_the_promise() {
+    let (mut runtime, output, errors) = test_runtime();
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { createHook } = require('node:async_hooks');
+        let target;
+        let insideGC = false;
+        createHook({
+            init(id, type) { if (type === 'PROMISE') target = id; },
+            destroy(id) { if (id === target) console.log('destroy', insideGC); },
+        }).enable();
+        var held = Promise.resolve(1);
+        held.self = held;
+    "#,
+    );
+
+    assert!(matches!(
+        runtime
+            .engine()
+            .eval("held = undefined; insideGC = true; 0", false)
+            .unwrap(),
+        Completion::Value(_)
+    ));
+    runtime.engine().ctx().collect_garbage_for_host();
+    assert!(output.lines().is_empty(), "GC executed JavaScript");
+    eval_ok(&mut runtime, "insideGC = false; 0");
+    assert_eq!(output.lines(), ["destroy false"]);
+    assert!(errors.lines().is_empty());
+}
+
+#[test]
+fn native_task_callbacks_restore_registration_context_when_the_callback_throws() {
+    let (mut runtime, output, errors) = test_runtime();
+    runtime
+        .engine()
+        .define_global("capture", 0, |ctx, _, _| Ok(ctx.capture_async_context()));
+    runtime
+        .engine()
+        .define_global("exchange", 1, |ctx, _, args| {
+            Ok(ctx.exchange_async_context(args.first().cloned().unwrap_or(Value::Undefined)))
+        });
+    // This uses the host API directly, without a JS promise continuation hiding a missing
+    // context switch around native dispatch.
+    eval_ok(
+        &mut runtime,
+        "globalThis.done = () => { console.log(capture()); exchange('changed'); throw new Error('expected'); }; 0",
+    );
+    let global = runtime.engine().global_this();
+    let callback = runtime
+        .engine()
+        .ctx()
+        .member_get(&global, "done")
+        .ok()
+        .unwrap();
+    runtime
+        .engine()
+        .ctx()
+        .exchange_async_context(Value::str("registered"));
+    runtime
+        .spawn_blocking(|| Box::new(()), callback, |_, _| Ok(vec![]))
+        .unwrap_or_else(|_| panic!("register task"));
+    runtime
+        .engine()
+        .ctx()
+        .exchange_async_context(Value::str("caller"));
+
+    runtime.run_to_completion();
+
+    assert_eq!(output.lines(), ["registered"]);
+    assert_eq!(errors.lines(), ["Uncaught Error: expected"]);
+    assert!(matches!(runtime.engine().eval("capture()", false).unwrap(),
+        Completion::Value(value) if value == "caller"));
+}
+
+#[test]
+fn network_callbacks_keep_server_and_client_contexts() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const net = require('node:net');
+        const { AsyncLocalStorage } = require('node:async_hooks');
+        const storage = new AsyncLocalStorage();
+        const observations = [];
+        function observe(name) { observations.push([name, storage.getStore()]); }
+        storage.run('server', () => {
+            const server = net.createServer(socket => {
+                observe('accept');
+                socket.on('data', AsyncLocalStorage.bind(data => {
+                    assert.equal(data.toString(), 'request');
+                    observe('server-data');
+                    socket.end('response');
+                }));
+            });
+            server.listen(0, '127.0.0.1', () => {
+                observe('listening');
+                storage.run('client', () => {
+                    const client = net.connect(server.address().port, '127.0.0.1');
+                    client.on('connect', () => { observe('connect'); client.write('request'); });
+                    client.on('data', data => {
+                        assert.equal(data.toString(), 'response');
+                        observe('client-data');
+                    });
+                    client.on('close', () => {
+                        observe('client-close');
+                        server.close(AsyncLocalStorage.bind(() => {
+                            observe('server-close');
+                            console.log(JSON.stringify(observations.sort((a, b) => a[0].localeCompare(b[0]))));
+                        }));
+                    });
+                });
+            });
+        });
+    "#,
+    );
+}
+
+#[test]
+fn promise_execution_ids_and_hook_disable_restore_the_parent() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const async = require('node:async_hooks');
+        const v8 = require('node:v8');
+        const ids = new Map();
+        let sequence = 0;
+        const events = [];
+        const hook = async.createHook({
+            init(id, type, trigger, resource) {
+                if (type === 'PROMISE') ids.set(resource, { id, trigger, label: ++sequence });
+            },
+            before(id) { assert.equal(async.executionAsyncId(), id); },
+            after(id) { assert.equal(async.executionAsyncId(), id); },
+        }).enable();
+        const stop = v8.promiseHooks.onBefore(promise => {
+            const info = ids.get(promise);
+            assert.equal(async.executionAsyncResource(), promise);
+            assert.equal(async.executionAsyncId(), info.id);
+            assert.equal(async.triggerAsyncId(), info.trigger);
+            events.push(info.label);
+        });
+        const first = Promise.resolve(1);
+        const second = first.then(() => {
+            assert.equal(ids.get(second).trigger, ids.get(first).id);
+            hook.disable();
+            stop();
+        });
+        setTimeout(() => {
+            const root = new async.AsyncResource('restored');
+            assert.equal(root.triggerAsyncId(), async.executionAsyncId());
+            root.emitDestroy();
+            console.log(JSON.stringify(events));
+        }, 5);
+    "#,
+    );
+}
+
+#[test]
+fn disable_enter_with_and_saved_contexts_match_node() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const { AsyncLocalStorage } = require('node:async_hooks');
+        const storage = new AsyncLocalStorage();
+        const events = [];
+        const snapshot = storage.run('saved', () => AsyncLocalStorage.snapshot());
+        storage.enterWith('entered');
+        queueMicrotask(() => events.push(storage.getStore()));
+        storage.disable();
+        assert.equal(storage.getStore(), undefined);
+        assert.equal(snapshot(() => storage.getStore()), 'saved');
+        storage.run('reenabled', () => assert.equal(storage.getStore(), 'reenabled'));
+        assert.equal(snapshot(() => storage.getStore()), 'saved');
+        setImmediate(() => console.log(JSON.stringify(events)));
+    "#,
+    );
+}
+
+#[test]
+fn unhooked_promise_ids_and_nested_async_resources_match_node() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const async = require('node:async_hooks');
+        const events = [];
+        const resource = new async.AsyncResource('manual');
+        Promise.resolve().then(() => {
+            events.push([async.executionAsyncId(), async.triggerAsyncId()]);
+            resource.runInAsyncScope(() => {
+                assert.equal(async.executionAsyncId(), resource.asyncId());
+                assert.equal(async.executionAsyncResource(), resource);
+            });
+            events.push([async.executionAsyncId(), async.triggerAsyncId()]);
+            resource.emitDestroy();
+        });
+        setImmediate(() => console.log(JSON.stringify(events)));
+    "#,
+    );
+}
+
+#[test]
+fn message_channels_use_the_receiver_context() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const { AsyncLocalStorage } = require('node:async_hooks');
+        const { MessageChannel, BroadcastChannel } = require('node:worker_threads');
+        const storage = new AsyncLocalStorage();
+        const events = [];
+        const channel = storage.run('port', () => new MessageChannel());
+        const receiver = storage.run('broadcast', () => new BroadcastChannel('async-context-test'));
+        const sender = new BroadcastChannel('async-context-test');
+        channel.port2.onmessage = event => {
+            events.push([event.data, storage.getStore()]);
+            channel.port1.close();
+            channel.port2.close();
+            storage.run('sender', () => sender.postMessage('broadcast'));
+        };
+        receiver.onmessage = event => {
+            events.push([event.data, storage.getStore()]);
+            sender.close();
+            receiver.close();
+            console.log(JSON.stringify(events));
+        };
+        storage.run('sender', () => channel.port1.postMessage('port'));
+    "#,
+    );
+}
+
+#[test]
+fn domains_isolate_concurrent_callbacks_and_route_async_errors() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let source = format!(
+        r#"
+        const fixturePath = {:?};
+        const assert = require('node:assert/strict');
+        const domain = require('node:domain');
+        const fs = require('node:fs');
+        const results = [];
+        let errors = 0;
+        for (const name of ['first', 'second']) {{
+            const scope = domain.create();
+            scope.on('error', error => {{
+                assert.equal(error.domain, scope);
+                assert.notEqual(process.domain, scope);
+                results.push(['error', name, error.message]);
+                errors++;
+                if (errors === 4) setImmediate(() => {{
+                    assert(!domain.active);
+                    console.log(JSON.stringify(results.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))));
+                }});
+            }});
+            scope.run(() => {{
+                assert.equal(process.domain, scope);
+                fs.readFile(fixturePath, error => {{
+                    assert.ifError(error);
+                    assert.equal(domain.active, scope);
+                    results.push(['file', name]);
+                    throw new Error(name + '-file');
+                }});
+                setTimeout(() => {{
+                    assert.equal(domain.active, scope);
+                    results.push(['timer', name]);
+                    throw new Error(name + '-timer');
+                }}, 2);
+                Promise.resolve().then(() => {{
+                    assert.equal(domain.active, scope);
+                    results.push(['promise', name]);
+                }});
+            }});
+            assert(!domain.active);
+        }}
+    "#,
+        path.to_str().unwrap()
+    );
+    assert_matches_node(&source);
+}
+
+#[test]
+fn domains_bind_emitters_intercept_errors_and_preserve_catchable_throws() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const domain = require('node:domain');
+        const EventEmitter = require('node:events');
+        const scope = domain.create();
+        const other = domain.create();
+        const errors = [];
+        scope.on('error', error => {
+            errors.push([error.message, error.domain === scope, error.domainThrown]);
+        });
+        let emitter;
+        scope.run(() => { emitter = new EventEmitter(); });
+        assert.equal(emitter.domain, scope);
+        assert.equal(scope.members.length, 0);
+        emitter.on('value', function (value) {
+            assert.equal(this, emitter);
+            assert.equal(domain.active, scope);
+            assert.equal(value, 7);
+        });
+        assert(emitter.emit('value', 7));
+        assert.equal(emitter.emit('error', new Error('emitter')), false);
+        scope.add(emitter);
+        assert.equal(scope.members.length, 0);
+        scope.remove(emitter);
+        other.add(emitter);
+        scope.add(emitter);
+        assert.equal(other.members.length, 0);
+        assert.equal(scope.members.length, 1);
+        function callback(value) {
+            assert.equal(domain.active, scope);
+            return this.offset + value;
+        }
+        const bound = scope.bind(callback);
+        assert.equal(bound.domain, scope);
+        assert.equal(bound.call({ offset: 3 }, 4), 7);
+        assert.equal(scope.intercept(callback).call({ offset: 3 }, null, 4), 7);
+        scope.intercept(callback)(new Error('intercept'));
+        assert.throws(() => scope.run(() => { throw new Error('catchable'); }), /catchable/);
+        assert.equal(domain.active, scope);
+        scope.exit();
+        scope.enter();
+        other.enter();
+        scope.exit();
+        assert(!domain.active);
+        assert.equal(domain._stack.length, 0);
+        console.log(JSON.stringify(errors));
+    "#,
+    );
+}
+
+#[test]
+fn domains_handle_unhandled_rejections_in_the_promise_domain() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const domain = require('node:domain');
+        const scope = domain.create();
+        scope.on('error', error => {
+            assert.equal(error.message, 'rejected');
+            assert.equal(error.domain, undefined);
+            assert.equal(error.domainThrown, undefined);
+            assert.notEqual(process.domain, scope);
+            console.log('handled rejection');
+        });
+        scope.run(() => {
+            Promise.resolve().then(() => { throw new Error('rejected'); });
+        });
+    "#,
+    );
+}
+
+#[test]
+fn stores_do_not_enable_hooks_and_removing_hooks_restores_the_fast_path() {
+    let (mut runtime, _, errors) = test_runtime();
+    assert!(matches!(
+        runtime.engine().ctx().capture_async_context(),
+        Value::Undefined
+    ));
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { AsyncLocalStorage, createHook } = require('node:async_hooks');
+        const store = new AsyncLocalStorage();
+        store.run('value', () => Promise.resolve().then(() => store.getStore()));
+    "#,
+    );
+    assert!(!runtime.engine().ctx().promise_hooks_enabled());
+    eval_ok(
+        &mut runtime,
+        "globalThis.hook = createHook({ init() {} }).enable(); 0",
+    );
+    assert!(runtime.engine().ctx().promise_hooks_enabled());
+    eval_ok(&mut runtime, "hook.disable(); 0");
+    assert!(!runtime.engine().ctx().promise_hooks_enabled());
+    assert!(errors.lines().is_empty());
+}
+
+#[test]
+fn ordinary_resources_are_destroyed_after_collection_without_js_in_gc() {
+    let (mut runtime, output, errors) = test_runtime();
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { AsyncResource, createHook } = require('node:async_hooks');
+        let resourceId;
+        createHook({
+            init(id, type) { if (type === 'Collectible') resourceId = id; },
+            destroy(id) { if (id === resourceId) console.log('resource destroyed'); },
+        }).enable();
+        var resource = new AsyncResource('Collectible');
+    "#,
+    );
+    runtime
+        .engine()
+        .eval("resource = undefined; 0", false)
+        .unwrap();
+    runtime.engine().ctx().collect_garbage_for_host();
+    assert!(output.lines().is_empty());
+    eval_ok(&mut runtime, "0");
+    assert_eq!(output.lines(), ["resource destroyed"]);
+    assert!(errors.lines().is_empty());
+}
+
+#[test]
+fn hook_validation_and_provider_constants_match_node() {
+    assert_matches_node(
+        r#"
+        const async = require('node:async_hooks');
+        const { promiseHooks } = require('node:v8');
+        const errors = [];
+        const operations = [
+            () => async.createHook({ before: null }),
+            () => new async.AsyncResource(),
+            () => new async.AsyncResource('invalid', { triggerAsyncId: -2 }),
+            () => promiseHooks.onInit(),
+            () => promiseHooks.onBefore(null),
+            () => promiseHooks.onSettled(async () => {}),
+        ];
+        for (const operation of operations) {
+            try { operation(); errors.push('no error'); }
+            catch (error) { errors.push(error.code); }
+        }
+        const events = [];
+        const first = promiseHooks.onInit(() => events.push('first'));
+        const second = promiseHooks.onInit(() => events.push('second'));
+        Promise.resolve(1);
+        first();
+        first();
+        Promise.resolve(2);
+        second();
+        console.log(JSON.stringify({ errors, events, providers: async.asyncWrapProviders }));
+    "#,
+    );
+}

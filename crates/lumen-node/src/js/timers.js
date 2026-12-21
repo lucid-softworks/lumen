@@ -8,9 +8,8 @@
 
 {
   const rawSetTimeout = globalThis.setTimeout;
-  const gClearTimeout = globalThis.clearTimeout;
+  const rawClearTimeout = globalThis.clearTimeout;
   const rawSetInterval = globalThis.setInterval;
-  const gClearInterval = globalThis.clearInterval;
   const gSetImmediate = globalThis.setImmediate;
   const setTimerRef = globalThis.__timers.setRef;
   delete globalThis.__timers;
@@ -18,23 +17,64 @@
   // Keep the raw numeric ids in the timer substrate for web embedders. Node exposes handles
   // whose liveness can be changed independently of cancellation, and accepts their numeric
   // primitive in either clear function. Reference state remains observable after cancellation.
+  const activeTimers = new Map();
+  const timerResource = Symbol("timerResource");
   class Timeout {
-    constructor(id) { this._id = id; this._referenced = true; }
+    constructor() {
+      this._id = 0;
+      this._referenced = true;
+      this[timerResource] = __asyncContext.managedResource("Timeout", this);
+    }
     ref() { this._referenced = true; setTimerRef(this._id, true); return this; }
     unref() { this._referenced = false; setTimerRef(this._id, false); return this; }
     hasRef() { return this._referenced; }
     [Symbol.toPrimitive]() { return this._id; }
-    close() { gClearTimeout(this._id); return this; }
-    [Symbol.dispose]() { gClearTimeout(this._id); }
+    close() { gClearTimeout(this); return this; }
+    [Symbol.dispose]() { gClearTimeout(this); }
   }
-  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(callback, delay, ...args));
-  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(callback, delay, ...args));
+  function scheduleTimer(callback, delay, args, repeat) {
+    if (typeof callback !== "function") {
+      throw new TypeError('The "callback" argument must be of type function');
+    }
+    const handle = new Timeout();
+    const schedule = repeat ? rawSetInterval : rawSetTimeout;
+    handle._id = schedule(() => {
+      try {
+        __asyncContext.invokeCallback(handle[timerResource], callback, handle, args);
+      } finally {
+        if (!repeat) {
+          activeTimers.delete(handle._id);
+          handle[timerResource].emitDestroy();
+        }
+      }
+    }, delay);
+    activeTimers.set(handle._id, handle);
+    return handle;
+  }
+  function gClearTimeout(timer) {
+    if (timer === undefined || timer === null) return;
+    const id = Number(timer);
+    const handle = activeTimers.get(id);
+    if (handle) {
+      activeTimers.delete(id);
+      handle[timerResource].emitDestroy();
+    }
+    rawClearTimeout(id);
+  }
+  const gClearInterval = gClearTimeout;
+  const gSetTimeout = (callback, delay, ...args) => scheduleTimer(callback, delay, args, false);
+  const gSetInterval = (callback, delay, ...args) => scheduleTimer(callback, delay, args, true);
   globalThis.setTimeout = gSetTimeout;
   globalThis.setInterval = gSetInterval;
+  globalThis.clearTimeout = gClearTimeout;
+  globalThis.clearInterval = gClearInterval;
 
   // --- setImmediate / clearImmediate as cancellable handles ------------------------------------
   class Immediate {
-    constructor() { this._cleared = false; }
+    constructor() {
+      this._cleared = false;
+      this[timerResource] = __asyncContext.managedResource("Immediate", this);
+    }
     ref() { return this; }
     unref() { return this; }
     hasRef() { return true; }
@@ -43,12 +83,26 @@
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
     const handle = new Immediate();
-    gSetImmediate(() => { if (!handle._cleared) callback(...args); });
+    gSetImmediate(() => {
+      if (handle._cleared) return;
+      try {
+        __asyncContext.invokeCallback(handle[timerResource], callback, handle, args);
+      } finally {
+        handle._cleared = true;
+        handle[timerResource].emitDestroy();
+      }
+    });
     return handle;
   }
   function clearImmediate(handle) {
-    if (handle && typeof handle === "object") handle._cleared = true;
+    if (handle && typeof handle === "object" && !handle._cleared) {
+      handle._cleared = true;
+      if (handle[timerResource]) handle[timerResource].emitDestroy();
+    }
   }
+
+  globalThis.setImmediate = setImmediate;
+  globalThis.clearImmediate = clearImmediate;
 
   // --- legacy "unenrolled timer" API (deprecated, still exported) -------------------------------
   // Operates on an object carrying `_onTimeout` and `_idleTimeout` (ms). `active`/`_unrefActive`

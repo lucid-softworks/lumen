@@ -20,7 +20,13 @@ use std::sync::mpsc;
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
-pub use lumen::embed::{Ctx, NativeClosure, NativeFn, OpState, ResourceId, ResourceTable, Value};
+pub use lumen::embed::{
+    Ctx, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable, Value,
+};
+
+mod async_scope;
+pub use async_scope::{AsyncLifecycle, AsyncScope};
+
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
@@ -212,12 +218,14 @@ pub struct TaskCompletion {
 /// `enqueue_callback` primitive. Lives in [`OpState`]; the runtime drains it each turn.
 #[derive(Default)]
 pub struct CallbackQueue {
-    pub queue: VecDeque<(Value, Vec<Value>)>,
+    pub queue: VecDeque<(Value, Vec<Value>, AsyncScope)>,
 }
 
 impl CallbackQueue {
     /// Queue `callback(args...)` for the next loop turn.
-    pub fn enqueue(state: &mut OpState, callback: Value, args: Vec<Value>) {
+    pub fn enqueue(ctx: &mut Ctx, callback: Value, args: Vec<Value>) {
+        let scope = AsyncScope::context_only(ctx);
+        let state = ctx.op_state();
         if !state.has::<CallbackQueue>() {
             state.put(CallbackQueue::default());
         }
@@ -225,7 +233,7 @@ impl CallbackQueue {
             .get_mut::<CallbackQueue>()
             .expect("just installed")
             .queue
-            .push_back((callback, args));
+            .push_back((callback, args, scope));
     }
 }
 
@@ -399,6 +407,7 @@ pub struct TaskEntry {
     pub on_ok: Value,
     pub on_err: Option<Value>,
     pub decode: TaskDecoder,
+    pub scope: AsyncScope,
     /// An `unref`'d task still settles when it completes, but does not by itself keep the event
     /// loop alive (Node's `child.unref()` — e.g. esbuild's persistent service child).
     pub unref: bool,
@@ -406,7 +415,27 @@ pub struct TaskEntry {
 
 impl TaskRegistry {
     /// Reserve an id for work about to be spawned, remembering how to settle it.
-    pub fn register(&mut self, on_ok: Value, on_err: Option<Value>, decode: TaskDecoder) -> TaskId {
+    pub fn register(
+        ctx: &mut Ctx,
+        on_ok: Value,
+        on_err: Option<Value>,
+        decode: TaskDecoder,
+        kind: &str,
+    ) -> Result<TaskId, Value> {
+        let scope = AsyncScope::capture(ctx, kind)?;
+        let registry = ctx
+            .host_mut::<Self>()
+            .expect("runtime installs the task registry");
+        Ok(registry.insert(on_ok, on_err, decode, scope))
+    }
+
+    fn insert(
+        &mut self,
+        on_ok: Value,
+        on_err: Option<Value>,
+        decode: TaskDecoder,
+        scope: AsyncScope,
+    ) -> TaskId {
         let id = self.next;
         self.next += 1;
         self.map.insert(
@@ -415,6 +444,7 @@ impl TaskRegistry {
                 on_ok,
                 on_err,
                 decode,
+                scope,
                 unref: false,
             },
         );
@@ -422,6 +452,9 @@ impl TaskRegistry {
     }
     pub fn callback(&self, id: TaskId) -> Option<Value> {
         self.map.get(&id).map(|entry| entry.on_ok.clone())
+    }
+    pub fn scope(&self, id: TaskId) -> Option<AsyncScope> {
+        self.map.get(&id).map(|entry| entry.scope.clone())
     }
     /// Claim a completed task's settlement entry (a missing id means it was cancelled).
     pub fn take(&mut self, id: TaskId) -> Option<TaskEntry> {

@@ -11,7 +11,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
-use lumen_host::{ops, CallbackQueue, Ctx, Extension, Value};
+use lumen_host::{ops, AsyncScope, CallbackQueue, Ctx, Extension, Value};
 
 /// The extension a runtime installs: the five timer globals plus the [`Timers`] state.
 pub fn extension() -> Extension {
@@ -34,6 +34,7 @@ pub fn extension() -> Extension {
 struct Entry {
     callback: Value,
     args: Vec<Value>,
+    scope: AsyncScope,
     /// `Some(period)` for `setInterval`: reschedule after each firing.
     repeat: Option<Duration>,
     referenced: bool,
@@ -55,6 +56,7 @@ impl Timers {
         args: Vec<Value>,
         delay: Duration,
         repeat: bool,
+        scope: AsyncScope,
     ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
@@ -63,6 +65,7 @@ impl Timers {
             Entry {
                 callback,
                 args,
+                scope,
                 repeat: repeat.then_some(delay),
                 referenced: true,
             },
@@ -118,7 +121,7 @@ impl Timers {
 
     /// Callbacks due at `now`, earliest first. Intervals are rescheduled (from their
     /// deadline, not `now`, so periods don't drift); one-shots are removed.
-    pub fn take_due(&mut self, now: Instant) -> Vec<(Value, Vec<Value>)> {
+    pub fn take_due(&mut self, now: Instant) -> Vec<(Value, Vec<Value>, AsyncScope)> {
         let mut due = Vec::new();
         while let Some(Reverse((deadline, id))) = self.heap.peek().copied() {
             if deadline > now {
@@ -128,7 +131,11 @@ impl Timers {
             let Some(entry) = self.entries.get(&id) else {
                 continue; // cancelled
             };
-            due.push((entry.callback.clone(), entry.args.clone()));
+            due.push((
+                entry.callback.clone(),
+                entry.args.clone(),
+                entry.scope.clone(),
+            ));
             match entry.repeat {
                 Some(period) => self.heap.push(Reverse((deadline + period, id))),
                 None => {
@@ -161,8 +168,9 @@ fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Val
         0
     });
     let extra: Vec<Value> = args.iter().skip(2).cloned().collect();
+    let scope = AsyncScope::context_only(ctx);
     let timers = ctx.host_mut::<Timers>().expect("timers state installed");
-    let id = timers.schedule(callback, extra, delay, repeat);
+    let id = timers.schedule(callback, extra, delay, repeat, scope);
     Ok(Value::Num(id as f64))
 }
 
@@ -206,7 +214,7 @@ fn op_set_immediate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
         _ => return Err(ctx.make_error("TypeError", "setImmediate expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    CallbackQueue::enqueue(ctx, callback, extra);
     Ok(Value::Undefined)
 }
 
@@ -217,7 +225,13 @@ mod tests {
     #[test]
     fn unref_preserves_deadlines_and_callbacks_without_keeping_the_loop_alive() {
         let mut timers = Timers::default();
-        let id = timers.schedule(Value::Undefined, vec![], Duration::ZERO, false);
+        let id = timers.schedule(
+            Value::Undefined,
+            vec![],
+            Duration::ZERO,
+            false,
+            AsyncScope::default(),
+        );
         assert!(timers.has_pending());
         timers.set_ref(id, false);
         assert!(!timers.has_pending());
@@ -230,12 +244,24 @@ mod tests {
     fn cancelled_timers_dont_accumulate_behind_a_live_interval() {
         let mut timers = Timers::default();
         let period = Duration::from_secs(60);
-        let id = timers.schedule(Value::Undefined, vec![], period, true);
+        let id = timers.schedule(
+            Value::Undefined,
+            vec![],
+            period,
+            true,
+            AsyncScope::default(),
+        );
         timers.set_ref(id, false);
         let deadline = timers.next_deadline().unwrap();
 
         for _ in 0..128 {
-            let later = timers.schedule(Value::Undefined, vec![], period * 2, false);
+            let later = timers.schedule(
+                Value::Undefined,
+                vec![],
+                period * 2,
+                false,
+                AsyncScope::default(),
+            );
             timers.clear(later);
         }
 
@@ -253,7 +279,13 @@ mod tests {
     #[test]
     fn ref_and_cancel_are_independent_and_intervals_preserve_reference_state() {
         let mut timers = Timers::default();
-        let id = timers.schedule(Value::Undefined, vec![], Duration::from_secs(1), true);
+        let id = timers.schedule(
+            Value::Undefined,
+            vec![],
+            Duration::from_secs(1),
+            true,
+            AsyncScope::default(),
+        );
         timers.set_ref(id, false);
         let deadline = timers.next_deadline().unwrap();
         assert_eq!(timers.take_due(deadline).len(), 1);

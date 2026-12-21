@@ -129,7 +129,7 @@ pub(crate) fn op_server_listen(
         id
     };
 
-    arm_accept(ctx, id, listener, closed, local_addr, dispatch);
+    arm_accept(ctx, id, listener, closed, local_addr, dispatch)?;
 
     Ok(ctx.make_array(vec![
         Value::Num(id as f64),
@@ -185,10 +185,7 @@ pub(crate) fn op_server_respond(
 
     let bytes = build_response(status, &status_text, &headers, &body);
 
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_write);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     let spawn = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -285,7 +282,7 @@ fn decode_accept(
     let conn_id = ctx.resource_table().add(accepted.stream);
 
     if let Some((listener, closed, local_addr, dispatch)) = rearm {
-        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch);
+        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch)?;
     }
 
     let headers_val = header_pairs_to_js(ctx, &header_pairs);
@@ -336,11 +333,8 @@ fn arm_accept(
     closed: Arc<AtomicBool>,
     local_addr: SocketAddr,
     dispatch: Value,
-) {
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_accept);
+) -> Result<(), Value> {
+    let id = TaskRegistry::register(ctx, dispatch, None, decode_accept, "TCPSERVERWRAP")?;
     let spawn = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -353,6 +347,7 @@ fn arm_accept(
             outcome: accept_one(&listener, &closed, &fallback_host),
         })
     });
+    Ok(())
 }
 
 /// Accept and parse exactly one good request (answering malformed ones with 400 inline and

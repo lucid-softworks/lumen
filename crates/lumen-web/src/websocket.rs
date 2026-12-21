@@ -425,10 +425,7 @@ pub(crate) fn op_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         id
     };
 
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_connect);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_connect, "WEBSOCKET")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -568,7 +565,7 @@ fn decode_connect(
                 mask_seed,
                 masked: true,
             };
-            arm_read(ctx, id, reader);
+            arm_read(ctx, id, reader)?;
             Ok(vec![
                 Value::from_string("open".into()),
                 Value::from_string(protocol),
@@ -577,15 +574,12 @@ fn decode_connect(
     }
 }
 
-fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) {
+fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) -> Result<(), Value> {
     let dispatch = match ws_registry(ctx).socks.get(&id) {
         Some(e) if !e.dead => e.dispatch.clone(),
-        _ => return,
+        _ => return Ok(()),
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_read);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_read, "WEBSOCKET")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -600,6 +594,7 @@ fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) {
             reader: keep.then_some(reader),
         })
     });
+    Ok(())
 }
 
 fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
@@ -611,7 +606,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     match outcome {
         Ok(WsEvent::Text(s)) => {
             if let Some(r) = reader {
-                arm_read(ctx, id, r);
+                arm_read(ctx, id, r)?;
             }
             Ok(vec![
                 Value::from_string("text".into()),
@@ -621,7 +616,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         Ok(WsEvent::Binary(b)) => {
             let arr = ctx.make_uint8array(&b)?;
             if let Some(r) = reader {
-                arm_read(ctx, id, r);
+                arm_read(ctx, id, r)?;
             }
             Ok(vec![Value::from_string("binary".into()), arr])
         }
@@ -855,7 +850,7 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         mask_seed: 0,
         masked: false,
     };
-    arm_read(ctx, id, reader);
+    arm_read(ctx, id, reader)?;
     Ok(Value::Num(id as f64))
 }
 

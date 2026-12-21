@@ -244,10 +244,7 @@ fn op_read_stdin(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
             ))
         }
     };
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs task registry")
-        .register(resolve, Some(reject), decode_stdin_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_stdin_read, "PIPEWRAP")?;
     let sender = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -474,7 +471,7 @@ fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    CallbackQueue::enqueue(ctx, callback, extra);
     Ok(Value::Undefined)
 }
 

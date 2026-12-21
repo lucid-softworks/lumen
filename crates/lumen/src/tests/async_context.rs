@@ -488,3 +488,23 @@ fn stepped_promise_all_resolves_in_the_registration_context() {
         );
     }
 }
+
+#[test]
+fn jobs_starting_without_context_cannot_leak_one() {
+    assert_on_every_tier(
+        r#"
+        var seen = [];
+        Promise.resolve().then(() => {
+            setAsyncContext('entered');
+        });
+        Promise.resolve().then(() => {
+            seen.push(String(asyncContext()));
+            setAsyncContext('throwing');
+            throw 'expected';
+        }).catch(() => seen.push(String(asyncContext())));
+        Promise.resolve().then(() => seen.push(String(asyncContext())));
+        "#,
+        "seen.join(',') + ' | ' + String(asyncContext())",
+        "undefined,undefined,undefined | undefined",
+    );
+}

@@ -203,8 +203,8 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         })
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "PIPEWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_read);
     // The task inherits the child's current ref state; `child.ref()`/`unref()` can toggle it later.
     if unref {
         reg.set_unref(id);
@@ -256,11 +256,7 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         .map(|p| p.stdin.clone())
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_ok,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_ok, "PROCESSWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stdin lock");
         let result: Result<(), String> = match guard.as_mut() {
@@ -295,8 +291,8 @@ fn op_wait(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         .map(|p| (p.child.clone(), p.unref))
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_exit, "PROCESSWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_exit);
     if unref {
         reg.set_unref(id);
     }

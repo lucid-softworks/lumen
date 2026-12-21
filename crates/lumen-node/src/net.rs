@@ -339,7 +339,7 @@ fn take_resolve_reject(
 }
 
 fn enqueue(ctx: &mut Ctx, cb: Value, args: Vec<Value>) {
-    CallbackQueue::enqueue(ctx.op_state(), cb, args);
+    CallbackQueue::enqueue(ctx, cb, args);
 }
 
 fn arg_u64(args: &[Value], i: usize) -> u64 {
@@ -450,11 +450,7 @@ fn op_connect(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> 
     let port = arg_u64(args, 1) as u16;
     let (resolve, reject) = take_resolve_reject(ctx, args.get(2), args.get(3))?;
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_connect,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_connect, "TCPCONNECTWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let result: Result<NetStream, NetErr> = (|| {
             let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
@@ -507,11 +503,13 @@ fn op_connect_path(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
     let (resolve, reject) = take_resolve_reject(ctx, args.get(1), args.get(2))?;
     #[cfg(unix)]
     {
-        let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
+        let id = TaskRegistry::register(
+            ctx,
             resolve,
             Some(reject),
             decode_connect,
-        );
+            "PIPECONNECTWRAP",
+        )?;
         completions(ctx).run_blocking(id, move || {
             let result = UnixStream::connect(&path)
                 .map(NetStream::Unix)
@@ -547,8 +545,8 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "TCPWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_read);
     if unref {
         reg.set_unref(id);
     }
@@ -612,11 +610,7 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         return Ok(Value::Undefined);
     };
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_write,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let mut s: &NetStream = &stream;
         let result: Result<(), NetErr> = s
@@ -840,8 +834,8 @@ fn op_accept(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_accept, "TCPSERVERWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_accept);
     if unref {
         reg.set_unref(id);
     }
@@ -1028,8 +1022,8 @@ fn op_udp_recv(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value>
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_recv, "UDPWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_recv);
     if unref {
         reg.set_unref(id);
     }
@@ -1124,11 +1118,7 @@ fn op_udp_send(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value>
         return Ok(Value::Undefined);
     };
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_send,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_send, "UDPSENDWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let result: Result<usize, NetErr> = (address.as_str(), port)
             .to_socket_addrs()

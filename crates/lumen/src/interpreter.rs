@@ -1202,6 +1202,16 @@ pub struct Interp {
     /// The embedder's opaque async context. The engine never inspects it: it is captured when a
     /// job is scheduled and is current again while that job runs (see [`Interp::run_job`]).
     pub(crate) async_context: Value,
+    pub(crate) track_async_jobs: bool,
+    pub(crate) async_job_sequence: u64,
+    pub(crate) active_async_job: u64,
+    /// Promise lifecycle hooks. `None` keeps every promise fast path enabled.
+    pub(crate) promise_hooks: Option<Box<PromiseHooks>>,
+    pub(crate) promise_init_parent: Value,
+    pub(crate) promise_hook_errors: Vec<Value>,
+    /// Tokens of tracked promises that have been freed, in the order they were freed.
+    pub(crate) destroyed_promises: Rc<std::cell::RefCell<Vec<f64>>>,
+    pub(crate) promise_destroy_tokens: Option<Rc<PromiseDestroyRegistry>>,
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
@@ -1315,6 +1325,12 @@ pub enum Reaction {
         result: Value,
     },
     Await(Value),
+    /// An `await` while promise hooks are installed: resumes `promise`'s async function and
+    /// settles the throwaway promise the hooks observe for this reaction.
+    TrackedAwait {
+        promise: Value,
+        throwaway: Value,
+    },
     All {
         state: Gc,
         index: usize,
@@ -1367,6 +1383,9 @@ impl Reaction {
                 result,
             ),
             Self::Await(promise) => (JobHandler::Await, promise),
+            Self::TrackedAwait { promise, throwaway } => {
+                (JobHandler::TrackedAwait(throwaway), promise)
+            }
             Self::All { state, index } => (JobHandler::All(index), Value::Obj(state)),
             Self::InContext(_) => unreachable!("in_context never wraps a reaction twice"),
         };
@@ -1390,6 +1409,11 @@ pub enum JobHandler {
     Arithmetic(crate::bytecode::promise_arrow::Arithmetic),
     Call(Value),
     Await,
+    /// Resume an async function, then settle the throwaway promise it carries (hooks only).
+    TrackedAwait(Value),
+    /// NewPromiseResolveThenableJob: call the runner. The job's `result` is the promise being
+    /// resolved, reported to the promise hooks.
+    ResolveThenable(Value),
     All(usize),
     Callback(Value),
     /// A job scheduled while an async context was current (see [`Reaction::InContext`]).
@@ -1443,6 +1467,67 @@ pub struct PromiseState {
 
     pub value: Value,
     pub reactions: Vec<Reaction>,
+}
+
+// Weak registrations let the embedder replace a token without retaining the tracked promise
+// or adding fields to unobserved promise states.
+type PromiseDestroyRegistry =
+    RefCell<crate::fasthash::FastMap<usize, std::rc::Weak<PromiseDestroyToken>>>;
+
+/// The owning object's hidden sentinel retains only Rust data. Dropping it can record a token
+/// during cycle collection without executing JavaScript.
+pub struct PromiseDestroyToken {
+    /// `None` once the token was replaced by another one.
+    token: std::cell::Cell<Option<f64>>,
+    queue: Rc<std::cell::RefCell<Vec<f64>>>,
+    registration: Option<usize>,
+    registrations: std::rc::Weak<PromiseDestroyRegistry>,
+}
+
+impl Drop for PromiseDestroyToken {
+    fn drop(&mut self) {
+        let Some(token) = self.token.get() else {
+            return;
+        };
+        if let (Some(key), Some(registrations)) = (self.registration, self.registrations.upgrade())
+        {
+            registrations.borrow_mut().remove(&key);
+        }
+        // Draining takes the vector out in one step, so the queue is never borrowed here.
+        self.queue.borrow_mut().push(token);
+    }
+}
+
+/// JavaScript functions the engine calls at promise lifecycle points, following V8's promise
+/// hook model. Each may be `undefined`. Exceptions they throw are collected rather than
+/// propagated (see [`Interp::take_promise_hook_errors`]).
+#[derive(Clone, Default)]
+pub struct PromiseHooks {
+    /// `init(promise, parent)`: a promise was created. `parent` is the promise it derives from
+    /// (the receiver of `then`, or the awaited promise for an `await`), else `undefined`.
+    pub init: Value,
+    /// `before(promise)`: a reaction job for `promise` is about to run.
+    pub before: Value,
+    /// `after(promise)`: that reaction job finished.
+    pub after: Value,
+    /// `resolve(promise)`: the promise is about to be fulfilled or rejected.
+    pub resolve: Value,
+}
+
+impl PromiseHooks {
+    fn is_empty(&self) -> bool {
+        [&self.init, &self.before, &self.after, &self.resolve]
+            .iter()
+            .all(|hook| matches!(hook, Value::Undefined))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PromiseHook {
+    Init,
+    Before,
+    After,
+    Resolve,
 }
 
 /// Engine-side metadata for a class constructor (see [`Interp::class_info`]).
@@ -1835,6 +1920,14 @@ impl Interp {
             temporal_cal: Default::default(),
             microtasks: std::collections::VecDeque::new(),
             async_context: Value::Undefined,
+            track_async_jobs: false,
+            async_job_sequence: 0,
+            active_async_job: 0,
+            promise_hooks: None,
+            promise_init_parent: Value::Undefined,
+            promise_hook_errors: Vec::new(),
+            destroyed_promises: Default::default(),
+            promise_destroy_tokens: None,
             host_state: Default::default(),
             generators: Default::default(),
             gc_next: GC_TRIGGER,
@@ -2296,6 +2389,172 @@ impl Interp {
     /// afterwards, including when the call throws.
     pub fn exchange_async_context(&mut self, context: Value) -> Value {
         std::mem::replace(&mut self.async_context, context)
+    }
+
+    /// Enable lightweight job identity tracking for an embedder that exposes execution IDs.
+    /// This does not install promise hooks or change promise optimizations.
+    pub fn enable_async_job_tracking(&mut self) {
+        self.track_async_jobs = true;
+    }
+
+    /// The current microtask job's identity, or zero outside a job. Nested job execution gets a
+    /// different identity and restores the enclosing job's identity on return. Enable tracking
+    /// before running user code with [`Interp::enable_async_job_tracking`].
+    pub fn current_async_job_id(&self) -> u64 {
+        self.active_async_job
+    }
+
+    /// Install promise lifecycle hooks, replacing any previous set. Passing hooks that are all
+    /// `undefined` removes them. While hooks are installed, optimizations that skip observable
+    /// promises are disabled, including the shortcut that omits each `await` throwaway promise.
+    pub fn set_promise_hooks(&mut self, hooks: PromiseHooks) {
+        self.promise_hooks = if hooks.is_empty() {
+            None
+        } else {
+            Some(Box::new(hooks))
+        };
+    }
+
+    /// Whether promise hooks are installed.
+    pub fn promise_hooks_enabled(&self) -> bool {
+        self.promise_hooks.is_some()
+    }
+
+    /// Exceptions thrown by promise hooks since the last call, oldest first.
+    pub fn take_promise_hook_errors(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.promise_hook_errors)
+    }
+
+    /// Report `token` from [`Interp::take_destroyed_promises`] once `promise` is freed. The engine
+    /// keeps only the token, so tracking never extends the promise's lifetime. A promise can
+    /// carry one token; tracking it again replaces the earlier token without reporting it.
+    /// Returns `false` if `promise` is not a promise.
+    pub fn track_promise_destruction(&mut self, promise: &Value, token: f64) -> bool {
+        let Some(object) = promise.as_obj() else {
+            return false;
+        };
+        if !matches!(object.borrow().exotic, Exotic::Promise(_)) {
+            return false;
+        }
+        let registrations = self
+            .promise_destroy_tokens
+            .get_or_insert_with(|| {
+                Rc::new(std::cell::RefCell::new(crate::fasthash::FastMap::default()))
+            })
+            .clone();
+        let key = Rc::as_ptr(object) as usize;
+        let tracked = Rc::new(PromiseDestroyToken {
+            token: std::cell::Cell::new(Some(token)),
+            queue: self.destroyed_promises.clone(),
+            registration: Some(key),
+            registrations: Rc::downgrade(&registrations),
+        });
+        let previous = registrations
+            .borrow_mut()
+            .insert(key, Rc::downgrade(&tracked));
+        if let Some(previous) = previous.and_then(|token| token.upgrade()) {
+            previous.token.set(None);
+        }
+        self.install_destroy_token(object, "\u{0}promise-destruction-token", tracked);
+        true
+    }
+
+    /// Read embedder metadata attached to a promise without retaining that promise. This metadata
+    /// is traced as a promise-owned edge by the cycle collector.
+    pub fn promise_observer_data(&self, promise: &Value) -> Value {
+        let Some(object) = promise.as_obj() else {
+            return Value::Undefined;
+        };
+        let object = object.borrow();
+        if !matches!(object.exotic, Exotic::Promise(_)) {
+            return Value::Undefined;
+        }
+        object
+            .props
+            .get("\u{0}promise-observer-data")
+            .map_or(Value::Undefined, |property| property.value())
+    }
+
+    /// Set embedder metadata on a promise, including a frozen promise. Returns false for other
+    /// values. The hidden property keeps the unobserved promise state at its original size.
+    pub fn set_promise_observer_data(&mut self, promise: &Value, data: Value) -> bool {
+        let Some(object) = promise.as_obj() else {
+            return false;
+        };
+        let mut object = object.borrow_mut();
+        if !matches!(object.exotic, Exotic::Promise(_)) {
+            return false;
+        }
+        object.props.insert(
+            "\u{0}promise-observer-data",
+            Property::data(data, false, false, false),
+        );
+        true
+    }
+
+    /// Report a token when an ordinary host resource is collected, using the same deferred
+    /// queue as promise destruction. The hidden sentinel owns only Rust data and runs no JS.
+    /// Returns false for non-objects. Replacing a registration reports the previous token.
+    pub fn track_object_destruction(&mut self, object: &Value, token: f64) -> bool {
+        let Some(object) = object.as_obj() else {
+            return false;
+        };
+        let tracked = Rc::new(PromiseDestroyToken {
+            token: std::cell::Cell::new(Some(token)),
+            queue: self.destroyed_promises.clone(),
+            registration: None,
+            registrations: Default::default(),
+        });
+        self.install_destroy_token(object, "\u{0}host-destruction-token", tracked);
+        true
+    }
+
+    fn install_destroy_token(&self, object: &Gc, key: &str, tracked: Rc<PromiseDestroyToken>) {
+        let sentinel = self.new_native_fn(
+            "",
+            0,
+            Rc::new(move |_, _, _| {
+                let _keep_alive = &tracked;
+                Ok(Value::Undefined)
+            }),
+        );
+        object
+            .borrow_mut()
+            .props
+            .insert(key, Property::data(sentinel, false, false, false));
+    }
+
+    /// Tokens of tracked promises and host resources freed since the last call, oldest first.
+    pub fn take_destroyed_promises(&mut self) -> Vec<f64> {
+        std::mem::take(&mut *self.destroyed_promises.borrow_mut())
+    }
+
+    /// Call one promise hook, collecting thrown exceptions for the embedder.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn run_promise_hook(&mut self, kind: PromiseHook, promise: &Value, parent: &Value) {
+        let Some(hooks) = &self.promise_hooks else {
+            return;
+        };
+        let hook = match kind {
+            PromiseHook::Init => hooks.init.clone(),
+            PromiseHook::Before => hooks.before.clone(),
+            PromiseHook::After => hooks.after.clone(),
+            PromiseHook::Resolve => hooks.resolve.clone(),
+        };
+        if !hook.is_callable() {
+            return;
+        }
+        let args = [promise.clone(), parent.clone()];
+        let argc = if matches!(kind, PromiseHook::Init) {
+            2
+        } else {
+            1
+        };
+        let result = self.call(hook, Value::Undefined, &args[..argc]);
+        if let Err(Abrupt::Throw(error)) = result {
+            self.promise_hook_errors.push(error);
+        }
     }
 
     /// Execute all currently queued microtasks synchronously.
@@ -8225,6 +8484,9 @@ impl Interp {
                     self.gc_pin(o);
                 }
                 self.generators.insert(key, coro);
+                if self.promise_hooks.is_some() {
+                    return self.await_with_hooks(key, promise, awaited, draining);
+                }
                 // A primitive cannot be a thenable. Its internal wrapper would
                 // already be fulfilled, so queue the same reaction directly.
                 if !matches!(awaited, Value::Obj(_)) {
@@ -8350,7 +8612,7 @@ impl Interp {
             Suspend::Await(x) => {
                 // Still mid-step: the reaction resumes via drive_async_gen_inner, keeping the
                 // request queue intact.
-                let px = match self.promise_resolve_checked(x) {
+                let px = match self.promise_resolve_from(x, &r) {
                     Ok(p) => p,
                     Err(e) => return self.drive_async_gen_inner(key, r, Resume::Throw(e)),
                 };
@@ -8373,7 +8635,7 @@ impl Interp {
     /// AsyncGeneratorAwaitReturn: await the `return()` value; fulfilment completes the generator
     /// and settles the request with `{ value: awaited, done: true }`, rejection rejects it.
     fn async_gen_await_return(&mut self, key: usize, r: Value, v: Value) {
-        let px = match self.promise_resolve_checked(v) {
+        let px = match self.promise_resolve_from(v, &r) {
             Ok(p) => p,
             Err(e) => {
                 self.reject_promise(&r, e);
@@ -8431,6 +8693,16 @@ impl Interp {
     /// PromiseResolve with the observable `Get(x, "constructor")` on a native promise — a
     /// poisoned getter surfaces as the returned error.
     pub(crate) fn promise_resolve_checked(&mut self, v: Value) -> Result<Value, Value> {
+        self.promise_resolve_from(v, &Value::Undefined)
+    }
+
+    /// [`Interp::promise_resolve_checked`], reporting `parent` to the `init` hook when `v` needs
+    /// a new promise.
+    pub(crate) fn promise_resolve_from(
+        &mut self,
+        v: Value,
+        parent: &Value,
+    ) -> Result<Value, Value> {
         if self.is_promise_value(&v) {
             return match self.get_member(&v, "constructor") {
                 Ok(_) => Ok(v),
@@ -8438,9 +8710,27 @@ impl Interp {
                 Err(_) => Err(Value::Undefined),
             };
         }
-        let p = self.new_promise();
+        let p = self.new_promise_from(parent);
         self.resolve_promise(&p, v);
         Ok(p)
+    }
+
+    /// `await` with promise hooks installed. It creates the promises the specification
+    /// describes, so the hooks see them: PromiseResolve wraps a non-promise value (its parent is
+    /// the async function's promise), and a throwaway promise derived from the awaited promise
+    /// carries the reaction.
+    #[cold]
+    #[inline(never)]
+    fn await_with_hooks(&mut self, key: usize, promise: Value, awaited: Value, draining: bool) {
+        let awaited = match self.promise_resolve_from(awaited, &promise) {
+            Ok(p) => p,
+            Err(e) => {
+                let signal = crate::coroutine::Resume::Throw(e);
+                return self.drive_async(key, promise, signal, draining);
+            }
+        };
+        let throwaway = self.new_promise_from(&awaited);
+        self.attach_reaction(&awaited, Reaction::TrackedAwait { promise, throwaway });
     }
 
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &Env) -> Result<(), Abrupt> {

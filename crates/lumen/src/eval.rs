@@ -3534,11 +3534,20 @@ impl Interp {
     // ----- promises ---------------------------------------------------------------------------
 
     pub(crate) fn new_promise(&mut self) -> Value {
-        Value::Obj(Object::new_with_parts(
+        self.new_promise_from(&Value::Undefined)
+    }
+
+    /// A pending promise. `parent` is reported to the `init` promise hook.
+    pub(crate) fn new_promise_from(&mut self, parent: &Value) -> Value {
+        let promise = Value::Obj(Object::new_with_parts(
             self.extra_protos.get("Promise").cloned(),
             Props::with_capacity(0),
             Exotic::Promise(Box::default()),
-        ))
+        ));
+        if self.promise_hooks.is_some() {
+            self.run_promise_hook(PromiseHook::Init, &promise, parent);
+        }
+        promise
     }
 
     /// One resolving function of a pair; both share `flag` — their [[AlreadyResolved]] record.
@@ -3613,8 +3622,8 @@ impl Interp {
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
                     let job = crate::interpreter::Job {
-                        handler: JobHandler::Call(runner),
-                        result: Value::Undefined,
+                        handler: JobHandler::ResolveThenable(runner),
+                        result: promise.clone(),
                         value: Value::Undefined,
                         fulfilled: true,
                     };
@@ -3645,6 +3654,16 @@ impl Interp {
 
     fn settle(&mut self, promise: &Value, value: Value, fulfilled: bool) {
         let Value::Obj(obj) = promise else { return };
+        if self.promise_hooks.is_some() {
+            let pending =
+                matches!(&obj.borrow().exotic, Exotic::Promise(state) if state.status == 0);
+            if !pending {
+                return;
+            }
+            // A hook may register another reaction. Keep the promise pending until it returns
+            // so that reaction follows the ones registered before settlement.
+            self.run_promise_hook(PromiseHook::Resolve, promise, &Value::Undefined);
+        }
         let reactions = match &mut obj.borrow_mut().exotic {
             Exotic::Promise(s) if s.status == 0 => {
                 s.status = if fulfilled { 1 } else { 2 };
@@ -3667,7 +3686,7 @@ impl Interp {
 
     /// The `then` operation: register reactions, returning a new dependent promise.
     pub(crate) fn promise_then(&mut self, promise: &Value, on_f: Value, on_r: Value) -> Value {
-        let result = self.new_promise();
+        let result = self.new_promise_from(promise);
         self.promise_then_into(promise, on_f, on_r, result.clone());
         result
     }
@@ -3759,11 +3778,30 @@ impl Interp {
 
     /// Run a job in the async context captured when it was scheduled, then reinstate the context
     /// that was current before. Every job reports its errors itself, so this always returns here.
+    #[inline(always)]
     pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
+        if self.track_async_jobs {
+            let previous = self.active_async_job;
+            self.async_job_sequence = self.async_job_sequence.wrapping_add(1).max(1);
+            self.active_async_job = self.async_job_sequence;
+            self.run_job_in_captured_context(job, draining);
+            self.active_async_job = previous;
+        } else {
+            self.run_job_in_captured_context(job, draining);
+        }
+    }
+
+    #[inline(always)]
+    fn run_job_in_captured_context(&mut self, job: crate::interpreter::Job, draining: bool) {
         if !matches!(job.handler, JobHandler::InContext(_))
             && matches!(self.async_context, Value::Undefined)
         {
-            return self.run_job_in_context(job, draining);
+            self.run_job_in_context(job, draining);
+            // A host callback may enter a context even when this job started without one.
+            if !matches!(self.async_context, Value::Undefined) {
+                self.async_context = Value::Undefined;
+            }
+            return;
         }
         self.run_job_switching_context(job, draining);
     }
@@ -3882,29 +3920,71 @@ impl Interp {
                 return;
             }
             JobHandler::Await => {
-                if let Value::Obj(obj) = &job.result {
-                    use crate::coroutine::Resume;
-                    let signal = if job.fulfilled {
-                        Resume::Next(job.value)
-                    } else {
-                        Resume::Throw(job.value)
-                    };
-                    self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+                self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
+                return;
+            }
+            JobHandler::TrackedAwait(throwaway) => {
+                // The spec's await reaction: its capability is the throwaway promise, which
+                // settles with undefined once the async function has run to its next step.
+                self.run_promise_hook(PromiseHook::Before, &throwaway, &Value::Undefined);
+                self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
+                self.resolve_promise(&throwaway, Value::Undefined);
+                self.run_promise_hook(PromiseHook::After, &throwaway, &Value::Undefined);
+                return;
+            }
+            JobHandler::ResolveThenable(runner) => {
+                // `job.result` is the promise being resolved. It is only reported to the hooks;
+                // the runner settles it through its resolving functions.
+                let hooked = self.promise_hooks.is_some();
+                if hooked {
+                    self.run_promise_hook(PromiseHook::Before, &job.result, &Value::Undefined);
+                }
+                let _ = self.call(runner, Value::Undefined, &[]);
+                if hooked {
+                    self.run_promise_hook(PromiseHook::After, &job.result, &Value::Undefined);
                 }
                 return;
             }
         };
+        let (result, value, fulfilled) = (job.result, job.value, job.fulfilled);
+        if self.promise_hooks.is_none() {
+            return self.run_reaction(handler, &result, value, fulfilled);
+        }
+        self.run_promise_hook(PromiseHook::Before, &result, &Value::Undefined);
+        self.run_reaction(handler, &result, value, fulfilled);
+        self.run_promise_hook(PromiseHook::After, &result, &Value::Undefined);
+    }
+
+    /// PromiseReactionJob: run the handler and settle the derived promise with its outcome.
+    #[inline(always)]
+    fn run_reaction(&mut self, handler: Value, result: &Value, value: Value, fulfilled: bool) {
         if handler.is_callable() {
-            match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
-                Ok(r) => self.resolve_promise(&job.result, r),
-                Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
+            match self.call(handler, Value::Undefined, std::slice::from_ref(&value)) {
+                Ok(r) => self.resolve_promise(result, r),
+                Err(Abrupt::Throw(e)) => self.reject_promise(result, e),
                 Err(_) => {}
             }
-        } else if job.fulfilled {
-            self.resolve_promise(&job.result, job.value);
+        } else if fulfilled {
+            self.resolve_promise(result, value);
         } else {
-            self.reject_promise(&job.result, job.value);
+            self.reject_promise(result, value);
         }
+    }
+
+    /// Resume the async function whose result promise is `promise` with an awaited outcome.
+    #[inline(always)]
+    fn resume_awaiting(&mut self, promise: Value, value: Value, fulfilled: bool, draining: bool) {
+        let Value::Obj(obj) = &promise else {
+            return;
+        };
+        use crate::coroutine::Resume;
+        let signal = if fulfilled {
+            Resume::Next(value)
+        } else {
+            Resume::Throw(value)
+        };
+        let key = Rc::as_ptr(obj) as usize;
+        self.drive_async(key, promise, signal, draining);
     }
 
     /// Compile a regular expression and build a RegExp object (its metadata stored as own props,

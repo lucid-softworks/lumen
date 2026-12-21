@@ -4,6 +4,7 @@
 use crate::{Completion, Engine};
 
 mod async_context;
+mod promise_hooks;
 
 fn run(src: &str) -> String {
     match Engine::new().eval(src, false).expect("parse") {

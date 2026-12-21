@@ -1,0 +1,526 @@
+// Async stores use the engine's opaque context. Resource IDs and lifecycle observation are
+// separate, so enabling AsyncLocalStorage does not enable promise hooks or disable fast paths.
+const __asyncContext = (() => {
+  const ops = globalThis.__asyncContextOps;
+  delete globalThis.__asyncContextOps;
+
+  const hooks = new Set();
+  const promiseHooks = new Set();
+  const pendingDestroy = [];
+  const trackedDestroy = new Set();
+  const stack = [];
+  let nextId = 1;
+  let current = { id: 1, trigger: 0, resource: {}, job: 0 };
+  let deliveringDestroy = false;
+  let pendingHookUpdate = false;
+  let domainErrorHandler;
+  const managedResourceKey = Symbol("managedResource");
+
+  function executionInfo() {
+    const job = ops.currentJob();
+    return job !== 0 && current.job !== job
+      ? { id: 0, trigger: 0, resource: undefined }
+      : current;
+  }
+
+  function argumentError(name, expected) {
+    const error = new TypeError(`The "${name}" argument must be ${expected}`);
+    error.code = "ERR_INVALID_ARG_TYPE";
+    return error;
+  }
+
+  function checkFunction(callback, name = "fn") {
+    if (typeof callback !== "function") throw argumentError(name, "of type function");
+  }
+
+  function fatalHook(error) {
+    process.stderr.write(String(error.stack || error) + "\n");
+    process.exit(1);
+  }
+
+  function emit(name, ...args) {
+    for (const hook of Array.from(hooks)) {
+      const callback = hook[name];
+      if (callback) {
+        try {
+          Reflect.apply(callback, hook, args);
+        } catch (error) {
+          fatalHook(error);
+        }
+      }
+    }
+  }
+
+  function emitPromise(name, ...args) {
+    // The engine collects exceptions for delivery after the microtask checkpoint. One failing
+    // subscriber must not prevent the other subscribers from observing this event.
+    for (const hook of Array.from(promiseHooks)) {
+      const callback = hook[name];
+      if (callback) {
+        try {
+          Reflect.apply(callback, undefined, args);
+        } catch (error) {
+          rawQueueMicrotask(() => { throw error; });
+        }
+      }
+    }
+  }
+
+  function hasDestroyHook() {
+    for (const hook of hooks) {
+      if (hook.destroy) return true;
+    }
+    return false;
+  }
+
+  function promiseInfo(promise, parent) {
+    let info = ops.promiseData(promise);
+    if (info === undefined) {
+      const parentInfo = parent === undefined ? undefined : ops.promiseData(parent);
+      info = { id: ++nextId, trigger: parentInfo ? parentInfo.id : executionInfo().id };
+      ops.setPromiseData(promise, info);
+      if (hasDestroyHook()) {
+        trackedDestroy.add(info.id);
+        ops.trackPromise(promise, info.id);
+      }
+      emit("init", info.id, "PROMISE", info.trigger, promise);
+    }
+    return info;
+  }
+
+  const engineHooks = {
+    init(promise, parent) {
+      if (hooks.size) promiseInfo(promise, parent);
+      emitPromise("init", promise, parent);
+    },
+    before(promise) {
+      const info = hooks.size ? promiseInfo(promise) : undefined;
+      stack.push(current);
+      if (info) {
+        current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob() };
+      }
+      emit("before", current.id);
+      emitPromise("before", promise);
+    },
+    after(promise) {
+      try {
+        emitPromise("after", promise);
+        emit("after", current.id);
+      } finally {
+        current = stack.pop();
+        if (pendingHookUpdate && stack.length === 0) updatePromiseHooks();
+      }
+    },
+    settled(promise) {
+      if (hooks.size) emit("promiseResolve", promiseInfo(promise).id);
+      emitPromise("settled", promise);
+    },
+  };
+
+  function updatePromiseHooks() {
+    // Keep the matching after hook installed until an executing resource has unwound.
+    if (stack.length !== 0) {
+      pendingHookUpdate = true;
+      return;
+    }
+    pendingHookUpdate = false;
+    ops.setPromiseHooks(hooks.size || promiseHooks.size ? engineHooks : {});
+  }
+
+  function createHook(callbacks = {}) {
+    const hook = {};
+    for (const name of ["init", "before", "after", "destroy", "promiseResolve"]) {
+      const callback = callbacks[name];
+      if (callback !== undefined) {
+        if (typeof callback !== "function") {
+          const error = new TypeError(`hook.${name} must be a function`);
+          error.code = "ERR_ASYNC_CALLBACK";
+          throw error;
+        }
+        hook[name] = callback;
+      }
+    }
+    const result = {
+      enable() {
+        hooks.add(hook);
+        updatePromiseHooks();
+        return result;
+      },
+      disable() {
+        hooks.delete(hook);
+        updatePromiseHooks();
+        return result;
+      },
+    };
+    return result;
+  }
+
+  function addPromiseHook(callbacks = {}) {
+    const hook = {};
+    for (const name of ["init", "before", "after", "settled"]) {
+      const callback = callbacks[name];
+      if (callback !== undefined) {
+        checkFunction(callback, name);
+        if (Object.prototype.toString.call(callback) === "[object AsyncFunction]") {
+          const error = new TypeError("Promise hook callbacks must be synchronous");
+          error.code = "ERR_INVALID_ARG_TYPE";
+          throw error;
+        }
+        hook[name] = callback;
+      }
+    }
+    promiseHooks.add(hook);
+    updatePromiseHooks();
+    return () => {
+      promiseHooks.delete(hook);
+      updatePromiseHooks();
+    };
+  }
+
+  const v8PromiseHooks = {
+    createHook: addPromiseHook,
+    onInit(init) {
+      checkFunction(init, "init");
+      return addPromiseHook({ init });
+    },
+    onBefore(before) {
+      checkFunction(before, "before");
+      return addPromiseHook({ before });
+    },
+    onAfter(after) {
+      checkFunction(after, "after");
+      return addPromiseHook({ after });
+    },
+    onSettled(settled) {
+      checkFunction(settled, "settled");
+      return addPromiseHook({ settled });
+    },
+  };
+
+  function queueDestroy(id) {
+    const tracked = trackedDestroy.delete(id);
+    if (hasDestroyHook() || tracked) pendingDestroy.push(id);
+  }
+
+  function checkpoint() {
+    if (deliveringDestroy) return;
+    deliveringDestroy = true;
+    try {
+      for (const id of ops.takeDestroyed()) {
+        if (trackedDestroy.delete(id)) emit("destroy", id);
+      }
+      while (pendingDestroy.length) {
+        const batch = pendingDestroy.splice(0);
+        for (const id of batch) {
+          trackedDestroy.delete(id);
+          emit("destroy", id);
+        }
+      }
+      for (const error of ops.takeErrors()) {
+        rawQueueMicrotask(() => { throw error; });
+      }
+    } finally {
+      deliveringDestroy = false;
+    }
+  }
+
+  class AsyncResource {
+    #context;
+    #info;
+
+    constructor(type, options = {}) {
+      if (typeof type !== "string") throw argumentError("type", "of type string");
+      if (type.length === 0 && hooks.size) {
+        const error = new TypeError("The type must not be an empty string");
+        error.code = "ERR_ASYNC_TYPE";
+        throw error;
+      }
+      if (typeof options === "number") options = { triggerAsyncId: options };
+      if (options === null || typeof options !== "object") {
+        throw argumentError("options", "of type object");
+      }
+      const trigger = options.triggerAsyncId === undefined ? executionInfo().id : options.triggerAsyncId;
+      if (!Number.isSafeInteger(trigger) || trigger < -1) {
+        const error = new RangeError("Invalid triggerAsyncId");
+        error.code = "ERR_INVALID_ASYNC_ID";
+        throw error;
+      }
+      const resource = options[managedResourceKey] || this;
+      this.#context = ops.capture();
+      this.#info = { id: ++nextId, trigger, resource };
+      if (hasDestroyHook()) {
+        trackedDestroy.add(this.#info.id);
+        if (!options.requireManualDestroy) ops.trackResource(this, this.#info.id);
+      }
+      emit("init", this.#info.id, type, trigger, resource);
+    }
+
+    _before() {
+      stack.push(current);
+      current = { ...this.#info, job: ops.currentJob() };
+      emit("before", current.id);
+    }
+
+    _after() {
+      try {
+        emit("after", current.id);
+      } finally {
+        current = stack.pop();
+        if (pendingHookUpdate && stack.length === 0) updatePromiseHooks();
+      }
+    }
+
+    runInAsyncScope(callback, thisArg, ...args) {
+      checkFunction(callback);
+      const previous = ops.exchange(this.#context);
+      this._before();
+      try {
+        return Reflect.apply(callback, thisArg, args);
+      } finally {
+        this._after();
+        ops.exchange(previous);
+      }
+    }
+
+    bind(callback, thisArg) {
+      checkFunction(callback);
+      const resource = this;
+      const fixedThis = arguments.length > 1;
+      function bound(...args) {
+        return resource.runInAsyncScope(callback, fixedThis ? thisArg : this, ...args);
+      }
+      Object.defineProperty(bound, "length", { value: callback.length });
+      bound.asyncResource = resource;
+      return bound;
+    }
+
+    emitDestroy() {
+      queueDestroy(this.#info.id);
+      return this;
+    }
+
+    asyncId() { return this.#info.id; }
+    triggerAsyncId() { return this.#info.trigger; }
+
+    static bind(callback, type, thisArg) {
+      checkFunction(callback);
+      const resourceType = type === undefined ? callback.name || "bound-anonymous-fn" : type;
+      const resource = new AsyncResource(resourceType);
+      return arguments.length > 2 ? resource.bind(callback, thisArg) : resource.bind(callback);
+    }
+  }
+
+  function currentStores() {
+    const context = ops.capture();
+    return context instanceof Map ? context : undefined;
+  }
+
+  class AsyncLocalStorage {
+    #defaultValue;
+    #name;
+
+    constructor(options = {}) {
+      if (options === null || typeof options !== "object") {
+        throw argumentError("options", "of type object");
+      }
+      this.#defaultValue = options.defaultValue;
+      this.#name = options.name === undefined ? "" : String(options.name);
+    }
+
+    get name() { return this.#name; }
+
+    getStore() {
+      const context = currentStores();
+      return context && context.has(this) ? context.get(this) : this.#defaultValue;
+    }
+
+    enterWith(store) {
+      const context = new Map(currentStores());
+      context.set(this, store);
+      ops.exchange(context);
+    }
+
+    run(store, callback, ...args) {
+      checkFunction(callback, "callback");
+      const previous = ops.capture();
+      this.enterWith(store);
+      try {
+        return Reflect.apply(callback, null, args);
+      } finally {
+        ops.exchange(previous);
+      }
+    }
+
+    exit(callback, ...args) {
+      checkFunction(callback, "callback");
+      const previous = ops.capture();
+      const context = new Map(currentStores());
+      context.delete(this);
+      ops.exchange(context);
+      try {
+        return Reflect.apply(callback, null, args);
+      } finally {
+        ops.exchange(previous);
+      }
+    }
+
+    disable() {
+      // Node removes the store from the active frame, including callbacks sharing that frame.
+      // Previously captured frames from a completed run() keep their own stores.
+      const context = currentStores();
+      if (context) context.delete(this);
+    }
+
+    static bind(callback) {
+      return AsyncResource.bind(callback);
+    }
+
+    static snapshot() {
+      const resource = new AsyncResource("bound-anonymous-fn");
+      return resource.bind((callback, ...args) => {
+        checkFunction(callback);
+        return Reflect.apply(callback, undefined, args);
+      });
+    }
+  }
+
+  function routeError(error, promise) {
+    return domainErrorHandler ? domainErrorHandler(error, promise) : false;
+  }
+
+  function invokeCallback(resource, callback, thisArg, args = []) {
+    return resource.runInAsyncScope(() => {
+      try {
+        return Reflect.apply(callback, thisArg, args);
+      } catch (error) {
+        if (!routeError(error)) throw error;
+      }
+    });
+  }
+
+  const rawNextTick = process.nextTick;
+  const rawQueueMicrotask = globalThis.queueMicrotask;
+  process.nextTick = function (callback, ...args) {
+    checkFunction(callback, "callback");
+    const resource = new AsyncResource("TickObject", { requireManualDestroy: true });
+    rawNextTick(() => {
+      try {
+        invokeCallback(resource, callback, undefined, args);
+      } finally {
+        resource.emitDestroy();
+      }
+    });
+  };
+  globalThis.queueMicrotask = function (callback) {
+    checkFunction(callback, "callback");
+    const resource = new AsyncResource("Microtask", { requireManualDestroy: true });
+    rawQueueMicrotask(() => {
+      try {
+        invokeCallback(resource, callback);
+      } finally {
+        resource.emitDestroy();
+      }
+    });
+  };
+
+  ops.setLifecycle({
+    init: (type) => new AsyncResource(type, { requireManualDestroy: true }),
+    before: (resource) => resource._before(),
+    after: (resource) => resource._after(),
+    destroy: (resource) => resource.emitDestroy(),
+    checkpoint,
+    error: error => routeError(error),
+    rejection: (promise, error) => routeError(error, promise),
+  });
+
+  const exports = {
+    // Provider constants follow Node.js 24.22.1; native resource coverage differs.
+    asyncWrapProviders: Object.freeze({
+      NONE: 0,
+      DIRHANDLE: 1,
+      DNSCHANNEL: 2,
+      ELDHISTOGRAM: 3,
+      FILEHANDLE: 4,
+      FILEHANDLECLOSEREQ: 5,
+      BLOBREADER: 6,
+      FSEVENTWRAP: 7,
+      FSREQCALLBACK: 8,
+      FSREQPROMISE: 9,
+      GETADDRINFOREQWRAP: 10,
+      GETNAMEINFOREQWRAP: 11,
+      HEAPSNAPSHOT: 12,
+      HTTP2SESSION: 13,
+      HTTP2STREAM: 14,
+      HTTP2PING: 15,
+      HTTP2SETTINGS: 16,
+      HTTPINCOMINGMESSAGE: 17,
+      HTTPCLIENTREQUEST: 18,
+      LOCKS: 19,
+      JSSTREAM: 20,
+      JSUDPWRAP: 21,
+      MESSAGEPORT: 22,
+      PIPECONNECTWRAP: 23,
+      PIPESERVERWRAP: 24,
+      PIPEWRAP: 25,
+      PROCESSWRAP: 26,
+      PROMISE: 27,
+      QUERYWRAP: 28,
+      QUIC_ENDPOINT: 29,
+      QUIC_LOGSTREAM: 30,
+      QUIC_SESSION: 31,
+      QUIC_STREAM: 32,
+      QUIC_UDP: 33,
+      SHUTDOWNWRAP: 34,
+      SIGNALWRAP: 35,
+      STATWATCHER: 36,
+      STREAMPIPE: 37,
+      TCPCONNECTWRAP: 38,
+      TCPSERVERWRAP: 39,
+      TCPWRAP: 40,
+      TTYWRAP: 41,
+      UDPSENDWRAP: 42,
+      UDPWRAP: 43,
+      SIGINTWATCHDOG: 44,
+      WORKER: 45,
+      WORKERCPUPROFILE: 46,
+      WORKERCPUUSAGE: 47,
+      WORKERHEAPPROFILE: 48,
+      WORKERHEAPSNAPSHOT: 49,
+      WORKERHEAPSTATISTICS: 50,
+      WRITEWRAP: 51,
+      ZLIB: 52,
+      CHECKPRIMEREQUEST: 53,
+      PBKDF2REQUEST: 54,
+      KEYPAIRGENREQUEST: 55,
+      KEYGENREQUEST: 56,
+      KEYEXPORTREQUEST: 57,
+      ARGON2REQUEST: 58,
+      CIPHERREQUEST: 59,
+      DERIVEBITSREQUEST: 60,
+      HASHREQUEST: 61,
+      RANDOMBYTESREQUEST: 62,
+      RANDOMPRIMEREQUEST: 63,
+      SCRYPTREQUEST: 64,
+      SIGNREQUEST: 65,
+      TLSWRAP: 66,
+      VERIFYREQUEST: 67,
+    }),
+    AsyncLocalStorage,
+    AsyncResource,
+    createHook,
+    executionAsyncId: () => executionInfo().id,
+    triggerAsyncId: () => executionInfo().trigger,
+    executionAsyncResource: () => executionInfo().resource,
+  };
+  __builtins.set("async_hooks", exports);
+  return {
+    AsyncResource,
+    managedResource: (type, resource) => new AsyncResource(type, {
+      requireManualDestroy: true,
+      [managedResourceKey]: resource,
+    }),
+    invokeCallback,
+    setDomainErrorHandler(callback) { domainErrorHandler = callback; },
+    promiseHooks: v8PromiseHooks,
+  };
+})();

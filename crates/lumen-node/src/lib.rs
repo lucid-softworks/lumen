@@ -24,6 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
+mod async_context;
 mod buffer;
 mod bunhash;
 mod child;
@@ -57,6 +58,7 @@ pub fn extension() -> Extension {
         name: "node",
         globals: &[],
         namespaces: &[
+            ("__asyncContextOps", async_context::OPS),
             (
                 "__node",
                 ops![

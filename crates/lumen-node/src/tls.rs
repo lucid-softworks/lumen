@@ -40,10 +40,7 @@ fn op_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .map_err(|error| ctx.make_error("Error", error.to_string()))?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(resolve, Some(reject), decode_connect);
+    let task = TaskRegistry::register(ctx, resolve, Some(reject), decode_connect, "TLSWRAP")?;
     completions(ctx).run_blocking(task, move || {
         let result =
             lumen_tls::TlsStream::connect_with_options(tcp, &servername, &alpn, verify_peer).map(
@@ -134,10 +131,7 @@ fn op_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .collect();
     let verify_peer = !matches!(args.get(4), Some(Value::Bool(false)));
     let (resolve, reject) = callbacks(ctx, args.get(5), args.get(6))?;
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(resolve, Some(reject), decode_connect);
+    let task = TaskRegistry::register(ctx, resolve, Some(reject), decode_connect, "TLSWRAP")?;
     completions(ctx).run_blocking(task, move || {
         let result = (|| -> Result<Connected, String> {
             let addresses: Vec<_> = (host.as_str(), port)
@@ -297,13 +291,10 @@ fn op_accept(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
             )
         });
     let Some((listener, closed, certificate, private_key, alpn)) = found else {
-        CallbackQueue::enqueue(ctx.op_state(), resolve, vec![Value::Null]);
+        CallbackQueue::enqueue(ctx, resolve, vec![Value::Null]);
         return Ok(Value::Undefined);
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(resolve, Some(reject), decode_accept);
+    let task = TaskRegistry::register(ctx, resolve, Some(reject), decode_accept, "TLSWRAP")?;
     completions(ctx).run_blocking(task, move || {
         let result = match listener.accept() {
             Ok((tcp, peer)) if !closed.load(Ordering::SeqCst) => {
@@ -382,13 +373,10 @@ fn op_read(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
         .and_then(|registry| registry.sockets.get(&id))
         .map(|entry| (entry.stream.clone(), entry.closed.clone()));
     let Some((stream, closed)) = found else {
-        CallbackQueue::enqueue(ctx.op_state(), resolve, vec![Value::Null]);
+        CallbackQueue::enqueue(ctx, resolve, vec![Value::Null]);
         return Ok(Value::Undefined);
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(resolve, Some(reject), decode_read);
+    let task = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "TLSWRAP")?;
     completions(ctx).run_blocking(task, move || {
         let mut bytes = vec![0u8; 65536];
         let result = loop {
@@ -439,10 +427,7 @@ fn op_write(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     let Some(stream) = stream else {
         return Err(ctx.make_error("Error", "TLS socket is closed"));
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(resolve, Some(reject), decode_write);
+    let task = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "TLSWRAP")?;
     completions(ctx).run_blocking(task, move || {
         let result = stream
             .lock()

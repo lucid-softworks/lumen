@@ -61,6 +61,9 @@ engine as its JS backend (`backend-lumen`), with full git history.
 
 ## The runtime
 
+See [async context support](async-context.md) for context propagation, promise hooks, and Node.js
+async resource APIs.
+
 A curated `embed` API on the engine exposes just enough — native-function registration, a
 typed host-state slot, and event-loop hooks — for a runtime layer to be assembled from
 independent op crates, without leaking the interpreter's internals into the published API.

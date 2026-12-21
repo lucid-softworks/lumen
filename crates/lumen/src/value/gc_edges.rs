@@ -72,6 +72,10 @@ fn visit_reaction(reaction: &crate::interpreter::Reaction, edge: &mut dyn FnMut(
             visit_value(result, edge);
         }
         Reaction::Arithmetic(_, promise) | Reaction::Await(promise) => visit_value(promise, edge),
+        Reaction::TrackedAwait { promise, throwaway } => {
+            visit_value(promise, edge);
+            visit_value(throwaway, edge);
+        }
         Reaction::All { state, .. } => edge(state),
         Reaction::InContext(inner) => {
             let (reaction, context) = &**inner;

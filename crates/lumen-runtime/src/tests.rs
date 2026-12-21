@@ -1,3 +1,5 @@
+mod async_context;
+
 use super::*;
 use std::cell::RefCell;
 use std::io::Write;
@@ -616,7 +618,9 @@ fn spawn_blocking_completion_settles_on_the_loop() {
             let n = *payload.downcast::<u64>().expect("u64 payload");
             Ok(vec![Value::Num((n * 2) as f64)])
         },
-    );
+    )
+    .unwrap_or_else(|_| panic!("task registration failed"));
+
     // The in-flight task must hold the loop open until its completion arrives.
     rt.run_to_completion();
     assert_eq!(out.lines(), ["got 42"]);

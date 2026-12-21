@@ -600,54 +600,6 @@ __builtins.set("tty", {
   WriteStream: function () { throw new Error("node:tty streams are not supported"); },
 });
 
-// ---- node:async_hooks -------------------------------------------------------------------------
-// A no-op AsyncResource / hook surface. lumen has no async-context tracking; on-finished/raw-body
-// use `AsyncResource.bind` only to preserve context we don't model, so binding is identity.
-{
-  let nextId = 1;
-  class AsyncResource {
-    constructor(type) { this.type = type; this._id = nextId++; }
-    runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); }
-    bind(fn) { return fn; }
-    emitDestroy() { return this; }
-    asyncId() { return this._id; }
-    triggerAsyncId() { return 0; }
-    static bind(fn) { return fn; }
-  }
-  __builtins.set("async_hooks", {
-    AsyncResource,
-    // Node's async_wrap provider table (v22). The ids are static names, not live counters, so
-    // exposing the real list keeps feature-detecting consumers working.
-    asyncWrapProviders: Object.freeze({
-      NONE: 0, DIRHANDLE: 1, DNSCHANNEL: 2, ELDHISTOGRAM: 3, FILEHANDLE: 4, FILEHANDLECLOSEREQ: 5,
-      BLOBREADER: 6, FSEVENTWRAP: 7, FSREQCALLBACK: 8, FSREQPROMISE: 9, GETADDRINFOREQWRAP: 10,
-      GETNAMEINFOREQWRAP: 11, HEAPSNAPSHOT: 12, HTTP2SESSION: 13, HTTP2STREAM: 14, HTTP2PING: 15,
-      HTTP2SETTINGS: 16, HTTPINCOMINGMESSAGE: 17, HTTPCLIENTREQUEST: 18, JSSTREAM: 19, JSUDPWRAP: 20,
-      MESSAGEPORT: 21, PIPECONNECTWRAP: 22, PIPESERVERWRAP: 23, PIPEWRAP: 24, PROCESSWRAP: 25,
-      PROMISE: 26, QUERYWRAP: 27, QUIC_ENDPOINT: 28, QUIC_LOGSTREAM: 29, QUIC_PACKET: 30,
-      QUIC_SESSION: 31, QUIC_STREAM: 32, QUIC_UDP: 33, SHUTDOWNWRAP: 34, SIGNALWRAP: 35,
-      STATWATCHER: 36, STREAMPIPE: 37, TCPCONNECTWRAP: 38, TCPSERVERWRAP: 39, TCPWRAP: 40,
-      TTYWRAP: 41, UDPSENDWRAP: 42, UDPWRAP: 43, SIGINTWATCHDOG: 44, WORKER: 45,
-      WORKERHEAPSNAPSHOT: 46, WORKERHEAPSTATISTICS: 47, WRITEWRAP: 48, ZLIB: 49,
-      CHECKPRIMEREQUEST: 50, PBKDF2REQUEST: 51, KEYPAIRGENREQUEST: 52, KEYGENREQUEST: 53,
-      KEYEXPORTREQUEST: 54, CIPHERREQUEST: 55, DERIVEBITSREQUEST: 56, HASHREQUEST: 57,
-      RANDOMBYTESREQUEST: 58, RANDOMPRIMEREQUEST: 59, SCRYPTREQUEST: 60, SIGNREQUEST: 61,
-      TLSWRAP: 62, VERIFYREQUEST: 63,
-    }),
-    executionAsyncId: () => 0,
-    triggerAsyncId: () => 0,
-    executionAsyncResource: () => ({}),
-    createHook: () => ({ enable() { return this; }, disable() { return this; } }),
-    AsyncLocalStorage: class AsyncLocalStorage {
-      run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
-      getStore() { return this._store; }
-      enterWith(store) { this._store = store; }
-      exit(cb, ...args) { const prev = this._store; this._store = undefined; try { return cb(...args); } finally { this._store = prev; } }
-      disable() { this._store = undefined; }
-    },
-  });
-}
-
 // ---- node:zlib --------------------------------------------------------------------------------
 // Real gzip/deflate/Brotli/Zstd/crc32 over shared native codec ops: sync, async-callback, and
 // Transform-stream forms, plus the full constants/codes tables.
