@@ -60,6 +60,7 @@ pub fn extension() -> Extension {
             (
                 "__node",
                 ops![
+                    "vmTimeout" (2) => op_vm_timeout,
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
@@ -69,11 +70,16 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "vmHas" (2) => op_vm_has,
+                    "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
+                    "heapGraph" (0) => op_heap_graph,
                     "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
                     "glibcVersionRuntime" (0) => op_glibc_version_runtime,
                     "enableCompileCache" (1) => op_enable_compile_cache,
+                    "enableErrorStackLimits" (1) => op_enable_error_stack_limits,
+                    "errorFrames" (1) => op_error_frames,
                     "getCompileCacheDir" (0) => op_get_compile_cache_dir,
                     "pathNormalizePosix" (1) => path_posix::op_normalize,
                     "pathJoinPosix" (0) => path_posix::op_join,
@@ -212,6 +218,25 @@ fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     Ok(Value::Bool(Path::new(&p).is_file()))
 }
 
+fn op_vm_timeout(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [callback, Value::Num(ms), ..] = args else {
+        return Err(ctx.make_error("TypeError", "Expected a numeric timeout"));
+    };
+    if ms.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(ms) {
+        return Err(ctx.make_error("RangeError", "timeout must be a positive uint32"));
+    }
+    ctx.invoke_with_timeout(callback.clone(), *ms as u32)
+        .unwrap_or_else(|| {
+            let error = ctx.make_error("Error", format!("Script execution timed out after {ms}ms"));
+            ctx.member_set(
+                &error,
+                "code",
+                Value::Str("ERR_SCRIPT_EXECUTION_TIMEOUT".into()),
+            )?;
+            Err(error)
+        })
+}
+
 fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let names = match args {
         [cutoff, Value::Num(limit), ..] => ctx.stack_frame_names_above(cutoff, *limit as usize),
@@ -226,8 +251,23 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     ))
 }
 
+fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(true))
+}
+
+fn op_vm_get(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    match args {
+        [target, key, ..] => ctx.sandbox_get(target, key),
+        _ => Ok(Value::Undefined),
+    }
+}
+
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ctx.collect_garbage_for_host() as f64))
+}
+
+fn op_heap_graph(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(ctx.heap_graph())
 }
 
 fn op_heap_object_count(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -862,6 +902,24 @@ fn op_statfs(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
         Err(err)
     }
+}
+
+fn op_enable_error_stack_limits(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some(ctor) = args.first() {
+        ctx.enable_error_stack_limits_for_host(ctor);
+    }
+    Ok(Value::Undefined)
+}
+
+fn op_error_frames(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|v| ctx.error_frames_for_host(v))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_get_compile_cache_dir(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

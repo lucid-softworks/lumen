@@ -3,6 +3,7 @@
 //! Node ecosystem (morgan et al.) to log and time; the fuller `node:process` surface is layered
 //! on in lumen-node.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::time::Instant;
 
@@ -502,6 +503,11 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     std::process::exit(code);
 }
 
+/// CLI ticks run before the unhandled-rejection checkpoint. Other embedders
+/// retain the regular callback-queue ordering.
+#[derive(Default)]
+pub(crate) struct CliNextTicks(pub(crate) VecDeque<(Value, Vec<Value>)>);
+
 /// Queued on the loop's callback queue: runs next turn, before timers. (Node runs nextTick
 /// callbacks even sooner — between microtask checkpoints — but "before any timer" is the
 /// part programs rely on; noted as a deliberate approximation.)
@@ -511,7 +517,11 @@ fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    if let Some(ticks) = ctx.host_mut::<CliNextTicks>() {
+        ticks.0.push_back((callback, extra));
+    } else {
+        CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    }
     Ok(Value::Undefined)
 }
 

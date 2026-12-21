@@ -156,6 +156,21 @@ the system SQLite library with `bun:sqlite`. On Linux, make sure the dynamic
 loader can find `libsqlite3.so.0`. On NixOS, include the SQLite library directory
 in `LD_LIBRARY_PATH` when running the CLI or SQLite tests.
 
+SQLite 3.54.0 can recompile a cached statement after each parameter change.
+For example, with a unique index on `t(g, pos)`, SQLite recompiled
+`SELECT id FROM t WHERE g=? ORDER BY pos` on all 100 executions in a direct
+SQLite test. The same test on 3.53.3 recorded zero recompilations. Omitting
+`ORDER BY pos` also recorded zero on both versions. This can increase query
+latency even when `db.query()` returns the same statement.
+
+When comparing results, check the library loaded by the running process with
+`db.query("SELECT sqlite_version() AS version").get().version`. Run each library
+in a separate process with the same Lumen binary. The
+[reproduction in #231](https://github.com/lucid-softworks/lumen/issues/231)
+includes the schema and control queries. To isolate SQLite's own work, read
+`SQLITE_STMTSTATUS_REPREPARE` with `sqlite3_stmt_status` after repeatedly
+resetting, binding and stepping the same prepared statement.
+
 Windows x86_64 builds publish the standalone engine only, as
 `lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
 [release assets](https://github.com/lucid-softworks/lumen/releases) and run it with

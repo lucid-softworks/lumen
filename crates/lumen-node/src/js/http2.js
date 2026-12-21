@@ -96,6 +96,7 @@ class ClientHttp2Stream extends Duplex {
     this.rstCode = 0;
     this.closed = false;
     this.destroyed = false;
+    this._queuedData = [];
     this._headersEnded = !!options.endStream;
   }
 
@@ -115,11 +116,18 @@ class ClientHttp2Stream extends Duplex {
     if (!this.closed) {
       this.rstCode = code >>> 0;
       const payload = Buffer.alloc(4);
-      payload.writeUInt32BE(this.rstCode, 0);
-      this.session._writeFrame(3, 0, this.id, payload);
+      new DataView(payload.buffer, payload.byteOffset, 4).setUint32(0, this.rstCode);
+      if (!this._queuedData) this.session._writeFrame(3, 0, this.id, payload);
       this._finish();
     }
     return this;
+  }
+
+  destroy(error) {
+    if (this.closed) return this;
+    this.destroyed = true;
+    if (error) queueMicrotask(() => this.emit("error", error));
+    return this.close(constants.NGHTTP2_CANCEL);
   }
 
   _finish() {
@@ -127,6 +135,12 @@ class ClientHttp2Stream extends Duplex {
     this.closed = true;
     this.push(null);
     this.session._streams.delete(this.id);
+    this.session._waiting.delete(this.id);
+    if (this._queuedData) {
+      for (const {callback} of this._queuedData) queueMicrotask(() => callback(new Error("HTTP/2 stream closed")));
+      this._queuedData = [];
+    }
+    this.session._drainRequests();
     queueMicrotask(() => this.emit("close"));
   }
 }
@@ -145,6 +159,7 @@ class ClientHttp2Session extends EventEmitter {
     this._decoder = new codec.FrameDecoder();
     this._hpack = new codec.Hpack();
     this._streams = new Map();
+    this._waiting = new Map();
     this._pending = [];
     this._nextStreamId = 1;
     this._continuation = null;
@@ -179,6 +194,7 @@ class ClientHttp2Session extends EventEmitter {
     const pending = this._pending;
     this._pending = [];
     for (const send of pending) send();
+    this._drainRequests();
     this.emit("connect", this, this.socket);
   }
 
@@ -193,9 +209,23 @@ class ClientHttp2Session extends EventEmitter {
     if (normalized[":authority"] === undefined) normalized[":authority"] = new URL(this.origin).host;
     const clientStream = new ClientHttp2Stream(this, id, normalized, options);
     this._streams.set(id, clientStream);
-    const send = () => this._sendHeaders(id, normalized, !!options.endStream);
-    if (this.connecting) this._pending.push(send); else send();
+    this._waiting.set(id, clientStream);
+    this._drainRequests();
     return clientStream;
+  }
+
+  _drainRequests() {
+    if (this.connecting || this.destroyed || this.closed) return;
+    // Map iteration preserves request order. Only streams that have sent
+    // HEADERS count against the peer's current limit (which can be zero).
+    for (const [id, stream] of this._waiting) {
+      if (this._streams.size - this._waiting.size >= this.remoteSettings.maxConcurrentStreams) break;
+      this._waiting.delete(id);
+      const data = stream._queuedData;
+      stream._queuedData = null;
+      this._sendHeaders(id, stream.sentHeaders, stream._headersEnded);
+      for (const part of data) this._sendData(id, part.bytes, part.endStream, part.callback);
+    }
   }
 
   _sendHeaders(streamId, headers, endStream) {
@@ -213,6 +243,11 @@ class ClientHttp2Session extends EventEmitter {
   }
 
   _sendData(streamId, bytes, endStream, callback) {
+    const waiting = this._waiting.get(streamId);
+    if (waiting) {
+      waiting._queuedData.push({bytes, endStream, callback});
+      return;
+    }
     const max = this.remoteSettings.maxFrameSize || 16384;
     let offset = 0;
     do {
@@ -227,8 +262,7 @@ class ClientHttp2Session extends EventEmitter {
   _writeFrame(type, flags, streamId, payload) {
     if (this.destroyed) return;
     const frame = codec.encodeFrame(type, flags, streamId, payload);
-    // request.end() can run before secureConnect. Preserve its position after
-    // the pending HEADERS and send nothing until the preface and SETTINGS.
+    // Session control frames must follow the connection preface.
     if (this.connecting) this._pending.push(() => this.socket.write(frame));
     else this.socket.write(frame);
   }
@@ -249,6 +283,7 @@ class ClientHttp2Session extends EventEmitter {
         this.remoteSettings = { ...this.remoteSettings, ...getUnpackedSettings(frame.payload) };
         this._decoder.maxFrameSize = this.localSettings.maxFrameSize;
         this._writeFrame(4, 1, 0, Buffer.alloc(0));
+        this._drainRequests();
         this.emit("remoteSettings", this.remoteSettings);
       } else this.emit("localSettings", this.localSettings);
       return;

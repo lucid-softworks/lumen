@@ -115,6 +115,9 @@ pub(crate) fn op_worker_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Resul
         |spec, to_worker_rx, to_main_tx, stop, interrupt| {
             std::thread::Builder::new()
                 .name(format!("lumen-worker-{}", spec.thread_id))
+                // Nested CommonJS loads recurse through both Rust and JS. Reserve
+                // enough address space for the interpreter depth guard to run.
+                .stack_size(if cfg!(debug_assertions) { 512 } else { 64 } * 1024 * 1024)
                 .spawn(move || run_worker(spec, to_worker_rx, to_main_tx, stop, interrupt))
                 .map(drop)
         },

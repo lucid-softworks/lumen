@@ -69,6 +69,40 @@ Error.captureStackTrace = function captureStackTrace(target, ctorOpt) {
   return target;
 };
 
+__node.enableErrorStackLimits(Error);
+// The native accessor owns the default rendering. Interpose only in the Node runtime, so
+// plain engine users keep the original Error.prototype.stack and its brand checks.
+const nativeStack = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+const isNativeError = Error.isError;
+const formattedStacks = new WeakMap();
+let preparingStack = false;
+Object.defineProperty(Error.prototype, "stack", {
+  ...nativeStack,
+  get() {
+    if (!isNativeError(this)) return nativeStack.get.call(this);
+    if (formattedStacks.has(this)) return formattedStacks.get(this);
+    if (preparingStack) return nativeStack.get.call(this);
+    const frames = __node.errorFrames(this);
+    if (frames === undefined) return undefined;
+    preparingStack = true;
+    try {
+      const prepare = Error.prepareStackTrace;
+      let result;
+      if (typeof prepare === "function") {
+        // Use the captured frames, never the name/message getters or the stack of this getter.
+        const sites = frames.map(name => makeCallSite(name));
+        result = Reflect.apply(prepare, Error, [this, sites]);
+      } else {
+        result = nativeStack.get.call(this);
+      }
+      formattedStacks.set(this, result);
+      return result;
+    } finally {
+      preparingStack = false;
+    }
+  },
+});
+
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
 
