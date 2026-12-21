@@ -199,8 +199,13 @@ fn op_time_origin(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value,
 
 fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
-    let bytes = s.as_bytes().to_vec();
-    ctx.make_uint8array(&bytes)
+    // Lumen stores surrogate code units in the U+10F800..U+10FFFF range.
+    // Keep the direct byte path unless the input can contain that escape.
+    if s.as_bytes().contains(&0xf4) {
+        let scalars = String::from_utf16_lossy(&lumen_host::string_utf16_units(&s));
+        return ctx.make_uint8array(scalars.as_bytes());
+    }
+    ctx.make_uint8array(s.as_bytes())
 }
 
 /// `(u8array, fatal)`; the glue has already converted ArrayBuffer inputs to views.
