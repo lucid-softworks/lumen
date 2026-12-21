@@ -663,7 +663,7 @@ class ReadStream extends StreamMod.Readable {
     this.path = path;
     this.flags = o.flags || "r";
     this.bytesRead = 0;
-    this.pos = o.start || 0;
+    this.pos = o.start;
     this._end = o.end == null ? Infinity : o.end;
     this._chunk = o.highWaterMark || 65536;
     this._autoClose = o.autoClose !== false;
@@ -684,12 +684,13 @@ class ReadStream extends StreamMod.Readable {
   }
   _pump() {
     try {
-      while (this.pos <= this._end) {
+      // Without start, use the shared cursor and count end from the first byte read.
+      while ((this.pos ?? this.bytesRead) <= this._end) {
         let want = this._chunk;
-        if (this._end !== Infinity) want = Math.min(want, this._end - this.pos + 1);
-        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos, Buffer.prototype);
+        if (this._end !== Infinity) want = Math.min(want, this._end - (this.pos ?? this.bytesRead) + 1);
+        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos ?? -1, Buffer.prototype);
         if (bytes.length === 0) break;
-        this.pos += bytes.length;
+        if (this.pos != null) this.pos += bytes.length;
         this.bytesRead += bytes.length;
         this.push(bytes);
       }
