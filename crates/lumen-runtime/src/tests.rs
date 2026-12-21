@@ -276,6 +276,51 @@ fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
 }
 
 #[test]
+fn event_listener_count_filters_by_listener_identity() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const event = Symbol("data");
+        function match() {}
+        function other() {}
+        console.log(bus.listenerCount(event, match));
+        bus.once(event, match);
+        const wrapped = bus.rawListeners(event)[0];
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+        ].join(","));
+        bus.on(event, match);
+        bus.prependListener(event, match);
+        bus.on(event, other);
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+            bus.listenerCount(event, undefined),
+            bus.listenerCount(event, null),
+        ].join(","));
+        bus.removeListener(event, wrapped);
+        console.log([
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            EventEmitter.listenerCount(bus, event),
+        ].join(","));
+        bus.on("text", other);
+        console.log(bus.listenerCount("text", match));
+        "#,
+    );
+    assert_eq!(out.lines(), ["0", "1,1,1,0", "4,3,1,1,4,4", "2,0,3", "0"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_forwards_multiple_arguments_and_stops_on_throw() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -479,6 +524,29 @@ fn timer_promises_ref_false_does_not_keep_the_loop_alive() {
     "#,
     );
     assert!(out.lines().is_empty());
+}
+
+#[test]
+fn node_timers_immediate_dispose_cancels_callback() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { setImmediate } = require("node:timers");
+        const canceled = setImmediate(() => console.log("unexpected"));
+        console.log("dispose", canceled[Symbol.dispose]() === undefined);
+        canceled[Symbol.dispose]();
+        setImmediate((tag) => console.log(tag), "kept");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "dispose true",
+            "kept",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -710,6 +778,42 @@ fn node_crypto_argon2_sync_and_async_match_rfc9106() {
         "#,
     );
     assert_eq!(out.lines(), ["67 true", "true true"]);
+}
+
+#[test]
+fn node_util_parse_args_supports_negative_booleans() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { parseArgs } = require("node:util");
+        const options = { color: { type: "boolean", default: true } };
+        const opts = { allowNegative: true, options };
+        console.log(parseArgs({ ...opts, args: ["--no-color"] }).values.color);
+        console.log(parseArgs({ ...opts, args: ["--no-color", "--color"] }).values.color);
+        const token = parseArgs({ ...opts, args: ["--no-color"], tokens: true }).tokens[0];
+        console.log(token.name, token.rawName, token.value === undefined);
+        console.log(parseArgs({ allowNegative: true, strict: false, args: ["--no-other"] }).values.other);
+        console.log(parseArgs({ allowNegative: true, options: { "no-color": { type: "string" } }, args: ["--no-color=red"] }).values["no-color"]);
+        for (const config of [{ options, args: ["--no-color"] }, { ...opts, args: ["--no-color=false"] }]) {
+            try { parseArgs(config); console.log("unexpected"); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "false",
+            "true",
+            "color --no-color true",
+            "false",
+            "red",
+            "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+            "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -1066,6 +1170,36 @@ fn web_url_search_params_use_form_percent_encoding() {
             "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
         ]
     );
+}
+
+#[test]
+fn web_url_search_params_value_overloads() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const url = new URL("https://example.test/?mode=fast&mode=slow&z=last&mode=fast&nil=null&nil=other");
+        const params = url.searchParams;
+        console.log("has", params.has("mode", "slow"), params.has("mode", "missing"), params.has("mode", undefined), params.has("nil", null));
+        params.delete("mode", "fast");
+        console.log("partial", url.search);
+        params.delete("nil", null);
+        console.log("null", url.search);
+        params.delete("mode", undefined);
+        params.delete("nil");
+        console.log("all", url.search, params.delete.length, params.has.length);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "has true false true true",
+            "partial ?mode=slow&z=last&nil=null&nil=other",
+            "null ?mode=slow&z=last&nil=other",
+            "all ?z=last 1 1",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]

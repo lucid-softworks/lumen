@@ -261,7 +261,7 @@ struct Stmt {
     db_id: u32,
 }
 
-/// All live SQLite state for the process, in `OpState`. `api` is loaded lazily on the first
+/// Live SQLite state for this runtime, in `OpState`. `api` is loaded lazily on the first
 /// `Database` construction so a program that never touches `bun:sqlite` pays nothing (and never
 /// fails for a missing libsqlite3).
 #[derive(Default)]
@@ -277,6 +277,22 @@ impl SqliteState {
     fn next_id(&mut self) -> u32 {
         self.next += 1;
         self.next
+    }
+}
+
+impl Drop for SqliteState {
+    fn drop(&mut self) {
+        let Some(api) = self.api.as_ref() else {
+            return;
+        };
+        // SAFETY: the registries own the remaining live handles. Explicit closes
+        // remove their entries. The API keeps libsqlite3 loaded through this drop.
+        for (_, stmt) in self.stmts.drain() {
+            unsafe { (api.finalize)(stmt.ptr) };
+        }
+        for (_, db) in self.dbs.drain() {
+            unsafe { (api.close_v2)(db.ptr) };
+        }
     }
 }
 
