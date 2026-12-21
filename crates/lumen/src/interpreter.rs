@@ -951,7 +951,17 @@ impl GcScratch {
     }
 }
 
+// Only suspended callers keep frames alive. Weak links avoid retaining an
+// entire chain of completed async functions or JS objects.
+struct AsyncFrame {
+    name: String,
+    parent: std::rc::Weak<AsyncFrame>,
+}
+
 pub struct Interp {
+    active_async: Option<Rc<AsyncFrame>>,
+    resumed_async: Option<Rc<AsyncFrame>>,
+    parked_async: crate::fasthash::FastMap<usize, Rc<AsyncFrame>>,
     #[cfg(feature = "embed")]
     pub(crate) native_properties:
         crate::fasthash::FastMap<&'static str, Rc<crate::native::properties::Site>>,
@@ -1773,6 +1783,9 @@ impl Interp {
             interrupt: None,
             interrupt_ptr: &NO_INTERRUPT,
             host_state: Default::default(),
+            active_async: None,
+            resumed_async: None,
+            parked_async: Default::default(),
             generators: Default::default(),
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
@@ -1857,6 +1870,18 @@ impl Interp {
             match b.props.get("name").map(|p| p.value()) {
                 Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
                 _ => out.push_str("<anonymous>"),
+            }
+        }
+        // After await the original physical frames have unwound. Snapshot names
+        // now, before forwarding or handling a rejection can change the chain.
+        if let Some(frame) = &self.resumed_async {
+            out.push_str("\n    at ");
+            out.push_str(&frame.name);
+            let mut parent = frame.parent.upgrade();
+            while let Some(caller) = parent {
+                out.push_str("\n    at async ");
+                out.push_str(&caller.name);
+                parent = caller.parent.upgrade();
             }
         }
         Rc::from(out.as_str())
@@ -5175,6 +5200,7 @@ impl Interp {
                     self.shared_buffers.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);
+                    self.parked_async.remove(&ptr);
                     self.async_gens.remove(&ptr);
                     self.async_gen_busy.remove(&ptr);
                     self.async_gen_queue.remove(&ptr);
@@ -8100,6 +8126,15 @@ impl Interp {
         let promise = self.new_promise();
         // A synchronously completing async function never needs a pinned
         // coroutine entry. Only publish the coroutine if it actually suspends.
+        let frame = Rc::new(AsyncFrame {
+            name: func.name.clone().unwrap_or_else(|| "<anonymous>".into()),
+            parent: self
+                .active_async
+                .as_ref()
+                .map(Rc::downgrade)
+                .unwrap_or_default(),
+        });
+        let previous = self.active_async.replace(frame);
         self.resume_async(
             coro,
             promise.clone(),
@@ -8107,6 +8142,7 @@ impl Interp {
             false,
             true,
         );
+        self.active_async = previous;
         Ok(promise)
     }
 
@@ -8177,7 +8213,12 @@ impl Interp {
             Some(c) => c,
             None => return,
         };
+        let frame = self.parked_async.remove(&key);
+        let active = std::mem::replace(&mut self.active_async, frame.clone());
+        let resumed = std::mem::replace(&mut self.resumed_async, frame);
         self.resume_async(coro, promise, signal, draining, false);
+        self.resumed_async = resumed;
+        self.active_async = active;
     }
 
     fn resume_async(
@@ -8199,6 +8240,9 @@ impl Interp {
                 let key = Rc::as_ptr(o) as usize;
                 if initial {
                     self.gc_pin(o);
+                }
+                if let Some(frame) = &self.active_async {
+                    self.parked_async.insert(key, frame.clone());
                 }
                 self.generators.insert(key, coro);
                 // A primitive cannot be a thenable. Its internal wrapper would
