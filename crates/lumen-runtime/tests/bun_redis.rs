@@ -205,3 +205,81 @@ fn redis_client_connects_over_tls() {
     assert!(status.success());
     assert_eq!(lines, ["secure PONG"]);
 }
+
+#[test]
+fn redis_pattern_pushes_are_not_command_replies() {
+    let lines = run(r#"
+        const net = require("node:net");
+        const array = (...values) => "*" + values.length + "\r\n" + values.map(v =>
+            typeof v === "number" ? ":" + v + "\r\n" : "$" + v.length + "\r\n" + v + "\r\n").join("");
+        const server = net.createServer(socket => {
+            let commands = "";
+            socket.on("data", chunk => {
+                commands += chunk.toString();
+                if (commands.includes("PSUBSCRIBE") && commands.includes("two.*")) {
+                    commands = "";
+                    socket.write(array("psubscribe", "one.*", 1) + array("psubscribe", "two.*", 2)
+                        + array("pmessage", "one.*", "one.a", "before"));
+                } else if (commands.includes("PING")) {
+                    commands = "";
+                    const push = array("pmessage", "two.*", "two.b", "during");
+                    socket.write(push.slice(0, -3));
+                    socket.write(push.slice(-3) + array("pong", "ok"));
+                } else if (commands.includes("PUNSUBSCRIBE")) {
+                    commands = "";
+                    socket.write(array("punsubscribe", "two.*", 1) + array("punsubscribe", "one.*", 0));
+                } else if (commands.includes("LRANGE")) {
+                    commands = "";
+                    socket.write(array("pmessage", "two.*", "two.b", "ordinary"));
+                }
+            });
+        });
+        server.listen(0, "127.0.0.1", async () => {
+            const sub = new Bun.RedisClient("redis://127.0.0.1:" + server.address().port);
+            const messages = [];
+            try {
+                const count = await sub.psubscribe(["one.*", "two.*"], (...args) => messages.push(args));
+                const pong = await sub.send("PING", ["ok"]);
+                const unsub = await sub.send("PUNSUBSCRIBE", []);
+                const ordinary = await sub.send("LRANGE", ["x","0","-1"]);
+                console.log(JSON.stringify([count, messages, pong, unsub, ordinary]));
+            } catch (e) { console.log("error", e.message); }
+            finally { sub.close(); server.close(); }
+        });
+    "#);
+    assert_eq!(
+        lines,
+        [
+            r#"[2,[["before","one.a","one.*"],["during","two.b","two.*"]],["pong","ok"],["punsubscribe","one.*",0],["pmessage","two.*","two.b","ordinary"]]"#
+        ]
+    );
+}
+
+#[test]
+fn redis_raw_pattern_subscriptions_do_not_desynchronize_pings() {
+    let lines = run(r#"
+        const net = require("node:net");
+        const server = net.createServer(socket => {
+            let request = "";
+            socket.on("data", bytes => {
+                request += bytes.toString();
+                if (request.includes("PSUBSCRIBE") && request.endsWith("$1\r\n*\r\n")) {
+                    request = "";
+                    socket.write("*3\r\n$10\r\npsubscribe\r\n$1\r\n*\r\n:1\r\n");
+                } else if (request.endsWith("PING\r\n")) {
+                    request = "";
+                    socket.write("*4\r\n$8\r\npmessage\r\n$1\r\n*\r\n$1\r\nc\r\n$1\r\nm\r\n" +
+                                 "*2\r\n$4\r\npong\r\n$0\r\n\r\n");
+                }
+            });
+        });
+        server.listen(0, "127.0.0.1", async () => {
+            const sub = new Bun.RedisClient("redis://127.0.0.1:" + server.address().port);
+            try {
+                console.log(JSON.stringify(await sub.send("PSUBSCRIBE", ["*"])));
+                console.log(JSON.stringify(await sub.ping()));
+            } finally { sub.close(); server.close(); }
+        });
+    "#);
+    assert_eq!(lines, [r#"["psubscribe","*",1]"#, r#"["pong",""]"#]);
+}
