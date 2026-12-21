@@ -142,3 +142,15 @@ fn rejection_error_brand_does_not_call_custom_error_methods() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+#[test]
+fn primitive_rejection_uses_intrinsic_string() {
+    let output = run(r#"
+        process.on("uncaughtExceptionMonitor", (e, origin) => console.log(e.code, origin));
+        process.on("uncaughtException", () => {});
+        globalThis.String = () => { throw Error("replaced String"); };
+        Promise.reject(42);
+    "#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ERR_UNHANDLED_REJECTION unhandledRejection\n");
+}
