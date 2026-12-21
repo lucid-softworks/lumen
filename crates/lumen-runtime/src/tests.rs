@@ -276,6 +276,51 @@ fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
 }
 
 #[test]
+fn event_listener_count_filters_by_listener_identity() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const event = Symbol("data");
+        function match() {}
+        function other() {}
+        console.log(bus.listenerCount(event, match));
+        bus.once(event, match);
+        const wrapped = bus.rawListeners(event)[0];
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+        ].join(","));
+        bus.on(event, match);
+        bus.prependListener(event, match);
+        bus.on(event, other);
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+            bus.listenerCount(event, undefined),
+            bus.listenerCount(event, null),
+        ].join(","));
+        bus.removeListener(event, wrapped);
+        console.log([
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            EventEmitter.listenerCount(bus, event),
+        ].join(","));
+        bus.on("text", other);
+        console.log(bus.listenerCount("text", match));
+        "#,
+    );
+    assert_eq!(out.lines(), ["0", "1,1,1,0", "4,3,1,1,4,4", "2,0,3", "0"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_forwards_multiple_arguments_and_stops_on_throw() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
