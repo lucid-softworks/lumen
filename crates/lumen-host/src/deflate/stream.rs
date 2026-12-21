@@ -83,23 +83,92 @@ impl CodeReader for BitReader<'_> {
     }
 }
 
+/// A decoded span with up to 32 KiB of private DEFLATE history.
+/// The consumer can borrow the span or transfer its backing allocation
+/// to a worker in exchange for a recycled buffer.
+pub struct DecodedChunk<'a> {
+    data: &'a mut Vec<u8>,
+    start: usize,
+}
+impl DecodedChunk<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[self.start..]
+    }
+    pub fn exchange(self, mut spare: Vec<u8>) -> (Vec<u8>, usize) {
+        spare.clear();
+        spare.extend_from_slice(&self.data[self.data.len().saturating_sub(32768)..]);
+        (std::mem::replace(self.data, spare), self.start)
+    }
+}
+
 struct Window<'a> {
     data: Vec<u8>,
     sent: usize,
     limit: usize,
-    emit: &'a mut dyn FnMut(&[u8]) -> Result<(), String>,
+    emit: &'a mut dyn FnMut(DecodedChunk<'_>) -> Result<(), String>,
 }
 
 impl Window<'_> {
     fn flush(&mut self) -> Result<(), String> {
-        (self.emit)(&self.data[self.sent..])?;
+        let before = self.data.len();
+        (self.emit)(DecodedChunk {
+            data: &mut self.data,
+            start: self.sent,
+        })?;
         // Only the last 32 KiB can be referenced by subsequent matches.
         let discard = self.data.len().saturating_sub(32768);
         self.data.drain(..discard);
-        self.limit -= discard;
+        self.limit -= before - self.data.len();
         self.sent = self.data.len();
         Ok(())
     }
+}
+
+// Decode only complete tokens from the currently buffered input. Leave
+// room for two literals and a maximum match, then use the checked reader
+// for long codes, partial tokens, and the last bytes before the limit.
+fn fast(
+    reader: &mut BitReader,
+    window: &mut Window,
+    lit: &Huffman,
+    dist: &Huffman,
+) -> Result<(), String> {
+    use std::io::BufRead;
+    let out = &mut window.data;
+    let stop = window.limit.min(131072).saturating_sub(260);
+    if reader.bit_cnt > 31 || out.len() >= stop || reader.data.buffer().len() < 24 {
+        return Ok(());
+    }
+    let mut input = super::BitReader::new(reader.data.buffer());
+    input.bit_buf = reader.bit_buf as u32;
+    input.bit_cnt = reader.bit_cnt;
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(l), Some(d)) = (&lit.short, &dist.short) {
+        out.reserve((stop - out.len()).min(8192) + 40);
+        // SAFETY: short tables are constructed only on BMI2+AVX2 hosts.
+        // CHECK=true validates every distance against retained history.
+        unsafe {
+            super::short_matches::<true>(&mut input, out, l, d, 0, stop);
+        }
+    }
+    if let (Some(l), Some(d)) = (&lit.actions, &dist.actions) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("bmi2") {
+            // SAFETY: BMI2 support was detected above.
+            unsafe {
+                super::inflate_bmi2(&mut input, out, l, d, 0, stop)?;
+            }
+        } else {
+            super::inflate_words(&mut input, out, l, d, 0, stop)?;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        super::inflate_words(&mut input, out, l, d, 0, stop)?;
+    }
+    reader.bit_buf = input.bit_buf as u64;
+    reader.bit_cnt = input.bit_cnt;
+    let consumed = input.pos;
+    reader.data.consume(consumed);
+    Ok(())
 }
 
 fn inflate_block(
@@ -112,6 +181,7 @@ fn inflate_block(
         if window.data.len() >= 131072 {
             window.flush()?;
         }
+        fast(reader, window, lit, dist)?;
         let out = &mut window.data;
         let limit = window.limit;
         let sym = reader.symbol(lit)?;
@@ -151,7 +221,7 @@ fn inflate_block(
 fn inflate_to(
     reader: &mut BitReader,
     limit: usize,
-    emit: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    emit: &mut dyn FnMut(DecodedChunk<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     thread_local! {
         static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -198,9 +268,20 @@ fn inflate_to(
             }
             2 => {
                 let (lengths, split) = dynamic_lengths(reader)?;
-                let lit = Huffman::indexed(&lengths[..split])?;
-                let dist = Huffman::indexed(&lengths[split..])?;
-                inflate_block(reader, &mut window, &lit, &dist)?;
+                #[cfg(target_arch = "x86_64")]
+                if split <= 284
+                    && reader.data.buffer().len() >= 4096
+                    && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("avx2")
+                {
+                    let lit = Huffman::new(&lengths[..split]).short_table(false)?;
+                    let dist = Huffman::new(&lengths[split..]).short_table(true)?;
+                    inflate_block(reader, &mut window, &lit, &dist)?;
+                } else {
+                    inflate_indexed(reader, &mut window, &lengths, split)?;
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                inflate_indexed(reader, &mut window, &lengths, split)?;
             }
             _ => return Err("inflate: reserved block type".into()),
         }
@@ -213,12 +294,32 @@ fn inflate_to(
     }
 }
 
+fn inflate_indexed(
+    reader: &mut BitReader,
+    window: &mut Window,
+    lengths: &[u8],
+    split: usize,
+) -> Result<(), String> {
+    let lit = Huffman::indexed(&lengths[..split])?;
+    let dist = Huffman::indexed(&lengths[split..])?;
+    inflate_block(reader, window, &lit, &dist)
+}
+
 /// Stream one gzip member with bounded history and verify its trailer. The caller
 /// must keep the output private until this returns and archive integrity passes.
 pub fn gzip_stream(
     input: &mut dyn std::io::Read,
     limit: usize,
     mut emit: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    gzip_chunks(input, limit, |chunk| emit(chunk.bytes()))
+}
+
+/// Like gzip_stream, with ownership transfer for pipelined consumers.
+pub fn gzip_chunks(
+    input: &mut dyn std::io::Read,
+    limit: usize,
+    mut emit: impl FnMut(DecodedChunk<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::io::Read;
     let mut reader = BitReader::new(input);
@@ -256,8 +357,8 @@ pub fn gzip_stream(
     let mut crc = 0;
     let mut size = 0u32;
     inflate_to(&mut reader, limit, &mut |bytes| {
-        crc = crc32_from(crc, bytes);
-        size = size.wrapping_add(bytes.len() as u32);
+        crc = crc32_from(crc, bytes.bytes());
+        size = size.wrapping_add(bytes.bytes().len() as u32);
         emit(bytes)
     })?;
     reader.align_to_byte();
@@ -353,5 +454,27 @@ mod tests {
         gzip_stream(&mut data.as_slice(), 6, |_| Ok(())).unwrap();
         data[10] ^= 1;
         assert!(gzip_stream(&mut data.as_slice(), 6, |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn exchanged_buffers_preserve_history_limits_and_crc() {
+    let bytes: Vec<u8> = (0..900_000).map(|i| (i % 251) as u8).collect();
+    let gz = super::gzip_compress(&bytes);
+    for limit in [bytes.len(), bytes.len() - 1] {
+        let mut spare = Vec::new();
+        let mut out = Vec::new();
+        let res = gzip_chunks(&mut gz.as_slice(), limit, |chunk| {
+            let (data, start) = chunk.exchange(std::mem::take(&mut spare));
+            out.extend_from_slice(&data[start..]);
+            spare = data;
+            Ok(())
+        });
+        if limit == bytes.len() {
+            res.unwrap();
+            assert_eq!(out, bytes);
+        } else {
+            assert!(res.is_err());
+        }
     }
 }
