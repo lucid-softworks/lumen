@@ -6,10 +6,18 @@ on:
     branches: [main]
     paths:
       - 'crates/lumen/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
   pull_request:
     paths:
       - 'crates/lumen/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
 
 permissions:

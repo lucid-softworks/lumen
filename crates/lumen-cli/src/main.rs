@@ -13,6 +13,7 @@ mod pm;
 mod standalone;
 
 use std::io::{IsTerminal, Read};
+use std::process::ExitCode;
 
 use lumen_host::Completion;
 use lumen_repl::Repl;
@@ -113,7 +114,7 @@ fn pin_current_cpu() -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() {
+fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if std::env::var("LUMEN_CPU_AFFINITY").as_deref() == Ok("current") {
         if let Err(e) = pin_current_cpu() {
@@ -122,10 +123,11 @@ fn main() {
     }
     match standalone::embedded() {
         Ok(Some(image)) => {
-            if let Err(e) = Runtime::new().run_aot(&image) {
-                die(1, &format!("Uncaught {e}"));
+            let mut runtime = Runtime::new();
+            if let Err(e) = runtime.run_aot(&image) {
+                return report_error(1, format!("Uncaught {e}"));
             }
-            return;
+            return ExitCode::SUCCESS;
         }
         Ok(None) => {}
         Err(e) => die(1, &format!("cannot read launcher: {e}")),
@@ -146,7 +148,9 @@ fn main() {
                 other => die(2, &format!("unknown tier '{other}' (interp|bytecode|jit)")),
             });
         } else if let Some(n) = a.strip_prefix("--tier-threshold=") {
-            threshold = n.parse::<u32>().ok();
+            threshold = Some(n.parse::<u32>().unwrap_or_else(|_| {
+                die(2, &format!("invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"))
+            }));
         } else if a == "-e" || a == "--eval" {
             match args.next() {
                 Some(code) => eval_source = Some(code),
@@ -158,22 +162,22 @@ fn main() {
             if let Err(error) = pm::run(&a, args) {
                 die(1, &format!("{a} failed: {error}"));
             }
-            return;
+            return ExitCode::SUCCESS;
         } else if a == "build" {
             if let Err(e) = standalone::build(args) {
                 die(2, &format!("build failed: {e}"));
             }
-            return;
+            return ExitCode::SUCCESS;
         } else if a == "repl" && file.is_none() {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
                 "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
-            return;
+            return ExitCode::SUCCESS;
         } else if a == "-v" || a == "--version" {
             println!("lumen {}", full_version());
-            return;
+            return ExitCode::SUCCESS;
         } else {
             // First free arg is the script; the rest belong to it (visible via process.argv).
             file = Some(a);
@@ -186,11 +190,11 @@ fn main() {
         runtime.engine().set_tier_threshold(n);
     }
 
-    if let Some(code) = eval_source {
-        run_source(&mut runtime, &code);
+    let result = if let Some(code) = eval_source {
+        run_source(&mut runtime, &code)
     } else if let Some(path) = file {
         if !std::path::Path::new(&path).is_file() {
-            die(2, &format!("cannot read {path}: not a file"));
+            return report_error(2, format!("cannot read {path}: not a file"));
         }
         // ESM vs CommonJS like Node: .mjs -> module, .cjs -> commonjs, .js -> the nearest
         // package.json "type". A module runs through the import graph; CJS as `require.main`.
@@ -199,9 +203,7 @@ fn main() {
         } else {
             runtime.run_main(&path)
         };
-        if let Err(e) = result {
-            die(1, &format!("Uncaught {e}"));
-        }
+        result.map_err(|e| format!("Uncaught {e}"))
     } else if force_repl || std::io::stdin().is_terminal() {
         println!(
             "lumen {} (.help for help, .exit or Ctrl-D to quit)",
@@ -209,34 +211,43 @@ fn main() {
         );
         let stdin = std::io::stdin();
         Repl::new(runtime).run(&mut stdin.lock(), &mut std::io::stdout());
-        return;
+        return ExitCode::SUCCESS;
     } else {
         let mut src = String::new();
         if std::io::stdin().read_to_string(&mut src).is_err() {
-            die(2, "cannot read stdin");
+            return report_error(2, "cannot read stdin");
         }
-        run_source(&mut runtime, &src);
+        run_source(&mut runtime, &src)
+    };
+    if let Err(message) = result {
+        return report_error(1, message);
     }
     // All runtime resources and worker threads are cleaned up before final process exit.
     // Cached free allocation blocks can then be reclaimed with the process address space.
     drop(runtime);
     #[cfg(not(target_arch = "wasm32"))]
     lumen_host::ClassAlloc::exit(0);
+    #[cfg(target_arch = "wasm32")]
+    ExitCode::SUCCESS
 }
 
 /// Evaluate + loop to quiescence; uncaught top-level throws exit 1 (console output already
 /// streamed as the script ran).
-fn run_source(runtime: &mut Runtime, src: &str) {
+fn run_source(runtime: &mut Runtime, src: &str) -> Result<(), String> {
     match runtime.eval(src) {
-        Ok(Completion::Value(_)) => {}
-        Ok(Completion::Throw { name, message }) => {
-            if name.is_empty() {
-                die(1, &format!("Uncaught {message}"));
-            }
-            die(1, &format!("Uncaught {name}: {message}"));
+        Ok(Completion::Value(_)) => Ok(()),
+        Ok(Completion::Throw { name, message }) if name.is_empty() => {
+            Err(format!("Uncaught {message}"))
         }
-        Err(e) => die(1, &format!("SyntaxError: {} (line {})", e.message, e.line)),
+        Ok(Completion::Throw { name, message }) => Err(format!("Uncaught {name}: {message}")),
+        Err(e) => Err(format!("SyntaxError: {} (line {})", e.message, e.line)),
     }
+}
+
+// Return through main so a live Runtime drops after the diagnostic is written.
+fn report_error(code: u8, message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::from(code)
 }
 
 /// Node's entry-point module-kind rule: `.mjs` is always ESM, `.cjs` always CommonJS, and
