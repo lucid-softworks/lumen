@@ -426,6 +426,20 @@ fn net_unix_path_client_writes_to_std_peer() {
 
 // ---- node:dgram -------------------------------------------------------------------------------
 
+// Send and receive complete on independent workers. Check the send callback exactly
+// once after setup, without imposing an order relative to the peer's messages.
+fn assert_udp_exchange(out: &Captured, setup: &str, sent: &str, messages: &[&str]) {
+    let lines = out.lines();
+    let (first, rest) = lines.split_first().expect("missing UDP setup output");
+    assert_eq!(first, setup);
+    let (callbacks, received): (Vec<_>, Vec<_>) = rest
+        .iter()
+        .map(String::as_str)
+        .partition(|line| *line == sent);
+    assert_eq!(callbacks, [sent], "{lines:?}");
+    assert_eq!(received, messages);
+}
+
 #[test]
 fn dgram_loopback_echo_with_rinfo() {
     let (mut rt, out) = test_runtime();
@@ -451,14 +465,11 @@ fn dgram_loopback_echo_with_rinfo() {
         server.bind(0, "127.0.0.1");
         "#,
     );
-    assert_eq!(
-        out.lines(),
-        [
-            "listening: 127.0.0.1 IPv4 number",
-            "sent: true 4",
-            "server got: ping IPv4 true",
-            "client got: pong:ping",
-        ]
+    assert_udp_exchange(
+        &out,
+        "listening: 127.0.0.1 IPv4 number",
+        "sent: true 4",
+        &["server got: ping IPv4 true", "client got: pong:ping"],
     );
 }
 
@@ -482,9 +493,11 @@ fn dgram_connected_mode_and_offsets() {
         });
         "#,
     );
-    assert_eq!(
-        out.lines(),
-        ["remote: 127.0.0.1 IPv4 number", "err: null", "got: HELLO",]
+    assert_udp_exchange(
+        &out,
+        "remote: 127.0.0.1 IPv4 number",
+        "err: null",
+        &["got: HELLO"],
     );
 }
 
