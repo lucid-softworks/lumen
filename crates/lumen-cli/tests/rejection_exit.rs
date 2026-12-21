@@ -119,3 +119,26 @@ fn exception_handler_failures_are_not_redispatched() {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("exception handler failed"));
 }
+
+#[test]
+fn rejection_error_brand_does_not_call_custom_error_methods() {
+    let output = run(r#"
+        const reason = new TypeError("original");
+        let calls = 0;
+        Object.defineProperty(Error, Symbol.hasInstance, {
+            value() { calls++; return false; },
+        });
+        Error.isError = () => { calls++; return false; };
+        process.on("uncaughtExceptionMonitor", (e, origin) =>
+            console.log(e === reason, e.code ?? "original", origin, calls));
+        process.on("uncaughtException", () => {});
+        Promise.reject(reason);
+        setTimeout(() => Promise.reject("reason"), 0);
+    "#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"true original unhandledRejection 0\nfalse ERR_UNHANDLED_REJECTION unhandledRejection 0\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

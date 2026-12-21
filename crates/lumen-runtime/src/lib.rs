@@ -237,6 +237,7 @@ impl Runtime {
                 };
                 {
                     const ErrorClass = Error;
+                    const isError = ErrorClass.isError;
                     const hasOwn = Object.hasOwn;
                     function suppressedWebRejection(promise, reason) {
                         const h = globalThis.onunhandledrejection;
@@ -270,7 +271,7 @@ impl Runtime {
                             throw listenerError;
                         }
                         let err = reason;
-                        if (!(reason instanceof ErrorClass) &&
+                        if (!isError(reason) &&
                             !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
                             const detail = reason !== null && (typeof reason === 'object' || typeof reason === 'function')
                                 ? typeof reason : String(reason);
