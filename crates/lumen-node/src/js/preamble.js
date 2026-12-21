@@ -31,12 +31,11 @@ if (typeof globalThis.global === "undefined") {
 // deprecation machinery runs (with a `<lumen>` location) instead of crashing. `.stack` stays a
 // normal string when no custom `prepareStackTrace` hook is installed.
 Error.stackTraceLimit = 10;
-__node.enableErrorStackLimits(Error);
-const makeCallSite = (name = null) => ({
+const makeCallSite = () => ({
   getThis: () => undefined,
   getTypeName: () => null,
   getFunction: () => undefined,
-  getFunctionName: () => name,
+  getFunctionName: () => null,
   getMethodName: () => null,
   getFileName: () => "<lumen>",
   getLineNumber: () => 0,
@@ -47,8 +46,25 @@ const makeCallSite = (name = null) => ({
   isNative: () => false,
   isConstructor: () => false,
   isAsync: () => false,
-  toString: () => name || "<lumen>:0:0",
+  toString: () => "<lumen>:0:0",
 });
+Error.captureStackTrace = function (target, _ctorOpt) {
+  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, makeCallSite);
+  Object.defineProperty(target, "stack", {
+    configurable: true,
+    get() {
+      const prepare = Error.prepareStackTrace;
+      if (typeof prepare === "function") return prepare(target, sites);
+      return `${target.name || "Error"}: ${target.message || ""}\n    at <lumen>:0:0`;
+    },
+    set(value) {
+      Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
+    },
+  });
+  return target;
+};
+
+__node.enableErrorStackLimits(Error);
 // The native accessor owns the default rendering. Interpose only in the Node runtime, so
 // plain engine users keep the original Error.prototype.stack and its brand checks.
 const nativeStack = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
@@ -69,8 +85,7 @@ Object.defineProperty(Error.prototype, "stack", {
       let result;
       if (typeof prepare === "function") {
         // Use the captured frames, never the name/message getters or the stack of this getter.
-        const sites = frames.split("\n    at ").slice(1)
-          .map(name => makeCallSite(name === "<anonymous>" ? null : name));
+        const sites = frames.map(name => makeCallSite(name));
         result = Reflect.apply(prepare, Error, [this, sites]);
       } else {
         result = nativeStack.get.call(this);
@@ -82,21 +97,6 @@ Object.defineProperty(Error.prototype, "stack", {
     }
   },
 });
-Error.captureStackTrace = function (target, _ctorOpt) {
-  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, () => makeCallSite());
-  Object.defineProperty(target, "stack", {
-    configurable: true,
-    get() {
-      const prepare = Error.prepareStackTrace;
-      if (typeof prepare === "function") return prepare(target, sites);
-      return `${target.name || "Error"}: ${target.message || ""}\n    at <lumen>:0:0`;
-    },
-    set(value) {
-      Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
-    },
-  });
-  return target;
-};
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();

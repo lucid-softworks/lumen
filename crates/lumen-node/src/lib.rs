@@ -68,12 +68,12 @@ pub fn extension() -> Extension {
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "isProxy" (1) => op_is_proxy,
-                    "enableErrorStackLimits" (1) => op_enable_error_stack_limits,
-                    "errorFrames" (1) => op_error_frames,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
                     "glibcVersionRuntime" (0) => op_glibc_version_runtime,
                     "enableCompileCache" (1) => op_enable_compile_cache,
+                    "enableErrorStackLimits" (1) => op_enable_error_stack_limits,
+                    "errorFrames" (1) => op_error_frames,
                     "getCompileCacheDir" (0) => op_get_compile_cache_dir,
                     "pathNormalizePosix" (1) => path_posix::op_normalize,
                     "pathJoinPosix" (0) => path_posix::op_join,
@@ -216,24 +216,6 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
     ))
-}
-
-fn op_enable_error_stack_limits(
-    ctx: &mut Ctx,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if let Some(ctor) = args.first() {
-        ctx.enable_error_stack_limits_for_host(ctor);
-    }
-    Ok(Value::Undefined)
-}
-
-fn op_error_frames(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(args
-        .first()
-        .and_then(|v| ctx.error_frames_for_host(v))
-        .map_or(Value::Undefined, Value::str))
 }
 
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -864,6 +846,24 @@ fn op_statfs(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
         Err(err)
     }
+}
+
+fn op_enable_error_stack_limits(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some(ctor) = args.first() {
+        ctx.enable_error_stack_limits_for_host(ctor);
+    }
+    Ok(Value::Undefined)
+}
+
+fn op_error_frames(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|v| ctx.error_frames_for_host(v))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_get_compile_cache_dir(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

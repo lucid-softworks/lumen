@@ -1835,7 +1835,7 @@ impl Interp {
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Option<Rc<str>> {
+    fn capture_stack(&self) -> Option<Rc<[Option<Rc<str>>]>> {
         #[cfg(feature = "embed")]
         let limit = match self
             .host_state
@@ -1858,20 +1858,16 @@ impl Interp {
         };
         #[cfg(not(feature = "embed"))]
         let limit = usize::MAX;
-        if limit == 0 {
-            return Some(Rc::from(""));
-        }
-        let mut out = String::new();
+        let mut names = Vec::new();
         for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
-            out.push_str("\n    at ");
             let b = callee.borrow();
-            match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
-                _ => out.push_str("<anonymous>"),
-            }
+            names.push(match b.props.get("name").map(|p| p.value()) {
+                Some(Value::Str(s)) if !s.is_empty() => Some(Rc::from(&*s)),
+                _ => None,
+            });
         }
-        Some(Rc::from(out.as_str()))
+        Some(names.into())
     }
 
     pub fn throw(&self, kind: &str, message: impl Into<String>) -> Abrupt {
@@ -2229,10 +2225,13 @@ impl Interp {
 
     /// Frame lines captured when this error was created, without evaluating its JS properties.
     #[cfg(feature = "embed")]
-    pub fn error_frames_for_host(&self, value: &Value) -> Option<Rc<str>> {
+    pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
         let object = value.as_obj()?;
         match &object.borrow().exotic {
-            Exotic::Error(frames) => frames.as_ref().clone(),
+            Exotic::Error(frames) => {
+                let names = frames.as_ref().as_ref()?;
+                Some(self.make_array(names.iter().map(|name| name.clone().map_or(Value::Null, Value::str)).collect()))
+            },
             _ => None,
         }
     }
