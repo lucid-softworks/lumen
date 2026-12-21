@@ -468,8 +468,17 @@ pub(super) fn emit(
     if plan.views.active() {
         plan.views.range(a, chunk, &plan, head, jump, start, exit);
     }
+    let interrupted = a.label();
     if !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none() {
-        integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
+        integer::emit(
+            a,
+            chunk,
+            &plan,
+            &chunk.jit_ops()[head..jump],
+            start,
+            exit,
+            interrupted,
+        );
     }
     let retry = a.label();
     a.bind(start);
@@ -657,7 +666,14 @@ pub(super) fn emit(
             _ => unreachable!(),
         }
     }
+    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+    a.bytes(&(crate::jit::JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+    a.bytes(&[0x80, 0x38, 0x00]);
+    a.jcc(0x85, interrupted);
     a.jmp(start);
+    a.bind(interrupted);
+    plan.flush(a);
+    a.jmp(pcs[jump]);
     a.bind(exit);
     plan.flush(a);
     a.jmp(pcs[jump + 1]);

@@ -549,7 +549,12 @@ impl Runtime {
             self.engine.eval(source, false)
         };
         // Drain the microtask checkpoint from top-level code, but not the macrotask loop.
-        self.engine.run_microtasks();
+        if !self.engine.is_interrupted() {
+            self.engine.run_microtasks();
+        }
+        if self.engine.is_interrupted() {
+            return Ok(());
+        }
         match result {
             Ok(Completion::Value(_)) => Ok(()),
             Ok(Completion::Throw { name, message }) => Err(if name.is_empty() {
@@ -578,14 +583,23 @@ impl Runtime {
             loop {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     progressed = true;
                     self.fire(&cb, &args);
                 }
                 for (cb, args) in self.take_due_timers() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     progressed = true;
                     self.fire(&cb, &args);
                 }
                 while let Ok(done) = self.completions.try_recv() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     progressed = true;
                     self.dispatch(done);
                 }
@@ -696,14 +710,23 @@ impl Runtime {
             loop {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
                     self.fire(&cb, &args);
                 }
                 for (cb, args) in self.take_due_timers() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
                     self.fire(&cb, &args);
                 }
                 while let Ok(done) = self.completions.try_recv() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
                     self.dispatch(done);
                 }
@@ -822,16 +845,26 @@ impl Runtime {
 
     /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
     fn fire(&mut self, callback: &Value, args: &[Value]) {
-        if let Err(e) = self.engine.call_function(callback, Value::Undefined, args) {
-            self.report_uncaught(&e);
+        if self.engine.is_interrupted() {
+            return;
         }
-        self.engine.run_microtasks();
-        self.report_unhandled_rejections();
+        if let Err(e) = self.engine.call_function(callback, Value::Undefined, args) {
+            if !self.engine.is_interrupted() {
+                self.report_uncaught(&e);
+            }
+        }
+        if !self.engine.is_interrupted() {
+            self.engine.run_microtasks();
+            self.report_unhandled_rejections();
+        }
     }
 
     /// An exception escaped a loop-fired callback. Node prints and keeps the loop alive (we
     /// don't model `process.on('uncaughtException')`/exit semantics yet).
     fn report_uncaught(&mut self, error: &Value) {
+        if self.engine.is_interrupted() {
+            return;
+        }
         // HTML "report an exception": the global `onerror` handler runs first; returning `true`
         // suppresses the default report.
         let fire = self.fire_error.clone();
@@ -848,6 +881,9 @@ impl Runtime {
     /// Report promises rejected without a handler (Node prints `Uncaught (in promise) …`). Called
     /// after each microtask checkpoint; a rejection handled in the same checkpoint won't appear.
     fn report_unhandled_rejections(&mut self) {
+        if self.engine.is_interrupted() {
+            return;
+        }
         for (promise, reason) in self.engine.take_unhandled_rejections_full() {
             // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
             // suppresses the default report.

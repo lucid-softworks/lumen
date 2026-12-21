@@ -5883,6 +5883,9 @@ fn run_vm(
                 stack.push(Value::Undefined);
             }
             Op::Jump(t) => {
+                if (t as usize) < *pc {
+                    i.check_interrupt()?;
+                }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
                     *pc = t as usize;
@@ -10813,6 +10816,16 @@ pub(crate) unsafe extern "C" fn jit_pop_handler(
     sp: *mut Value,
 ) -> *mut Value {
     (*ctx).handlers.pop();
+    sp
+}
+
+/// Record an uncatchable termination abrupt completion on `ctx` (from a JIT loop safepoint).
+pub(crate) unsafe extern "C" fn jit_terminate(
+    ctx: *mut crate::jit::JitCtx,
+    _imm: u32,
+    sp: *mut Value,
+) -> *mut Value {
+    (*ctx).error = Some(Abrupt::Terminate);
     sp
 }
 

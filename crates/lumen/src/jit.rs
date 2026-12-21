@@ -493,7 +493,11 @@ pub struct JitCtx {
     pub stack_limit: *mut Value,
     #[cfg(lumen_jit)]
     pub(crate) arguments: Option<Box<kernels::arguments::Pending>>,
+    /// Points at `Interp::interrupt_ptr`'s target (`AtomicBool` byte): checked at loop back-edges.
+    pub interrupt_flag: *const u8,
 }
+
+pub(crate) const JIT_CTX_INTERRUPT_OFF: usize = std::mem::offset_of!(JitCtx, interrupt_flag);
 
 impl JitCtx {
     /// Enter a Rust helper that expects ordinary 16-byte `Value` slots. Packed slots expand
@@ -560,6 +564,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::jit_get_elem as *const () as usize,
         crate::bytecode::jit_probe_outer as *const () as usize,
         crate::bytecode::array_iterator_step::jit_step as *const () as usize,
+        crate::bytecode::jit_terminate as *const () as usize,
     ]
 }
 
@@ -734,7 +739,8 @@ pub const H_GET_ELEM: usize = 31;
 pub const H_PROBE_OUTER: usize = 32;
 #[cfg(lumen_x64)]
 pub const H_ITER_STEP: usize = 33;
-pub const N_HELPERS: usize = 34;
+pub const H_TERMINATE: usize = 34;
+pub const N_HELPERS: usize = 35;
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -1711,6 +1717,7 @@ pub fn compile(
     // miss materializes its snapshot and enters ordinary bytecode here without repeating them.
     let scheduler_plain_dispatch = has_active_null_dispatch.then(|| a.new_label());
     let l_unwind = a.new_label();
+    let l_interrupt = a.new_label();
     let l_ret_ok = a.new_label();
     let l_ret_throw = a.new_label();
     // The direct-call teardown stub (one per chunk, `bl`-reached; emitted after the epilogues).
@@ -2458,6 +2465,11 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
+                if (*t as usize) < pc {
+                    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
+                    a.ldrb_imm(16, 16, 0);
+                    a.cbnz(16, false, l_interrupt);
+                }
                 if (*t as usize) < pc && chunk.has_affine_loop(pc) {
                     a.mov(0, 19);
                     a.movz(1, pc as u32, 0);
@@ -3867,6 +3879,15 @@ pub fn compile(
     // safe about it).
     emit_helper(&mut a, H_RETURN, 0);
     a.b(l_ret_ok);
+
+    // ---- interrupt: record uncatchable termination and exit immediately ----
+    a.bind(l_interrupt);
+    a.mov(0, 19);
+    a.movz(1, 0, 0);
+    a.mov(2, 20);
+    a.ldr_imm(16, 21, (H_TERMINATE * 8) as u32);
+    a.blr(16);
+    a.b(l_ret_throw);
 
     // ---- unwind: route a throw to the innermost try handler, or out ----
     a.bind(l_unwind);
@@ -22166,6 +22187,10 @@ fn emit_loop_chain(
         cond_virgins.clone()
     );
     emit_pass!(0..plan.cond_len, exit_b, all_virgins.clone());
+    let bail_interrupt = a.new_label();
+    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
+    a.ldrb_imm(16, 16, 0);
+    a.cbnz(16, false, bail_interrupt);
     a.b(body_l);
 
     // ---- exits and bails -------------------------------------------------------------------
@@ -22206,6 +22231,12 @@ fn emit_loop_chain(
         restore_ext(a);
     }
     a.b(pc_labels[plan.exit_pc]);
+    a.bind(bail_interrupt);
+    emit_flush(a, &all_virgins);
+    if plan.uses_ext {
+        restore_ext(a);
+    }
+    a.b(pc_labels[plan.jump_pc]);
     if plan.uses_ext {
         a.bind(pre_fail);
         restore_ext(a);
@@ -22515,6 +22546,7 @@ pub fn run(
         this_val,
         slots: slots.as_mut_ptr(),
         arguments,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22934,6 +22966,7 @@ unsafe fn run_moved_inner(
         slots: slots_ptr,
         #[cfg(lumen_jit)]
         arguments: None,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         #[cfg(target_arch = "x86_64")]
         stack_limit: if legacy.is_none() {
             slots_ptr.wrapping_add(FRAME_BUF)

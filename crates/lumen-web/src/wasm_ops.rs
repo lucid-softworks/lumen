@@ -103,6 +103,10 @@ impl Host for CtxHost<'_> {
             }
         }
     }
+
+    fn is_interrupted(&self) -> bool {
+        self.ctx.is_interrupted()
+    }
 }
 
 /// Run store function `func_addr`, moving the store (and host callbacks) out of OpState so the

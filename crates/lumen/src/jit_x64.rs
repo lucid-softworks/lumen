@@ -52,7 +52,7 @@ mod typed;
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
     H_EXEC, H_GET_PROP, H_INLINE_CLOSURE, H_NEW, H_POP_HANDLER, H_PUSH_HANDLER, H_RETURN,
-    H_SET_PROP, H_UNWIND,
+    H_SET_PROP, H_TERMINATE, H_UNWIND, JIT_CTX_INTERRUPT_OFF,
 };
 use crate::bytecode::{Chunk, Op, UpdKind};
 use std::{cell::RefCell, rc::Rc};
@@ -1737,6 +1737,7 @@ fn emit_code(
     let mut a = Asm::new();
     let pcs: Vec<_> = (0..ops.len()).map(|_| a.label()).collect();
     let unwind = a.label();
+    let interrupt = a.label();
     let ret_ok = a.label();
     let ret_throw = a.label();
     let rc_ok = layout.valid && layout.rc_strong_off <= i32::MAX as usize;
@@ -2531,6 +2532,13 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                if (*target as usize) < pc {
+                    // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
+                    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+                    a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+                    a.bytes(&[0x80, 0x38, 0x00]);
+                    a.jcc(0x85, interrupt);
+                }
                 if !numeric_loop::emit(
                     &mut a,
                     chunk,
@@ -2929,6 +2937,10 @@ fn emit_code(
     a.call_helper_ptr(H_RETURN, 0);
     a.bytes(&[0x49, 0x89, 0xc5]);
     a.jmp(ret_ok);
+
+    a.bind(interrupt);
+    a.call_helper_ptr(H_TERMINATE, 0);
+    a.jmp(ret_throw);
 
     a.bind(unwind);
     a.call_helper_pair(H_UNWIND, 0);

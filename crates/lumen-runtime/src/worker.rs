@@ -375,6 +375,7 @@ fn run_worker(
     stop: Arc<AtomicBool>,
 ) {
     let mut rt = Runtime::new();
+    rt.engine().set_interrupt_flag(Arc::clone(&stop));
     lumen_host::install(rt.engine(), &[worker_scope_extension()]);
     rt.engine().ctx().op_state().put(WorkerSelf {
         to_main: to_main_tx.clone(),
@@ -412,7 +413,14 @@ fn run_worker(
         WORKER_SCOPE_JS
     };
     if rt.engine().eval(boot, false).is_err() {
-        let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        if !stop.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        }
+        let _ = to_main_tx.send(ToMain::Exited(1));
+        return;
+    }
+
+    if stop.load(Ordering::SeqCst) {
         let _ = to_main_tx.send(ToMain::Exited(1));
         return;
     }
@@ -443,18 +451,22 @@ fn run_worker(
         rt.eval_worker_entry(&source, &spec.entry, spec.is_module)
     };
     if let Err(e) = entry_result {
-        let _ = to_main_tx.send(ToMain::Error(e));
-        if spec.is_node {
-            // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
-            let _ = to_main_tx.send(ToMain::Exited(1));
-            return;
+        if !stop.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error(e));
+            if spec.is_node {
+                // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
+                let _ = to_main_tx.send(ToMain::Exited(1));
+                return;
+            }
         }
     }
 
-    // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
-    // inbox unref'd, until nothing else is pending (a natural exit).
-    arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
-    rt.run_worker_loop(&stop);
+    if !stop.load(Ordering::SeqCst) {
+        // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
+        // inbox unref'd, until nothing else is pending (a natural exit).
+        arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
+        rt.run_worker_loop(&stop);
+    }
 
     let code = rt
         .engine()

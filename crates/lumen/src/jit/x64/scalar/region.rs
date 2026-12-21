@@ -188,6 +188,13 @@ pub(in super::super) fn emit(
         }
         match ops[pc] {
             Op::Jump(target) => {
+                if target as usize <= pc {
+                    let to_exit = region.exit(a, pcs[pc]);
+                    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+                    a.bytes(&(crate::jit::JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+                    a.bytes(&[0x80, 0x38, 0x00]);
+                    a.jcc(0x85, to_exit);
+                }
                 let to = region.target(a, target as usize, pcs);
                 a.jmp(to);
                 live = false;
