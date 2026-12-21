@@ -22,21 +22,26 @@ export LLVM_PROFDATA="$tmp/bin/llvm-profdata"
 export PGO_MARKERS="$tmp/markers"
 
 output="$tmp/nested path/profiles"
-run() {
-  local rc=0
-  bash "$dir/build-profiled-cli.sh" --portable "$output" >"$1" 2>&1 || rc=$?
-  printf '%s\n' "$rc" >"$2"
+run_build() {
+  bash "$dir/build-profiled-cli.sh" --portable "$output" >"$1" 2>&1
 }
 
-run "$tmp/first.log" "$tmp/first.status" &
+run_build "$tmp/first.log" &
 first=$!
-run "$tmp/second.log" "$tmp/second.status" &
+run_build "$tmp/second.log" &
 second=$!
-wait "$first"
-wait "$second"
+first_status=0
+second_status=0
+wait "$first" || first_status=$?
+wait "$second" || second_status=$?
 
-sort -n "$tmp/first.status" "$tmp/second.status" >"$tmp/status"
-diff -u <(printf '1\n97\n') "$tmp/status"
+case "$first_status,$second_status" in
+  1,97|97,1) ;;
+  *)
+    echo "Expected one reservation and one rejection, got $first_status,$second_status" >&2
+    cat "$tmp/first.log" "$tmp/second.log" >&2
+    exit 1 ;;
+esac
 grep -q 'refusing to mix profiles' "$tmp/first.log" "$tmp/second.log"
 grep -qx reserved "$PGO_MARKERS/tool-runs"
 test "$(wc -l <"$PGO_MARKERS/tool-runs")" -eq 1
@@ -44,8 +49,9 @@ test -d "$output/raw"
 grep -qx 'features=default' "$output/config.txt"
 
 printf 'leave unchanged\n' >"$output/sentinel"
-run "$tmp/repeat.log" "$tmp/repeat.status"
-grep -qx 1 "$tmp/repeat.status"
+repeat_status=0
+run_build "$tmp/repeat.log" || repeat_status=$?
+test "$repeat_status" -eq 1
 grep -q 'refusing to mix profiles' "$tmp/repeat.log"
 grep -qx 'leave unchanged' "$output/sentinel"
 test "$(wc -l <"$PGO_MARKERS/tool-runs")" -eq 1
