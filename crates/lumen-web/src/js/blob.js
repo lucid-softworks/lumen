@@ -105,6 +105,7 @@ class File extends Blob {
 }
 
 const kEntries = Symbol("formEntries");
+const formDataIteratorPrototype = Iterator.prototype;
 
 // A FormData entry value is either a string or a File (a Blob value is wrapped in a File).
 function toEntryValue(value, filename) {
@@ -117,6 +118,21 @@ function toEntryValue(value, filename) {
     throw new TypeError("FormData: a filename is only valid with a Blob/File value");
   }
   return String(value);
+}
+
+// The entry list can be replaced by set() or delete() between iterator steps.
+function makeFormDataIterator(form, kind) {
+  let index = 0;
+  return {
+    __proto__: formDataIteratorPrototype,
+    next() {
+      const entries = form[kEntries];
+      if (index >= entries.length) return { value: undefined, done: true };
+      const [name, value] = entries[index++];
+      const result = kind === "key" ? name : kind === "value" ? value : [name, value];
+      return { value: result, done: false };
+    },
+  };
 }
 
 class FormData {
@@ -161,20 +177,23 @@ class FormData {
     name = String(name);
     this[kEntries] = this[kEntries].filter(([n]) => n !== name);
   }
-  *entries() {
-    for (const [n, v] of this[kEntries]) yield [n, v];
+  entries() {
+    return makeFormDataIterator(this, "entry");
   }
-  *keys() {
-    for (const [n] of this[kEntries]) yield n;
+  keys() {
+    return makeFormDataIterator(this, "key");
   }
-  *values() {
-    for (const [, v] of this[kEntries]) yield v;
+  values() {
+    return makeFormDataIterator(this, "value");
   }
   forEach(callback, thisArg) {
-    for (const [n, v] of this[kEntries]) callback.call(thisArg, v, n, this);
+    for (let index = 0; index < this[kEntries].length; index++) {
+      const [name, value] = this[kEntries][index];
+      callback.call(thisArg, value, name, this);
+    }
   }
   [Symbol.iterator]() {
-    return this.entries();
+    return makeFormDataIterator(this, "entry");
   }
   get [Symbol.toStringTag]() {
     return "FormData";
