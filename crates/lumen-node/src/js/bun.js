@@ -1142,17 +1142,18 @@ function tomlParseValue(s, i) {
   if (ch === "[") {
     const arr = [];
     let j = i + 1;
-    while (j < s.length) {
-      while (j < s.length && (/\s/.test(s[j]) || s[j] === ",")) j++;
-      if (s[j] === "]") { j++; break; }
+    for (;;) {
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === "]") return [arr, j + 1];
+      if (j >= s.length) throw new SyntaxError("Unterminated TOML array");
       const [v, nj] = tomlParseValue(s, j);
       arr.push(v);
       j = nj;
       while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === ",") j++;
-      else if (s[j] === "]") { j++; break; }
+      if (s[j] === "]") return [arr, j + 1];
+      if (s[j] !== ",") throw new SyntaxError("Expected ',' or ']' in TOML array");
+      j++;
     }
-    return [arr, j];
   }
   if (ch === "{") {
     const obj = {};
