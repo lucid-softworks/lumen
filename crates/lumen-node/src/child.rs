@@ -8,7 +8,7 @@
 //! can read/write them. `kill` sends SIGKILL (std can't send arbitrary signals).
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -258,31 +258,37 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
         resolve,
         Some(reject),
-        decode_ok,
+        decode_write,
     );
     // Like a libuv write request, an in-flight write keeps the loop alive until its
     // callback settles, independently of whether the idle stdin handle is ref'd.
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stdin lock");
-        let result: Result<(), String> = match guard.as_mut() {
-            Some(stdin) => stdin
-                .write_all(&data)
-                .and_then(|()| stdin.flush())
-                .map_err(|e| format!("write: {e}")),
-            None => Err("child stdin is closed".to_string()),
-        };
+        let result = guard
+            .as_mut()
+            .map(|stdin| stdin.write_all(&data).and_then(|()| stdin.flush()));
         Box::new(result)
     });
     Ok(Value::Undefined)
 }
 
-fn decode_ok(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
+fn decode_write(
+    ctx: &mut Ctx,
+    payload: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
     match *payload
-        .downcast::<Result<(), String>>()
-        .expect("ok payload")
+        .downcast::<Option<io::Result<()>>>()
+        .expect("write payload")
     {
-        Ok(()) => Ok(vec![]),
-        Err(e) => Err(ctx.make_error("Error", e)),
+        Some(Ok(())) => Ok(vec![]),
+        Some(Err(e)) => {
+            let err = ctx.make_error("Error", format!("write: {e}"));
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                let _ = ctx.set_member(&err, "code", Value::str("EPIPE"));
+            }
+            Err(err)
+        }
+        None => Err(ctx.make_error("Error", "child stdin is closed")),
     }
 }
 
