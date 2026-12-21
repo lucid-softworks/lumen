@@ -1,19 +1,18 @@
 //! lumen-timers — the timer globals (`setTimeout`, `setInterval`, `clearTimeout`,
 //! `clearInterval`, `setImmediate`) as an op crate.
 //!
-//! The ops only mutate the [`Timers`] heap in `OpState`; nothing here sleeps, spawns, or
+//! The ops only update local state in `OpState`; nothing here sleeps, spawns, or
 //! fires. The runtime's event loop drives everything: it asks [`Timers::next_deadline`] how
 //! long it may block, and fires [`Timers::take_due`] callbacks each turn. `setImmediate`
-//! doesn't touch the heap at all — it queues on the loop's [`CallbackQueue`] for the next
-//! turn.
+//! queues on a separate callback list for the loop's immediate phase, not on the timer heap.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::time::{Duration, Instant};
 
-use lumen_host::{ops, CallbackQueue, Ctx, Extension, Value};
+use lumen_host::{ops, Ctx, Extension, Value};
 
-/// The extension a runtime installs: the five timer globals plus the [`Timers`] state.
+/// The extension a runtime installs: the timer globals and the two callback stores.
 pub fn extension() -> Extension {
     Extension {
         name: "timers",
@@ -25,9 +24,26 @@ pub fn extension() -> Extension {
             "setImmediate" (1) => op_set_immediate,
         ],
         namespaces: &[("__timers", ops!["setRef" (2) => op_set_ref])],
-        state_init: Some(|state| state.put(Timers::default())),
+        state_init: Some(|state| {
+            state.put(Timers::default());
+            state.put(Immediates::default());
+        }),
         js_init: None,
         js_init_snapshot: None,
+    }
+}
+
+/// Callbacks from setImmediate, separate from the ordinary host callback queue.
+#[derive(Default)]
+pub struct Immediates(Vec<(Value, Vec<Value>)>);
+
+impl Immediates {
+    pub fn has_pending(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub fn take(&mut self) -> Vec<(Value, Vec<Value>)> {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -205,14 +221,17 @@ fn op_clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::Undefined)
 }
 
-/// Queue for the next loop turn (after microtasks, before timers get another look).
+/// Queue for the next immediate phase.
 fn op_set_immediate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "setImmediate expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    ctx.host_mut::<Immediates>()
+        .expect("timers state installed")
+        .0
+        .push((callback, extra));
     Ok(Value::Undefined)
 }
 

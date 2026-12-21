@@ -596,17 +596,62 @@ fn node_timers_immediate_dispose_cancels_callback() {
 }
 
 #[test]
-fn next_tick_and_set_immediate_run_before_timers() {
+fn next_tick_and_set_immediate_run_before_a_future_timer() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
         &mut rt,
         r#"
-        setTimeout(() => console.log("timer"), 0);
-        setImmediate(() => console.log("immediate"));
+        const timer = setTimeout(() => console.log("unexpected timer"), 60_000);
+        setImmediate(() => {
+            console.log("immediate");
+            clearTimeout(timer);
+        });
         process.nextTick((tag) => console.log("tick", tag), 42);
         "#,
     );
-    assert_eq!(out.lines(), ["immediate", "tick 42", "timer"]);
+    assert_eq!(out.lines(), ["tick 42", "immediate"]);
+}
+
+fn wait_for_scheduled_timer_without_pumping_loop(rt: &mut Runtime, source: &str) {
+    assert!(matches!(
+        rt.engine.eval(source, false),
+        Ok(Completion::Value(_))
+    ));
+    let deadline = rt.next_timer_deadline().expect("timer scheduled");
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
+#[test]
+fn already_due_timer_runs_before_startup_immediate() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        setTimeout(() => console.log("timer"), 1);
+        setImmediate(() => console.log("immediate"));
+        process.nextTick(() => console.log("tick"));
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["tick", "timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn cleared_immediate_does_not_keep_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        const { setImmediate, clearImmediate } = require("node:timers");
+        const handle = setImmediate(() => console.log("unexpected immediate"));
+        clearImmediate(handle);
+        setTimeout(() => console.log("unexpected timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert!(out.lines().is_empty());
+    assert!(err.lines().is_empty());
 }
 
 #[test]
