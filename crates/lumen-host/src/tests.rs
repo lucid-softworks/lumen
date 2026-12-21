@@ -168,6 +168,33 @@ fn threadpool_completions_arrive() {
 }
 
 #[test]
+fn threadpool_drains_and_closes_with_a_retained_handle() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let pool = ThreadPool::new(1, tx);
+    let handle = pool.handle();
+    for id in 0..4u64 {
+        handle.spawn_blocking(id, move || Box::new(id));
+    }
+
+    let dropper = std::thread::spawn(move || {
+        drop(pool);
+        closed_tx.send(()).unwrap();
+    });
+    let closed = closed_rx.recv_timeout(std::time::Duration::from_secs(5));
+    // Release the retained handle and join even if shutdown did not signal.
+    drop(handle);
+    dropper.join().unwrap();
+    assert!(closed.is_ok(), "a retained handle must not keep the pool open");
+
+    let results: Vec<_> = rx
+        .try_iter()
+        .map(|entry| (entry.task, *entry.result.downcast::<u64>().unwrap()))
+        .collect();
+    assert_eq!(results, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+}
+
+#[test]
 fn static_glue_runs_once_and_keeps_nested_functions_alive_across_turns() {
     const GLUE: &str = r#"
         globalThis.boots++;
