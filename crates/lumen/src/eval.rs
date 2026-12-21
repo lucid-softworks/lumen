@@ -4867,6 +4867,11 @@ impl Interp {
                 fields: inst_fields,
                 field_env: inst_env,
                 derived,
+                implicit_super: derived
+                    && !class
+                        .members
+                        .iter()
+                        .any(|m| m.kind == MemberKind::Constructor),
                 instance_initializers: instance_inits,
                 private_members: priv_members,
             },

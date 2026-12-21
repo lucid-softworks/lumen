@@ -560,10 +560,18 @@ fn op_readdir_types(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
             Ok(ft) if ft.is_file() => "file",
             _ => "other",
         };
-        let pair = ctx.make_array(vec![Value::from_string(name), Value::str(kind)]);
-        items.push(pair);
+        items.push((name, kind));
     }
-    Ok(ctx.make_array(items))
+    // Only readdir requests the same Rust string order as lumen-fs.
+    // opendir and glob consume the filesystem's native order.
+    if matches!(args.get(1), Some(Value::Bool(true))) {
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let pairs = items
+        .into_iter()
+        .map(|(name, kind)| ctx.make_array(vec![Value::from_string(name), Value::str(kind)]))
+        .collect();
+    Ok(ctx.make_array(pairs))
 }
 
 /// `readlink(path)`.

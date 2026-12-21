@@ -32,13 +32,22 @@ if [[ ! -x "$pgo_profdata" ]]; then
   echo 'Install llvm-tools-preview for this Rust toolchain, or set LLVM_PROFDATA to a matching llvm-profdata.' >&2
   exit 1
 fi
-pgo_directory="$(node -e 'console.log(require("node:path").resolve(process.argv[1]))' "${1:-target/profiled-cli}")"
-# Reserve the output root rather than checking for it and then reusing it.
-mkdir -p -- "$(dirname -- "$pgo_directory")"
-if ! mkdir -- "$pgo_directory"; then
-  echo "Choose a new output directory; refusing to mix profiles in $pgo_directory" >&2
-  exit 1
-fi
+# Only parent creation is recursive. Reserve the output root in one mkdir call.
+pgo_directory="$(node --input-type=module - "${1:-target/profiled-cli}" <<'JS'
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+const directory = resolve(process.argv[2]);
+mkdirSync(dirname(directory), { recursive: true });
+try {
+  mkdirSync(directory);
+} catch (error) {
+  if (error.code !== 'EEXIST') throw error;
+  console.error('Choose a new output directory; refusing to mix profiles in ' + directory);
+  process.exit(1);
+}
+console.log(directory);
+JS
+)"
 mkdir -- "$pgo_directory/raw"
 export LUMEN_PGO_DIR="$pgo_directory"
 export CARGO_TARGET_DIR="$pgo_directory/build"

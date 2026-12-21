@@ -237,7 +237,7 @@ const nodeFs = {
   readdirSync(path, options) {
     const p = toPath(path);
     if (options && options.withFileTypes) {
-      return __node.readdirTypes(p).map(([name, kind]) => makeDirent(name, kind, p));
+      return __node.readdirTypes(p, true).map(([name, kind]) => makeDirent(name, kind, p));
     }
     const names = __fs_native.readdirSync(p);
     return encOf(options) === "buffer" ? names.map((n) => Buffer.from(n, "utf8")) : names;

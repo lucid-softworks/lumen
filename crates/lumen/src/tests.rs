@@ -7854,6 +7854,25 @@ fn arraylike_huge_length() {
     assert_eq!(run("[1,2,3].includes(3)"), "true");
 }
 #[test]
+fn subarray_forwards_only_implicit_fieldless_species() {
+    assert_eq!(
+        run(r#"
+            class Bytes extends Uint8Array {}
+            class Fields extends Uint8Array { #x = 7; get x() { return this.#x; } }
+            let calls = 0;
+            class Custom extends Uint8Array { constructor(...args) { super(...args); calls++; } }
+            const a = new Bytes([1,2,3]), b = a.subarray(1);
+            b[0] = 9;
+            const c = new Custom(3).subarray(1);
+            const d = new Fields(3).subarray(1);
+            [b instanceof Bytes, b.buffer === a.buffer, a[1], b.length,
+             c instanceof Custom, calls, d.x].join(",");
+        "#),
+        "true,true,9,2,true,2,7"
+    );
+}
+
+#[test]
 fn typed_array_intrinsic() {
     assert_eq!(
         run("var TA=Object.getPrototypeOf(Int8Array); typeof TA.prototype.at"),
@@ -9593,6 +9612,18 @@ fn async_disposable_stack() {
     );
     assert_eq!(run("var s=new AsyncDisposableStack(); s.use({[Symbol.asyncDispose](){}}); var s2=s.move(); s.disposed+','+s2.disposed"), "true,false");
 }
+#[test]
+fn byte_fill_observes_view_bounds_and_coercion() {
+    assert_eq!(
+        run("var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
+             b.fill({valueOf(){n++;return -1}},1,-1);
+             b.fill(1,4,2);
+             new Uint8ClampedArray(a.buffer,1,1).fill(2.5);
+             [n,a.join(',')].join(':')"),
+        "1:0,2,255,255,255,0,0"
+    );
+}
+
 #[test]
 fn detached_typedarray() {
     assert_eq!(
@@ -12630,6 +12661,25 @@ fn reflect_completeness() {
     assert_eq!(
         run("Reflect.getOwnPropertyDescriptor(new Proxy({a:1},{}), 'a').value"),
         "1"
+    );
+}
+
+#[test]
+fn array_integrity_preserves_holes_and_accessors() {
+    assert_eq!(
+        run(r#"
+            let seen = 0;
+            const a = [1,,3], key = Symbol();
+            a[key] = 4;
+            Object.defineProperty(a, "x", {set(v) { seen = v; }, configurable: true});
+            Object.seal(a);
+            a[0] = 8;
+            Object.freeze(a);
+            a.x = 7;
+            [a[0], 1 in a, seen, Object.isFrozen(a), Reflect.set(a,key,9),
+             Reflect.set(a,0,9), Reflect.set(a,"length",0)].join(",");
+        "#),
+        "8,false,7,true,false,false,false"
     );
 }
 

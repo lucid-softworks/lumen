@@ -1673,6 +1673,15 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             }
         }
     }
+    // Array integrity changes neither add properties nor change length.
+    // Direct arrays have no traps, so no descriptor objects are needed.
+    if let Value::Obj(o) = obj {
+        let mut object = o.borrow_mut();
+        if matches!(object.exotic, crate::value::Exotic::Array) {
+            object.props.set_array_integrity(freeze);
+            return Ok(true);
+        }
+    }
     let proxy = proxy_pair(i, obj);
     let keys: Vec<String> = if let Some((t, h)) = &proxy {
         let mut ks = Vec::new();
