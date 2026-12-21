@@ -1,6 +1,7 @@
-// Sync generators on the bytecode VM: next/return/throw protocol, state errors, scoping
-// and the forms that keep the coroutine fallback (yield*, finally, parameter expressions).
-// Expected lines were recorded from Node.js.
+// Sync generators on the bytecode VM: next/return/throw protocol, state errors, scoping,
+// for-of iterator closing, call-time parameter binding, and the forms that keep the
+// coroutine fallback (yield*, finally, parameter expressions). Expected lines were
+// recorded from Node.js.
 const out = [];
 const log = (...a) => out.push(a.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(" "));
 function tryit(name, f) { try { log(name, f()); } catch (e) { log(name, "THREW", e && e.constructor && e.constructor.name, e && e.message); } }
@@ -62,6 +63,19 @@ function* throwsLater() { yield 1; throw new RangeError("late"); }
 tryit("throws-later", () => { const g = throwsLater(); g.next(); try { g.next(); } catch (e) { log("late", e.constructor.name); } return g.next(); });
 for (let k = 0; k < 3; k++) tryit("hot-" + k, () => { let s = 0; for (const v of counter()) { if (v > 1000) break; s += v; } return s; });
 
+
+// Review regressions: an active for-of iterator must be closed when the generator returns.
+const closer = (c) => ({ [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { c.n++; return {}; } });
+tryit("forof-return-closes", () => { const c = { n: 0 }; function* g() { for (const x of closer(c)) yield x; } const it = g(); it.next(); return [it.return(42), c.n]; });
+tryit("forof-consumer-break-closes", () => { const c = { n: 0 }; function* g() { for (const x of closer(c)) yield x; } for (const v of g()) break; return c.n; });
+tryit("forof-nested-loop-closes", () => { const c = { n: 0 }; function* g() { for (const x of closer(c)) { for (let i = 0; i < 2; i++) yield i; } } const it = g(); it.next(); it.return(); return c.n; });
+tryit("forof-close-error", () => { const bad = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { throw new RangeError("close"); } }; function* g() { for (const x of bad) yield x; } const it = g(); it.next(); return it.return(1); });
+tryit("forof-throw-closes", () => { const c = { n: 0 }; function* g() { for (const x of closer(c)) yield x; } const it = g(); it.next(); try { it.throw(new Error("x")); } catch (e) {} return c.n; });
+// Review regressions: parameters are bound once, when the generator is called.
+tryit("object-param-read-once", () => { let reads = 0; function* g({ x }) { yield x; } const it = g({ get x() { return ++reads; } }); return [reads, it.next().value, reads]; });
+tryit("array-param-iterated-once", () => { let steps = 0; const src = { [Symbol.iterator]() { let i = 0; return { next() { steps++; return { value: i++, done: i > 3 }; } }; } }; function* g([a, b]) { yield a + b; } const it = g(src); const before = steps; return [before, it.next().value, steps]; });
+tryit("object-param-throws-at-call", () => { function* g({ x }) { yield x; } try { g(null); return "no-throw"; } catch (e) { return e.constructor.name; } });
+tryit("rest-param", () => { function* g(a, ...r) { yield r.length; yield a; } return [...g(1, 2, 3)]; });
 const expected = [
  "got 10",
  "got 20",
@@ -105,7 +119,16 @@ const expected = [
  "throws-later {\"done\":true}",
  "hot-0 500500",
  "hot-1 500500",
- "hot-2 500500"
+ "hot-2 500500",
+ "forof-return-closes [{\"value\":42,\"done\":true},1]",
+ "forof-consumer-break-closes 1",
+ "forof-nested-loop-closes 1",
+ "forof-close-error THREW RangeError close",
+ "forof-throw-closes 1",
+ "object-param-read-once [1,1,1]",
+ "array-param-iterated-once [2,1,2]",
+ "object-param-throws-at-call TypeError",
+ "rest-param [2,1]"
 ];
 if (out.length !== expected.length) throw new Error("length " + out.length + " !== " + expected.length);
 for (let n = 0; n < expected.length; n++) if (out[n] !== expected[n]) throw new Error("line " + n + ": " + out[n] + " !== " + expected[n]);

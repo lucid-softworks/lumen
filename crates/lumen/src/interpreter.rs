@@ -7871,8 +7871,14 @@ impl Interp {
     ) -> Result<Value, Abrupt> {
         // Fast path: a sync generator body that compiles suspends on the bytecode VM at each
         // `yield` (like async bodies at `await`), with no OS-thread coroutine.
+        // Only identifier parameters: the call has already bound them, and a compiled prologue
+        // would re-run destructuring or defaults on the first resume instead of at the call.
         if !func.is_async
             && param_seed.is_none()
+            && func
+                .params
+                .iter()
+                .all(|p| p.default.is_none() && matches!(p.pattern, crate::ast::Pattern::Ident(_)))
             && !scope.borrow().under_with
             && !matches!(self.tier, crate::bytecode::Tier::Interp)
         {
@@ -7882,13 +7888,10 @@ impl Interp {
                 } else {
                     Value::Undefined
                 };
-                let coro = crate::coroutine::Coroutine::Vm(crate::bytecode::VmCoro::new(
-                    self,
-                    chunk,
-                    scope.clone(),
-                    this_val,
-                    args,
-                ));
+                let coro = crate::coroutine::Coroutine::Vm(
+                    crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
+                        .with_strict(func.is_strict),
+                );
                 let obj = self.make_generator(false, gen_proto);
                 return self.finish_generator(obj, coro);
             }
