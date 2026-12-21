@@ -1015,6 +1015,29 @@ fn web_url_and_search_params() {
 }
 
 #[test]
+fn web_url_search_params_use_form_percent_encoding() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const chars = " !'()~*-._+";
+        const params = new URLSearchParams([[chars, chars]]);
+        console.log(params.toString(), new URLSearchParams(params.toString()).get(chars) === chars);
+        const url = new URL("https://example.test/?keep=1#part");
+        url.searchParams.append("mark", chars);
+        console.log(url.href);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "+%21%27%28%29%7E*-._%2B=+%21%27%28%29%7E*-._%2B true",
+            "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
+        ]
+    );
+}
+
+#[test]
 fn web_response_status_defaults() {
     // An explicit `undefined` status/statusText counts as absent (WebIDL) and takes the default,
     // rather than coercing to `Number(undefined)` → NaN / `String(undefined)` → "undefined". This
