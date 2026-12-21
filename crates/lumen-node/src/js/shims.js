@@ -236,14 +236,25 @@
     return obj;
   }
 
+  const numberIsFinite = Number.isFinite;
+  function stringifyPrimitive(value) {
+    switch (typeof value) {
+      case "string": return value;
+      case "number": return numberIsFinite(value) ? "" + value : "";
+      case "boolean":
+      case "bigint": return "" + value;
+      default: return "";
+    }
+  }
+
   function stringify(obj, sep = "&", eq = "=") {
     if (obj === null || typeof obj !== "object") return "";
     const pairs = [];
     for (const k of Object.keys(obj)) {
       const ek = qsEscape(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(String(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(v == null ? "" : String(v))}`);
+      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
+      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
