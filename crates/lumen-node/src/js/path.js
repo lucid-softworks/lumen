@@ -122,7 +122,9 @@ function makePath(sep, isWin) {
       p = String(p);
       let base;
       if (isWin) {
-        const parts = p.split(splitRe).filter((x) => x !== "");
+        // The drive designator is not part of the final component, even without a separator.
+        const tail = /^[A-Za-z]:/.test(p) ? p.slice(2) : p;
+        const parts = tail.split(splitRe).filter((x) => x !== "");
         base = parts.length ? parts[parts.length - 1] : "";
       } else {
         base = __node.pathBasenamePosix(p);
