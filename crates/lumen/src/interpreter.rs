@@ -1835,7 +1835,7 @@ impl Interp {
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Option<Rc<[Option<Rc<str>>]>> {
+    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
         #[cfg(feature = "embed")]
         let limit = match self
             .host_state
@@ -2223,15 +2223,22 @@ impl Interp {
         }
     }
 
-    /// Frame lines captured when this error was created, without evaluating its JS properties.
+    /// Frame names captured when this error was created, without evaluating its JS properties.
     #[cfg(feature = "embed")]
     pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
         let object = value.as_obj()?;
         match &object.borrow().exotic {
             Exotic::Error(frames) => {
                 let names = frames.as_ref().as_ref()?;
-                Some(self.make_array(names.iter().map(|name| name.clone().map_or(Value::Null, Value::str)).collect()))
-            },
+                Some(
+                    self.make_array(
+                        names
+                            .iter()
+                            .map(|name| name.clone().map_or(Value::Null, Value::str))
+                            .collect(),
+                    ),
+                )
+            }
             _ => None,
         }
     }

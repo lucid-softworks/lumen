@@ -792,12 +792,14 @@ pub enum Exotic {
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
     /// `None` means capture was disabled, distinct from a captured stack with zero frames.
-    Error(Box<Option<Rc<[Option<Rc<str>>]>>>),
+    Error(Box<Option<ErrorFrames>>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
     Proxy(Box<ProxySlots>),
 }
+
+pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
 
 impl Exotic {
     pub(crate) fn str_wrap(value: crate::lstr::LStr) -> Exotic {
@@ -808,7 +810,7 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Option<Rc<[Option<Rc<str>>]>>) -> Exotic {
+    pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
         Exotic::Error(Box::new(stack))
     }
 }

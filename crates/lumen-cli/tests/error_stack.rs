@@ -98,7 +98,8 @@ fn ordinary_errors_capture_the_limit_before_the_formatter_is_read() {
 
 #[test]
 fn frame_delimiters_in_names_do_not_create_extra_callsites() {
-    assert_script_passes(r#"
+    assert_script_passes(
+        r#"
         function capture() { return new Error(); }
         const name = "first\n    at second";
         Object.defineProperty(capture, "name", {value: name});
@@ -107,5 +108,6 @@ fn frame_delimiters_in_names_do_not_create_extra_callsites() {
         const frames = capture().stack;
         if (frames.length !== 1 || frames[0].getFunctionName() !== name) throw Error("split name");
         console.log("pass");
-    "#);
+    "#,
+    );
 }
