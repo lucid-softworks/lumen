@@ -69,6 +69,8 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "vmHas" (2) => op_vm_has,
+                    "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
                     "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
@@ -224,6 +226,17 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
     ))
+}
+
+fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(true))
+}
+
+fn op_vm_get(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    match args {
+        [target, key, ..] => ctx.sandbox_get(target, key),
+        _ => Ok(Value::Undefined),
+    }
 }
 
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
