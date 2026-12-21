@@ -437,6 +437,7 @@ function loadTypeScript(module, filename) {
 // wrapping an entry (as ts-node / pirates do) actually takes effect — real behavior, not a stub.
 const _extensions = {
   ".js": function (module, filename) {
+    if (filename.endsWith(".ts")) return loadTypeScript(module, filename);
     if ((filename.endsWith(".mjs") || filename.endsWith(".js")) && loadAsEsm(module, filename)) return;
     compileCommonJS(module, filename, __node.readText(filename));
   },
