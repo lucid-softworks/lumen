@@ -28,3 +28,20 @@ The **Confirm LLM authorship** check requires both the checked box and the model
 ## Development
 
 Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
+
+## Maintainer setup
+
+If you maintain Lumen, install the optional [PR sweep skill](.github/maintainer-skills/lumen-pr-sweep/SKILL.md) from a trusted checkout of `main`. Sign in to GitHub CLI with an account that has write access to `lucid-softworks/lumen`, then run this command from the repository root in Bash.
+
+```sh
+./scripts/install-maintainer-skills.sh
+```
+
+The installer links the skill into this checkout's `.agents/skills/` and excludes the link locally from Git. The skill is public. Cloning Lumen alone leaves it inactive. The link follows branch changes and updates with Git pulls, so use a separate worktree for untrusted PR branches.
+
+Start a new Codex session in this checkout and explicitly invoke one of these commands.
+
+- `$lumen-pr-sweep dry run` previews decisions without posting reviews or merging.
+- `$lumen-pr-sweep` reviews open PRs oldest first, skips drafts and releases, requests changes where needed, and approves and squash-merges eligible PRs once CI passes. It acts as your authenticated account. Run it again to pick up new submissions and fixes without repeating outstanding requests.
+
+To uninstall, remove the local link with `unlink .agents/skills/lumen-pr-sweep`.
