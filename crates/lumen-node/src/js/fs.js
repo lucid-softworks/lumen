@@ -230,17 +230,15 @@ const nodeFs = {
   futimesSync(fd, atime, mtime) {
     __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
   },
-  // Read a whole file descriptor to a Buffer, from position 0 (helper for readFileSync(fd)).
+  // Read through EOF from the descriptor's current position without closing it.
   readvBytes(fd) {
     const chunks = [];
     let total = 0;
-    let pos = 0;
     while (true) {
-      const bytes = __fs_native.preadSync(fd, 65536, pos);
+      const bytes = __fs_native.preadSync(fd, 65536, -1);
       if (bytes.length === 0) break;
       chunks.push(Buffer.from(bytes));
       total += bytes.length;
-      pos += bytes.length;
     }
     return Buffer.concat(chunks, total);
   },
@@ -701,6 +699,7 @@ class WriteStream extends StreamMod.Writable {
   constructor(path, options) {
     const o = normalizeStreamOpts(options);
     super();
+    this._writableState.cancelFileWrites = true;
     this.path = path;
     this.flags = o.flags || "w";
     this.bytesWritten = 0;
@@ -716,17 +715,21 @@ class WriteStream extends StreamMod.Writable {
       return;
     }
     this.on("finish", () => {
-      if (this._autoClose) process.nextTick(() => this.emit("close"));
+      if (this._autoClose) this.destroy();
     });
     process.nextTick(() => {
-      if (this.fd == null) return;
+      if (this.fd == null || this._writableState.destroyed) return;
       this.emit("open", this.fd);
-      this.emit("ready");
+      if (!this._writableState.destroyed) this.emit("ready");
     });
   }
   _write(chunk, encoding, cb) {
     try {
       const buf = toBuffer(chunk, encoding || this._encoding);
+      if (this._writableState.destroyed) {
+        cb(this._destroyedWriteError());
+        return;
+      }
       const pos = this.pos == null ? -1 : this.pos;
       const n = __fs_native.pwriteSync(this.fd, buf, pos);
       this.bytesWritten += n;
@@ -734,10 +737,16 @@ class WriteStream extends StreamMod.Writable {
       cb();
     } catch (e) { cb(e); }
   }
+  _closeOwnedFd() {
+    if (!this._ownFd || !this._autoClose || this.fd == null) return;
+    const fd = this.fd;
+    this.fd = null;
+    nodeFs.closeSync(fd);
+  }
   _final(cb) {
-    if (this._ownFd && this._autoClose && this.fd != null) {
-      try { nodeFs.closeSync(this.fd); this.fd = null; cb(); } catch (e) { cb(e); }
-    } else cb();
+    let error;
+    try { this._closeOwnedFd(); } catch (e) { error = e; }
+    cb(error);
   }
   close(cb) {
     if (cb) this.once("close", cb);
