@@ -297,10 +297,20 @@
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
       if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
-      url.host = host;
-      const colon = host.lastIndexOf(":");
-      if (colon >= 0) { url.hostname = host.slice(0, colon); url.port = host.slice(colon + 1); }
-      else url.hostname = host;
+      // A colon in a bracketed IPv6 hostname is not a port separator.
+      const bracketed = host.startsWith("[");
+      const endBracket = bracketed ? host.indexOf("]") : -1;
+      const colon = bracketed ? endBracket + 1 : host.indexOf(":");
+      const name = colon < 0 ? host : host.slice(0, colon);
+      const suffix = colon < 0 ? "" : host.slice(colon);
+      if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
+        const error = new TypeError("Invalid port in url");
+        error.code = "ERR_INVALID_ARG_VALUE";
+        throw error;
+      }
+      url.port = suffix.length > 1 ? suffix.slice(1) : null;
+      url.hostname = bracketed ? name.slice(1, -1) : name;
+      url.host = name + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
