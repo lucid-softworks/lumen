@@ -227,15 +227,18 @@ function execFile(file, args, options, callback) {
 
 function makeSyncResult(res, encoding) {
   const enc = encoding && encoding !== "buffer" ? encoding : null;
-  const stdout = Buffer.from(res.stdout);
-  const stderr = Buffer.from(res.stderr);
+  const output = res.output.map(bytes => {
+    if (bytes === null) return null;
+    const buffer = Buffer.from(bytes);
+    return enc ? buffer.toString(enc) : buffer;
+  });
   return {
     pid: 0,
     status: res.status,
     signal: null,
-    stdout: enc ? stdout.toString(enc) : stdout,
-    stderr: enc ? stderr.toString(enc) : stderr,
-    output: [null, enc ? stdout.toString(enc) : stdout, enc ? stderr.toString(enc) : stderr],
+    stdout: output[1],
+    stderr: output[2],
+    output,
   };
 }
 
@@ -288,7 +291,16 @@ function spawnSync(command, args, options) {
     cmd = shell;
   }
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync(cmd, argv, input, options.cwd);
+  const stdio = normalizeStdio(options.stdio);
+  if (Array.isArray(options.stdio)) {
+    for (let fd = 3; fd < options.stdio.length; fd++) {
+      const mode = options.stdio[fd];
+      if (mode == null || mode === "ignore") stdio.push("ignore");
+      else if (mode === "pipe" || mode === "overlapped") stdio.push("pipe");
+      else throw new TypeError("spawnSync: unsupported extra stdio entry at fd " + fd);
+    }
+  }
+  const res = __child.execSync(cmd, argv, input, options.cwd, stdio);
   return makeSyncResult(res, options.encoding);
 }
 

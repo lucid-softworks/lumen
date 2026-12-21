@@ -44,7 +44,7 @@ pub const CHILD_OPS: &[OpDecl] = ops![
     "ref" (1) => op_ref,
     "kill" (2) => op_kill,
     "closeStdin" (1) => op_close_stdin,
-    "execSync" (4) => op_exec_sync,
+    "execSync" (5) => op_exec_sync,
 ];
 
 // ---- helpers ----------------------------------------------------------------------------------
@@ -408,36 +408,101 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     let input = ctx.typed_array_bytes(args.get(2).unwrap_or(&Value::Undefined));
     let cwd = opt_string(ctx, args.get(3));
 
+    let stdio = read_string_array(ctx, args.get(4).unwrap_or(&Value::Undefined))?;
+    let mode = |index: usize| stdio.get(index).map_or("pipe", String::as_str);
     let mut command = Command::new(&cmd);
     command
         .args(&arg_list)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
+        .stdin(stdio_for(mode(0)))
+        .stdout(stdio_for(mode(1)))
+        .stderr(stdio_for(mode(2)));
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let mut child = command
-        .spawn()
+
+    let extra_modes = stdio.get(3..).unwrap_or_default();
+    #[cfg(unix)]
+    let readers = sync_pipes::prepare(&mut command, extra_modes)
         .map_err(|e| ctx.make_error("Error", format!("spawn {cmd}: {e}")))?;
-    if let Some(input) = input {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&input); // dropping stdin here signals EOF
+    #[cfg(not(unix))]
+    let readers: Vec<Option<std::fs::File>> = {
+        if extra_modes.iter().any(|mode| mode == "pipe") {
+            return Err(ctx.make_error(
+                "Error",
+                "extra spawnSync pipes are not supported on this platform",
+            ));
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| ctx.make_error("Error", format!("exec {cmd}: {e}")))?;
+        (0..extra_modes.len()).map(|_| None).collect()
+    };
+    // Start drainers before spawning the child: even thread/FD exhaustion cannot
+    // strand a child waiting for a reader. The move closure drops command's extra
+    // write descriptors before scope joins reader threads, including on failure.
+    let (output, extra) = std::thread::scope(move |scope| -> std::io::Result<_> {
+        let readers = readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .map(|mut reader| {
+                        std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let mut bytes = Vec::new();
+                            reader.read_to_end(&mut bytes).map(|_| bytes)
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut child = command.spawn()?;
+        drop(command);
+        if let (Some(mut sink), Some(input)) = (child.stdin.take(), input) {
+            if let Err(e) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _ = sink.write_all(&input);
+            }) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        let output = child.wait_with_output()?;
+        let extra = readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .map(|reader| reader.join().expect("extra pipe reader"))
+                    .transpose()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok((output, extra))
+    })
+    .map_err(|e| ctx.make_error("Error", format!("exec {cmd}: {e}")))?;
 
     let o = Value::Obj(ctx.new_object());
     let stdout = ctx.make_uint8array(&output.stdout)?;
     let stderr = ctx.make_uint8array(&output.stderr)?;
-    let _ = ctx.set_member(&o, "stdout", stdout);
-    let _ = ctx.set_member(&o, "stderr", stderr);
+    let _ = ctx.set_member(&o, "stdout", stdout.clone());
+    let _ = ctx.set_member(&o, "stderr", stderr.clone());
+    if !stdio.is_empty() {
+        let mut slots = vec![
+            Value::Null,
+            if mode(1) == "pipe" {
+                stdout
+            } else {
+                Value::Null
+            },
+            if mode(2) == "pipe" {
+                stderr
+            } else {
+                Value::Null
+            },
+        ];
+        for bytes in extra {
+            slots.push(match bytes {
+                Some(bytes) => ctx.make_uint8array(&bytes)?,
+                None => Value::Null,
+            });
+        }
+        let array = ctx.make_array(slots);
+        let _ = ctx.set_member(&o, "output", array);
+    }
     let _ = ctx.set_member(
         &o,
         "status",
@@ -448,4 +513,64 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
             .unwrap_or(Value::Null),
     );
     Ok(o)
+}
+
+// std::process exposes only stdin/stdout/stderr. Give Unix children the same numbered
+// descriptors that the caller listed, without patching the parent's descriptor table.
+#[cfg(unix)]
+mod sync_pipes {
+    use std::io;
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    extern "C" {
+        fn dup2(old: i32, new: i32) -> i32;
+    }
+
+    pub(super) fn prepare(
+        command: &mut Command,
+        modes: &[String],
+    ) -> io::Result<Vec<Option<UnixStream>>> {
+        let mut readers = Vec::with_capacity(modes.len());
+        let mut writers = Vec::new();
+        let mut reserved = Vec::new();
+        let last = i32::try_from(modes.len() + 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many child fds"))?;
+        for (i, mode) in modes.iter().enumerate() {
+            if mode != "pipe" {
+                readers.push(None);
+                continue;
+            }
+            let (reader, mut writer) = UnixStream::pair()?;
+            // spawnSync provides no input bytes for extra pipes.
+            reader.shutdown(Shutdown::Write)?;
+            while writer.as_raw_fd() <= last {
+                let higher = writer.try_clone()?;
+                reserved.push(writer);
+                writer = higher;
+            }
+            readers.push(Some(reader));
+            writers.push((writer, 3 + i as i32));
+        }
+        if !writers.is_empty() {
+            // SAFETY: post-fork, only invoke async-signal-safe dup2; all owned handles
+            // (and reservations that protect target numbers from std's error pipe) live
+            // until spawn returns. Sources above the last target cannot be clobbered.
+            unsafe {
+                command.pre_exec(move || {
+                    let _keep_alive = &reserved;
+                    for (src, dst) in &writers {
+                        if dup2(src.as_raw_fd(), *dst) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(readers)
+    }
 }
