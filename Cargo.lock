@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "corosensei",
  "mimalloc",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-cli"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen-host",
  "lumen-node",
@@ -121,28 +121,28 @@ dependencies = [
 
 [[package]]
 name = "lumen-difftest"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-fs"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-host"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-node"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen",
  "lumen-host",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-repl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen-host",
  "lumen-runtime",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-runtime"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen-fs",
  "lumen-host",
@@ -170,22 +170,22 @@ dependencies = [
 
 [[package]]
 name = "lumen-timers"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "lumen-typescript"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "lumen-wasm"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "js-sys",
  "lumen",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-web"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen",
  "lumen-host",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "test262-runner"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "lumen",
 ]
