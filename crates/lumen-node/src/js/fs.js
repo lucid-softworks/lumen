@@ -58,15 +58,45 @@ function outOfRange(name, requirement, received) {
   return err;
 }
 
+function assertBufferView(buffer) {
+  if (!ArrayBuffer.isView(buffer)) {
+    throw Object.assign(
+      new TypeError('The "buffer" argument must be an instance of Buffer, TypedArray, or DataView'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+}
+
+function resolveReadParams(buffer, offset, length, position) {
+  assertBufferView(buffer);
+  if (offset != null && typeof offset === "object") {
+    const o = offset;
+    const off = o.offset == null ? 0 : o.offset;
+    const len = o.length == null ? buffer.byteLength - off : o.length;
+    const pos = o.position == null ? null : o.position;
+    return [off, len, pos];
+  }
+  const off = offset == null ? 0 : offset;
+  const len = length == null ? buffer.byteLength - off : length;
+  const pos = position == null ? null : position;
+  return [off, len, pos];
+}
+
 function validateReadBounds(buffer, offset, length) {
+  assertBufferView(buffer);
   if (typeof offset !== "number" || !Number.isInteger(offset)) {
     throw outOfRange("offset", "an integer", offset);
   }
-  if (offset < 0 || offset > buffer.length) {
-    throw outOfRange("offset", `>= 0 && <= ${buffer.length}`, offset);
+  if (offset < 0 || offset > buffer.byteLength) {
+    throw outOfRange("offset", `>= 0 && <= ${buffer.byteLength}`, offset);
   }
-  if (typeof length !== "number" || Number.isNaN(length) || length < 0 || length > buffer.length - offset) {
-    throw outOfRange("length", `>= 0 && <= ${buffer.length - offset}`, length);
+  if (
+    typeof length !== "number" ||
+    Number.isNaN(length) ||
+    length < 0 ||
+    length > buffer.byteLength - offset
+  ) {
+    throw outOfRange("length", `>= 0 && <= ${buffer.byteLength - offset}`, length);
   }
 }
 
@@ -307,20 +337,10 @@ const nodeFs = {
     return Buffer.concat(chunks, total);
   },
   readSync(fd, buffer, offset, length, position) {
-    // Options-object overload: readSync(fd, buffer, { offset, length, position }).
-    if (offset != null && typeof offset === "object") {
-      const o = offset;
-      offset = o.offset == null ? 0 : o.offset;
-      length = o.length == null ? buffer.length - offset : o.length;
-      position = o.position == null ? null : o.position;
-    } else {
-      offset = offset == null ? 0 : offset;
-      if (length == null) length = buffer.length - offset;
-    }
-    validateReadBounds(buffer, offset, length);
-    const pos = position == null ? -1 : position;
-    const bytes = __fs_native.preadSync(fd, length, pos);
-    buffer.set(bytes, offset);
+    const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
+    validateReadBounds(buffer, off, len);
+    const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
+    new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
   },
   writeSync(fd, data, a, b, c) {
@@ -456,14 +476,19 @@ nodeFs.exists = function (path, cb) {
 nodeFs.read = function (fd, a, b, c, d, e) {
   let buffer, offset, length, position, cb;
   if (typeof a === "function") {
-    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.length; position = null;
+    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.byteLength; position = null;
   } else if (a != null && typeof a === "object" && !ArrayBuffer.isView(a)) {
-    const o = a; buffer = o.buffer || Buffer.alloc(16384);
-    offset = o.offset == null ? 0 : o.offset; length = o.length == null ? buffer.length - offset : o.length;
-    position = o.position == null ? null : o.position; cb = b;
+    buffer = a.buffer || Buffer.alloc(16384);
+    [offset, length, position] = resolveReadParams(buffer, a);
+    cb = b;
+  } else if (typeof b === "function") {
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer);
+    cb = b;
   } else {
-    buffer = a; offset = b == null ? 0 : b; length = c == null ? buffer.length - offset : c;
-    position = d == null ? null : d; cb = e;
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer, b, c, d);
+    cb = (b != null && typeof b === "object") ? c : e;
   }
   validateReadBounds(buffer, offset, length);
   process.nextTick(() => {
@@ -990,9 +1015,9 @@ class FileHandle {
     return new Promise((resolve, reject) => {
       try {
         if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
-          const o = buffer; buffer = o.buffer || Buffer.alloc(16384);
-          offset = o.offset == null ? 0 : o.offset; length = o.length == null ? buffer.length - offset : o.length;
-          position = o.position == null ? null : o.position;
+          const opts = buffer;
+          buffer = opts.buffer || Buffer.alloc(16384);
+          [offset, length, position] = resolveReadParams(buffer, opts);
         }
         const bytesRead = nodeFs.readSync(this.fd, buffer, offset, length, position);
         resolve({ bytesRead, buffer });

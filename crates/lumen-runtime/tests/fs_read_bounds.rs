@@ -114,3 +114,78 @@ fn fs_read_apis_reject_oversized_and_out_of_range_lengths() {
         _ => panic!("expected string export"),
     }
 }
+
+#[test]
+fn fs_read_apis_use_view_byte_bounds_and_preserve_position() {
+    let path =
+        std::env::temp_dir().join(format!("lumen-fs-read-view-{}.txt", std::process::id()));
+    std::fs::write(&path, "ABCDWXYZ").unwrap();
+
+    let source = r#"
+        import fs from 'node:fs';
+        const path = PATH_ARG;
+        const asText = (bytes) => Buffer.from(bytes).toString('utf8');
+        const readCb = (fd, buf, offset, length, position) =>
+            new Promise((resolve, reject) => {
+                try {
+                    fs.read(fd, buf, offset, length, position, (err, bytesRead) => {
+                        if (err) reject(err);
+                        else resolve(bytesRead);
+                    });
+                } catch (err) {
+                    reject(err);
+                }
+            });
+
+        const results = [];
+        for (const mode of ['sync', 'cb', 'handle']) {
+            const fd = mode === 'handle' ? null : fs.openSync(path, 'r');
+            const handle = mode === 'handle' ? await fs.promises.open(path, 'r') : null;
+            const doRead = async (buf, offset, length, position) => {
+                if (mode === 'sync') return fs.readSync(fd, buf, offset, length, position);
+                if (mode === 'cb') return await readCb(fd, buf, offset, length, position);
+                return (await handle.read(buf, offset, length, position)).bytesRead;
+            };
+
+            try {
+                const raw16 = new Uint8Array(8).fill(0x78);
+                const u16 = new Uint16Array(raw16.buffer, 2, 2);
+                const n16 = await doRead(u16, 0, 4, null);
+
+                const rawDv = new Uint8Array(8).fill(0x78);
+                const dv = new DataView(rawDv.buffer, 2, 4);
+                let fiveErr = null;
+                try {
+                    await doRead(dv, 0, 5, null);
+                } catch (e) {
+                    fiveErr = [e.name, e.code];
+                }
+                const afterReject = asText(rawDv);
+                const nDv = await doRead(dv, 0, null, null);
+
+                results.push([mode, n16, asText(raw16), fiveErr, afterReject, nDv, asText(rawDv)]);
+            } finally {
+                if (handle) await handle.close();
+                if (fd !== null) fs.closeSync(fd);
+            }
+        }
+
+        export default JSON.stringify(results);
+    "#
+    .replace("PATH_ARG", &format!("{:?}", path.to_string_lossy()));
+
+    let mut runtime = Runtime::new();
+    let result = runtime.eval_module(&source, "fs-read-view-bounds.mjs");
+    let _ = std::fs::remove_file(&path);
+
+    let mut module = result.unwrap();
+    let expected = concat!(
+        r#"[["sync",4,"xxABCDxx",["RangeError","ERR_OUT_OF_RANGE"],"xxxxxxxx",4,"xxWXYZxx"],"#,
+        r#"["cb",4,"xxABCDxx",["RangeError","ERR_OUT_OF_RANGE"],"xxxxxxxx",4,"xxWXYZxx"],"#,
+        r#"["handle",4,"xxABCDxx",["RangeError","ERR_OUT_OF_RANGE"],"xxxxxxxx",4,"xxWXYZxx"]]"#,
+    );
+    match module.get("default").unwrap() {
+        Value::Str(s) => assert_eq!(&*s, expected),
+        _ => panic!("expected string export"),
+    }
+}
