@@ -90,6 +90,18 @@ fn key(integrity: &str) -> Result<String> {
     Ok(hash.replace('/', "_"))
 }
 
+// The index contains one digest and path per file. Its size predicts
+// linking work even after cached tarballs have been removed.
+pub(super) fn estimate(store: &Path, integrity: &str) -> usize {
+    let Ok(archive) = key(integrity) else {
+        return 0;
+    };
+    let len = |path: PathBuf| fs::metadata(path).map_or(0, |m| m.len() as usize);
+    len(store.join("index").join(&archive))
+        .saturating_mul(32)
+        .saturating_add(len(store.join(format!("{archive}.tgz"))))
+}
+
 fn digest(data: &[u8]) -> String {
     sha512_base64(data).replace('/', "_")
 }
@@ -211,7 +223,7 @@ pub(super) enum Source {
     Linked(String),
     Cached(Vec<u8>),
     Downloaded(Vec<u8>),
-    Streaming(Chunks),
+    Streaming(Box<dyn Read + Send>, Option<super::registry::Transfer>),
 }
 
 // A closed channel is never a successful EOF. Only the network worker can
@@ -219,6 +231,7 @@ pub(super) enum Source {
 pub(super) struct Chunks {
     current: io::Cursor<Vec<u8>>,
     remaining: mpsc::Receiver<io::Result<Vec<u8>>>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
     done: bool,
 }
 
@@ -234,24 +247,23 @@ impl Read for Chunks {
                 .recv()
                 .map_err(|_| io::Error::other("download interrupted"))??;
             self.done = next.is_empty();
-            self.current = io::Cursor::new(next);
+            let old = std::mem::replace(&mut self.current, io::Cursor::new(next));
+            let _ = self.recycle.try_send(old.into_inner());
         }
     }
 }
 
-pub(super) fn fetch(
+pub(super) fn cached(
     store: &Path,
     workers: &super::registry::Workers,
-    tarball: &str,
     integrity: &str,
     target: &Path,
     offline: bool,
-    mut dispatch: impl FnMut(Source) -> io::Result<()>,
-) -> Result<()> {
+) -> Result<Option<Source>> {
     let archive = key(integrity)?;
     if let Ok(body) = index(store, &archive) {
         if workers.disk.run(|| link(store, target, &body)).is_ok() {
-            return Ok(dispatch(Source::Linked(body))?);
+            return Ok(Some(Source::Linked(body)));
         }
         if target.exists() {
             fs::remove_dir_all(target)?;
@@ -259,43 +271,57 @@ pub(super) fn fetch(
     }
     let path = store.join(format!("{archive}.tgz"));
     if let Some(data) = fs::read(&path).ok().filter(|data| digest(data) == archive) {
-        return Ok(dispatch(Source::Cached(data))?);
+        return Ok(Some(Source::Cached(data)));
     }
     if offline {
         return Err("offline cache miss".into());
     }
 
+    Ok(None)
+}
+
+pub(super) fn transfer(
+    workers: &super::registry::Workers,
+    tarball: &str,
+    mut dispatch: impl FnMut(Source) -> io::Result<()>,
+) -> Result<()> {
     // Hand off small responses in one piece. Larger downloads overlap
     // extraction with network reads, with at most four queued chunks.
     const CHUNK: usize = 128 << 10;
     let mut first = Vec::new();
     let mut stream = None;
-    let result = workers.network.run(|| {
-        workers.client.get_stream(tarball, "*/*", |input| {
-            input.take(CHUNK as u64).read_to_end(&mut first)?;
-            if first.len() < CHUNK {
-                return Ok(());
-            }
-            let (tx, rx) = mpsc::sync_channel(4);
-            dispatch(Source::Streaming(Chunks {
+    let result = workers.client.get_stream(tarball, "*/*", |input| {
+        input.take(CHUNK as u64).read_to_end(&mut first)?;
+        if first.len() < CHUNK {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (recycle, spares) = mpsc::sync_channel(4);
+        dispatch(Source::Streaming(
+            Box::new(Chunks {
+                recycle,
                 current: io::Cursor::new(std::mem::take(&mut first)),
                 remaining: rx,
                 done: false,
-            }))?;
-            stream = Some(tx);
-            loop {
-                let mut chunk = Vec::with_capacity(CHUNK);
-                input.take(CHUNK as u64).read_to_end(&mut chunk)?;
-                if chunk.is_empty() {
-                    return Ok(());
-                }
-                stream
-                    .as_ref()
-                    .unwrap()
-                    .send(Ok(chunk))
-                    .map_err(|_| io::Error::other("extractor closed"))?;
+            }),
+            None,
+        ))?;
+        stream = Some(tx);
+        loop {
+            let mut chunk = spares
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(CHUNK));
+            chunk.clear();
+            input.take(CHUNK as u64).read_to_end(&mut chunk)?;
+            if chunk.is_empty() {
+                return Ok(());
             }
-        })
+            stream
+                .as_ref()
+                .unwrap()
+                .send(Ok(chunk))
+                .map_err(|_| io::Error::other("extractor closed"))?;
+        }
     });
     if let Some(tx) = stream {
         // The extractor owns this job now, including any transport error.
@@ -316,7 +342,10 @@ pub(super) fn install(
 ) -> Result<String> {
     let archive = key(integrity)?;
     let path = store.join(format!("{archive}.tgz"));
-    let mut tar = Tar::default();
+    let mut tar = Tar {
+        blobs: workers.blobs.get().cloned(),
+        ..Default::default()
+    };
     match source {
         Source::Linked(body) => return Ok(body),
         Source::Cached(data) => tar.extract(target, &mut data.as_slice(), &workers.disk)?,
@@ -327,7 +356,7 @@ pub(super) fn install(
             tar.extract(target, &mut bytes.as_slice(), &workers.disk)?;
             publish(&path, &bytes, false)?;
         }
-        Source::Streaming(mut chunks) => {
+        Source::Streaming(mut chunks, transfer) => {
             let mut bytes = Vec::new();
             let mut input = Download {
                 input: &mut chunks,
@@ -336,6 +365,7 @@ pub(super) fn install(
             };
             let result = tar.extract(target, &mut input, &workers.disk);
             io::copy(&mut input, &mut io::sink())?;
+            drop(transfer);
             if input.hash.finish_base64().replace('/', "_") != archive {
                 return Err("integrity mismatch".into());
             }
@@ -343,7 +373,9 @@ pub(super) fn install(
             publish(&path, &bytes, false)?;
         }
     }
-    let body = workers.disk.run(|| tar.commit(store, target))?;
+    let body = workers
+        .disk
+        .run(|| tar.commit(store, target, &workers.disk))?;
     let checksum = digest(format!("{archive}\n{body}").as_bytes());
     publish(
         &store.join("index").join(archive),
@@ -397,12 +429,41 @@ impl io::Read for Download<'_> {
     }
 }
 
+// A bit only predicts that a blob may be present. A hit always requires
+// verification of both the staged link's mode and its full contents.
+pub(super) struct Blobs {
+    store: PathBuf,
+    populated: bool,
+    bits: Vec<AtomicU64>,
+}
+impl Blobs {
+    pub fn new(store: &Path, populated: bool) -> Self {
+        Self {
+            store: store.into(),
+            populated,
+            bits: (0..4096).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+    fn seen(&self, key: &str) -> bool {
+        if self.populated {
+            return true;
+        }
+        let hash = key.as_bytes()[..4]
+            .iter()
+            .fold(0usize, |v, &b| v * 131 + b as usize);
+        let mask = 1u64 << (hash % 64);
+        self.bits[(hash / 64) % self.bits.len()].fetch_or(mask, Ordering::Relaxed) & mask != 0
+    }
+}
+
 // Extract into the private staging directory. No file is visible through
 // the store index or an installed tree until the full archive is verified.
 #[derive(Default)]
 struct Tar {
+    blobs: Option<std::sync::Arc<Blobs>>,
+    linked: std::collections::HashSet<PathBuf>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-    directory: Option<fs::File>,
+    directory: Option<std::sync::Arc<fs::File>>,
     body: String,
     root: Option<std::ffi::OsString>,
     long_path: Option<String>,
@@ -410,7 +471,13 @@ struct Tar {
     done: bool,
 }
 
+struct Entry {
+    path: String,
+    executable: bool,
+}
+
 enum Payload {
+    Entry(Entry),
     File {
         out: fs::File,
         hash: Box<lumen_node::Sha512>,
@@ -436,6 +503,7 @@ impl Payload {
             }
             Self::Duplicate { hash, .. } => hash.update(data),
             Self::LongName(bytes) | Self::Pax(bytes) => bytes.extend_from_slice(data),
+            Self::Entry(_) => unreachable!("unopened entry"),
             Self::Directory => {}
         }
         Ok(())
@@ -455,24 +523,34 @@ fn unpack_stream(
         let mut local = Some(consume);
         let mut writer = None;
         let mut total = 0;
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(3);
+        let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(3);
+        let (recycle, spares) = mpsc::sync_channel(4);
+        let mut recycle = Some(recycle);
         let mut receiver = Some(rx);
-        let result = lumen_host::deflate::gzip_stream(input, 512 << 20, |chunk| {
-            total += chunk.len();
+        let result = lumen_host::deflate::gzip_chunks(input, 512 << 20, |chunk| {
+            total += chunk.bytes().len();
             if total <= 512 << 10 {
-                return local.as_mut().unwrap()(chunk).map_err(|e| e.to_string());
+                return local.as_mut().unwrap()(chunk.bytes()).map_err(|e| e.to_string());
             }
             if let Some(mut write) = local.take() {
                 let rx = receiver.take().unwrap();
+                let recycle = recycle.take().unwrap();
                 writer = Some(scope.spawn(move || {
-                    for bytes in rx {
-                        write(&bytes).map_err(|e| e.to_string())?;
+                    for (bytes, start) in rx {
+                        write(&bytes[start..]).map_err(|e| e.to_string())?;
+                        let _ = recycle.try_send(bytes);
                     }
                     Ok::<_, String>(())
                 }));
             }
-            tx.send(chunk.to_vec())
-                .map_err(|_| "archive writer stopped".to_owned())
+            tx.send(
+                chunk.exchange(
+                    spares
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(132 << 10)),
+                ),
+            )
+            .map_err(|_| "archive writer stopped".to_owned())
         });
         drop(tx);
         if let Some(writer) = writer {
@@ -497,6 +575,7 @@ impl Tar {
             // Hold a disk slot only while consuming inflated bytes, never
             // while waiting for the next network read.
             disk.run(|| -> Result<()> {
+                let mut batch = Vec::new();
                 while !chunk.is_empty() && !self.done {
                     if padding > 0 {
                         let n = padding.min(chunk.len());
@@ -524,6 +603,29 @@ impl Tar {
                             }
                             left = octal(&header[124..136])?;
                             let entry = self.begin(target, &header, left)?;
+                            let entry = match entry {
+                                Payload::Entry(file)
+                                    if self.body.len() >= 8192 && left <= chunk.len() =>
+                                {
+                                    batch.push((file, &chunk[..left]));
+                                    chunk = &chunk[left..];
+                                    padding = (512 - left % 512) % 512;
+                                    header.clear();
+                                    continue;
+                                }
+                                Payload::Entry(file) if left <= chunk.len() => {
+                                    self.complete(target, file, &chunk[..left])?;
+                                    chunk = &chunk[left..];
+                                    padding = (512 - left % 512) % 512;
+                                    header.clear();
+                                    continue;
+                                }
+                                Payload::Entry(file) => {
+                                    self.batch(target, disk, std::mem::take(&mut batch))?;
+                                    self.open(target, file)?
+                                }
+                                other => other,
+                            };
                             if left == 0 {
                                 self.finish(entry)?;
                                 header.clear();
@@ -533,7 +635,7 @@ impl Tar {
                         }
                     }
                 }
-                Ok(())
+                self.batch(target, disk, batch)
             })
         })?;
         if !header.is_empty() || padding != 0 {
@@ -590,16 +692,145 @@ impl Tar {
         let executable = octal(&header[100..108])? & 0o111 != 0;
         let parent = suffix.parent().unwrap();
         if !self.dirs.contains(parent) {
-            fs::create_dir_all(target.join(parent))?;
+            let dir = target.join(parent);
+            // Most nested parents are created in archive order.
+            if parent.parent().is_some_and(|p| self.dirs.contains(p)) {
+                match fs::create_dir(&dir) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                fs::create_dir_all(dir)?;
+            }
             self.dirs.insert(parent.to_owned());
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-        let opened = {
-            if self.directory.is_none() {
-                self.directory = Some(fs::File::open(target)?);
+        if self.directory.is_none() {
+            self.directory = Some(std::sync::Arc::new(fs::File::open(target)?));
+        }
+        Ok(Payload::Entry(Entry { path, executable }))
+    }
+
+    // Borrow complete file contents from the current inflation window.
+    // Preserve archive order for duplicates and files spanning windows.
+    fn batch(
+        &mut self,
+        target: &Path,
+        disk: &super::registry::Gate,
+        mut batch: Vec<(Entry, &[u8])>,
+    ) -> Result<()> {
+        if batch.len() >= 32 {
+            if let Some(_permit) = disk.spare() {
+                let mut paths = std::collections::HashSet::new();
+                if batch.iter().all(|(e, _)| paths.insert(Path::new(&e.path))) {
+                    let rest = batch.split_off(batch.len() / 2);
+                    let mut other = Tar::default();
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                    {
+                        other.directory = self.directory.clone();
+                    }
+                    other.blobs = self.blobs.clone();
+                    // Submit one owned contiguous batch. The caller retains
+                    // the borrowed half and continues on this thread.
+                    let mut owned = Vec::new();
+                    let files: Vec<_> = rest
+                        .into_iter()
+                        .map(|(e, b)| {
+                            let start = owned.len();
+                            owned.extend_from_slice(b);
+                            (e, start..owned.len())
+                        })
+                        .collect();
+                    let dest = target.to_owned();
+                    let task = disk.helpers.submit(true, move || -> Result<Self> {
+                        for (e, span) in files {
+                            other.complete(&dest, e, &owned[span])?;
+                        }
+                        Ok(other)
+                    });
+                    let local = self.write_files(target, batch);
+                    let other = task.recv().map_err(|_| "file worker failed")??;
+                    local?;
+                    self.linked.extend(other.linked);
+                    self.body.push_str(&other.body);
+                    return Ok(());
+                }
             }
-            super::linux::create(self.directory.as_ref().unwrap(), suffix)
-        };
+        }
+        self.write_files(target, batch)
+    }
+
+    fn write_files(&mut self, target: &Path, files: Vec<(Entry, &[u8])>) -> Result<()> {
+        for (entry, bytes) in files {
+            self.complete(target, entry, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, target: &Path, entry: Entry, bytes: &[u8]) -> Result<()> {
+        let mut key = digest(bytes);
+        if entry.executable {
+            key.push_str(".exec");
+        }
+        if let Some(blobs) = self.blobs.as_ref().filter(|b| b.seen(&key)) {
+            let (_, suffix) = relative(Path::new(&entry.path))?;
+            let dest = target.join(suffix);
+            if fs::hard_link(blobs.store.join(blob_path(&key)), &dest).is_ok() {
+                if intact(&dest, entry.executable)
+                    && fs::read(&dest).is_ok_and(|data| data == bytes)
+                {
+                    self.linked.insert(suffix.to_owned());
+                    self.record(&key, &entry.path);
+                    return Ok(());
+                }
+                // Never write through an unverified hard link.
+                fs::remove_file(dest)?;
+            }
+        }
+        match self.open(target, entry)? {
+            Payload::File {
+                mut out,
+                path,
+                executable,
+                ..
+            } => {
+                out.write_all(bytes)?;
+                self.seal(out, executable, &key, &path)
+            }
+            mut duplicate => {
+                duplicate.write(bytes)?;
+                self.finish(duplicate)
+            }
+        }
+    }
+
+    fn record(&mut self, key: &str, path: &str) {
+        self.body.push_str(key);
+        self.body.push('\t');
+        self.body.push_str(path);
+        self.body.push('\n');
+    }
+    fn seal(&mut self, out: fs::File, _executable: bool, key: &str, path: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(fs::Permissions::from_mode(if _executable {
+                0o555
+            } else {
+                0o444
+            }))?;
+        }
+        drop(out);
+        self.record(key, path);
+        Ok(())
+    }
+
+    fn open(&self, target: &Path, entry: Entry) -> Result<Payload> {
+        let Entry { path, executable } = entry;
+        let (_, suffix) = relative(Path::new(&path))?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let opened = super::linux::create(self.directory.as_ref().unwrap(), suffix);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
         let opened = fs::File::create_new(target.join(suffix));
         let out = match opened {
@@ -634,6 +865,7 @@ impl Tar {
                     }
                 }
             }
+            Payload::Entry(_) => unreachable!("unopened entry"),
             Payload::Directory => self.long_path = None,
             Payload::Duplicate {
                 dest,
@@ -656,30 +888,48 @@ impl Tar {
                 if executable {
                     file.push_str(".exec");
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    out.set_permissions(fs::Permissions::from_mode(if executable {
-                        0o555
-                    } else {
-                        0o444
-                    }))?;
-                }
-                self.body.push_str(&file);
-                self.body.push('\t');
-                self.body.push_str(&path);
-                self.body.push('\n');
-                drop(out);
+                self.seal(out, executable, &file, &path)?;
             }
         }
         Ok(())
     }
 
-    fn commit(self, store: &Path, target: &Path) -> Result<String> {
+    fn commit(self, store: &Path, target: &Path, disk: &super::registry::Gate) -> Result<String> {
+        if self.body.len() >= 32768 {
+            if let Some(_permit) = disk.spare() {
+                let mid = self.body.len() / 2;
+                if let Some(pos) = self.body.as_bytes()[mid..].iter().position(|&b| b == b'\n') {
+                    let (left, right) = self.body.split_at(mid + pos + 1);
+                    let (base, dest, records) =
+                        (store.to_owned(), target.to_owned(), right.to_owned());
+                    let linked = std::sync::Arc::new(self.linked);
+                    let other = linked.clone();
+                    let task = disk.helpers.submit(false, move || {
+                        Self::publish_files(&base, &dest, &records, &other)
+                    });
+                    let local = Self::publish_files(store, target, left, &linked);
+                    task.recv().map_err(|_| "publication worker failed")??;
+                    local?;
+                    return Ok(self.body);
+                }
+            }
+        }
+        Self::publish_files(store, target, &self.body, &self.linked)?;
+        Ok(self.body)
+    }
+    fn publish_files(
+        store: &Path,
+        target: &Path,
+        body: &str,
+        linked_paths: &std::collections::HashSet<PathBuf>,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         let linker = Linker::new(target, store)?;
-        for entry in files(&self.body) {
+        for entry in files(body) {
             let (key, suffix) = entry?;
+            if linked_paths.contains(suffix) {
+                continue;
+            }
             let relative = blob_path(key);
             #[cfg(target_os = "linux")]
             let linked = linker.link(suffix, &relative);
@@ -710,7 +960,7 @@ impl Tar {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(self.body)
+        Ok(())
     }
 }
 
@@ -765,6 +1015,7 @@ fn transfer_needs_confirmed_http_completion() {
         }
         drop(tx);
         let mut input = Chunks {
+            recycle: mpsc::sync_channel(1).0,
             current: io::Cursor::new(vec![1, 2]),
             remaining: rx,
             done: false,
@@ -773,4 +1024,42 @@ fn transfer_needs_confirmed_http_completion() {
         assert_eq!(input.read_to_end(&mut bytes).is_ok(), finished);
         assert_eq!(bytes, [1, 2, 3, 4]);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn prelinked_blobs_must_match_archive_bytes() {
+    use std::os::unix::fs::MetadataExt;
+    let store = std::env::temp_dir().join(format!("lumen-link-{}", std::process::id()));
+    fs::create_dir(&store).unwrap();
+    let blob = store.join(blob_path(&digest(b"right")));
+    fs::create_dir(blob.parent().unwrap()).unwrap();
+    for data in [b"right", b"wrong"] {
+        publish(&blob, data, false).unwrap();
+        let mut tar = Tar {
+            blobs: Some(std::sync::Arc::new(Blobs::new(&store, true))),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            directory: Some(std::sync::Arc::new(fs::File::open(&store).unwrap())),
+            ..Default::default()
+        };
+        tar.complete(
+            &store,
+            Entry {
+                path: "package/file".into(),
+                executable: false,
+            },
+            b"right",
+        )
+        .unwrap();
+        let dest = store.join("file");
+        assert_eq!(fs::read(&dest).unwrap(), b"right");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().ino() == fs::metadata(&blob).unwrap().ino(),
+            data == b"right"
+        );
+        assert_eq!(fs::read(&blob).unwrap(), data);
+        fs::remove_file(dest).unwrap();
+        fs::remove_file(&blob).unwrap();
+    }
+    fs::remove_dir_all(store).unwrap();
 }
