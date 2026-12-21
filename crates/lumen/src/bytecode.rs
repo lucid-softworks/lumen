@@ -787,6 +787,9 @@ pub enum Op {
     /// `await expr`: suspend the async body, handing the popped operand to the driver; on resume the
     /// settled value is pushed back (or a rejection is thrown). Only emitted for async functions.
     Await,
+    /// `yield expr` (sync generators only): suspend, handing the popped operand to the driver as
+    /// the iterator value; on resume the sent value is pushed back (or a throw is injected).
+    Yield,
     /// Enter a `try` region: register a handler that, on a throw anywhere in the region, unwinds the
     /// stack and jumps to the operand (the catch pc, with the exception pushed).
     PushHandler(u32),
@@ -2043,6 +2046,23 @@ pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
     compile_inner(func, &Default::default(), None)
 }
 
+thread_local! {
+    /// Set only by [`compile_generator`]: generator chunks must never reach `func.code`, where
+    /// ordinary call paths and call caches would run the body synchronously.
+    static GENERATOR_COMPILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compile a sync generator body for [`VmCoro`]. The caller owns the result (side table).
+pub(crate) fn compile_generator(func: &Function) -> Option<Rc<Chunk>> {
+    if !func.is_generator || func.is_async {
+        return None;
+    }
+    GENERATOR_COMPILE.with(|g| g.set(true));
+    let chunk = compile_inner(func, &Default::default(), None);
+    GENERATOR_COMPILE.with(|g| g.set(false));
+    chunk
+}
+
 /// Second-stage compile: same as [`compile`], with hot monomorphic callees from `plan` spliced
 /// inline at their call sites (guarded; see [`plan_inlines`]).
 pub(crate) fn compile_with_inlines(
@@ -2168,7 +2188,7 @@ fn compile_inner(
 ) -> Option<Rc<Chunk>> {
     // Reject unsupported signatures before walking the body or analyzing nested captures.
     // These checks do not depend on either analysis.
-    if func.is_generator {
+    if func.is_generator && (func.is_async || !GENERATOR_COMPILE.with(|g| g.get())) {
         log_bail("fn", "generator");
         return None;
     }
@@ -2460,6 +2480,7 @@ fn compile_inner(
             | Op::Return
             | Op::ReturnUndef
             | Op::Await
+            | Op::Yield
             | Op::PushHandler(..) => break,
             _ => {}
         }
@@ -4640,6 +4661,26 @@ impl Compiler {
                 self.emit(Op::Await);
                 Ok(())
             }
+            Expr::Yield { delegate, arg } => {
+                // `yield*` needs the delegation protocol (return/throw forwarding); not yet.
+                if *delegate || !GENERATOR_COMPILE.with(|g| g.get()) {
+                    return Err(Bail);
+                }
+                // `return()` at this yield completes the body without unwinding, so an enclosing
+                // for-of iterator would never see IteratorClose. Keep those on the coroutine.
+                if self.loops.iter().any(|l| l.foreach_iter.is_some()) {
+                    log_bail("expr", "yield inside for-of");
+                    return Err(Bail);
+                }
+                match arg {
+                    Some(a) => self.expr(a)?,
+                    None => {
+                        self.emit(Op::Undef);
+                    }
+                }
+                self.emit(Op::Yield);
+                Ok(())
+            }
             Expr::Update { op, prefix, arg } => {
                 let kind = match (**op, *prefix) {
                     ("++", true) => UpdKind::PreInc,
@@ -5122,6 +5163,7 @@ impl Compiler {
 pub enum VmStep {
     Done(Value),
     Await(Value),
+    Yield(Value),
 }
 
 /// Execute a compiled function body. `env` is the root for free-name resolution — the *definition*
@@ -5173,7 +5215,9 @@ pub fn run(
     }
     match r? {
         VmStep::Done(v) => Ok(v),
-        VmStep::Await(_) => unreachable!("a synchronous bytecode function cannot await"),
+        VmStep::Await(_) | VmStep::Yield(_) => {
+            unreachable!("a synchronous bytecode function cannot suspend")
+        }
     }
 }
 
@@ -6064,6 +6108,7 @@ fn run_vm(
             Op::Return => return Ok(VmStep::Done(pop!())),
             Op::ReturnUndef => return Ok(VmStep::Done(Value::Undefined)),
             Op::Await => return Ok(VmStep::Await(pop!())),
+            Op::Yield => return Ok(VmStep::Yield(pop!())),
             Op::PushHandler(catch_pc) => handlers.push(Handler {
                 catch_pc: catch_pc as usize,
                 stack_depth: stack.len(),
@@ -6091,9 +6136,18 @@ pub struct VmCoro {
     handlers: Vec<Handler>,
     pub done: bool,
     pub started: bool,
+    /// The body's strictness for generator coroutines, installed on every resume and restored on
+    /// suspension, completion or throw (a generator can be resumed from code of either mode).
+    strict: Option<bool>,
 }
 
 impl VmCoro {
+    /// Run every resume of this coroutine with `strict` as the ambient strictness.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
     /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
     /// step (run on the first `resume`).
     pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {
@@ -6115,6 +6169,7 @@ impl VmCoro {
             handlers: Vec::new(),
             done: false,
             started: false,
+            strict: None,
         }
     }
 
@@ -6158,7 +6213,8 @@ impl VmCoro {
             }
         };
         self.started = true;
-        match drive_vm(
+        let saved_strict = self.strict.map(|s| std::mem::replace(&mut i.strict, s));
+        let step = drive_vm(
             i,
             &self.chunk,
             &self.env,
@@ -6169,8 +6225,13 @@ impl VmCoro {
             &mut self.handlers,
             draining,
             pending_throw,
-        ) {
+        );
+        if let Some(s) = saved_strict {
+            i.strict = s;
+        }
+        match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
+            Ok(VmStep::Yield(v)) => Suspend::Yield(v),
             Ok(VmStep::Done(v)) => {
                 self.done = true;
                 Suspend::Done(v)
@@ -7339,6 +7400,7 @@ impl Chunk {
             Op::Throw | Op::Return => (1, 0),
             Op::ReturnUndef => (0, 0),
             Op::Await => (1, 1),
+            Op::Yield => (1, 1),
             Op::PushHandler(_) | Op::PopHandler => (0, 0),
         })
     }
@@ -10603,6 +10665,7 @@ unsafe fn jit_exec_inner(
         | Op::Return
         | Op::ReturnUndef
         | Op::Await
+        | Op::Yield
         | Op::PushHandler(_)
         | Op::PopHandler => unreachable!("control-flow op reached jit_exec"),
     }

@@ -1677,7 +1677,9 @@ fn prepare(
     ilayout: &crate::interpreter::InterpLayout,
 ) -> Option<(usize, Option<Rc<PropProbes>>, LastUses)> {
     let ops = chunk.jit_ops();
-    if ops.is_empty() || ops.len() > u32::MAX as usize || ops.iter().any(|o| matches!(o, Op::Await))
+    if ops.is_empty()
+        || ops.len() > u32::MAX as usize
+        || ops.iter().any(|o| matches!(o, Op::Await | Op::Yield))
     {
         return None;
     }

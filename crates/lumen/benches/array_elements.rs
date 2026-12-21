@@ -48,6 +48,17 @@ fn main() {
     );
     run_case(&mut bench, "iterator/values-4096", iterator, "iterate()");
 
+    let generator = concat!(
+        "function* range(n){for(var i=0;i<n;i++)yield i;}",
+        "function drainGenerator(){var sum=0;for(var value of range(4096))sum+=value;return sum;}",
+    );
+    run_case(
+        &mut bench,
+        "iterator/generator-4096",
+        generator,
+        "drainGenerator()",
+    );
+
     let typed = concat!(
         "var typed=new Uint32Array(4096);for(var i=0;i<typed.length;i++)typed[i]=i;",
         "function typedRead(){var sum=0;for(var i=0;i<typed.length;i++)sum+=typed[i];return sum;}",
