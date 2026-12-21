@@ -5,6 +5,7 @@
 //! `Throw`, while statements additionally produce `Return`/`Break`/`Continue` completions.
 
 mod arrays;
+mod heap_graph;
 mod bindings;
 pub(crate) mod buffers;
 mod cached_call;
