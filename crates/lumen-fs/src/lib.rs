@@ -259,9 +259,9 @@ fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 
 // ---- positional / fd-based ops (back node:fs fd surface + FileHandle) ----
 
-/// `preadSync(fd, length, position)` — read up to `length` bytes; seek to `position` first
-/// when it is a non-negative number, otherwise read from the handle's current offset. Returns
-/// a `Uint8Array` (may be shorter than `length` at EOF).
+/// `preadSync(fd, length, position)` — read up to `length` bytes. An explicit non-negative
+/// position leaves the handle's offset unchanged; otherwise read from and advance that offset.
+/// Returns a `Uint8Array` (may be shorter than `length` at EOF).
 fn op_pread_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let buf = read_bytes(ctx, args)?;
     ctx.make_uint8array(&buf)
@@ -279,21 +279,37 @@ fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     let position = args.get(2).and_then(|v| v.as_num_opt());
     let handle = fd_handle(ctx, args)?;
     let mut file = handle.borrow_mut();
-    if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
-        file.seek(SeekFrom::Start(pos as u64))
-            .map_err(|e| io_error(ctx, "read", "fd", e))?;
-    }
     let cap = if length.is_finite() && length > 0.0 {
         length as usize
     } else {
         0
     };
     let mut buf = vec![0u8; cap];
-    let n = file
-        .read(&mut buf)
-        .map_err(|e| io_error(ctx, "read", "fd", e))?;
+    let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
+        Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
+        None => file.read(&mut buf),
+    }
+    .map_err(|e| io_error(ctx, "read", "fd", e))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_at_position(file: &mut File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, pos)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows FileExt::seek_read also changes the cursor. Keep the same exclusive
+        // borrow while reading and restoring, and attempt restoration even on failure.
+        let original = file.stream_position()?;
+        let read = file.seek(SeekFrom::Start(pos)).and_then(|_| file.read(buf));
+        let restore = file.seek(SeekFrom::Start(original));
+        let n = read?;
+        restore?;
+        Ok(n)
+    }
 }
 
 /// `pwriteSync(fd, data, position)` — `data` is a string or a `Uint8Array`; seek to `position`
