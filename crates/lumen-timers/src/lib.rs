@@ -56,6 +56,12 @@ impl Timers {
         delay: Duration,
         repeat: bool,
     ) -> u64 {
+        // Repeating timers must advance their next deadline after each firing.
+        let delay = if repeat {
+            delay.max(Duration::from_millis(1))
+        } else {
+            delay
+        };
         self.next_id += 1;
         let id = self.next_id;
         self.entries.insert(
@@ -265,5 +271,21 @@ mod tests {
         timers.set_ref(id, true);
         assert!(!timers.has_pending());
         assert!(timers.next_deadline().is_none());
+    }
+
+    #[test]
+    fn repeating_timers_keep_a_positive_period() {
+        for (requested, expected) in [
+            (Duration::ZERO, Duration::from_millis(1)),
+            (Duration::from_micros(500), Duration::from_millis(1)),
+            (Duration::from_millis(4), Duration::from_millis(4)),
+        ] {
+            let mut timers = Timers::default();
+            let id = timers.schedule(Value::Undefined, vec![], requested, true);
+            assert_eq!(timers.entries[&id].repeat, Some(expected));
+            let first = timers.next_deadline().unwrap();
+            assert_eq!(timers.take_due(first).len(), 1);
+            assert_eq!(timers.next_deadline(), Some(first + expected));
+        }
     }
 }
