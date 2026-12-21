@@ -1,0 +1,67 @@
+use std::process::{Command, Output};
+
+fn run(src: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", src])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn monitor_observes_the_original_error_without_preventing_exit() {
+    let output = run(r#"
+        const reason = new Error("boom");
+        process.on("uncaughtExceptionMonitor", (error, origin) =>
+          console.log("monitor", origin, error === reason));
+        process.on("exit", code => console.log("exit", code, process.exitCode));
+        process.exitCode = 42;
+        setTimeout(() => console.log("late"), 0);
+        Promise.reject(reason);
+    "#);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"monitor unhandledRejection true\nexit 1 1\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
+}
+
+#[test]
+fn installed_rejection_or_exception_handlers_prevent_fatal_exit() {
+    let handled = run(r#"
+        const reason = new Error("handled");
+        let rejected;
+        process.on("unhandledRejection", (e, p) => {
+          console.log("handled", e === reason, p === rejected);
+          process.nextTick(() => console.log("listener tick"));
+        });
+        process.on("uncaughtExceptionMonitor", () => console.log("unexpected monitor"));
+        rejected = Promise.reject(reason);
+        Promise.reject(new Error("caught")).catch(() => {});
+    "#);
+    assert!(handled.status.success(), "{handled:?}");
+    assert_eq!(handled.stdout, b"handled true true\nlistener tick\n");
+    assert!(handled.stderr.is_empty(), "{handled:?}");
+
+    let caught = run(r#"
+        process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", origin));
+        process.on("uncaughtException", (e, origin) => console.log("caught", e.code, origin));
+        Promise.reject("reason");
+        setTimeout(() => console.log("continued"), 0);
+    "#);
+    assert!(caught.status.success(), "{caught:?}");
+    assert_eq!(caught.stdout,
+        b"monitor unhandledRejection\ncaught ERR_UNHANDLED_REJECTION unhandledRejection\ncontinued\n");
+    assert!(caught.stderr.is_empty(), "{caught:?}");
+}
+
+#[test]
+fn same_turn_ticks_can_attach_a_handler_before_escalation() {
+    let output = run(r#"
+        const p = Promise.reject(new Error("before tick"));
+        process.nextTick(() => process.nextTick(() => p.catch(e => console.log(e.message))));
+    "#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"before tick\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

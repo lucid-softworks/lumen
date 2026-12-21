@@ -96,7 +96,15 @@ impl Module<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Rejections {
+    Report,
+    Throw,
+    Fatal,
+}
+
 pub struct Runtime {
+    rejections: Rejections,
     engine: Engine,
     pool: ThreadPool,
     completions: mpsc::Receiver<TaskCompletion>,
@@ -227,23 +235,44 @@ impl Runtime {
                         return false;
                     }
                 };
-                globalThis.__lumen_fire_rejection = function (promise, reason) {
-                    const h = globalThis.onunhandledrejection;
-                    if (typeof h !== 'function') return false;
-                    let prevented = false;
-                    const event = {
-                        type: 'unhandledrejection',
-                        promise,
-                        reason,
-                        cancelable: true,
-                        preventDefault() { prevented = true; },
-                        get defaultPrevented() { return prevented; },
+                {
+                    const ErrorClass = Error;
+                    const hasOwn = Object.hasOwn;
+                    function suppressedWebRejection(promise, reason) {
+                        const h = globalThis.onunhandledrejection;
+                        if (typeof h !== 'function') return false;
+                        let prevented = false;
+                        const event = {
+                            type: 'unhandledrejection',
+                            promise,
+                            reason,
+                            cancelable: true,
+                            preventDefault() { prevented = true; },
+                            get defaultPrevented() { return prevented; },
+                        };
+                        try {
+                            h.call(globalThis, event);
+                        } catch {}
+                        return prevented;
+                    }
+                    globalThis.__lumen_fire_rejection = function (promise, reason, proc) {
+                        if (suppressedWebRejection(promise, reason)) return true;
+                        if (!proc) return false;
+                        if (proc.emit('unhandledRejection', reason, promise)) return true;
+                        let err = reason;
+                        if (!(reason instanceof ErrorClass) &&
+                            !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
+                            const detail = reason !== null && (typeof reason === 'object' || typeof reason === 'function')
+                                ? typeof reason : String(reason);
+                            err = new ErrorClass('Unhandled promise rejection: ' + detail);
+                            err.name = 'UnhandledPromiseRejection';
+                            err.code = 'ERR_UNHANDLED_REJECTION';
+                        }
+                        proc.emit('uncaughtExceptionMonitor', err, 'unhandledRejection');
+                        if (proc.emit('uncaughtException', err, 'unhandledRejection')) return true;
+                        return err;
                     };
-                    try {
-                        h.call(globalThis, event);
-                    } catch {}
-                    return prevented;
-                };
+                }
                 {
                     const fire = globalThis.__lumen_fire_error;
                     const report = console.__reportUncaught;
@@ -303,6 +332,7 @@ impl Runtime {
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
         Runtime {
+            rejections: Rejections::Report,
             process,
             engine,
             pool,
@@ -315,6 +345,16 @@ impl Runtime {
     /// The engine, for embedder access beyond script evaluation (defining globals, etc.).
     pub fn engine(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// Enable Node's default unhandled-rejection policy for CLI entries only.
+    /// Embedders and workers retain their web-style reporting behavior.
+    pub fn throw_unhandled_rejections(&mut self) {
+        self.rejections = Rejections::Throw;
+        self.engine
+            .ctx()
+            .op_state()
+            .put(process::CliNextTicks::default());
     }
 
     /// The CLI's final synchronous exit notification, after the entry has drained.
@@ -693,19 +733,31 @@ impl Runtime {
             // checkpoint, matching the "after every macrotask" model.
             self.engine.run_microtasks();
             self.report_unhandled_rejections();
+            if self.rejections == Rejections::Fatal {
+                return;
+            }
             loop {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
                     progressed = true;
                     self.fire(&cb, &args);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 for (cb, args) in self.take_due_timers() {
                     progressed = true;
                     self.fire(&cb, &args);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 while let Ok(done) = self.completions.try_recv() {
                     progressed = true;
                     self.dispatch(done);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 if !progressed {
                     break;
@@ -723,6 +775,9 @@ impl Runtime {
                     if deadline > now {
                         if let Ok(done) = self.completions.recv_timeout(deadline - now) {
                             self.dispatch(done);
+                            if self.rejections == Rejections::Fatal {
+                                return;
+                            }
                         }
                     }
                 }
@@ -848,18 +903,76 @@ impl Runtime {
     /// Report promises rejected without a handler (Node prints `Uncaught (in promise) …`). Called
     /// after each microtask checkpoint; a rejection handled in the same checkpoint won't appear.
     fn report_unhandled_rejections(&mut self) {
-        for (promise, reason) in self.engine.take_unhandled_rejections_full() {
-            // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
-            // suppresses the default report.
-            let fire = self.fire_rejection.clone();
-            if let Ok(Value::Bool(true)) =
-                self.engine
-                    .call_function(&fire, Value::Undefined, &[promise, reason.clone()])
-            {
-                continue;
+        if self.rejections == Rejections::Fatal {
+            return;
+        }
+        let cli = self.rejections == Rejections::Throw;
+        let proc = if cli {
+            self.process.clone()
+        } else {
+            Value::Undefined
+        };
+        loop {
+            if cli {
+                self.drain_cli_ticks();
             }
-            let text = console::describe_error(self.engine.ctx(), &reason);
-            console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+            let pending = self.engine.take_unhandled_rejections_full();
+            if pending.is_empty() {
+                return;
+            }
+            for (promise, reason) in pending {
+                // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
+                // suppresses the default report.
+                let fire = self.fire_rejection.clone();
+                let unhandled = match self.engine.call_function(
+                    &fire,
+                    Value::Undefined,
+                    &[promise, reason.clone(), proc.clone()],
+                ) {
+                    Ok(Value::Bool(true)) => continue,
+                    Err(handler_error) => handler_error,
+                    Ok(err) if self.rejections == Rejections::Throw => err,
+                    _ => reason,
+                };
+                let text = console::describe_error(self.engine.ctx(), &unhandled);
+                console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+                if self.rejections == Rejections::Throw {
+                    self.rejections = Rejections::Fatal;
+                    let _ =
+                        self.engine
+                            .ctx()
+                            .member_set(&self.process, "exitCode", Value::Num(1.0));
+                    return;
+                }
+            }
+            if !cli {
+                return;
+            }
+            // Rejection listeners can schedule more reactions or next ticks.
+            self.engine.run_microtasks();
+        }
+    }
+
+    /// A tick can still attach a catch before this turn's rejection is fatal.
+    /// Drain the queue without re-entering rejection reporting after every tick.
+    fn drain_cli_ticks(&mut self) {
+        loop {
+            let mut ran = false;
+            while let Some((cb, args)) = self
+                .engine
+                .ctx()
+                .host_mut::<process::CliNextTicks>()
+                .and_then(|ticks| ticks.0.pop_front())
+            {
+                ran = true;
+                if let Err(e) = self.engine.call_function(&cb, Value::Undefined, &args) {
+                    self.report_uncaught(&e);
+                }
+            }
+            if !ran {
+                return;
+            }
+            self.engine.run_microtasks();
         }
     }
 }
