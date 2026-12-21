@@ -345,7 +345,7 @@ impl Engine {
         if let Some((body, entry)) = script {
             self.set_import_base(&key);
             let result = self.interp.run_program_with_entry(&body, entry);
-            self.interp.run_agent_event_loop();
+            self.interp.finish_agent_turn();
             return result.map(|_| None).map_err(|e| self.aot_error(e));
         }
         // Registration is idempotent. The entry already exists, so no source is parsed.

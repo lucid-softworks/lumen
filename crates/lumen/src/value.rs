@@ -796,6 +796,9 @@ pub enum Exotic {
     /// `Interp::mapped_arguments`).
     Arguments,
     Proxy(Box<ProxySlots>),
+    // These slots deliberately contribute no strong heap edges to cycle collection.
+    WeakRefObject(std::rc::Weak<RefCell<Object>>),
+    WeakRefSymbol(std::rc::Weak<SymbolData>),
 }
 
 impl Exotic {

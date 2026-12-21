@@ -195,7 +195,7 @@ impl Engine {
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
         // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -251,7 +251,7 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -308,7 +308,7 @@ impl Engine {
     ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),
@@ -467,6 +467,7 @@ impl Engine {
     /// Drain the microtask (promise-reaction) queue to quiescence.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.interp.kept_targets.borrow_mut().clear();
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask

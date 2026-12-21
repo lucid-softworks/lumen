@@ -1278,6 +1278,8 @@ pub struct Interp {
     pub(crate) mapped_arguments: crate::fasthash::FastMap<usize, (Env, Vec<Option<String>>)>,
     /// Source-phase imports: canonical module key → its (cached) ModuleSource object.
     pub(crate) module_source_objs: crate::fasthash::FastMap<String, Value>,
+    /// WeakRef targets kept alive through the host turn, shared across realms of an agent.
+    pub(crate) kept_targets: Rc<RefCell<crate::fasthash::FastMap<usize, Value>>>,
     /// FinalizationRegistry registrations (ptr → unregister tokens), for `unregister`'s result.
     pub(crate) fr_tokens: crate::fasthash::FastMap<usize, Vec<Value>>,
     /// Async generators mid-step (running or parked at an `await`): further next/return/throw
@@ -1781,6 +1783,7 @@ impl Interp {
             promise_forward: Default::default(),
             mapped_arguments: Default::default(),
             module_source_objs: Default::default(),
+            kept_targets: Default::default(),
             fr_tokens: Default::default(),
             async_gen_busy: std::collections::HashSet::new(),
             async_gen_queue: Default::default(),
