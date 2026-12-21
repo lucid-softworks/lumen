@@ -60,6 +60,11 @@
     return sandbox;
   };
 
+  const execute = (options, run) => {
+    const timeout = options == null ? undefined : options.timeout;
+    return timeout === undefined ? run() : __node.vmTimeout(run, timeout);
+  };
+
   class Script {
     constructor(code, options = {}) {
       this.code = code === undefined ? "undefined" : String(code);
@@ -72,33 +77,33 @@
         if (e instanceof SyntaxError) throw e;
       }
     }
-    runInThisContext() {
-      return runInGlobal(this.code);
+    runInThisContext(options) {
+      return execute(options, () => runInGlobal(this.code));
     }
-    runInContext(contextifiedObject) {
+    runInContext(contextifiedObject, options) {
       if (!contexts.has(contextifiedObject)) {
         throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
       }
-      return runWithSandbox(this.code, contextifiedObject);
+      return execute(options, () => runWithSandbox(this.code, contextifiedObject));
     }
-    runInNewContext(sandbox) {
-      return runWithSandbox(this.code, contextify(sandbox));
+    runInNewContext(sandbox, options) {
+      return execute(options, () => runWithSandbox(this.code, contextify(sandbox)));
     }
     createCachedData() {
       throw new Error("vm.Script.createCachedData is not supported in lumen");
     }
   }
 
-  const runInThisContext = (code) => runInGlobal(String(code));
+  const runInThisContext = (code, options) => execute(options, () => runInGlobal(String(code)));
   const createContext = (sandbox) => contextify(sandbox);
   const isContext = (sandbox) => contexts.has(sandbox);
-  const runInContext = (code, contextifiedObject) => {
+  const runInContext = (code, contextifiedObject, options) => {
     if (!contexts.has(contextifiedObject)) {
       throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
     }
-    return runWithSandbox(String(code), contextifiedObject);
+    return execute(options, () => runWithSandbox(String(code), contextifiedObject));
   };
-  const runInNewContext = (code, sandbox) => runWithSandbox(String(code), contextify(sandbox));
+  const runInNewContext = (code, sandbox, options) => execute(options, () => runWithSandbox(String(code), contextify(sandbox)));
   const createScript = (code, options) => new Script(code, options);
 
   // `compileFunction(code, params, options)` — a real function compiled from the body + named
