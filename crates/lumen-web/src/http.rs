@@ -334,10 +334,10 @@ impl ResponseBody {
     }
 }
 
-struct Chunked<R> {
+pub(crate) struct Chunked<R> {
     reader: R,
     remaining: usize,
-    budget: u64,
+    budget: Option<u64>,
     done: bool,
 }
 
@@ -346,7 +346,16 @@ impl<R: BufRead> Chunked<R> {
         Self {
             reader,
             remaining: 0,
-            budget: MAX_BODY,
+            budget: Some(MAX_BODY),
+            done: false,
+        }
+    }
+
+    pub(crate) fn new_unbounded(reader: R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            budget: None,
             done: false,
         }
     }
@@ -375,10 +384,13 @@ impl<R: BufRead> Read for Chunked<R> {
                     }
                 }
             }
-            self.budget = self
-                .budget
-                .checked_sub(size as u64)
-                .ok_or_else(|| Error::other("response body too large"))?;
+            if let Some(budget) = self.budget {
+                self.budget = Some(
+                    budget
+                        .checked_sub(size as u64)
+                        .ok_or_else(|| Error::other("response body too large"))?,
+                );
+            }
             self.remaining = size;
         }
         let limit = buf.len().min(self.remaining);
