@@ -22,15 +22,10 @@
   // Build the `with`-scope proxy over a contextified sandbox (see file header).
   const proxyFor = (sandbox) =>
     new Proxy(sandbox, {
-      has() {
-        // Claim every name so all free identifiers resolve through this proxy.
-        return true;
-      },
-      get(target, key) {
-        if (key === Symbol.unscopables) return undefined;
-        if (key in target) return target[key];
-        return globalThis[key];
-      },
+      // Each free read invokes has twice and get for both @@unscopables
+      // and the name. Native traps avoid re-entering JS at each step.
+      has: __node.vmHas,
+      get: __node.vmGet,
       set(target, key, value) {
         target[key] = value;
         return true;

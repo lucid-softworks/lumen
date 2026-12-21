@@ -2181,6 +2181,26 @@ impl Interp {
         crate::builtins::json_is_array(self, v)
     }
 
+    /// Read a sandbox binding with live global fallback. The scope claims
+    /// every identifier, so no name can be masked by @@unscopables.
+    pub fn sandbox_get(&mut self, target: &Value, key: &Value) -> Result<Value, Value> {
+        let read = |ctx: &mut Self, name: &str| {
+            if ctx.js_has_property(target, name).map_err(abrupt_value)? {
+                ctx.member_get(target, name)
+            } else {
+                ctx.member_get(&ctx.global_this(), name)
+            }
+        };
+        if let Value::Str(name) = key {
+            return read(self, name);
+        }
+        let name = self.to_property_key(key).map_err(abrupt_value)?;
+        if crate::builtins::well_known_key(self, "unscopables").as_deref() == Some(name.as_str()) {
+            return Ok(Value::Undefined);
+        }
+        read(self, &name)
+    }
+
     pub fn has_own_value(&mut self, obj: &Value, key: &Value) -> Result<bool, Value> {
         let key = self.to_property_key(key).map_err(abrupt_value)?;
         crate::builtins::has_own_property_trapped(self, obj, &key)
