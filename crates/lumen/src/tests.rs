@@ -9594,6 +9594,18 @@ fn async_disposable_stack() {
     assert_eq!(run("var s=new AsyncDisposableStack(); s.use({[Symbol.asyncDispose](){}}); var s2=s.move(); s.disposed+','+s2.disposed"), "true,false");
 }
 #[test]
+fn byte_fill_observes_view_bounds_and_coercion() {
+    assert_eq!(
+        run("var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
+             b.fill({valueOf(){n++;return -1}},1,-1);
+             b.fill(1,4,2);
+             new Uint8ClampedArray(a.buffer,1,1).fill(2.5);
+             [n,a.join(',')].join(':')"),
+        "1:0,2,255,255,255,0,0"
+    );
+}
+
+#[test]
 fn detached_typedarray() {
     assert_eq!(
         run("var a=new Int8Array(4); $262.detachArrayBuffer(a.buffer); a.length"),
