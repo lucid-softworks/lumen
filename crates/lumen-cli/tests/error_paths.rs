@@ -22,7 +22,7 @@ fn invalid_tier_threshold_exits_with_a_usage_error() {
 fn eval_errors_keep_their_exit_status_and_diagnostics() {
     for (script, diagnostic) in [
         ("throw new Error('fixture')", "Uncaught Error: fixture"),
-        ("throw 'fixture'", "Uncaught fixture"),
+        ("throw null", "Uncaught null"),
         ("let =", "SyntaxError:"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
