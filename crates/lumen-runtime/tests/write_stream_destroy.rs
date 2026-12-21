@@ -48,7 +48,8 @@ const eventTurn = () => new Promise(resolve => setImmediate(resolve));
   const events = [], close = record(stream, events);
   await once(stream, "ready");
   stream.end(error => events.push("end:" + error?.code));
-  stream.destroy();
+  // Dispatch queues finish for the next microtask; cancel in between.
+  queueMicrotask(() => stream.destroy());
   await close;
   await eventTurn();
   check(events.join(","), "end:ERR_STREAM_DESTROYED,close");
