@@ -15,11 +15,14 @@ fn serve_sends_a_generic_500_when_error_handler_cannot_respond() {
                 () => new Response("recovered", { status: 503 }),
             ]) {
                 const server = Lumen.serve(handler, { hostname: "127.0.0.1", port: 0, onError });
+                const controller = new AbortController();
+                const deadline = setTimeout(() => controller.abort(), 10000);
                 try {
                     const url = "http://127.0.0.1:" + server.port + "/";
-                    const resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+                    const resp = await fetch(url, { signal: controller.signal });
                     result.push(resp.status + ":" + await resp.text());
                 } finally {
+                    clearTimeout(deadline);
                     await server.shutdown();
                 }
             }
