@@ -1248,16 +1248,35 @@ function yamlScalarPlain(s) {
   if (/^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$/.test(s) && /[.eE]/.test(s)) return parseFloat(s);
   return yamlUnquote(s);
 }
-function yamlParseFlow(s) {
+function yamlParseFlow(s, nextLine) {
   let i = 0;
   const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  // A flow sequence can span physical lines. Read another only while a
+  // sequence is open, so a closed sequence leaves the next block key alone.
+  function sequenceWhitespace() {
+    ws();
+    while (i >= s.length) {
+      const line = nextLine();
+      if (line === undefined) throw new SyntaxError("Unterminated YAML flow sequence");
+      s = line;
+      i = 0;
+      ws();
+    }
+  }
   function val() {
     ws();
     if (s[i] === "[") {
-      i++; const a = []; ws();
-      if (s[i] === "]") { i++; return a; }
-      while (i < s.length) { a.push(val()); ws(); if (s[i] === ",") { i++; continue; } if (s[i] === "]") { i++; break; } break; }
-      return a;
+      i++;
+      const items = [];
+      for (;;) {
+        sequenceWhitespace();
+        if (s[i] === "]") { i++; return items; }
+        items.push(val());
+        sequenceWhitespace();
+        if (s[i] === "]") { i++; return items; }
+        if (s[i] !== ",") throw new SyntaxError("Expected ',' or ']' in YAML flow sequence");
+        i++;
+      }
     }
     if (s[i] === "{") {
       i++; const o = {}; ws();
@@ -1275,11 +1294,6 @@ function yamlParseFlow(s) {
     return yamlScalarPlain(t);
   }
   return val();
-}
-function yamlScalar(s) {
-  s = s.trim();
-  if (s[0] === "[" || s[0] === "{") return yamlParseFlow(s);
-  return yamlScalarPlain(s);
 }
 function yamlFindColon(l) {
   let depth = 0, inS = null;
@@ -1303,17 +1317,24 @@ function parseYAML(text) {
   }
   let pos = 0;
   const indent = (l) => l.match(/^ */)[0].length;
+  const nextLine = () => pos < lines.length ? lines[pos++] : undefined;
+  function parseScalar(s) {
+    s = s.trim();
+    if (s[0] === "[" || s[0] === "{") return yamlParseFlow(s, nextLine);
+    return yamlScalarPlain(s);
+  }
   function parseNode(curIndent) {
     if (pos >= lines.length) return null;
     const ind = indent(lines[pos]);
     if (ind < curIndent) return null;
+    if (lines[pos].trim()[0] === "[") return parseScalar(nextLine());
     if (lines[pos].trim()[0] === "-") {
       const arr = [];
       while (pos < lines.length && indent(lines[pos]) === ind && lines[pos].trim()[0] === "-") {
         let rest = lines[pos].trim().slice(1).trim();
         if (rest === "") { pos++; arr.push(parseNode(ind + 1)); }
         else if (yamlFindColon(rest) >= 0) { lines[pos] = " ".repeat(ind + 2) + rest; arr.push(parseNode(ind + 1)); }
-        else { pos++; arr.push(yamlScalar(rest)); }
+        else { pos++; arr.push(parseScalar(rest)); }
       }
       return arr;
     }
@@ -1325,7 +1346,7 @@ function parseYAML(text) {
       const key = yamlUnquote(l.slice(0, ci));
       const valStr = l.slice(ci + 1).trim();
       if (valStr === "") { pos++; const child = parseNode(ind + 1); map[key] = child === undefined ? null : child; }
-      else { pos++; map[key] = yamlScalar(valStr); }
+      else { pos++; map[key] = parseScalar(valStr); }
     }
     return map;
   }
