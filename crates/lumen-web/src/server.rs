@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lumen_host::{CompletionSender, Ctx, TaskRegistry, ThreadPool, Value};
@@ -46,6 +46,65 @@ pub(crate) struct ServerRegistry {
     writers: Option<ThreadPool>,
     next: u64,
     servers: HashMap<u64, ServerEntry>,
+    sockets: Arc<Mutex<LiveSockets>>,
+    dispatched: HashMap<u32, TrackedSocket>,
+}
+
+// Track a socket from accept through the final write. Its shutdown handle can interrupt
+// a blocking read without taking ownership from the reader or writer.
+#[derive(Default)]
+struct LiveSockets {
+    next: u64,
+    by_server: HashMap<u64, HashMap<u64, TcpStream>>,
+}
+
+struct TrackedSocket {
+    sockets: Arc<Mutex<LiveSockets>>,
+    server: u64,
+    id: u64,
+}
+
+impl TrackedSocket {
+    fn new(
+        sockets: &Arc<Mutex<LiveSockets>>,
+        server: u64,
+        stream: &TcpStream,
+    ) -> std::io::Result<Self> {
+        let handle = stream.try_clone()?;
+        let mut set = sockets.lock().expect("socket registry poisoned");
+        let id = set.next;
+        set.next += 1;
+        set.by_server.entry(server).or_default().insert(id, handle);
+        Ok(Self {
+            sockets: Arc::clone(sockets),
+            server,
+            id,
+        })
+    }
+}
+
+impl TrackedSocket {
+    fn was_closed(&self) -> bool {
+        !self
+            .sockets
+            .lock()
+            .expect("socket registry poisoned")
+            .by_server
+            .get(&self.server)
+            .is_some_and(|s| s.contains_key(&self.id))
+    }
+}
+
+impl Drop for TrackedSocket {
+    fn drop(&mut self) {
+        let mut set = self.sockets.lock().expect("socket registry poisoned");
+        if let Some(streams) = set.by_server.get_mut(&self.server) {
+            streams.remove(&self.id);
+            if streams.is_empty() {
+                set.by_server.remove(&self.server);
+            }
+        }
+    }
 }
 
 struct ServerEntry {
@@ -73,6 +132,7 @@ enum AcceptOutcome {
 
 struct Accepted {
     stream: TcpStream,
+    tracked: TrackedSocket,
     peer: SocketAddr,
     method: String,
     /// Absolute URL (`http://<host><target>`) so the JS `Request` constructor accepts it.
@@ -183,6 +243,11 @@ pub(crate) fn op_server_respond(
         ));
     };
 
+    let tracked = ctx
+        .host_mut::<ServerRegistry>()
+        .expect("server registry")
+        .dispatched
+        .remove(&conn_id);
     let bytes = build_response(status, &status_text, &headers, &body);
 
     let id = ctx
@@ -201,7 +266,10 @@ pub(crate) fn op_server_respond(
         .expect("server registry")
         .writers
         .get_or_insert_with(|| spawn.worker_pool(2));
-    writers.spawn_blocking(id, move || Box::new(write_all_and_close(stream, &bytes)));
+    writers.spawn_blocking(id, move || {
+        let _tracked = tracked;
+        Box::new(write_all_and_close(stream, &bytes))
+    });
 
     Ok(Value::Undefined)
 }
@@ -227,6 +295,57 @@ pub(crate) fn op_server_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
             local_addr
         };
         let _ = TcpStream::connect(wake_addr);
+    }
+    Ok(Value::Undefined)
+}
+
+/// Close existing HTTP connections, not the listener or upgraded sockets.
+pub(crate) fn op_server_close_connections(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let Some(Value::Num(server)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let server = *server as u64;
+    let reg = ctx.host_mut::<ServerRegistry>().expect("server registry");
+    let handles = reg
+        .sockets
+        .lock()
+        .expect("socket registry poisoned")
+        .by_server
+        .remove(&server);
+    if let Some(handles) = handles {
+        for stream in handles.values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+    let resources: Vec<_> = reg
+        .dispatched
+        .iter()
+        .filter_map(|(&rid, socket)| (socket.server == server).then_some(rid))
+        .collect();
+    for rid in &resources {
+        reg.dispatched.remove(rid);
+    }
+    for rid in resources {
+        ctx.resource_table().close(rid);
+    }
+    Ok(Value::Undefined)
+}
+
+/// Upgrades take ownership of the socket and are not subject to HTTP shutdown.
+pub(crate) fn op_server_detach(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some(Value::Num(id)) = args.first() {
+        ctx.host_mut::<ServerRegistry>()
+            .expect("server registry")
+            .dispatched
+            .remove(&(*id as u32));
     }
     Ok(Value::Undefined)
 }
@@ -277,16 +396,24 @@ fn decode_accept(
             )
         });
 
+    if let Some((listener, closed, local_addr, dispatch)) = rearm {
+        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch);
+    }
+
+    if accepted.tracked.was_closed() {
+        // A force-close happened after parsing but before JS dispatch.
+        return Ok(vec![Value::Num(server_id as f64), Value::Num(-2.0)]);
+    }
     let peer = accepted.peer;
     let method = accepted.method;
     let url = accepted.url;
     let header_pairs = accepted.headers;
     let body = accepted.body;
     let conn_id = ctx.resource_table().add(accepted.stream);
-
-    if let Some((listener, closed, local_addr, dispatch)) = rearm {
-        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch);
-    }
+    ctx.host_mut::<ServerRegistry>()
+        .expect("server registry")
+        .dispatched
+        .insert(conn_id, accepted.tracked);
 
     let headers_val = header_pairs_to_js(ctx, &header_pairs);
     let body_val = if body.is_empty() {
@@ -347,21 +474,35 @@ fn arm_accept(
         .expect("runtime installs the completion sender")
         .clone();
     let fallback_host = local_addr.to_string();
+    let sockets = Arc::clone(
+        &ctx.host_mut::<ServerRegistry>()
+            .expect("server registry")
+            .sockets,
+    );
     spawn.run_blocking(id, move || {
         Box::new(AcceptTaskResult {
             server_id,
-            outcome: accept_one(&listener, &closed, &fallback_host),
+            outcome: accept_one(&listener, &closed, &fallback_host, &sockets, server_id),
         })
     });
 }
 
 /// Accept and parse exactly one good request (answering malformed ones with 400 inline and
 /// moving on), or report the listener as closed.
-fn accept_one(listener: &TcpListener, closed: &AtomicBool, fallback_host: &str) -> AcceptOutcome {
+fn accept_one(
+    listener: &TcpListener,
+    closed: &AtomicBool,
+    fallback_host: &str,
+    sockets: &Arc<Mutex<LiveSockets>>,
+    server_id: u64,
+) -> AcceptOutcome {
     loop {
         let (stream, peer) = match listener.accept() {
             Ok(pair) => pair,
             Err(_) => return AcceptOutcome::Closed,
+        };
+        let Ok(tracked) = TrackedSocket::new(sockets, server_id, &stream) else {
+            continue;
         };
         if closed.load(Ordering::SeqCst) {
             return AcceptOutcome::Closed; // woken by close()'s throwaway connection
@@ -371,6 +512,7 @@ fn accept_one(listener: &TcpListener, closed: &AtomicBool, fallback_host: &str) 
             Ok((method, url, headers, body, head)) => {
                 return AcceptOutcome::Request(Accepted {
                     stream,
+                    tracked,
                     peer,
                     method,
                     url,

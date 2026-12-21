@@ -34,15 +34,27 @@ function __isHttpResponse(response) {
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
 async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
+  if (connId === -2) return; // Socket was closed before JS dispatch.
   if (connId < 0) {
     if (entry) {
       __servers.delete(serverId);
-      entry.resolveFinished();
+      entry.stopped = true;
+      if (entry.active.size === 0) entry.resolveFinished();
     }
     return;
   }
   if (!entry) return; // server was closed but a connection slipped through — drop it
 
+  entry.active.add(connId);
+  try {
+    await __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head);
+  } finally {
+    entry.active.delete(connId);
+    if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
+  }
+}
+
+async function __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   let response;
   let conn;
   try {
@@ -57,6 +69,7 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
       info.takeUpgrade = () => {
         if (conn.upgraded) throw new Error("Connection already upgraded");
         conn.upgraded = true;
+        __http_server.detach(connId);
         return { connId, head };
       };
     }
@@ -151,6 +164,7 @@ function upgradeWebSocket(request, options = {}) {
     }
   });
   conn.upgraded = true;
+  __http_server.detach(conn.connId);
   handle.send = (data) => (closed ? false : __ws.send(id, data));
   handle.close = (code, reason) => {
     __ws.close(id, code === undefined ? 1000 : code, reason === undefined ? "" : reason);
@@ -188,7 +202,8 @@ function serve(a, b) {
   const finished = new Promise((resolve) => {
     resolveFinished = resolve;
   });
-  __servers.set(serverId, { handler, onError, resolveFinished });
+  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false };
+  __servers.set(serverId, entry);
 
   const shutdown = () => {
     __http_server.close(serverId);
@@ -209,6 +224,11 @@ function serve(a, b) {
     port: boundPort,
     finished,
     shutdown,
+    closeAllConnections() {
+      __http_server.closeConnections(serverId);
+      entry.active.clear();
+      if (entry.stopped) entry.resolveFinished();
+    },
     ref() {},
     unref() {},
   };

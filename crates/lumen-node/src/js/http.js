@@ -242,12 +242,19 @@ class Server extends EventEmitter {
   }
 
   close(cb) {
-    if (this._lumen) this._lumen.shutdown();
     this.listening = false;
-    if (cb) queueMicrotask(() => cb());
-    queueMicrotask(() => this.emit("close"));
+    if (cb) this.once("close", cb);
+    if (!this._closing) {
+      this._closing = true;
+      const stopped = this._lumen ? this._lumen.shutdown() : Promise.resolve();
+      stopped.then(() => {
+        this._closing = false;
+        this.emit("close");
+      });
+    }
     return this;
   }
+  closeAllConnections() { if (this._lumen) this._lumen.closeAllConnections(); }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   address_ = null;
 }

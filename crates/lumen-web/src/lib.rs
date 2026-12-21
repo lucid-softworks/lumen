@@ -71,6 +71,8 @@ pub fn extension() -> Extension {
                     "listen" (3) => server::op_server_listen,
                     "respond" (7) => server::op_server_respond,
                     "close" (1) => server::op_server_close,
+                    "closeConnections" (1) => server::op_server_close_connections,
+                    "detach" (1) => server::op_server_detach,
                     "version" (0) => server::op_server_version,
                 ],
             ),
