@@ -213,7 +213,12 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
     }
     // Validate checksums and file metadata together in parallel. Every
     // tracked file is still checked, including edits inside a directory.
-    let jobs = workers.min((data.len() / 12_288).max(1));
+    // Avoid launching more threads than there are useful batches.
+    let jobs = workers
+        .min(data.len().div_ceil(24576))
+        .min(blocks.len())
+        .max(1);
+    let batch = if blocks.len() >= jobs * 16 { 4 } else { 1 };
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     let root = fs::File::open(tree)?;
     // Shared immutable blocks need no per-job mutex or result collection.
@@ -222,39 +227,58 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
         let mut buf = Vec::with_capacity(36);
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         let mut relative = Vec::with_capacity(256);
-        while let Some(&(hash, mut block)) =
-            blocks.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-        {
-            if checksum("", block).as_bytes() != hash {
-                return Err("invalid plan block".into());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let mut cached = None;
+        loop {
+            let first = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+            if first >= blocks.len() {
+                break;
             }
-            let base = path(&mut block)?;
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-            let prefix = {
-                relative.clear();
-                relative.extend(base.as_os_str().as_encoded_bytes());
-                relative.push(b'/');
-                relative.len()
-            };
-            while !block.is_empty() {
-                let entry = path(&mut block)?;
-                buf.clear();
-                #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-                {
-                    relative.truncate(prefix);
-                    relative.extend(entry.as_os_str().as_encoded_bytes());
-                    if relative.contains(&0) {
-                        return Err("invalid cached path".into());
-                    }
-                    relative.push(0);
-                    if super::linux::metadata(&root, &relative, &mut buf).is_err() {
-                        metadata(&tree.join(base).join(entry), &mut buf)?;
-                    }
+            for &(hash, mut block) in &blocks[first..(first + batch).min(blocks.len())] {
+                if checksum("", block).as_bytes() != hash {
+                    return Err("invalid plan block".into());
                 }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-                metadata(&tree.join(base).join(entry), &mut buf)?;
-                if buf.as_slice() != take(&mut block, buf.len())? {
-                    return Err("changed virtual store".into());
+                let base = path(&mut block)?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                let (dir, prefix) = {
+                    // Resolve a repeated package prefix once for dense blocks.
+                    // Small blocks avoid opening an additional descriptor.
+                    relative.clear();
+                    if block.len() >= 2048 {
+                        if !matches!(&cached,Some((path,_)) if *path==base) {
+                            cached = Some((base, fs::File::open(tree.join(base))?));
+                        }
+                        (&cached.as_ref().unwrap().1, 0)
+                    } else {
+                        relative.extend(base.as_os_str().as_encoded_bytes());
+                        relative.push(b'/');
+                        (&root, relative.len())
+                    }
+                };
+                while !block.is_empty() {
+                    let entry = path(&mut block)?;
+                    buf.clear();
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                    {
+                        relative.truncate(prefix);
+                        relative.extend(entry.as_os_str().as_encoded_bytes());
+                        if relative.contains(&0) {
+                            return Err("invalid cached path".into());
+                        }
+                        relative.push(0);
+                        if super::linux::metadata(dir, &relative, &mut buf).is_err() {
+                            metadata(&tree.join(base).join(entry), &mut buf)?;
+                        }
+                    }
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        target_arch = "x86_64",
+                        target_env = "gnu"
+                    )))]
+                    metadata(&tree.join(base).join(entry), &mut buf)?;
+                    if buf.as_slice() != take(&mut block, buf.len())? {
+                        return Err("changed virtual store".into());
+                    }
                 }
             }
         }

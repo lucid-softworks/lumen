@@ -40,7 +40,7 @@ fn server_handles_multiplexed_node_requests() {
             let response = "";
             request.on("data", chunk => response += chunk);
             request.on("end", () => {{ console.log(path, response); if (++complete === 2) client.close(); }});
-            request.end(body);
+            if (body) request.end(body);
           }}
         "#
         );
