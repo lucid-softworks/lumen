@@ -50,3 +50,28 @@ grep -q 'refusing to mix profiles' "$tmp/repeat.log"
 grep -qx 'leave unchanged' "$output/sentinel"
 test "$(wc -l <"$PGO_MARKERS/tool-runs")" -eq 1
 printf 'PASS: exclusive reservation and unchanged existing output\n'
+
+# Exercise release fixture generation against the actual benchmarks, then add
+# another workload and confirm it cannot mask a missing baseline workload.
+cd "$tmp"
+mkdir -p crates/lumen/benches
+bench=crates/lumen/benches/engine.rs
+cp "$dir/../$bench" "$bench"
+export LUMEN_PGO_DIR="$tmp/fixtures"
+node "$dir/pgo/prepare-training.mjs"
+node fixtures/training/engine.js >engine.out
+grep -q '^SLICE_NON_ASCII ' engine.out
+
+printf '\nconst EXTRA_1: &str = "6 * 7";\n' >>"$bench"
+node "$dir/pgo/prepare-training.mjs"
+node fixtures/training/engine.js >engine.out
+grep -qx 'EXTRA_1 42' engine.out
+
+sed 's/const SORT_OPS:/const ANOTHER:/' "$bench" >renamed.rs
+mv renamed.rs "$bench"
+if node "$dir/pgo/prepare-training.mjs" 2>missing.log; then
+  echo 'Expected fixture generation to reject a missing workload' >&2
+  exit 1
+fi
+grep -q 'Missing engine workloads: SORT_OPS' missing.log
+printf 'PASS: PGO training accepts new workloads and detects missing ones\n'
