@@ -134,7 +134,9 @@ SSE2 scans JSON strings for escapes, quotes and control characters.
 When starting without a resolved graph, Lumen can fetch metadata for a
 missing required peer while ordinary dependencies resolve. It still waits
 for the complete set of providers before choosing a peer version. Optional
-peers alone do not trigger lookups.
+peers alone do not trigger lookups. A priority queue favors root lookups,
+required peers and deeper dependency chains. Another request for the same
+queued package raises its priority without issuing another GET.
 
 During a fresh resolution against the public npm registry, a complete
 release inside an unfinished document can trigger child metadata requests.
@@ -147,7 +149,9 @@ downloads still require the complete validated document.
 During an install, Lumen caches DNS results and reuses connections by origin. Each registry resolves
 independently. New connections rotate through the first group of addresses
 of the same IP family, keeping the remaining addresses as fallbacks. For HTTPS, Lumen negotiates HTTP/2 over
-verified TLS and shares up to eight connections per origin. A socket owner
+verified TLS and shares up to eight connections per origin. The first two
+handshakes can run concurrently. Requests use the first ready connection,
+and demand from active streams determines when to open more. A socket owner
 handles frames and flow control for each connection. Requests favor
 connections with low header latency, fewer active streams and less queued
 data relative to measured throughput. HTTP/1.1 is available
@@ -155,12 +159,23 @@ when negotiation fails or a stream closes before headers arrive. Lumen
 never retries a partially delivered body. Set `LUMEN_HTTP2=0` to use
 HTTP/1.1 alone. Idle HTTP/1.1 connections are ranked by time to status line.
 
+On Unix, set `LUMEN_TLS_SESSION_DIR` to an absolute path to a private
+directory owned by the current user (mode 0700) to enable cross-install
+TLS resumption. Treat this directory as sensitive and keep it outside
+project and store directories. Lumen caches single-use sessions for at
+most ten minutes for registry.npmjs.org and npm.jsr.io on port 443.
+Custom SSL_CERT_FILE or SSL_CERT_DIR settings disable this cache.
+By default, no sessions are persisted.
+
 With automatic concurrency, every 24 successful HTTP/2 responses allow
 one backup GET on a different public npm or JSR connection with fewer
 than three active requests. Only one backup may wait for headers per
 origin at a time. Metadata waits twice the smoothed header latency
 (35–350 ms), archives three times (45–600 ms). A backup can start only
-before headers arrive. Lumen cancels the losing stream. Custom endpoints never receive backup requests.
+before headers arrive. Every second credit is reserved for the final few
+in-flight downloads after the queue closes. Those requests use the recent
+90th percentile of header latency, bounded to 20–120 ms. Each type of
+credit is capped at one. Lumen cancels the losing stream. Custom endpoints never receive backup requests.
 
 Lumen loads the TLS trust configuration while resolving the first HTTPS
 host and decompresses gzip metadata as it arrives.
@@ -177,19 +192,29 @@ cost. It uses registry unpacked size and file count when available, or
 the sizes of existing store indexes and compressed archives. Without
 hints, the queue preserves the resolver’s order.
 
-Download workers pass archives to a separate extraction pool that grows
+Up to eight dispatch threads handle multiple outstanding HTTP/2 requests
+each. Ready headers wake the dispatcher. The network permit stays with
+the response until its body is released. Download workers pass archives to a separate extraction pool that grows
 as the number of scheduled packages increases. On x86-64 with PCLMULQDQ,
-gzip uses hardware-assisted CRC-32 for chunks of at least 128 bytes. Archives
+gzip uses hardware-assisted CRC-32 for chunks of at least 128 bytes. HTTP/2
+streams pass directly to extractors. For HTTP/1.1, archives
 smaller than 128 KiB transfer in one piece. Larger archives stream through
 a bounded queue of up to four 128 KiB chunks each. Download workers
 reuse drained buffers. The inflater can pass its allocation to the
-writer while retaining only the 32 KiB history needed by DEFLATE. The extractor requires
+writer while retaining only the 32 KiB history needed by DEFLATE.
+On CPUs with BMI2 and AVX2, the streaming decoder also uses the buffered
+decoder’s fast loop for eligible dynamic blocks. It switches back to scalar
+decoding at input or output boundaries. The extractor requires
 successful HTTP completion and checks the compressed SHA-512 digest before
 publishing files. After 512 KiB of inflated data, a writer can hash and
 stage files while decompression continues, with up to three chunks queued.
 Large archives can borrow a free filesystem slot to create and hash
 independent files in parallel, then publish verified hard links in
-parallel. Duplicate paths within a batch are processed in order.
+parallel. A bounded pool of reusable helpers can steal queued batches from
+other helpers. Small files wholly available in a chunk can link directly
+from the store into staging. Lumen checks the linked file’s type, mode
+and bytes before accepting it. Duplicate paths within a batch are
+processed in order.
 Each extractor builds its part of the cached install plan from the verified
 index while other packages are still downloading. Once the graph resolves,
 Lumen links completed packages in the staging tree. Packages with optional
@@ -211,7 +236,9 @@ Metadata and active transfers can continue. An explicit
 Indexed linking and store publication use up to 12 workers,
 limited by the available CPUs. Each block of the cached plan shares a path
 prefix and covers up to 128 files. Workers check the block digests and
-every tracked file in parallel. Set `LUMEN_NETWORK_CONCURRENCY` and
+every tracked file in parallel. Large plans distribute blocks in batches
+of four. On Linux x86-64 with glibc, a worker can reuse an open directory
+for dense blocks with the same package prefix. Set `LUMEN_NETWORK_CONCURRENCY` and
 `LUMEN_FS_CONCURRENCY` independently to integers from 1 to 64.
 
 ## Current scope

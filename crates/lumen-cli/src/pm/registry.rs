@@ -34,6 +34,7 @@ fn limit(name: &str, default: usize) -> Result<usize> {
 }
 
 pub(super) struct Gate {
+    pub helpers: super::pool::Pool,
     slots: Mutex<Slots>,
     ready: Condvar,
     priority_ready: Condvar,
@@ -106,6 +107,7 @@ impl Gate {
 
     fn new(n: usize) -> Self {
         Self {
+            helpers: super::pool::Pool::new((n / 2).min(6)),
             slots: Mutex::new(Slots {
                 active: 0,
                 limit: n,
@@ -179,6 +181,28 @@ impl Gate {
         let started = slots.tuning.as_ref().map(|_| std::time::Instant::now());
         drop(slots);
         let result = f();
+        self.release(started);
+        result
+    }
+
+    pub fn draining(&self) -> bool {
+        self.slots.lock().unwrap().active <= 6
+    }
+    pub fn archive(self: &Arc<Self>) -> Option<Transfer> {
+        let mut s = self.slots.lock().unwrap();
+        if s.priority_waiters != 0
+            || s.active >= s.limit
+            || (s.congested && s.active >= s.limit.div_ceil(2))
+        {
+            return None;
+        }
+        s.active += 1;
+        Some(Transfer(
+            self.clone(),
+            s.tuning.as_ref().map(|_| std::time::Instant::now()),
+        ))
+    }
+    fn release(&self, started: Option<std::time::Instant>) {
         let mut slots = self.slots.lock().unwrap();
         slots.active -= 1;
         let limit = slots.limit;
@@ -196,13 +220,20 @@ impl Gate {
                 self.ready.notify_one();
             }
         }
-        result
+    }
+}
+
+pub(super) struct Transfer(Arc<Gate>, Option<std::time::Instant>);
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.release(self.1);
     }
 }
 
 pub(super) struct Workers {
-    pub network: Gate,
+    pub network: Arc<Gate>,
     pub disk: Gate,
+    pub blobs: std::sync::OnceLock<Arc<super::store::Blobs>>,
     pub jobs: usize,
     automatic_jobs: bool,
     pub files: usize,
@@ -320,6 +351,59 @@ pub(super) fn id(name: &str, pin: &str) -> String {
     format!("{target}@{version}")
 }
 
+type Lookup = (String, String, Option<String>);
+#[derive(Default)]
+struct Lookups {
+    pending: Mutex<LookupState>,
+    wake: Condvar,
+}
+#[derive(Default)]
+struct LookupState {
+    queue: std::collections::BinaryHeap<(usize, std::cmp::Reverse<usize>, String)>,
+    jobs: BTreeMap<String, (usize, usize, String, Option<String>)>,
+    sequence: usize,
+    done: bool,
+}
+struct Close<'a>(&'a Lookups);
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().done = true;
+        self.0.wake.notify_all();
+    }
+}
+impl Lookups {
+    fn send(&self, target: String, url: String, range: Option<String>, score: usize) {
+        let mut s = self.pending.lock().unwrap();
+        s.sequence += 1;
+        let seq = s.sequence;
+        s.jobs.insert(target.clone(), (score, seq, url, range));
+        s.queue.push((score, std::cmp::Reverse(seq), target));
+        self.wake.notify_one();
+    }
+    fn promote(&self, target: &str, score: usize) {
+        let mut s = self.pending.lock().unwrap();
+        if let Some((old, seq, _, _)) = s.jobs.get_mut(target) {
+            *old = (*old).max(score) + 32;
+            let priority = (*old, std::cmp::Reverse(*seq), target.to_owned());
+            s.queue.push(priority);
+        }
+    }
+    fn next(&self) -> Option<Lookup> {
+        let mut s = self.pending.lock().unwrap();
+        while !s.done {
+            while let Some((_, seq, target)) = s.queue.pop() {
+                // Ignore entries superseded by a promotion or a retry.
+                if s.jobs.get(&target).is_some_and(|j| j.1 == seq.0) {
+                    let (_, _, url, range) = s.jobs.remove(&target).unwrap();
+                    return Some((target, url, range));
+                }
+            }
+            s = self.wake.wait(s).unwrap();
+        }
+        None
+    }
+}
+
 pub(super) struct Registry {
     pub base: String,
     pub jsr: String,
@@ -341,8 +425,9 @@ impl Registry {
                 jobs,
                 automatic_jobs: env::var_os("LUMEN_NETWORK_CONCURRENCY").is_none(),
                 files,
-                network: Gate::new(jobs),
+                network: Arc::new(Gate::new(jobs)),
                 disk: Gate::new(files),
+                blobs: Default::default(),
                 client: if env::var("LUMEN_HTTP2").as_deref() == Ok("0") {
                     Default::default()
                 } else {
@@ -574,12 +659,13 @@ impl Registry {
             Complete(String, Result<Metadata>),
         }
         let mut hints_left = 32usize;
-        let (jobs, inputs) = mpsc::channel::<(String, String, Option<String>)>();
-        let inputs = Mutex::new(inputs);
+        let jobs = Lookups::default();
+        let mut depths = BTreeMap::<String, usize>::new();
+        let mut required_peers = BTreeSet::new();
         let (completed, responses) = mpsc::channel();
         thread::scope(|scope| -> Result<()> {
             // Drop the sender before scoped workers are joined, including on error.
-            let jobs = jobs;
+            let _close = Close(&jobs);
             let mut threads = 0;
             let mut first_batch = true;
             loop {
@@ -691,26 +777,38 @@ impl Registry {
                     Edge::Range { name, range, .. } => Some(request(name, range)?.0),
                     Edge::Locked(..) => None,
                 };
+                let depth = match &edge {
+                    Edge::Range {
+                        parent: Some(p), ..
+                    } => depths.get(p).copied().unwrap_or_default() + 1,
+                    _ => 0,
+                };
                 if let Some(target) = target.as_ref().filter(|t| !self.metadata.contains_key(*t)) {
                     if self.offline {
                         return Err(format!("offline cache miss for {target}").into());
                     }
+                    // Favor roots, requests shared by parents, deep chains
+                    // and missing required peers. Speculative hints run last.
+                    let score = match &edge {
+                        Edge::Range { parent: None, .. } => 128,
+                        _ if required_peers.contains(target) => 96,
+                        Edge::Range { .. } => 32 + depth.min(48),
+                        _ => 0,
+                    };
                     let queue = waiting.entry(target.clone()).or_default();
                     queue.push(edge);
                     if queue.len() == 1 {
                         if threads < workers.jobs && threads < waiting.len() {
                             threads += 1;
-                            scope.spawn(|| loop {
-                                let next = inputs.lock().unwrap().recv();
-                                let Ok((target, url, range)) = next else {
-                                    break;
-                                };
-                                let result =
-                                    Self::fetch(&workers, &url, range.as_deref(), |names| {
-                                        let _ = completed.send(Event::Hint(names));
-                                    });
-                                if completed.send(Event::Complete(target, result)).is_err() {
-                                    break;
+                            scope.spawn(|| {
+                                while let Some((target, url, range)) = jobs.next() {
+                                    let result =
+                                        Self::fetch(&workers, &url, range.as_deref(), |names| {
+                                            let _ = completed.send(Event::Hint(names));
+                                        });
+                                    if completed.send(Event::Complete(target, result)).is_err() {
+                                        break;
+                                    }
                                 }
                             });
                         }
@@ -727,7 +825,9 @@ impl Registry {
                             }
                             _ => None,
                         };
-                        jobs.send((target.clone(), url, preview))?;
+                        jobs.send(target.clone(), url, preview, score);
+                    } else {
+                        jobs.promote(target, score);
                     }
                     continue;
                 }
@@ -778,6 +878,7 @@ impl Registry {
                 if graph.packages.contains_key(&id) {
                     continue;
                 }
+                depths.insert(id.clone(), depth);
                 let locked = old.packages.remove(&id);
                 let new = locked.is_none();
                 let (pkg, cost) = match locked {
@@ -809,6 +910,7 @@ impl Registry {
                                 && probed.insert(peer.clone())
                             {
                                 if let Ok((target, _)) = request(peer, range) {
+                                    required_peers.insert(target.clone());
                                     pending.push_back(Edge::Probe(target));
                                 }
                             }
@@ -852,6 +954,21 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::preconnect_count;
+
+    #[test]
+    fn shared_lookup_is_promoted_once_preserving_fifo_ties() {
+        let queue = super::Lookups::default();
+        for name in ["first", "second", "shared"] {
+            queue.send(name.into(), String::new(), None, 4);
+        }
+        queue.promote("shared", 8);
+        queue.promote("shared", 9);
+        for name in ["shared", "first", "second"] {
+            assert_eq!(queue.next().unwrap().0, name);
+        }
+        drop(super::Close(&queue));
+        assert!(queue.next().is_none());
+    }
 
     #[test]
     fn automatic_concurrency_backs_off_then_recovers_within_budget() {

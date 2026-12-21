@@ -612,8 +612,9 @@ unsafe fn inflate_bmi2(
     lit: &[u64; 512],
     dist: &[u64; 512],
     stream_start: usize,
+    stop: usize,
 ) -> Result<(), String> {
-    inflate_words(reader, out, lit, dist, stream_start)
+    inflate_words(reader, out, lit, dist, stream_start, stop)
 }
 
 #[inline(always)]
@@ -623,8 +624,9 @@ fn inflate_words(
     lit: &[u64; 512],
     dist: &[u64; 512],
     stream_start: usize,
+    stop: usize,
 ) -> Result<(), String> {
-    let mut bit_pos = reader.pos as u64 * 8 - reader.bit_cnt as u64;
+    let mut bit_pos = 32 + reader.pos as u64 * 8 - reader.bit_cnt as u64;
     // Keep 56..63 live bits after refilling. The high, partially read
     // byte overlaps the next load, so OR-ing it in again is harmless.
     // Even a 36-bit token leaves enough bits for the next table index.
@@ -639,6 +641,9 @@ fn inflate_words(
         return Ok(());
     }
     while let Some(bytes) = reader.data.get(cursor..cursor + 8) {
+        if out.len() >= stop {
+            break;
+        }
         let refill = u64::from_le_bytes(bytes.try_into().unwrap());
         let packed = lit[(bits & 511) as usize];
         let entry = packed as u32;
@@ -692,7 +697,7 @@ fn inflate_words(
                 }
             } else {
                 // Equal maximum-length tokens can be expanded as one periodic copy.
-                if length == MAX_MATCH && used <= 16 && count == 0 {
+                if stop == usize::MAX && length == MAX_MATCH && used <= 16 && count == 0 {
                     let width = used;
                     let mut pattern = bits & ((1 << width) - 1);
                     while used <= 28 {
@@ -700,7 +705,7 @@ fn inflate_words(
                         used *= 2;
                     }
                     let mask = (1 << used) - 1;
-                    let pos = (bit_pos / 8) as usize;
+                    let pos = ((bit_pos - 32) / 8) as usize;
                     let shift = bit_pos as u32 & 7;
                     let mut cursor = pos;
                     let mut offset = shift;
@@ -719,7 +724,7 @@ fn inflate_words(
                             / width as u64;
                         length = usize::try_from(count * MAX_MATCH as u64)
                             .map_err(|_| "inflate: match too large")?;
-                        bit_pos = cursor as u64 * 8 + offset as u64;
+                        bit_pos = 32 + cursor as u64 * 8 + offset as u64;
                         copy_match(out, distance, length);
                         break;
                     } else {
@@ -733,6 +738,20 @@ fn inflate_words(
         available -= used;
         bit_pos += used as u64;
     }
+    finish_word(reader, bit_pos)
+}
+
+// Streaming input may start with bits carried across a buffer boundary.
+// Position 32 is the start of the current slice. Earlier positions are
+// still inside the original bit buffer.
+fn finish_word(reader: &mut BitReader, position: u64) -> Result<(), String> {
+    if position < 32 {
+        let remaining = 32 - position as u32;
+        reader.bit_buf >>= reader.bit_cnt - remaining;
+        reader.bit_cnt = remaining;
+        return Ok(());
+    }
+    let bit_pos = position - 32;
     let shift = bit_pos as u32 & 7;
     reader.pos = (bit_pos / 8) as usize;
     reader.bit_buf = 0;
@@ -751,6 +770,7 @@ unsafe fn short_matches<const CHECK: bool>(
     l: &[u32; 2048],
     d: &[u32; 2048],
     start: usize,
+    stop: usize,
 ) {
     use std::arch::x86_64::_bzhi_u32;
     // Each iteration consumes at most 13 length bits and 22 distance
@@ -761,7 +781,7 @@ unsafe fn short_matches<const CHECK: bool>(
     let mut bits = reader.bit_buf as u64;
     let mut w = out.len() - start;
     let base = out.as_mut_ptr().add(start);
-    let maxout = (out.capacity() - start).saturating_sub(40);
+    let maxout = (out.capacity() - start).saturating_sub(40).min(stop);
     #[cfg(lumen_avx512)]
     let maxout = if w < 2048 { maxout.min(2048) } else { maxout };
     let end = reader.data.len().saturating_sub(16);
@@ -826,13 +846,8 @@ unsafe fn short_matches<const CHECK: bool>(
     // Only publish bytes decoded before the first unsupported token.
     out.set_len(start + w);
     // Rewind any bytes speculatively read from the next block or trailer.
-    let pos = p * 8 - (avail & 63) as usize;
-    reader.pos = pos / 8;
-    reader.bit_cnt = 0;
-    reader.bit_buf = 0;
-    if pos & 7 != 0 {
-        reader.bits((pos & 7) as u32).unwrap();
-    }
+    let pos = 32 + p as u64 * 8 - (avail & 63) as u64;
+    finish_word(reader, pos).unwrap();
 }
 
 #[cfg(all(target_arch = "x86_64", lumen_avx512))]
@@ -879,9 +894,9 @@ fn inflate_block(
                 // After 32 KiB every legal distance is in this member.
                 unsafe {
                     if out.len() - stream_start < WINDOW {
-                        short_matches::<true>(reader, out, l, d, stream_start);
+                        short_matches::<true>(reader, out, l, d, stream_start, usize::MAX);
                     } else {
-                        short_matches::<false>(reader, out, l, d, stream_start);
+                        short_matches::<false>(reader, out, l, d, stream_start, usize::MAX);
                     }
                 }
             }
@@ -892,13 +907,13 @@ fn inflate_block(
                 if is_x86_feature_detected!("bmi2") {
                     // SAFETY: runtime CPU feature detection guards this specialization.
                     unsafe {
-                        inflate_bmi2(reader, out, l, d, stream_start)?;
+                        inflate_bmi2(reader, out, l, d, stream_start, usize::MAX)?;
                     }
                 } else {
-                    inflate_words(reader, out, l, d, stream_start)?;
+                    inflate_words(reader, out, l, d, stream_start, usize::MAX)?;
                 }
                 #[cfg(not(target_arch = "x86_64"))]
-                inflate_words(reader, out, l, d, stream_start)?;
+                inflate_words(reader, out, l, d, stream_start, usize::MAX)?;
             }
         }
         let sym = lit.decode(reader)?;
@@ -1757,6 +1772,27 @@ mod tests {
         let (lit, dist) = read_dynamic_tables(&mut reader).unwrap();
         assert!(lit.short.is_some() && dist.short.is_some());
         assert_eq!(inflate(&encoded).unwrap(), input);
+        struct Fragment<'a>(&'a [u8], usize);
+        impl std::io::Read for Fragment<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let size = buf.len().min(self.1);
+                self.0.read(&mut buf[..size])
+            }
+        }
+        let mut member = gzip_compress(&input);
+        for width in [1, 8, 25, 63, 4096, 65536] {
+            let mut out = Vec::new();
+            gzip_stream(&mut Fragment(&member, width), input.len(), |chunk| {
+                out.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, input);
+        }
+        assert!(gzip_stream(&mut member.as_slice(), input.len() - 1, |_| Ok(())).is_err());
+        let crc = member.len() - 8;
+        member[crc] ^= 1;
+        assert!(gzip_stream(&mut member.as_slice(), input.len(), |_| Ok(())).is_err());
         let mut joined = gzip_compress(b"first member");
         joined.extend(gzip_compress(&input));
         let decoded = gzip_decompress(&joined).unwrap();

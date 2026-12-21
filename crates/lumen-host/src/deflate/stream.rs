@@ -124,6 +124,53 @@ impl Window<'_> {
     }
 }
 
+// Decode only complete tokens from the currently buffered input. Leave
+// room for two literals and a maximum match, then use the checked reader
+// for long codes, partial tokens, and the last bytes before the limit.
+fn fast(
+    reader: &mut BitReader,
+    window: &mut Window,
+    lit: &Huffman,
+    dist: &Huffman,
+) -> Result<(), String> {
+    use std::io::BufRead;
+    let out = &mut window.data;
+    let stop = window.limit.min(131072).saturating_sub(260);
+    if reader.bit_cnt > 31 || out.len() >= stop || reader.data.buffer().len() < 24 {
+        return Ok(());
+    }
+    let mut input = super::BitReader::new(reader.data.buffer());
+    input.bit_buf = reader.bit_buf as u32;
+    input.bit_cnt = reader.bit_cnt;
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(l), Some(d)) = (&lit.short, &dist.short) {
+        out.reserve((stop - out.len()).min(8192) + 40);
+        // SAFETY: short tables are constructed only on BMI2+AVX2 hosts.
+        // CHECK=true validates every distance against retained history.
+        unsafe {
+            super::short_matches::<true>(&mut input, out, l, d, 0, stop);
+        }
+    }
+    if let (Some(l), Some(d)) = (&lit.actions, &dist.actions) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("bmi2") {
+            // SAFETY: BMI2 support was detected above.
+            unsafe {
+                super::inflate_bmi2(&mut input, out, l, d, 0, stop)?;
+            }
+        } else {
+            super::inflate_words(&mut input, out, l, d, 0, stop)?;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        super::inflate_words(&mut input, out, l, d, 0, stop)?;
+    }
+    reader.bit_buf = input.bit_buf as u64;
+    reader.bit_cnt = input.bit_cnt;
+    let consumed = input.pos;
+    reader.data.consume(consumed);
+    Ok(())
+}
+
 fn inflate_block(
     reader: &mut BitReader,
     window: &mut Window,
@@ -134,6 +181,7 @@ fn inflate_block(
         if window.data.len() >= 131072 {
             window.flush()?;
         }
+        fast(reader, window, lit, dist)?;
         let out = &mut window.data;
         let limit = window.limit;
         let sym = reader.symbol(lit)?;
@@ -220,9 +268,20 @@ fn inflate_to(
             }
             2 => {
                 let (lengths, split) = dynamic_lengths(reader)?;
-                let lit = Huffman::indexed(&lengths[..split])?;
-                let dist = Huffman::indexed(&lengths[split..])?;
-                inflate_block(reader, &mut window, &lit, &dist)?;
+                #[cfg(target_arch = "x86_64")]
+                if split <= 284
+                    && reader.data.buffer().len() >= 4096
+                    && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("avx2")
+                {
+                    let lit = Huffman::new(&lengths[..split]).short_table(false)?;
+                    let dist = Huffman::new(&lengths[split..]).short_table(true)?;
+                    inflate_block(reader, &mut window, &lit, &dist)?;
+                } else {
+                    inflate_indexed(reader, &mut window, &lengths, split)?;
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                inflate_indexed(reader, &mut window, &lengths, split)?;
             }
             _ => return Err("inflate: reserved block type".into()),
         }
@@ -233,6 +292,17 @@ fn inflate_to(
             return Ok(());
         }
     }
+}
+
+fn inflate_indexed(
+    reader: &mut BitReader,
+    window: &mut Window,
+    lengths: &[u8],
+    split: usize,
+) -> Result<(), String> {
+    let lit = Huffman::indexed(&lengths[..split])?;
+    let dist = Huffman::indexed(&lengths[split..])?;
+    inflate_block(reader, window, &lit, &dist)
 }
 
 /// Stream one gzip member with bounded history and verify its trailer. The caller
