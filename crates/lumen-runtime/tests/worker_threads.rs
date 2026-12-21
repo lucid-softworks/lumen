@@ -309,3 +309,42 @@ fn web_worker_terminate_stops_busy_js_loop() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(lines, ["terminated"]);
 }
+
+#[test]
+fn worker_terminate_stops_jit_hot_array_loop() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            function sumArray(arr, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += arr[i & 15];
+                return s;
+            }
+            const arr = Array.from({ length: 16 }, (_, i) => i + 1);
+            const warm = sumArray(arr, 1024);
+            parentPort.postMessage("ready:" + warm);
+            sumArray(arr, 1e12);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (typeof msg === "string" && msg.startsWith("ready:")) {
+                console.log(msg);
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    // 1024 / 16 = 64 repetitions of sum(1..=16) = 136 => 8704
+    assert_eq!(lines, ["ready:8704", "exit 1", "terminated 1 true"]);
+}

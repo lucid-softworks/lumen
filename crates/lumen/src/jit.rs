@@ -22188,9 +22188,10 @@ fn emit_loop_chain(
     );
     emit_pass!(0..plan.cond_len, exit_b, all_virgins.clone());
     let bail_interrupt = a.new_label();
-    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
-    a.ldrb_imm(16, 16, 0);
-    a.cbnz(16, false, bail_interrupt);
+    // x16/x17 hold resident receiver pointers across emit_loop_chain; use x9 scratch.
+    a.ldr_imm(9, 19, JIT_CTX_INTERRUPT_OFF as u32);
+    a.ldrb_imm(9, 9, 0);
+    a.cbnz(9, false, bail_interrupt);
     a.b(body_l);
 
     // ---- exits and bails -------------------------------------------------------------------
