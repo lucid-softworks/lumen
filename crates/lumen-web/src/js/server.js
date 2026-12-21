@@ -72,14 +72,15 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
     response = undefined;
     if (entry.onError) {
       try {
-        response = await entry.onError(err);
+        const recovered = await entry.onError(err);
+        if (__isHttpResponse(recovered)) response = recovered;
       } catch {
         // User error handling failed; send the generic response below.
       }
     } else {
       console.error(err);
     }
-    if (!__isHttpResponse(response)) {
+    if (response === undefined) {
       response = new Response("Internal Server Error", { status: 500 });
     }
   }
