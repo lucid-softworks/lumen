@@ -5645,8 +5645,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v.clone())?;
+                set_element_key(i, &obj, &key, v.clone())?;
                 stack.push(v);
             }
             Op::SetElemDrop => {
@@ -5663,8 +5662,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::GetElemLocal(s) => {
                 let key = pop!();
@@ -5691,8 +5689,7 @@ fn run_vm(
                     }
                 }
                 let obj = slots[s as usize].clone();
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::UpdateProp(n, c, kind) => {
                 let obj = pop!();
@@ -8987,8 +8984,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                     }
                 }
             } else {
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             if let Some(value) = retained {
                 unsafe { sp.write(value) };
@@ -9024,8 +9020,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                 }
             } else {
                 let object = local.clone();
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             Ok(())
         }
@@ -9281,6 +9276,31 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
+}
+
+/// Handle computed stores after the numeric probe. A string key needs
+/// no conversion, and an own writable data property wins OrdinarySet.
+#[inline]
+fn set_element_key(i: &mut Interp, obj: &Value, key: &Value, value: Value) -> Result<(), Abrupt> {
+    if let Value::Str(name) = key {
+        if let Value::Obj(o) = obj {
+            let mut b = o.borrow_mut();
+            if b.ic_plain.get()
+                && matches!(b.exotic, crate::value::Exotic::None)
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                if let Some(p) = b.props.get_mut(name) {
+                    if !p.accessor() && p.writable() {
+                        p.set_value(value);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        return i.set_member(obj, name, value);
+    }
+    let name = i.to_property_key(key)?;
+    i.set_member(obj, &name, value)
 }
 
 /// Computed keys have no fixed name to associate with a property IC. Borrow string
@@ -10226,8 +10246,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v.clone())?;
+            set_element_key(i, &obj, &key, v.clone())?;
             push!(v);
         }
         Op::SetElemDrop => {
@@ -10244,8 +10263,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::GetElemLocal(s) => {
             let key = pop!();
@@ -10272,8 +10290,7 @@ unsafe fn jit_exec_inner(
                 }
             }
             let obj = slots[s as usize].clone();
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::UpdateProp(n, c, kind) => {
             let obj = pop!();
