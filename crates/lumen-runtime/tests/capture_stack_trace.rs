@@ -86,3 +86,34 @@ fn recursive_cutoff_uses_the_innermost_match_and_numeric_limit() {
         "#,
     );
 }
+
+#[test]
+fn capture_and_default_formatting_ignore_overridden_array_methods() {
+    check(
+        r#"
+        function capture() {
+            const target = {};
+            Error.captureStackTrace(target, capture);
+            return target;
+        }
+        function caller() { return capture(); }
+        const savedMap = Array.prototype.map;
+        const savedJoin = Array.prototype.join;
+        const savedPrepare = Error.prepareStackTrace;
+        let formatted, structured;
+        try {
+            Array.prototype.map = () => { throw Error('map called'); };
+            Array.prototype.join = () => { throw Error('join called'); };
+            formatted = caller().stack;
+            Error.prepareStackTrace = (_, sites) => sites[0].getFunctionName();
+            structured = caller().stack;
+        } finally {
+            Array.prototype.map = savedMap;
+            Array.prototype.join = savedJoin;
+            Error.prepareStackTrace = savedPrepare;
+        }
+        if (!formatted.split('\n')[1].startsWith('    at caller (') || structured !== 'caller')
+            throw Error('wrong caller with overridden array methods');
+        "#,
+    );
+}

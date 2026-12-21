@@ -45,8 +45,10 @@ const makeCallSite = name => ({
 Error.captureStackTrace = function captureStackTrace(target, ctorOpt) {
   const cutoff = typeof ctorOpt === "function" ? ctorOpt : captureStackTrace;
   const limit = Error.stackTraceLimit;
-  const sites = typeof limit === "number"
-    ? __node.stackFrameNames(cutoff, limit).map(makeCallSite) : undefined;
+  const sites = typeof limit === "number" ? __node.stackFrameNames(cutoff, limit) : undefined;
+  if (sites) {
+    for (let i = 0; i < sites.length; i++) sites[i] = makeCallSite(sites[i]);
+  }
   Object.defineProperty(target, "stack", {
     configurable: true,
     get() {
@@ -56,7 +58,9 @@ Error.captureStackTrace = function captureStackTrace(target, ctorOpt) {
       const name = target.name || "Error";
       const message = target.message;
       const header = message ? `${name}: ${message}` : name;
-      return header + sites.map(site => `\n    at ${site}`).join("");
+      let frames = "";
+      for (let i = 0; i < sites.length; i++) frames += `\n    at ${sites[i]}`;
+      return header + frames;
     },
     set(value) {
       Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
