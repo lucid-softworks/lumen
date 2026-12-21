@@ -214,7 +214,8 @@ function resolveFilename(specifier, fromDir, parentFilename) {
 
 // Compile CommonJS source into `module` via the wrapper — the shared back half of the `.js`
 // extension handler, split out so a registerHooks load hook can feed transformed source in.
-function compileCommonJS(module, filename, source) {
+function compileCommonJS(source, filename) {
+  const module = this;
   const dirname = path.dirname(filename);
   // A leading #! shebang line is stripped, as Node does, before wrapping.
   source = String(source).replace(/^#!.*/, "");
@@ -261,7 +262,7 @@ function loadViaHooks(module, filename) {
     return true;
   }
   if (result.format === undefined || result.format === "commonjs") {
-    compileCommonJS(module, filename, source);
+    module._compile(source, filename);
     return true;
   }
   throw new Error(
@@ -276,15 +277,8 @@ function loadModule(filename, parent) {
   const cached = cache.get(filename);
   if (cached) return cached;
 
-  const module = {
-    id: filename,
-    filename,
-    loaded: false,
-    exports: {},
-    parent,
-    children: [],
-    paths: [],
-  };
+  const module = new Module(filename, parent);
+  module.filename = filename;
   cache.set(filename, module);
   if (parent) parent.children.push(module);
 
@@ -315,6 +309,12 @@ function loadModule(filename, parent) {
 function makeRequire(fromDir, parentModule) {
   const parentFilename = parentModule && typeof parentModule.filename === "string" ? parentModule.filename : undefined;
   const require = function (specifier) {
+    // Read the hook at call time. Keep the bound directory and avoid an
+    // extra JS frame on the normal recursive loader path.
+    if (Module._load !== _load) {
+      const parent = parentModule || {path: fromDir, children: []};
+      return Module._load(String(specifier), parent, false);
+    }
     const filename = resolveFilename(String(specifier), fromDir, parentFilename);
     return loadModule(filename, parentModule).exports;
   };
@@ -346,15 +346,9 @@ function runMain(filename, compiled, paths, bodies) {
     }
   }
   const resolved = compiled ? filename : __node.realpath(filename);
-  const module = {
-    id: ".",
-    filename: resolved,
-    loaded: false,
-    exports: {},
-    parent: null,
-    children: [],
-    paths: [],
-  };
+  const module = new Module(resolved, null);
+  module.id = ".";
+  module.filename = resolved;
   mainModule = module;
   cache.set(resolved, module);
   if (compiled) {
@@ -430,7 +424,7 @@ function loadAsEsm(module, filename) {
 
 function loadTypeScript(module, filename) {
   if (!filename.endsWith(".cts") && loadAsEsm(module, filename)) return;
-  compileCommonJS(module, filename, stripTypeScriptTypes(__node.readText(filename), { sourceUrl: filename }));
+  module._compile(stripTypeScriptTypes(__node.readText(filename), { sourceUrl: filename }), filename);
 }
 
 // Node's per-extension loaders. loadModule() above dispatches through these, so replacing or
@@ -439,7 +433,7 @@ const _extensions = {
   ".js": function (module, filename) {
     if (filename.endsWith(".ts")) return loadTypeScript(module, filename);
     if ((filename.endsWith(".mjs") || filename.endsWith(".js")) && loadAsEsm(module, filename)) return;
-    compileCommonJS(module, filename, __node.readText(filename));
+    module._compile(__node.readText(filename), filename);
   },
   ".ts": loadTypeScript,
   ".mts": loadTypeScript,
@@ -452,8 +446,7 @@ const _extensions = {
   },
 };
 
-// Module.prototype instances, shaped like Node's. The internal require() machinery above uses
-// plain objects, but the class is here for code that constructs modules or subclasses Module.
+// File-backed CommonJS modules share the public prototype.
 function Module(id = "", parent) {
   this.id = id;
   this.path = id ? path.dirname(id) : ".";
@@ -464,6 +457,7 @@ function Module(id = "", parent) {
   this.parent = parent;
   this.paths = [];
 }
+Module.prototype._compile = compileCommonJS;
 // A require() bound to this module instance's directory, like Node's Module.prototype.require.
 Module.prototype.require = function (id) {
   return makeRequire(this.path || process.cwd(), this)(String(id));
@@ -500,7 +494,7 @@ function _resolveFilename(request, parent) {
 
 // Module._load(request, parent, isMain): resolve then load, returning the module's exports.
 function _load(request, parent, isMain) {
-  const filename = resolveFilename(String(request), parentDir(parent));
+  const filename = resolveFilename(String(request), parentDir(parent), parent?.filename);
   const mod = loadModule(filename, parent);
   if (isMain) mainModule = mod;
   return mod.exports;
