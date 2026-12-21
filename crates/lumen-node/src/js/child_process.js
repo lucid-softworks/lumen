@@ -309,7 +309,17 @@ function spawnSync(command, args, options) {
       else throw new TypeError("spawnSync: unsupported extra stdio entry at fd " + fd);
     }
   }
-  const res = __child.execSync(cmd, argv, input, options.cwd, stdio);
+  const env = envPairs(options.env ?? process.env);
+  let res;
+  try {
+    res = __child.execSync(cmd, argv, input, options.cwd, stdio, env);
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
+    error.path = cmd;
+    error.spawnargs = argv;
+    error.syscall = "spawnSync " + cmd;
+    return { error, pid: 0, status: null, signal: null, output: null, stdout: null, stderr: null };
+  }
   return makeSyncResult(res, options.encoding);
 }
 
