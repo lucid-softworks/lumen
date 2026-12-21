@@ -210,6 +210,37 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
 }
 
 #[test]
+fn event_remove_all_notifies_for_symbol_listeners() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const symbol = Symbol("data");
+        const removed = [];
+        function plain() {}
+        function first() {}
+        function last() {}
+        bus.on("plain", plain);
+        bus.on(symbol, first);
+        bus.once(symbol, last);
+        bus.on("removeListener", (event, listener) => {
+            if (event === "plain" && listener === plain) removed.push("plain");
+            else if (event === symbol && listener === last) removed.push("symbol last");
+            else if (event === symbol && listener === first) removed.push("symbol first");
+            else removed.push("unexpected");
+        });
+        console.log(bus.removeAllListeners() === bus);
+        console.log(removed.join(", "));
+        console.log(bus.eventNames().length);
+        "#,
+    );
+    assert_eq!(out.lines(), ["true", "plain, symbol last, symbol first", "0"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -241,6 +272,51 @@ fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
             "late 2"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_listener_count_filters_by_listener_identity() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const event = Symbol("data");
+        function match() {}
+        function other() {}
+        console.log(bus.listenerCount(event, match));
+        bus.once(event, match);
+        const wrapped = bus.rawListeners(event)[0];
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+        ].join(","));
+        bus.on(event, match);
+        bus.prependListener(event, match);
+        bus.on(event, other);
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+            bus.listenerCount(event, undefined),
+            bus.listenerCount(event, null),
+        ].join(","));
+        bus.removeListener(event, wrapped);
+        console.log([
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            EventEmitter.listenerCount(bus, event),
+        ].join(","));
+        bus.on("text", other);
+        console.log(bus.listenerCount("text", match));
+        "#,
+    );
+    assert_eq!(out.lines(), ["0", "1,1,1,0", "4,3,1,1,4,4", "2,0,3", "0"]);
     assert!(err.lines().is_empty());
 }
 
@@ -448,6 +524,29 @@ fn timer_promises_ref_false_does_not_keep_the_loop_alive() {
     "#,
     );
     assert!(out.lines().is_empty());
+}
+
+#[test]
+fn node_timers_immediate_dispose_cancels_callback() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { setImmediate } = require("node:timers");
+        const canceled = setImmediate(() => console.log("unexpected"));
+        console.log("dispose", canceled[Symbol.dispose]() === undefined);
+        canceled[Symbol.dispose]();
+        setImmediate((tag) => console.log(tag), "kept");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "dispose true",
+            "kept",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -679,6 +778,42 @@ fn node_crypto_argon2_sync_and_async_match_rfc9106() {
         "#,
     );
     assert_eq!(out.lines(), ["67 true", "true true"]);
+}
+
+#[test]
+fn node_util_parse_args_supports_negative_booleans() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { parseArgs } = require("node:util");
+        const options = { color: { type: "boolean", default: true } };
+        const opts = { allowNegative: true, options };
+        console.log(parseArgs({ ...opts, args: ["--no-color"] }).values.color);
+        console.log(parseArgs({ ...opts, args: ["--no-color", "--color"] }).values.color);
+        const token = parseArgs({ ...opts, args: ["--no-color"], tokens: true }).tokens[0];
+        console.log(token.name, token.rawName, token.value === undefined);
+        console.log(parseArgs({ allowNegative: true, strict: false, args: ["--no-other"] }).values.other);
+        console.log(parseArgs({ allowNegative: true, options: { "no-color": { type: "string" } }, args: ["--no-color=red"] }).values["no-color"]);
+        for (const config of [{ options, args: ["--no-color"] }, { ...opts, args: ["--no-color=false"] }]) {
+            try { parseArgs(config); console.log("unexpected"); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "false",
+            "true",
+            "color --no-color true",
+            "false",
+            "red",
+            "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+            "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -1015,6 +1150,29 @@ fn web_url_and_search_params() {
 }
 
 #[test]
+fn web_url_search_params_use_form_percent_encoding() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const chars = " !'()~*-._+";
+        const params = new URLSearchParams([[chars, chars]]);
+        console.log(params.toString(), new URLSearchParams(params.toString()).get(chars) === chars);
+        const url = new URL("https://example.test/?keep=1#part");
+        url.searchParams.append("mark", chars);
+        console.log(url.href);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "+%21%27%28%29%7E*-._%2B=+%21%27%28%29%7E*-._%2B true",
+            "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
+        ]
+    );
+}
+
+#[test]
 fn web_url_search_params_value_overloads() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -1093,6 +1251,65 @@ fn web_readable_stream_body() {
         out.lines(),
         ["{\"x\":1}", "true null", "hello true", "abc", "strm"]
     );
+}
+
+#[test]
+fn web_event_redispatch_resets_propagation() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const target = new EventTarget();
+        const event = new Event("ping", { cancelable: true });
+        target.addEventListener("ping", (e) => {
+            console.log("first");
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }, { once: true });
+        target.addEventListener("ping", () => console.log("second"));
+        console.log("first result", target.dispatchEvent(event));
+        console.log("second result", target.dispatchEvent(event), event.currentTarget === null);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["first", "first result false", "second", "second result false true"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn web_event_reentrant_dispatch_rejects_the_active_event() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const outer = new EventTarget();
+        const inner = new EventTarget();
+        const event = new Event("ping");
+        inner.addEventListener("ping", () => console.log("inner"));
+        outer.addEventListener("ping", (e) => {
+            e.stopImmediatePropagation();
+            try {
+                inner.dispatchEvent(e);
+                console.log("unexpected redispatch");
+            } catch (error) {
+                console.log(error instanceof DOMException, error.name);
+            }
+            console.log(e.currentTarget === outer);
+            inner.dispatchEvent(new Event("ping"));
+        });
+        outer.addEventListener("ping", () => console.log("unexpected sibling"));
+        outer.dispatchEvent(event);
+        console.log(event.currentTarget === null);
+        inner.dispatchEvent(event);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true InvalidStateError", "true", "inner", "true", "inner"]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -2160,6 +2377,30 @@ fn node_buffer() {
             "true -1",
             "04030201 4030201",
         ]
+    );
+}
+
+#[test]
+fn node_buffer_from_arraybuffer_shares_storage() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        const buf = Buffer.from(bytes.buffer, 1, 2);
+        console.log(Buffer.isBuffer(buf), buf.buffer === bytes.buffer, buf.byteOffset, buf.length);
+        buf[0] = 9;
+        bytes[2] = 8;
+        console.log(bytes.join(), buf.join());
+        console.log(Buffer.from(bytes.buffer, 2).join(), Buffer.from(bytes.buffer, 2, 0).length);
+        const copy = Buffer.from(bytes.subarray(1, 3));
+        copy[0] = 7;
+        console.log(bytes[1], copy[0]);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true true 1 2", "1,9,8,4 9,8", "8,4 0", "9 7"]
     );
 }
 

@@ -6,6 +6,8 @@
 
 #![cfg(any(unix, windows))]
 
+#[cfg(unix)]
+mod ticket;
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -171,6 +173,8 @@ impl Api {
 }
 
 pub struct TlsStream {
+    #[cfg(unix)]
+    ticket: Option<std::path::PathBuf>,
     stream: TcpStream,
     api: std::sync::Arc<Context>,
     ssl: *mut Ssl,
@@ -312,6 +316,29 @@ impl ClientContext {
         hostname: &str,
         protocols: &[String],
     ) -> Result<TlsStream, String> {
+        self.handshake_ticket(stream, hostname, protocols, None)
+    }
+
+    /// Optional registry resumption, with ordinary verified TLS on cache misses.
+    #[cfg(unix)]
+    pub fn connect_registry(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        dir: &std::path::Path,
+        slot: usize,
+    ) -> Result<TlsStream, String> {
+        let path = ticket::path(dir, hostname, slot);
+        self.handshake_ticket(stream, hostname, &["h2".into(), "http/1.1".into()], path)
+    }
+
+    fn handshake_ticket(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        protocols: &[String],
+        _path: Option<std::path::PathBuf>,
+    ) -> Result<TlsStream, String> {
         let fd = socket_fd(&stream)?;
         let api = self.inner.clone();
         let verify_peer = self.verify_peer;
@@ -352,6 +379,10 @@ impl ClientContext {
             }
             return Err("failed to configure TLS hostname or socket".into());
         }
+        #[cfg(unix)]
+        if let Some(path) = &_path {
+            ticket::restore(&api, ssl, path);
+        }
         let result = unsafe { (api.ssl_connect)(ssl) };
         if result != 1 {
             let code = unsafe { (api.ssl_get_error)(ssl, result) };
@@ -373,6 +404,8 @@ impl ClientContext {
             api,
 
             ssl,
+            #[cfg(unix)]
+            ticket: _path,
             _alpn_config: None,
         })
     }
@@ -483,6 +516,8 @@ impl TlsStream {
             stream,
             api: std::sync::Arc::new(Context { api, context }),
             ssl,
+            #[cfg(unix)]
+            ticket: None,
             _alpn_config: alpn_config,
         })
     }
@@ -618,6 +653,11 @@ impl Read for TlsStream {
             (self.api.ssl_read)(self.ssl, buffer.as_mut_ptr() as *mut _, length as c_int)
         };
         if result > 0 {
+            // TLS 1.3 tickets arrive after the handshake.
+            #[cfg(unix)]
+            if let Some(path) = self.ticket.take() {
+                ticket::save(&self.api, self.ssl, &path);
+            }
             Ok(result as usize)
         } else if result == 0 {
             Ok(0)
