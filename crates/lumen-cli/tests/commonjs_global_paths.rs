@@ -84,6 +84,15 @@ fn export_arrays_select_targets_before_checking_files() {
             ("fallback", r#"["invalid","./good.cjs"]"#),
             ("missing", r#"["./absent.cjs","./good.cjs"]"#),
             ("invalid", r#"["invalid"]"#),
+            (
+                "encoded-fallback",
+                r#"["./sub/%2E/entry.cjs","./good.cjs"]"#,
+            ),
+            ("encoded-invalid", r#"["./sub/%2e/entry.cjs"]"#),
+            (
+                "encoded-name-missing",
+                r#"["./name%2efile.cjs","./good.cjs"]"#,
+            ),
             ("null-first", r#"[null,"./good.cjs"]"#),
             ("null-last", r#"["invalid",null]"#),
         ] {
@@ -101,7 +110,8 @@ fn export_arrays_select_targets_before_checking_files() {
         app.join("check.cjs"),
         r#"
         for (const prefix of ['local', 'global']) {
-            for (const name of ['fallback', 'missing', 'invalid', 'null-first', 'null-last']) {
+            for (const name of ['fallback', 'missing', 'invalid', 'encoded-fallback',
+                                'encoded-invalid', 'encoded-name-missing', 'null-first', 'null-last']) {
                 try { console.log(require(prefix + '-' + name)); }
                 catch (error) { console.log(error.code); }
             }
@@ -122,6 +132,9 @@ fn export_arrays_select_targets_before_checking_files() {
         "42",
         "MODULE_NOT_FOUND",
         "ERR_INVALID_PACKAGE_TARGET",
+        "42",
+        "ERR_INVALID_PACKAGE_TARGET",
+        "MODULE_NOT_FOUND",
         "42",
         "ERR_PACKAGE_PATH_NOT_EXPORTED",
     ];

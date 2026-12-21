@@ -84,6 +84,9 @@ function loadAsDirectory(dir) {
   return loadAsFile(path.join(dir, "index"));
 }
 
+// Classify only whole dot segments. Do not decode the target used for file lookup.
+const PACKAGE_EXPORT_DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
+
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
 function packageExport(map, key, manifest) {
   // Select a valid target before probing the filesystem: a missing file is not a fallback.
@@ -92,7 +95,7 @@ function packageExport(map, key, manifest) {
       const entry = typeof value === "string" &&
         (capture === undefined ? value : value.replaceAll("*", () => capture));
       if (!entry || !entry.startsWith("./") || entry.slice(2).split(/[\/\\]/).some(p =>
-          p === ".." || p === "." || p.toLowerCase() === "node_modules")) {
+          PACKAGE_EXPORT_DOT_SEGMENT.test(p) || p.toLowerCase() === "node_modules")) {
         throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
           { code: "ERR_INVALID_PACKAGE_TARGET" });
       }
