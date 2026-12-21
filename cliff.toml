@@ -47,8 +47,7 @@ protect_breaking_commits = true
 filter_commits = false
 topo_order = false
 sort_commits = "newest"
-# Group user-facing changes by Conventional Commit type. Keep maintenance
-# work out of release notes, but surface breaking changes of any type.
+# Keep the release bump itself out of the notes. Breaking changes take priority.
 commit_parsers = [
   { field = "breaking", pattern = "true", group = "Breaking changes" },
   { message = "^feat", group = "Added" },
@@ -57,6 +56,9 @@ commit_parsers = [
   { message = "^refactor", group = "Changed" },
   { message = "^(docs|example)", group = "Documentation" },
   { message = "^revert", group = "Reverted" },
-  { message = "^(bench|build|chore|ci|style|test)", skip = true },
+  { message = '^chore(\([^)]+\))?: release v[0-9]+\.[0-9]+\.[0-9]+', skip = true },
+  { message = "^(build|ci)", group = "Build & CI" },
+  { message = "^(chore|style)", group = "Maintenance" },
+  { message = "^(bench|test)", group = "Testing" },
   { message = ".*", group = "Changed" },
 ]

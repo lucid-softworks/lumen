@@ -30,6 +30,11 @@ concurrency:
 
 jobs:
   test:
+    if: &run-jit >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     strategy:
       fail-fast: false
       matrix:
@@ -95,6 +100,7 @@ jobs:
   # Prefer faster Apple Silicon builds. On reruns, build the same archive
   # natively so an unavailable arm64 runner pool cannot block Intel tests again.
   build-intel:
+    if: *run-jit
     runs-on: ${{ github.run_attempt == '1' && 'macos-latest' || 'macos-15-intel' }}
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: '1'
