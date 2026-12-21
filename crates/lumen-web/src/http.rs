@@ -392,13 +392,14 @@ pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>
 
 /// Per-install pool. Only completed, framed GET responses can return a
 /// connection to the same origin. Redirects never leave the configured registry.
-#[derive(Default)]
+pub use h2::PendingArchive;
+#[derive(Default, Clone)]
 pub struct RegistryClient {
-    multiplex: h2::Pools,
-    initializing: std::sync::atomic::AtomicBool,
-    tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
-    idle: Mutex<IdleConnections>,
-    addresses: Mutex<HashMap<String, Arc<Mutex<Routes>>>>,
+    multiplex: Arc<h2::Pools>,
+    initializing: Arc<std::sync::atomic::AtomicBool>,
+    tls: Arc<std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>>,
+    idle: Arc<Mutex<IdleConnections>>,
+    addresses: Arc<Mutex<HashMap<String, Arc<Mutex<Routes>>>>>,
 }
 
 // Prefer quick responses on the serial dependency path. Measure time to
@@ -438,7 +439,9 @@ impl Routes {
 impl RegistryClient {
     pub fn multiplexed(limit: usize, hedge: bool) -> Self {
         let mut client = Self::default();
-        client.multiplex.configure(limit, hedge);
+        Arc::get_mut(&mut client.multiplex)
+            .unwrap()
+            .configure(limit, hedge);
         client
     }
     fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Vec<SocketAddr>> {
@@ -518,6 +521,19 @@ impl RegistryClient {
             )),
         })?;
         Ok(data)
+    }
+
+    /// Start an HTTP/2 archive without waiting for response headers.
+    /// None requests the ordinary HTTP/1.1 fallback.
+    pub fn start_archive(&self, target: &str) -> Result<Option<PendingArchive>, String> {
+        if target.chars().any(char::is_control) {
+            return Err("unexpected control character in request".into());
+        }
+        let url = url::parse(target, None)?;
+        if url.scheme != "https" {
+            return Ok(None);
+        }
+        self.multiplex.start(self, &url, "*/*", false)
     }
 
     /// Stream framed downloads directly to a consumer. Never replay a partial delivery.
