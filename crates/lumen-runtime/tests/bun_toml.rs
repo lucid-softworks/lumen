@@ -63,6 +63,18 @@ fn malformed_values_throw_bun_messages() {
             ["a = 'abc\nb = 1\n", "Unterminated string; literal strings cannot contain newlines"],
             ["a = \"\"\"abc\nb = 1\n", "Unterminated string"],
             ["a =\nb = 1\n", "Missing value after '='; values must be on the same line"],
+            ["a = 1 2", "Expected a newline or end of file after a key/value pair"],
+            ["a", "Expected '=' after a key but found end of file"],
+            ["[a", "Expected ']' to close a table header but found end of file"],
+            ["[a] b = 1", "Expected a newline or end of file after a table header"],
+            ['a = "\\q"', "Invalid escape sequence: 'q'"],
+            ["a = 1\na = 2", "Cannot redefine key 'a'"],
+            ['t = {"a" = 1, a = 2}', "Cannot redefine key 'a'"],
+            ["t = {a = 1, a.b = 2}", "Cannot redefine key 'a'"],
+            ["t = {a = {b = 1}, a.c = 2}", "Cannot extend table 'a' with a dotted key"],
+            ["[a]\nb = 1\n[a]\nc = 1", "Cannot redefine table 'a'"],
+            ["a = {b = 1}\n[a.c]\nd = 1", "Cannot extend inline table 'a'"],
+            ["a = []\n[[a]]", "Cannot extend array 'a'"],
         ];
         for (const [input, message] of rejects) {
             let error;
@@ -87,6 +99,19 @@ fn malformed_values_throw_bun_messages() {
             ['t = {"a\\",b" = 1, c = 2}\nx = 3\n', {t: {'a",b': 1, c: 2}, x: 3}],
             ['a = "q\\"#not" # comment\nb = 1\n', {a: 'q"#not', b: 1}],
             ['t = {"a}b" = 1, "c=d" = 2}', {t: {"a}b": 1, "c=d": 2}}],
+            ['t = {"a".b = 1, "a".c = 2}', {t: {a: {b: 1, c: 2}}}],
+            ['t = {"a.b" = 1}', {t: {"a.b": 1}}],
+            ["t = {a . 'b.c' . d = 1}", {t: {a: {"b.c": {d: 1}}}}],
+            ['"a.b".c = 1\n"a.b".d = 2', {"a.b": {c: 1, d: 2}}],
+            ['["a#]".b]\nc = 1', {"a#]": {b: {c: 1}}}],
+            ["[a.b]\nc = 1\n[a]\nd = 2", {a: {b: {c: 1}, d: 2}}],
+            ["[[a]]\nb = 1\n[a.c]\nd = 1\n[[a]]\nb = 2", {a: [{b: 1, c: {d: 1}}, {b: 2}]}],
+            ["a = '''\n# not a comment\nit's'''\nb = 1", {a: "# not a comment\nit's", b: 1}],
+            ['a = """\n[x] # "quoted" = {\n"""\nb = 1', {a: '[x] # "quoted" = {\n', b: 1}],
+            ['a = """"q""""', {a: '"q"'}],
+            ['a = """one \\\n   two\\t"""', {a: "one two\t"}],
+            ['a = "\\u00e9\\x41"', {a: "\u00e9A"}],
+            ["a = 1\r\nb = [1,\r\n2]\r\n", {a: 1, b: [1, 2]}],
             ["d = [1979-05-27T07:32:00Z, 07:32:00, 1979-05-27]", {d: ["1979-05-27T07:32:00Z", "07:32:00", "1979-05-27"]}],
         ];
         for (const [input, expected] of accepts) {
@@ -94,10 +119,16 @@ fn malformed_values_throw_bun_messages() {
             if (actual !== JSON.stringify(expected))
                 throw new Error(JSON.stringify(input) + ": " + actual);
         }
-        // Bun turns the space into a T; this only checks that the date and time stay one element.
-        const spaced = parse("d = [1979-05-27 07:32:00, 1]").d;
-        if (spaced.length !== 2 || !/^1979-05-27[ T]07:32:00$/.test(spaced[0]) || spaced[1] !== 1)
-            throw new Error("spaced datetime: " + JSON.stringify(spaced));
+        // Bun returns Temporal values for dates; Lumen returns the text they serialize to.
+        const spaced = JSON.stringify(parse("d = [1979-05-27 07:32:00, 1]"));
+        if (spaced !== '{"d":["1979-05-27T07:32:00",1]}') throw new Error("spaced datetime: " + spaced);
+        // `__proto__` is an ordinary key and must not reach Object.prototype.
+        for (const input of ["[__proto__]\nx = 1", "__proto__.x = 1", "t = {__proto__.x = 1}"]) {
+            const value = parse(input), owner = input[0] === "t" ? value.t : value;
+            if ({}.x !== undefined) throw new Error(JSON.stringify(input) + " changed Object.prototype");
+            if (!Object.hasOwn(owner, "__proto__") || JSON.stringify(owner) !== '{"__proto__":{"x":1}}')
+                throw new Error(JSON.stringify(input) + ": " + JSON.stringify(value));
+        }
     "##;
     if let Completion::Throw { name, message } = runtime.eval(source).expect("source parses") {
         panic!("{name}: {message}");
