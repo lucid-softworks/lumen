@@ -755,8 +755,14 @@ function parseArgs(config) {
   const strict = config.strict ?? true;
   const allowPositionals = config.allowPositionals ?? !strict;
   const returnTokens = config.tokens ?? false;
+  const allowNegative = Object.prototype.hasOwnProperty.call(config, "allowNegative")
+    ? config.allowNegative ?? false
+    : false;
   const options = config.options ?? {};
 
+  if (typeof allowNegative !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "allowNegative" argument must be of type boolean.');
+  }
   if (typeof options !== "object" || options === null) {
     throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object.');
   }
@@ -773,14 +779,23 @@ function parseArgs(config) {
 
   for (const token of tokens) {
     if (token.kind === "option") {
+      const negatedName = allowNegative && token.name.startsWith("no-")
+        ? token.name.slice(3)
+        : undefined;
       if (strict) {
-        if (!Object.prototype.hasOwnProperty.call(options, token.name)) {
-          throw codedError(TypeError, "ERR_PARSE_ARGS_UNKNOWN_OPTION", `Unknown option '${token.rawName}'`);
+        let optionName = token.name;
+        if (!Object.prototype.hasOwnProperty.call(options, optionName)) {
+          if (negatedName === undefined ||
+              !Object.prototype.hasOwnProperty.call(options, negatedName) ||
+              optionType(negatedName, options) !== "boolean") {
+            throw codedError(TypeError, "ERR_PARSE_ARGS_UNKNOWN_OPTION", `Unknown option '${token.rawName}'`);
+          }
+          optionName = negatedName;
         }
         if (!token.inlineValue && isOptionLikeValue(token.value)) {
           throw codedError(TypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", `Option '${token.rawName}' argument is ambiguous. Received '${token.value}'`);
         }
-        const type = optionType(token.name, options);
+        const type = optionType(optionName, options);
         if (type === "string" && typeof token.value !== "string") {
           throw codedError(TypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", `Option '${token.rawName} <value>' argument missing`);
         }
@@ -788,7 +803,12 @@ function parseArgs(config) {
           throw codedError(TypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", `Option '${token.rawName}' does not take an argument`);
         }
       }
-      storeOption(token.name, token.value, options, result.values);
+      let value = token.value;
+      if (negatedName !== undefined && value === undefined) {
+        token.name = negatedName;
+        value = false;
+      }
+      storeOption(token.name, value, options, result.values);
     } else if (token.kind === "positional") {
       if (!allowPositionals) {
         throw codedError(TypeError, "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL", `Unexpected argument '${token.value}'. This command does not take positional arguments`);
