@@ -225,12 +225,13 @@ pub(super) fn chain_loop(
         return None;
     }
     let result = i.new_promise();
-    i.microtasks.push_back(crate::interpreter::Job {
+    let job = crate::interpreter::Job {
         handler: crate::interpreter::JobHandler::NumericChain(len as u32),
         result: result.clone(),
         value: Value::Num(value),
         fulfilled: true,
-    });
+    };
+    i.microtasks.push_back(job.in_context(&i.async_context));
     slots[*chain as usize] = result;
     slots[*item as usize] = Value::Num(last);
     slots[iter as usize] = Value::Num(len as f64);
@@ -332,12 +333,13 @@ pub(super) fn map_all(i: &mut Interp, stack: &[Value]) -> Option<Value> {
     // These fulfillments occupy consecutive positions in the queue. Keep
     // just their numbers until the host steps them or drains the queue.
     let values: Vec<_> = values.collect();
-    i.microtasks.push_back(crate::interpreter::Job {
+    let job = crate::interpreter::Job {
         handler: crate::interpreter::JobHandler::CollectNumbers(Box::new(values.into_iter())),
         result: result.clone(),
         value: i.make_array(Vec::new()),
         fulfilled: true,
-    });
+    };
+    i.microtasks.push_back(job.in_context(&i.async_context));
     #[cfg(test)]
     FUSED.with(|hits| hits.set(hits.get() + 1));
     Some(result)

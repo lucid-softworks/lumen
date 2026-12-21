@@ -3612,12 +3612,14 @@ impl Interp {
                     let (res, rej) = self.make_resolver_pair(promise);
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
-                    self.microtasks.push_back(crate::interpreter::Job {
+                    let job = crate::interpreter::Job {
                         handler: JobHandler::Call(runner),
                         result: Value::Undefined,
                         value: Value::Undefined,
                         fulfilled: true,
-                    });
+                    };
+                    self.microtasks
+                        .push_back(job.in_context(&self.async_context));
                     return;
                 }
                 Ok(_) => {}
@@ -3684,6 +3686,7 @@ impl Interp {
 
     pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
         let Value::Obj(obj) = promise else { return };
+        let reaction = reaction.in_context(&self.async_context);
         if let Exotic::Promise(state) = &mut obj.borrow_mut().exotic {
             if state.status == 0 {
                 if state.reactions.is_empty() {
@@ -3754,10 +3757,31 @@ impl Interp {
         }
     }
 
+    /// Run a job in the async context captured when it was scheduled, then reinstate the context
+    /// that was current before. Every job reports its errors itself, so this always returns here.
+    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
+        if !matches!(job.handler, JobHandler::InContext(_))
+            && matches!(self.async_context, Value::Undefined)
+        {
+            return self.run_job_in_context(job, draining);
+        }
+        self.run_job_switching_context(job, draining);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_job_switching_context(&mut self, job: crate::interpreter::Job, draining: bool) {
+        let (job, context) = job.take_context();
+        let previous = std::mem::replace(&mut self.async_context, context);
+        self.run_job_in_context(job, draining);
+        self.async_context = previous;
+    }
+
     /// Run a host callback, resume an await, or settle a promise reaction.
-    pub(crate) fn run_job(&mut self, mut job: crate::interpreter::Job, draining: bool) {
+    fn run_job_in_context(&mut self, mut job: crate::interpreter::Job, draining: bool) {
         let handler = match job.handler {
             JobHandler::Call(handler) => handler,
+            JobHandler::InContext(_) => unreachable!("run_job removes the context first"),
             JobHandler::Callback(callback) => {
                 // Unlike a promise reaction, a callback receives no arguments
                 // and its return value is ignored, even when it is thenable.
@@ -3784,10 +3808,13 @@ impl Interp {
                         break;
                     }
                     if !draining || !self.microtasks.is_empty() {
-                        self.microtasks.push_back(Job {
+                        // The job's own context is current, so the requeued rest keeps it.
+                        let rest = Job {
                             handler: JobHandler::NumericChain(remaining),
                             ..job
-                        });
+                        };
+                        self.microtasks
+                            .push_back(rest.in_context(&self.async_context));
                         return;
                     }
                 }
@@ -3829,10 +3856,12 @@ impl Interp {
                 if values.len() == 0 {
                     self.resolve_promise(&job.result, job.value);
                 } else {
-                    self.microtasks.push_front(Job {
+                    let rest = Job {
                         handler: JobHandler::CollectNumbers(values),
                         ..job
-                    });
+                    };
+                    self.microtasks
+                        .push_front(rest.in_context(&self.async_context));
                 }
                 return;
             }

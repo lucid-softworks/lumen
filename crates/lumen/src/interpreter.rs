@@ -1199,6 +1199,9 @@ pub struct Interp {
     pub(crate) temporal_cal: crate::fasthash::FastMap<usize, std::rc::Rc<str>>,
     /// The microtask queue (drained after the main script by [`crate::Engine::eval`]).
     pub(crate) microtasks: std::collections::VecDeque<Job>,
+    /// The embedder's opaque async context. The engine never inspects it: it is captured when a
+    /// job is scheduled and is current again while that job runs (see [`Interp::run_job`]).
+    pub(crate) async_context: Value,
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
@@ -1283,8 +1286,15 @@ pub struct Interp {
     /// Async generators mid-step (running or parked at an `await`): further next/return/throw
     /// requests queue here (the spec's AsyncGeneratorRequest queue) until the step completes.
     pub(crate) async_gen_busy: std::collections::HashSet<usize>,
-    pub(crate) async_gen_queue:
-        HashMap<usize, std::collections::VecDeque<(Value, crate::coroutine::Resume)>>,
+    pub(crate) async_gen_queue: HashMap<usize, std::collections::VecDeque<AsyncGenRequest>>,
+}
+
+/// A `next()`/`return()`/`throw()` call waiting for an async generator's current step.
+pub(crate) struct AsyncGenRequest {
+    pub result: Value,
+    pub signal: crate::coroutine::Resume,
+    /// The caller's async context. The step runs in it even though it starts from a later job.
+    pub async_context: Value,
 }
 
 /// A `using x = v` resource: the value plus its captured dispose method.
@@ -1309,10 +1319,47 @@ pub enum Reaction {
         state: Gc,
         index: usize,
     },
+    /// A reaction registered while an async context was current. The context lives out of line
+    /// so reactions registered without one stay as small as before.
+    InContext(Box<(Reaction, Value)>),
 }
 
 impl Reaction {
+    /// Tag the reaction with the async context current at registration, unless it is `undefined`.
+    /// The job it becomes runs in that context, whatever context settles the promise.
+    #[inline]
+    pub fn in_context(self, context: &Value) -> Reaction {
+        if matches!(context, Value::Undefined) || matches!(self, Self::InContext(_)) {
+            return self;
+        }
+        self.with_context(context.clone())
+    }
+
+    #[cold]
+    fn with_context(self, context: Value) -> Reaction {
+        Self::InContext(Box::new((self, context)))
+    }
+
+    #[inline(always)]
     pub fn job(self, value: Value, fulfilled: bool) -> Job {
+        match self {
+            Self::InContext(inner) => Self::job_in_context(*inner, value, fulfilled),
+            reaction => reaction.job_without_context(value, fulfilled),
+        }
+    }
+
+    /// Out of line and not recursive, so the common case in `job` stays cheap to inline.
+    #[cold]
+    #[inline(never)]
+    fn job_in_context(inner: (Reaction, Value), value: Value, fulfilled: bool) -> Job {
+        let (reaction, context) = inner;
+        reaction
+            .job_without_context(value, fulfilled)
+            .with_context(context)
+    }
+
+    #[inline(always)]
+    fn job_without_context(self, value: Value, fulfilled: bool) -> Job {
         let (handler, result) = match self {
             Self::Arithmetic(op, result) => (JobHandler::Arithmetic(op), result),
             Self::Then { on_f, on_r, result } => (
@@ -1321,6 +1368,7 @@ impl Reaction {
             ),
             Self::Await(promise) => (JobHandler::Await, promise),
             Self::All { state, index } => (JobHandler::All(index), Value::Obj(state)),
+            Self::InContext(_) => unreachable!("in_context never wraps a reaction twice"),
         };
         Job {
             handler,
@@ -1344,6 +1392,8 @@ pub enum JobHandler {
     Await,
     All(usize),
     Callback(Value),
+    /// A job scheduled while an async context was current (see [`Reaction::InContext`]).
+    InContext(Box<(JobHandler, Value)>),
 }
 
 /// Host callbacks and promise reactions share the same FIFO checkpoint.
@@ -1353,6 +1403,35 @@ pub struct Job {
     pub result: Value,
     pub value: Value,
     pub fulfilled: bool,
+}
+
+impl Job {
+    /// Run the job in `context`, the async context current when it was scheduled, unless that is
+    /// `undefined`.
+    #[inline]
+    pub fn in_context(self, context: &Value) -> Job {
+        if matches!(context, Value::Undefined) {
+            return self;
+        }
+        self.with_context(context.clone())
+    }
+
+    #[cold]
+    fn with_context(self, context: Value) -> Job {
+        Job {
+            handler: JobHandler::InContext(Box::new((self.handler, context))),
+            ..self
+        }
+    }
+
+    /// Split off the context attached by [`Job::in_context`] (`undefined` if there is none).
+    pub fn take_context(self) -> (Job, Value) {
+        let JobHandler::InContext(inner) = self.handler else {
+            return (self, Value::Undefined);
+        };
+        let (handler, context) = *inner;
+        (Job { handler, ..self }, context)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1755,6 +1834,7 @@ impl Interp {
             temporal: Default::default(),
             temporal_cal: Default::default(),
             microtasks: std::collections::VecDeque::new(),
+            async_context: Value::Undefined,
             host_state: Default::default(),
             generators: Default::default(),
             gc_next: GC_TRIGGER,
@@ -2195,12 +2275,27 @@ impl Interp {
 
     /// Queue a zero-argument callback without a derived promise.
     pub fn enqueue_microtask_for_host(&mut self, callback: Value, report_error: Value) {
-        self.microtasks.push_back(Job {
+        let job = Job {
             handler: JobHandler::Callback(callback),
             result: report_error,
             value: Value::Undefined,
             fulfilled: true,
-        });
+        };
+        self.microtasks
+            .push_back(job.in_context(&self.async_context));
+    }
+
+    /// The current async context: `undefined` until the embedder sets one. Promise reactions and
+    /// microtasks capture this value when they are scheduled and run with it restored.
+    pub fn capture_async_context(&self) -> Value {
+        self.async_context.clone()
+    }
+
+    /// Make `context` the current async context and return the previous one. The engine treats
+    /// the value as opaque. Callers that switch contexts around a call restore the returned value
+    /// afterwards, including when the call throws.
+    pub fn exchange_async_context(&mut self, context: Value) -> Value {
+        std::mem::replace(&mut self.async_context, context)
     }
 
     /// Execute all currently queued microtasks synchronously.
@@ -8133,8 +8228,9 @@ impl Interp {
                 // A primitive cannot be a thenable. Its internal wrapper would
                 // already be fulfilled, so queue the same reaction directly.
                 if !matches!(awaited, Value::Obj(_)) {
+                    let job = Reaction::Await(promise).job(awaited, true);
                     self.microtasks
-                        .push_back(Reaction::Await(promise).job(awaited, true));
+                        .push_back(job.in_context(&self.async_context));
                     return;
                 }
                 // PromiseResolve can throw at the await via a constructor getter.
@@ -8168,10 +8264,15 @@ impl Interp {
     ) {
         // A request while a step is in progress (running or awaiting) queues behind it.
         if self.async_gen_busy.contains(&key) {
+            let request = AsyncGenRequest {
+                result: r,
+                signal,
+                async_context: self.async_context.clone(),
+            };
             self.async_gen_queue
                 .entry(key)
                 .or_default()
-                .push_back((r, signal));
+                .push_back(request);
             return;
         }
         self.async_gen_busy.insert(key);
@@ -8186,7 +8287,11 @@ impl Interp {
             .get_mut(&key)
             .and_then(|q| q.pop_front())
         {
-            Some((r, signal)) => self.drive_async_gen_inner(key, r, signal),
+            Some(request) => {
+                let previous = self.exchange_async_context(request.async_context);
+                self.drive_async_gen_inner(key, request.result, request.signal);
+                self.async_context = previous;
+            }
             None => {
                 self.async_gen_busy.remove(&key);
             }

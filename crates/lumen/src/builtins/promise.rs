@@ -124,12 +124,13 @@ fn collect_fulfilled(i: &mut Interp, array: &Value, result: &Value) -> Option<()
         // The result array is private until the final job resolves the
         // aggregate, including the observable lookup of Array.prototype.then.
         let last = (index + 1 == len).then(|| result.as_obj().unwrap().clone());
-        i.microtasks.push_back(Job {
+        let job = Job {
             handler: JobHandler::Collect(last),
             result: output.clone(),
             value,
             fulfilled: true,
-        });
+        };
+        i.microtasks.push_back(job.in_context(&i.async_context));
     }
     Some(())
 }
