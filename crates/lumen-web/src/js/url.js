@@ -57,9 +57,10 @@ class URLSearchParams {
     this._list.push([String(name), String(value)]);
     this._changed();
   }
-  delete(name) {
+  delete(name, value = undefined) {
     name = String(name);
-    this._list = this._list.filter(([k]) => k !== name);
+    if (value !== undefined) value = String(value);
+    this._list = this._list.filter(([k, v]) => k !== name || (value !== undefined && v !== value));
     this._changed();
   }
   get(name) {
@@ -71,9 +72,10 @@ class URLSearchParams {
     name = String(name);
     return this._list.filter(([k]) => k === name).map(([, v]) => v);
   }
-  has(name) {
+  has(name, value = undefined) {
     name = String(name);
-    return this._list.some(([k]) => k === name);
+    if (value !== undefined) value = String(value);
+    return this._list.some(([k, v]) => k === name && (value === undefined || v === value));
   }
   set(name, value) {
     name = String(name);
