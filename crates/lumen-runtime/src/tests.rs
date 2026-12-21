@@ -1030,6 +1030,29 @@ fn web_url_and_search_params() {
 }
 
 #[test]
+fn web_url_search_params_use_form_percent_encoding() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const chars = " !'()~*-._+";
+        const params = new URLSearchParams([[chars, chars]]);
+        console.log(params.toString(), new URLSearchParams(params.toString()).get(chars) === chars);
+        const url = new URL("https://example.test/?keep=1#part");
+        url.searchParams.append("mark", chars);
+        console.log(url.href);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "+%21%27%28%29%7E*-._%2B=+%21%27%28%29%7E*-._%2B true",
+            "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
+        ]
+    );
+}
+
+#[test]
 fn web_response_status_defaults() {
     // An explicit `undefined` status/statusText counts as absent (WebIDL) and takes the default,
     // rather than coercing to `Number(undefined)` → NaN / `String(undefined)` → "undefined". This
@@ -2145,6 +2168,30 @@ fn node_buffer() {
             "true -1",
             "04030201 4030201",
         ]
+    );
+}
+
+#[test]
+fn node_buffer_from_arraybuffer_shares_storage() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        const buf = Buffer.from(bytes.buffer, 1, 2);
+        console.log(Buffer.isBuffer(buf), buf.buffer === bytes.buffer, buf.byteOffset, buf.length);
+        buf[0] = 9;
+        bytes[2] = 8;
+        console.log(bytes.join(), buf.join());
+        console.log(Buffer.from(bytes.buffer, 2).join(), Buffer.from(bytes.buffer, 2, 0).length);
+        const copy = Buffer.from(bytes.subarray(1, 3));
+        copy[0] = 7;
+        console.log(bytes[1], copy[0]);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true true 1 2", "1,9,8,4 9,8", "8,4 0", "9 7"]
     );
 }
 
