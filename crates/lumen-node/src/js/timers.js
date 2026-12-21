@@ -13,6 +13,8 @@
   const gClearInterval = globalThis.clearInterval;
   const gSetImmediate = globalThis.setImmediate;
   const setTimerRef = globalThis.__timers.setRef;
+  const cancelImmediate = globalThis.__timers.cancelImmediate;
+  const immediateCallbacks = new WeakMap();
   delete globalThis.__timers;
 
   // Keep the raw numeric ids in the timer substrate for web embedders. Node exposes handles
@@ -43,11 +45,21 @@
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
     const handle = new Immediate();
-    gSetImmediate(() => { if (!handle._cleared) callback(...args); });
+    const run = () => {
+      immediateCallbacks.delete(handle);
+      if (!handle._cleared) callback(...args);
+    };
+    immediateCallbacks.set(handle, run);
+    gSetImmediate(run);
     return handle;
   }
   function clearImmediate(handle) {
-    if (handle && typeof handle === "object") handle._cleared = true;
+    if (handle && typeof handle === "object") {
+      handle._cleared = true;
+      const run = immediateCallbacks.get(handle);
+      if (run) cancelImmediate(run);
+      immediateCallbacks.delete(handle);
+    }
   }
 
   // --- legacy "unenrolled timer" API (deprecated, still exported) -------------------------------

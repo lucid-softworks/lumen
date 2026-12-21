@@ -7,10 +7,12 @@
 //!
 //! A loop turn, in order (see [`Runtime::run_to_completion`]):
 //! 1. drain **microtasks** (promise reactions and queued callbacks),
-//! 2. run queued **callbacks** (`process.nextTick`, `setImmediate`),
-//! 3. fire due **timers**,
-//! 4. dispatch ready **completions** from the threadpool,
-//! then block on the completion channel until the next timer deadline (or indefinitely if
+//! 2. run ordinary queued **callbacks**, such as `process.nextTick`,
+//! 3. run **immediates**,
+//! 4. fire due **timers**,
+//! 5. dispatch ready **completions** from the threadpool.
+//! When entering the loop, also run already-due timers before the first immediate phase.
+//! Then block on the completion channel until the next timer deadline (or indefinitely if
 //! only completions remain). The loop exits when nothing is pending anywhere. A readiness
 //! reactor (epoll/kqueue) would need raw syscalls and stays out unless explicitly authorized;
 //! threadpool + completions is libuv's own fs strategy and covers everything we host today.
@@ -624,6 +626,7 @@ impl Runtime {
     pub fn run_worker_loop(&mut self, stop: &std::sync::atomic::AtomicBool) {
         use std::sync::atomic::Ordering;
         let poll = Duration::from_millis(50);
+        let mut first_turn = true;
         loop {
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -638,6 +641,18 @@ impl Runtime {
                     }
                     progressed = true;
                     self.fire_with_rejections(&cb, &args);
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args) in self.take_due_timers() {
+                        progressed = true;
+                        self.fire(&cb, &args);
+                    }
+                }
+                for (cb, args) in self.take_immediates() {
+                    progressed = true;
+                    self.fire(&cb, &args);
                 }
                 for (cb, args) in self.take_due_timers() {
                     if stop.load(Ordering::SeqCst) {
@@ -752,6 +767,7 @@ impl Runtime {
     /// Run the loop until nothing is pending: no microtasks, no queued callbacks, no live
     /// timers, no in-flight tasks.
     pub fn run_to_completion(&mut self) {
+        let mut first_turn = true;
         loop {
             // Run everything already runnable. Each JS entry is followed by a microtask
             // checkpoint, matching the "after every macrotask" model.
@@ -763,6 +779,30 @@ impl Runtime {
             loop {
                 let mut progressed = false;
                 for (cb, args) in self.take_queued_callbacks() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
+                    progressed = true;
+                    self.fire_with_rejections(&cb, &args);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args) in self.take_due_timers() {
+                        if self.engine.is_interrupted() {
+                            return;
+                        }
+                        progressed = true;
+                        self.fire_with_rejections(&cb, &args);
+                        if self.rejections == Rejections::Fatal {
+                            return;
+                        }
+                    }
+                }
+                for (cb, args) in self.take_immediates() {
                     if self.engine.is_interrupted() {
                         return;
                     }
@@ -832,13 +872,24 @@ impl Runtime {
         let callbacks_queued = state
             .get::<CallbackQueue>()
             .is_some_and(|q| !q.queue.is_empty());
+        let immediates_pending = state
+            .get::<lumen_timers::Immediates>()
+            .is_some_and(|queue| queue.has_pending());
         let timers_pending = state
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
         let tasks_pending = state
             .get::<TaskRegistry>()
             .is_some_and(|r| r.has_ref_pending());
-        !callbacks_queued && !timers_pending && !tasks_pending
+        !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
+    }
+
+    fn take_immediates(&mut self) -> Vec<(Value, Vec<Value>)> {
+        self.engine
+            .ctx()
+            .host_mut::<lumen_timers::Immediates>()
+            .map(lumen_timers::Immediates::take)
+            .unwrap_or_default()
     }
 
     fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>)> {
