@@ -1,7 +1,3 @@
-- [ ] I confirm that an LLM generated this change, including all code and tests.
-
-<!-- Lumen does not accept human-written code. Check the box above and keep it on the first line. -->
-
 ## Summary
 
 <!-- Describe the problem, the resulting behavior, and why this approach fits.
@@ -22,3 +18,9 @@ them in the PR. -->
 <!-- Note material risks, breaking changes, migration/rollback needs, deviations
 from standards, and remaining work. Link follow-up issues when available.
 Write "None" when there are none. -->
+
+## Disclosure
+
+- [ ] I confirm that an LLM generated this change, including all code and tests.
+
+<!-- Lumen does not accept human-written code. -->
