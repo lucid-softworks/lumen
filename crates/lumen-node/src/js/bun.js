@@ -1074,7 +1074,7 @@ function stripTomlComment(line) {
   let inS = null;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (inS) { if (c === inS) inS = null; }
+    if (inS) { if (inS === '"' && c === "\\") i++; else if (c === inS) inS = null; }
     else if (c === '"' || c === "'") inS = c;
     else if (c === "#") return line.slice(0, i);
   }
@@ -1084,7 +1084,7 @@ function tomlBalanced(s) {
   let depth = 0, inS = null;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (inS) { if (c === inS) inS = null; continue; }
+    if (inS) { if (inS === '"' && c === "\\") i++; else if (c === inS) inS = null; continue; }
     if (c === '"' || c === "'") inS = c;
     else if (c === "[" || c === "{") depth++;
     else if (c === "]" || c === "}") depth--;
@@ -1177,11 +1177,28 @@ function tomlParseValue(s, i, inContainer) {
     while (s[j] !== "}") {
       if (j >= s.length) throw tomlError("Unterminated inline table; expected '}'");
       if (s[j] === ",") throw tomlError("Expected a key but found ','");
-      let k = "";
-      while (j < s.length && s[j] !== "=" && s[j] !== "}" && s[j] !== ",") k += s[j++];
+      // A quoted key can hold `=`, `,` or `}`, and a basic one can escape its quote, so delimiters
+      // only count outside quotes.
+      let k = "", q = null;
+      while (j < s.length) {
+        const c = s[j];
+        if (q) {
+          if (c === "\n") break;
+          if (q === '"' && c === "\\") { k += c + (j + 1 < s.length ? s[j + 1] : ""); j += 2; continue; }
+          if (c === q) q = null;
+        } else if (c === '"' || c === "'") {
+          q = c;
+        } else if (c === "=" || c === "}" || c === ",") {
+          break;
+        }
+        k += c;
+        j++;
+      }
+      if (q) throw tomlError("Unterminated string");
       if (s[j] !== "=") throw tomlError(`Expected '=' after a key but found ${tomlFound(s, j)}`);
       const [v, nj] = tomlParseValue(s, j + 1, true);
-      obj[k.trim().replace(/^["']|["']$/g, "")] = v;
+      const key = k.trim();
+      obj[key[0] === '"' || key[0] === "'" ? tomlParseValue(key, 0, true)[0] : key] = v;
       j = tomlSkipWs(s, nj);
       if (s[j] === ",") j = tomlSkipWs(s, j + 1);
       else if (s[j] !== "}") throw tomlError(`Expected ',' or '}' in an inline table but found ${tomlFound(s, j)}`);

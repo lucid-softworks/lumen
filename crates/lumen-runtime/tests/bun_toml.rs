@@ -56,6 +56,8 @@ fn malformed_values_throw_bun_messages() {
             ["t = {x}", "Expected '=' after a key but found '}'"],
             ["t = {x = }", "Expected a value but found '}'"],
             ["t = {x = 1,, y = 2}", "Expected a key but found ','"],
+            ['t = {"a,b" = 1,, c = 2}', "Expected a key but found ','"],
+            ['t = {"ab = 1}', "Unterminated string"],
             ["b = [{x = 1}, {y = 2]", "Expected ',' or '}' in an inline table but found ']'"],
             ["a = \"abc\nb = 1\n", "Unterminated string; newlines must be escaped in basic strings"],
             ["a = 'abc\nb = 1\n", "Unterminated string; literal strings cannot contain newlines"],
@@ -80,6 +82,11 @@ fn malformed_values_throw_bun_messages() {
             ["b = [-1, +2, 1_000, 0x1F, 1e3, true]", {b: [-1, 2, 1000, 31, 1000, true]}],
             ["t = {x = 1,\n y = 2}\n", {t: {x: 1, y: 2}}],
             ["t = {x = 1,}", {t: {x: 1}}],
+            ['t = {"a,b" = 1}', {t: {"a,b": 1}}],
+            ["t = {'a,b' = 1}", {t: {"a,b": 1}}],
+            ['t = {"a\\",b" = 1, c = 2}\nx = 3\n', {t: {'a",b': 1, c: 2}, x: 3}],
+            ['a = "q\\"#not" # comment\nb = 1\n', {a: 'q"#not', b: 1}],
+            ['t = {"a}b" = 1, "c=d" = 2}', {t: {"a}b": 1, "c=d": 2}}],
             ["d = [1979-05-27T07:32:00Z, 07:32:00, 1979-05-27]", {d: ["1979-05-27T07:32:00Z", "07:32:00", "1979-05-27"]}],
         ];
         for (const [input, expected] of accepts) {
