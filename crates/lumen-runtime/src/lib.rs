@@ -255,10 +255,20 @@ impl Runtime {
                         } catch {}
                         return prevented;
                     }
+                    function emitNodeException(proc, error, origin) {
+                        proc.emit('uncaughtExceptionMonitor', error, origin);
+                        return proc.emit('uncaughtException', error, origin);
+                    }
                     globalThis.__lumen_fire_rejection = function (promise, reason, proc) {
                         if (suppressedWebRejection(promise, reason)) return true;
                         if (!proc) return false;
-                        if (proc.emit('unhandledRejection', reason, promise)) return true;
+                        try {
+                            if (proc.emit('unhandledRejection', reason, promise)) return true;
+                        } catch (listenerError) {
+                            if (emitNodeException(proc, listenerError, 'uncaughtException')) return true;
+                            // Rethrow so a thrown true cannot look like the handled result.
+                            throw listenerError;
+                        }
                         let err = reason;
                         if (!(reason instanceof ErrorClass) &&
                             !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
@@ -268,9 +278,7 @@ impl Runtime {
                             err.name = 'UnhandledPromiseRejection';
                             err.code = 'ERR_UNHANDLED_REJECTION';
                         }
-                        proc.emit('uncaughtExceptionMonitor', err, 'unhandledRejection');
-                        if (proc.emit('uncaughtException', err, 'unhandledRejection')) return true;
-                        return err;
+                        return emitNodeException(proc, err, 'unhandledRejection') ? true : err;
                     };
                 }
                 {

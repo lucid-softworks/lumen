@@ -65,3 +65,57 @@ fn same_turn_ticks_can_attach_a_handler_before_escalation() {
     assert_eq!(output.stdout, b"before tick\n");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+#[test]
+fn thrown_rejection_listener_uses_uncaught_exception_handlers() {
+    let output = run(r#"
+        const failure = new Error("listener");
+        process.on("uncaughtExceptionMonitor", (e, origin) =>
+            console.log("monitor", e === failure, e.message, origin));
+        process.on("uncaughtException", (e, origin) =>
+            console.log("caught", e === failure, e.message, origin));
+        process.on("unhandledRejection", () => { throw failure; });
+        Promise.reject(new Error("original"));
+        setTimeout(() => console.log("continued"), 0);
+    "#);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"monitor true listener uncaughtException\ncaught true listener uncaughtException\ncontinued\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn monitor_only_does_not_handle_a_thrown_rejection_listener() {
+    let output = run(r#"
+        process.on("uncaughtExceptionMonitor", (value, origin) =>
+            console.log("monitor", value, origin));
+        process.on("unhandledRejection", () => { throw true; });
+        Promise.reject(new Error("original"));
+        setTimeout(() => console.log("late"), 0);
+    "#);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"monitor true uncaughtException\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("true"));
+}
+
+#[test]
+fn exception_handler_failures_are_not_redispatched() {
+    let output = run(r#"
+        process.on("uncaughtExceptionMonitor", (e, origin) => console.log("monitor", e.message, origin));
+        process.on("uncaughtException", (e, origin) => {
+            console.log("caught", e.message, origin);
+            throw new Error("exception handler failed");
+        });
+        process.on("unhandledRejection", () => { throw new Error("listener"); });
+        Promise.reject(new Error("original"));
+        setTimeout(() => console.log("late"), 0);
+    "#);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"monitor listener uncaughtException\ncaught listener uncaughtException\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exception handler failed"));
+}
