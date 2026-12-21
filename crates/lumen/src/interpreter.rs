@@ -1033,6 +1033,8 @@ pub struct Interp {
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
     /// The key owns the subject so long-string pointers remain valid until eviction.
     pub(crate) re_texts: crate::fasthash::FastMap<(RegexpSubject, bool), Rc<crate::regex::ReText>>,
+    pub(crate) generator_chunks:
+        crate::fasthash::FastMap<usize, (Rc<Function>, Option<Rc<crate::bytecode::Chunk>>)>,
     /// Sum of source byte lengths, counting each cached Unicode mode separately.
     re_text_source_bytes: usize,
     /// Shape-validated entry slots for the ten RegExp prototype dependencies checked by
@@ -1719,6 +1721,7 @@ impl Interp {
             regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
             re_texts: Default::default(),
+            generator_chunks: Default::default(),
             re_text_source_bytes: 0,
             regexp_dependency_cache: std::cell::Cell::new(RegexpDependencyCache::default()),
             regexp_last: None,
@@ -7770,7 +7773,7 @@ impl Interp {
         if func.is_generator {
             // The generator object's [[Prototype]] comes from the function's own `.prototype`.
             let gen_proto = fn_obj.borrow().props.get("prototype").map(|p| p.value());
-            let gen = self.run_generator(func, &body, param_seed, gen_proto);
+            let gen = self.run_generator(func, &body, param_seed, gen_proto, args);
             self.strict = saved_strict;
             self.new_target = saved_new_target;
             self.in_field_init_code = saved_field_init;
@@ -7864,7 +7867,32 @@ impl Interp {
         scope: &Env,
         param_seed: Option<Env>,
         gen_proto: Option<Value>,
+        args: &[Value],
     ) -> Result<Value, Abrupt> {
+        // Fast path: a sync generator body that compiles suspends on the bytecode VM at each
+        // `yield` (like async bodies at `await`), with no OS-thread coroutine.
+        if !func.is_async
+            && param_seed.is_none()
+            && !scope.borrow().under_with
+            && !matches!(self.tier, crate::bytecode::Tier::Interp)
+        {
+            if let Some(chunk) = self.generator_chunk(func) {
+                let this_val = if chunk.uses_this() {
+                    self.get_var("this", scope)?
+                } else {
+                    Value::Undefined
+                };
+                let coro = crate::coroutine::Coroutine::Vm(crate::bytecode::VmCoro::new(
+                    self,
+                    chunk,
+                    scope.clone(),
+                    this_val,
+                    args,
+                ));
+                let obj = self.make_generator(false, gen_proto);
+                return self.finish_generator(obj, coro);
+            }
+        }
         let func = func.clone();
         let scope = scope.clone();
         let is_async = func.is_async;
@@ -7928,6 +7956,33 @@ impl Interp {
     /// synchronous interpreted call, the async fallback needs an OS-thread coroutine and channel
     /// handoffs at each await; even a one-shot body benefits from VM suspension. Unsupported bodies
     /// cache the failed compilation and continue through the tree-walker fallback.
+    /// Register a (sync, VM-backed) generator's coroutine against its object, as the thread path does.
+    fn finish_generator(
+        &mut self,
+        obj: Value,
+        coro: crate::coroutine::Coroutine,
+    ) -> Result<Value, Abrupt> {
+        if let Value::Obj(o) = &obj {
+            self.gc_pin(o);
+            self.generators.insert(Rc::as_ptr(o) as usize, coro);
+        }
+        Ok(obj)
+    }
+
+    /// Generator chunks live in a side table (never `func.code`) so no ordinary call path or call
+    /// cache can run a generator body synchronously. `None` entries remember compile refusals.
+    fn generator_chunk(&mut self, func: &Rc<Function>) -> Option<Rc<crate::bytecode::Chunk>> {
+        let key = Rc::as_ptr(func) as usize;
+        if let Some((_, chunk)) = self.generator_chunks.get(&key) {
+            return chunk.clone();
+        }
+        let chunk = crate::bytecode::compile_generator(func);
+        // Pin the function so its address can't be reused by a different function.
+        self.generator_chunks
+            .insert(key, (func.clone(), chunk.clone()));
+        chunk
+    }
+
     fn async_vm_chunk(&self, func: &Rc<Function>) -> Option<Rc<crate::bytecode::Chunk>> {
         if matches!(self.tier, crate::bytecode::Tier::Interp) {
             return None;
