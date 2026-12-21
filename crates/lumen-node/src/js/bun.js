@@ -1979,8 +1979,8 @@ function semverOneComparator(tok) {
     let hi;
     if (p.major !== 0) hi = { major: p.major + 1, minor: 0, patch: 0, pre: [] };
     else if (p.minor === null) hi = { major: 1, minor: 0, patch: 0, pre: [] };
-    else if (p.minor !== 0) hi = { major: 0, minor: p.minor + 1, patch: 0, pre: [] };
-    else hi = { major: 0, minor: 0, patch: (p.patch ?? 0) + 1, pre: [] };
+    else if (p.minor !== 0 || p.patch === null) hi = { major: 0, minor: p.minor + 1, patch: 0, pre: [] };
+    else hi = { major: 0, minor: 0, patch: p.patch + 1, pre: [] };
     return [{ op: ">=", v: semverFill(p) }, { op: "<", v: hi }];
   }
   if (op === "~" || op === "~>") {
