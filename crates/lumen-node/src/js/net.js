@@ -285,6 +285,25 @@ class Socket extends Duplex {
     return this;
   }
 
+  write(chunk, encoding, cb) {
+    if (!this._sawEof || this.allowHalfOpen || !this._writableState.ended) {
+      return super.write(chunk, encoding, cb);
+    }
+    const error = new Error("This socket has been ended by the other party");
+    error.code = "EPIPE";
+    const callback = typeof encoding === "function" ? encoding : cb;
+    if (callback) queueMicrotask(() => callback(error));
+    if (!this.destroyed && !this._closeDelivered && !this._hadError) {
+      this._hadError = true;
+      this._readableState.errored = this._writableState.errored = error;
+      // A clean close may already be queued by _final. Deliver the error
+      // after the write callback and before that close in either case.
+      this._peerWriteError = error;
+      if (!this._closeEmitted) this.destroy(error);
+    }
+    return false;
+  }
+
   _write(chunk, encoding, cb) {
     if (this._id === null) {
       cb(new Error("This socket has been ended by the other party"));
@@ -317,7 +336,15 @@ class Socket extends Duplex {
       this._id = null;
       if (id !== null) __net.close(id);
       this._clearTimeout();
-      queueMicrotask(() => this.emit("close", this._hadError));
+      queueMicrotask(() => {
+        const finish = () => {
+          this._closeDelivered = true;
+          if (this._peerWriteError) this.emit("error", this._peerWriteError);
+          this.emit("close", this._hadError);
+        };
+        if (this._peerWriteError) queueMicrotask(finish);
+        else finish();
+      });
     }
   }
 
