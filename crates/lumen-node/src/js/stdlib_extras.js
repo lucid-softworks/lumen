@@ -1146,4 +1146,25 @@ __builtins.set("process", globalThis.process);
   test.afterEach = () => {};
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
   __builtins.set("test", test);
+
+  async function* tap(source) {
+    yield "TAP version 13\n";
+    for await (const { type, data } of source) {
+      const indent = "    ".repeat(data.nesting || 0);
+      const line = value => String(value).replace(/[\r\n]+/g, " ");
+      if (type === "test:start") yield indent + "# Subtest: " + line(data.name) + "\n";
+      else if (type === "test:pass" || type === "test:fail") {
+        let result = type === "test:pass" ? "ok " : "not ok ";
+        result += data.testNumber + " - " + line(data.name);
+        const directive = data.skip || data.todo;
+        if (directive) {
+          result += data.skip ? " # SKIP" : " # TODO";
+          if (typeof directive === "string") result += " " + line(directive);
+        }
+        yield indent + result + "\n";
+      } else if (type === "test:plan") yield indent + "1.." + data.count + "\n";
+      else if (type === "test:diagnostic") yield indent + "# " + line(data.message) + "\n";
+    }
+  }
+  __builtins.set("test/reporters", { tap });
 }
