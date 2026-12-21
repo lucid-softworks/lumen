@@ -76,6 +76,7 @@ class Headers {
 }
 
 const kRequestMode = Symbol("requestMode");
+const kCredentials = Symbol("requestCredentials");
 const kConsumed = Symbol("bodyConsumed");
 const kBodyStream = Symbol("bodyStream");
 // A user-supplied ReadableStream body, kept un-drained until the body is actually consumed or
@@ -259,6 +260,13 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    const credentials = init.credentials;
+    this[kCredentials] = credentials === undefined
+      ? (input instanceof Request ? input[kCredentials] : "same-origin")
+      : String(credentials);
+    if (!["omit", "same-origin", "include"].includes(this[kCredentials])) {
+      throw new TypeError("invalid request credentials");
+    }
     const mode = init.mode;
     this[kRequestMode] = mode === undefined
       ? (input instanceof Request ? input[kRequestMode] : "cors")
@@ -279,6 +287,9 @@ class Request {
     }
     this[kConsumed] = false;
   }
+  get credentials() {
+    return this[kCredentials];
+  }
   get mode() {
     return this[kRequestMode];
   }
@@ -290,6 +301,7 @@ class Request {
     return new Request(this.url, {
       method: this.method,
       mode: this[kRequestMode],
+      credentials: this[kCredentials],
       headers: this.headers,
       body: this._bodyBytes,
       signal: this.signal,
