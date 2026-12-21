@@ -26,12 +26,17 @@ fn compares_array_buffer_bytes_not_properties() {
             check(a, unequal, false, "different bytes");
             check(a, buffer(0, 1), false, "different lengths");
             check(empty, {}, false, "buffer versus ordinary object");
+            check({ a: [1, 2] }, { a: [1, 2] }, true, "ordinary nested objects");
+            check(empty, new SharedArrayBuffer(0), false, "buffer versus shared buffer");
             check(a, new Uint8Array(same), false, "buffer versus view");
             check(empty, detached, true, "empty and detached have no bytes");
             check(a, detached, false, "nonempty and detached");
             Object.defineProperty(same, "byteLength", { value: 0 });
             check(a, same, true, "own byteLength does not affect the stored bytes");
             check({ first: a, second: a }, { first: same, second: unequal }, false, "repeated buffer");
+            const noProto = Object.setPrototypeOf(buffer(1), null);
+            check(noProto, Object.setPrototypeOf(buffer(1), null), true, "same bytes without prototypes");
+            check(noProto, Object.setPrototypeOf(buffer(2), null), false, "different bytes without prototypes");
             const inherited = Object.create(ArrayBuffer.prototype);
             check(empty, inherited, false, "buffer versus unbranded object");
             check(inherited, Object.create(ArrayBuffer.prototype), true, "ordinary inherited objects");

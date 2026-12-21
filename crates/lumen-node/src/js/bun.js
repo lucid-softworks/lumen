@@ -91,10 +91,11 @@ function stringWidth(str, _opts) {
 
 // ---- deepEquals / deepMatch -------------------------------------------------------------------
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const isNonSharedArrayBuffer = __node.isNonSharedArrayBuffer;
 
 function arrayBufferLength(value) {
-  if (!(value instanceof ArrayBuffer)) return null;
-  // Objects inheriting from ArrayBuffer.prototype may lack the actual buffer slot.
+  // Check the receiver without throwing for ordinary objects or depending on its prototype.
+  if (!isNonSharedArrayBuffer(value)) return null;
   try {
     return arrayBufferByteLength.call(value);
   } catch {

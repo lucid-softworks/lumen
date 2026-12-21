@@ -68,6 +68,7 @@ pub fn extension() -> Extension {
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "isProxy" (1) => op_is_proxy,
+                    "isNonSharedArrayBuffer" (1) => op_is_non_shared_array_buffer,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
                     "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
@@ -214,6 +215,16 @@ fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
+    ))
+}
+
+fn op_is_non_shared_array_buffer(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    Ok(Value::Bool(
+        ctx.is_non_shared_array_buffer_value(args.first().unwrap_or(&Value::Undefined)),
     ))
 }
 

@@ -274,6 +274,20 @@ fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
     (Value::Obj(obj), p)
 }
 
+fn array_buffer_data_addr(value: &Value) -> Option<usize> {
+    value
+        .as_obj()
+        .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+        .map(|o| Rc::as_ptr(o) as usize)
+}
+
+impl Interp {
+    /// The non-throwing equivalent of the ArrayBuffer byteLength receiver check.
+    pub fn is_non_shared_array_buffer_value(&self, value: &Value) -> bool {
+        array_buffer_data_addr(value).is_some_and(|p| !self.shared_buffers.contains_key(&p))
+    }
+}
+
 pub(super) fn install_array_buffer(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("ArrayBuffer", proto.clone());
@@ -298,10 +312,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
     };
     ab_getter(it, &proto, "byteLength", |i, this, _| {
         reject_shared_buffer(i, &this)?;
-        let p = this
-            .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
-            .map(|o| Rc::as_ptr(o) as usize)
+        let p = array_buffer_data_addr(&this)
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         // Detached (absent from the side table) → 0.
         Ok(Value::Num(
