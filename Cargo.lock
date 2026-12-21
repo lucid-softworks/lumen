@@ -112,8 +112,10 @@ name = "lumen-cli"
 version = "0.1.8"
 dependencies = [
  "lumen-host",
+ "lumen-node",
  "lumen-repl",
  "lumen-runtime",
+ "lumen-web",
  "mimalloc",
 ]
 

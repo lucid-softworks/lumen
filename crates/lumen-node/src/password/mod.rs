@@ -26,57 +26,107 @@ use constants::{BF_P, BF_S, SHA512_H, SHA512_K};
 /// SHA-512 of `data` — bcrypt's >72-byte pre-hash (lumen's crypto module tops out at
 /// SHA-256, so this is the only SHA-512 in the tree).
 pub fn sha512(data: &[u8]) -> [u8; 64] {
-    let mut h = SHA512_H;
-    let mut msg = Vec::with_capacity(data.len() + 129);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 128 != 112 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&((data.len() as u128) * 8).to_be_bytes());
-    for block in msg.chunks_exact(128) {
-        let mut w = [0u64; 80];
-        for (i, c) in block.chunks_exact(8).enumerate() {
-            w[i] = u64::from_be_bytes(c.try_into().unwrap());
-        }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA512_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (o, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *o = o.wrapping_add(v);
+    let mut hash = Sha512::default();
+    hash.update(data);
+    hash.finish()
+}
+
+/// Incremental SHA-512 for integrity checks on streamed registry responses.
+pub struct Sha512 {
+    state: [u64; 8],
+    tail: [u8; 128],
+    len: u128,
+}
+
+impl Default for Sha512 {
+    fn default() -> Self {
+        Self {
+            state: SHA512_H,
+            tail: [0; 128],
+            len: 0,
         }
     }
-    let mut out = [0u8; 64];
-    for (o, v) in out.chunks_exact_mut(8).zip(h) {
-        o.copy_from_slice(&v.to_be_bytes());
+}
+
+impl Sha512 {
+    pub fn update(&mut self, mut data: &[u8]) {
+        let used = self.len as usize % 128;
+        self.len += data.len() as u128;
+        if used != 0 {
+            let take = data.len().min(128 - used);
+            self.tail[used..used + take].copy_from_slice(&data[..take]);
+            if used + take < 128 {
+                return;
+            }
+            compress_sha512(&mut self.state, &self.tail);
+            data = &data[take..];
+        }
+        let mut chunks = data.chunks_exact(128);
+        for chunk in &mut chunks {
+            compress_sha512(&mut self.state, chunk);
+        }
+        self.tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
     }
-    out
+
+    pub fn finish_base64(self) -> String {
+        b64_encode(&self.finish(), B64_STD) + "=="
+    }
+
+    fn finish(mut self) -> [u8; 64] {
+        let used = self.len as usize % 128;
+        self.tail[used..].fill(0);
+        self.tail[used] = 128;
+        if used >= 112 {
+            compress_sha512(&mut self.state, &self.tail);
+            self.tail.fill(0);
+        }
+        self.tail[112..].copy_from_slice(&(self.len * 8).to_be_bytes());
+        compress_sha512(&mut self.state, &self.tail);
+        let mut out = [0; 64];
+        for (o, v) in out.chunks_exact_mut(8).zip(self.state) {
+            o.copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn compress_sha512(h: &mut [u64; 8], block: &[u8]) {
+    let mut w = [0u64; 80];
+    for (i, c) in block.chunks_exact(8).enumerate() {
+        w[i] = u64::from_be_bytes(c.try_into().unwrap());
+    }
+    for i in 16..80 {
+        let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+        let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..80 {
+        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA512_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (o, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *o = o.wrapping_add(v);
+    }
 }
 
 // ---- BLAKE2b (RFC 7693) ------------------------------------------------------------------------
@@ -644,6 +694,11 @@ pub fn bcrypt_raw(password: &[u8], salt: &[u8; 16], cost: u32) -> [u8; 23] {
 // ---- base64 codecs -----------------------------------------------------------------------------
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// SHA-512 in the standard padded base64 encoding used by npm integrity fields.
+pub fn sha512_base64(bytes: &[u8]) -> String {
+    b64_encode(&sha512(bytes), B64_STD) + "=="
+}
 const B64_BCRYPT: &[u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Unpadded base64 over an arbitrary alphabet (PHC strings and bcrypt's crypt(3) flavor).
@@ -1051,6 +1106,20 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn incremental_sha512_at_block_and_padding_boundaries() {
+        for size in [0, 1, 111, 112, 127, 128, 129, 240, 256, 1025] {
+            let data = vec![37; size];
+            for chunk in [1, 7, 127, 128, 129, 256] {
+                let mut hash = Sha512::default();
+                for block in data.chunks(chunk) {
+                    hash.update(block);
+                }
+                assert_eq!(hash.finish_base64(), sha512_base64(&data));
+            }
+        }
     }
 
     #[test]

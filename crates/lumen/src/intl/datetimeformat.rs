@@ -975,14 +975,14 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     let month_str = get("__dtf_month").map(|m| {
         // Hebrew months always render by name regardless of the requested width (CLDR-15510).
         if dcal == "hebrew" {
-            if let Some(n) = crate::cldr_dates::month_name(&cldr_loc, "hebrew", "long", mo as u8) {
+            if let Some(n) = crate::cldr::month_name(&cldr_loc, "hebrew", "long", mo as u8) {
                 month_is_named = true;
                 return n.to_string();
             }
         }
         match m.as_str() {
             w @ ("long" | "short" | "narrow") => {
-                if let Some(n) = crate::cldr_dates::month_name(&cldr_loc, cal_key, w, mo as u8) {
+                if let Some(n) = crate::cldr::month_name(&cldr_loc, cal_key, w, mo as u8) {
                     month_is_named = true;
                     n.to_string()
                 } else {
@@ -1152,7 +1152,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             let name = jp_name
                 .map(|s| s.to_string())
                 .or_else(|| {
-                    crate::cldr_dates::era_name(&cldr_loc, ekey, &width, idx).map(|s| s.to_string())
+                    crate::cldr::era_name(&cldr_loc, ekey, &width, idx).map(|s| s.to_string())
                 })
                 .unwrap_or_else(|| code.to_uppercase());
             lit(&mut parts, " ");

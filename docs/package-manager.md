@@ -1,0 +1,208 @@
+# Managing npm and JSR packages with Lumen
+
+Package management runs entirely in Rust without starting a JavaScript runtime.
+Run commands in the directory containing your project's `package.json`.
+When building from source, use `cargo build -p lumen-cli` and run
+`target/debug/lumen-cli` in place of `lumen`.
+
+| Command | Behavior |
+| --- | --- |
+| `lumen add is-odd` | Resolve the latest tag, save a caret range and install. Creates a manifest if needed. |
+| `lumen add -D @types/is-odd@3` | Save the requested range in `devDependencies`. |
+| `lumen install` or `lumen i` | Install dependencies and dev dependencies, reusing locked resolutions. |
+| `lumen install --frozen-lockfile` | Require an existing lock with the same root requests and complete graph. Leave the lock unchanged. |
+| `lumen install --offline` | Require locked resolutions and cached packages. Can be combined with frozen mode. |
+| `lumen remove is-odd @types/is-odd` or `lumen rm …` | Remove direct dependencies and prune unreachable packages from the project. |
+
+Explicit versions, npm ranges and registry tags are saved as requested.
+Quote ranges containing shell metacharacters, e.g. `lumen add 'is-odd@^3.0.0'`.
+Commit `package.json` and the selected lockfile. Ignore `node_modules/`.
+If another tool created a nonempty `node_modules`, move it aside first.
+When the graph, dependency links and installed file metadata match the last
+install, Lumen keeps the existing tree. Otherwise it stages a replacement.
+
+## Peers and optional dependencies
+
+Lumen links compatible peer providers from the project or dependency graph.
+During fresh resolution it prefers a compatible direct pin, then the highest
+compatible provider already resolved. It fetches a missing required peer
+from the registry. Optional peers are linked only when a suitable provider
+is present. A frozen install follows the selected lockfile's pins.
+
+Optional dependencies take precedence over regular requests with the same
+name. Lumen filters optional packages by npm OS and CPU constraints.
+A failed optional download can be omitted if no required path needs it.
+The native lock captures the selected packages for the current platform.
+When moving to a different target, resolve from the manifest again to
+include that target's optional packages.
+
+A version has one shared set of links per graph. Conflicting peer contexts
+for the same version cannot be represented. Use the originating manager
+for those lockfiles. Lumen does not run native build scripts.
+
+## JSR packages
+
+Use `lumen add jsr:@std/assert` or specify a range with
+`lumen add jsr:@std/assert@1`. Import the installed package by its scoped name.
+
+```js
+import { assertEquals } from "@std/assert";
+assertEquals(2 + 2, 4);
+```
+
+Lumen downloads the [npm-compatible build](https://jsr.io/docs/npm-compatibility)
+from `https://npm.jsr.io/`. This works alongside regular npm dependencies.
+The `jsr:` prefix selects a registry at install time. Runtime imports use
+the installed name. Remove the package with `lumen remove @std/assert`.
+
+Lumen saves a `jsr:` range for pnpm and Lumen projects. With npm and Bun
+locks it saves an alias such as `npm:@jsr/std__assert@^1.0.0`. When switching
+tools, configure `@jsr:registry=https://npm.jsr.io/` in `.npmrc` for clients
+that need to resolve the alias. Set `LUMEN_JSR_REGISTRY` to use a compatible
+mirror in Lumen.
+
+## Lockfile selection
+
+Lumen uses an existing lockfile from the current directory. If more than one
+exists, it prefers the manager named in the manifest's `packageManager` field.
+Otherwise it checks these files in order.
+
+1. `pnpm-lock.yaml` (lockfile version 9)
+2. `bun.lock` (text versions 0–2)
+3. `npm-shrinkwrap.json` or `package-lock.json` (versions 2 and 3)
+4. `lumen.lock`, created only when no other lockfile is present
+
+An unchanged install leaves the selected third-party lockfile byte-for-byte
+intact. Lumen uses the recorded versions and integrity hashes even when a newer
+version matches the range. Adding or removing dependencies, or installing after
+a dependency change in `package.json`, updates that same file. Other lockfiles
+stay untouched. Edits can reformat the file and remove comments. The pnpm
+reader supports block mappings, sequences and inline collections. YAML anchors,
+aliases and multiline scalars are unsupported.
+
+Use `--frozen-lockfile` in CI to reject manifest changes. An invalid or
+unsupported selected lockfile causes an error. Convert legacy binary
+`bun.lockb` to text with Bun first. Use the original manager for workspaces,
+peer-specific snapshots, or extra dependency branches that Lumen cannot safely
+rewrite.
+
+## Shared storage
+
+The default store is `~/.lumen/store/v1`. Set `LUMEN_STORE_DIR` to an
+absolute directory to relocate it. The store filesystem must support hard
+links. Projects use symlinks and can live on another filesystem.
+
+New files use the first base64 character of their digest to select one of
+64 directories. Lumen can still read files stored under two-character
+prefixes, including offline installs without cached tarballs.
+
+The store holds verified archives, content-addressed files and complete
+dependency trees under `graphs/`. Each graph contains hard links to the files
+and relative symlinks from each package to its own dependencies. Different
+versions can coexist. A project's `node_modules/.lumen/graph` symlink points
+to its shared graph by absolute path. Direct dependencies link through it.
+Run `lumen install` again after relocating the store.
+
+A binary install plan records the root pins and file and link metadata for
+the resolved tree. Its key covers the selected lockfile's name and contents,
+the manifest dependency requests and both registry endpoints. Projects with
+matching inputs reuse the same package directories. Reinstalling after
+deleting `node_modules` only recreates the project's links when the plan
+and shared files validate. The plan is disposable and stays in the store.
+On glibc Linux x86-64, Lumen maps plans of at least 64 KiB read-only and
+checks file metadata relative to the graph directory. Lumen replaces
+published graphs by rename. Do not truncate or edit a plan in place
+during an install.
+
+Treat the store as trusted, private to your user and read-only to projects.
+The fast path checks file metadata without rehashing contents. Changing a
+shared file or adding files in a shared directory can affect other projects.
+A damaged plan or a changed or missing tracked file triggers a rebuild.
+Lumen verifies cached file hashes against checksummed archive indexes,
+then falls back to verified archives or a new download. Offline recovery
+requires sufficient cached data. Removing a dependency leaves shared graphs
+and files available to other projects. There is no automatic garbage collection.
+
+## Download and installation concurrency
+
+As each registry response arrives, Lumen resolves the package and starts
+its download and child lookups. Parents requesting different versions of
+the same package share one metadata fetch. Lumen indexes complete release records
+by byte range as decoded chunks arrive. It validates the entire response
+before selecting a version and parses individual records on demand. It caches parsed semantic versions per package. On x86-64,
+SSE2 scans JSON strings for escapes, quotes and control characters.
+When starting without a resolved graph, Lumen can fetch metadata for a
+missing required peer while ordinary dependencies resolve. It still waits
+for the complete set of providers before choosing a peer version. Optional
+peers alone do not trigger lookups.
+
+During an install, Lumen caches DNS results and reuses connections by origin. Each registry resolves
+independently. New connections rotate through the first group of addresses
+of the same IP family, keeping the remaining addresses as fallbacks. For HTTPS, Lumen negotiates HTTP/2 over
+verified TLS and shares up to eight connections per origin. A socket owner
+handles frames and flow control for each connection. HTTP/1.1 is available
+when negotiation fails or a stream closes before headers arrive. Lumen
+never retries a partially delivered body. Set `LUMEN_HTTP2=0` to use
+HTTP/1.1 alone. Idle HTTP/1.1 connections are ranked by time to status line.
+
+With automatic concurrency, every 64 successful HTTP/2 responses can
+fund one backup GET on an idle connection to the public npm or JSR
+registry. A backup can start only before headers arrive, after four times
+the smoothed header latency (between 60 ms and one second). Lumen cancels
+the losing stream. Custom endpoints never receive backup requests.
+
+Lumen loads the TLS trust configuration while resolving the first HTTPS
+host and decompresses gzip metadata as it arrives.
+When multiple HTTPS roots need resolution, spare network slots can open up
+to 28 extra HTTP/1.1 connections or warm the HTTP/2 pool ahead of child lookups. This can
+increase TLS traffic for small dependency trees. Metadata requests take
+priority over queued archives. When a frozen lockfile contains more packages
+than network slots, Lumen queues reachable optional packages first so large
+platform binaries can download alongside the rest of the graph. It queues
+the roots next. Within each group it favors shared dependencies and
+packages with more children and grandchildren. Direct child order breaks ties.
+
+Download workers pass archives to a separate extraction pool that grows
+as the number of scheduled packages increases. On x86-64 with PCLMULQDQ,
+gzip uses hardware-assisted CRC-32 for chunks of at least 128 bytes. Archives
+smaller than 128 KiB transfer in one piece. Larger archives stream through
+a bounded queue of up to four 128 KiB chunks each. The extractor requires
+successful HTTP completion and checks the compressed SHA-512 digest before
+publishing files. After 512 KiB of inflated data, a writer can hash and
+stage files while decompression continues, with up to three chunks queued.
+Each extractor builds its part of the cached install plan from the verified
+index while other packages are still downloading. Once the graph resolves,
+Lumen links completed packages in the staging tree. Packages with optional
+dependencies wait until any failed optional branches have been pruned.
+After the downloads finish, Lumen closes the registry connections while
+publishing the shared graph.
+
+The default network limit is four times the available CPU count, bounded
+between 8 and 64. Frozen installs also limit archive workers to one per six
+locked packages, rounded up with a minimum budget of 40, subject to that
+network limit. Lumen compares average request time and completions per
+second across consecutive batches. It can lower the active limit to half
+the starting budget when latency rises without a throughput gain, and
+raise it again as performance recovers. An explicit
+`LUMEN_NETWORK_CONCURRENCY` disables both automatic adjustments.
+Indexed linking and store publication use up to 12 workers,
+limited by the available CPUs. Each block of the cached plan shares a path
+prefix and covers up to 128 files. Workers check the block digests and
+every tracked file in parallel. Set `LUMEN_NETWORK_CONCURRENCY` and
+`LUMEN_FS_CONCURRENCY` independently to integers from 1 to 64.
+
+## Current scope
+
+Lumen reads public npm and JSR registry metadata and accepts npm package
+aliases. Set `LUMEN_REGISTRY` to an HTTPS registry serving its own tarballs
+with SHA-512 integrity metadata. Loopback HTTP on 127.0.0.1 is supported for
+testing. Redirects, private registry authentication, Git, local dependencies
+and workspaces are unsupported.
+
+Lumen skips lifecycle scripts and executable shims. Packages relying on
+those features may be incomplete. Archives must contain regular files
+under a single directory. Lumen accepts nested test fixtures, global PAX
+comments and repeated files with identical contents and executable flags.
+Links, traversal, conflicting duplicate files and a package's top-level
+`node_modules` remain blocked. Downloads are limited to 32 MiB each and
+expanded package files to 512 MiB per archive.

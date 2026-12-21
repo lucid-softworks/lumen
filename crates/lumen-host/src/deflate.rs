@@ -4,8 +4,10 @@
 //! Checksums are Adler-32 for zlib and CRC-32 for gzip.
 
 mod encode;
+mod stream;
 use std::cell::RefCell;
 use std::sync::OnceLock;
+pub use stream::gzip_stream;
 
 // ---- checksums --------------------------------------------------------------------------------
 
@@ -518,12 +520,12 @@ impl Huffman {
         self.decode_long(reader)
     }
 
-    fn decode_long(&self, reader: &mut BitReader) -> Result<u16, String> {
+    fn decode_long(&self, reader: &mut impl CodeReader) -> Result<u16, String> {
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
         for len in 1..16 {
-            code |= reader.bit()? as i32;
+            code |= reader.bits(1)? as i32;
             let count = self.counts[len] as i32;
             if code - first < count {
                 return Ok(self.symbols[(index + (code - first)) as usize]);
@@ -1023,7 +1025,22 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-fn read_dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), String> {
+// Share dynamic header validation between buffered and streaming input.
+trait CodeReader {
+    fn bits(&mut self, count: u32) -> Result<u32, String>;
+    fn symbol(&mut self, table: &Huffman) -> Result<u16, String>;
+}
+
+impl CodeReader for BitReader<'_> {
+    fn bits(&mut self, count: u32) -> Result<u32, String> {
+        self.bits(count)
+    }
+    fn symbol(&mut self, table: &Huffman) -> Result<u16, String> {
+        table.decode(self)
+    }
+}
+
+fn dynamic_lengths(reader: &mut impl CodeReader) -> Result<(Vec<u8>, usize), String> {
     let hlit = reader.bits(5)? as usize + 257;
     let hdist = reader.bits(5)? as usize + 1;
     let hclen = reader.bits(4)? as usize + 4;
@@ -1036,7 +1053,7 @@ fn read_dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), Str
 
     let mut lengths = Vec::with_capacity(hlit + hdist);
     while lengths.len() < hlit + hdist {
-        let sym = cl_huffman.decode(reader)?;
+        let sym = reader.symbol(&cl_huffman)?;
         match sym {
             0..=15 => lengths.push(sym as u8),
             16 => {
@@ -1061,10 +1078,15 @@ fn read_dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), Str
     if lengths.len() > hlit + hdist {
         return Err("inflate: code-length overrun".into());
     }
-    let (lit_lengths, dist_lengths) = lengths.split_at(hlit);
-    if lit_lengths[256] == 0 {
+    if lengths[256] == 0 {
         return Err("inflate: missing end-of-block code".into());
     }
+    Ok((lengths, hlit))
+}
+
+fn read_dynamic_tables(reader: &mut BitReader) -> Result<(Huffman, Huffman), String> {
+    let (lengths, hlit) = dynamic_lengths(reader)?;
+    let (lit_lengths, dist_lengths) = lengths.split_at(hlit);
     // Use the compact loop for large dynamic blocks with short matches.
     // Keep the run-coalescing decoder for streams using long lengths.
     #[cfg(target_arch = "x86_64")]

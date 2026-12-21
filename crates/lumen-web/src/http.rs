@@ -1,13 +1,16 @@
 //! A blocking HTTP/1.1 client on `std::net::TcpStream`, run on the threadpool by the fetch
-//! op. `Connection: close` per request (no pooling), Content-Length and chunked bodies,
-//! redirects followed up to 5 hops. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
+//! op. Fetch closes connections and follows up to five redirects. Registry GETs reuse
+//! connections for framed responses and reject redirects. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
 //! backend with CA and hostname verification; no TLS crate is linked into the workspace.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::url;
+mod h2;
 
 pub(crate) struct HttpResponse {
     pub status: u16,
@@ -80,18 +83,91 @@ fn one_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
+    exchange(method, u, headers, body, connect(u, None)?, None)
+}
+
+type Connection = BufReader<Box<dyn ReadWrite + Send>>;
+type IdleConnections = HashMap<String, Vec<(Duration, Connection)>>;
+
+fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
+    let address = (u.host.trim_matches(['[', ']']), port);
+    let stream = match pool {
+        Some(pool) => {
+            // Resolve the host and start TCP while OpenSSL loads trust roots.
+            let open = || {
+                let addrs = pool.resolve(u, address)?;
+                TcpStream::connect(addrs.as_slice())
+            };
+            if u.scheme == "https"
+                && pool.tls.get().is_none()
+                && !pool
+                    .initializing
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| pool.tls.get_or_init(lumen_tls::ClientContext::verified));
+                    open()
+                })
+            } else {
+                open()
+            }
+        }
+        None => TcpStream::connect(address),
+    }
+    .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
+    if pool.is_some() {
+        stream.set_nodelay(true).ok();
+    }
+    stream.set_read_timeout(Some(TIMEOUT)).ok();
+    stream.set_write_timeout(Some(TIMEOUT)).ok();
+
+    Ok(stream)
+}
+
+fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
+    let stream = tcp(u, pool)?;
+    let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
+        let host = u.host.trim_matches(['[', ']']);
+        Box::new(
+            match pool {
+                Some(pool) => pool
+                    .tls
+                    .get_or_init(lumen_tls::ClientContext::verified)
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .connect(stream, host),
+                None => lumen_tls::TlsStream::connect(stream, host),
+            }
+            .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
+        )
+    } else {
+        Box::new(stream)
+    };
+    Ok(BufReader::new(stream))
+}
+
+type Consumer<'a> = dyn FnMut(&mut dyn Read, Option<&str>) -> std::io::Result<()> + 'a;
+
+fn exchange(
+    method: &str,
+    u: &url::Url,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    mut reader: Connection,
+    registry: Option<(&RegistryClient, &mut Consumer<'_>)>,
+) -> Result<HttpResponse, String> {
+    let connection = if registry.is_some() {
+        "keep-alive"
+    } else {
+        "close"
+    };
     let host_header = match u.port {
         Some(p) => format!("{}:{}", u.host, p),
         None => u.host.clone(),
     };
-    let stream = TcpStream::connect((u.host.trim_matches(['[', ']']), port))
-        .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
-    stream.set_read_timeout(Some(TIMEOUT)).ok();
-    stream.set_write_timeout(Some(TIMEOUT)).ok();
-
     let mut req = format!(
-        "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n",
+        "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\n",
         u.path, u.query
     );
     let mut have_ua = false;
@@ -114,27 +190,21 @@ fn one_request(
     }
     req.push_str("\r\n");
 
-    let mut stream: Box<dyn ReadWrite> = if u.scheme == "https" {
-        Box::new(
-            lumen_tls::TlsStream::connect(stream, u.host.trim_matches(['[', ']']))
-                .map_err(|error| format!("fetch '{}': {error}", u.href()))?,
-        )
-    } else {
-        Box::new(stream)
-    };
+    let sent = registry.as_ref().map(|_| std::time::Instant::now());
+    let stream = reader.get_mut();
     stream
         .write_all(req.as_bytes())
         .and_then(|()| body.map_or(Ok(()), |b| stream.write_all(b)))
         .map_err(|e| format!("fetch '{}': write: {e}", u.href()))?;
 
-    let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
         .map_err(|e| format!("fetch '{}': read: {e}", u.href()))?;
+    let latency = sent.map(|start| start.elapsed());
     // "HTTP/1.1 200 OK"
     let mut parts = status_line.trim_end().splitn(3, ' ');
-    let _version = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
     let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
         format!(
             "fetch '{}': malformed status line {status_line:?}",
@@ -158,8 +228,60 @@ fn one_request(
         }
     }
 
-    let body = read_body(&mut reader, &headers_out, method, status)
-        .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
+    let mut body = Vec::new();
+    if let Some((pool, consume)) = registry {
+        let length = header(&headers_out, "content-length").and_then(|s| s.parse::<u64>().ok());
+        let encoding = header(&headers_out, "transfer-encoding");
+        let coding = header(&headers_out, "content-encoding");
+        let framed = if status != 200 {
+            false
+        } else if let (Some(len), None) = (length, &encoding) {
+            if len > MAX_BODY {
+                return Err("response body too large".into());
+            }
+            let mut input = (&mut reader).take(len);
+            consume(&mut input, coding.as_deref()).map_err(|e| e.to_string())?;
+            if input.limit() != 0 {
+                return Err("incomplete registry response".into());
+            }
+            true
+        } else if encoding
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+        {
+            let mut chunks = Chunked::new(&mut reader);
+            consume(&mut chunks, coding.as_deref()).map_err(|e| e.to_string())?;
+            if !chunks.done {
+                return Err("incomplete chunked response".into());
+            }
+            true
+        } else if encoding.is_some() {
+            return Err("unsupported registry transfer encoding".into());
+        } else {
+            let mut input = (&mut reader).take(MAX_BODY + 1);
+            consume(&mut input, coding.as_deref()).map_err(|e| e.to_string())?;
+            if input.limit() == 0 {
+                return Err("response body too large".into());
+            }
+            false
+        };
+        let close = headers_out.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("connection")
+                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+        });
+        if version == "HTTP/1.1" && status == 200 && framed && !close && reader.buffer().is_empty()
+        {
+            pool.idle
+                .lock()
+                .unwrap()
+                .entry(u.origin())
+                .or_default()
+                .push((latency.unwrap(), reader));
+        }
+    } else {
+        body = read_body(&mut reader, &headers_out, method, status)
+            .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
+    }
     Ok(HttpResponse {
         status,
         status_text,
@@ -185,7 +307,10 @@ fn read_body(
         return read_chunked(reader);
     }
     if let Some(len) = header(headers, "content-length").and_then(|v| v.parse::<u64>().ok()) {
-        let mut body = vec![0u8; len.min(MAX_BODY) as usize];
+        if len > MAX_BODY {
+            return Err(std::io::Error::other("response body too large"));
+        }
+        let mut body = vec![0u8; len as usize];
         reader.read_exact(&mut body)?;
         return Ok(body);
     }
@@ -195,39 +320,385 @@ fn read_body(
     Ok(body)
 }
 
-pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
-        let size = usize::from_str_radix(
-            size_line.trim_end().split(';').next().unwrap_or("").trim(),
-            16,
-        )
-        .map_err(|_| std::io::Error::other(format!("bad chunk size {size_line:?}")))?;
-        if size == 0 {
-            // Trailer section (usually just the final CRLF).
-            loop {
-                let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 || trailer.trim_end().is_empty() {
-                    return Ok(body);
+struct Chunked<'a, R> {
+    reader: &'a mut R,
+    remaining: usize,
+    budget: u64,
+    done: bool,
+}
+
+impl<'a, R: BufRead> Chunked<'a, R> {
+    fn new(reader: &'a mut R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            budget: MAX_BODY,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for Chunked<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Error;
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut line = String::new();
+            self.reader.read_line(&mut line)?;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| Error::other("invalid chunk size"))?;
+            if size == 0 {
+                loop {
+                    line.clear();
+                    if self.reader.read_line(&mut line)? == 0 {
+                        return Err(Error::other("truncated chunk trailer"));
+                    }
+                    if line.trim_end().is_empty() {
+                        self.done = true;
+                        return Ok(0);
+                    }
                 }
             }
+            self.budget = self
+                .budget
+                .checked_sub(size as u64)
+                .ok_or_else(|| Error::other("response body too large"))?;
+            self.remaining = size;
         }
-        if body.len() as u64 + size as u64 > MAX_BODY {
-            return Err(std::io::Error::other("response body too large"));
+        let limit = buf.len().min(self.remaining);
+        let n = self.reader.read(&mut buf[..limit])?;
+        if n == 0 {
+            return Err(Error::other("truncated chunk"));
         }
-        let start = body.len();
-        body.resize(start + size, 0);
-        reader.read_exact(&mut body[start..])?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = [0; 2];
+            self.reader.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(Error::other("invalid chunk terminator"));
+            }
+        }
+        Ok(n)
+    }
+}
+
+pub(crate) fn read_chunked(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    Chunked::new(reader).read_to_end(&mut body)?;
+    Ok(body)
+}
+
+/// Per-install pool. Only completed, framed GET responses can return a
+/// connection to the same origin. Redirects never leave the configured registry.
+#[derive(Default)]
+pub struct RegistryClient {
+    multiplex: h2::Pools,
+    initializing: std::sync::atomic::AtomicBool,
+    tls: std::sync::OnceLock<Result<lumen_tls::ClientContext, String>>,
+    idle: Mutex<IdleConnections>,
+    addresses: Mutex<HashMap<String, Arc<Mutex<Routes>>>>,
+}
+
+// Prefer quick responses on the serial dependency path. Measure time to
+// the status line so archive size and local extraction do not affect rank.
+fn fastest<T>(idle: &mut Vec<(Duration, T)>) -> Option<T> {
+    let index = idle
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (time, _))| *time)?
+        .0;
+    Some(idle.swap_remove(index).1)
+}
+
+// A burst of new sockets shouldn't all start at the first CDN address.
+// Rotate only the preferred family, keeping the resolver's fallback order.
+#[derive(Default)]
+struct Routes {
+    addresses: Vec<SocketAddr>,
+    next: usize,
+}
+
+impl Routes {
+    fn candidates(&mut self) -> Vec<SocketAddr> {
+        let mut result = self.addresses.clone();
+        if let Some(first) = result.first() {
+            let count = result
+                .iter()
+                .take_while(|a| a.is_ipv4() == first.is_ipv4())
+                .count();
+            result[..count].rotate_left(self.next);
+            self.next = (self.next + 1) % count;
+        }
+        result
+    }
+}
+
+impl RegistryClient {
+    pub fn multiplexed(limit: usize, hedge: bool) -> Self {
+        let mut client = Self::default();
+        client.multiplex.configure(limit, hedge);
+        client
+    }
+    fn resolve(&self, url: &url::Url, address: (&str, u16)) -> std::io::Result<Vec<SocketAddr>> {
+        // Coalesce concurrent lookups per origin without blocking another
+        // registry on this origin's DNS lookup.
+        let routes = self
+            .addresses
+            .lock()
+            .unwrap()
+            .entry(url.origin())
+            .or_default()
+            .clone();
+        let mut routes = routes.lock().unwrap();
+        if routes.addresses.is_empty() {
+            routes.addresses = address.to_socket_addrs()?.collect();
+        }
+        Ok(routes.candidates())
+    }
+
+    /// Best-effort warm-up for pending downloads. Handshake failures never
+    /// bypass the regular request path or certificate validation.
+    pub fn preconnect(&self, target: &str) {
+        let Ok(url) = url::parse(target, None) else {
+            return;
+        };
+        if url.scheme != "https" {
+            return;
+        }
+        if self.multiplex.warm(self, &url) {
+            return;
+        }
+        if let Ok(conn) = connect(&url, Some(self)) {
+            self.idle
+                .lock()
+                .unwrap()
+                .entry(url.origin())
+                .or_default()
+                .push((Duration::MAX, conn));
+        }
+    }
+
+    pub fn get(&self, target: &str, accept: &str) -> Result<Vec<u8>, String> {
+        self.get_progress(target, accept, |_| {})
+    }
+
+    /// Expose the decoded prefix for incremental indexing. The consumer must
+    /// wait for success before committing results (including gzip checks).
+    pub fn get_progress(
+        &self,
+        target: &str,
+        accept: &str,
+        mut progress: impl FnMut(&[u8]),
+    ) -> Result<Vec<u8>, String> {
+        let mut data = Vec::new();
+        self.receive(target, accept, true, |input, coding| match coding {
+            Some(value) if value.eq_ignore_ascii_case("gzip") => {
+                lumen_host::deflate::gzip_stream(input, MAX_BODY as usize, |chunk| {
+                    data.extend_from_slice(chunk);
+                    progress(&data);
+                    Ok(())
+                })
+                .map_err(std::io::Error::other)
+            }
+            None | Some("identity") => {
+                let mut buf = [0; 32768];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break Ok(());
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    progress(&data);
+                }
+            }
+            _ => Err(std::io::Error::other(
+                "unsupported registry content encoding",
+            )),
+        })?;
+        Ok(data)
+    }
+
+    /// Stream framed downloads directly to a consumer. Never replay a partial delivery.
+    pub fn get_stream(
+        &self,
+        target: &str,
+        accept: &str,
+        consume: impl FnOnce(&mut dyn Read) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        self.receive(target, accept, false, |input, _| consume(input))
+    }
+
+    fn receive(
+        &self,
+        target: &str,
+        accept: &str,
+        gzip: bool,
+        consume: impl FnOnce(&mut dyn Read, Option<&str>) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        if target.chars().chain(accept.chars()).any(char::is_control) {
+            return Err("unexpected control character in request".into());
+        }
+        let url = url::parse(target, None)?;
+        if !matches!(url.scheme.as_str(), "http" | "https") {
+            return Err("expected HTTP or HTTPS".into());
+        }
+        if url.scheme == "https" {
+            if let Some(mut response) = self.multiplex.get(self, &url, accept, gzip)? {
+                let coding = response.coding.take();
+                consume(&mut response, coding.as_deref()).map_err(|e| e.to_string())?;
+                return response.finish();
+            }
+        }
+        let mut headers = vec![("Accept".into(), accept.into())];
+        if gzip {
+            headers.push(("Accept-Encoding".into(), "gzip".into()));
+        }
+        let cached = self
+            .idle
+            .lock()
+            .unwrap()
+            .get_mut(&url.origin())
+            .and_then(fastest);
+        let mut consumer = Some(consume);
+        let send = |conn, callback: &mut Consumer<'_>| {
+            exchange("GET", &url, &headers, None, conn, Some((self, callback)))
+        };
+        let mut receive = |conn| {
+            send(conn, &mut |reader, coding| {
+                consumer.take().unwrap()(reader, coding)
+            })
+        };
+        let response = match cached {
+            Some(conn) => match receive(conn) {
+                Err(_) if consumer.is_some() => {
+                    send(connect(&url, Some(self))?, &mut |r, coding| {
+                        consumer.take().unwrap()(r, coding)
+                    })?
+                }
+                result => result?,
+            },
+            None => receive(connect(&url, Some(self))?)?,
+        };
+        if response.status != 200 {
+            return Err(format!("{target}: HTTP {}", response.status));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registry_rotates_preferred_addresses_and_keeps_fallbacks() {
+        let mut routes = Routes::default();
+        assert!(routes.candidates().is_empty());
+        let a = "127.0.0.1:443".parse().unwrap();
+        let b = "127.0.0.2:443".parse().unwrap();
+        let other = "[::1]:443".parse().unwrap();
+        routes.addresses = vec![a, b, other];
+        assert_eq!(routes.candidates(), [a, b, other]);
+        assert_eq!(routes.candidates(), [b, a, other]);
+        assert_eq!(routes.candidates(), [a, b, other]);
+    }
+
+    #[test]
+    fn registry_dns_cache_is_scoped_by_origin() {
+        let pool = RegistryClient::default();
+        let a = url::parse("https://registry.example/a", None).unwrap();
+        let b = url::parse("https://registry.example:8443/b", None).unwrap();
+        let resolve = |url, port| pool.resolve(url, ("127.0.0.1", port)).unwrap()[0].port();
+        assert_eq!(resolve(&a, 443), 443);
+        assert_eq!(resolve(&b, 8443), 8443);
+        assert_eq!(resolve(&a, 1234), 443);
+    }
+
+    #[test]
+    fn registry_prefers_fast_responses_over_recent_or_untested_sockets() {
+        let mut idle = vec![
+            (Duration::MAX, "unmeasured"),
+            (Duration::from_millis(5), "fast"),
+            (Duration::from_millis(20), "slow"),
+        ];
+        assert_eq!(fastest(&mut idle), Some("fast"));
+        assert_eq!(fastest(&mut idle), Some("slow"));
+        assert_eq!(fastest(&mut idle), Some("unmeasured"));
+        assert_eq!(fastest(&mut idle), None);
+    }
+
+    #[test]
+    fn registry_reuses_framed_connections() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            for response in [
+                "Content-Length: 3\r\n\r\none",
+                "Transfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n",
+                "Connection: close\r\nContent-Length: 5\r\n\r\nthree",
+            ] {
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\n{response}").unwrap();
+            }
+        });
+        let client = RegistryClient::default();
+        for path in ["one", "two", "three"] {
+            assert_eq!(
+                client.get(&format!("{base}/{path}"), "*/*").unwrap(),
+                path.as_bytes()
+            );
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn registry_streams_chunked_gzip_and_checks_the_trailer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut data = lumen_host::deflate::gzip_compress(b"metadata");
+            for _ in 0..2 {
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                let writer = reader.get_mut();
+                write!(writer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n").unwrap();
+                for chunk in data.chunks(7) {
+                    write!(writer, "{:x}\r\n", chunk.len()).unwrap();
+                    writer.write_all(chunk).unwrap();
+                    writer.write_all(b"\r\n").unwrap();
+                }
+                writer.write_all(b"0\r\n\r\n").unwrap();
+                *data.last_mut().unwrap() ^= 1;
+            }
+        });
+        let client = RegistryClient::default();
+        assert_eq!(client.get(&base, "*/*").unwrap(), b"metadata");
+        assert!(client
+            .get(&base, "*/*")
+            .unwrap_err()
+            .contains("invalid gzip trailer"));
+        server.join().unwrap();
+    }
 
     #[test]
     fn chunked_decoding() {

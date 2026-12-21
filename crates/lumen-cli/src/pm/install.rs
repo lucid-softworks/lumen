@@ -1,0 +1,405 @@
+//! Build links in a sibling directory, then swap the tree and metadata together.
+use super::{plan, registry, store, Dependencies, Graph, Registry, Result};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Result<()> {
+    let mut last_scope = None;
+    for (name, version) in deps {
+        let dest = modules.join(name);
+        let (target_name, version) = registry::parts(name, version);
+        let id = format!("{}@{version}", target_name.replace('/', "+"));
+        let scope = if name.starts_with('@') { ".." } else { "" };
+        let target = Path::new(scope)
+            .join(prefix)
+            .join(id)
+            .join("node_modules")
+            .join(target_name);
+        if check {
+            if fs::read_link(&dest)? != target {
+                return Err("changed dependency link".into());
+            }
+            continue;
+        }
+        if let Some((scope, _)) = name.split_once('/') {
+            if last_scope != Some(scope) {
+                fs::create_dir_all(dest.parent().unwrap())?;
+                last_scope = Some(scope);
+            }
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, dest)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, dest)?;
+    }
+    Ok(())
+}
+
+struct Stage {
+    path: PathBuf,
+    moves: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Stage {
+    fn new() -> Result<Self> {
+        Self::under(Path::new("."))
+    }
+    fn under(parent: &Path) -> Result<Self> {
+        for i in 0..100 {
+            let path = parent.join(format!(".lumen-{}-{i}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        moves: Vec::new(),
+                    })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err("cannot create staging directory".into())
+    }
+    fn rename(&mut self, from: PathBuf, to: PathBuf) -> Result<()> {
+        fs::rename(&from, &to)?;
+        self.moves.push((from, to));
+        Ok(())
+    }
+    fn replace(&mut self, name: &str) -> Result<()> {
+        let dest = PathBuf::from(name);
+        if dest.try_exists()? {
+            self.rename(dest.clone(), self.path.join(format!("old-{name}")))?;
+        }
+        self.rename(self.path.join(name), dest)
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        for (from, to) in self.moves.drain(..).rev() {
+            if let Err(error) = fs::rename(to, from) {
+                eprintln!(
+                    "rollback failed: {error}. Backups retained in {}",
+                    self.path.display()
+                );
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn package_path(id: &str) -> Result<PathBuf> {
+    let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
+    Ok(PathBuf::from(id.replace('/', "+"))
+        .join("node_modules")
+        .join(name))
+}
+
+pub(super) struct Build {
+    stage: Stage,
+    changed: bool,
+    linked: std::collections::BTreeMap<String, plan::Records>,
+    ready: std::collections::BTreeMap<String, plan::Records>,
+}
+
+impl Build {
+    pub fn new(store: &Path) -> Result<Self> {
+        fs::create_dir_all(store.join("index"))?;
+        let graphs = store.join("graphs");
+        fs::create_dir_all(&graphs)?;
+        let stage = Stage::under(&graphs)?;
+        fs::create_dir(stage.path.join("tree"))?;
+        Ok(Self {
+            stage,
+            changed: false,
+            linked: Default::default(),
+            ready: Default::default(),
+        })
+    }
+
+    // As soon as a new version has a validated URL, download and unpack it
+    // while the resolver fetches metadata for the next dependency layer.
+    pub fn resolve(
+        &mut self,
+        store: &Path,
+        registry: &mut Registry,
+        graph: Graph,
+        old: Graph,
+        frozen: bool,
+    ) -> Result<Graph> {
+        use std::sync::{mpsc, Mutex};
+        let (send, receive) = mpsc::channel::<(String, String, String)>();
+        let queue = Mutex::new(receive);
+        let tree = self.stage.path.join("tree");
+        let workers = registry.workers.clone();
+        let offline = registry.offline;
+        let jobs = if offline {
+            workers.files
+        } else {
+            workers.archive_jobs(frozen, old.packages.len())
+        };
+        if !offline {
+            workers.tune_network(jobs);
+        }
+        let (deliver, incoming) =
+            mpsc::sync_channel::<(String, String, PathBuf, Result<store::Source>)>(
+                workers.files * 2,
+            );
+        let incoming = Mutex::new(incoming);
+        let (finished, completed) = mpsc::channel();
+        let mut scheduled = 0usize;
+        std::thread::scope(|scope| {
+            let mut downloads = Vec::new();
+            let mut extractors = Vec::new();
+            let result = registry.resolve(graph, old, frozen, |id, pkg, new| {
+                self.changed |= new;
+                scheduled += 1;
+                if extractors.len() < workers.extractors(scheduled) {
+                    let (finished, incoming, workers, tree) =
+                        (finished.clone(), &incoming, &workers, &tree);
+                    extractors.push(scope.spawn(move || loop {
+                        let next = incoming.lock().unwrap().recv();
+                        let Ok((id, integrity, target, source)) = next else {
+                            return;
+                        };
+                        let records = source
+                            .and_then(|source| {
+                                let body = store::install(
+                                    store,
+                                    workers,
+                                    &integrity,
+                                    &tree.join(&target),
+                                    source,
+                                )?;
+                                workers.disk.run(|| plan::package(tree, &target, &body))
+                            })
+                            .map_err(|e| format!("installing {id}: {e}").into());
+                        if finished.send((id, records)).is_err() {
+                            return;
+                        }
+                    }));
+                }
+                if downloads.len() < jobs {
+                    let deliver = deliver.clone();
+                    let (queue, workers, tree) = (&queue, &workers, &tree);
+                    downloads.push(scope.spawn(move || -> Result<()> {
+                        loop {
+                            let next = queue.lock().unwrap().recv();
+                            let Ok((id, tarball, integrity)) = next else {
+                                return Ok(());
+                            };
+                            let target = package_path(&id)?;
+                            let fetch = store::fetch(
+                                store,
+                                workers,
+                                &tarball,
+                                &integrity,
+                                &tree.join(&target),
+                                offline,
+                                |source| {
+                                    deliver
+                                        .send((
+                                            id.clone(),
+                                            integrity.clone(),
+                                            target.clone(),
+                                            Ok(source),
+                                        ))
+                                        .map_err(|_| io::Error::other("extraction queue closed"))
+                                },
+                            );
+                            if let Err(e) = fetch {
+                                deliver
+                                    .send((id, integrity, target, Err(e)))
+                                    .map_err(|_| "extraction queue closed")?;
+                            }
+                        }
+                    }));
+                }
+                send.send((id.to_owned(), pkg.tarball.clone(), pkg.integrity.clone()))
+                    .map_err(|_| "download queue closed")?;
+                Ok(())
+            });
+            drop(send);
+            drop(deliver);
+            drop(finished);
+            let mut graph = result?;
+            let mut failures = std::collections::BTreeMap::new();
+            // Link only after extraction has closed the package directory.
+            // Optional edges may disappear during pruning, so defer those
+            // parents until publication. Required edges of survivors are stable.
+            for (id, records) in completed {
+                match records {
+                    Ok(records) => {
+                        let pkg = &graph.packages[&id];
+                        if pkg.extras.optional.is_empty() && !pkg.deps.is_empty() {
+                            let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
+                            links(&tree.join(&local), &pkg.deps, "../..", false)?;
+                            self.linked.insert(
+                                id.clone(),
+                                plan::Records::links(&tree, &local, &pkg.deps)?,
+                            );
+                        }
+                        self.ready.insert(id, records);
+                    }
+                    Err(error) => {
+                        failures.insert(id, error);
+                    }
+                }
+            }
+            for handle in downloads {
+                handle.join().map_err(|_| "download worker failed")??;
+            }
+            for handle in extractors {
+                handle.join().map_err(|_| "extraction worker failed")?;
+            }
+            if !failures.is_empty() {
+                graph.prune_optional(failures)?;
+                for entry in fs::read_dir(&tree)? {
+                    let entry = entry?;
+                    if !graph
+                        .packages
+                        .keys()
+                        .any(|id| entry.file_name() == id.replace('/', "+").as_str())
+                    {
+                        fs::remove_dir_all(entry.path())?;
+                    }
+                }
+            }
+            Ok(graph)
+        })
+    }
+
+    pub fn resolved_new_packages(&self) -> bool {
+        self.changed
+    }
+
+    pub fn publish(
+        mut self,
+        store: &Path,
+        key: &str,
+        graph: &Graph,
+        workers: std::sync::Arc<registry::Workers>,
+        offline: bool,
+    ) -> Result<()> {
+        let tree = self.stage.path.join("tree");
+        let files = workers.files;
+        std::thread::scope(|scope| {
+            // Close registry sockets and release TLS state during publication.
+            if !offline {
+                scope.spawn(move || drop(workers));
+            }
+            let link_records = registry::parallel(
+                files,
+                graph
+                    .packages
+                    .iter()
+                    .filter(|(id, _)| !self.linked.contains_key(*id))
+                    .collect(),
+                |(id, pkg)| {
+                    let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
+                    links(&tree.join(&local), &pkg.deps, "../..", false)?;
+                    Ok((id.clone(), plan::Records::links(&tree, &local, &pkg.deps)?))
+                },
+            )?;
+            self.linked.extend(link_records);
+            plan::write(&tree, key, graph, &self.ready, &self.linked)?;
+            let graphs = store.join("graphs");
+            let dest = graphs.join(key);
+            // Serialize only publication and repair. Racing cold installs share
+            // the winner's complete tree and discard their own staging area.
+            #[cfg(unix)]
+            let _guard = publication_lock(&graphs)?;
+            if dest.try_exists()? {
+                if plan::load(&dest, key, files).is_ok() {
+                    return Ok(());
+                }
+                self.stage
+                    .rename(dest.clone(), self.stage.path.join("damaged"))?;
+            }
+            self.stage.rename(tree, dest)?;
+            self.stage.moves.clear();
+            Ok(())
+        })
+    }
+}
+
+#[cfg(unix)]
+fn publication_lock(dir: &Path) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let file = fs::File::open(dir)?;
+    // SAFETY: LOCK_EX on a live directory descriptor, released by close.
+    if unsafe { flock(file.as_raw_fd(), 2) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+pub(super) fn attach(
+    store: &Path,
+    key: &str,
+    pins: &Dependencies,
+    updates: Vec<(&str, String)>,
+) -> Result<bool> {
+    let modules = Path::new("node_modules");
+    if let Ok(meta) = modules.symlink_metadata() {
+        if !meta.is_dir()
+            || (!modules.join(".lumen/installed").is_file()
+                && fs::read_dir(modules)?.next().is_some())
+        {
+            return Err("unmanaged node_modules. Move it aside before installing".into());
+        }
+    }
+    let shared = store.join("graphs").join(key);
+    if updates.is_empty()
+        && fs::read_to_string(modules.join(".lumen/installed")).is_ok_and(|id| id == key)
+        && fs::read_link(modules.join(".lumen/graph")).is_ok_and(|p| p == shared)
+        && links(modules, pins, ".lumen/graph", true).is_ok()
+    {
+        return Ok(false);
+    }
+    let mut stage = Stage::new()?;
+    let tree = stage.path.join(modules);
+    let local = tree.join(".lumen");
+    fs::create_dir_all(&local)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(shared, local.join("graph"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(shared, local.join("graph"))?;
+    links(&tree, pins, ".lumen/graph", false)?;
+    fs::write(local.join("installed"), key)?;
+    for (name, contents) in &updates {
+        fs::write(stage.path.join(name), contents)?;
+    }
+    stage.replace("node_modules")?;
+    for (name, _) in updates {
+        stage.replace(name)?;
+    }
+    stage.moves.clear();
+    Ok(true)
+}
+
+#[test]
+fn failed_swap_restores_previous_files() {
+    let root = Stage::new().unwrap();
+    let original = root.path.join("manifest");
+    fs::write(&original, "old").unwrap();
+    {
+        let mut stage = Stage::new().unwrap();
+        let replacement = stage.path.join("replacement");
+        fs::write(&replacement, "new").unwrap();
+        stage
+            .rename(original.clone(), stage.path.join("backup"))
+            .unwrap();
+        stage.rename(replacement, original.clone()).unwrap();
+        assert!(stage
+            .rename(stage.path.join("missing"), root.path.join("lock"))
+            .is_err());
+    }
+    assert_eq!(fs::read_to_string(original).unwrap(), "old");
+}

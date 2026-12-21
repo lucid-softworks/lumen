@@ -20,7 +20,76 @@ fn hash_tree(dir: &Path, hash: &mut DefaultHasher) {
         }
     }
 }
+// The generated CLDR sources are lookup fixtures for the build, not pointer
+// arrays in the executable. Each table starts with N+1 little-endian offsets
+// into sorted, NUL-separated UTF-8 rows. Preserve the first match for duplicate keys.
+#[cfg(feature="intl")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path="src/cldr_dates.rs"]
+mod dates;
+#[cfg(feature="intl")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path="src/cldr_units.rs"]
+mod units;
+#[cfg(feature="intl")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path="src/cldr_likely.rs"]
+mod likely;
+
+#[cfg(feature = "intl")]
+fn pack(name: &str, rows: impl Iterator<Item = (String, &'static str)>) {
+    let mut table = std::collections::BTreeMap::new();
+    for (key, value) in rows {
+        table.entry(key).or_insert(value);
+    }
+    let last = table.len() * 4;
+    let mut data = vec![0; last + 4];
+    for (i, (key, value)) in table.into_iter().enumerate() {
+        let offset = u32::try_from(data.len()).unwrap();
+        data[i * 4..][..4].copy_from_slice(&offset.to_le_bytes());
+        data.extend(key.as_bytes());
+        data.push(0);
+        data.extend(value.as_bytes());
+    }
+    let end = u32::try_from(data.len()).unwrap();
+    data[last..last + 4].copy_from_slice(&end.to_le_bytes());
+    std::fs::write(
+        Path::new(&std::env::var_os("OUT_DIR").unwrap()).join(name),
+        data,
+    )
+    .unwrap();
+}
+
 fn main() {
+    #[cfg(feature = "intl")]
+    {
+        pack(
+            "months",
+            dates::MONTHS
+                .iter()
+                .map(|&(l, c, w, m, v)| (format!("{l}\0{c}\0{w}\0{m}"), v)),
+        );
+        pack(
+            "eras",
+            dates::ERAS
+                .iter()
+                .map(|&(l, c, w, e, v)| ([l, c, w, e].join("\0"), v)),
+        );
+        pack(
+            "units",
+            units::UNIT_PATTERNS
+                .iter()
+                .map(|&(l, u, s, p, v)| ([l, u, s, p].join("\0"), v)),
+        );
+        pack(
+            "likely",
+            likely::LIKELY.iter().map(|&(k, v)| (k.to_owned(), v)),
+        );
+    }
+
     println!("cargo:rerun-if-changed=src");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();

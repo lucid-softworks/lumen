@@ -65,15 +65,8 @@ mod tz;
 mod tzdata;
 #[rustfmt::skip]
 mod umalqura;
-#[rustfmt::skip]
 #[cfg(feature = "intl")]
-mod cldr_likely;
-#[rustfmt::skip]
-#[cfg(feature = "intl")]
-mod cldr_dates;
-#[rustfmt::skip]
-#[cfg(feature = "intl")]
-mod cldr_units;
+mod cldr;
 #[rustfmt::skip]
 mod units;
 mod unicode_norm;

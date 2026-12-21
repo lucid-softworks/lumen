@@ -19,6 +19,8 @@ mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 lumen-host = { path = "../lumen-host" }
+lumen-node = { path = "../lumen-node" }
+lumen-web = { path = "../lumen-web" }
 lumen-repl = { path = "../lumen-repl" }
 lumen-runtime = { path = "../lumen-runtime" }
 
