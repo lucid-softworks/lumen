@@ -7854,6 +7854,25 @@ fn arraylike_huge_length() {
     assert_eq!(run("[1,2,3].includes(3)"), "true");
 }
 #[test]
+fn subarray_forwards_only_implicit_fieldless_species() {
+    assert_eq!(
+        run(r#"
+            class Bytes extends Uint8Array {}
+            class Fields extends Uint8Array { #x = 7; get x() { return this.#x; } }
+            let calls = 0;
+            class Custom extends Uint8Array { constructor(...args) { super(...args); calls++; } }
+            const a = new Bytes([1,2,3]), b = a.subarray(1);
+            b[0] = 9;
+            const c = new Custom(3).subarray(1);
+            const d = new Fields(3).subarray(1);
+            [b instanceof Bytes, b.buffer === a.buffer, a[1], b.length,
+             c instanceof Custom, calls, d.x].join(",");
+        "#),
+        "true,true,9,2,true,2,7"
+    );
+}
+
+#[test]
 fn typed_array_intrinsic() {
     assert_eq!(
         run("var TA=Object.getPrototypeOf(Int8Array); typeof TA.prototype.at"),

@@ -1317,7 +1317,32 @@ fn ta_species_create(
     if !chosen.is_callable() {
         return Err(i.make_error("TypeError", "TypedArray species is not a constructor"));
     }
-    let result = ab(i.construct(chosen, args))?;
+    // A fieldless subclass with an implicit constructor (e.g. Buffer)
+    // forwards the argument list directly. Preserve the selected species as
+    // new.target so the native constructor creates the right prototype and
+    // owns the view from the outset. Check the live parent after @@species.
+    let parent = chosen.as_obj().and_then(|ctor| {
+        let class = i.class_info.get(&(Rc::as_ptr(ctor) as usize))?;
+        if !class.implicit_super
+            || !class.fields.is_empty()
+            || !class.private_members.is_empty()
+            || !class.instance_initializers.is_empty()
+        {
+            return None;
+        }
+        let parent = ctor.borrow().proto.clone()?;
+        let Callable::Native(f) = parent.borrow().call else {
+            return None;
+        };
+        TYPED_ARRAY_CTORS
+            .iter()
+            .any(|(_, native)| std::ptr::fn_addr_eq(f, *native))
+            .then_some(parent)
+    });
+    let result = match parent {
+        Some(parent) => ab(i.construct_nt(Value::Obj(parent), args, chosen))?,
+        None => ab(i.construct(chosen, args))?,
+    };
     ta_validate_created(i, result, args, write)
 }
 
@@ -1815,6 +1840,21 @@ ta_ctor!(ta_ctor_f64, TaKind::F64);
 ta_ctor!(ta_ctor_i64, TaKind::I64);
 ta_ctor!(ta_ctor_u64, TaKind::U64);
 
+const TYPED_ARRAY_CTORS: [(TaKind, NativeFn); 12] = [
+    (TaKind::I8, ta_ctor_i8),
+    (TaKind::U8, ta_ctor_u8),
+    (TaKind::U8Clamped, ta_ctor_u8c),
+    (TaKind::I16, ta_ctor_i16),
+    (TaKind::U16, ta_ctor_u16),
+    (TaKind::I32, ta_ctor_i32),
+    (TaKind::U32, ta_ctor_u32),
+    (TaKind::F16, ta_ctor_f16),
+    (TaKind::F32, ta_ctor_f32),
+    (TaKind::F64, ta_ctor_f64),
+    (TaKind::I64, ta_ctor_i64),
+    (TaKind::U64, ta_ctor_u64),
+];
+
 pub(super) fn install_typed_arrays(it: &mut Interp) {
     install_array_buffer(it);
 
@@ -1931,21 +1971,7 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
     it.def_method(&ta_ctor, "from", 1, ta_from);
     install_species(it, &ta_ctor);
 
-    let kinds: [(TaKind, NativeFn); 12] = [
-        (TaKind::I8, ta_ctor_i8),
-        (TaKind::U8, ta_ctor_u8),
-        (TaKind::U8Clamped, ta_ctor_u8c),
-        (TaKind::I16, ta_ctor_i16),
-        (TaKind::U16, ta_ctor_u16),
-        (TaKind::I32, ta_ctor_i32),
-        (TaKind::U32, ta_ctor_u32),
-        (TaKind::F16, ta_ctor_f16),
-        (TaKind::F32, ta_ctor_f32),
-        (TaKind::F64, ta_ctor_f64),
-        (TaKind::I64, ta_ctor_i64),
-        (TaKind::U64, ta_ctor_u64),
-    ];
-    for (kind, ctor_fn) in kinds {
+    for (kind, ctor_fn) in TYPED_ARRAY_CTORS {
         let proto = Object::new(Some(ta_proto.clone()));
         it.extra_protos.insert(kind.name(), proto.clone());
         // BYTES_PER_ELEMENT is a non-writable, non-enumerable, non-configurable constant.
