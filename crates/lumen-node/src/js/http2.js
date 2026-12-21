@@ -409,7 +409,8 @@ class ServerHttp2Session extends EventEmitter {
     socket.on("data", chunk => this._receive(chunk));
     socket.on("error", error => this._fail(error));
     socket.on("close", () => this._socketClosed());
-    this._writeFrame(4, 0, 0, getPackedSettings(this.localSettings));
+    // RFC 9113 §6.5.2 forbids servers from sending the default SETTINGS_ENABLE_PUSH value of 1.
+    this._writeFrame(4, 0, 0, getPackedSettings({ ...this.localSettings, enablePush: undefined }));
   }
 
   _receive(chunk) {
