@@ -223,6 +223,34 @@ impl Props {
     /// Replace a range after species construction and copying the removed elements.
     /// The caller proves ordinary extensible array and prototype semantics. Validate
     /// affected descriptors before moving anything, so a miss can restart the shift.
+    /// Convert classic sequential element entries (`[length, "0", "1", ...]`, every element a
+    /// plain data property) into keyless packed slots. The only remaining named slot is length,
+    /// so neither its index nor the named shape changes. `false` = layout didn't match, unchanged.
+    fn pack_sequential(&mut self, len: usize, capacity: usize) -> bool {
+        let plain = |p: &Property| {
+            !p.is_hole() && !p.accessor() && p.writable() && p.configurable() && p.enumerable()
+        };
+        if self.len_slot.get() != 0
+            || self.entries.len() != len + 1
+            || self.elems.len() != len
+            || !(0..len).all(|k| {
+                self.elems.get(k) == Some(&((k + 1) as u32)) && plain(&self.entries[k + 1].1)
+            })
+        {
+            return false;
+        }
+        let mut packed = Vec::with_capacity(len.max(capacity));
+        while self.entries.len() > 1 {
+            packed.push(self.entries.pop().unwrap().1);
+        }
+        packed.reverse();
+        self.elems.clear();
+        self.elems.set_packed(Some(Box::new(packed)));
+        self.mirror_flags = 0;
+        self.mirror_holes = 0;
+        true
+    }
+
     pub(crate) fn splice_dense(
         &mut self,
         len: usize,
@@ -248,26 +276,8 @@ impl Props {
             if packed.len() != len || !packed[start..].iter().all(plain) {
                 return None;
             }
-        } else {
-            // Convert sequential key/value entries once. The only remaining named
-            // slot is length, so neither its index nor the named shape changes.
-            if self.entries.len() != len + 1
-                || self.elems.len() != len
-                || !(0..len).all(|k| {
-                    self.elems.get(k) == Some(&((k + 1) as u32)) && plain(&self.entries[k + 1].1)
-                })
-            {
-                return None;
-            }
-            let mut packed = Vec::with_capacity(len.max(new_len));
-            while self.entries.len() > 1 {
-                packed.push(self.entries.pop().unwrap().1);
-            }
-            packed.reverse();
-            self.elems.clear();
-            self.elems.set_packed(Some(Box::new(packed)));
-            self.mirror_flags = 0;
-            self.mirror_holes = 0;
+        } else if !self.pack_sequential(len, new_len) {
+            return None;
         }
         let packed = self.elems.packed_mut().unwrap();
         packed.splice(
@@ -583,6 +593,11 @@ impl Props {
         }
         let length = self.length_property()?;
         if length.accessor() || !length.writable() {
+            return None;
+        }
+        if !self.elems.packed_is_some()
+            && (self.proto_flag.get() || !self.pack_sequential(len, len))
+        {
             return None;
         }
         let items = self.elems.packed_ref()?;

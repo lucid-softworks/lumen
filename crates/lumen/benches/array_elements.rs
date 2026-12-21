@@ -30,6 +30,12 @@ fn main() {
     run_case(&mut bench, "packed/store-4096", packed, "packedStore()");
     run_case(&mut bench, "packed/length-10k", packed, "packedLength()");
 
+    let queue = concat!(
+        "function queue(){var q=[];for(var i=0;i<256;i++)q.push(i);var sum=0;",
+        "for(var i=0;i<4096;i++){q.push(i);sum+=q.shift();}return sum;}",
+    );
+    run_case(&mut bench, "packed/push-shift-queue-256", queue, "queue()");
+
     let holey = concat!(
         "var holey=new Array(4096);for(var i=0;i<4096;i+=2)holey[i]=i;",
         "function holeyRead(){var sum=0;for(var i=0;i<holey.length;i++)sum+=holey[i]||0;return sum;}",
