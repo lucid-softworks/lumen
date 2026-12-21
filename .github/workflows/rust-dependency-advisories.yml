@@ -1,0 +1,28 @@
+name: Rust dependency advisories
+
+# Scan the default branch over time, even when Cargo.lock has not changed.
+on:
+  schedule:
+    - cron: '42 4 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned audit CLI
+        working-directory: ${{ runner.temp }}
+        run: cargo install --locked --version '=0.23.0' cargo-audit
+      - name: Audit the checked-in Cargo.lock
+        working-directory: ${{ runner.temp }}
+        run: |
+          test -f "$GITHUB_WORKSPACE/Cargo.lock"
+          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock"
