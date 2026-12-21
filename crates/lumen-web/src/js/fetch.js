@@ -66,6 +66,7 @@ class Headers {
   }
 }
 
+const kRequestMode = Symbol("requestMode");
 const kConsumed = Symbol("bodyConsumed");
 const kBodyStream = Symbol("bodyStream");
 // A user-supplied ReadableStream body, kept un-drained until the body is actually consumed or
@@ -249,6 +250,18 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    const mode = init.mode;
+    this[kRequestMode] = mode === undefined
+      ? (input instanceof Request ? input[kRequestMode] : "cors")
+      : String(mode);
+    if (!["cors", "same-origin", "no-cors"].includes(this[kRequestMode])) {
+      throw new TypeError("invalid request mode");
+    }
+    if (this[kRequestMode] === "no-cors") {
+      if (!["GET", "HEAD", "POST"].includes(this.method) || this[kSourceStream] !== undefined) {
+        throw new TypeError("unsupported method or streaming body for no-cors mode");
+      }
+    }
     if (
       (this.method === "GET" || this.method === "HEAD") &&
       (this._bodyBytes !== undefined || this[kSourceStream] !== undefined)
@@ -257,6 +270,9 @@ class Request {
     }
     this[kConsumed] = false;
   }
+  get mode() {
+    return this[kRequestMode];
+  }
   clone() {
     if (this[kConsumed] && (this._bodyBytes !== undefined || this[kSourceStream] !== undefined)) {
       throw new TypeError("cannot clone a used Request");
@@ -264,6 +280,7 @@ class Request {
     this._materialize(); // can't tee a deferred stream; buffer it, then both share the bytes
     return new Request(this.url, {
       method: this.method,
+      mode: this[kRequestMode],
       headers: this.headers,
       body: this._bodyBytes,
       signal: this.signal,
@@ -332,6 +349,9 @@ function fetch(input, init = {}) {
       reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
       return;
     }
+    // Set transport defaults on fetch's private Request, not the caller's Headers.
+    if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
+    request.headers.set("sec-fetch-mode", request[kRequestMode]);
     const headerPairs = request.headers._pairs();
     let bodyBytes;
     try {
