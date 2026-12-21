@@ -100,8 +100,52 @@ function flagToMode(flags) {
   }
 }
 
+function validateReadFileBuffer(buffer) {
+  if (buffer !== undefined && typeof buffer !== "function" && !ArrayBuffer.isView(buffer)) {
+    throw Object.assign(new TypeError("options.buffer must be a view or allocator function"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
+// Read into the caller's view without allocating the entire file a second time.
+function readFileInto(fd, options) {
+  const stat = nodeFs.fstatSync(fd);
+  const size = stat.isFile() ? stat.size : 0;
+  const allocate = typeof options.buffer === "function";
+  const view = allocate ? options.buffer(size) : options.buffer;
+  const field = allocate ? "options.buffer()" : "options.buffer";
+  if (!ArrayBuffer.isView(view)) {
+    throw Object.assign(new TypeError(field + " must be a Buffer, TypedArray or DataView"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  const buffer = new Buffer(view.buffer, view.byteOffset, view.byteLength);
+  const tooSmall = () => Object.assign(new TypeError(field + ".byteLength is too small for the file"), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+  if (size > buffer.length) throw tooSmall();
+  const limit = size || buffer.length;
+  let pos = 0;
+  while (pos < limit) {
+    const n = nodeFs.readSync(fd, buffer, pos, Math.min(65536, limit - pos), null);
+    if (n === 0) break;
+    pos += n;
+  }
+  // Pipes and virtual files can report size zero. Only probe if the view filled up.
+  if (!size && pos === limit && nodeFs.readSync(fd, Buffer.alloc(1), 0, 1, null)) throw tooSmall();
+  const result = new Buffer(view.buffer, view.byteOffset, pos);
+  return options.encoding ? result.toString(options.encoding) : result;
+}
+
 const nodeFs = {
   readFileSync(path, options) {
+    if (options && options.buffer !== undefined) {
+      validateReadFileBuffer(options.buffer);
+      if (typeof path === "number") return readFileInto(path, options);
+      const fd = nodeFs.openSync(path, options.flag || "r");
+      try { return readFileInto(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
       const bytes = nodeFs.readvBytes(path);
@@ -330,7 +374,12 @@ function callbackify(syncFn) {
   };
 }
 
-nodeFs.readFile = callbackify(nodeFs.readFileSync);
+const readFileCallback = callbackify(nodeFs.readFileSync);
+nodeFs.readFile = function (...args) {
+  // Node rejects a malformed buffer immediately, not via the eventual callback.
+  if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
+  return readFileCallback(...args);
+};
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
 nodeFs.mkdir = callbackify(nodeFs.mkdirSync);
@@ -948,13 +997,7 @@ class FileHandle {
     });
   }
   readFile(options) {
-    return new Promise((resolve, reject) => {
-      try {
-        const bytes = nodeFs.readvBytes(this.fd);
-        const enc = encOf(options);
-        resolve(enc ? bytes.toString(enc) : bytes);
-      } catch (e) { reject(e); }
-    });
+    return promisedCall(() => nodeFs.readFileSync(this.fd, options));
   }
   writeFile(data, options) {
     return new Promise((resolve, reject) => {
