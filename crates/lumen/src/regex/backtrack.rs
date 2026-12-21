@@ -46,6 +46,9 @@ impl<I: ReInput> Matcher<I> {
         self.stack.clear();
         'execute: loop {
             self.steps += 1;
+            if self.steps & 1023 == 0 && crate::interpreter::deadline_elapsed() {
+                self.steps = STEP_LIMIT + 1;
+            }
             if self.steps > STEP_LIMIT {
                 return false;
             }
