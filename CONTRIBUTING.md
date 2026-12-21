@@ -22,6 +22,7 @@ Before submitting, review the generated diff and run the relevant tests. You are
    **Model used** is required. Ask the LLM to identify itself or check your session history. Include the version when available. If you used several models, list them on the same line. Do not guess or use placeholders such as `Unknown`, `N/A` or `Unspecified`.
 
 3. Summarize the change, list the commands you ran and their results, and describe any remaining risks. Include before and after screenshots for UI changes.
+4. Link an issue for each follow-up under **Risks and follow-ups**, including bugs you discovered but left outside the PR. Search for an existing issue first. If none exists, open one with enough context for someone else to pick up the work after the PR merges.
 
 The **Confirm LLM authorship** check requires both the checked box and the model name in the same Disclosure section. Editing the description reruns the check. Update the disclosure if you use another model for later commits.
 
