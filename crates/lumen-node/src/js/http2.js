@@ -373,12 +373,15 @@ class ServerHttp2Stream extends Duplex {
     this.session = session;
     this.id = id;
     this.headers = headers;
+    this._localWindowSize = session.localSettings.initialWindowSize;
     this.sentHeaders = undefined;
     this.headersSent = false;
     this.closed = false;
     this.destroyed = false;
     this.rstCode = 0;
   }
+
+  get state() { return { localWindowSize: this._localWindowSize }; }
 
   respond(headers = {}, options = {}) {
     if (this.headersSent) throw new Error("Response headers already sent");
@@ -504,6 +507,9 @@ class ServerHttp2Session extends EventEmitter {
     const serverStream = this._streams.get(frame.streamId);
     if (!serverStream) return;
     if (frame.type === 0) {
+      // Flow control counts the entire DATA payload, including padding.
+      // Update before push, which can deliver data synchronously.
+      serverStream._localWindowSize -= frame.length;
       serverStream.push(frame.payload);
       if (frame.flags & 1) serverStream._remoteEnd();
     } else if (frame.type === 3) {
