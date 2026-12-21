@@ -1120,6 +1120,21 @@ fn web_encoding_and_base64() {
 }
 
 #[test]
+fn web_text_decoder_accepts_dataview() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([0xff, 0x68, 0x69, 0xff]);
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        console.log(decoder.decode(new DataView(bytes.buffer, 1, 2)));
+        console.log(decoder.decode(new DataView(bytes.buffer, 4, 0)) === "");
+        "#,
+    );
+    assert_eq!(out.lines(), ["hi", "true"]);
+}
+
+#[test]
 fn web_url_and_search_params() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
