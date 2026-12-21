@@ -94,6 +94,9 @@ class ChildProcess extends EventEmitter {
     this.killed = false;
     this.exitCode = null;
     this.signalCode = null;
+    this.connected = false;
+    // Public construction has no native handle, pipes or lifecycle events.
+    if (childId === undefined) return;
     this.stdin = stdio[0] === "pipe" ? makeWritable(childId) : null;
     this.stdout = stdio[1] === "pipe" ? makeReadable(childId, 1, onIpcMessage) : null;
     this.stderr = stdio[2] === "pipe" ? makeReadable(childId, 2) : null;
@@ -111,14 +114,15 @@ class ChildProcess extends EventEmitter {
     );
   }
   kill(signal) {
+    if (this._id === undefined) return false;
     this.killed = true;
     return __child.kill(this._id, typeof signal === "number" ? signal : 0);
   }
   ref() {
-    __child.setRef(this._id, 3, true);
+    if (this._id !== undefined) __child.setRef(this._id, 3, true);
   }
   unref() {
-    __child.setRef(this._id, 3, false);
+    if (this._id !== undefined) __child.setRef(this._id, 3, false);
   }
   send(message, sendHandle, options, callback) {
     if (typeof sendHandle === "function") callback = sendHandle;
