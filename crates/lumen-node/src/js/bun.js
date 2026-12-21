@@ -1383,16 +1383,20 @@ const unsafe = {
 };
 
 // ---- password hashing -------------------------------------------------------------------------
+function passwordAlgorithm(value) {
+  const algorithm = String(value).toLowerCase();
+  if (!["argon2id", "argon2i", "argon2d", "bcrypt"].includes(algorithm)) {
+    throw new TypeError(`Unsupported password hashing algorithm '${algorithm}'`);
+  }
+  return algorithm;
+}
 function passwordOptions(options) {
   if (options === undefined) options = {};
   if (typeof options === "string") options = { algorithm: options };
   if (options === null || typeof options !== "object") {
     throw new TypeError("Bun.password options must be an object or algorithm string");
   }
-  const algorithm = String(options.algorithm || "argon2id").toLowerCase();
-  if (!["argon2id", "argon2i", "argon2d", "bcrypt"].includes(algorithm)) {
-    throw new TypeError(`Unsupported password hashing algorithm '${algorithm}'`);
-  }
+  const algorithm = passwordAlgorithm(options.algorithm || "argon2id");
   const integer = (name, fallback, min, max) => {
     const value = options[name] === undefined ? fallback : options[name];
     if (!Number.isInteger(value) || value < min || value > max) {
@@ -1427,14 +1431,24 @@ function passwordHash(input, options) {
     __password.hash(bytes, p.algorithm, p.memoryCost, p.timeCost, p.cost, resolve, reject);
   });
 }
-function passwordVerifySync(input, hash) {
-  return __password.verifySync(toU8(input), String(hash));
+function passwordHashForVerification(hash, algorithm) {
+  hash = String(hash);
+  if (algorithm === undefined) return hash;
+  const expected = passwordAlgorithm(algorithm);
+  const matches = expected === "bcrypt"
+    ? /^\$2[abxy]\$/.test(hash)
+    : hash.startsWith("$" + expected + "$");
+  if (!matches) throw new TypeError("Password hash does not match the requested algorithm");
+  return hash;
 }
-function passwordVerify(input, hash) {
+function passwordVerifySync(input, hash, algorithm) {
+  return __password.verifySync(toU8(input), passwordHashForVerification(hash, algorithm));
+}
+function passwordVerify(input, hash, algorithm) {
   let bytes;
   try {
     bytes = toU8(input);
-    hash = String(hash);
+    hash = passwordHashForVerification(hash, algorithm);
   } catch (error) {
     return Promise.reject(error);
   }
