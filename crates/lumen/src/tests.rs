@@ -13775,6 +13775,26 @@ fn object_to_locale_string() {
 }
 
 #[test]
+fn computed_overwrite_checks_the_current_descriptor() {
+    assert_eq!(
+        run(r#"
+            const cache = Object.create(null);
+            let seen = 0;
+            function set(key, value) { "use strict"; return cache[key] = value; }
+            for (let i=0; i<200; i++) set("item", i);
+            const old = cache.item;
+            Object.defineProperty(cache, "item", {set(v) { seen = v; }, configurable: true});
+            const result = set("item", 42);
+            Object.defineProperty(cache, "item", {value: 5, writable: false});
+            let error;
+            try { set("item", 6); } catch (e) { error = e.name; }
+            [old, seen, result, cache.item, error].join(",");
+        "#),
+        "199,42,42,5,TypeError"
+    );
+}
+
+#[test]
 fn to_property_key_symbol_result() {
     // ToPropertyKey does ToPrimitive(String) then keeps a Symbol result as a symbol key.
     assert_eq!(
