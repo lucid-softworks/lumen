@@ -12,6 +12,10 @@
 
 Run JavaScript from the command line, serve HTTP requests, or embed the engine in a Rust application. Lumen supports ES modules and CommonJS, with a native JIT on ARM64 and x86-64.
 
+Use trusted scripts when [embedding JavaScript in Rust](docs/development.md#embedding-javascript-in-rust).
+The runtime builder's Node module allowlist controls module resolution; it does not sandbox scripts or disable host globals.
+If your application must execute untrusted scripts, enforce isolation outside Lumen in a separate least-privileged process.
+
 ## Install
 
 On macOS or Linux, install the nightly runtime with one command.
@@ -61,6 +65,8 @@ lumen server.mjs
 Open [localhost on port 3847](http://127.0.0.1:3847) to see the response.
 
 ## Contributing
+
+**We only accept LLM-generated changes.** We do not accept human-written code, including tests. See the [contribution guide](CONTRIBUTING.md) for the required authorship declaration and PR checklist.
 
 **We build Lumen from scratch.** From the parser and JIT to the runtime APIs, we implement features ourselves. We don’t accept PRs that add external dependencies. The PR check flags new packages in Cargo and npm manifests and lockfiles, including transitive dependencies.
 
