@@ -106,6 +106,9 @@ impl Column {
 /// object edges and are discarded whenever the key-to-slot map changes.
 #[derive(Clone, Default)]
 pub(in crate::value) struct NamedIndex {
+    // The previous and resulting shapes of the last named append. Only
+    // removal of that exact tail can return to the previous layout.
+    pub(super) last_append: Option<(u32, u32)>,
     pub(super) front: usize,
     pub(super) slots: crate::fasthash::FastMap<Rc<str>, usize>,
     pub(super) hint: std::cell::Cell<usize>,
