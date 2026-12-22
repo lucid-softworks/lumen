@@ -23,3 +23,28 @@ fn custom_event_defaults_undefined_detail_to_null() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn custom_event_requires_type_and_exposes_readonly_detail() {
+    let result = Runtime::new()
+        .eval(
+            r#"
+            let error;
+            try { new CustomEvent(); } catch (e) { error = e; }
+            if (!(error instanceof TypeError)) throw Error("missing type should throw");
+            if (new CustomEvent(undefined).type !== "undefined") throw Error("explicit undefined is a type");
+
+            const detail = {};
+            const event = new CustomEvent("event", { detail });
+            const desc = Object.getOwnPropertyDescriptor(CustomEvent.prototype, "detail");
+            if (!desc || typeof desc.get !== "function" || desc.set !== undefined ||
+                !desc.enumerable || !desc.configurable) throw Error("expected a Web IDL getter");
+            if (Object.hasOwn(event, "detail") || Reflect.set(event, "detail", 2) ||
+                event.detail !== detail) throw Error("detail should be read-only");
+            "#,
+        )
+        .unwrap();
+    if let Completion::Throw { name, message } = result {
+        panic!("{name}: {message}");
+    }
+}

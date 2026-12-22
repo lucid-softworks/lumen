@@ -43,11 +43,19 @@ Event.AT_TARGET = 2;
 Event.BUBBLING_PHASE = 3;
 
 class CustomEvent extends Event {
+  #detail;
   constructor(type, init = {}) {
+    if (arguments.length === 0) {
+      throw new TypeError("CustomEvent constructor requires a type");
+    }
     super(type, init);
-    this.detail = (init && "detail" in init ? init.detail : null) ?? null;
+    this.#detail = (init && "detail" in init ? init.detail : null) ?? null;
+  }
+  get detail() {
+    return this.#detail;
   }
 }
+Object.defineProperty(CustomEvent.prototype, "detail", { enumerable: true });
 
 const dispatchingEvents = new WeakSet();
 
