@@ -50,6 +50,7 @@ impl<T> RealmModuleMap<T> {
             .or_default()
             .insert(key, value)
     }
+    #[cfg(feature = "embed")]
     fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
         self.realms.get(&self.active.get()).into_iter().flatten()
     }

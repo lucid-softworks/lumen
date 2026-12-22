@@ -9,10 +9,12 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+#[cfg(feature = "embed")]
 /// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
 #[derive(Clone)]
 pub struct WeakObject(std::rc::Weak<RefCell<Object>>);
 
+#[cfg(feature = "embed")]
 impl WeakObject {
     pub fn new(value: &Value) -> Option<Self> {
         match value {
