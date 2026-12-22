@@ -10,10 +10,23 @@ class TextEncoder {
 }
 
 // An own property on a DataView must not move the decoded range outside the view.
-const { apply: dataViewApply } = Reflect;
+const { apply: decoderApply } = Reflect;
 const [dataViewBuffer, dataViewOffset, dataViewLength] = ["buffer", "byteOffset", "byteLength"].map(
   (name) => Object.getOwnPropertyDescriptor(DataView.prototype, name).get,
 );
+
+const sharedBufferLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
+const decoderIsView = ArrayBuffer.isView;
+
+function isSharedArrayBuffer(input) {
+  // Check the shared buffer slot independently of the prototype chain.
+  try {
+    decoderApply(sharedBufferLength, input, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 class TextDecoder {
   #pending;
@@ -30,12 +43,13 @@ class TextDecoder {
   }
   decode(input = new Uint8Array(0), options = {}) {
     const stream = !!options?.stream;
-    if (input instanceof ArrayBuffer) input = new Uint8Array(input);
-    else if (input instanceof DataView) {
+    if (input instanceof ArrayBuffer || (!decoderIsView(input) && isSharedArrayBuffer(input))) {
+      input = new Uint8Array(input);
+    } else if (input instanceof DataView) {
       input = new Uint8Array(
-        dataViewApply(dataViewBuffer, input, []),
-        dataViewApply(dataViewOffset, input, []),
-        dataViewApply(dataViewLength, input, []),
+        decoderApply(dataViewBuffer, input, []),
+        decoderApply(dataViewOffset, input, []),
+        decoderApply(dataViewLength, input, []),
       );
     }
     const pending = this.#pending;

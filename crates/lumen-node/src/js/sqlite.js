@@ -36,10 +36,12 @@ class DatabaseSync {
   #db;
   #path;
   #options;
+  #allowExtension;
   constructor(path, options = {}) {
     if (typeof path !== "string") throw new TypeError("Expected a SQLite path");
     this.#path = path;
     this.#options = options;
+    this.#allowExtension = Boolean(options.allowExtension);
     if (options.open !== false) this.open();
   }
   get isOpen() { return !!this.#db; }
@@ -56,6 +58,23 @@ class DatabaseSync {
   }
   exec(sql) { this.#connection().exec(sql); }
   prepare(sql) { return new StatementSync(token, this.#connection().prepare(sql)); }
+  enableLoadExtension(allow) {
+    this.#connection();
+    if (typeof allow !== "boolean") {
+      const err = new TypeError('The "allow" argument must be a boolean.');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!allow) return;
+    if (!this.#allowExtension) {
+      const err = new Error(
+        "Cannot enable extension loading because it was disabled at database creation.",
+      );
+      err.code = "ERR_INVALID_STATE";
+      throw err;
+    }
+    throw new Error("Enabling extension loading is not supported on DatabaseSync.");
+  }
   close() {
     this.#connection().close();
     this.#db = undefined;

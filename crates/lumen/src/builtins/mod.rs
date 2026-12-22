@@ -660,6 +660,7 @@ pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
     // lifetime are installed. Subarrays and later getters share it.
     let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
     i.gc_pin(&buffer);
+    buffer.borrow_mut().exotic = Exotic::ArrayBuffer;
     set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
     set_internal(&buffer, "__abResizable", Value::Bool(false));
     i.typed_arrays.publish(ptr, buffer.clone());

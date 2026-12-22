@@ -182,7 +182,11 @@
     if (!port || typeof port !== "object" || !Array.isArray(port._queue)) {
       throw new TypeError("receiveMessageOnPort expects a MessagePort");
     }
-    return port._queue.length > 0 ? { message: port._queue.shift() } : undefined;
+    if (port._queue.length === 0) return undefined;
+    const message = port._queue.shift();
+    // The other port is closed and this was the last message it had sent.
+    if (port._closing && port._queue.length === 0) setTimeout(() => port._otherClosed(), 0);
+    return { message };
   }
 
   const notSupported = (name) =>
