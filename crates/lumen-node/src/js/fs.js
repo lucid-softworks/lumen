@@ -286,8 +286,8 @@ const nodeFs = {
   renameSync(from, to) {
     __node.rename(toPath(from), toPath(to));
   },
-  copyFileSync(from, to) {
-    __node.copyFile(toPath(from), toPath(to));
+  copyFileSync(from, to, mode = 0) {
+    __node.copyFile(toPath(from), toPath(to), mode);
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -604,7 +604,7 @@ function cpSyncImpl(src, dest, opts) {
     throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
   }
   if (!o.force && o.errorOnExist !== true && nodeFs.existsSync(dest) && o.force === false) return;
-  nodeFs.copyFileSync(src, dest);
+  nodeFs.copyFileSync(src, dest, o.mode);
 }
 nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
 nodeFs.cp = function (src, dest, options, cb) {

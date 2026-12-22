@@ -95,7 +95,7 @@ pub fn extension() -> Extension {
                     "rm" (3) => op_rm,
                     "mkdir" (2) => op_mkdir,
                     "rename" (2) => op_rename,
-                    "copyFile" (2) => op_copy_file,
+                    "copyFile" (3) => op_copy_file,
                     "readdirTypes" (1) => op_readdir_types,
                     "readlink" (1) => op_readlink,
                     "symlink" (2) => op_symlink,
@@ -436,6 +436,8 @@ fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
         std::io::ErrorKind::AlreadyExists => "EEXIST",
+        std::io::ErrorKind::Unsupported => "ENOTSUP",
+        std::io::ErrorKind::CrossesDevices => "EXDEV",
         _ => match e.raw_os_error() {
             Some(20) => "ENOTDIR",
             Some(21) => "EISDIR",
@@ -535,12 +537,67 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     }
 }
 
-/// `copyFile(from, to)`.
+// FICLONE is _IOW(0x94, 9, int) on Linux targets using the generic ioctl ABI.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    let source = File::open(from)?;
+    let metadata = source.metadata()?;
+    let mut options = File::options();
+    options.write(true).create_new(true).mode(0o600);
+    let (dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            // Do not truncate an existing destination before knowing cloning works.
+            (File::options().write(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    // SAFETY: FICLONE takes the source fd by value. Both files remain open.
+    if unsafe { ioctl(dest.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) } < 0 {
+        let error = Error::last_os_error();
+        if created {
+            let _ = std::fs::remove_file(to);
+        }
+        return Err(match error.raw_os_error() {
+            Some(25 | 95) => ErrorKind::Unsupported.into(),
+            _ => error,
+        });
+    }
+    dest.set_len(metadata.len())?;
+    dest.set_permissions(metadata.permissions())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
     let to = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
+    let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
+    if mode & 4 != 0 {
+        return force_clone(&from, &to, mode & 1 != 0)
+            .map(|()| Value::Undefined)
+            .map_err(|e| fs_error(ctx, "copyfile", &from, &e));
+    }
     match std::fs::copy(&from, &to) {
         Ok(_) => Ok(Value::Undefined),
         Err(e) => Err(fs_error(ctx, "copyfile", &from, &e)),
