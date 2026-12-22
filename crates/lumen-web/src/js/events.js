@@ -188,7 +188,9 @@ class AbortSignal extends EventTarget {
   }
   static timeout(ms) {
     const controller = new AbortController();
-    setTimeout(() => controller.abort(new DOMException("signal timed out", "TimeoutError")), ms);
+    const timer = setTimeout(() => controller.abort(new DOMException("signal timed out", "TimeoutError")), ms);
+    // As in Node, the timeout alone does not keep the process alive. A replaced setTimeout may return a number.
+    timer?.unref?.();
     return controller.signal;
   }
 }
