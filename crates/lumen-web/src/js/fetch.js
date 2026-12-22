@@ -383,6 +383,10 @@ class Request {
       serverConnections.set(this, conn);
     }
   }
+  get duplex() {
+    if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
+    return "half";
+  }
   get integrity() { return this[kIntegrity]; }
   get credentials() {
     return this[kCredentials];
@@ -408,6 +412,7 @@ class Request {
     });
   }
 }
+Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 bodyMixin(Request.prototype);
 
 class Response {

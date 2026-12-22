@@ -921,7 +921,7 @@ function serve(options) {
     port: lu.port,
     hostname: lu.hostname,
     development: !!options.development,
-    pendingRequests: 0,
+    get pendingRequests() { return lu.pendingRequests; },
     get pendingWebSockets() { return liveSockets.size; },
     get url() { return new URL(`http://${lu.hostname}:${lu.port}/`); },
     stop(_closeActive) { return lu.shutdown(); },

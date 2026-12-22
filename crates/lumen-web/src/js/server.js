@@ -228,6 +228,7 @@ function serve(a, b) {
   return {
     hostname,
     port: boundPort,
+    get pendingRequests() { return entry.active.size; },
     finished,
     shutdown,
     closeAllConnections() {
