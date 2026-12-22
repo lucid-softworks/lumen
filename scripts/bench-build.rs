@@ -108,10 +108,22 @@ const React = {createElement: (tag: string, attrs: unknown, child: number) => ch
 console.log(<p>{inc({n:41})}</p>);"#,
     )
     .unwrap();
+    // Also build real JavaScript from the runtime, with a small observable
+    // use of the exported function so the comparator must retain its body.
+    fs::write(
+        dir.0.join("eraser.js"),
+        concat!(
+            include_str!("../crates/lumen-node/src/js/typescript_strip.js"),
+            r#"
+console.log(globalThis.__lumenStripTypeScriptTypes("const n: number = 42;").includes(": number"));"#
+        ),
+    )
+    .unwrap();
     println!("Median wall time, 2 warmups + 11 samples, alternating order");
     for (entry, expected) in [
         ("cli.ts", "42"),
         ("view.tsx", "42"),
+        ("eraser.js", "false"),
         ("graph.ts", "4950"),
         ("flat.ts", "4095"),
     ] {

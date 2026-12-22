@@ -311,9 +311,9 @@ baseline, use the same `internals.rs` and enable `snapshot::decode` for
 binaries, including process startup and output writes. It checks warmup
 outputs, alternates tool order and reports median time over 11 samples. Bun
 is needed only to run the comparison. The fixtures cover a small typed CLI,
-a TSX entry importing a typed function, a graph of 100 imported TypeScript
-modules and a flat file with 4,096 typed declarations. They measure build
-time, excluding application startup.
+a TSX entry importing a typed function, the runtime's JavaScript type eraser,
+a graph of 100 imported TypeScript modules and a flat file with 4,096 typed
+declarations. They measure build time, excluding application startup.
 
 ### Standalone executables and ahead-of-time compilation
 
