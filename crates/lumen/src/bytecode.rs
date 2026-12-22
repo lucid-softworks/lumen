@@ -9345,7 +9345,9 @@ pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Va
     if let (Value::Str(s), Value::Num(n)) = (obj, key) {
         let index = *n as usize;
         if s.ascii_hint() && index < s.len() && index as f64 == *n {
-            return Ok(Value::Str(crate::jstr::unit_lstr(s.as_bytes()[index] as u16)));
+            return Ok(Value::Str(crate::jstr::unit_lstr(
+                s.as_bytes()[index] as u16,
+            )));
         }
     }
     if matches!(obj, Value::Undefined | Value::Null) {
