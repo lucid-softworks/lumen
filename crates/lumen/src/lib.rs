@@ -485,9 +485,28 @@ impl Engine {
             .map_err(interpreter::abrupt_value)
     }
 
-    /// Drain the microtask (promise-reaction) queue to quiescence.
+    /// The host's event loop settles `Atomics.waitAsync` through [`Engine::run_microtasks`] and
+    /// [`Engine::next_async_wait_deadline`], so evaluating code does not block on a pending wait.
+    pub fn settle_async_waits_from_host(&mut self) {
+        self.interp.host_settles_async_waits = true;
+    }
+
+    /// When the next `Atomics.waitAsync` runs out of time.
+    pub fn next_async_wait_deadline(&self) -> Option<std::time::Instant> {
+        self.interp
+            .pending_async_waits
+            .iter()
+            .filter_map(|wait| wait.deadline)
+            .min()
+    }
+
+    /// Drain the microtask (promise-reaction) queue to quiescence, including the reactions of
+    /// every `Atomics.waitAsync` that completed.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        while !self.interp.is_interrupted() && self.interp.settle_async_waits() {
+            self.interp.drain_microtasks();
+        }
         self.interp.kept_targets.borrow_mut().clear();
     }
 

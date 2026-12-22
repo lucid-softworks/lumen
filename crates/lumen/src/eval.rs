@@ -3761,23 +3761,34 @@ impl Interp {
         }
     }
 
+    /// Resolve every `Atomics.waitAsync` that was notified or ran out of time. `false` if none was.
+    pub(crate) fn settle_async_waits(&mut self) -> bool {
+        if self.pending_async_waits.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut done = Vec::new();
+        self.pending_async_waits.retain(|wait| {
+            let outcome = wait.outcome(now);
+            done.extend(outcome.map(|outcome| (wait.promise.clone(), outcome)));
+            outcome.is_none()
+        });
+        let settled = !done.is_empty();
+        for (promise, outcome) in done {
+            self.resolve_promise(&promise, Value::str(outcome));
+        }
+        settled
+    }
+
     /// Drive microtasks plus any pending `Atomics.waitAsync` operations to completion: resolve each
-    /// async wait as its waiter thread reports, running the scheduled reactions in between.
+    /// async wait as it completes, running the scheduled reactions in between.
     pub(crate) fn run_agent_event_loop(&mut self) {
         self.drain_microtasks();
         let mut spins = 0u32;
-        while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {
-            let mut resolved_any = false;
-            let mut i = 0;
-            while i < self.pending_async_waits.len() {
-                if let Ok(res) = self.pending_async_waits[i].1.try_recv() {
-                    let (promise, _) = self.pending_async_waits.remove(i);
-                    self.resolve_promise(&promise, Value::str(res));
-                    resolved_any = true;
-                } else {
-                    i += 1;
-                }
-            }
+        while (!self.host_settles_async_waits && !self.pending_async_waits.is_empty())
+            || !self.pending_timers.is_empty()
+        {
+            let mut resolved_any = self.settle_async_waits();
             // Fire due host timers ($262.agent.setTimeout), earliest first.
             let now = std::time::Instant::now();
             let mut due: Vec<Value> = Vec::new();

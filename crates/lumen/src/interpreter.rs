@@ -74,7 +74,7 @@ fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
     T.get_or_init(|| Mutex::new(Default::default()))
 }
 /// Add a waiter to the list for `(id, index)` without blocking. `Atomics.waitAsync` registers
-/// synchronously (so a notify later in the same job sees it) and blocks on a helper thread.
+/// synchronously, so a notify later in the same job sees it.
 pub fn futex_register(id: u64, index: usize) -> Waiter {
     let waiter: Waiter = Arc::new((Mutex::new(false), Condvar::new()));
     wait_table()
@@ -84,6 +84,46 @@ pub fn futex_register(id: u64, index: usize) -> Waiter {
         .or_default()
         .push(waiter.clone());
     waiter
+}
+/// Take a waiter back off the list. `false` when a notify already took it.
+fn futex_unregister(waiter: &Waiter, id: u64, index: usize) -> bool {
+    let mut table = wait_table().lock().unwrap();
+    let Some(list) = table.get_mut(&(id, index)) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|w| !Arc::ptr_eq(w, waiter));
+    list.len() < before
+}
+/// A pending `Atomics.waitAsync`. Dropping it leaves the wait list, so a later notify does not
+/// count a waiter whose agent is gone.
+pub(crate) struct AsyncWait {
+    pub(crate) promise: Value,
+    pub(crate) waiter: Waiter,
+    pub(crate) id: u64,
+    pub(crate) index: usize,
+    pub(crate) deadline: Option<std::time::Instant>,
+}
+impl AsyncWait {
+    /// What the promise resolves to, or `None` while still waiting.
+    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<&'static str> {
+        if *self.waiter.0.lock().unwrap() {
+            return Some("ok");
+        }
+        if self.deadline.is_none_or(|deadline| deadline > now) {
+            return None;
+        }
+        Some(if futex_unregister(&self.waiter, self.id, self.index) {
+            "timed-out"
+        } else {
+            "ok"
+        })
+    }
+}
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        futex_unregister(&self.waiter, self.id, self.index);
+    }
 }
 /// Block on `(id, index)` until notified or `timeout` elapses. Returns `true` if notified (woken),
 /// `false` if it timed out.
@@ -130,9 +170,7 @@ pub fn futex_block(
     };
     // On timeout, remove ourselves from the table (a notify may have already pulled us out).
     if !result {
-        if let Some(v) = wait_table().lock().unwrap().get_mut(&(id, index)) {
-            v.retain(|w| !Arc::ptr_eq(w, waiter));
-        }
+        futex_unregister(waiter, id, index);
     }
     result
 }
@@ -1190,9 +1228,10 @@ pub struct Interp {
     /// Whether this agent may block in `Atomics.wait` (false for the main agent, true for the
     /// worker agents spawned by `$262.agent.start`).
     pub(crate) can_block: bool,
-    /// Pending `Atomics.waitAsync` operations: each carries the result promise and a channel that a
-    /// waiter thread sends "ok"/"timed-out" on. The event loop resolves them as they complete.
-    pub(crate) pending_async_waits: Vec<(Value, std::sync::mpsc::Receiver<&'static str>)>,
+    /// Pending `Atomics.waitAsync` operations. The event loop resolves them as they complete.
+    pub(crate) pending_async_waits: Vec<AsyncWait>,
+    /// The host's event loop settles `pending_async_waits`, so the engine must not block on them.
+    pub(crate) host_settles_async_waits: bool,
     /// Host timers from `$262.agent.setTimeout`: (callback, deadline).
     pub(crate) pending_timers: Vec<(Value, std::time::Instant)>,
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
@@ -1847,6 +1886,7 @@ impl Interp {
             immutable_buffers: std::collections::HashSet::new(),
             can_block: true,
             pending_async_waits: Vec::new(),
+            host_settles_async_waits: false,
             pending_timers: Vec::new(),
             agent: None,
             typed_arrays: Default::default(),

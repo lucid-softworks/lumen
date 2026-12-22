@@ -163,6 +163,7 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         let pool = ThreadPool::try_new(POOL_SIZE, tx.clone())?;
         let mut engine = Engine::new();
+        engine.settle_async_waits_from_host();
         let tier = tier.or_else(|| {
             // Engine::new already handles explicit LUMEN_TIER settings.
             (cfg!(all(
@@ -988,8 +989,10 @@ impl Runtime {
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {
+        let wait = self.engine.next_async_wait_deadline();
         let state = self.engine.ctx().op_state();
-        let deadline = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        let timer = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        let deadline = timer.into_iter().chain(wait).min();
         // Bound signal dispatch latency during blocking waits without making
         // a listener keep an otherwise idle runtime alive.
         if state.has::<sigint::Watch>() {
