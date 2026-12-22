@@ -321,8 +321,16 @@ class ReadableStream {
   }
   async pipeTo(dest, options = {}) {
     const reader = this.getReader();
-    const writer = dest.getWriter();
+    let writer;
     try {
+      writer = dest.getWriter();
+      // Inspect the destination before the first read can dequeue a chunk.
+      if (dest._state === "closed" || dest._state === "errored" || dest._state === "erroring") {
+        const reason = dest._state === "closed"
+          ? new TypeError("WritableStream is already closed") : dest._storedError;
+        if (!options.preventCancel) await reader.cancel(reason);
+        throw reason;
+      }
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -330,11 +338,13 @@ class ReadableStream {
       }
       if (!options.preventClose) await writer.close();
     } catch (e) {
-      if (!options.preventAbort) await writer.abort(e).catch(() => {});
+      if (writer && dest._state === "writable" && !options.preventAbort) {
+        await writer.abort(e).catch(() => {});
+      }
       throw e;
     } finally {
       reader.releaseLock();
-      writer.releaseLock();
+      if (writer) writer.releaseLock();
     }
   }
   pipeThrough(transform, options = {}) {
