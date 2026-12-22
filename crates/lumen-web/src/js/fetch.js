@@ -10,6 +10,28 @@ function normalizeHeaderName(name) {
   return name.toLowerCase();
 }
 
+// Convert a headers init to a list of string entries, reading each member of it once.
+function headerEntries(init) {
+  if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+    throw new TypeError("Headers: expected a record or an iterable of pairs");
+  }
+  const method = init[Symbol.iterator];
+  if (method == null) return Object.keys(init).map((k) => [k, String(init[k])]);
+  // Preserve the iterable overload without looking up a user-defined getter twice.
+  const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+  const entries = [];
+  for (const pair of pairs) {
+    if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
+      throw new TypeError("Headers: init pair must be an iterable object");
+    }
+    // Convert each item before reading the next: reading that one can change this one.
+    const entry = [];
+    for (const item of pair) entry.push(String(item));
+    entries.push(entry);
+  }
+  return entries;
+}
+
 // A line break inside a value would start another header on the wire. The value stays out of the
 // message because it may be a credential.
 function normalizeHeaderValue(value) {
@@ -22,23 +44,9 @@ class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
     if (init === undefined) return;
-    if (init === null || (typeof init !== "object" && typeof init !== "function")) {
-      throw new TypeError("Headers: expected a record or an iterable of pairs");
-    }
-    const method = init[Symbol.iterator];
-    if (method == null) {
-      for (const k of Object.keys(init)) this.append(k, init[k]);
-      return;
-    }
-    // Preserve the iterable overload without looking up a user-defined getter twice.
-    const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
-    for (const pair of pairs) {
-      if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
-        throw new TypeError("Headers: init pair must be an iterable object");
-      }
-      const values = [...pair];
-      if (values.length !== 2) throw new TypeError("Headers: init pair needs two items");
-      this.append(values[0], values[1]);
+    for (const entry of headerEntries(init)) {
+      if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
+      this.append(entry[0], entry[1]);
     }
   }
   append(name, value) {
@@ -181,6 +189,15 @@ function initBody(owner, body) {
   }
 }
 
+// Buffered bytes are handed out without reading the `.body` stream over them, so bring that stream
+// to the state a read to the end leaves it in. It stays locked, so a second read still fails.
+function markStreamConsumed(stream) {
+  stream._disturbed = true;
+  stream._chunks = [];
+  stream._state = "closed";
+  stream.getReader();
+}
+
 function bodyMixin(proto) {
   proto.text = async function () {
     return new TextDecoder().decode(await this._consume());
@@ -221,7 +238,9 @@ function bodyMixin(proto) {
       this[kConsumed] = true;
       return consumeBodyStream(stream);
     }
+    if (this[kBodyStream]?.locked) throw new TypeError("body is locked");
     this[kConsumed] = true;
+    if (this[kBodyStream]) markStreamConsumed(this[kBodyStream]);
     return this._bodyBytes || new Uint8Array(0);
   };
   // Buffer a deferred stream for callers that still require synchronous bytes (clone/send).
@@ -248,7 +267,10 @@ function bodyMixin(proto) {
       }
       if (this[kSourceStream] !== undefined) return this[kSourceStream];
       if (this._bodyBytes === undefined) return null;
-      if (this[kBodyStream] === undefined) this[kBodyStream] = makeBodyStream(this);
+      if (this[kBodyStream] === undefined) {
+        this[kBodyStream] = makeBodyStream(this);
+        if (this[kConsumed]) markStreamConsumed(this[kBodyStream]);
+      }
       return this[kBodyStream];
     },
   });
@@ -444,20 +466,26 @@ bodyMixin(Request.prototype);
 class Response {
   constructor(body = null, init = {}) {
     init = init && typeof init === "object" ? init : {};
+    // Read and convert each member once, in WebIDL dictionary order: they can be getters, which can
+    // also change the headers record.
+    const { headers } = init;
+    const entries = headers === undefined ? undefined : headerEntries(headers);
     // A dictionary member set to `undefined` counts as absent (WebIDL), so `{ status: undefined }`
     // takes the default 200 rather than coercing to `Number(undefined)` → NaN.
-    this.status = init.status !== undefined ? Number(init.status) : 200;
+    const { status } = init;
+    this.status = status !== undefined ? Number(status) : 200;
+    const { statusText } = init;
+    this.statusText = statusText !== undefined ? String(statusText) : "";
     if (this.status < 200 || this.status > 599) {
       throw new RangeError(`invalid response status ${this.status}`);
     }
-    this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
     if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) {
       throw new TypeError("invalid response statusText");
     }
     if (body != null && [204, 205, 304].includes(this.status)) {
       throw new TypeError("response status cannot have a body");
     }
-    this.headers = new Headers(init.headers);
+    this.headers = new Headers(entries);
     this.url = "";
     this.redirected = false;
     initBody(this, body);

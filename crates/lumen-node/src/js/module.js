@@ -1005,6 +1005,8 @@ const PROCESS_EXPORTS = [
   "stdout", "stderr", "stdin", "title", "on", "once", "off", "emit", "emitWarning",
   "memoryUsage", "uptime", "features", "release", "config", "kill", "umask",
   "allowedNodeEnvironmentFlags", "setSourceMapsEnabled",
+  "getuid", "geteuid", "getgid", "getegid", "getgroups",
+  "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups",
 ];
 
 // Derive the Node names from the same registry as require(), excluding Bun

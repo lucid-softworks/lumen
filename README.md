@@ -72,4 +72,6 @@ Open [localhost on port 3847](http://127.0.0.1:3847) to see the response.
 
 See the [development guide](docs/development.md) for build instructions, engine internals, conformance tests and benchmarks.
 
+> **Lumen has no official coin or token.** Lucid Softworks has not authorised anyone to launch one on the project’s behalf.
+
 [MIT license](LICENSE)

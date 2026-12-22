@@ -66,6 +66,7 @@ pub fn extension() -> Extension {
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,
                     "readBytes" (1) => op_read_bytes,
+                    "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
@@ -97,8 +98,8 @@ pub fn extension() -> Extension {
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,
                     "transformJsx" (1) => op_transform_jsx,
-                    "stat" (1) => op_stat,
-                    "lstat" (1) => op_lstat,
+                    "stat" (3) => op_stat,
+                    "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
                     "mkdir" (2) => op_mkdir,
                     "rename" (2) => op_rename,
@@ -259,9 +260,9 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
 }
 
 fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::Bool(
-        ctx.is_array_buffer(args.first().unwrap_or(&Value::Undefined)),
-    ))
+    Ok(Value::Bool(ctx.is_array_buffer(
+        args.first().unwrap_or(&Value::Undefined),
+    )))
 }
 
 fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
@@ -330,17 +331,77 @@ fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     let p = arg_path(ctx, args)?;
     match std::fs::read(&p) {
         Ok(bytes) => ctx.make_uint8array(&bytes),
-        Err(e) => {
-            let err = ctx.make_error("Error", format!("cannot read '{p}': {e}"));
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => "ENOENT",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            };
-            let _ = ctx.set_member(&err, "code", Value::str(code));
-            Err(err)
+        Err(e) => Err(read_error(ctx, &p, e)),
+    }
+}
+
+fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
+    let err = ctx.make_error("Error", format!("cannot read '{path}': {e}"));
+    let code = match e.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        _ => "EIO",
+    };
+    let _ = ctx.set_member(&err, "code", Value::str(code));
+    err
+}
+
+struct ReadBufferPrototype(Value);
+type FileRead = Result<Vec<u8>, (String, std::io::Error)>;
+
+// Only the path and bytes cross threads. The callback and Buffer prototype
+// stay on the originating realm, including on error.
+fn op_read_bytes_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Str(path), callback, proto] = args else {
+        return Err(ctx.make_error("TypeError", "Expected path, callback and Buffer prototype"));
+    };
+    let path = path.to_string();
+    let state = ctx.op_state();
+    if !state.has::<ReadBufferPrototype>() {
+        state.put(ReadBufferPrototype(proto.clone()));
+    }
+    let id = state
+        .get_mut::<lumen_host::TaskRegistry>()
+        .expect("runtime installs the registry")
+        .register(callback.clone(), Some(callback.clone()), decode_file_read);
+    spawn_handle(ctx).spawn_blocking(id, move || {
+        Box::new(read_file_bytes(&path).map_err(|error| (path, error)))
+    });
+    Ok(Value::Undefined)
+}
+
+// Read a small prefix before asking the filesystem for a size. As in Bun's
+// readFile, a short read is not EOF: keep reading until zero, even for pipes.
+fn read_file_bytes(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const PREFIX: usize = 4096;
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0; PREFIX];
+    let mut used = 0;
+    while used < PREFIX {
+        match file.read(&mut prefix[used..]) {
+            Ok(0) => return Ok(prefix[..used].to_vec()),
+            Ok(n) => used += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
+    let mut bytes = prefix.to_vec();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn decode_file_read(
+    ctx: &mut Ctx,
+    result: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    let bytes = (*result.downcast::<FileRead>().expect("file read result"))
+        .map_err(|(path, error)| read_error(ctx, &path, error))?;
+    let proto = ctx.host_mut::<ReadBufferPrototype>().unwrap().0.clone();
+    Ok(vec![
+        Value::Null,
+        ctx.make_owned_uint8array_with_proto(bytes, &proto)?,
+    ])
 }
 
 /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
@@ -355,12 +416,18 @@ fn op_realpath(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
 
 /// Build a Stats-shaped object from real filesystem metadata (the JS glue wraps it with the
 /// `isFile()`/`isDirectory()`/… methods). `kind` lets the glue answer those without re-probing.
-fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
+fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
+    };
+    let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
+        t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        })
     };
     let ft = meta.file_type();
     let kind = if ft.is_file() {
@@ -373,13 +440,27 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         "other"
     };
     let o = Value::Obj(ctx.new_object());
-    let set = |o: &Value, k: &str, v: f64, ctx: &mut Ctx| {
-        let _ = ctx.set_member(o, k, Value::Num(v));
+    let set = |k: &str, v: i128, ctx: &mut Ctx| {
+        let value = if bigint {
+            Value::bigint_from_i128(v)
+        } else {
+            Value::Num(v as f64)
+        };
+        let _ = ctx.set_member(&o, k, value);
     };
-    set(&o, "size", meta.len() as f64, ctx);
-    set(&o, "mtimeMs", ms(meta.modified()), ctx);
-    set(&o, "atimeMs", ms(meta.accessed()), ctx);
-    set(&o, "birthtimeMs", ms(meta.created()), ctx);
+    // Numbers keep the fraction of a millisecond; BigInts carry it in a separate `Ns` field.
+    let set_time = |name: &str, ms: f64, ns: i128, ctx: &mut Ctx| {
+        if bigint {
+            set(&format!("{name}Ms"), ns / 1_000_000, ctx);
+            set(&format!("{name}Ns"), ns, ctx);
+        } else {
+            let _ = ctx.set_member(&o, &format!("{name}Ms"), Value::Num(ms));
+        }
+    };
+    set("size", meta.len() as i128, ctx);
+    set_time("mtime", ms(meta.modified()), ns(meta.modified()), ctx);
+    set_time("atime", ms(meta.accessed()), ns(meta.accessed()), ctx);
+    set_time("birthtime", ms(meta.created()), ns(meta.created()), ctx);
     // The rest of the Node `Stats` fields are OS-specific. Unix reads them straight from the inode;
     // Windows has no inode/uid/gid/mode, so — as Node does — we emulate: `mode` from the read-only
     // attribute + file type, `ino`/`dev` from the file index + volume serial, and 0/defaults for
@@ -387,22 +468,22 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        set(&o, "mode", meta.mode() as f64, ctx);
+        set("mode", meta.mode() as i128, ctx);
         // Unix has no true creation time everywhere; `ctime` is the inode change time.
-        set(
-            &o,
-            "ctimeMs",
+        set_time(
+            "ctime",
             meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             ctx,
         );
-        set(&o, "ino", meta.ino() as f64, ctx);
-        set(&o, "dev", meta.dev() as f64, ctx);
-        set(&o, "nlink", meta.nlink() as f64, ctx);
-        set(&o, "uid", meta.uid() as f64, ctx);
-        set(&o, "gid", meta.gid() as f64, ctx);
-        set(&o, "rdev", meta.rdev() as f64, ctx);
-        set(&o, "blksize", meta.blksize() as f64, ctx);
-        set(&o, "blocks", meta.blocks() as f64, ctx);
+        set("ino", meta.ino() as i128, ctx);
+        set("dev", meta.dev() as i128, ctx);
+        set("nlink", meta.nlink() as i128, ctx);
+        set("uid", meta.uid() as i128, ctx);
+        set("gid", meta.gid() as i128, ctx);
+        set("rdev", meta.rdev() as i128, ctx);
+        set("blksize", meta.blksize() as i128, ctx);
+        set("blocks", meta.blocks() as i128, ctx);
     }
     #[cfg(windows)]
     {
@@ -424,20 +505,20 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
             (false, false) => 0o666,
             (false, true) => 0o444,
         };
-        set(&o, "mode", (type_bits | perm) as f64, ctx);
+        set("mode", (type_bits | perm) as i128, ctx);
         // Windows has no change time; Node reports the last-write time here.
-        set(&o, "ctimeMs", ms(meta.modified()), ctx);
+        set_time("ctime", ms(meta.modified()), ns(meta.modified()), ctx);
         // `ino`/`dev`/`nlink` come from the by-handle info that stable std doesn't expose (the
         // `windows_by_handle` feature is nightly-only), and lumen takes no `winapi`-style
         // dependency, so report the neutral defaults rather than call into the Win32 API.
-        set(&o, "ino", 0.0, ctx);
-        set(&o, "dev", 0.0, ctx);
-        set(&o, "nlink", 1.0, ctx);
-        set(&o, "uid", 0.0, ctx);
-        set(&o, "gid", 0.0, ctx);
-        set(&o, "rdev", 0.0, ctx);
-        set(&o, "blksize", 4096.0, ctx);
-        set(&o, "blocks", ((meta.len() + 511) / 512) as f64, ctx);
+        set("ino", 0, ctx);
+        set("dev", 0, ctx);
+        set("nlink", 1, ctx);
+        set("uid", 0, ctx);
+        set("gid", 0, ctx);
+        set("rdev", 0, ctx);
+        set("blksize", 4096, ctx);
+        set("blocks", ((meta.len() + 511) / 512) as i128, ctx);
     }
     let _ = ctx.set_member(&o, "kind", Value::str(kind));
     o
@@ -493,7 +574,11 @@ fn fs_error_with_dest(
 fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     match std::fs::metadata(&p) {
-        Ok(m) => Ok(stat_object(ctx, &m)),
+        Ok(m) => Ok(stat_object(
+            ctx,
+            &m,
+            matches!(args.get(2), Some(Value::Bool(true))),
+        )),
         // A failed optional lookup should not allocate an Error and capture a stack.
         Err(e)
             if matches!(args.get(1), Some(Value::Bool(true)))
@@ -510,7 +595,11 @@ fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
 fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     match std::fs::symlink_metadata(&p) {
-        Ok(m) => Ok(stat_object(ctx, &m)),
+        Ok(m) => Ok(stat_object(
+            ctx,
+            &m,
+            matches!(args.get(2), Some(Value::Bool(true))),
+        )),
         Err(e)
             if matches!(args.get(1), Some(Value::Bool(true)))
                 && e.kind() == std::io::ErrorKind::NotFound =>
@@ -718,13 +807,7 @@ fn op_symlink(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     };
     match r {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(
-            ctx,
-            "symlink",
-            &target,
-            Some(&link),
-            &e,
-        )),
+        Err(e) => Err(fs_error_with_dest(ctx, "symlink", &target, Some(&link), &e)),
     }
 }
 

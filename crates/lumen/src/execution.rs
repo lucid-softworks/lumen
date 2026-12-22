@@ -40,7 +40,7 @@ impl ExecutionControl {
             id,
         }
     }
-    fn expired(&self) -> bool {
+    pub(crate) fn expired(&self) -> bool {
         if self.is_cancelled() {
             return true;
         }
