@@ -208,7 +208,7 @@ function bodyMixin(proto) {
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
     if (this[kNetwork] || this[kSourceStream] !== undefined) {
-      const stream = this.body;
+      const stream = this[kSourceStream] ?? this.body;
       if (stream.locked) throw new TypeError("body is locked");
       this[kConsumed] = true;
       return consumeBodyStream(stream);

@@ -29,6 +29,9 @@ fn body_read_waits_for_chunks_and_propagates_stream_errors() {
                 let controller;
                 const stream = new ReadableStream({ start(c) { controller = c; } });
                 const body = wrap(stream);
+                Object.defineProperty(body, "body", {
+                    get() { throw Error("public body getter was called"); },
+                });
                 const held = stream.getReader();
                 const lockedError = await body.text().catch(e => e);
                 if (!(lockedError instanceof TypeError) || body.bodyUsed) throw Error("locked body became consumed");
