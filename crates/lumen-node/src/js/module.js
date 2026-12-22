@@ -162,7 +162,7 @@ function packageExportFilename(root, entry, manifest) {
 }
 
 // Share package exports and legacy file/directory resolution between local and global roots.
-function loadNodeModules(name, start, conditions) {
+function loadNodeModules(name, start, conditions, paths) {
   const parts = name.split("/");
   const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
   const key = parts.length ? "./" + parts.join("/") : ".";
@@ -187,10 +187,12 @@ function loadNodeModules(name, start, conditions) {
     const candidate = path.join(base, name);
     return loadAsFile(candidate) || loadAsDirectory(candidate);
   }
-  for (const base of nodeModulePaths(start)) {
+  const roots = paths === undefined ? nodeModulePaths(start) : new Set(paths.flatMap(nodeModulePaths));
+  for (const base of roots) {
     const found = inRoot(base);
     if (found) return found;
   }
+  if (paths?.length === 0) return null;
   for (const base of globalModulePaths()) {
     const found = inRoot(base);
     if (found) return found;
@@ -201,20 +203,25 @@ function loadNodeModules(name, start, conditions) {
 let bundledPaths;
 let bundledBodies;
 
-function defaultResolveFilename(specifier, fromDir, conditions) {
-  const bundled = bundledPaths?.get(fromDir)?.get(specifier);
+function defaultResolveFilename(specifier, fromDir, conditions, paths) {
+  if (paths !== undefined && (!Array.isArray(paths) || paths.some(dir => typeof dir !== "string"))) {
+    throw Object.assign(new TypeError("options.paths must be an array of strings"), {code: "ERR_INVALID_ARG_TYPE"});
+  }
+  const bundled = paths === undefined && bundledPaths?.get(fromDir)?.get(specifier);
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
   if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
-    const base = path.resolve(fromDir, specifier);
-    const found = loadAsFile(base) || loadAsDirectory(base);
-    if (found) return __node.realpath(found);
+    for (const dir of paths ?? [fromDir]) {
+      const base = path.resolve(dir, specifier);
+      const found = loadAsFile(base) || loadAsDirectory(base);
+      if (found) return __node.realpath(found);
+    }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
     e.code = "MODULE_NOT_FOUND";
     throw e;
   }
-  const found = loadNodeModules(specifier, fromDir, conditions);
+  const found = loadNodeModules(specifier, fromDir, conditions, paths);
   if (found) return __node.realpath(found);
   const e = new Error(`Cannot find module '${specifier}'`);
   e.code = "MODULE_NOT_FOUND";
@@ -426,7 +433,7 @@ function makeRequire(fromDir, parentModule) {
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
   // (only actual loads do) — verified against `node -e`.
-  require.resolve = (specifier, options) => defaultResolveFilename(String(specifier), fromDir, options?.conditions);
+  require.resolve = (specifier, options) => defaultResolveFilename(String(specifier), fromDir, options?.conditions, options?.paths);
   require.cache = Object.create(null);
   require.main = mainModule;
   Object.defineProperty(require, "cache", {
