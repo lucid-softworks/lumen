@@ -142,6 +142,12 @@ pub struct Engine {
     interp: Box<Interp>,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.interp.dispose_for_host();
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
@@ -287,7 +293,7 @@ impl Engine {
 
     /// The default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub fn set_import_base(&mut self, base: &str) {
-        self.interp.import_base = base.to_string();
+        self.interp.set_import_base_for_host(base);
     }
 
     /// Evaluate `src` as an ES module identified by `key`. `loader(specifier, referrer)` resolves an
@@ -320,7 +326,7 @@ impl Engine {
         })
     }
 
-    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` — the default — never
+    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` never
     /// touches any codegen path; `Bytecode` compiles eligible functions after
     /// [`set_tier_threshold`](Engine::set_tier_threshold) calls.
     pub fn set_tier(&mut self, tier: bytecode::Tier) {
@@ -385,7 +391,7 @@ pub mod embed {
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
     /// [`Ctx::new_native_fn`] when the host function must capture state (N-API callbacks).
-    pub use crate::value::{NativeClosure, NativeFn, Value};
+    pub use crate::value::{NativeClosure, NativeFn, Value, WeakObject};
 }
 
 /// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
