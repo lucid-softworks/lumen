@@ -330,6 +330,7 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
             let text = std::fs::read_to_string(file).ok()?;
             format!("export default JSON.parse({});", js_string_literal(&text))
         }
+        "wasm" => wasm_source(&std::fs::read(file).ok()?),
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
@@ -340,6 +341,49 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         _ => std::fs::read_to_string(file).ok()?,
     };
     Some((key, source))
+}
+
+// Use the same bytes for discovering the bindings and instantiating the
+// module. A string literal avoids building an AST node per input byte.
+fn wasm_source(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let (imports, exports) = match lumen_web::wasm_module_names(bytes) {
+        Ok(names) => names,
+        Err(error) => {
+            return format!(
+                "throw new WebAssembly.CompileError({});",
+                js_string_literal(&error)
+            )
+        }
+    };
+    let mut source = String::from("const imports = Object.create(null);\n");
+    for (index, name) in imports.iter().enumerate() {
+        let name = js_string_literal(name);
+        writeln!(
+            source,
+            "import * as m{index} from {name}; imports[{name}] = m{index};"
+        )
+        .unwrap();
+    }
+    let binary: String = bytes.iter().map(|&b| char::from(b)).collect();
+    writeln!(
+        source,
+        "const bytes = Uint8Array.from({}, c => c.charCodeAt(0));",
+        js_string_literal(&binary)
+    )
+    .unwrap();
+    source.push_str(
+        "const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);\n",
+    );
+    for (index, name) in exports.iter().enumerate() {
+        let name = js_string_literal(name);
+        writeln!(
+            source,
+            "const e{index} = instance.exports[{name}]; export {{ e{index} as {name} }};"
+        )
+        .unwrap();
+    }
+    source
 }
 
 /// Explicit module extensions override the package type. For `.js` and `.ts`, the nearest

@@ -49,6 +49,16 @@ pub use sse::testing as sse_testing;
 mod wasm;
 mod wasm_ops;
 
+/// Names needed to link a binary module into the host's ESM graph.
+pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
+    let module = wasm::decode(bytes)?;
+    let mut imports: Vec<_> = module.imports.iter().map(|i| i.module.clone()).collect();
+    imports.sort();
+    imports.dedup();
+    let exports = module.exports.iter().map(|e| e.name.clone()).collect();
+    Ok((imports, exports))
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "web",
