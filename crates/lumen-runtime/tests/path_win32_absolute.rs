@@ -59,10 +59,25 @@ fn win32_paths_split_and_compare_by_root() {
         same(win32.relative("C:\\a\\b", "C:\\a\\c"), "..\\c");
         same(win32.relative("C:\\a", "D:\\b"), "D:\\b");
         same(win32.relative("C:\\a", "C:\\a"), "");
+        same(win32.relative("C:\\", "\\\\c:\\share"), "share\\");
 
         same(win32.toNamespacedPath("C:/a/../b"), "\\\\?\\C:\\b");
         same(win32.toNamespacedPath("\\\\srv\\share\\a"), "\\\\?\\UNC\\srv\\share\\a");
         same(win32.toNamespacedPath("\\\\?\\C:\\a"), "\\\\?\\C:\\a");
+    "#);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn win32_paths_accept_a_posix_working_directory() {
+    run(r#"
+        import { win32 } from "node:path";
+        import assert from "node:assert/strict";
+        assert.notEqual(process.cwd(), "/");
+        assert.equal(win32.resolve("C:file"), "C:" + win32.resolve("file"));
+        assert.equal(win32.toNamespacedPath("C:file"), "\\\\?\\C:" + win32.resolve("file"));
+        assert.equal(win32.resolve("."), process.cwd());
+        assert.equal(win32.relative("\\a\\b", "\\"), "..\\..");
     "#);
 }
 
