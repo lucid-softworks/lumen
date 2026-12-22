@@ -606,11 +606,17 @@ function isDestroyed(stream) {
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.destroyed) || (w && w.destroyed));
 }
+function isWebReadable(stream) { return stream instanceof globalThis.ReadableStream; }
 function isErrored(stream) {
+  if (isWebReadable(stream)) return stream._state === "errored";
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.errored) || (w && w.errored) || (stream && stream.errored));
 }
 function isReadable(stream) {
+  // A Web stream closed by its source stays readable until the queued chunks are read.
+  if (isWebReadable(stream)) {
+    return stream._state === "readable" || (stream._state === "closed" && stream._chunks.length > 0);
+  }
   const r = stream && stream._readableState;
   if (!r) return !!(stream && stream.readable === true);
   return !r.ended && !r.endEmitted && !r.destroyed && stream.readable !== false;
@@ -621,6 +627,7 @@ function isWritable(stream) {
   return !w.ended && !w.finished && !w.destroyed && stream.writable !== false;
 }
 function isDisturbed(stream) {
+  if (isWebReadable(stream)) return stream._disturbed;
   const r = stream && stream._readableState;
   return !!(r && (r.dataEmitted || (r.destroyed && !r.endEmitted)));
 }

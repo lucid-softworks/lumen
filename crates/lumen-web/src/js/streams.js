@@ -137,6 +137,7 @@ class ReadableStreamBYOBReader {
     const s = this[kStream];
     if (!s) return Promise.reject(new TypeError("reader has been released"));
     if (!ArrayBuffer.isView(view)) return Promise.reject(new TypeError("BYOB read expects an ArrayBufferView"));
+    s._disturbed = true;
     if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") {
@@ -196,6 +197,7 @@ class ReadableStreamDefaultReader {
   read() {
     const s = this[kStream];
     if (!s) return Promise.reject(new TypeError("reader has been released"));
+    s._disturbed = true;
     if (s._chunks.length) return Promise.resolve({ value: s._chunks.shift(), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") return Promise.resolve({ value: undefined, done: true });
@@ -210,6 +212,7 @@ class ReadableStreamDefaultReader {
   _readSync() {
     const s = this[kStream];
     if (!s) throw new TypeError("reader has been released");
+    s._disturbed = true;
     if (s._chunks.length) return { value: s._chunks.shift(), done: false };
     if (s._state === "errored") throw s._storedError;
     if (s._state === "closed") return { value: undefined, done: true };
@@ -255,6 +258,7 @@ class ReadableStream {
     this._chunks = [];
     this._state = "readable"; // 'readable' | 'closed' | 'errored'
     this._storedError = undefined;
+    this._disturbed = false; // read from or canceled
     this._reader = null;
     this._source = underlyingSource;
     this._pulling = false;
@@ -309,6 +313,7 @@ class ReadableStream {
   }
   cancel(reason) {
     if (this.locked) return Promise.reject(new TypeError("cannot cancel a locked stream"));
+    this._disturbed = true;
     this._chunks = [];
     if (this._state === "readable") this._state = "closed";
     const cancel = this._source.cancel;
