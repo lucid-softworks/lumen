@@ -248,8 +248,8 @@ function serve(a, b) {
       entry.active.clear();
       if (entry.stopped) entry.resolveFinished();
     },
-    ref() {},
-    unref() {},
+    ref() { __http_server.setRef(serverId, true); },
+    unref() { __http_server.setRef(serverId, false); },
   };
 }
 

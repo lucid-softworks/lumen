@@ -931,7 +931,8 @@ function serve(options) {
       return server;
     },
     fetch(req) { return fetchHandler(typeof req === "string" ? new Request(req) : req, server); },
-    ref() {}, unref() {},
+    ref() { lu.ref(); return server; },
+    unref() { lu.unref(); return server; },
     requestIP(request) {
       if (arguments.length === 0) throw new TypeError("Missing Request object");
       if (!(request instanceof Request)) throw new TypeError("Expected Request object");
