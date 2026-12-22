@@ -739,7 +739,7 @@ __builtins.set("sys", __builtins.get("util"));
     const arrayBuffers = __node.arrayBufferStorageBytes();
     return { rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: arrayBuffers, arrayBuffers };
   };
-  memoryUsage.rss = () => metrics()[0];
+  memoryUsage.rss = () => proc._nativeRss() ?? metrics()[0];
   proc.memoryUsage = memoryUsage;
   proc.availableMemory = () => metrics()[14];
   proc.constrainedMemory = () => metrics()[15];
