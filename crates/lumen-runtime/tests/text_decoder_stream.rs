@@ -75,13 +75,28 @@ fn fatal_streaming_decode_waits_for_the_final_call() {
     run(&format!(
         "{HELPERS}{}",
         r#"
-        const d = new TextDecoder("utf-8", { fatal: true });
+        const rejects = (decode) => {
+            let error;
+            try { decode(); } catch (e) { error = e; }
+            same(error instanceof TypeError, true);
+        };
+        let d = new TextDecoder("utf-8", { fatal: true });
         same(d.decode(u8(0xe2, 0x82), stream) + d.decode(u8(0xac), stream), "\u20ac");
         same(d.decode(u8(0xe2), stream), "");
-        let error;
-        try { d.decode(); } catch (e) { error = e; }
-        same(error instanceof TypeError, true);
+        rejects(() => d.decode());
         same(d.decode(u8(0x41)), "A");
+
+        // A rejected chunk leaves neither held bytes nor a started stream behind.
+        rejects(() => d.decode(u8(0xff, 0xe2), stream));
+        same(d.decode(), "");
+        d = new TextDecoder("utf-8", { fatal: true });
+        rejects(() => d.decode(u8(0xff), stream));
+        same(d.decode(u8(0xef, 0xbb, 0xbf, 97)), "a");
+
+        // Output from before the rejected chunk still counts as the start of the stream.
+        same(d.decode(u8(97), stream), "a");
+        rejects(() => d.decode(u8(0xff), stream));
+        same(d.decode(u8(0xef, 0xbb, 0xbf, 98)), "\ufeffb");
         "#
     ));
 }
