@@ -716,21 +716,12 @@ __builtins.set("sys", __builtins.get("util"));
   };
 
   // Real: parse a .env file (default ".env") and assign into process.env. Throws if unreadable.
+  const parseEnvFile = __builtins.get("util").parseEnv;
   proc.loadEnvFile = function (path) {
     const fs = __builtins.get("fs");
     const text = fs.readFileSync(path == null ? ".env" : path, "utf8");
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line[0] === "#") continue;
-      const eq = line.indexOf("=");
-      if (eq === -1) continue;
-      const key = line.slice(0, eq).trim();
-      if (!key) continue;
-      let val = line.slice(eq + 1).trim();
-      const q = val[0];
-      if ((q === '"' || q === "'") && val[val.length - 1] === q) val = val.slice(1, -1);
-      proc.env[key] = val;
-    }
+    const parsed = parseEnvFile(text);
+    for (const key of Object.keys(parsed)) proc.env[key] = parsed[key];
   };
 
   // Real: dlopen a native addon into module.exports via the N-API loader (dylib.rs / napi.rs).
