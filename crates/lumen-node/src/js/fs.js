@@ -102,6 +102,10 @@ function validateReadBounds(buffer, offset, length) {
 
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
+function openPath(p) {
+  return p instanceof Uint8Array && process.platform !== "win32" ? p : toPath(p);
+}
+
 function toPath(p) {
   if (typeof p === "string" && !p.startsWith("file://")) return p;
   if (p instanceof URL) return __builtins.get("url").fileURLToPath(p);
@@ -233,6 +237,11 @@ const nodeFs = {
       const fd = nodeFs.openSync(path, options.flag || "r");
       try { return readFileInto(fd, options); } finally { nodeFs.closeSync(fd); }
     }
+    // Route byte paths through openSync so they reach the OS without UTF-8 decoding.
+    if (path instanceof Uint8Array && process.platform !== "win32") {
+      const fd = nodeFs.openSync(path, options?.flag || "r");
+      try { return nodeFs.readFileSync(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
       const bytes = nodeFs.readvBytes(path);
@@ -250,14 +259,14 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(toPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(toPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a");
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
@@ -340,7 +349,7 @@ const nodeFs = {
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
     if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(toPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), mode);
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
