@@ -138,15 +138,17 @@ class EventTarget {
 
 const kSignalCreate = Symbol("AbortSignal-internal-create");
 // Signals the constructor has initialized: `instanceof` also accepts Object.create(prototype).
-const abortSignals = new WeakSet();
+const abortSignals = new WeakMap();
 const abortSignalRoots = new WeakMap();
 const abortSignalDependents = new WeakMap();
 
 function followAbortSignal(source) {
   const signal = new AbortSignal(kSignalCreate);
-  if (source.aborted) {
-    signal.aborted = true;
-    signal.reason = source.reason;
+  const sourceState = abortSignals.get(source);
+  if (sourceState.aborted) {
+    const state = abortSignals.get(signal);
+    state.aborted = true;
+    state.reason = sourceState.reason;
     return signal;
   }
   // Flatten chains so cloned Requests do not depend on intermediate signals surviving.
@@ -182,10 +184,10 @@ class AbortSignal extends EventTarget {
   constructor(token) {
     if (token !== kSignalCreate) throw new TypeError("Illegal constructor");
     super();
-    abortSignals.add(this);
-    this.aborted = false;
-    this.reason = undefined;
+    abortSignals.set(this, { aborted: false, reason: undefined });
   }
+  get aborted() { return abortSignals.get(this).aborted; }
+  get reason() { return abortSignals.get(this).reason; }
   #onabort = null;
   get onabort() { return this.#onabort; }
   set onabort(callback) {
@@ -201,12 +203,14 @@ class AbortSignal extends EventTarget {
     updateAbortSignalRetention(this);
   }
   throwIfAborted() {
-    if (this.aborted) throw this.reason;
+    const state = abortSignals.get(this);
+    if (state.aborted) throw state.reason;
   }
   _doAbort(reason) {
-    if (this.aborted) return;
-    this.aborted = true;
-    this.reason =
+    const state = abortSignals.get(this);
+    if (state.aborted) return;
+    state.aborted = true;
+    state.reason =
       reason !== undefined
         ? reason
         : new DOMException("signal is aborted without reason", "AbortError");
@@ -218,9 +222,10 @@ class AbortSignal extends EventTarget {
         const signal = ref.deref();
         if (!signal) continue;
         abortSignalRoots.delete(signal);
-        if (!signal.aborted) {
-          signal.aborted = true;
-          signal.reason = this.reason;
+        const dependent = abortSignals.get(signal);
+        if (!dependent.aborted) {
+          dependent.aborted = true;
+          dependent.reason = state.reason;
           toNotify.push(signal);
         }
       }

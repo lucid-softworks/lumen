@@ -66,6 +66,36 @@ fn request_signal_follows_abort_state_not_public_event_dispatch() {
 }
 
 #[test]
+fn request_signal_with_shadowed_reason_does_not_interrupt_abort() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const controller = new AbortController();
+            const first = new Request("http://localhost/", { signal: controller.signal }).signal;
+            const sibling = new Request("http://localhost/", { signal: controller.signal }).signal;
+            Object.defineProperty(first, "reason", { value: "shadow", writable: false });
+
+            const calls = [0, 0, 0];
+            [controller.signal, first, sibling].forEach((signal, i) =>
+                signal.addEventListener("abort", () => calls[i]++));
+            controller.abort(42);
+            controller.abort(84);
+            if (calls.some(count => count !== 1) ||
+                !first.aborted || first.reason !== "shadow" ||
+                !sibling.aborted || sibling.reason !== 42) {
+                throw Error("shadowed reason interrupted cancellation");
+            }
+
+            let thrown;
+            try { first.throwIfAborted(); } catch (reason) { thrown = reason; }
+            if (thrown !== 42) throw Error("throwIfAborted ignored the internal reason");
+            "#,
+            "request_signal_shadowed_reason.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
 fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
     Runtime::new()
         .eval_module(
