@@ -571,10 +571,11 @@ fn make_aes(ctx: &mut Ctx, key: &[u8]) -> Result<Aes, Value> {
 }
 
 fn native_mode(args: &[Value]) -> lumen_tls::aead::Mode {
-    if matches!(args.first(), Some(Value::Bool(true))) {
-        lumen_tls::aead::Mode::Ccm
-    } else {
-        lumen_tls::aead::Mode::Ocb
+    use lumen_tls::aead::Mode;
+    match args.first() {
+        Some(Value::Str(mode)) if mode.as_str() == "ccm" => Mode::Ccm,
+        Some(Value::Str(mode)) if mode.as_str() == "stream" => Mode::ChaCha20Poly1305,
+        _ => Mode::Ocb,
     }
 }
 

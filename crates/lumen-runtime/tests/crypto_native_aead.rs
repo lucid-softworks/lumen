@@ -8,6 +8,7 @@ fn crypto_native_aead() {
             import crypto from "node:crypto";
             // Ciphertext and tags generated independently with Node.
             for (const [name, size, hex, tag] of [
+                ["chacha20-poly1305",32,"8e799e42e2839fb503418dd9e2b9d71db9855b35ba9a","71fb6be8be5e6404ff466c31f5a151a4"],
                 ["aes-128-ccm",16,"397d4536d6f715e1dc4f64a05e6e19e5ce794aaf334b","fd8a7ace8109f0ec9e2c22e7ca63b512"],
                 ["aes-256-ocb",32,"eb0a2d2216e3e833cd141e2d9eed6c154715159db0a7","c895a5bcc96d5b1d32424aaec917a4ab"]
             ]) {
