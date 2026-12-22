@@ -882,9 +882,11 @@ async function runImportHooks(specifier, parentURL) {
   const sources = new Map();
   function fetchSource(name, parent) {
     const [key, source] = __fetchImportSource(name, parent);
-    const url = key.startsWith("node:") ? key : pathToFileUrl(key);
-    sources.set(url, {key, source});
-    return {url, format: key.startsWith("node:") ? "builtin" : "module"};
+    const builtin = Object.hasOwn(__esmBuiltinExports, key);
+    const url = builtin ? key : pathToFileUrl(key);
+    const format = builtin ? "builtin" : "module";
+    sources.set(url, {key, source, format});
+    return {url, format};
   }
   const resolve = asyncChain(hooks, "resolve", async (name, ctx) => fetchSource(name, ctx.parentURL));
   const context = {parentURL, conditions:["node", "import", "default"], importAttributes:{}};
@@ -892,7 +894,8 @@ async function runImportHooks(specifier, parentURL) {
   if (typeof url !== "string") throw new TypeError("resolve hook must return a URL");
   const load = asyncChain(hooks, "load", async name => {
     const canonical = sources.has(name) ? name : fetchSource(name, parentURL).url;
-    return {format: canonical.startsWith("node:") ? "builtin" : "module", source: sources.get(canonical).source};
+    const {format, source} = sources.get(canonical);
+    return {format, source};
   });
   const result = await load(url, {format, importAttributes:context.importAttributes});
   const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
