@@ -667,7 +667,7 @@
   function StringDecoder(encoding) {
     this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
     this._utf8 = this.encoding === "utf8";
-    if (this._utf8) this._dec = new TextDecoder("utf-8");
+    if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
   }
   StringDecoder.prototype.write = function (buffer) {
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
