@@ -221,7 +221,10 @@ fn exchange(
     );
     let mut have_ua = false;
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("content-length")
+        {
             continue; // we own these
         }
         have_ua |= k.eq_ignore_ascii_case("user-agent");
