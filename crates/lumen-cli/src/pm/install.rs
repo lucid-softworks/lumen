@@ -171,6 +171,7 @@ impl Downloads {
         workers: &registry::Workers,
         tree: &Path,
         offline: bool,
+        cold: bool,
         deliver: &Delivery,
     ) -> Result<()> {
         use std::task::Poll;
@@ -229,11 +230,19 @@ impl Downloads {
                 };
                 if let Some(job) = next {
                     let path = package_path(&job.2)?;
-                    let source = workers
-                        .disk
-                        .run(|| prepare_package(tree, &path))
-                        .map_err(Into::into)
-                        .and_then(|target| store::cached(store, workers, &job.4, &target, offline));
+                    // On an empty store, start the transfer immediately. The
+                    // extractor creates the subtree only for a successful response.
+                    let source = if cold {
+                        store::validate_integrity(&job.4).map(|_| None)
+                    } else {
+                        workers
+                            .disk
+                            .run(|| prepare_package(tree, &path))
+                            .map_err(Into::into)
+                            .and_then(|target| {
+                                store::cached(store, workers, &job.4, &target, offline)
+                            })
+                    };
                     match source {
                         Ok(None) => waiting = Some((job, path)),
                         Ok(Some(source)) => {
@@ -297,12 +306,15 @@ impl Downloads {
 pub(super) struct Build {
     stage: Stage,
     changed: bool,
+    empty_store: bool,
     linked: std::collections::BTreeMap<String, plan::Records>,
     ready: std::collections::BTreeMap<String, plan::Records>,
 }
 
 impl Build {
     pub fn new(store: &Path) -> Result<Self> {
+        // An empty index alone doesn't rule out a cache of verified tarballs.
+        let empty_store = store.read_dir().is_ok_and(|mut dir| dir.next().is_none());
         fs::create_dir_all(store.join("index"))?;
         let graphs = store.join("graphs");
         fs::create_dir_all(&graphs)?;
@@ -311,6 +323,7 @@ impl Build {
         Ok(Self {
             stage,
             changed: false,
+            empty_store,
             linked: Default::default(),
             ready: Default::default(),
         })
@@ -332,6 +345,13 @@ impl Build {
         let tree = self.stage.path.join("tree");
         let workers = registry.workers.clone();
         let offline = registry.offline;
+        let cold = self.empty_store && !history && !offline;
+        let index = if cold && cfg!(unix) {
+            Some(store::IndexBatch::new(self.stage.path.join("index"))?)
+        } else {
+            None
+        };
+        let staged_index = index.as_ref();
         workers
             .blobs
             .get_or_init(|| std::sync::Arc::new(store::Blobs::new(store, history)));
@@ -356,7 +376,14 @@ impl Build {
             let result = registry.resolve(graph, old, frozen, |id, pkg, new, cost| {
                 self.changed |= new;
                 scheduled += 1;
-                if extractors.len() < workers.extractors(scheduled) {
+                // On an empty store extractors also own directory creation.
+                // Grow the pool sooner to keep up with the incoming bodies.
+                let demand = if cold {
+                    scheduled.saturating_mul(2)
+                } else {
+                    scheduled
+                };
+                if extractors.len() < workers.extractors(demand) {
                     let (finished, incoming, workers, tree) =
                         (finished.clone(), &incoming, &workers, &tree);
                     extractors.push(scope.spawn(move || loop {
@@ -369,11 +396,17 @@ impl Build {
                         }
                         let records = source
                             .and_then(|source| {
+                                let dest = if cold {
+                                    workers.disk.run(|| prepare_package(tree, &target))?
+                                } else {
+                                    tree.join(&target)
+                                };
                                 let body = store::install(
                                     store,
                                     workers,
                                     &integrity,
-                                    &tree.join(&target),
+                                    &dest,
+                                    staged_index,
                                     source,
                                 )?;
                                 workers.disk.run(|| plan::package(tree, &target, &body))
@@ -389,10 +422,9 @@ impl Build {
                 if downloads.len() < if offline { jobs } else { jobs.min(8) } {
                     let deliver = deliver.clone();
                     let (queue, workers, tree) = (&queue, &workers, &tree);
-                    downloads
-                        .push(scope.spawn(move || {
-                            queue.dispatch(store, workers, tree, offline, &deliver)
-                        }));
+                    downloads.push(scope.spawn(move || {
+                        queue.dispatch(store, workers, tree, offline, cold, &deliver)
+                    }));
                 }
                 let estimate = if history && cost == 0 {
                     store::estimate(store, &pkg.integrity)
@@ -440,6 +472,9 @@ impl Build {
             }
             for handle in extractors {
                 handle.join().map_err(|_| "extraction worker failed")?;
+            }
+            if let Some(index) = staged_index {
+                index.publish(&store.join("index"))?;
             }
             if !failures.is_empty() {
                 graph.prune_optional(failures)?;
