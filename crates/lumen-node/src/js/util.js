@@ -235,9 +235,11 @@ const formatRegExp = /%[sdifjoOc%]/g;
 function hasBuiltInToString(value) {
   value = unwrapProxy(value);
   if (value === null) return true;
-  if (typeof value.toString !== "function") return true;
+  const methods = ["toString", Symbol.toPrimitive].filter((key) => typeof value[key] === "function");
+  if (methods.length === 0) return true;
+  const hasOwnMethod = (owner) => methods.some((key) => Object.prototype.hasOwnProperty.call(owner, key));
   let owner = value;
-  while (owner !== null && !Object.prototype.hasOwnProperty.call(owner, "toString")) owner = Object.getPrototypeOf(owner);
+  while (owner !== null && !hasOwnMethod(owner)) owner = Object.getPrototypeOf(owner);
   if (owner === value || owner === null) return false;
   const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
   const constructor = descriptor && descriptor.value;

@@ -50,6 +50,11 @@ fn string_placeholder_prefers_a_custom_to_string() {
         class Plain { x = 1; }
         assert.strictEqual(logged("%s %s", new Named(), new Child()), "named named");
         assert.strictEqual(logged("%s", { toString: () => "own" }), "own");
+        class Converts { [Symbol.toPrimitive](hint) { return `as ${hint}`; } }
+        assert.strictEqual(logged("%s %s", new Converts(), new (class extends Converts {})()), "as string as string");
+        assert.strictEqual(logged("%s", new (class extends Date { [Symbol.toPrimitive]() { return "day"; } })(0)), "day");
+        assert.strictEqual(logged("%s", new Proxy({ toString: null, [Symbol.toPrimitive]: () => "own" }, {})), "own");
+        assert.strictEqual(logged("%s", new Date(0)), "1970-01-01T00:00:00.000Z");
         assert.strictEqual(logged("%s", new Plain()), "Plain { x: 1 }");
         assert.strictEqual(logged("%s", { a: 1 }), "{ a: 1 }");
     "#);
