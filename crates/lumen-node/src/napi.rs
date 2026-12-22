@@ -578,6 +578,22 @@ pub unsafe extern "C" fn napi_get_value_double(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn napi_get_value_int64(
+    env: napi_env,
+    value: napi_value,
+    result: *mut i64,
+) -> napi_status {
+    if env.is_null() || value.is_null() || result.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    let Some(n) = value_of(value).as_num_opt() else {
+        return NAPI_NUMBER_EXPECTED;
+    };
+    *result = if n.is_finite() { n as i64 } else { 0 };
+    NAPI_OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn napi_get_value_int32(
     env: napi_env,
     value: napi_value,
@@ -1824,6 +1840,30 @@ pub unsafe extern "C" fn napi_create_external_buffer(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn napi_get_buffer_info(
+    env: napi_env,
+    value: napi_value,
+    data: *mut *mut c_void,
+    length: *mut usize,
+) -> napi_status {
+    if env.is_null() || value.is_null() {
+        return NAPI_INVALID_ARG;
+    }
+    // Buffer is a Uint8Array. The raw pointer includes the view offset,
+    // and the length here is always in bytes, even for wider typed arrays.
+    let Some((_, bytes, ptr)) = (*env).interp().typed_array_raw(&value_of(value)) else {
+        return NAPI_INVALID_ARG;
+    };
+    if !data.is_null() {
+        *data = ptr.cast();
+    }
+    if !length.is_null() {
+        *length = bytes;
+    }
+    NAPI_OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn napi_get_typedarray_info(
     env: napi_env,
     typedarray: napi_value,
@@ -2131,6 +2171,8 @@ pub fn keep_napi_exports() {
         napi_create_function as *const (),
         napi_typeof as *const (),
         napi_get_value_double as *const (),
+        napi_get_value_int64 as *const (),
+        napi_get_buffer_info as *const (),
         napi_get_value_int32 as *const (),
         napi_get_value_uint32 as *const (),
         napi_get_value_bool as *const (),
@@ -2330,6 +2372,35 @@ mod tests {
             assert!(matches!(unsafe { value_of(handle) }, Value::Num(x) if x == n as f64));
         }
         drop(saved);
+    }
+
+    #[test]
+    fn addon_numeric_and_buffer_inputs() {
+        let mut engine = lumen_host::Engine::new();
+        let ctx = engine.ctx();
+        let bytes = ctx
+            .make_uint8array(&[17, 23])
+            .unwrap_or_else(|_| panic!("Uint8Array"));
+        let mut env = Env::new(ctx);
+        let buffer = env.handle(bytes);
+        let number = env.handle(Value::Num(-4294967297.5));
+        let mut n = 0;
+        let mut data = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            assert_eq!(napi_get_value_int64(&mut env, number, &mut n), NAPI_OK);
+            assert_eq!(n, -4294967297);
+            assert_eq!(
+                napi_get_buffer_info(&mut env, buffer, &mut data, &mut len),
+                NAPI_OK
+            );
+            assert_eq!(len, 2);
+            assert_eq!(*data.cast::<u8>().add(1), 23);
+            assert_eq!(
+                napi_get_buffer_info(&mut env, number, &mut data, &mut len),
+                NAPI_INVALID_ARG
+            );
+        }
     }
 
     #[test]
