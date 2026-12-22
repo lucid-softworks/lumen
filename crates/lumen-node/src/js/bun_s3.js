@@ -52,6 +52,17 @@
       return { url: url.href.replace(/\+/g, "%20"), headers: {} };
     }
     const headers = { host };
+    if (presign && method === "PUT") {
+      const { contentLength, ContentLength } = options;
+      const length = contentLength === undefined ? ContentLength : contentLength;
+      if (length !== undefined) {
+        if (!Number.isSafeInteger(length) || length < 0 ||
+            (ContentLength !== undefined && ContentLength !== length)) {
+          throw s3Error("ERR_S3_INVALID_SIGNATURE", "Expected a single non-negative integer content length");
+        }
+        headers["content-length"] = String(length);
+      }
+    }
     if (options.type) headers["content-type"] = String(options.type);
     if (options.acl) headers["x-amz-acl"] = String(options.acl);
     if (config.sessionToken && !presign) headers["x-amz-security-token"] = config.sessionToken;
