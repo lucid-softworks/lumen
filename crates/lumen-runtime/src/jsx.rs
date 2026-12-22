@@ -69,10 +69,23 @@ impl T {
 
     /// Scan JavaScript, copying it to the output and lowering any JSX it contains, until `stop`.
     fn scan_js(&mut self, stop: Stop) -> Result<(), String> {
+        let mut depth = 0usize;
         while !self.done() {
             let ch = self.cur();
             match ch {
-                '}' if stop == Stop::Brace => return Ok(()),
+                // Object literals and callback blocks inside an expression
+                // container can close before the container itself.
+                '}' if stop == Stop::Brace && depth == 0 => return Ok(()),
+                '{' | '}' if stop == Stop::Brace => {
+                    if ch == '{' {
+                        depth += 1;
+                        self.prev = Prev::Start;
+                    } else {
+                        depth -= 1;
+                        self.prev = Prev::Value;
+                    }
+                    self.bump_copy();
+                }
                 '/' if self.at(1) == '/' => self.copy_line_comment(),
                 '/' if self.at(1) == '*' => self.copy_block_comment(),
                 '/' if self.prev == Prev::Start => self.copy_regex(),
@@ -625,6 +638,14 @@ mod tests {
         assert_eq!(
             t("<p>{name}!</p>"),
             r#"React.createElement("p", null, name, "!")"#
+        );
+    }
+
+    #[test]
+    fn nested_braces_in_attributes_and_children() {
+        assert_eq!(
+            t("<p style={{x:1}}>{inc({n:41})}</p>"),
+            r#"React.createElement("p", { style: {x:1} }, inc({n:41}))"#
         );
     }
 
