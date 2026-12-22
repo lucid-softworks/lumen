@@ -47,6 +47,11 @@
         function bind(key, get) {
           Object.defineProperty(ns, key, {enumerable: true, get});
         }
+        // Preserve getter identity across re-export paths. A diamond reaching
+        // the same binding is unambiguous even if it goes through two barrels.
+        function binding(obj, key) {
+          return Object.getOwnPropertyDescriptor(obj, key)?.get ?? (() => obj[key]);
+        }
         function evaluate() {
           return run({
             deps: deps.map(dep => dep.ns),
@@ -55,9 +60,22 @@
               if (!(name in obj)) throw new SyntaxError("Missing export " + name + " imported by " + filename);
               return obj[name];
             },
-            star(obj) {
-              for (const key of Object.keys(obj))
-                if (key !== "default" && !(key in ns)) bind(key, () => obj[key]);
+            forward(key, obj, name) {
+              bind(key, binding(obj, name));
+            },
+            stars(sources) {
+              const candidates = new Map();
+              for (const obj of sources) {
+                for (const key of Object.keys(obj)) {
+                  if (key === "default" || Object.hasOwn(ns, key)) continue;
+                  const get = binding(obj, key);
+                  const prior = candidates.get(key);
+                  candidates.set(key, prior === undefined || prior === get ? get : null);
+                }
+              }
+              for (const [key, get] of candidates) {
+                if (get !== null) bind(key, get);
+              }
             },
             meta: {filename, dirname, url: "file://" + filename, main: entries.includes(id)},
             lazy(index) {

@@ -72,6 +72,7 @@ impl Engine {
         let mut lazy = Vec::new();
         let mut imports = String::new();
         let mut exports = String::new();
+        let mut stars = Vec::new();
         let mut code = String::with_capacity(src.len());
         let mut cursor = 0;
         for (stmt, range) in body.iter().zip(ranges) {
@@ -116,7 +117,7 @@ impl Engine {
                     if let Some(name) = exported {
                         export(name, &dep);
                     } else {
-                        writeln!(imports, "{h}.star({dep});").unwrap();
+                        stars.push(dep);
                     }
                     code.push(';');
                     continue;
@@ -125,11 +126,17 @@ impl Engine {
                     let dep = format!("{h}.deps[{}]", deps.len());
                     if let Some(s) = source {
                         deps.push(s.to_string());
-                    }
-                    for spec in specs {
-                        if source.is_some() {
-                            export(&spec.exported, &format!("{dep}[{}]", quote(&spec.local)));
-                        } else {
+                        for spec in specs {
+                            writeln!(
+                                exports,
+                                "{h}.forward({}, {dep}, {});",
+                                quote(&spec.exported),
+                                quote(&spec.local)
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        for spec in specs {
                             export(&spec.exported, &spec.local);
                         }
                     }
@@ -177,6 +184,10 @@ impl Engine {
             }
         }
         code.push_str(&src[cursor..]);
+        // Explicit bindings take precedence regardless of declaration order.
+        if !stars.is_empty() {
+            writeln!(exports, "{h}.stars([{}]);", stars.join(",")).unwrap();
+        }
         let prefix = if body_has_tla(&body) { "async " } else { "" };
         Ok(Some((
             format!("{prefix}function({h}){{\n\"use strict\";\n{exports}{imports}{code}\n}}"),

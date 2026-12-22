@@ -1210,3 +1210,64 @@ fn compile_help_and_target_options_describe_native_mode() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported target"));
     }
 }
+
+#[test]
+fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        ("a.mjs", "export const x = 1; export const onlyA = 42;"),
+        ("b.mjs", "export const x = 2;"),
+        (
+            "barrel.mjs",
+            "export * from './a.mjs'; export * from './b.mjs';",
+        ),
+        (
+            "reverse.mjs",
+            "export * from './b.mjs'; export * from './a.mjs';",
+        ),
+        (
+            "explicit.mjs",
+            "export * from './b.mjs'; export * from './a.mjs'; export {x} from './a.mjs';",
+        ),
+        ("left.mjs", "export * from './a.mjs';"),
+        ("right.mjs", "export {x} from './a.mjs';"),
+        (
+            "diamond.mjs",
+            "export * from './left.mjs'; export * from './right.mjs';",
+        ),
+        (
+            "named.mjs",
+            "import {x} from './barrel.mjs'; console.log(x);",
+        ),
+        (
+            "main.mjs",
+            r#"
+            import * as ns from "./barrel.mjs";
+            import * as reverse from "./reverse.mjs";
+            import {x} from "./explicit.mjs";
+            import {x as shared} from "./diamond.mjs";
+            console.log(Object.hasOwn(ns, "x"), Object.hasOwn(reverse, "x"), ns.onlyA, x, shared);
+            try { await import("./named.mjs"); } catch (e) { console.log(e.name); }
+        "#,
+        ),
+    ]);
+    for (entry, output) in [("src/main.mjs", "bundle.js"), ("src/named.mjs", "named.js")] {
+        let build = dir.cli(&["build", entry, "-o", output]);
+        assert!(build.status.success(), "{build:?}");
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "false false 42 1 1\nSyntaxError"
+    );
+    let named = dir.cli(&["named.js"]);
+    assert!(!named.status.success(), "{named:?}");
+    assert!(
+        String::from_utf8_lossy(&named.stderr).contains("SyntaxError"),
+        "{named:?}"
+    );
+}

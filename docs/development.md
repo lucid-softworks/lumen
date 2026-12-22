@@ -270,7 +270,9 @@ Use either form of `build`. By default the JavaScript goes to stdout.
 `-o` and `--outfile` create a new file and refuse to replace one. When the
 bundle runs, it starts entries in command-line order, shares a module cache,
 and evaluates shared dependencies once. Repeating a failed dynamic ES module
-import rejects with the original error. Building does not run application code.
+import rejects with the original error. If two `export *` sources provide different
+bindings under one name, the namespace omits that name and a named import
+throws `SyntaxError`. An explicit export resolves the conflict. Building does not run application code.
 
 Experimental `compile` is shorthand for `build --compile --native`.
 Both use the same module preparation, native compiler and target linker.
