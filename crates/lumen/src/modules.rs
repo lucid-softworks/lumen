@@ -1640,6 +1640,21 @@ impl Interp {
         self.finish_import(fetched, attr_type, defer)
     }
 
+    /// Give a freshly compiled runner its own loader. Escaping closures retain
+    /// this scope, without changing the loader of the surrounding module.
+    #[cfg(feature = "embed")]
+    pub fn set_function_import_hook(&mut self, runner: &Value, hook: Value) {
+        use crate::value::Callable;
+        let Some(obj) = runner.as_obj() else { return };
+        let mut b = obj.borrow_mut();
+        let Callable::User(user) = &b.call else {
+            return;
+        };
+        let env = new_scope(Some(user.env.clone()));
+        crate::eval::bind(&env, "%importhook%", hook);
+        b.call = Callable::user(user.func.clone(), env);
+    }
+
     #[cfg(feature = "embed")]
     pub fn set_dynamic_import_hook(&mut self, hook: Value) {
         self.host_state.put(DynamicImportHook(hook));
