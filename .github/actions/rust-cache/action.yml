@@ -1,0 +1,61 @@
+name: Rust compiler cache
+description: Restore compatible kache snapshots and refresh them from successful main builds.
+inputs:
+  variant:
+    description: Build target, profile and feature selection
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: identity
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+        MANIFESTS: ${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', '.cargo/**') }}
+      run: |
+        # The snapshot is a store of content-addressed compilations. Kache
+        # still checks each rustc invocation, including features and sources.
+        interpreter=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then interpreter=python; fi
+        "$interpreter" -I - <<'PY'
+        import hashlib
+        import json
+        import os
+        import subprocess
+
+        flags = {k: v for k, v in os.environ.items()
+                 if k.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))
+                 or k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "MANIFESTS")}
+        identity = hashlib.sha256(json.dumps(flags, sort_keys=True).encode())
+        for tool in ("rustc", "cargo"):
+            identity.update(subprocess.check_output([tool, "-vV"]))
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"prefix=kache-2.1.1-{os.environ['VARIANT']}-{os.environ['RUNNER_OS']}-"
+                  f"{os.environ['RUNNER_ARCH']}-{identity.hexdigest()}-", file=output)
+        PY
+    - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+      with:
+        version: '2.1.1'
+        github-cache: false
+        cache-dir: ${{ runner.temp }}/kache
+        cache-executables: ${{ inputs.variant == 'jit' }}
+        max-size: '2GiB'
+        pr-comment: false
+    # Fork and same-repository PRs consume main's snapshots. Avoid uploading
+    # gigabytes per merge ref that other PRs will never be able to restore.
+    - if: env.KACHE_CACHE_DIR != '' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ env.KACHE_CACHE_DIR }}
+        key: ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-
+          ${{ steps.identity.outputs.prefix }}
+    - if: env.KACHE_CACHE_DIR != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ env.KACHE_CACHE_DIR }}
+        key: ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-
+          ${{ steps.identity.outputs.prefix }}
