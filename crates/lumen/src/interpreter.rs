@@ -2395,6 +2395,18 @@ impl Interp {
             .map_err(abrupt_value)
     }
 
+    /// The target of a proxy, or `null` once it has been revoked. `None` for any other value.
+    /// Hosts need this to describe a proxy without running its traps, as Node's inspect does.
+    pub fn proxy_target_value(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        let (target, handler) = self.proxy_at(object)?;
+        Some(if matches!(handler, Value::Null) {
+            Value::Null
+        } else {
+            target
+        })
+    }
+
     /// Whether `v` has Proxy exotic behavior. Hosts need this for Node's
     /// `util.types.isProxy()`; exposing the predicate avoids leaking proxy targets or handlers.
     pub fn is_proxy_value(&self, v: &Value) -> bool {

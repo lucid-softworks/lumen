@@ -792,6 +792,9 @@ fn global_console_formats_its_arguments() {
         const array = [];
         Object.defineProperty(array, 0, { enumerable: true, get() { throw Error("ran"); } });
         console.log(array);
+        console.log(new Proxy({ a: 1 }, { get() { throw Error("ran"); } }));
+        const { inspect } = require("node:util");
+        console.log({ [inspect.custom](depth, options, inspect) { return `<${options.stylize(inspect([depth]))}>`; } });
         "#,
     );
     assert_eq!(
@@ -807,6 +810,8 @@ fn global_console_formats_its_arguments() {
             "out [ 1 ]",
             "{ constructor: [Getter] }",
             "[ [Getter] ]",
+            "{ a: 1 }",
+            "<[ 2 ]>",
         ]
     );
     assert_eq!(err.lines(), ["  careful!"]);
