@@ -72,8 +72,10 @@ function makeReadable(childId, which, onIpcMessage) {
 }
 
 function makeWritable(childId) {
-  const { Writable } = __builtins.get("stream");
-  const stream = new Writable({
+  // Child stdin is a socket with the readable side disabled. Keep the
+  // readable encoding independent from the encoding used by write().
+  const { Duplex, Writable } = __builtins.get("stream");
+  const stream = new Duplex({
     write(chunk, enc, cb) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8");
       __child.write(childId, bytes, () => cb(), (e) => cb(e));
@@ -83,6 +85,9 @@ function makeWritable(childId) {
       cb();
     },
   });
+  stream.readable = false;
+  stream._readableState.ended = true;
+  stream.destroy = Writable.prototype.destroy;
   return pipeHandle(stream, childId, 0);
 }
 
