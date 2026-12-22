@@ -825,6 +825,12 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         .write_all(resp.as_bytes())
         .map_err(|e| ctx.make_error("Error", format!("WebSocket upgrade: handshake write: {e}")))?;
 
+    // The reader blocks until the peer sends something. It gets a handle of its own, so that a send
+    // or close on the loop thread does not wait for the lock it holds meanwhile.
+    let read_half = stream
+        .try_clone()
+        .map_err(|e| ctx.make_error("Error", format!("WebSocket upgrade: {e}")))?;
+    let read_half = SharedStream(Arc::new(Mutex::new(Box::new(read_half))));
     let writer = SharedStream(Arc::new(Mutex::new(Box::new(stream))));
 
     let id = {
@@ -846,7 +852,7 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
     };
 
     let reader = WsReader {
-        stream: BufReader::new(writer.clone()),
+        stream: BufReader::new(read_half),
         writer,
         mask_seed: 0,
         masked: false,
