@@ -527,6 +527,18 @@ function runPipeline(args, cb, drainOutput) {
   const parts = args.flat();
   if (parts.length < 2) throw new Error("pipeline requires at least 2 streams");
 
+  // Validate every receiving stage before pipe() installs listeners or starts
+  // flowing. An empty source still needs a destination with end().
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (typeof part === "function") continue;
+    if (typeof part?.write !== "function" || typeof part.end !== "function") {
+      const err = new TypeError("The pipeline destination must be a writable stream");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+  }
+
   const nodes = [];
   let done = false;
   const finish = (err) => {
