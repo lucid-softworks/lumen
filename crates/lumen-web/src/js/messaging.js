@@ -91,6 +91,8 @@ class MessagePort extends EventTarget {
     this._queue = [];
     this._started = false;
     this._closed = false;
+    this._pending = 0; // messages start() has scheduled but not dispatched yet
+    this._closing = false; // the other port closed, but this one still has messages to deliver
   }
   postMessage(message, options) {
     if (this._closed) return;
@@ -110,14 +112,33 @@ class MessagePort extends EventTarget {
     if (this._started || this._closed) return;
     this._started = true;
     const queued = this._queue.splice(0);
+    this._pending = queued.length;
     for (const data of queued) {
-      setTimeout(() => this._dispatch(data), 0);
+      setTimeout(() => {
+        this._dispatch(data);
+        this._pending--;
+        if (this._closing && this._pending === 0) setTimeout(() => this._otherClosed(), 0);
+      }, 0);
     }
   }
   close() {
+    if (this._closed) return;
     this._closed = true;
-    if (this._other) this._other._other = null;
+    const other = this._other;
     this._other = null;
+    setTimeout(() => this.dispatchEvent(new Event("close")), 0);
+    if (other) {
+      other._other = null;
+      // Runs after the timers that deliver messages posted before the close.
+      setTimeout(() => other._otherClosed(), 0);
+    }
+  }
+  _otherClosed() {
+    if (this._closed) return;
+    this._closing = this._queue.length > 0 || this._pending > 0;
+    if (this._closing) return; // called again once the last message is delivered
+    this._closed = true;
+    this.dispatchEvent(new Event("close"));
   }
   _deliver(data) {
     if (this._closed) return;
@@ -136,6 +157,7 @@ class MessagePort extends EventTarget {
 }
 defineEventHandler(MessagePort.prototype, "message", (port) => port.start());
 defineEventHandler(MessagePort.prototype, "messageerror");
+defineEventHandler(MessagePort.prototype, "close");
 
 class MessageChannel {
   constructor() {

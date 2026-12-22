@@ -196,7 +196,8 @@ fn query_server(ns: IpAddr, packet: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Parse the answer section, returning the records that match `qtype`.
+/// Parse the answer section, returning the records that match `qtype`. A successful response
+/// without any is the "no data" error, as in c-ares.
 fn parse_answers(buf: &[u8], qtype: u16) -> Result<Vec<Rec>, String> {
     if buf.len() < 12 {
         return Err("short DNS response".to_string());
@@ -237,6 +238,9 @@ fn parse_answers(buf: &[u8], qtype: u16) -> Result<Vec<Rec>, String> {
             }
         }
         pos = rdata_start + rdlen;
+    }
+    if out.is_empty() {
+        return Err("NODATA".to_string());
     }
     Ok(out)
 }
@@ -411,6 +415,8 @@ fn dns_error(ctx: &mut Ctx, message: &str) -> Value {
     let err = ctx.make_error("Error", message.to_string());
     let code = if message.contains("NXDOMAIN") || message.contains("no matching") {
         "ENOTFOUND"
+    } else if message == "NODATA" {
+        "ENODATA"
     } else if message.contains("timed out") || message.contains("timeout") {
         "ETIMEOUT"
     } else {
@@ -418,4 +424,40 @@ fn dns_error(ctx: &mut Ctx, message: &str) -> Value {
     };
     let _ = ctx.set_member(&err, "code", Value::str(code));
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A response to `build_query("x.test", 15)` with the given rcode and answer records.
+    fn response(rcode: u8, answers: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut buf = build_query("x.test", 15);
+        buf[2] = 0x81;
+        buf[3] = 0x80 | rcode;
+        buf[7] = answers.len() as u8;
+        for (rtype, rdata) in answers {
+            buf.extend_from_slice(&[0xC0, 12]); // pointer to the question's name
+            buf.extend_from_slice(&rtype.to_be_bytes());
+            buf.extend_from_slice(&[0, 1, 0, 0, 0, 60]); // class IN, TTL
+            buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            buf.extend_from_slice(rdata);
+        }
+        buf
+    }
+
+    #[test]
+    fn responses_without_matching_records_are_errors() {
+        let mx: &[u8] = &[0, 10, 1, b'm', 0];
+        assert_eq!(
+            parse_answers(&response(0, &[(15, mx)]), 15).unwrap().len(),
+            1
+        );
+        let error = |buf: Vec<u8>| parse_answers(&buf, 15).err();
+        assert_eq!(error(response(0, &[])).as_deref(), Some("NODATA"));
+        // Only a CNAME, no MX.
+        let cname: &[u8] = &[1, b'c', 0];
+        assert_eq!(error(response(0, &[(5, cname)])).as_deref(), Some("NODATA"));
+        assert_eq!(error(response(3, &[])).as_deref(), Some("NXDOMAIN"));
+    }
 }

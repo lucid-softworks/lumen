@@ -130,14 +130,17 @@ function fsError(code, syscall, path, extra) {
   return err;
 }
 
-// Map a Node open-flags string (or numeric flag) to lumen-fs's r/w/a/r+/w+/a+ mode. The
-// exclusive ('x') and sync ('s') qualifiers are accepted but not separately enforced (lumen-fs
-// has no O_EXCL); the read/write/append intent is honoured.
+// Preserve exclusive creation through to the native open operation.
 function flagToMode(flags) {
   if (flags == null) return "r";
   if (typeof flags === "number") {
     const c = nodeFs.constants;
     const rw = flags & 3; // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
+    if ((flags & c.O_CREAT) && (flags & c.O_EXCL)) {
+      if (rw === 0) return "rx";
+      const mode = flags & c.O_APPEND ? "ax" : "wx";
+      return rw === 1 ? mode : mode + "+";
+    }
     if (flags & c.O_APPEND) return rw === 0 ? "a" : "a+";
     if (flags & c.O_TRUNC || flags & c.O_CREAT) return rw === 2 ? "w+" : "w";
     if (rw === 2) return "r+";
@@ -146,10 +149,14 @@ function flagToMode(flags) {
   switch (String(flags)) {
     case "r": case "rs": return "r";
     case "r+": case "rs+": return "r+";
-    case "w": case "wx": return "w";
-    case "w+": case "wx+": return "w+";
-    case "a": case "ax": return "a";
-    case "a+": case "ax+": return "a+";
+    case "w": return "w";
+    case "wx": case "xw": return "wx";
+    case "w+": return "w+";
+    case "wx+": case "xw+": return "wx+";
+    case "a": return "a";
+    case "ax": case "xa": return "ax";
+    case "a+": return "a+";
+    case "ax+": case "xa+": return "ax+";
     default: return "r";
   }
 }

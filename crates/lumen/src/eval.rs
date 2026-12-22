@@ -2318,11 +2318,14 @@ impl Interp {
                 #[cfg(feature = "embed")]
                 if let Some(target) = b.vars.get("%sandbox%") {
                     let target = target.value.clone();
-                    let receiver = obj.clone();
                     let script_vars = b.parent.clone();
+                    let receiver = b.vars.get("%contextGlobal%").unwrap().value.clone();
                     drop(b);
                     if self.js_has_property(&target, name)? {
                         return Ok((self.get_member(&target, name)?, Some(receiver)));
+                    }
+                    if name == "globalThis" {
+                        return Ok((receiver.clone(), Some(receiver)));
                     }
                     let global = Value::Obj(self.global.clone());
                     if self.js_has_property(&global, name)? {
@@ -4210,6 +4213,7 @@ impl Interp {
         sandbox: &Value,
         names: &Value,
         hook: &Value,
+        context_global: &Value,
     ) -> Result<Value, Value> {
         let body = crate::parser::parse_script(code, false)
             .map_err(|e| self.make_error("SyntaxError", e.message))?;
@@ -4217,6 +4221,7 @@ impl Interp {
         let vars = new_var_scope(Some(self.global_env.clone()));
         let object = new_with_scope(vars.clone(), proxy.clone());
         bind(&object, "%sandbox%", sandbox.clone());
+        bind(&object, "%contextGlobal%", context_global.clone());
         let lex = new_scope(Some(object));
         self.eval_declaration_instantiation(&body, &vars, &lex, strict)
             .map_err(abrupt_value)?;
@@ -4243,7 +4248,7 @@ impl Interp {
             self.set_member(names, &name, Value::Bool(true))
                 .map_err(abrupt_value)?;
         }
-        bind(&vars, "this", proxy.clone());
+        bind(&vars, "this", context_global.clone());
         if !matches!(hook, Value::Undefined) {
             bind(&vars, "%importhook%", hook.clone());
         }

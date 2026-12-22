@@ -658,8 +658,9 @@
 }
 
 // ---- node:string_decoder ----------------------------------------------------------------------
-// Streaming multibyte-safe decode (a chunk can split a UTF-8 sequence). Backed by TextDecoder's
-// own streaming mode for utf-8; other encodings fall back to Buffer.toString per-chunk.
+// Streaming multibyte-safe decode (a chunk can split a character). Backed by TextDecoder's own
+// streaming mode for utf-8. UTF-16LE and base64 hold incomplete units back for the next chunk;
+// the remaining encodings map every byte on its own, so Buffer.toString per-chunk is enough.
 {
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
@@ -668,16 +669,29 @@
     this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
     this._utf8 = this.encoding === "utf8";
     if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
+    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
+    this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    return Buffer.from(buffer).toString(this.encoding);
+    const bytes = Buffer.from(buffer);
+    if (this._unit === 1) return bytes.toString(this.encoding);
+    const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
+    let end = data.length - (data.length % this._unit);
+    // A high surrogate waits for its low half.
+    if (this._utf16 && end > 0 && (data[end - 1] & 0xfc) === 0xd8) end -= 2;
+    this._pending = Buffer.from(data.subarray(end));
+    return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
     let out = "";
     if (buffer && buffer.length) out += this.write(buffer);
-    if (this._utf8) out += this._dec.decode();
-    return out;
+    if (this._utf8) return out + this._dec.decode();
+    // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
+    const left = this._pending;
+    this._pending = Buffer.alloc(0);
+    return out + left.toString(this.encoding, 0, this._utf16 ? left.length & ~1 : left.length);
   };
   __builtins.set("string_decoder", { StringDecoder });
 }

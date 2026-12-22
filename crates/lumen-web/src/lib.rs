@@ -102,6 +102,7 @@ pub fn extension() -> Extension {
                 "__http_server",
                 ops![
                     "listen" (3) => server::op_server_listen,
+                    "setRef" (2) => server::op_server_ref,
                     "respond" (7) => server::op_server_respond,
                     "close" (1) => server::op_server_close,
                     "closeConnections" (1) => server::op_server_close_connections,
@@ -451,6 +452,14 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
     let headers = read_header_pairs(ctx, args.get(2).unwrap_or(&Value::Undefined))?;
+    let address = match args.get(6) {
+        Some(Value::Str(ip)) => Some(
+            ip.as_str()
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| ctx.make_error("TypeError", "Invalid connection address"))?,
+        ),
+        _ => None,
+    };
     let body = match args.get(3) {
         None | Some(Value::Undefined) | Some(Value::Null) => None,
         Some(v) => match ctx.typed_array_bytes(v) {
@@ -471,7 +480,13 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         .expect("runtime installs the spawn handle")
         .clone();
     spawn.spawn_blocking(id, move || {
-        Box::new(http::request(&method, &target, &headers, body.as_deref()))
+        Box::new(http::request(
+            &method,
+            &target,
+            &headers,
+            body.as_deref(),
+            address,
+        ))
     });
     Ok(Value::Undefined)
 }

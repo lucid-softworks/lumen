@@ -43,11 +43,19 @@ Event.AT_TARGET = 2;
 Event.BUBBLING_PHASE = 3;
 
 class CustomEvent extends Event {
+  #detail;
   constructor(type, init = {}) {
+    if (arguments.length === 0) {
+      throw new TypeError("CustomEvent constructor requires a type");
+    }
     super(type, init);
-    this.detail = init && "detail" in init ? init.detail : null;
+    this.#detail = (init && "detail" in init ? init.detail : null) ?? null;
+  }
+  get detail() {
+    return this.#detail;
   }
 }
+Object.defineProperty(CustomEvent.prototype, "detail", { enumerable: true });
 
 const dispatchingEvents = new WeakSet();
 
@@ -129,11 +137,14 @@ class EventTarget {
 }
 
 const kSignalCreate = Symbol("AbortSignal-internal-create");
+// Signals the constructor has initialized: `instanceof` also accepts Object.create(prototype).
+const abortSignals = new WeakSet();
 
 class AbortSignal extends EventTarget {
   constructor(token) {
     if (token !== kSignalCreate) throw new TypeError("Illegal constructor");
     super();
+    abortSignals.add(this);
     this.aborted = false;
     this.reason = undefined;
     this.onabort = null;

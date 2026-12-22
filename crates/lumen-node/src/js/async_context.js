@@ -331,7 +331,7 @@ const __asyncContext = (() => {
     bind(callback, thisArg) {
       checkFunction(callback);
       const resource = this;
-      const fixedThis = arguments.length > 1;
+      const fixedThis = thisArg !== undefined;
       function bound(...args) {
         return resource.runInAsyncScope(callback, fixedThis ? thisArg : this, ...args);
       }
@@ -401,7 +401,7 @@ const __asyncContext = (() => {
       checkFunction(callback, "callback");
       const previous = ops.capture();
       const context = new Map(currentStores());
-      context.delete(this);
+      context.set(this, undefined);
       ops.exchange(context);
       try {
         return Reflect.apply(callback, null, args);

@@ -709,6 +709,16 @@ impl Interp {
         };
         match loader(specifier, referrer, attr_type) {
             Some(pair) => Ok(pair),
+            // Dot segments in a file URL refer to the containing directory
+            // or its parent. Preserve successful custom loader resolutions.
+            None if matches!(specifier, "." | "..") && referrer.starts_with("file://") => {
+                let error = self.make_error(
+                    "Error",
+                    format!("Directory import '{specifier}' is not supported from {referrer}"),
+                );
+                self.set_member(&error, "code", Value::str("ERR_UNSUPPORTED_DIR_IMPORT"))?;
+                Err(Abrupt::Throw(error))
+            }
             None => Err(self.throw(
                 "TypeError",
                 format!("module not found: {specifier} (imported from {referrer})"),

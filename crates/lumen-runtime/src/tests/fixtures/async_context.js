@@ -30,6 +30,41 @@ storage.run("outer", () => {
 });
 assert.equal(storage.getStore(), undefined);
 
+function checkDefaultValueExit(expectedStore) {
+  const failure = new Error("exit callback");
+  const result = other.exit(value => {
+    assert.equal(other.getStore(), undefined, "exit must suppress defaultValue");
+    assert.equal(storage.getStore(), "companion", "exit must preserve other stores");
+    other.exit(() => assert.equal(other.getStore(), undefined, "nested exit store"));
+    other.run("nested", () => {
+      assert.equal(other.getStore(), "nested");
+      assert.throws(() => other.exit(() => {
+        assert.equal(other.getStore(), undefined, "throwing nested exit store");
+        throw failure;
+      }), error => error === failure);
+      assert.equal(other.getStore(), "nested", "throwing exit must restore nested store");
+    });
+    assert.equal(other.getStore(), undefined, "run must restore the explicit undefined store");
+    return value;
+  }, 42);
+  assert.equal(result, 42, "exit must forward arguments and return the callback result");
+  assert.equal(other.getStore(), expectedStore, "exit must restore caller store");
+  assert.throws(() => other.exit(() => {
+    assert.equal(other.getStore(), undefined, "throwing exit must suppress defaultValue");
+    throw failure;
+  }), error => error === failure);
+  assert.equal(other.getStore(), expectedStore, "throwing exit must restore caller store");
+  assert.equal(storage.getStore(), "companion", "throwing exit must preserve other stores");
+}
+
+storage.run("companion", () => {
+  checkDefaultValueExit("default");
+  other.run("outer", () => checkDefaultValueExit("outer"));
+  other.run(undefined, () => checkDefaultValueExit(undefined));
+  assert.equal(other.getStore(), "default");
+});
+assert.equal(storage.getStore(), undefined);
+
 const resource = storage.run("resource", () => new AsyncResource("ContextTest"));
 assert.equal(storage.run("caller", () => resource.runInAsyncScope(() => storage.getStore())), "resource");
 assert.equal(storage.getStore(), undefined);

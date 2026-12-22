@@ -76,4 +76,65 @@ for (const collision of ['_before', '_after', 'both']) {
     assert.equal(executionAsyncId(), caller);
 }
 hook.disable();
+
+const callSite = { receiver: 'call site' };
+const receiverCases = [
+    { args: [], expected: callSite },
+    { args: [undefined], expected: callSite },
+    ...[null, false, 0, '', { receiver: 'fixed' }].map(value => ({
+        args: [value],
+        expected: value,
+    })),
+];
+
+for (const useStatic of [false, true]) {
+    for (const { args, expected } of receiverCases) {
+        let resource;
+        let shouldThrow = false;
+        const failure = new Error('bound callback');
+
+        function callback(value) {
+            'use strict';
+            assert.equal(this, expected, 'bound callback receiver');
+            assert.equal(value, 7, 'bound callback argument');
+            checkScope(resource, 'bound');
+            storage.run('nested bound', () => {
+                assert.equal(storage.getStore(), 'nested bound');
+                assert.equal(executionAsyncId(), resource.asyncId());
+            });
+            checkScope(resource, 'bound');
+            if (shouldThrow) throw failure;
+            return this;
+        }
+
+        const bound = storage.run('bound', () => {
+            if (useStatic) return AsyncResource.bind(callback, 'BoundTest', ...args);
+            resource = new AsyncResource('BoundTest');
+            return resource.bind(callback, ...args);
+        });
+        if (useStatic) resource = bound.asyncResource;
+        assert.equal(bound.length, 1, 'bound callback arity');
+
+        storage.run('caller', () => {
+            const caller = executionAsyncId();
+            assert.equal(bound.call(callSite, 7), expected, 'bound callback result');
+            assert.equal(storage.getStore(), 'caller');
+            assert.equal(executionAsyncId(), caller);
+            shouldThrow = true;
+            assert.throws(() => bound.call(callSite, 7), error => error === failure);
+            assert.equal(storage.getStore(), 'caller', 'throwing bound callback caller store');
+            assert.equal(executionAsyncId(), caller, 'throwing bound callback caller ID');
+        });
+        assert.equal(storage.getStore(), undefined);
+        resource.emitDestroy();
+    }
+}
+
+function receiver() {
+    'use strict';
+    return this;
+}
+assert.equal(AsyncResource.bind(receiver).call(callSite), callSite);
+assert.equal(AsyncResource.bind(receiver, undefined, undefined).call(123), 123);
+
 console.log(JSON.stringify(events));

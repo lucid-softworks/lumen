@@ -1206,15 +1206,16 @@ __builtins.set("process", globalThis.process);
 // Share setup across root tests. Defer it until synchronous registration
 // finishes and wait for all test bodies before running root cleanup.
 {
-  const before = [], after = [];
+  const before = [], after = [], beforeEach = [], afterEach = [];
   let setup;
   let pending = 0;
+  let queue = Promise.resolve();
   const hookError = error => {
     if (!process.exitCode) process.exitCode = 1;
     console.error("test hook failed:", error);
   };
-  async function runHooks(hooks) {
-    for (const hook of hooks) await hook();
+  async function runHooks(hooks, ctx) {
+    for (const hook of hooks) await hook(ctx);
   }
   async function finish() {
     if (--pending !== 0) return;
@@ -1228,11 +1229,12 @@ __builtins.set("process", globalThis.process);
       setup = Promise.resolve().then(() => runHooks(before));
       setup.catch(hookError);
     }
-    const result = setup.then(() => {
+    const result = queue.then(() => setup).then(() => {
       const running = runTest(name, options, fn);
       running.catch(error => console.error('test "' + name + '" failed:', error && error.message));
       return running;
     });
+    queue = result.then(() => {}, () => {});
     result.then(finish, () => {
       if (!process.exitCode) process.exitCode = 1;
       return finish();
@@ -1270,9 +1272,15 @@ __builtins.set("process", globalThis.process);
       },
     };
     let value;
-    try { if (body) value = await body(context); } catch (error) { record(error); }
+    try {
+      await runHooks(beforeEach, context);
+      if (body) value = await body(context);
+    } catch (error) { record(error); }
     await children;
     for (const hook of cleanup) {
+      try { await hook(context); } catch (error) { record(error); }
+    }
+    for (const hook of afterEach) {
       try { await hook(context); } catch (error) { record(error); }
     }
     if (failed && !options?.todo) throw reason;
@@ -1284,8 +1292,8 @@ __builtins.set("process", globalThis.process);
   test.suite = test.describe;
   test.before = fn => { before.push(fn); };
   test.after = fn => { after.push(fn); };
-  test.beforeEach = () => {};
-  test.afterEach = () => {};
+  test.beforeEach = fn => { if (typeof fn === "function") beforeEach.push(fn); };
+  test.afterEach = fn => { if (typeof fn === "function") afterEach.push(fn); };
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
   __builtins.set("test", test);
 

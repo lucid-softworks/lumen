@@ -10,6 +10,14 @@ function normalizeHeaderName(name) {
   return name.toLowerCase();
 }
 
+// A line break inside a value would start another header on the wire. The value stays out of the
+// message because it may be a credential.
+function normalizeHeaderValue(value) {
+  value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+  if (/[\0\n\r]/.test(value)) throw new TypeError("invalid header value");
+  return value;
+}
+
 class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
@@ -35,7 +43,7 @@ class Headers {
   }
   append(name, value) {
     const key = normalizeHeaderName(name);
-    value = String(value).trim();
+    value = normalizeHeaderValue(value);
     const existing = this._map.get(key);
     this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
   }
@@ -51,7 +59,7 @@ class Headers {
   }
   set(name, value) {
     const key = normalizeHeaderName(name);
-    this._map.set(key, { name: key, value: String(value).trim() });
+    this._map.set(key, { name: key, value: normalizeHeaderValue(value) });
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
@@ -162,7 +170,7 @@ function initBody(owner, body) {
     owner._bodyBytes = new TextEncoder().encode(body);
     contentType = "text/plain;charset=UTF-8";
   } else if (body instanceof URLSearchParams) {
-    owner._bodyBytes = new TextEncoder().encode(body.toString());
+    owner._bodyBytes = new TextEncoder().encode(formEncode(body._list));
     contentType = "application/x-www-form-urlencoded;charset=UTF-8";
   } else {
     owner._bodyBytes = toBodyBytes(body);
@@ -252,8 +260,27 @@ function toBodyBytes(body) {
   if (body instanceof ArrayBuffer) return new Uint8Array(body);
   if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
   if (body instanceof ReadableStream) return drainStreamSync(body);
-  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString());
+  if (body instanceof URLSearchParams) return new TextEncoder().encode(formEncode(body._list));
   return new TextEncoder().encode(String(body));
+}
+
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayGetter = (name) => Object.getOwnPropertyDescriptor(typedArrayPrototype, name).get;
+const typedArrayKind = typedArrayGetter(Symbol.toStringTag);
+const [chunkBuffer, chunkOffset, chunkLength] = ["buffer", "byteOffset", "byteLength"].map(typedArrayGetter);
+const { apply: chunkApply } = Reflect;
+
+// The bytes of a stream chunk. The intrinsic getters look at the typed array itself, so neither a
+// changed prototype nor an own `length` can pass off another kind of view or another range.
+function chunkBytes(chunk) {
+  if (chunkApply(typedArrayKind, chunk, []) !== "Uint8Array") {
+    throw new TypeError("a body ReadableStream chunk must be a Uint8Array");
+  }
+  return new Uint8Array(
+    chunkApply(chunkBuffer, chunk, []),
+    chunkApply(chunkOffset, chunk, []),
+    chunkApply(chunkLength, chunk, []),
+  );
 }
 
 // Read a whole ReadableStream into one Uint8Array *synchronously*. Bodies are buffered, so a stream
@@ -270,11 +297,7 @@ function drainStreamSync(stream) {
       throw new TypeError("a body ReadableStream must produce its data synchronously in this runtime");
     }
     if (r.done) break;
-    let chunk = r.value;
-    if (typeof chunk === "string") chunk = new TextEncoder().encode(chunk);
-    else if (chunk instanceof ArrayBuffer) chunk = new Uint8Array(chunk);
-    else if (ArrayBuffer.isView(chunk)) chunk = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    else if (!(chunk instanceof Uint8Array)) throw new TypeError("ReadableStream chunk is not binary data");
+    const chunk = chunkBytes(r.value);
     parts.push(chunk);
     total += chunk.length;
   }
@@ -314,6 +337,10 @@ const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
+    const { signal } = init;
+    if (signal !== undefined && signal !== null && !abortSignals.has(signal)) {
+      throw new TypeError("Request signal must be an AbortSignal");
+    }
     if (input instanceof Request) {
       this.url = input.url;
       this.method = init.method ? String(init.method).toUpperCase() : input.method;
@@ -325,13 +352,13 @@ class Request {
         this._bodyBytes = input._bodyBytes;
         this[kSourceStream] = input[kSourceStream];
       }
-      this.signal = init.signal || input.signal || null;
+      this.signal = (signal === undefined ? input.signal : signal) ?? null;
     } else {
       this.url = new URL(String(input)).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
-      this.signal = init.signal || null;
+      this.signal = signal ?? null;
     }
     const integrity = init.integrity;
     this[kIntegrity] = integrity === undefined
@@ -383,6 +410,10 @@ class Request {
       serverConnections.set(this, conn);
     }
   }
+  get duplex() {
+    if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
+    return "half";
+  }
   get integrity() { return this[kIntegrity]; }
   get credentials() {
     return this[kCredentials];
@@ -408,6 +439,7 @@ class Request {
     });
   }
 }
+Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 bodyMixin(Request.prototype);
 
 class Response {
@@ -638,7 +670,8 @@ function fetch(input, init = {}) {
         settled = true;
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
-      }
+      },
+      init?.[Symbol.for("lumen.http.connectAddress")]
     );
   });
 }

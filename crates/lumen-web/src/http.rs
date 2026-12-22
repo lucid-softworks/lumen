@@ -52,6 +52,7 @@ pub(crate) fn request(
     target: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    address: Option<std::net::IpAddr>,
 ) -> Result<HttpResponse, FetchError> {
     let mut method = method.to_ascii_uppercase();
     let mut target = target.to_string();
@@ -62,7 +63,15 @@ pub(crate) fn request(
             "http" | "https" => {}
             other => return Err(format!("fetch: unsupported scheme '{other}'").into()),
         }
-        let response = one_request(&method, &u, headers, body.as_deref())?;
+        let response = one_request(&method, &u, headers, body.as_deref(), address)?;
+        // A pinned Node request must return redirects to the caller. Never
+        // reuse a checked address for another origin or resolve a new one.
+        if address.is_some() {
+            return Ok(HttpResponse {
+                url: u.href(),
+                ..response
+            });
+        }
         match response.status {
             301 | 302 | 303 | 307 | 308 => {
                 let Some(location) = header(&response.headers, "location") else {
@@ -103,8 +112,9 @@ fn one_request(
     u: &url::Url,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    address: Option<std::net::IpAddr>,
 ) -> Result<HttpResponse, FetchError> {
-    exchange(method, u, headers, body, connect(u, None)?, None).map_err(Into::into)
+    exchange(method, u, headers, body, connect(u, None, address)?, None).map_err(Into::into)
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
@@ -153,8 +163,19 @@ fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, FetchEr
     Ok(stream)
 }
 
-fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, FetchError> {
-    let stream = tcp(u, pool)?;
+fn connect(
+    u: &url::Url,
+    pool: Option<&RegistryClient>,
+    address: Option<std::net::IpAddr>,
+) -> Result<Connection, FetchError> {
+    // Only override the TCP destination. Keep the URL host for TLS and Host.
+    let stream = if let Some(ip) = address {
+        let mut destination = u.clone();
+        destination.host = ip.to_string();
+        tcp(&destination, pool)?
+    } else {
+        tcp(u, pool)?
+    };
     let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
         let host = u.host.trim_matches(['[', ']']);
         Box::new(
@@ -200,7 +221,10 @@ fn exchange(
     );
     let mut have_ua = false;
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("content-length")
+        {
             continue; // we own these
         }
         have_ua |= k.eq_ignore_ascii_case("user-agent");
@@ -215,6 +239,11 @@ fn exchange(
     }
     if let Some(b) = body {
         req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    } else if method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+    {
+        req.push_str("Content-Length: 0\r\n");
     }
     req.push_str("\r\n");
 
@@ -534,7 +563,7 @@ impl RegistryClient {
         if self.multiplex.warm(self, &url) {
             return;
         }
-        if let Ok(conn) = connect(&url, Some(self)) {
+        if let Ok(conn) = connect(&url, Some(self), None) {
             self.idle
                 .lock()
                 .unwrap()
@@ -650,13 +679,13 @@ impl RegistryClient {
         let response = match cached {
             Some(conn) => match receive(conn) {
                 Err(_) if consumer.is_some() => {
-                    send(connect(&url, Some(self))?, &mut |r, coding| {
+                    send(connect(&url, Some(self), None)?, &mut |r, coding| {
                         consumer.take().unwrap()(r, coding)
                     })?
                 }
                 result => result?,
             },
-            None => receive(connect(&url, Some(self))?)?,
+            None => receive(connect(&url, Some(self), None)?)?,
         };
         if response.status != 200 {
             return Err(format!("{target}: HTTP {}", response.status));
@@ -787,7 +816,7 @@ mod tests {
     #[test]
     #[ignore = "requires external network and a system OpenSSL trust store"]
     fn https_uses_verified_tls() {
-        let response = request("GET", "https://example.com/", &[], None).unwrap();
+        let response = request("GET", "https://example.com/", &[], None, None).unwrap();
         assert_eq!(response.status, 200);
     }
 }
