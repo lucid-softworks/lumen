@@ -658,7 +658,13 @@ function parseEnv(content) {
     const quote = content[i];
     if (quote === '"' || quote === "'" || quote === "`") {
       i++;
-      while (i < n && content[i] !== quote) {
+      while (i < n) {
+        if (content[i] === quote) {
+          // An inner quote is part of the value unless it ends the assignment.
+          let end = i + 1;
+          while (content[end] === " " || content[end] === "\t") end++;
+          if (end === n || content[end] === "\r" || content[end] === "\n" || content[end] === "#") break;
+        }
         if (quote === '"' && content[i] === "\\" && i + 1 < n) {
           const next = content[i + 1];
           value += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
@@ -667,6 +673,7 @@ function parseEnv(content) {
         }
         value += content[i++];
       }
+      if (i === n) throw new SyntaxError("Unterminated quoted value for " + key);
       i++; // closing quote
     } else {
       while (i < n && content[i] !== "\n") value += content[i++];
