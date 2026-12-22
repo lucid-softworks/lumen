@@ -54,6 +54,11 @@ fn pathname_setter_only_changes_the_path() {
         assert.strictEqual(set("https://x.com/a?q", "b?c#d"), "https://x.com/b%3Fc%23d?q");
         assert.strictEqual(set("https://x.com/a?q", ""), "https://x.com/?q");
         assert.strictEqual(set("https://x.com/a", "/b/../c//d"), "https://x.com/c//d");
+        assert.strictEqual(set("https://x.com/a", "a "), "https://x.com/a%20");
+        assert.strictEqual(set("https://x.com/a?q", "a "), "https://x.com/a%20?q");
+        assert.strictEqual(set("https://x.com/a", " a b"), "https://x.com/%20a%20b");
+        assert.strictEqual(set("https://x.com/a", "%20 %zz"), "https://x.com/%20%20%zz");
+        assert.strictEqual(set("https://x.com/a", "a\u0001\u007f\u0085"), "https://x.com/a%01%7F%C2%85");
         assert.strictEqual(set("https://x.com/a", undefined), "https://x.com/undefined");
         assert.strictEqual(set("https://x.com/a", null), "https://x.com/null");
         assert.strictEqual(set("mailto:a@b.c", "/d"), "mailto:a@b.c");

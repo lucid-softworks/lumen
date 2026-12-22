@@ -213,6 +213,8 @@ class URL {
     if (host === "" && scheme !== "file" && !path.startsWith("/")) return;
     // The value is only ever a path: it must not run into the host, the query or the fragment.
     v = v.replace(/[\t\n\r]/g, "").replace(/\?/g, "%3F").replace(/#/g, "%23");
+    // Parsing the new URL trims spaces and control characters from its end, so they have to be encoded by then.
+    v = v.replace(/[\x00-\x20\x7f-\x9f]/g, encodeURIComponent);
     this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
