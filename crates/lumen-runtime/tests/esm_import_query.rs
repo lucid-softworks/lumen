@@ -34,7 +34,8 @@ fn dynamic_import_preserves_query_in_module_identity() {
             r#"
             import { tag as staticTag } from "./helper.mjs";
             globalThis.__loads = 0;
-            const entryMeta = [import.meta.url, import.meta.filename, import.meta.dirname];
+            const entryUrl = new URL(import.meta.url);
+            const entryMeta = [entryUrl.pathname.endsWith("/project%231/entry.mjs"), import.meta.filename, import.meta.dirname];
             const sibling = await import("./helper.mjs");
             const plain1 = await import("./mod.mjs");
             const plain2 = await import("./mod.mjs");
@@ -43,6 +44,7 @@ fn dynamic_import_preserves_query_in_module_identity() {
             const q2 = await import("./mod.mjs?i=2");
             const qMeta = await import("./mod.mjs?i=a/b#tag");
             const fromQuery = await qMeta.loadHelper();
+            const parsedUrl = new URL(qMeta.meta[0]);
             export default JSON.stringify({
               entryMeta,
               staticTag,
@@ -51,7 +53,8 @@ fn dynamic_import_preserves_query_in_module_identity() {
               plain: [plain1.count, plain2.count, plain1.helper],
               q1: [q1a.count, q1b.count, q1a.helper],
               q2: [q2.count, q2.helper],
-              meta: qMeta.meta,
+              urlParts: [parsedUrl.pathname.endsWith("/project%231/mod.mjs"), parsedUrl.search, parsedUrl.hash],
+              fsMeta: [qMeta.meta[1], qMeta.meta[2]],
             });
             "#,
             &entry_path,
@@ -63,7 +66,7 @@ fn dynamic_import_preserves_query_in_module_identity() {
         panic!("expected string result");
     };
     let expected = format!(
-        r#"{{"entryMeta":["file://{entry_path}","{entry_path}","{dir_canonical}"],"staticTag":"helper","siblingTag":"helper","fromQueryTag":"helper","plain":[1,1,"helper"],"q1":[2,2,"helper"],"q2":[3,"helper"],"meta":["file://{mod_path}?i=a/b#tag","{mod_path}","{dir_canonical}"]}}"#
+        r##"{{"entryMeta":[true,"{entry_path}","{dir_canonical}"],"staticTag":"helper","siblingTag":"helper","fromQueryTag":"helper","plain":[1,1,"helper"],"q1":[2,2,"helper"],"q2":[3,"helper"],"urlParts":[true,"?i=a/b","#tag"],"fsMeta":["{mod_path}","{dir_canonical}"]}}"##
     );
     assert_eq!(&*res, &expected);
 }

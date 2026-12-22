@@ -118,8 +118,13 @@ fn resolve(
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
     // `file://` specifier) to a plain path for the filesystem resolver. Consult `paths` for
     // query/fragment-suffixed keys instead of splitting real `#`/`?` filesystem names.
-    let raw_referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
-    let mapped_referrer = paths.borrow().get(raw_referrer).cloned();
+    let (is_file_url_referrer, raw_referrer) = match referrer.strip_prefix("file://") {
+        Some(rest) => (true, rest),
+        None => (false, referrer),
+    };
+    let mapped_referrer = paths.borrow().get(raw_referrer).cloned().or_else(|| {
+        is_file_url_referrer.then(|| decode_percent(raw_referrer))
+    });
     let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
     let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
     let fragment_start = usize::from(specifier.starts_with('#'));
@@ -135,7 +140,12 @@ fn resolve(
             (path, src)
         } else {
             let key = format!("{path}{suffix}");
-            paths.borrow_mut().insert(key.clone(), path);
+            let encoded_key = format!("{}{suffix}", encode_file_url_path(&path));
+            let mut map = paths.borrow_mut();
+            map.insert(key.clone(), path.clone());
+            if encoded_key != key {
+                map.insert(encoded_key, path);
+            }
             (key, src)
         }
     };
@@ -212,6 +222,45 @@ fn resolve(
     let from = Path::new(referrer).parent()?;
     let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
+}
+
+fn encode_file_url_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if matches!(b, b'%' | b'#' | b'?') || b <= 0x20 || b >= 0x7f {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn decode_percent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).

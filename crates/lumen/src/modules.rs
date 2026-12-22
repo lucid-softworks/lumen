@@ -734,10 +734,18 @@ impl Interp {
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
         let is_path = key.starts_with('/');
-        let url = if is_path {
-            format!("file://{key}")
-        } else {
-            key.to_string()
+        let resolved_path = is_path.then(|| {
+            self.module_path_resolver
+                .as_ref()
+                .and_then(|f| f(key))
+                .unwrap_or_else(|| key.to_string())
+        });
+        let url = match &resolved_path {
+            Some(path) => {
+                let suffix = key.strip_prefix(path.as_str()).unwrap_or("");
+                format!("file://{}{suffix}", encode_file_url_path(path))
+            }
+            None => key.to_string(),
         };
         {
             let mut b = meta.borrow_mut();
@@ -745,20 +753,15 @@ impl Interp {
                 "url",
                 Property::data(Value::from_string(url), true, true, true),
             );
-            if is_path {
-                let path = self
-                    .module_path_resolver
-                    .as_ref()
-                    .and_then(|f| f(key))
-                    .unwrap_or_else(|| key.to_string());
-                b.props.insert(
-                    "filename",
-                    Property::data(Value::from_string(path.clone()), true, true, true),
-                );
+            if let Some(path) = resolved_path {
                 let dir = std::path::Path::new(&path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                b.props.insert(
+                    "filename",
+                    Property::data(Value::from_string(path), true, true, true),
+                );
                 b.props.insert(
                     "dirname",
                     Property::data(Value::from_string(dir), true, true, true),
@@ -2378,4 +2381,19 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
         Stmt::ClassDecl(c) => c.name.clone().into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+fn encode_file_url_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if matches!(b, b'%' | b'#' | b'?') || b <= 0x20 || b >= 0x7f {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
 }
