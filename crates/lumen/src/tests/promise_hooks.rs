@@ -48,7 +48,7 @@ fn lifecycle_traces_match_node_on_every_tier() {
             actual.push_str(&eval(&mut engine, &format!("report('{name}')")));
             actual.push('\n');
         }
-        assert_eq!(actual, EXPECTED, "{tier:?}");
+        assert_eq!(actual, EXPECTED.replace("\r\n", "\n"), "{tier:?}");
     }
 }
 
@@ -84,7 +84,10 @@ fn node_reference_still_matches_saved_trace() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), EXPECTED);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n"),
+        EXPECTED.replace("\r\n", "\n")
+    );
 }
 
 #[test]
