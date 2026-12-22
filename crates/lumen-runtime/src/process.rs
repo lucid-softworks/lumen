@@ -136,6 +136,8 @@ const JS_INIT: &str = r#"(() => {
 
   const makeStream = (writeFn, fd) => ({
     get bytesWritten() { return proc.bytesWritten(fd === 2); },
+    // Output descriptors have no buffered input to return.
+    read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
     isTTY: false,
