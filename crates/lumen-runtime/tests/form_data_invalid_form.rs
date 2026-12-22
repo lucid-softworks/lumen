@@ -3,6 +3,9 @@ use lumen_runtime::{Completion, Runtime};
 #[test]
 fn form_data_rejects_invalid_form_argument() {
     let source = r#"
+        if (FormData.length !== 0) {
+            throw Error(`expected FormData.length === 0, got ${FormData.length}`);
+        }
         // Valid calls: no argument or explicit undefined.
         if ([...new FormData().entries()].length !== 0) {
             throw Error('new FormData() should be empty');
