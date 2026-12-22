@@ -153,10 +153,10 @@ function headerPairs(map) {
   return pairs;
 }
 
-class Server extends EventEmitter {
+class Server extends __builtins.get("net").Server {
   constructor(opts, handler) {
-    super();
     if (typeof opts === "function") { handler = opts; opts = {}; }
+    super(opts);
     if (handler) this.on("request", handler);
     this._lumen = null;
     this.listening = false;
