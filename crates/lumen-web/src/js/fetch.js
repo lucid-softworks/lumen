@@ -315,7 +315,7 @@ class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
     const { signal } = init;
-    if (signal !== undefined && signal !== null && !(signal instanceof AbortSignal)) {
+    if (signal !== undefined && signal !== null && !abortSignals.has(signal)) {
       throw new TypeError("Request signal must be an AbortSignal");
     }
     if (input instanceof Request) {

@@ -129,11 +129,14 @@ class EventTarget {
 }
 
 const kSignalCreate = Symbol("AbortSignal-internal-create");
+// Signals the constructor has initialized: `instanceof` also accepts Object.create(prototype).
+const abortSignals = new WeakSet();
 
 class AbortSignal extends EventTarget {
   constructor(token) {
     if (token !== kSignalCreate) throw new TypeError("Illegal constructor");
     super();
+    abortSignals.add(this);
     this.aborted = false;
     this.reason = undefined;
     this.onabort = null;
