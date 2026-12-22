@@ -1877,6 +1877,27 @@ impl Interp {
         Value::Obj(obj)
     }
     /// Snapshot the current call stack as the `\n    at <fn>` lines for an error's `stack`.
+    // Only inspect the immediate class scope. A nested function must not
+    // inherit its enclosing method's qualifier. Never invoke JS accessors.
+    fn method_class_name(callee: &Gc, call: &Callable) -> Option<Value> {
+        let Callable::User(user) = call else {
+            return None;
+        };
+        let scope = user.env.try_borrow().ok()?;
+        let ctor = if let Some(binding) = scope.vars.get("%thisctor%") {
+            binding.value.as_obj()?
+        } else {
+            // Static class methods have the constructor as their home object.
+            scope.vars.get("%superproto%")?;
+            scope.vars.get("%homeobject%")?.value.as_obj()?
+        };
+        if Rc::ptr_eq(ctor, callee) {
+            return None;
+        }
+        let object = ctor.try_borrow().ok()?;
+        Some(object.props.get("name")?.value())
+    }
+
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
@@ -1908,7 +1929,14 @@ impl Interp {
             let callee = frame.callee();
             let b = callee.borrow();
             names.push(match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => Some(Rc::from(&*s)),
+                Some(Value::Str(s)) if !s.is_empty() => {
+                    match Self::method_class_name(&callee, &b.call) {
+                        Some(Value::Str(class)) if !class.is_empty() => {
+                            Some(Rc::from(format!("{class}.{s}")))
+                        }
+                        _ => Some(Rc::from(&*s)),
+                    }
+                }
                 _ => None,
             });
         }

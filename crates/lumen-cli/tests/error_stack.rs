@@ -111,3 +111,22 @@ fn frame_delimiters_in_names_do_not_create_extra_callsites() {
     "#,
     );
 }
+
+#[test]
+fn class_method_frames_include_the_declaring_class() {
+    assert_script_passes(
+        r#"
+        class Example {
+            run() { return new Error("test").stack; }
+            static run() { return new Error("test").stack; }
+            nested() { function inner() { return new Error().stack; } return inner(); }
+        }
+        class Child extends Example {}
+        if (!new Child().run().includes("at Example.run")
+            || !Example.run().includes("at Example.run")
+            || !new Example().nested().includes("at inner")
+            || Example.prototype.run.name !== "run") throw Error("method frame");
+        console.log("pass");
+        "#,
+    );
+}
