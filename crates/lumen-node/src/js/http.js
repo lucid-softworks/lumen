@@ -133,9 +133,11 @@ class ServerResponse extends Writable {
   _final(cb) {
     this._implicitHeader();
     this.finished = true;
-    let total = 0;
-    for (const c of this._chunks) total += c.length;
-    const body = Buffer.concat(this._chunks, total);
+    // Snapshot caller-owned bytes before finish listeners can mutate them.
+    // A single write needs no iterator, length pass or concatenation.
+    const body = this._chunks.length === 1
+      ? Buffer.from(this._chunks[0])
+      : Buffer.concat(this._chunks);
     // Hand the collected response to the Lumen.serve bridge.
     this._output = {
       status: this.statusCode,
@@ -221,9 +223,15 @@ class Server extends __builtins.get("net").Server {
     req.method = request.method;
     const u = new URL(request.url);
     req.url = u.pathname + u.search; // origin-form, as a real server sees it
-    for (const [k, v] of request.headers) {
-      req.headers[k] = v;
-      req.rawHeaders.push(k, v);
+    // The bridge owns this fresh Request. Copy its normalized headers in
+    // Headers.entries() order without a generator and pair array per header.
+    const headers = request.headers._map;
+    const names = [...headers.keys()].sort();
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const value = headers.get(name).value;
+      req.headers[name] = value;
+      req.rawHeaders.push(name, value);
     }
 
     if (info.takeUpgrade && this.listenerCount("upgrade") &&
