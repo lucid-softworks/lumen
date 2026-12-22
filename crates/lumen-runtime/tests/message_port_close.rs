@@ -35,6 +35,22 @@ fn closing_a_message_port_notifies_both_ports() {
                 a.close();
                 setTimeout(() => b.start(), 5);
             }, "sync close1 2:x close2");
+            // start() has scheduled the messages, but not delivered them, when the close arrives.
+            for (const [label, act] of [
+                ["close, then start", (a, b) => { a.close(); b.start(); }],
+                ["start, then close", (a, b) => { b.start(); a.close(); }],
+            ]) {
+                const { port1, port2 } = new MessageChannel();
+                const log = [];
+                port2.addEventListener("message", (event) => log.push(event.data));
+                port2.addEventListener("close", () => log.push("close"));
+                port1.postMessage("x");
+                port1.postMessage("y");
+                await wait(10);
+                act(port1, port2);
+                await wait(30);
+                if (log.join(" ") !== "x y close") throw Error(`${label}: ${log.join(" ")}`);
+            }
             await check("receiveMessageOnPort", (a, b, log) => {
                 a.postMessage("x");
                 a.close();
