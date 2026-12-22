@@ -45,7 +45,7 @@ Event.BUBBLING_PHASE = 3;
 class CustomEvent extends Event {
   constructor(type, init = {}) {
     super(type, init);
-    this.detail = init && "detail" in init ? init.detail : null;
+    this.detail = (init && "detail" in init ? init.detail : null) ?? null;
   }
 }
 
