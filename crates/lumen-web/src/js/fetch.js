@@ -638,7 +638,8 @@ function fetch(input, init = {}) {
         settled = true;
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
-      }
+      },
+      init?.[Symbol.for("lumen.http.connectAddress")]
     );
   });
 }
