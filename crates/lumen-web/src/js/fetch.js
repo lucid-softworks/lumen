@@ -125,15 +125,16 @@ function networkStream(owner) {
   });
 }
 
-async function consumeNetwork(stream) {
+async function consumeBodyStream(stream) {
   const reader = stream.getReader();
   const parts = [];
   let size = 0;
   for (;;) {
     const {value, done} = await reader.read();
     if (done) break;
-    size += value.length;
-    parts.push(value);
+    const chunk = chunkBytes(value);
+    size += chunk.length;
+    parts.push(chunk);
   }
   if (parts.length === 1) return parts[0];
   const out = new Uint8Array(size);
@@ -214,16 +215,16 @@ function bodyMixin(proto) {
   };
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
-    if (this[kNetwork]) {
-      if (this.body.locked) throw new TypeError("body is locked");
+    if (this[kNetwork] || this[kSourceStream] !== undefined) {
+      const stream = this[kSourceStream] ?? this.body;
+      if (stream.locked) throw new TypeError("body is locked");
       this[kConsumed] = true;
-      return consumeNetwork(this.body);
+      return consumeBodyStream(stream);
     }
     this[kConsumed] = true;
-    this._materialize();
     return this._bodyBytes || new Uint8Array(0);
   };
-  // Drain a deferred ReadableStream body into bytes, on first consume/send.
+  // Buffer a deferred stream for callers that still require synchronous bytes (clone/send).
   proto._materialize = function () {
     if (this[kSourceStream] !== undefined) {
       this._bodyBytes = drainStreamSync(this[kSourceStream]);
@@ -283,9 +284,7 @@ function chunkBytes(chunk) {
   );
 }
 
-// Read a whole ReadableStream into one Uint8Array *synchronously*. Bodies are buffered, so a stream
-// used as a request/response body must produce its data without awaiting (our own body streams do;
-// so does any source whose `start`/`pull` enqueues synchronously).
+// Synchronous clone/send paths can only materialize chunks that are already available.
 function drainStreamSync(stream) {
   if (stream.locked) throw new TypeError("cannot construct a body from a locked ReadableStream");
   const reader = stream.getReader();
@@ -515,7 +514,7 @@ async function verifyIntegrity(response, metadata) {
   }
   if (!strongest) return response;
   const network = response[kNetwork];
-  const bytes = network ? await consumeNetwork(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
+  const bytes = network ? await consumeBodyStream(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
   const hash = strongest === 256 ? __crypto.sha256(bytes) : __crypto.integrityDigest(bytes, strongest === 384);
   const actual = btoa(String.fromCharCode(...hash)).replace(/=+$/, "");
   if (!expected.includes(actual)) {
