@@ -788,6 +788,10 @@ fn global_console_formats_its_arguments() {
         console.groupEnd();
         const { log } = console;
         log("out", [1]);
+        console.log({ get constructor() { throw Error("ran"); } });
+        const array = [];
+        Object.defineProperty(array, 0, { enumerable: true, get() { throw Error("ran"); } });
+        console.log(array);
         "#,
     );
     assert_eq!(
@@ -801,6 +805,8 @@ fn global_console_formats_its_arguments() {
             "  in",
             "  side { a: 1 }",
             "out [ 1 ]",
+            "{ constructor: [Getter] }",
+            "[ [Getter] ]",
         ]
     );
     assert_eq!(err.lines(), ["  careful!"]);

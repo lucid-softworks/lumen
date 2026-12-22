@@ -45,7 +45,57 @@ function formatProperty(object, key, options, seen, depth) {
   const descriptor = Object.getOwnPropertyDescriptor(object, key);
   if (descriptor && descriptor.get) return descriptor.set ? "[Getter/Setter]" : "[Getter]";
   if (descriptor && descriptor.set) return "[Setter]";
-  return formatValue(object[key], options, seen, depth);
+  return formatValue(descriptor ? descriptor.value : object[key], options, seen, depth);
+}
+
+// `object[key]` for the parts of an object that inspect() looks at itself, taking an accessor for a missing value.
+function dataProperty(object, key) {
+  for (let owner = object; owner !== null; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    if (descriptor) return descriptor.value;
+  }
+}
+
+// The name of the nearest class. An accessor called `constructor`, or one that isn't a function, says nothing.
+function constructorName(object) {
+  for (let owner = object; owner !== null; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
+    if (descriptor && typeof descriptor.value === "function" && descriptor.value.name) return descriptor.value.name;
+  }
+}
+
+const { toString: regExpToString } = RegExp.prototype;
+const { getTime: dateGetTime, toISOString: dateToISOString } = Date.prototype;
+
+// Undefined when `value` only inherits from the class, as `Object.create(Date.prototype)` does.
+function callBuiltIn(method, value) {
+  try {
+    return method.call(value);
+  } catch {}
+}
+
+const isArrayIndex = (key) => String(key >>> 0) === key;
+
+// The entries of an array, up to `limit` items. A run of empty slots counts as one item.
+function formatEntries(array, limit, options, seen, depth) {
+  const items = [];
+  let index = 0;
+  let filled; // The indexes that hold something, looked up at the first empty slot.
+  let next = 0;
+  while (index < array.length && items.length < limit) {
+    if (Object.prototype.hasOwnProperty.call(array, index)) {
+      items.push(formatProperty(array, index++, options, seen, depth));
+      continue;
+    }
+    filled ??= Object.keys(array).filter(isArrayIndex).map(Number);
+    while (filled[next] < index) next++;
+    const end = filled[next] < array.length ? filled[next] : array.length;
+    items.push(`<${end - index} empty item${end - index > 1 ? "s" : ""}>`);
+    index = end;
+  }
+  const rest = array.length - index;
+  if (rest > 0) items.push(`... ${rest} more item${rest > 1 ? "s" : ""}`);
+  return items;
 }
 
 function formatValue(value, options, seen, depth) {
@@ -73,9 +123,17 @@ function formatValue(value, options, seen, depth) {
   if (typeof value[inspect.custom] === "function") {
     return String(value[inspect.custom](depth, options));
   }
-  if (value instanceof Error) return value.stack || `${value.name}: ${value.message}`;
-  if (value instanceof RegExp) return value.toString();
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+  if (value instanceof Error) {
+    return dataProperty(value, "stack") || `${dataProperty(value, "name")}: ${dataProperty(value, "message")}`;
+  }
+  if (value instanceof RegExp) {
+    const text = callBuiltIn(regExpToString, value);
+    if (text !== undefined) return text;
+  }
+  if (value instanceof Date) {
+    const time = callBuiltIn(dateGetTime, value);
+    if (time !== undefined) return Number.isNaN(time) ? "Invalid Date" : callBuiltIn(dateToISOString, value);
+  }
   if (typeof Buffer !== "undefined" && Buffer.isBuffer && Buffer.isBuffer(value)) {
     const hex = [...value.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
     return `<Buffer ${hex}${value.length > 50 ? " ..." : ""}>`;
@@ -88,12 +146,9 @@ function formatValue(value, options, seen, depth) {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
     if (typedArray || Array.isArray(value)) {
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
-      const shown = value.length > limit ? Array.prototype.slice.call(value, 0, limit) : value;
-      const items = Array.prototype.map.call(typedArray ? Array.from(shown) : shown, (v) => formatValue(v, options, seen, depth + 1));
-      const rest = value.length - shown.length;
-      if (rest > 0) items.push(`... ${rest} more item${rest > 1 ? "s" : ""}`);
+      const items = formatEntries(value, limit, options, seen, depth + 1);
       for (const key of Object.keys(value)) {
-        if (String(key >>> 0) === key && Number(key) < value.length) continue;
+        if (isArrayIndex(key) && Number(key) < value.length) continue;
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (!descriptor) continue;
         const label = /^[A-Za-z_$][\w$]*$/.test(key) ? key : "'" + key.replace(/'/g, "\\'") + "'";
@@ -102,7 +157,7 @@ function formatValue(value, options, seen, depth) {
         items.push(label + ": " + text);
       }
       const list = `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
-      return typedArray ? `${value.constructor.name}(${value.length}) ${list}` : list;
+      return typedArray ? `${constructorName(value)}(${value.length}) ${list}` : list;
     }
     if (value instanceof Map) {
       const items = [...value].map(([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`);
@@ -115,7 +170,7 @@ function formatValue(value, options, seen, depth) {
     const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value).concat(
       Object.getOwnPropertySymbols(value).filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)),
     );
-    const ctor = value.constructor && value.constructor.name;
+    const ctor = constructorName(value);
     const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
     if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
     const items = keys.map((k) => {

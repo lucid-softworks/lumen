@@ -63,6 +63,8 @@ fn values_are_joined_and_inspected() {
         assert.strictEqual(logged(new Uint8Array([1, 2])), "Uint8Array(2) [ 1, 2 ]");
         assert.strictEqual(logged({ [Symbol("k")]: 1 }), "{ [Symbol(k)]: 1 }");
         assert.ok(logged(Array(120).fill(0)).endsWith("0, ... 20 more items ]"));
+        assert.strictEqual(logged([1, , 3, , ,]), "[ 1, <1 empty item>, 3, <2 empty items> ]");
+        assert.strictEqual(logged(Object.assign([, 2], { 1.5: "x" })), "[ <1 empty item>, 2, '1.5': 'x' ]");
     "#);
 }
 
@@ -76,5 +78,19 @@ fn printing_an_object_does_not_run_its_getters() {
             set c(v) {},
         };
         assert.strictEqual(logged(value), "{ a: [Getter], b: [Setter], c: [Getter/Setter] }");
+
+        const ran = () => { throw new Error("getter ran"); };
+        const withGetter = (object, key, more) => Object.defineProperty(object, key, { enumerable: true, get: ran, ...more });
+        assert.strictEqual(logged({ get constructor() { return ran(); } }), "{ constructor: [Getter] }");
+        assert.strictEqual(logged(Object.create({ get constructor() { return ran(); } })), "{}");
+        assert.strictEqual(logged(withGetter(new Uint8Array(1), "constructor", { enumerable: false })), "Uint8Array(1) [ 0 ]");
+        assert.strictEqual(logged(withGetter([], 0)), "[ [Getter] ]");
+        assert.strictEqual(logged(withGetter([1, 2], 1, { set() {} })), "[ 1, [Getter/Setter] ]");
+        assert.ok(logged(withGetter(Array(150).fill(0), 1)).startsWith("[ 0, [Getter], 0, "));
+        assert.ok(logged(withGetter(new Error("message"), "stack")).includes("Error: message"));
+
+        class Loud extends Date { getTime() { return ran(); } toISOString() { return ran(); } }
+        assert.ok(logged(new Loud(0)).includes("1970-01-01T00:00:00.000Z"));
+        assert.strictEqual(logged(Object.create(Date.prototype), Object.create(RegExp.prototype)), "Date {} RegExp {}");
     "#);
 }
