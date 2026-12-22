@@ -256,6 +256,25 @@ function toBodyBytes(body) {
   return new TextEncoder().encode(String(body));
 }
 
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayGetter = (name) => Object.getOwnPropertyDescriptor(typedArrayPrototype, name).get;
+const typedArrayKind = typedArrayGetter(Symbol.toStringTag);
+const [chunkBuffer, chunkOffset, chunkLength] = ["buffer", "byteOffset", "byteLength"].map(typedArrayGetter);
+const { apply: chunkApply } = Reflect;
+
+// The bytes of a stream chunk. The intrinsic getters look at the typed array itself, so neither a
+// changed prototype nor an own `length` can pass off another kind of view or another range.
+function chunkBytes(chunk) {
+  if (chunkApply(typedArrayKind, chunk, []) !== "Uint8Array") {
+    throw new TypeError("a body ReadableStream chunk must be a Uint8Array");
+  }
+  return new Uint8Array(
+    chunkApply(chunkBuffer, chunk, []),
+    chunkApply(chunkOffset, chunk, []),
+    chunkApply(chunkLength, chunk, []),
+  );
+}
+
 // Read a whole ReadableStream into one Uint8Array *synchronously*. Bodies are buffered, so a stream
 // used as a request/response body must produce its data without awaiting (our own body streams do;
 // so does any source whose `start`/`pull` enqueues synchronously).
@@ -270,8 +289,7 @@ function drainStreamSync(stream) {
       throw new TypeError("a body ReadableStream must produce its data synchronously in this runtime");
     }
     if (r.done) break;
-    const chunk = r.value;
-    if (!(chunk instanceof Uint8Array)) throw new TypeError("a body ReadableStream chunk must be a Uint8Array");
+    const chunk = chunkBytes(r.value);
     parts.push(chunk);
     total += chunk.length;
   }
