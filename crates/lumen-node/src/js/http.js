@@ -353,6 +353,16 @@ class ClientRequest extends OutgoingMessage {
   constructor(input, options, cb) {
     super();
     const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
+    // fetch cannot delegate connection setup to an Agent. Never bypass
+    // a caller's routing policy by silently falling back to a direct socket.
+    const agent = opts.agent;
+    if (agent != null && agent !== false &&
+        (!plainAgents.has(agent) || agent.createConnection !== defaultCreateConnection ||
+         agent.addRequest !== undefined || agent.connect !== undefined || agent.options?.createConnection)) {
+      const error = new TypeError("Custom HTTP agents are not supported by this transport");
+      error.code = "ERR_HTTP_AGENT_UNSUPPORTED";
+      throw error;
+    }
     this.protocol = opts.protocol;
     this.method = String(opts.method || "GET").toUpperCase();
     this.path = opts.path || "/";
@@ -599,10 +609,12 @@ function setMaxIdleHTTPParsers(_max) { /* no-op: lumen keeps no HTTP parser free
 // Client-side Agent: accepted as connection-pool metadata but drives no real pool — the client
 // runs over fetch(), which manages its own connections. Documented as a no-op (Node users pass an
 // Agent for keep-alive/socket tuning; none of that is observable through fetch, so it's ignored).
+const plainAgents = new WeakSet();
 class Agent extends EventEmitter {
   constructor(options = {}) {
     super();
     this.options = { ...options };
+    if (new.target === Agent) plainAgents.add(this);
     this.maxSockets = options.maxSockets ?? Infinity;
     this.maxFreeSockets = options.maxFreeSockets ?? 256;
     this.keepAlive = options.keepAlive ?? false;
@@ -616,6 +628,7 @@ class Agent extends EventEmitter {
   getName() { return "localhost:"; }
   destroy() {}
 }
+const defaultCreateConnection = Agent.prototype.createConnection;
 const globalAgent = new Agent();
 
 // WebSocket family: re-export the web globals so `http.WebSocket` etc. resolve (Node re-exports the
