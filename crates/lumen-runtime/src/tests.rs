@@ -2110,6 +2110,24 @@ fn worker_drive(files: &[(&str, &str)], main_src: &str) -> Vec<String> {
 }
 
 #[test]
+fn web_worker_receives_cloned_options_before_evaluation() {
+    let lines = worker_drive(
+        &[(
+            "options.mjs",
+            "postMessage([name, Worker.data.message, Worker.data.self === Worker.data]); close();",
+        )],
+        r#"
+        const data = {message:"original"};
+        data.self = data;
+        const w = new Worker("{DIR}/options.mjs", {type:"module", name:"example", data});
+        data.message = "mutated";
+        w.onmessage = e => console.log(e.data.join(","));
+        "#,
+    );
+    assert_eq!(lines, ["example,original,true"]);
+}
+
+#[test]
 fn worker_message_round_trip_and_structured_clone() {
     // A structured payload (nested object, array, Date, Map) survives the cross-thread clone in
     // both directions; the worker computes a reply and then closes itself.
