@@ -485,13 +485,14 @@ fn collect_cjs_exports(
     names: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
 ) {
-    for name in scan_cjs_exports(src) {
+    let mut spreads = Vec::new();
+    for name in scan_cjs_exports(src, &mut spreads) {
         add_export(names, seen, &name);
     }
     if depth >= 4 {
         return; // guard against cycles / pathological chains
     }
-    for spec in reexport_requires(src) {
+    for spec in reexport_requires(src).into_iter().chain(spreads) {
         if !spec.starts_with('.') {
             continue; // only follow relative re-exports (a bare package is its own module)
         }
@@ -500,7 +501,13 @@ fn collect_cjs_exports(
             .and_then(|d| resolve_relative_cjs(&d.join(&spec)))
         {
             if let Ok(sub) = std::fs::read_to_string(&target) {
-                collect_cjs_exports(&sub, &target, depth + 1, names, seen);
+                if file_is_esm(&target) {
+                    for name in lumen_host::Ctx::explicit_export_names(&sub) {
+                        add_export(names, seen, &name);
+                    }
+                } else {
+                    collect_cjs_exports(&sub, &target, depth + 1, names, seen);
+                }
             }
         }
     }
@@ -552,7 +559,7 @@ fn reexport_requires(src: &str) -> Vec<String> {
 /// the two dominant shapes: direct assignment (`exports.X =` / `module.exports.X =`) and the
 /// `Object.defineProperty(exports, "X", …)` that transpiled ESM emits. A miss just means a name
 /// isn't re-exported (same as before); a false positive is a harmless `undefined` export.
-fn scan_cjs_exports(src: &str) -> Vec<String> {
+fn scan_cjs_exports(src: &str, spreads: &mut Vec<String>) -> Vec<String> {
     let bytes = src.as_bytes();
     let mut names: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -589,7 +596,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
         let rest = src[i + "module.exports".len()..].trim_start();
         if let Some(rest) = rest.strip_prefix('=') {
             if let Some(rest) = rest.trim_start().strip_prefix('{') {
-                for key in object_key_list(rest) {
+                for key in object_key_list(rest, spreads) {
                     add_export(&mut names, &mut seen, &key);
                 }
             }
@@ -601,7 +608,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
         let rest = &src[i + "__export(".len()..];
         if let Some(comma) = rest.find(',') {
             if let Some(obj) = rest[comma + 1..].trim_start().strip_prefix('{') {
-                for key in object_key_list(obj) {
+                for key in object_key_list(obj, &mut Vec::new()) {
                     add_export(&mut names, &mut seen, &key);
                 }
             }
@@ -613,7 +620,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
 
 /// The top-level keys of an object literal, given the text just past its opening `{`. Handles
 /// shorthand (`{ a, b }`), `key:` pairs, string keys, and nested braces/brackets/parens/strings.
-fn object_key_list(after_brace: &str) -> Vec<String> {
+fn object_key_list(after_brace: &str, spreads: &mut Vec<String>) -> Vec<String> {
     let b = after_brace.as_bytes();
     let mut keys = Vec::new();
     let mut depth = 1usize; // already inside the outer `{`
@@ -622,6 +629,25 @@ fn object_key_list(after_brace: &str) -> Vec<String> {
     while i < b.len() {
         let c = b[i];
         match c {
+            b'.' if depth == 1 && expect_key && b[i..].starts_with(b"...") => {
+                // Only a top-level spread of a literal require re-exports its keys.
+                let rest = after_brace[i + 3..].trim_start();
+                if let Some(arg) = rest
+                    .strip_prefix("require")
+                    .and_then(|s| s.trim_start().strip_prefix('('))
+                {
+                    let arg = arg.trim_start();
+                    if let Some(spec) = leading_string_literal(arg) {
+                        if let Some(tail) = arg[spec.len() + 2..].trim_start().strip_prefix(')') {
+                            if tail.trim_start().starts_with([',', '}']) {
+                                spreads.push(spec);
+                            }
+                        }
+                    }
+                }
+                expect_key = false;
+                i += 3;
+            }
             b'{' | b'[' | b'(' => {
                 depth += 1;
                 expect_key = false;
