@@ -984,6 +984,34 @@ __builtins.set("sys", __builtins.get("util"));
     forkConnected = false;
     queueMicrotask(() => proc.emit("disconnect"));
   };
+  // Expose pipe handle initialization separately from native IPC transport.
+  class Pipe {
+    constructor(type) { this.type = type; this._referenced = true; this._closed = false; }
+    ref() { if (!this._closed) this._referenced = true; }
+    unref() { this._referenced = false; }
+    hasRef() { return this._referenced; }
+    close(callback) {
+      if (this._closed) return;
+      this._closed = true;
+      this.unref();
+      if (typeof callback === "function") proc.nextTick(callback);
+    }
+  }
+  for (const method of ["bind", "listen", "connect", "open", "fchmod"]) {
+    Object.defineProperty(Pipe.prototype, method, {
+      configurable: true, writable: true,
+      value() { throw new Error("Pipe." + method + " requires native IPC support"); },
+    });
+  }
+  const pipeBinding = {
+    Pipe, PipeConnectWrap: class PipeConnectWrap {},
+    constants: { SOCKET: 0, SERVER: 1, IPC: 2, UV_READABLE: 1, UV_WRITABLE: 2 },
+  };
+  const fallbackBinding = proc.binding;
+  proc.binding = function (name) {
+    return name === "pipe_wrap" ? pipeBinding : fallbackBinding(name);
+  };
+
   const processOn = proc.on;
   proc.on = proc.addListener = function (event, listener) {
     if (event === "message" || event === "disconnect") startForkIpc();
