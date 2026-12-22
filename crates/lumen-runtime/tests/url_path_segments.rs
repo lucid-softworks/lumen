@@ -60,7 +60,13 @@ fn pathname_setter_only_changes_the_path() {
         assert.strictEqual(set("https://x.com/a", "%20 %zz"), "https://x.com/%20%20%zz");
         assert.strictEqual(set("https://x.com/a", "a\u0001\u007f\u0085"), "https://x.com/a%01%7F%C2%85");
         assert.strictEqual(set("https://x.com/a", "é\ud800%C3 "), "https://x.com/%C3%A9%EF%BF%BD%C3%20");
-        assert.strictEqual(set("https://x.com/a", "\"<>`{}|~'"), "https://x.com/%22%3C%3E%60%7B%7D|~'");
+        assert.strictEqual(set("https://x/a?q", "a^b%5E"), "https://x/a%5Eb%5E?q");
+        // Of all printable ASCII, only the URL Standard's path percent-encode set is encoded.
+        for (let code = 33; code < 127; code++) {
+            const char = String.fromCharCode(code);
+            const encoded = '\x22#<>?^`{}'.includes(char) ? `%${code.toString(16).toUpperCase()}` : char;
+            assert.strictEqual(set("foo://h/a", `a${char}z`), `foo://h/a${encoded}z`);
+        }
         assert.strictEqual(set("https://x.com/a", "\\\\evil.com\\..\\b"), "https://x.com//b");
         assert.strictEqual(set("foo://h/a", "b\\c"), "foo://h/b\\c");
         assert.strictEqual(set("https://x.com/a", undefined), "https://x.com/undefined");

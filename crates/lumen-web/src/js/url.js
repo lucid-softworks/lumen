@@ -218,7 +218,7 @@ class URL {
     if (SPECIAL_SCHEMES.has(scheme)) v = v.replace(/\\/g, "/");
     // The value is only ever a path, so whatever could end it early is encoded: `?`, `#`, and the spaces that parsing
     // the new URL would trim. These are all the characters that a path can't hold. Existing escapes are kept.
-    v = v.replace(/[^!$-;=@-_a-z|~]/gu, encodeURIComponent);
+    v = v.replace(/[^!$-;=@-\]_a-z|~]/gu, encodeURIComponent);
     this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
