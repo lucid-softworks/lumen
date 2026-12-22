@@ -60,8 +60,9 @@ class ServerResponse extends Writable {
     this._chunks = [];
     this.socket = req ? req.socket : {};
     this.connection = this.socket;
-    // Resolved by the Lumen.serve bridge when end() fires.
-    this._done = new Promise((resolve) => { this._resolveDone = resolve; });
+    // Synchronous end() needs no promise or extra microtask.
+    this._output = null;
+    this._resolveDone = null;
   }
 
   setHeader(name, value) {
@@ -133,12 +134,13 @@ class ServerResponse extends Writable {
     for (const c of this._chunks) total += c.length;
     const body = Buffer.concat(this._chunks, total);
     // Hand the collected response to the Lumen.serve bridge.
-    this._resolveDone({
+    this._output = {
       status: this.statusCode,
       statusText: this.statusMessage,
-      headers: headerPairs(this._headers),
+      headers: this._headers.size ? headerPairs(this._headers) : undefined,
       body,
-    });
+    };
+    if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
 }
@@ -225,18 +227,19 @@ class Server extends __builtins.get("net").Server {
     const res = new ServerResponse(req);
 
     // Feed the (already buffered) request body into the Readable, then EOF.
-    const bodyBuf = Buffer.from(await request.arrayBuffer());
+    const bodyBuf = request.method === "GET" || request.method === "HEAD"
+      ? null : Buffer.from(await request.arrayBuffer());
     if (this.listenerCount("request") === 0) {
       res.writeHead(404);
       res.end();
     } else {
       this.emit("request", req, res);
-      if (bodyBuf.length) req.push(bodyBuf);
+      if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
       req.push(null);
       req.complete = true;
     }
 
-    const out = await res._done;
+    const out = res._output ?? await new Promise(resolve => { res._resolveDone = resolve; });
     return new Response(out.body.length ? out.body : null, {
       status: out.status,
       statusText: out.statusText,
