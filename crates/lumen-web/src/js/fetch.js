@@ -76,6 +76,7 @@ class Headers {
 }
 
 const kRequestMode = Symbol("requestMode");
+const kRequestCache = Symbol("requestCache");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
 
@@ -345,6 +346,16 @@ class Request {
     if (!["cors", "same-origin", "no-cors"].includes(this[kRequestMode])) {
       throw new TypeError("invalid request mode");
     }
+    const cache = init.cache;
+    this[kRequestCache] = cache === undefined
+      ? (input instanceof Request ? input[kRequestCache] : "default")
+      : String(cache);
+    if (!["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"].includes(this[kRequestCache])) {
+      throw new TypeError("invalid request cache mode");
+    }
+    if (this[kRequestCache] === "only-if-cached" && this[kRequestMode] !== "same-origin") {
+      throw new TypeError("'only-if-cached' can be set only with 'same-origin' mode");
+    }
     if (this[kRequestMode] === "no-cors") {
       if (!["GET", "HEAD", "POST"].includes(this.method) || this[kSourceStream] !== undefined) {
         throw new TypeError("unsupported method or streaming body for no-cors mode");
@@ -361,6 +372,7 @@ class Request {
   get credentials() {
     return this[kCredentials];
   }
+  get cache() { return this[kRequestCache]; }
   get mode() {
     return this[kRequestMode];
   }
@@ -372,6 +384,7 @@ class Request {
     return new Request(this.url, {
       method: this.method,
       mode: this[kRequestMode],
+      cache: this[kRequestCache],
       credentials: this[kCredentials],
       headers: this.headers,
       body: this._bodyBytes,
