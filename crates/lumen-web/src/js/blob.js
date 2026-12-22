@@ -13,12 +13,13 @@ function clampSlice(value, size) {
   return value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
 }
 
-function partToBytes(part) {
+const nativeEndings = __encoding.nativeEndings();
+function partToBytes(part, endings) {
   if (part instanceof Blob) return part[kBlobBytes];
-  if (typeof part === "string") return new TextEncoder().encode(part);
   if (part instanceof ArrayBuffer) return new Uint8Array(part.slice(0));
   if (ArrayBuffer.isView(part)) return new Uint8Array(part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength));
-  return new TextEncoder().encode(String(part));
+  const text = String(part);
+  return new TextEncoder().encode(endings === "native" ? text.replace(/\r\n|[\r\n]/g, nativeEndings) : text);
 }
 
 class Blob {
@@ -26,10 +27,13 @@ class Blob {
     if (parts != null && (typeof parts === "string" || typeof parts[Symbol.iterator] !== "function")) {
       throw new TypeError("Blob parts must be an iterable (e.g. an array)");
     }
+    const option = options?.endings;
+    const endings = option === undefined ? "transparent" : String(option);
+    if (endings !== "transparent" && endings !== "native") throw new TypeError("Invalid Blob endings");
     const chunks = [];
     let size = 0;
     for (const part of parts ?? []) {
-      const bytes = partToBytes(part);
+      const bytes = partToBytes(part, endings);
       chunks.push(bytes);
       size += bytes.length;
     }
