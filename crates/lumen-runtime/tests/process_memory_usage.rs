@@ -31,3 +31,23 @@ fn memory_usage_counts_retained_backing_stores_not_views() {
         )
         .unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn rss_samples_do_not_collect_full_process_metrics() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const rss = process.memoryUsage.rss;
+            Object.defineProperty(process, "_nativeMetrics", {
+                value() { throw Error("unexpected full metrics query"); }
+            });
+            for (let i = 0; i < 10; i++) {
+                const bytes = rss();
+                if (!Number.isSafeInteger(bytes) || bytes <= 0) throw Error("invalid RSS");
+            }
+            "#,
+            "rss.mjs",
+        )
+        .unwrap();
+}

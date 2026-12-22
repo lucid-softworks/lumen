@@ -105,6 +105,7 @@ pub(crate) fn extension() -> Extension {
                     "setgroups" (1) => op_setgroups,
                     "initgroups" (2) => op_initgroups,
                     "metrics" (0) => op_metrics,
+                    "rss" (0) => op_rss,
                 ],
             ),
         ],
@@ -122,6 +123,7 @@ const JS_INIT: &str = r#"(() => {
   const readStdin = proc.readStdin;
   const rawExecve = proc.execve;
   const metrics = proc.metrics;
+  const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
 
@@ -157,6 +159,7 @@ const JS_INIT: &str = r#"(() => {
   Object.defineProperty(process, "stdout", { value: makeStream(proc.writeStdout, 1), enumerable: true, configurable: true });
   Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
   Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
+  Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
 
   proc.onOutputError(toErr => {
@@ -398,6 +401,16 @@ fn op_hrtime(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         Value::Num(e.as_secs() as f64),
         Value::Num(e.subsec_nanos() as f64),
     ]))
+}
+
+// RSS-only callers do not need CPU counters or system/cgroup memory limits.
+// Leave the full metrics path responsible for platform-specific fallbacks.
+fn op_rss(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    #[cfg(unix)]
+    if let Some(bytes) = current_rss_bytes() {
+        return Ok(Value::Num(bytes as f64));
+    }
+    Ok(Value::Undefined)
 }
 
 /// Real per-process CPU, resident-memory, and kernel resource counters from `getrusage(2)`.
