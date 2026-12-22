@@ -186,7 +186,15 @@ fn op_readdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 type FsHandle = RefCell<File>;
 
 fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let path = arg_string(ctx, args, 0)?;
+    #[cfg(unix)]
+    let path = if let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    } else {
+        std::path::PathBuf::from(arg_string(ctx, args, 0)?)
+    };
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(arg_string(ctx, args, 0)?);
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
@@ -212,7 +220,7 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "a+" => opts.read(true).append(true).create(true).open(&path),
         other => return Err(ctx.make_error("TypeError", format!("openSync: bad mode '{other}'"))),
     }
-    .map_err(|e| io_error(ctx, "openSync", &path, e))?;
+    .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
     let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
     Ok(Value::Num(rid as f64))
 }
