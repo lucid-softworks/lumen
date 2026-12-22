@@ -23,7 +23,12 @@ function normalizeStdio(stdio) {
 // env object -> array of [key, value] pairs (or undefined to inherit).
 function envPairs(env) {
   if (!env || typeof env !== "object") return undefined;
-  return Object.keys(env).map((k) => [k, String(env[k])]);
+  const pairs = [];
+  for (const key of Object.keys(env)) {
+    const value = env[key];
+    if (value !== undefined) pairs.push([key, String(value)]);
+  }
+  return pairs;
 }
 
 // Pipe methods are chainable, like the Socket instances returned by Node.
@@ -265,7 +270,8 @@ function execFileSync(file, args, options) {
   }
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd);
+  const env = envPairs(options.env ?? process.env);
+  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, undefined, env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${file}`);
     e.status = res.status;
@@ -281,7 +287,8 @@ function execFileSync(file, args, options) {
 function execSync(command, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd);
+  const env = envPairs(options.env ?? process.env);
+  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd, undefined, env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${command}`);
     e.status = res.status;
