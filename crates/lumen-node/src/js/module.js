@@ -681,15 +681,64 @@ function setSourceMapsSupport(enabled, options) {
     generatedCode: !!(options && options.generatedCode),
   };
 }
-// A minimal SourceMap: it stores the payload it is given (Node exposes `payload`/`lineLengths`),
-// but lumen decodes no mappings, so findEntry/findOrigin resolve to empty results.
+// Source map v3 stores signed, base64 VLQ deltas. Only the generated
+// column resets at a line break. A missing name is local to its segment.
+const sourceMapEntries = new WeakMap();
+function decodeMappings(payload) {
+  const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const entries = [];
+  let source = 0, line = 0, column = 0, name = 0, generatedLine = 0;
+  for (const row of (payload.mappings || "").split(";")) {
+    let generatedColumn = 0;
+    for (const segment of row.split(",")) {
+      if (!segment) continue;
+      const fields = [];
+      let value = 0, scale = 1;
+      for (const char of segment) {
+        const digit = digits.indexOf(char);
+        if (digit < 0 || scale > 2 ** 30) return [];
+        value += (digit & 31) * scale;
+        if (digit & 32) { scale *= 32; continue; }
+        fields.push((value & 1 ? -1 : 1) * Math.floor(value / 2));
+        value = 0;
+        scale = 1;
+      }
+      if (scale !== 1 || ![1, 4, 5].includes(fields.length)) return [];
+      generatedColumn += fields[0];
+      const entry = {generatedLine, generatedColumn};
+      if (fields.length > 1) {
+        source += fields[1];
+        line += fields[2];
+        column += fields[3];
+        entry.originalSource = payload.sources[source];
+        entry.originalLine = line;
+        entry.originalColumn = column;
+        if (fields.length === 5) entry.name = payload.names?.[name += fields[4]];
+      }
+      entries.push(entry);
+    }
+    generatedLine++;
+  }
+  return entries;
+}
+
 function SourceMap(payload, opts) {
   const lineLengths = (opts && opts.lineLengths) || [];
   Object.defineProperty(this, "payload", { enumerable: true, get: () => payload });
   Object.defineProperty(this, "lineLengths", { enumerable: true, get: () => lineLengths });
 }
-SourceMap.prototype.findEntry = function () {
-  return {};
+SourceMap.prototype.findEntry = function (line, column) {
+  if (!sourceMapEntries.has(this)) sourceMapEntries.set(this, decodeMappings(this.payload));
+  const entries = sourceMapEntries.get(this);
+  let lo = 0, hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const entry = entries[mid];
+    if (entry.generatedLine < line || (entry.generatedLine === line && entry.generatedColumn <= column)) {
+      lo = mid + 1;
+    } else hi = mid;
+  }
+  return lo ? { ...entries[lo - 1] } : {};
 };
 SourceMap.prototype.findOrigin = function () {
   return {};
