@@ -137,6 +137,10 @@ class ReadableStreamBYOBReader {
     const s = this[kStream];
     if (!s) return Promise.reject(new TypeError("reader has been released"));
     if (!ArrayBuffer.isView(view)) return Promise.reject(new TypeError("BYOB read expects an ArrayBufferView"));
+    // A detached buffer also has length 0; ask it first, a DataView over one throws.
+    if (view.buffer.byteLength === 0 || view.byteLength === 0) {
+      return Promise.reject(new TypeError("BYOB read expects a view that is not empty"));
+    }
     s._disturbed = true;
     if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
@@ -339,6 +343,7 @@ class ReadableStream {
     });
     try {
       writer = dest.getWriter();
+      this._disturbed = true; // Even when nothing is read below.
       signal?.addEventListener("abort", interruptRead);
       // Inspect the destination before the first read can dequeue a chunk.
       if (dest._state === "closed" || dest._state === "errored" || dest._state === "erroring") {

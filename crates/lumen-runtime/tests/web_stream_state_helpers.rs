@@ -40,6 +40,41 @@ const bytes = new ReadableStream({ type: "bytes", start(c) { c.enqueue(new Uint8
 await bytes.getReader({ mode: "byob" }).read(new Uint8Array(1));
 check("BYOB read", bytes, true, false, true);
 
+// An empty view is refused before anything is read.
+const detached = new Uint8Array(2);
+detached.buffer.transfer();
+for (const [name, view] of Object.entries({
+    "empty view": new Uint8Array(0),
+    "empty view at the end": new Uint8Array(new ArrayBuffer(4), 4),
+    "empty DataView": new DataView(new ArrayBuffer(4), 0, 0),
+    "detached view": detached,
+})) {
+    const stream = new ReadableStream({
+        type: "bytes",
+        start(c) { c.enqueue(new Uint8Array([7])); c.close(); },
+    });
+    const byob = stream.getReader({ mode: "byob" });
+    let error;
+    try { await byob.read(view); } catch (e) { error = e; }
+    if (!(error instanceof TypeError)) wrong.push(`${name}: ${error}`);
+    check(name, stream, false, false, true);
+    const { value, done } = await byob.read(new Uint8Array(1));
+    if (value[0] !== 7 || done) wrong.push(`${name}: the queued byte is lost`);
+    check(`read after ${name}`, stream, true, false, false);
+}
+
+// Piping uses the stream even when it stops before the first read.
+const closed = new WritableStream();
+await closed.close();
+const piped = two();
+await piped.pipeTo(closed, { preventCancel: true }).catch(() => {});
+check("piped to a closed stream", piped, true, false, true);
+const taken = new WritableStream();
+taken.getWriter();
+const refusedPipe = two();
+await refusedPipe.pipeTo(taken).catch(() => {});
+check("pipe refused by a locked destination", refusedPipe, false, false, true);
+
 const iterated = two();
 for await (const _ of iterated) break;
 check("left an iteration", iterated, true, false, false);
