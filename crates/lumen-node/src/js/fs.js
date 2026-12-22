@@ -58,6 +58,8 @@ function makeDirent(name, kind, parentPath) {
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
+// The mode of a file or directory to create, which may be an octal string.
+const parseMode = (mode) => (typeof mode === "string" && /^[0-7]+$/.test(mode) ? parseInt(mode, 8) : mode);
 
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
@@ -275,21 +277,23 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(openPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag), parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(openPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a", parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    return __node.mkdir(toPath(path), !!(options && options.recursive));
+    // The second argument can be the mode itself.
+    const mode = parseMode(typeof options === "object" ? options?.mode : options);
+    return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
   },
   rmdirSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), false);
@@ -366,8 +370,7 @@ const nodeFs = {
 
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
-    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(openPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), parseMode(mode));
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
