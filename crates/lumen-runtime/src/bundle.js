@@ -2,6 +2,7 @@
 // shadow application globals. Numeric IDs are stable across diamond imports.
 (function (entries, files, hostRequire) {
   const cache = [];
+  const failures = [];
   function namespace(value) {
     const ns = Object.create(null);
     ns.default = value;
@@ -19,7 +20,10 @@
       const exports = hostRequire(id);
       return {exports, ns: namespace(exports)};
     }
-    if (cache[id]) return cache[id];
+    if (cache[id]) {
+      if (Object.hasOwn(failures, id)) throw failures[id];
+      return cache[id];
+    }
     const [filename, dirname, run, imports, lazy, requires] = files[id];
     const ns = Object.create(null);
     const mod = cache[id] = {filename, exports: ns, ns, loaded: false};
@@ -38,33 +42,39 @@
         throw error;
       }
     } else {
-      const deps = imports.map(load);
-      function bind(key, get) {
-        Object.defineProperty(ns, key, {enumerable: true, get});
+      try {
+        const deps = imports.map(load);
+        function bind(key, get) {
+          Object.defineProperty(ns, key, {enumerable: true, get});
+        }
+        function evaluate() {
+          return run({
+            deps: deps.map(dep => dep.ns),
+            bind,
+            get(obj, name) {
+              if (!(name in obj)) throw new SyntaxError("Missing export " + name + " imported by " + filename);
+              return obj[name];
+            },
+            star(obj) {
+              for (const key of Object.keys(obj))
+                if (key !== "default" && !(key in ns)) bind(key, () => obj[key]);
+            },
+            meta: {filename, dirname, url: "file://" + filename, main: entries.includes(id)},
+            lazy(index) {
+              return Promise.resolve().then(() => {
+                const dep = load(lazy[index]);
+                return dep.ready ? dep.ready.then(() => dep.ns) : dep.ns;
+              });
+            }
+          });
+        }
+        const pending = deps.filter(dep => dep.ready);
+        mod.ready = pending.length ? Promise.all(pending.map(dep => dep.ready)).then(evaluate) : evaluate();
+      } catch (error) {
+        // Cycles need the early cache entry. Retain even a thrown undefined.
+        failures[id] = error;
+        throw error;
       }
-      function evaluate() {
-        return run({
-          deps: deps.map(dep => dep.ns),
-          bind,
-          get(obj, name) {
-            if (!(name in obj)) throw new SyntaxError("Missing export " + name + " imported by " + filename);
-            return obj[name];
-          },
-          star(obj) {
-            for (const key of Object.keys(obj))
-              if (key !== "default" && !(key in ns)) bind(key, () => obj[key]);
-          },
-          meta: {filename, dirname, url: "file://" + filename, main: entries.includes(id)},
-          lazy(index) {
-            return Promise.resolve().then(() => {
-              const dep = load(lazy[index]);
-              return dep.ready ? dep.ready.then(() => dep.ns) : dep.ns;
-            });
-          }
-        });
-      }
-      const pending = deps.filter(dep => dep.ready);
-      mod.ready = pending.length ? Promise.all(pending.map(dep => dep.ready)).then(evaluate) : evaluate();
     }
     return mod;
   }

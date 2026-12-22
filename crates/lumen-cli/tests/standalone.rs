@@ -1106,3 +1106,107 @@ fn failed_compile_preserves_an_existing_file_and_a_dangling_symlink() {
         }
     }
 }
+
+#[test]
+fn failed_dynamic_import_reuses_the_original_error() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            r#"
+            globalThis.runs = 0;
+            let first;
+            try { await import("./bad.mjs"); } catch (e) { first = e; }
+            try { await import("./bad.mjs"); } catch (e) {
+                console.log(e.message, first === e, globalThis.runs);
+            }
+        "#,
+        ),
+        ("bad.mjs", "globalThis.runs++; throw new Error('boom');"),
+    ]);
+    for args in [
+        &["build", "src/main.mjs", "-o", "bundle.js"][..],
+        &["build", "--compile", "src/main.mjs", "-o", "app.exe"],
+        &["compile", "src/main.mjs", "-o", "native.exe"],
+    ] {
+        let result = dir.cli(args);
+        assert!(result.status.success(), "{result:?}");
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    for run in [
+        dir.cli(&["bundle.js"]),
+        Command::new(dir.0.join("app.exe")).output().unwrap(),
+        Command::new(dir.0.join("native.exe")).output().unwrap(),
+    ] {
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "boom true 1");
+    }
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn compile_matches_explicit_native_after_source_removal() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            r#"
+            import { n, bump } from "./counter.mjs";
+            export function get() { return n; }
+            bump();
+            const late = await import("./late.mjs");
+            console.log(n, late.default, process.argv[2]);
+        "#,
+        ),
+        (
+            "counter.mjs",
+            r#"import { get } from "./main.mjs";
+            export let n = 41;
+            export function bump() { n = get() + 1; }"#,
+        ),
+        ("late.mjs", "export default 'lazy';"),
+    ]);
+    for args in [
+        &["compile", "src/main.mjs", "-o", "short.exe"][..],
+        &[
+            "build",
+            "--compile",
+            "--native",
+            "src/main.mjs",
+            "-o",
+            "explicit.exe",
+        ],
+    ] {
+        let result = dir.cli(args);
+        assert!(result.status.success(), "{result:?}");
+        assert!(!dir.cli(args).status.success());
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    for name in ["short.exe", "explicit.exe"] {
+        let run = Command::new(dir.0.join(name))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "42 lazy --help"
+        );
+    }
+}
+
+#[test]
+fn compile_help_and_target_options_describe_native_mode() {
+    let dir = Fixture::new();
+    let help = dir.cli(&["compile", "--help"]);
+    assert!(help.status.success());
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("build --compile --native") && usage.contains("Cargo"));
+    for flags in [&["--target=bogus"][..], &["--native", "--target", "bogus"]] {
+        let mut args = vec!["compile", "missing.mjs"];
+        args.extend_from_slice(flags);
+        let result = dir.cli(&args);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported target"));
+    }
+}

@@ -8,7 +8,8 @@ const MAGIC: &[u8; 16] = b"LUMEN-AOT-v0002!";
 const FOOTER: usize = 32;
 pub const USAGE: &str =
     "lumen-cli build <entry>... [-o|--outfile <path>]  Bundle JavaScript and TypeScript into one file
-       lumen-cli compile <entry> [-o|--outfile <path>]  Build a standalone executable (experimental)
+       lumen-cli compile <entry> [--target <triple>] [-o|--outfile <path>]
+           Shorthand for build --compile --native (experimental, requires Cargo)
        lumen-cli build --compile <entry> [--native] [--target <triple>] [--outfile <path>]";
 
 fn launcher() -> io::Result<File> {
@@ -54,10 +55,10 @@ fn option_value(flag: &str, value: Option<String>, attached: bool) -> Result<Str
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-pub fn build(mut args: impl Iterator<Item = String>, standalone: bool) -> Result<(), String> {
+pub fn build(mut args: impl Iterator<Item = String>, native_shorthand: bool) -> Result<(), String> {
     let mut output = None;
     let mut entries = Vec::new();
-    let mut compile = false;
+    let mut compile = native_shorthand;
     let mut native = false;
     let mut target = None;
     while let Some(arg) = args.next() {
@@ -66,7 +67,7 @@ pub fn build(mut args: impl Iterator<Item = String>, standalone: bool) -> Result
                 println!("usage: {USAGE}");
                 return Ok(());
             }
-            "--compile" if !compile && !standalone => compile = true,
+            "--compile" if !compile => compile = true,
             "--native" if !native => native = true,
             "--target" if target.is_none() => {
                 target = Some(option_value(&arg, args.next(), false)?);
@@ -87,7 +88,7 @@ pub fn build(mut args: impl Iterator<Item = String>, standalone: bool) -> Result
     if entries.is_empty() || (!compile && (native || target.is_some())) {
         return Err(USAGE.into());
     }
-    if !compile && !standalone {
+    if !compile {
         let js = lumen_runtime::bundle(&entries)?;
         return match output.as_deref() {
             None | Some("-") => io::stdout()
@@ -124,18 +125,9 @@ pub fn build(mut args: impl Iterator<Item = String>, standalone: bool) -> Result
     if output.exists() {
         return Err(format!("{} already exists", output.display()));
     }
-    if standalone {
-        let js = lumen_runtime::bundle(&entries)?;
-        let image = lumen_host::Engine::new().compile_aot(path, &js, false, false)?;
-        #[cfg(target_os = "macos")]
-        if clone_executable(&output, &image).is_ok() {
-            return Ok(());
-        }
-        return write_executable(&output, &image).map_err(|e| format!("{}: {e}", output.display()));
-    }
     let esm = super::is_esm_entry(path);
     let mut runtime = super::start_runtime(None);
-    if native {
+    if native || native_shorthand {
         let (rust, image) = runtime
             .compile_native(path, esm)
             .map_err(|e| format!("cannot compile whole program: {e}"))?;
@@ -146,29 +138,6 @@ pub fn build(mut args: impl Iterator<Item = String>, standalone: bool) -> Result
         return link::build(&output, target, link::RUN_IMAGE, Some(&image));
     }
     write_executable(&output, &image).map_err(|e| format!("{}: {e}", output.display()))
-}
-
-// On APFS std::fs::copy can clone the launcher if the destination does
-// not exist. Stage privately beside the destination, then publish with
-// a no-replace hard link. Filesystems without links use create_new below.
-#[cfg(target_os = "macos")]
-fn clone_executable(path: &std::path::Path, image: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let stage = path.with_file_name(format!(".lumen-compile-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&stage)?;
-    let temp = stage.join("app");
-    let result = (|| {
-        fs::copy(std::env::current_exe()?, &temp)?;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o700))?;
-        let mut file = fs::OpenOptions::new().append(true).open(&temp)?;
-        append_image(&mut file, image)?;
-        file.sync_all()?;
-        drop(file);
-        fs::hard_link(&temp, path)
-    })();
-    let _ = fs::remove_file(temp);
-    let _ = fs::remove_dir(stage);
-    result
 }
 
 fn append_image(file: &mut File, image: &[u8]) -> io::Result<()> {

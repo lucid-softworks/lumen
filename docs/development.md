@@ -269,15 +269,24 @@ lumen compile ./cli.ts -o my-cli
 Use either form of `build`. By default the JavaScript goes to stdout.
 `-o` and `--outfile` create a new file and refuse to replace one. When the
 bundle runs, it starts entries in command-line order, shares a module cache,
-and evaluates shared dependencies once. Building does not run application code.
+and evaluates shared dependencies once. Repeating a failed dynamic ES module
+import rejects with the original error. Building does not run application code.
 
-Experimental `compile` takes one entry and passes the same bundle to Lumen's
-ahead-of-time compiler. It embeds the result in a copy of the running CLI.
-The default output is the entry stem in the current directory, with `.exe` on
-Windows. No external compiler, package installation or source files are
-needed to run the included code. The executable targets the builder's OS and
-CPU. For native code generation or cross-compilation, use the existing
-`build --compile` options below. To build the CLI itself with only the
+Experimental `compile` is shorthand for `build --compile --native`.
+Both use the same module preparation, native compiler and target linker.
+They require Rust, Cargo and matching Lumen runtime sources at build time.
+Use `--target <triple>` with the appropriate target libraries and linker.
+The resulting executable runs without Cargo. The default name is the
+entry stem in the current directory with the target's executable suffix.
+For a host executable that embeds an image without invoking Cargo, use
+`build --compile` without `--native` or `--target`.
+
+The native compiler uses the JS bundler to lower TSX and unscoped TypeScript
+entries that cannot be prepared as CommonJS. Those inputs share the bundle
+limitations below. For ES modules requiring live bindings and cycles, use
+explicit `.mjs` entries with the native module loader.
+
+To build the CLI itself with only the
 workspace crates and Rust standard library, use
 `cargo build --locked --release -p lumen-cli --no-default-features`.
 This disables the existing optional Linux allocator and fiber dependencies.
@@ -309,7 +318,9 @@ The parser benchmark uses the engine's existing best-of-25 harness. For a
 baseline, use the same `internals.rs` and enable `snapshot::decode` for
 `feature = "bench"` on the base commit. The command benchmark compares native
 binaries, including process startup and output writes. It checks warmup
-outputs, alternates tool order and reports median time over 11 samples. Bun
+outputs, alternates tool order and reports median time over 11 samples.
+Lumen `compile` times include Cargo with a warm runtime cache. Bun
+`build --compile` packages its runtime. Bun
 is needed only to run the comparison. The fixtures cover a small typed CLI,
 a TSX entry importing a typed function, the runtime's JavaScript type eraser,
 a graph of 100 imported TypeScript modules and a flat file with 4,096 typed

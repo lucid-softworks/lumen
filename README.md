@@ -57,9 +57,10 @@ lumen compile ./cli.ts
 ```
 
 `build` writes one JavaScript file and runs the entries in order when you launch it.
-Omit `-o` to print the bundle. Experimental `compile` embeds a single entry and
-its dependencies in a host executable. See the [bundling guide](docs/development.md#application-bundles)
-for supported syntax and limitations.
+Omit `-o` to print the bundle. Experimental `compile` is shorthand for
+`build --compile --native`. It uses Rust and Cargo to link an executable.
+Use `build --compile` for the default embedded image. See the
+[bundling guide](docs/development.md#application-bundles) for target options and limitations.
 
 ## Start a server
 
