@@ -38,11 +38,36 @@
     return err;
   }
 
+  function invalidArg(code, message) {
+    const err = new TypeError(message);
+    err.code = code;
+    return err;
+  }
+
+  function validateCallback(callback) {
+    if (typeof callback === "function") return;
+    throw invalidArg(
+      "ERR_INVALID_ARG_TYPE",
+      `The "callback" argument must be of type function. Received ${callback == null ? callback : `type ${typeof callback}`}`,
+    );
+  }
+
   // The c-ares-style syscall name for a record type ("SRV" → "querySrv").
   const syscallFor = (rrtype) => "query" + rrtype[0] + rrtype.slice(1).toLowerCase();
 
+  // Add the fields Node attaches to a failed query.
+  function describeError(err, syscall, hostname) {
+    err.syscall = syscall;
+    if (hostname !== "") err.hostname = String(hostname);
+    if (err.code === "ENODATA" || err.code === "ENOTFOUND") {
+      err.message = `${syscall} ${err.code} ${hostname}`.trimEnd();
+    }
+    return err;
+  }
+
   // Dispatch a record-type query: real for the backed types, deferred ENOTIMP for the rest.
   function rawResolve(hostname, rrtype, callback) {
+    validateCallback(callback);
     const type = String(rrtype).toUpperCase();
     if (!BACKED.has(type)) {
       queueMicrotask(() => callback(notImplError(syscallFor(type), hostname)));
@@ -52,7 +77,7 @@
       String(hostname),
       type,
       (records) => callback(null, records),
-      (err) => callback(err),
+      (err) => callback(describeError(err, syscallFor(type), hostname)),
     );
   }
 
@@ -67,6 +92,13 @@
     if (typeof options === "function") {
       callback = options;
       options = {};
+    }
+    validateCallback(callback);
+    if (!hostname) {
+      throw invalidArg(
+        "ERR_INVALID_ARG_VALUE",
+        `The argument 'hostname' must be a non-empty string. Received ${hostname === "" ? "''" : String(hostname)}`,
+      );
     }
     options = normalizeLookupOptions(options);
     const family = options.family === 6 ? 6 : options.family === 4 ? 4 : 0;
@@ -97,7 +129,12 @@
     } else {
       name = String(ip).split(".").reverse().join(".") + ".in-addr.arpa";
     }
-    __dns.resolve(name, "PTR", (records) => callback(null, records), (err) => callback(err));
+    __dns.resolve(
+      name,
+      "PTR",
+      (records) => callback(null, records),
+      (err) => callback(describeError(err, "getHostByAddr", ip)),
+    );
   }
 
   // Expand an IPv6 address to its 32 hex nibbles (no colons), for the reverse-PTR name.
@@ -146,12 +183,13 @@
       rawResolve(hostname, rrtype, callback);
     }
     reverse(ip, callback) {
+      validateCallback(callback);
       reverseImpl(ip, callback);
     }
   }
   for (const [method, rrtype] of Object.entries(RESOLVERS)) {
     Resolver.prototype[method] = function (hostname, options, callback) {
-      if (typeof options === "function") callback = options;
+      if (arguments.length < 3) callback = options;
       rawResolve(hostname, rrtype, callback);
     };
   }

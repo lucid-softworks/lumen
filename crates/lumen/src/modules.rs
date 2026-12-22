@@ -214,7 +214,8 @@ impl Interp {
         graph
             .iter()
             .filter(|key| {
-                key.starts_with("node:") && self.module_recs[key.as_str()].dep_keys.is_empty()
+                (key.starts_with("node:") || matches!(key.as_str(), "bun" | "bun:sqlite"))
+                    && self.module_recs[key.as_str()].dep_keys.is_empty()
             })
             .map(String::as_str)
     }

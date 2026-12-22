@@ -28,8 +28,13 @@ use std::path::{Path, PathBuf};
 pub struct BuiltinModules(pub HashMap<String, Option<String>>);
 
 pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> String {
+    let default = if name == "bun:sqlite" {
+        "__m.default"
+    } else {
+        "__m"
+    };
     let mut source = format!(
-        "const __m = globalThis.__esmBuiltin({});\nexport default __m;\n",
+        "const __m = globalThis.__esmBuiltin({});\nexport default {default};\n",
         js_string_literal(name)
     );
     for key in keys {
@@ -87,14 +92,15 @@ fn resolve(
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
 ) -> Option<(String, String)> {
-    // Builtins: `node:fs` or a bare `fs`/`path`/… name.
-    let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
-    if let Some(src) = builtins
-        .0
-        .get(&format!("node:{bare}"))
-        .filter(|_| specifier != "sqlite")
-    {
-        return Some((format!("node:{bare}"), src.clone()?));
+    // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
+    if let Some(src) = builtins.0.get(specifier) {
+        return Some((specifier.to_owned(), src.clone()?));
+    }
+    if specifier != "sqlite" {
+        let key = format!("node:{specifier}");
+        if let Some(src) = builtins.0.get(&key) {
+            return Some((key, src.clone()?));
+        }
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
@@ -251,14 +257,22 @@ pub(crate) fn transform_jsx(file: &Path, source: &str) -> Result<String, String>
     let config = std::path::absolute(file)
         .ok()
         .and_then(|file| read_tsconfig(file.parent()?));
-    let option = |name| {
-        let options = json_field(&config.as_ref()?.1, "compilerOptions")?;
-        json_string_field(options, name)
+    let options = config
+        .as_ref()
+        .and_then(|(_, text)| json_field(text, "compilerOptions"));
+    let factory = |name| {
+        let Some(raw) = options.and_then(|opts| json_field(opts, name)) else {
+            return Ok(None);
+        };
+        parse_string(raw)
+            .filter(|value| lumen_host::is_qualified_name(value))
+            .map(Some)
+            .ok_or_else(|| format!("invalid {name} in tsconfig.json: expected a qualified name"))
     };
     jsx::transform(
         source,
-        option("jsxFactory").as_deref().unwrap_or(jsx::FACTORY),
-        option("jsxFragmentFactory")
+        factory("jsxFactory")?.as_deref().unwrap_or(jsx::FACTORY),
+        factory("jsxFragmentFactory")?
             .as_deref()
             .unwrap_or(jsx::FRAGMENT),
     )
@@ -398,7 +412,17 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
-            transform_jsx(file, &text).unwrap_or(text)
+            // The loader returns source or None (module not found). Surface the
+            // transform error through module evaluation, as for malformed Wasm.
+            transform_jsx(file, &text).unwrap_or_else(|error| {
+                let message =
+                    js_string_literal(&format!("JSX transform failed for {key}: {error}"));
+                // Keep export declarations so linking a named or default import
+                // cannot mask the configuration error with a missing export.
+                let declarations =
+                    jsx::transform(&text, jsx::FACTORY, jsx::FRAGMENT).unwrap_or_default();
+                format!("throw new SyntaxError({message});\n{declarations}")
+            })
         }
         "cjs" | "cts" => cjs_wrapper(&key, source_of(file)),
         _ if cjs_default => cjs_wrapper(&key, source_of(file)),

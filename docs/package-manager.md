@@ -192,6 +192,14 @@ cost. It uses registry unpacked size and file count when available, or
 the sizes of existing store indexes and compressed archives. Without
 hints, the queue preserves the resolver’s order.
 
+When an online install starts with an empty store, dispatchers can start
+downloads without probing for each missing archive and index. Extractors
+create package directories as the responses arrive. On Unix they write the
+first batch of verified indexes in a private directory. Once all workers
+finish, Lumen publishes the directory by rename. If another installer has
+already populated the index, Lumen merges the verified records by key.
+An existing store containing only tarballs still uses the normal cache lookup.
+
 Up to eight dispatch threads handle multiple outstanding HTTP/2 requests
 each. Ready headers wake the dispatcher. The network permit stays with
 the response until its body is released. Download workers pass archives to a separate extraction pool that grows
@@ -221,6 +229,13 @@ Lumen links completed packages in the staging tree. Packages with optional
 dependencies wait until any failed optional branches have been pruned.
 After the downloads finish, Lumen closes the registry connections while
 publishing the shared graph.
+
+Each package gets its own directory in staging. Lumen creates the parent
+directories in order and skips dependency-link jobs for leaf packages.
+Projects with at least 24 direct links can build those links concurrently
+within the filesystem worker limit. All workers finish before the project
+tree is swapped into place. On Unix, verified archive and index updates use
+an atomic rename. The linked package files keep their shared inodes.
 
 The default network limit is four times the available CPU count, bounded
 between 8 and 64. Frozen installs also limit archive workers to one per six
@@ -256,3 +271,51 @@ comments and repeated files with identical contents and executable flags.
 Links, traversal, conflicting duplicate files and a package's top-level
 `node_modules` remain blocked. Downloads are limited to 32 MiB each and
 expanded package files to 512 MiB per archive.
+
+## Benchmarking installs
+
+Run the opt-in Unix benchmark from the workspace root with a release CLI
+and Bun installed. Bun is only used for comparison. The benchmark serves
+generated packages over loopback and uses a separate temporary home, cache
+and project for each tool and round.
+
+```sh
+cargo build --locked --offline --release --no-default-features -p lumen-cli
+LUMEN_BENCH_CLI="$PWD/target/release/lumen-cli" \
+BUN_BENCH_CLI="$(bun -p process.execPath)" \
+cargo test --locked --offline --no-default-features -p lumen-cli \
+  --test package_manager bench_install -- --ignored --nocapture
+```
+
+Set `LUMEN_BENCH_BASE` to a second CLI to include a baseline. Each fixture
+uses one warmup followed by seven measured rounds with rotating tool order.
+The table reports median process wall time in milliseconds, including
+startup, resolution, installation and exit. It checks every generated JS
+file after each command, outside the timed interval. `Bun` uses its default
+backend and `Bun-link` requests `--backend=hardlink`. Both use
+`--ignore-scripts`. The harness checks hard-link counts on a sample file
+for Lumen and Bun-link.
+
+1. Fresh starts with only the project manifest.
+2. Frozen keeps the lockfile but deletes the cache and installed tree.
+3. Relink keeps the cache and lockfile, deletes the tree and runs offline.
+4. Unchanged repeats that offline frozen install with the tree intact.
+
+The fixtures have one, 100 and 400 packages with three, eight and twelve
+files per package respectively. Each group of ten has one root and nine
+transitive packages. These are small, unique files on a local registry.
+External registry latency, lifecycle builds and disk-cold reads are outside
+the scope of this benchmark.
+
+To measure the filesystem work separately, run the following control on Unix.
+
+```sh
+cargo test --release --locked --offline --no-default-features -p lumen-cli \
+  --test package_manager bench_cold_files -- --ignored --nocapture
+```
+
+It times creating and writing 800 and 4,800 small files with and without a
+hard link per file. It prepares the directories, paths and bytes before
+timing, alternates the order, then checks every link count. The medians
+exclude registry access, archive processing, index publication and project
+links. This control helps explain filesystem costs on the test machine.

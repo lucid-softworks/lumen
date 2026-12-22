@@ -9,6 +9,25 @@ class TextEncoder {
   }
 }
 
+// An own property on a DataView must not move the decoded range outside the view.
+const { apply: decoderApply } = Reflect;
+const [dataViewBuffer, dataViewOffset, dataViewLength] = ["buffer", "byteOffset", "byteLength"].map(
+  (name) => Object.getOwnPropertyDescriptor(DataView.prototype, name).get,
+);
+
+const sharedBufferLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
+const decoderIsView = ArrayBuffer.isView;
+
+function isSharedArrayBuffer(input) {
+  // Check the shared buffer slot independently of the prototype chain.
+  try {
+    decoderApply(sharedBufferLength, input, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 class TextDecoder {
   #pending;
   #seen = false;
@@ -24,14 +43,20 @@ class TextDecoder {
   }
   decode(input = new Uint8Array(0), options = {}) {
     const stream = !!options?.stream;
-    if (input instanceof ArrayBuffer) input = new Uint8Array(input);
-    else if (input instanceof DataView) {
-      input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (input instanceof ArrayBuffer || (!decoderIsView(input) && isSharedArrayBuffer(input))) {
+      input = new Uint8Array(input);
+    } else if (input instanceof DataView) {
+      input = new Uint8Array(
+        decoderApply(dataViewBuffer, input, []),
+        decoderApply(dataViewOffset, input, []),
+        decoderApply(dataViewLength, input, []),
+      );
     }
     const pending = this.#pending;
     const seen = this.#seen;
     this.#pending = undefined;
-    this.#seen = false;
+    // Decoding throws on a fatal error, which does not restart a stream that has produced text.
+    this.#seen = stream && seen;
     const result = __encoding.decode(input, this.fatal, stream, pending);
     let s = result;
     if (stream) {

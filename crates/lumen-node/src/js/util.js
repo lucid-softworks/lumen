@@ -25,14 +25,33 @@ function normalizeInspectOptions(opts) {
   return { depth: 2, showHidden: false, colors: false, ...(opts || {}) };
 }
 
+const mapSizeGetter = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+const mapEntries = Map.prototype.entries;
+const setSizeGetter = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+const setValues = Set.prototype.values;
+const abByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const abDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
+
+// Decimal text of a number or BigInt, in groups of three when `numericSeparator` is set.
+function formatNumeric(value, numericSeparator) {
+  const text = String(value);
+  const suffix = typeof value === "bigint" ? "n" : "";
+  const parts = numericSeparator && /^(-?\d+)(?:\.(\d+))?$/.exec(text);
+  if (!parts) return text + suffix; // Also NaN, Infinity and exponent notation.
+  const integer = parts[1].replace(/\B(?=(?:\d{3})+$)/g, "_");
+  const fraction = parts[2] ? "." + parts[2].replace(/\d{3}(?=\d)/g, "$&_") : "";
+  return integer + fraction + suffix;
+}
+
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
       return depth === 0 ? value : `'${value.replace(/'/g, "\\'")}'`;
     case "number":
-    case "boolean":
     case "bigint":
-      return String(value) + (typeof value === "bigint" ? "n" : "");
+      return formatNumeric(value, options.numericSeparator);
+    case "boolean":
+      return String(value);
     case "undefined":
       return "undefined";
     case "symbol":
@@ -73,13 +92,34 @@ function formatValue(value, options, seen, depth) {
       }
       return `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
     }
-    if (value instanceof Map) {
-      const items = [...value].map(([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`);
-      return `Map(${value.size}) { ${items.join(", ")} }`;
+    let mapSize;
+    try { mapSize = mapSizeGetter.call(value); } catch {}
+    if (mapSize !== undefined) {
+      const items = [...mapEntries.call(value)].map(
+        ([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`,
+      );
+      const nullProto = Object.getPrototypeOf(value) === null;
+      const header = nullProto ? `[Map(${mapSize}): null prototype]` : `Map(${mapSize})`;
+      return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
-    if (value instanceof Set) {
-      const items = [...value].map((v) => formatValue(v, options, seen, depth + 1));
-      return `Set(${value.size}) { ${items.join(", ")} }`;
+    let setSize;
+    try { setSize = setSizeGetter.call(value); } catch {}
+    if (setSize !== undefined) {
+      const items = [...setValues.call(value)].map((v) => formatValue(v, options, seen, depth + 1));
+      const nullProto = Object.getPrototypeOf(value) === null;
+      const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
+      return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
+    }
+    if (__node.isArrayBuffer(value)) {
+      const byteLength = abByteLengthGetter.call(value);
+      const detached = abDetachedGetter.call(value);
+      const nullProto = Object.getPrototypeOf(value) === null;
+      const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
+      if (detached) return `${header} { (detached), [byteLength]: 0 }`;
+      const bytes = new Uint8Array(value);
+      const hex = [...bytes.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+      const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
+      return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
     }
     const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
     const ctor = value.constructor && value.constructor.name;
@@ -101,6 +141,7 @@ const formatRegExp = /%[sdifjoOc%]/g;
 
 function formatWithOptions(inspectOptions, ...args) {
   const first = args[0];
+  const numericSeparator = inspectOptions?.numericSeparator;
   let str = "";
   let a = 0;
   if (typeof first === "string") {
@@ -112,13 +153,14 @@ function formatWithOptions(inspectOptions, ...args) {
       const arg = args[a++];
       switch (match) {
         case "%s":
-          return typeof arg === "bigint" ? `${arg}n` : typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
+          if (typeof arg === "number" || typeof arg === "bigint") return formatNumeric(arg, numericSeparator);
+          return typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
         case "%d":
-          return typeof arg === "bigint" ? `${arg}n` : String(Number(arg));
+          return formatNumeric(typeof arg === "bigint" ? arg : Number(arg), numericSeparator);
         case "%i":
-          return String(parseInt(arg, 10));
+          return formatNumeric(typeof arg === "bigint" ? arg : parseInt(arg, 10), numericSeparator);
         case "%f":
-          return String(parseFloat(arg));
+          return formatNumeric(parseFloat(arg), numericSeparator);
         case "%j":
           try { return JSON.stringify(arg); } catch { return "[Circular]"; }
         case "%o":

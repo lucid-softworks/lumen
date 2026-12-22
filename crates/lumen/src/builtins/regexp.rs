@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn regexp_test(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn regexp_test(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
     // RegExpExec: an own/inherited callable `exec` takes precedence over the built-in matcher.
     if !matches!(this, Value::Obj(_)) {
         return Err(i.make_error("TypeError", "RegExp.prototype.test requires an object"));

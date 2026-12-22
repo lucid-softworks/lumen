@@ -4801,7 +4801,7 @@ fn duplicate_name(names: &[String]) -> Option<String> {
 
 /// Future-reserved words that may not appear as an identifier *reference* in strict mode (unlike
 /// eval/arguments, which are only restricted as assignment/binding targets).
-fn is_strict_reserved_word(name: &str) -> bool {
+pub(crate) fn is_strict_reserved_word(name: &str) -> bool {
     matches!(
         name,
         "implements"

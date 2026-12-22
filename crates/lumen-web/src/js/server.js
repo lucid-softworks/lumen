@@ -41,16 +41,19 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
   }
   if (!entry) return; // server was closed but a connection slipped through — drop it
 
-  entry.active.add(connId);
+  const conn = { connId, remoteAddress: remoteHost, remotePort, upgraded: false, request: null };
+  entry.active.add(conn);
   try {
-    await __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head);
+    await __handleRequest(entry, conn, method, url, headerPairs, bodyBytes, head);
   } finally {
-    entry.active.delete(connId);
+    conn.request = null;
+    entry.active.delete(conn);
     if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
   }
 }
 
-async function __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
+async function __handleRequest(entry, conn, method, url, headerPairs, bodyBytes, head) {
+  const { connId, remoteAddress: remoteHost, remotePort } = conn;
   if (method === "") {
     if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
     await new Promise((resolve, reject) => {
@@ -59,14 +62,15 @@ async function __handleRequest(entry, connId, method, url, headerPairs, bodyByte
     return;
   }
   let response;
-  let conn;
   try {
     const init = { method, headers: headerPairs };
     // The Request constructor rejects a body on GET/HEAD; only attach one otherwise.
     if (method !== "GET" && method !== "HEAD" && bodyBytes !== undefined) init.body = bodyBytes;
     const request = new Request(url, init);
-    conn = { connId, upgraded: false, remoteAddress: remoteHost, url: request.url,
-      method: request.method, key: request.headers.get("sec-websocket-key") };
+    conn.request = request;
+    conn.url = request.url;
+    conn.method = request.method;
+    conn.key = request.headers.get("sec-websocket-key");
     serverConnections.set(request, conn);
     const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
     if (request.headers.has("upgrade")) {
@@ -85,7 +89,7 @@ async function __handleRequest(entry, connId, method, url, headerPairs, bodyByte
       throw new TypeError("serve handler did not return a Response");
     }
   } catch (err) {
-    if (conn && conn.upgraded) return; // handler threw after handing the socket over
+    if (conn.upgraded) return; // handler threw after handing the socket over
     response = undefined;
     if (entry.onError) {
       try {
@@ -228,15 +232,24 @@ function serve(a, b) {
   return {
     hostname,
     port: boundPort,
+    get pendingRequests() { return entry.active.size; },
+    [Symbol.for("lumen.http.requestPeer")](request) {
+      const conn = serverConnections.get(request);
+      // Upgrade-capable clones share conn, but only the original live request has a peer.
+      if (!conn || conn.request !== request) return null;
+      const address = conn.remoteAddress;
+      return { address, port: conn.remotePort, family: address.includes(":") ? "IPv6" : "IPv4" };
+    },
     finished,
     shutdown,
     closeAllConnections() {
       __http_server.closeConnections(serverId);
+      for (const conn of entry.active) conn.request = null;
       entry.active.clear();
       if (entry.stopped) entry.resolveFinished();
     },
-    ref() {},
-    unref() {},
+    ref() { __http_server.setRef(serverId, true); },
+    unref() { __http_server.setRef(serverId, false); },
   };
 }
 

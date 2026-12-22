@@ -315,7 +315,7 @@ class ClientHttp2Session extends EventEmitter {
       }
       if (frame.flags & 1) clientStream._finish();
     } else if (frame.type === 0) {
-      clientStream.push(frame.payload);
+      if (frame.payload.length > 0) clientStream.push(frame.payload);
       if (frame.flags & 1) clientStream._finish();
     } else if (frame.type === 3) {
       clientStream.rstCode = frame.payload.readUInt32BE(0);

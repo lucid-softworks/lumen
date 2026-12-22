@@ -10,7 +10,7 @@
 //! Each size class has one backing layout for both allocation and deallocation.
 //! Larger and over-aligned requests go directly to the system allocator.
 //!
-//! On Linux x64, medium classes subdivide aligned pages into slots. The cache
+//! On Linux x64 and macOS arm64, medium classes subdivide aligned pages into slots. The cache
 //! holds whole empty pages and one open batch per class. A block can be freed
 //! on another thread, including after its original thread has exited. Teardown
 //! returns open slots to their pages and releases cached blocks to the system.
@@ -29,12 +29,12 @@ const NUM_CLASSES: usize = MAX_CLASS / STEP;
 const RESERVED_PER_CLASS: usize = 64 * 1024;
 const SHARED_BYTES: usize = 16 * 1024 * 1024 - NUM_CLASSES * RESERVED_PER_CLASS;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(lumen_class_pages)]
 mod pages;
 
 #[inline]
 fn cached_size(class: usize) -> usize {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_class_pages)]
     if pages::enabled(class) {
         return pages::LAYOUT.align();
     }
@@ -44,7 +44,7 @@ fn cached_size(class: usize) -> usize {
 #[inline]
 fn reservation(_class: usize) -> usize {
     // Include the open batch in the same per-thread allowance.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_class_pages)]
     if pages::enabled(_class) {
         return RESERVED_PER_CLASS - pages::LAYOUT.align();
     }
@@ -52,7 +52,7 @@ fn reservation(_class: usize) -> usize {
 }
 
 struct Cache {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_class_pages)]
     batches: [Cell<pages::Batch>; NUM_CLASSES],
     heads: [Cell<*mut u8>; NUM_CLASSES],
     bytes: [Cell<usize>; NUM_CLASSES],
@@ -95,7 +95,7 @@ impl Drop for Cache {
 
 thread_local! {
     static CACHE: Cache = Cache {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(lumen_class_pages)]
         batches: std::array::from_fn(|_| Cell::default()),
         heads: [const { Cell::new(std::ptr::null_mut()) }; NUM_CLASSES],
         bytes: [const { Cell::new(0) }; NUM_CLASSES],
@@ -114,7 +114,7 @@ fn class_of(size: usize, align: usize) -> Option<usize> {
 
 #[inline]
 fn class_layout(class: usize) -> Layout {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_class_pages)]
     if pages::enabled(class) {
         return pages::LAYOUT;
     }
@@ -123,7 +123,7 @@ fn class_layout(class: usize) -> Layout {
 }
 
 fn drain(cache: &Cache) {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(lumen_class_pages)]
     for (class, batch) in cache.batches.iter().enumerate() {
         unsafe { batch.take().flush(class) };
     }
@@ -220,7 +220,7 @@ unsafe fn put_block(ptr: *mut u8, class: usize) {
 unsafe impl GlobalAlloc for ClassAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if let Some(class) = class_of(layout.size(), layout.align()) {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(lumen_class_pages)]
             if pages::enabled(class) {
                 return pages::alloc(class);
             }
@@ -231,7 +231,7 @@ unsafe impl GlobalAlloc for ClassAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if let Some(class) = class_of(layout.size(), layout.align()) {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(lumen_class_pages)]
             if pages::enabled(class) {
                 return pages::dealloc(ptr, class);
             }

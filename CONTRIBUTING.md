@@ -6,6 +6,19 @@ Lumen accepts only LLM-generated changes. We do not accept human-written code, i
 
 Before submitting, review the generated diff and run the relevant tests. You are responsible for the behavior of the code you submit.
 
+## Opening an issue
+
+Search for duplicates first. If an issue already covers the problem, add any new evidence there. Otherwise, [choose an issue form](https://github.com/lucid-softworks/lumen/issues/new/choose) and link related issues or pull requests.
+
+- **Bug report** — Include the environment, reproduction steps, observed behavior and expected behavior. Run the reproduction before claiming you confirmed the bug. If you couldn't verify it, say what remains untested.
+- **Enhancement request** — Describe the current limitation and proposed improvement. Examples are optional. Back performance claims with the benchmark command, environment and measured timings.
+
+Keep reports concise. Separate observations from suspected causes and omit generated boilerplate. For suspected vulnerabilities, follow the [security policy](SECURITY.md).
+
+### Filing through the CLI or API
+
+If you or an LLM agent file an issue without using the web form, follow the headings in the [bug report](.github/ISSUE_TEMPLATE/bug.yml) or [enhancement request](.github/ISSUE_TEMPLATE/enhancement.yml). Apply `help wanted` and either `bug` or `enhancement` if your account has permission. Otherwise, leave labeling to maintainers.
+
 ## Opening a pull request
 
 1. Use a [Conventional Commits](https://www.conventionalcommits.org/) title, such as `fix(web): preserve the view offset`.

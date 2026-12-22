@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-[Open a regular GitHub issue](https://github.com/lucid-softworks/lumen/issues/new) to report a suspected vulnerability in Lumen.
+[Open a bug report](https://github.com/lucid-softworks/lumen/issues/new?template=bug.yml) to report a suspected vulnerability in Lumen.
 
 **Issues are public.** Include the Lumen version, affected feature, and potential impact. If you can safely reproduce the problem with dummy data, include a minimal example.
 

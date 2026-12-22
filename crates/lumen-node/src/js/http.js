@@ -67,6 +67,8 @@ class ServerResponse extends Writable {
 
   setHeader(name, value) {
     if (this.headersSent) throw new Error("Cannot set headers after they are sent to the client");
+    validateHeaderName(name);
+    validateHeaderValue(name, value);
     this._headers.set(String(name).toLowerCase(), { name: String(name), value });
     return this;
   }
@@ -86,6 +88,7 @@ class ServerResponse extends Writable {
     const key = String(name).toLowerCase();
     const existing = this._headers.get(key);
     if (!existing) return this.setHeader(name, value);
+    validateHeaderValue(name, value);
     const arr = Array.isArray(existing.value) ? existing.value : [existing.value];
     existing.value = arr.concat(value);
     return this;
@@ -360,7 +363,7 @@ class OutgoingMessage extends Writable {
     this.sendDate = true;
     this._headers = new Map();
   }
-  setHeader(name, value) { validateHeaderName(name); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
+  setHeader(name, value) { validateHeaderName(name); validateHeaderValue(name, value); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
   getHeaders() { const out = Object.create(null); for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value; return out; }
