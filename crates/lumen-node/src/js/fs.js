@@ -188,6 +188,43 @@ function readFileInto(fd, options) {
   return options.encoding ? result.toString(options.encoding) : result;
 }
 
+// Keep one mutable binding so libraries can intercept path reads.
+const fsBinding = {
+  FSReqCallback: class FSReqCallback {},
+  kUsePromises: Symbol("kUsePromises"),
+  readFileUtf8(path) { return Buffer.from(__node.readBytes(toPath(path))).toString("utf8"); },
+  open(path, flags, mode, req) {
+    if (!req) return nodeFs.openSync(path, flags, mode);
+    process.nextTick(() => {
+      let fd;
+      try { fd = nodeFs.openSync(path, flags, mode); }
+      catch (error) { req.oncomplete(error); return; }
+      req.oncomplete(null, fd);
+    });
+  },
+};
+
+const defaultFsOpen = fsBinding.open;
+
+class ReadFileContext {
+  constructor(callback, encoding) {
+    this.callback = callback;
+    this.encoding = encoding;
+    this.size = this.pos = 0;
+    this.buffers = [];
+  }
+  read() {
+    try { this.result = nodeFs.readFileSync(this.fd, this.encoding); }
+    catch (error) { return this.close(error); }
+    this.close();
+  }
+  close(error) {
+    try { nodeFs.closeSync(this.fd); }
+    catch (closeError) { error ||= closeError; }
+    this.callback(error || null, this.result);
+  }
+}
+
 const nodeFs = {
   readFileSync(path, options) {
     if (options && options.buffer !== undefined) {
@@ -202,8 +239,9 @@ const nodeFs = {
       const enc = encOf(options);
       return enc ? bytes.toString(enc) : bytes;
     }
-    const bytes = Buffer.from(__node.readBytes(toPath(path)));
     const enc = encOf(options);
+    if (enc === "utf8" || enc === "utf-8") return fsBinding.readFileUtf8(toPath(path), 0);
+    const bytes = Buffer.from(__node.readBytes(toPath(path)));
     return enc ? bytes.toString(enc) : bytes;
   },
   writeFileSync(path, data, options) {
@@ -420,7 +458,18 @@ const readFileCallback = callbackify(nodeFs.readFileSync);
 nodeFs.readFile = function (...args) {
   // Node rejects a malformed buffer immediately, not via the eventual callback.
   if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
-  return readFileCallback(...args);
+  const [path, options] = args;
+  if (fsBinding.open === defaultFsOpen || typeof path === "number" || options?.buffer !== undefined) return readFileCallback(...args);
+  const callback = args[args.length - 1];
+  if (typeof callback !== "function") throw new TypeError("callback is not a function");
+  const req = new fsBinding.FSReqCallback();
+  req.context = new ReadFileContext(callback, encOf(options));
+  req.oncomplete = function (error, fd) {
+    if (error) return callback(error);
+    this.context.fd = fd;
+    this.context.read();
+  };
+  fsBinding.open(path, 0, 0o666, req);
 };
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
