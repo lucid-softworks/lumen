@@ -694,6 +694,15 @@ __builtins.set("tty", {
 // Track explicit synchronous resource scopes, including nested and bound calls.
 {
   let nextId = 1;
+  // Copy on write so a captured scope can be re-entered independently.
+  let stores = new Map();
+  let enablePropagation;
+  function withStores(next, fn, ...args) {
+    const previous = stores;
+    stores = next;
+    try { return fn(...args); }
+    finally { stores = previous; }
+  }
   const initHooks = new Set();
   function createHook(callbacks) {
     const init = callbacks.init;
@@ -709,6 +718,22 @@ __builtins.set("tty", {
   }
   notifyTimerInit = handle => {
     if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
+  };
+  function bindContext(fn) {
+    if (typeof fn !== "function") return fn;
+    const captured = stores;
+    return function (...args) {
+      return withStores(captured, Reflect.apply, fn, this, args);
+    };
+  }
+  enablePropagation = () => {
+    if (bindTimerContext) return;
+    // Capture at registration, even for promises settled from another scope.
+    const then = Promise.prototype.then;
+    Promise.prototype.then = function thenWithContext(fulfilled, rejected) {
+      return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
+    };
+    bindTimerContext = bindContext;
   };
   const root = {};
   let current = null;
@@ -761,11 +786,23 @@ __builtins.set("tty", {
     executionAsyncResource: () => current || root,
     createHook,
     AsyncLocalStorage: class AsyncLocalStorage {
-      run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
-      getStore() { return this._store; }
-      enterWith(store) { this._store = store; }
-      exit(cb, ...args) { const prev = this._store; this._store = undefined; try { return cb(...args); } finally { this._store = prev; } }
-      disable() { this._store = undefined; }
+      constructor() { enablePropagation?.(); this._key = Symbol(); }
+      static snapshot() {
+        const captured = stores;
+        return (fn, ...args) => withStores(captured, fn, ...args);
+      }
+      run(store, cb, ...args) {
+        return withStores(new Map(stores).set(this._key, store), cb, ...args);
+      }
+      getStore() { return stores.get(this._key); }
+      enterWith(store) { stores = new Map(stores).set(this._key, store); }
+      exit(cb, ...args) { return this.run(undefined, cb, ...args); }
+      disable() {
+        stores = new Map(stores);
+        stores.delete(this._key);
+        // Invalidate values in previously captured scopes too.
+        this._key = Symbol();
+      }
     },
   });
 }
