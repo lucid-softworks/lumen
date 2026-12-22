@@ -4096,7 +4096,7 @@ pub(crate) fn compile_hot(
 ) -> Option<Option<JitCode>> {
     // The tree walker has no bytecode ICs. On a hot transition give
     // field reads one chance to collect a shape before lowering. Do not
-    // delay forced compilation or a cold function entered for its loop.
+    // delay forced compilation or small cold functions entered for a loop.
     #[cfg(lumen_x64)]
     if _allow_background
         && !chunk.field_warmup.replace(true)

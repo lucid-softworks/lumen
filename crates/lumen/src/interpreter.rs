@@ -6576,7 +6576,7 @@ impl Interp {
         ao
     }
 
-    /// Materialize the dedicated arguments slot of a compiled parameterless function. The active
+    /// Materialize the dedicated arguments slot of a compiled function. The active
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
     pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
@@ -6668,11 +6668,15 @@ impl Interp {
                 }
                 #[cfg(lumen_x64)]
                 chunk.seed_entry_fields(&this_val, args);
+                // Large loop bodies can cost more to lower than to execute
+                // once. Let the worker compile them during the bytecode run.
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
                     &layout,
                     &self.interp_layout.get(),
-                    self.tier_threshold != 0 && func.calls.get() > self.tier_threshold,
+                    self.tier_threshold != 0
+                        && (func.calls.get() > self.tier_threshold
+                            || (128..=8192).contains(&chunk.jit_ops().len())),
                 ) {
                     let _ = chunk.jit.set(code.map(Rc::new));
                 }
