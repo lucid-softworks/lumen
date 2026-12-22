@@ -71,6 +71,14 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    "isTerminal" (1) => |_, _, args| {
+                        use std::io::IsTerminal;
+                        Ok(Value::Bool(if matches!(args.first(), Some(Value::Bool(true))) {
+                            std::io::stderr().is_terminal()
+                        } else {
+                            std::io::stdout().is_terminal()
+                        }))
+                    },
                     "bytesWritten" (1) => |ctx, _, args| {
                         let to_err = matches!(args.first(), Some(Value::Bool(true)));
                         Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
@@ -149,7 +157,7 @@ const JS_INIT: &str = r#"(() => {
     read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: false,
+    isTTY: proc.isTerminal(fd === 2),
     fd,
     columns: 80,
     rows: 24,
