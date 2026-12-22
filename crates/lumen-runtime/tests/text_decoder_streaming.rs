@@ -48,3 +48,24 @@ fn text_decoder_accepts_shared_array_buffer() {
         )
         .unwrap();
 }
+
+#[test]
+fn text_decoder_checks_shared_buffer_brand() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const decoder = new TextDecoder();
+            const buffer = new SharedArrayBuffer(1);
+            new Uint8Array(buffer)[0] = 65;
+            Object.setPrototypeOf(buffer, null);
+            if (decoder.decode(buffer) !== "A") throw Error("shared buffer without prototype");
+
+            const other = Object.assign(Object.create(SharedArrayBuffer.prototype), {0: 65, length: 1});
+            let error;
+            try { decoder.decode(other); } catch (e) { error = e; }
+            if (!(error instanceof TypeError)) throw Error("expected TypeError for non-buffer");
+            "#,
+            "text_decoder_shared_buffer_brand.mjs",
+        )
+        .unwrap();
+}
