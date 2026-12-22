@@ -843,6 +843,12 @@ function parseArgs(config) {
       }
       let value = token.value;
       if (negatedName !== undefined && value === undefined) {
+        // An explicit no-* boolean can pass validation under its own name
+        // while the destination it would overwrite is a string option.
+        if (strict && Object.hasOwn(options, negatedName) && optionType(negatedName, options) !== "boolean") {
+          throw codedError(TypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+            "Cannot negate non-boolean option '--" + negatedName + "'");
+        }
         token.name = negatedName;
         value = false;
       }
