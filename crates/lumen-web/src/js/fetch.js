@@ -10,27 +10,32 @@ function normalizeHeaderName(name) {
   return name.toLowerCase();
 }
 
+// Convert a headers init to a list of string entries, reading each member of it once.
+function headerEntries(init) {
+  if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+    throw new TypeError("Headers: expected a record or an iterable of pairs");
+  }
+  const method = init[Symbol.iterator];
+  if (method == null) return Object.keys(init).map((k) => [k, String(init[k])]);
+  // Preserve the iterable overload without looking up a user-defined getter twice.
+  const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+  const entries = [];
+  for (const pair of pairs) {
+    if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
+      throw new TypeError("Headers: init pair must be an iterable object");
+    }
+    entries.push([...pair].map(String));
+  }
+  return entries;
+}
+
 class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
     if (init === undefined) return;
-    if (init === null || (typeof init !== "object" && typeof init !== "function")) {
-      throw new TypeError("Headers: expected a record or an iterable of pairs");
-    }
-    const method = init[Symbol.iterator];
-    if (method == null) {
-      for (const k of Object.keys(init)) this.append(k, init[k]);
-      return;
-    }
-    // Preserve the iterable overload without looking up a user-defined getter twice.
-    const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
-    for (const pair of pairs) {
-      if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
-        throw new TypeError("Headers: init pair must be an iterable object");
-      }
-      const values = [...pair];
-      if (values.length !== 2) throw new TypeError("Headers: init pair needs two items");
-      this.append(values[0], values[1]);
+    for (const entry of headerEntries(init)) {
+      if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
+      this.append(entry[0], entry[1]);
     }
   }
   append(name, value) {
@@ -418,8 +423,10 @@ bodyMixin(Request.prototype);
 class Response {
   constructor(body = null, init = {}) {
     init = init && typeof init === "object" ? init : {};
-    // Read each member once, in WebIDL dictionary order: they can be getters.
+    // Read and convert each member once, in WebIDL dictionary order: they can be getters, which can
+    // also change the headers record.
     const { headers } = init;
+    const entries = headers === undefined ? undefined : headerEntries(headers);
     // A dictionary member set to `undefined` counts as absent (WebIDL), so `{ status: undefined }`
     // takes the default 200 rather than coercing to `Number(undefined)` → NaN.
     const { status } = init;
@@ -435,7 +442,7 @@ class Response {
     if (body != null && [204, 205, 304].includes(this.status)) {
       throw new TypeError("response status cannot have a body");
     }
-    this.headers = new Headers(headers);
+    this.headers = new Headers(entries);
     this.url = "";
     this.redirected = false;
     initBody(this, body);

@@ -18,6 +18,19 @@ fn response_init_members_are_read_once_in_order() {
                 if (log.join() !== "headers,status,status value,statusText") throw Error(log.join());
                 if (response.status !== 201 || response.statusText !== "Created") throw Error("status");
                 if (response.headers.get("x-test") !== "1") throw Error("headers");
+
+                // The headers are converted before `status` is read, so its getter cannot change them.
+                for (const headers of [{ x: "before" }, [["x", "before"]]]) {
+                    const kept = create({
+                        headers,
+                        get status() {
+                            if (Array.isArray(headers)) headers[0][1] = "after";
+                            else headers.x = "after";
+                            return 200;
+                        },
+                    });
+                    if (kept.headers.get("x") !== "before") throw Error("headers changed by status");
+                }
             }
 
             const response = new Response(null, { status: undefined, statusText: undefined });
