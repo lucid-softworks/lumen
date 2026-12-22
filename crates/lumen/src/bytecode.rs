@@ -10903,6 +10903,14 @@ pub(crate) unsafe extern "C" fn jit_unwind(
                 std::ptr::drop_in_place(p);
                 p = p.add(1);
             }
+            // A region may start with an operand it then consumes: `for (const [a] of xs)` pushes
+            // its handler over the yielded value and binds the pattern inside. Those slots hold
+            // moved-out bits, which must not be dropped again below the exception.
+            let mut p = sp;
+            while p < target {
+                p.write(Value::Undefined);
+                p = p.add(1);
+            }
             let Some(Abrupt::Throw(exc)) = ctx.error.take() else {
                 unreachable!()
             };
