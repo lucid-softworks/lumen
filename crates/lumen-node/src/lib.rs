@@ -66,6 +66,7 @@ pub fn extension() -> Extension {
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,
                     "readBytes" (1) => op_read_bytes,
+                    "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
@@ -330,17 +331,77 @@ fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     let p = arg_path(ctx, args)?;
     match std::fs::read(&p) {
         Ok(bytes) => ctx.make_uint8array(&bytes),
-        Err(e) => {
-            let err = ctx.make_error("Error", format!("cannot read '{p}': {e}"));
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => "ENOENT",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            };
-            let _ = ctx.set_member(&err, "code", Value::str(code));
-            Err(err)
+        Err(e) => Err(read_error(ctx, &p, e)),
+    }
+}
+
+fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
+    let err = ctx.make_error("Error", format!("cannot read '{path}': {e}"));
+    let code = match e.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        _ => "EIO",
+    };
+    let _ = ctx.set_member(&err, "code", Value::str(code));
+    err
+}
+
+struct ReadBufferPrototype(Value);
+type FileRead = Result<Vec<u8>, (String, std::io::Error)>;
+
+// Only the path and bytes cross threads. The callback and Buffer prototype
+// stay on the originating realm, including on error.
+fn op_read_bytes_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Str(path), callback, proto] = args else {
+        return Err(ctx.make_error("TypeError", "Expected path, callback and Buffer prototype"));
+    };
+    let path = path.to_string();
+    let state = ctx.op_state();
+    if !state.has::<ReadBufferPrototype>() {
+        state.put(ReadBufferPrototype(proto.clone()));
+    }
+    let id = state
+        .get_mut::<lumen_host::TaskRegistry>()
+        .expect("runtime installs the registry")
+        .register(callback.clone(), Some(callback.clone()), decode_file_read);
+    spawn_handle(ctx).spawn_blocking(id, move || {
+        Box::new(read_file_bytes(&path).map_err(|error| (path, error)))
+    });
+    Ok(Value::Undefined)
+}
+
+// Read a small prefix before asking the filesystem for a size. As in Bun's
+// readFile, a short read is not EOF: keep reading until zero, even for pipes.
+fn read_file_bytes(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const PREFIX: usize = 4096;
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0; PREFIX];
+    let mut used = 0;
+    while used < PREFIX {
+        match file.read(&mut prefix[used..]) {
+            Ok(0) => return Ok(prefix[..used].to_vec()),
+            Ok(n) => used += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
+    let mut bytes = prefix.to_vec();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn decode_file_read(
+    ctx: &mut Ctx,
+    result: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    let bytes = (*result.downcast::<FileRead>().expect("file read result"))
+        .map_err(|(path, error)| read_error(ctx, &path, error))?;
+    let proto = ctx.host_mut::<ReadBufferPrototype>().unwrap().0.clone();
+    Ok(vec![
+        Value::Null,
+        ctx.make_owned_uint8array_with_proto(bytes, &proto)?,
+    ])
 }
 
 /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the

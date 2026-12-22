@@ -1257,8 +1257,8 @@ pub struct Interp {
         usize,
         std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
     >,
-    /// Original Promise constructor and resolve method for direct-await guards.
-    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
+    /// Original Promise constructor, resolve, prototype, then and species getter.
+    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 5],
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
     /// handler is later attached; whatever remains after a microtask checkpoint is a genuine
     /// unhandled rejection the embedder can report (see [`Engine::take_unhandled_rejections`]).
@@ -2593,6 +2593,15 @@ impl Interp {
     /// creating instances with a class's prototype.
     pub fn new_object_with_proto(&self, proto: &Value) -> Value {
         Value::Obj(Object::new(proto.as_obj().cloned()))
+    }
+
+    /// Check the internal brand without consulting user-controlled properties.
+    #[inline]
+    pub fn host_handle_id(&self, handle: &Value, kind: u8) -> Option<u64> {
+        match handle.as_obj()?.borrow().exotic {
+            Exotic::HostHandle { kind: actual, id } if actual == kind => Some(id),
+            _ => None,
+        }
     }
 
     /// Mark a native function as a constructor and wire up its `prototype`/`constructor` link, so
@@ -5851,7 +5860,70 @@ impl Interp {
 
     // ----- calling ----------------------------------------------------------------------------
 
-    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    /// Repeated host and promise callbacks with compiled synchronous bodies
+    /// can borrow the live closure and code directly. The ordinary entry
+    /// still handles tiering, proxies, bound functions and realm transitions.
+    pub(crate) fn call_callback(
+        &mut self,
+        callee: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Completion {
+        if self.tier == crate::bytecode::Tier::Jit
+            && !self.multi_realm()
+            && !self.constructing
+            && matches!(self.new_target, Value::Undefined)
+        {
+            if let Some(result) = self.try_compiled_callback(callee, &this, args) {
+                return result;
+            }
+        }
+        self.call(callee.clone(), this, args)
+    }
+
+    fn try_compiled_callback(
+        &mut self,
+        callee: &Value,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Completion> {
+        let obj = callee.as_obj()?;
+        let user = match &obj.borrow().call {
+            Callable::User(user) => user.clone(),
+            _ => return None,
+        };
+        let func = &user.func;
+        let chunk = func.code2.get().or_else(|| func.code.get())?.as_ref()?;
+        if func.is_generator
+            || func.is_async
+            || func.body.native.is_some()
+            || user.env.borrow().under_with
+            || self.class_info.contains_key(&(Rc::as_ptr(obj) as usize))
+        {
+            return None;
+        }
+        if let Err(e) = self.enter_call() {
+            return Some(Err(e));
+        }
+        self.fn_frames.push(FnFrame {
+            inline: std::ptr::null(),
+            fn_ptr: Rc::as_ptr(obj) as usize,
+            coro: self.cur_coro,
+            strict: func.is_strict,
+            extra: None,
+        });
+        let this = if chunk.uses_this() {
+            self.bind_compiled_this(func, chunk, this.clone(), false)
+        } else {
+            Value::Undefined
+        };
+        let result = self.run_compiled_chunk(func, chunk, &user.env, this, args, false);
+        self.fn_frames.pop();
+        Some(self.finish_call(result))
+    }
+
+    #[inline]
+    fn enter_call(&mut self) -> Result<(), Abrupt> {
         self.poll_execution()?;
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -5862,7 +5934,17 @@ impl Interp {
             self.depth -= 1;
             return Err(e);
         }
-        let mut r = self.call_inner(callee, this, args);
+        Ok(())
+    }
+
+    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        self.enter_call()?;
+        let result = self.call_inner(callee, this, args);
+        self.finish_call(result)
+    }
+
+    #[inline]
+    fn finish_call(&mut self, mut r: Completion) -> Completion {
         // Trampoline: a proper tail call unwound out of the callee re-dispatches here, in the
         // same stack frame, so mutual tail recursion runs in constant stack space.
         while r.is_ok() {
@@ -6557,6 +6639,9 @@ impl Interp {
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
         if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_resolved_then(self, closure, args) {
+                return Ok(result);
+            }
             if let Some(result) = chunk.try_text(self, closure, args) {
                 return Ok(result);
             }

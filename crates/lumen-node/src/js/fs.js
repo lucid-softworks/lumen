@@ -479,6 +479,17 @@ function callbackify(syncFn) {
 
 const readFileCallback = callbackify(nodeFs.readFileSync);
 nodeFs.readFile = function (...args) {
+  // Ordinary path reads use the pool. Keep descriptor position, caller-owned
+  // buffers and intercepted low-level bindings on their existing paths.
+  if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
+      !args[0].startsWith("file://")) {
+    if (args.length === 2 && typeof args[1] === "function") {
+      return __node.readBytesAsync(args[0], args[1], Buffer.prototype);
+    }
+    if (args.length === 3 && args[1] == null && typeof args[2] === "function") {
+      return __node.readBytesAsync(args[0], args[2], Buffer.prototype);
+    }
+  }
   // Node rejects a malformed buffer immediately, not via the eventual callback.
   if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
   const [path, options] = args;

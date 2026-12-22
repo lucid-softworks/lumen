@@ -3594,8 +3594,12 @@ impl Interp {
     // ----- promises ---------------------------------------------------------------------------
 
     pub(crate) fn new_promise(&mut self) -> Value {
+        Self::promise_with_proto(self.extra_protos.get("Promise").cloned())
+    }
+
+    pub(crate) fn promise_with_proto(proto: Option<Gc>) -> Value {
         Value::Obj(Object::new_with_parts(
-            self.extra_protos.get("Promise").cloned(),
+            proto,
             Props::with_capacity(0),
             Exotic::Promise(Box::default()),
         ))
@@ -3832,7 +3836,9 @@ impl Interp {
             JobHandler::Callback(callback) => {
                 // Unlike a promise reaction, a callback receives no arguments
                 // and its return value is ignored, even when it is thenable.
-                if let Err(Abrupt::Throw(error)) = self.call(callback, Value::Undefined, &[]) {
+                if let Err(Abrupt::Throw(error)) =
+                    self.call_callback(&callback, Value::Undefined, &[])
+                {
                     let _ = self.call(job.result, Value::Undefined, &[error]);
                 }
                 return;
@@ -3937,7 +3943,7 @@ impl Interp {
             }
         };
         if handler.is_callable() {
-            match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
+            match self.call_callback(&handler, Value::Undefined, std::slice::from_ref(&job.value)) {
                 Ok(r) => self.resolve_promise(&job.result, r),
                 Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
                 Err(_) => {}
