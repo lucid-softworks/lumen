@@ -5,7 +5,38 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn links(modules: &Path, deps: &Dependencies, prefix: &str, check: bool) -> Result<()> {
+// A single project can have hundreds of root symlinks. The staging
+// directory is private and names are unique. Partition only large batches,
+// wait for every worker before the swap, and leave tiny projects serial.
+fn project_links(modules: &Path, deps: &Dependencies, files: usize) -> Result<()> {
+    let count = files.min(deps.len() / 12);
+    if count <= 1 {
+        return links(modules, deps, ".lumen/graph", false);
+    }
+    let entries: Vec<_> = deps.iter().collect();
+    std::thread::scope(|scope| {
+        let mut batches = entries.chunks(entries.len().div_ceil(count));
+        let first = batches.next().unwrap();
+        let create = |batch: &[(&String, &String)]| {
+            links(modules, batch.iter().copied(), ".lumen/graph", false)
+        };
+        let jobs: Vec<_> = batches
+            .map(|batch| scope.spawn(move || create(batch)))
+            .collect();
+        create(first)?;
+        for job in jobs {
+            job.join().map_err(|_| "link worker failed")??;
+        }
+        Ok(())
+    })
+}
+
+fn links<'a>(
+    modules: &Path,
+    deps: impl IntoIterator<Item = (&'a String, &'a String)>,
+    prefix: &str,
+    check: bool,
+) -> Result<()> {
     let mut last_scope = None;
     for (name, version) in deps {
         let dest = modules.join(name);
@@ -98,6 +129,17 @@ fn package_path(id: &str) -> Result<PathBuf> {
         .join(name))
 }
 
+// Each resolved ID owns one fresh subtree. Create parents first instead
+// of repeatedly probing missing ancestors with create_dir_all.
+fn prepare_package(tree: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut path = tree.to_owned();
+    for component in relative {
+        path.push(component);
+        fs::create_dir(&path)?;
+    }
+    Ok(path)
+}
+
 // Largest jobs first, preserving resolver order for equal estimates.
 type ArchiveJob = (usize, std::cmp::Reverse<usize>, String, String, String);
 
@@ -187,7 +229,12 @@ impl Downloads {
                 };
                 if let Some(job) = next {
                     let path = package_path(&job.2)?;
-                    match store::cached(store, workers, &job.4, &tree.join(&path), offline) {
+                    let source = workers
+                        .disk
+                        .run(|| prepare_package(tree, &path))
+                        .map_err(Into::into)
+                        .and_then(|target| store::cached(store, workers, &job.4, &target, offline));
+                    match source {
                         Ok(None) => waiting = Some((job, path)),
                         Ok(Some(source)) => {
                             send(job.2, job.4, path, Ok(source))?;
@@ -373,7 +420,7 @@ impl Build {
                 match records {
                     Ok(records) => {
                         let pkg = &graph.packages[&id];
-                        if pkg.extras.optional.is_empty() && !pkg.deps.is_empty() {
+                        if !pkg.deps.is_empty() && pkg.extras.optional.is_empty() {
                             let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
                             links(&tree.join(&local), &pkg.deps, "../..", false)?;
                             self.linked.insert(
@@ -396,13 +443,17 @@ impl Build {
             }
             if !failures.is_empty() {
                 graph.prune_optional(failures)?;
+                // Each directory corresponds to a resolved package. Compute
+                // surviving names once instead of rescanning the whole graph
+                // for every directory after an optional download failed.
+                let surviving: std::collections::HashSet<std::ffi::OsString> = graph
+                    .packages
+                    .keys()
+                    .map(|id| id.replace('/', "+").into())
+                    .collect();
                 for entry in fs::read_dir(&tree)? {
                     let entry = entry?;
-                    if !graph
-                        .packages
-                        .keys()
-                        .any(|id| entry.file_name() == id.replace('/', "+").as_str())
-                    {
+                    if !surviving.contains(&entry.file_name()) {
                         fs::remove_dir_all(entry.path())?;
                     }
                 }
@@ -435,7 +486,7 @@ impl Build {
                 graph
                     .packages
                     .iter()
-                    .filter(|(id, _)| !self.linked.contains_key(*id))
+                    .filter(|(id, pkg)| !pkg.deps.is_empty() && !self.linked.contains_key(*id))
                     .collect(),
                 |(id, pkg)| {
                     let local = PathBuf::from(id.replace('/', "+")).join("node_modules");
@@ -483,6 +534,7 @@ pub(super) fn attach(
     store: &Path,
     key: &str,
     pins: &Dependencies,
+    files: usize,
     updates: Vec<(&str, String)>,
 ) -> Result<bool> {
     let modules = Path::new("node_modules");
@@ -510,7 +562,7 @@ pub(super) fn attach(
     std::os::unix::fs::symlink(shared, local.join("graph"))?;
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(shared, local.join("graph"))?;
-    links(&tree, pins, ".lumen/graph", false)?;
+    project_links(&tree, pins, files)?;
     fs::write(local.join("installed"), key)?;
     for (name, contents) in &updates {
         fs::write(stage.path.join(name), contents)?;

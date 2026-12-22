@@ -25,26 +25,59 @@ fn intact(path: &Path, executable: bool) -> bool {
     meta.is_file()
 }
 
-fn publish(path: &Path, data: &[u8], executable: bool) -> Result<()> {
+// A create-new descriptor remains writable even if the final mode is read-only.
+// On macOS setting the mode up front avoids a second metadata mutation for
+// every extracted file. A restrictive umask can still require correction.
+fn create_file(path: &Path, _executable: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if _executable { 0o555 } else { 0o444 });
+    }
+    options.write(true).create_new(true).open(path)
+}
+
+fn seal_file(file: &fs::File, executable: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o555 } else { 0o444 };
+        #[cfg(target_os = "macos")]
+        if file.metadata()?.permissions().mode() & 0o7777 == mode {
+            return Ok(());
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (file, executable);
+    Ok(())
+}
+
+enum Publication {
+    CacheRecord,
+    Blob { executable: bool },
+}
+
+fn publish(path: &Path, data: &[u8], kind: Publication) -> Result<()> {
+    let executable = matches!(kind, Publication::Blob { executable: true });
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_file_name(format!(
         ".tmp-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = fs::File::create_new(&tmp)?;
+    let mut file = create_file(&tmp, executable)?;
     let result = (|| -> io::Result<()> {
         file.write_all(data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(if executable {
-                0o555
-            } else {
-                0o444
-            }))?;
-        }
+        seal_file(&file, executable)?;
         drop(file);
+        // Archives and indexes have no graph links. Concurrent verified
+        // writers of the same key can atomically replace these records.
+        // Preserve the winning inode for actual content-addressed files.
+        if cfg!(unix) && matches!(kind, Publication::CacheRecord) {
+            return fs::rename(&tmp, path);
+        }
         match fs::hard_link(&tmp, path) {
             Ok(()) => fs::remove_file(&tmp),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -183,7 +216,6 @@ fn blob_path(key: &str) -> PathBuf {
 }
 
 fn link(store: &Path, target: &Path, body: &str) -> Result<()> {
-    fs::create_dir_all(target)?;
     #[cfg(target_os = "linux")]
     let linker = Linker::new(store, target)?;
     let mut dirs = std::collections::HashSet::new();
@@ -267,6 +299,7 @@ pub(super) fn cached(
         }
         if target.exists() {
             fs::remove_dir_all(target)?;
+            fs::create_dir(target)?;
         }
     }
     let path = store.join(format!("{archive}.tgz"));
@@ -346,6 +379,7 @@ pub(super) fn install(
         blobs: workers.blobs.get().cloned(),
         ..Default::default()
     };
+    tar.dirs.insert(PathBuf::new());
     match source {
         Source::Linked(body) => return Ok(body),
         Source::Cached(data) => tar.extract(target, &mut data.as_slice(), &workers.disk)?,
@@ -354,7 +388,7 @@ pub(super) fn install(
                 return Err("integrity mismatch".into());
             }
             tar.extract(target, &mut bytes.as_slice(), &workers.disk)?;
-            publish(&path, &bytes, false)?;
+            publish(&path, &bytes, Publication::CacheRecord)?;
         }
         Source::Streaming(mut chunks, transfer) => {
             let mut bytes = Vec::new();
@@ -370,7 +404,7 @@ pub(super) fn install(
                 return Err("integrity mismatch".into());
             }
             result?;
-            publish(&path, &bytes, false)?;
+            publish(&path, &bytes, Publication::CacheRecord)?;
         }
     }
     let body = workers
@@ -380,7 +414,7 @@ pub(super) fn install(
     publish(
         &store.join("index").join(archive),
         format!("{checksum}\n{body}").as_bytes(),
-        false,
+        Publication::CacheRecord,
     )?;
     Ok(body)
 }
@@ -812,15 +846,7 @@ impl Tar {
         self.body.push('\n');
     }
     fn seal(&mut self, out: fs::File, _executable: bool, key: &str, path: &str) -> Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            out.set_permissions(fs::Permissions::from_mode(if _executable {
-                0o555
-            } else {
-                0o444
-            }))?;
-        }
+        seal_file(&out, _executable)?;
         drop(out);
         self.record(key, path);
         Ok(())
@@ -832,7 +858,7 @@ impl Tar {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
         let opened = super::linux::create(self.directory.as_ref().unwrap(), suffix);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
-        let opened = fs::File::create_new(target.join(suffix));
+        let opened = create_file(&target.join(suffix), executable);
         let out = match opened {
             Ok(out) => out,
             Err(e)
@@ -952,7 +978,7 @@ impl Tar {
                     if !intact(&blob, executable)
                         || digest(&fs::read(&blob)?) != key.strip_suffix(".exec").unwrap_or(key)
                     {
-                        publish(&blob, &fs::read(&path)?, executable)?;
+                        publish(&blob, &fs::read(&path)?, Publication::Blob { executable })?;
                     }
                     fs::remove_file(&path)?;
                     fs::hard_link(&blob, &path)?;
@@ -1035,7 +1061,7 @@ fn prelinked_blobs_must_match_archive_bytes() {
     let blob = store.join(blob_path(&digest(b"right")));
     fs::create_dir(blob.parent().unwrap()).unwrap();
     for data in [b"right", b"wrong"] {
-        publish(&blob, data, false).unwrap();
+        publish(&blob, data, Publication::Blob { executable: false }).unwrap();
         let mut tar = Tar {
             blobs: Some(std::sync::Arc::new(Blobs::new(&store, true))),
             #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
@@ -1062,4 +1088,38 @@ fn prelinked_blobs_must_match_archive_bytes() {
         fs::remove_file(&blob).unwrap();
     }
     fs::remove_dir_all(store).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sealed_modes_and_cache_replacement_preserve_published_links() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = env::temp_dir().join(format!("lumen-publish-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let blob = root.join("blob");
+    let linked = root.join("linked");
+    let record = root.join("record");
+    let mut file = create_file(&blob, true).unwrap();
+    file.write_all(b"payload").unwrap();
+    // Model a restrictive umask without changing it for concurrent tests.
+    file.set_permissions(fs::Permissions::from_mode(0o500))
+        .unwrap();
+    seal_file(&file, true).unwrap();
+    drop(file);
+    fs::hard_link(&blob, &linked).unwrap();
+    let before = fs::metadata(&linked).unwrap().ino();
+    publish(&blob, b"payload", Publication::Blob { executable: true }).unwrap();
+    assert!(intact(&blob, true));
+    assert_eq!(fs::metadata(&blob).unwrap().ino(), before);
+    assert_eq!(fs::metadata(&linked).unwrap().nlink(), 2);
+
+    publish(&record, b"first", Publication::CacheRecord).unwrap();
+    let mut open = fs::File::open(&record).unwrap();
+    publish(&record, b"second", Publication::CacheRecord).unwrap();
+    let mut previous = Vec::new();
+    open.read_to_end(&mut previous).unwrap();
+    assert_eq!(previous, b"first");
+    assert_eq!(fs::read(&record).unwrap(), b"second");
+    assert!(intact(&record, false));
+    fs::remove_dir_all(root).unwrap();
 }
