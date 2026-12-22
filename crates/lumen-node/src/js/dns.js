@@ -55,6 +55,16 @@
   // The c-ares-style syscall name for a record type ("SRV" → "querySrv").
   const syscallFor = (rrtype) => "query" + rrtype[0] + rrtype.slice(1).toLowerCase();
 
+  // Add the fields Node attaches to a failed query.
+  function describeError(err, syscall, hostname) {
+    err.syscall = syscall;
+    if (hostname !== "") err.hostname = String(hostname);
+    if (err.code === "ENODATA" || err.code === "ENOTFOUND") {
+      err.message = `${syscall} ${err.code} ${hostname}`.trimEnd();
+    }
+    return err;
+  }
+
   // Dispatch a record-type query: real for the backed types, deferred ENOTIMP for the rest.
   function rawResolve(hostname, rrtype, callback) {
     validateCallback(callback);
@@ -67,7 +77,7 @@
       String(hostname),
       type,
       (records) => callback(null, records),
-      (err) => callback(err),
+      (err) => callback(describeError(err, syscallFor(type), hostname)),
     );
   }
 
@@ -119,7 +129,12 @@
     } else {
       name = String(ip).split(".").reverse().join(".") + ".in-addr.arpa";
     }
-    __dns.resolve(name, "PTR", (records) => callback(null, records), (err) => callback(err));
+    __dns.resolve(
+      name,
+      "PTR",
+      (records) => callback(null, records),
+      (err) => callback(describeError(err, "getHostByAddr", ip)),
+    );
   }
 
   // Expand an IPv6 address to its 32 hex nibbles (no colons), for the reverse-PTR name.
