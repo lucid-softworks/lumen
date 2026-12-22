@@ -439,6 +439,7 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
 /// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
     let code = match e.kind() {
+        std::io::ErrorKind::InvalidInput => "EINVAL",
         std::io::ErrorKind::NotADirectory => "ENOTDIR",
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
@@ -454,6 +455,10 @@ fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
     };
     let err = ctx.make_error("Error", format!("{code}: {e}, {op} '{path}'"));
     let _ = ctx.set_member(&err, "code", Value::str(code));
+    #[cfg(unix)]
+    if let Some(errno) = e.raw_os_error() {
+        let _ = ctx.set_member(&err, "errno", Value::Num(-f64::from(errno)));
+    }
     let _ = ctx.set_member(&err, "path", Value::str(path));
     let _ = ctx.set_member(&err, "syscall", Value::str(op));
     err
@@ -507,6 +512,12 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     };
     let result = std::fs::symlink_metadata(path).and_then(|metadata| {
         if metadata.is_dir() {
+            // Reject a final dot before remove_dir_all can empty the directory
+            // and only then fail to remove the dot entry.
+            #[cfg(unix)]
+            if path == "." || path.ends_with("/.") {
+                return Err(std::io::Error::from_raw_os_error(22));
+            }
             if recursive {
                 std::fs::remove_dir_all(path)
             } else {
