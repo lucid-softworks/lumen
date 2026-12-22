@@ -901,9 +901,14 @@ __builtins.set("sys", __builtins.get("util"));
     if (!value) throw new Error("assertion failed" + (message ? ": " + message : ""));
   };
 
-  // No-ops: process-level ref/unref have no handle to keep the loop alive here.
-  proc.ref = () => {};
-  proc.unref = () => {};
+  // Prefer the `nodejs.ref`/`nodejs.unref` protocol, then the handle's own method.
+  const callRefMethod = (handle, name) => {
+    if (handle == null) return;
+    const method = handle[Symbol.for("nodejs." + name)] || handle[name];
+    if (typeof method === "function") Reflect.apply(method, handle, []);
+  };
+  proc.ref = function ref(handle) { callRefMethod(handle, "ref"); };
+  proc.unref = function unref(handle) { callRefMethod(handle, "unref"); };
 
   // stdin: an on-demand Readable over the runtime's blocking stdin op. Reads begin only when the
   // stream consumer asks for data, so an unused stdin never holds the event loop open.

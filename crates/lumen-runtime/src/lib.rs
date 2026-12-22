@@ -70,7 +70,7 @@ impl RuntimeBuilder {
     pub fn build(self) -> Result<Runtime, String> {
         let mut runtime =
             Runtime::configured(None, Some(&self.names)).map_err(|e| e.to_string())?;
-        let available = runtime.builtin_names();
+        let available = runtime.builtin_names("__builtinNames");
         for name in &self.names {
             if !available.split(',').any(|n| n == name) {
                 return Err(format!("unknown Node builtin: {name}"));
@@ -806,10 +806,10 @@ impl Runtime {
         }
     }
 
-    fn builtin_names(&mut self) -> String {
+    fn builtin_names(&mut self, property: &str) -> String {
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
-        ctx.get_member(&global, "__builtinNames")
+        ctx.get_member(&global, property)
             .ok()
             .and_then(|v| ctx.coerce_string(&v).ok())
             .map(|s| s.to_string())
@@ -818,17 +818,17 @@ impl Runtime {
 
     /// Build synthetic ESM source from the export names captured during builtin installation.
     fn builtin_modules(&mut self) -> esm::BuiltinModules {
-        let names = self.builtin_names();
+        let names = self.builtin_names("__esmBuiltinNames");
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
         let mut map = std::collections::HashMap::new();
         let exports = ctx.get_member(&global, "__esmBuiltinExports").ok();
         if let Some(exports) = exports {
-            for name in names.split(',').filter(|s| !s.is_empty()) {
-                let key = format!("node:{name}");
-                if let Ok(keys) = ctx.get_member(&exports, &key) {
+            for key in names.split(',').filter(|s| !s.is_empty()) {
+                let name = key.strip_prefix("node:").unwrap_or(key);
+                if let Ok(keys) = ctx.get_member(&exports, key) {
                     if matches!(keys, Value::Null) {
-                        map.insert(key, None);
+                        map.insert(key.to_owned(), None);
                         continue;
                     }
                     let len = ctx
@@ -843,7 +843,7 @@ impl Runtime {
                             names.push(name.to_string());
                         }
                     }
-                    map.insert(key, Some(esm::builtin_source(name, names)));
+                    map.insert(key.to_owned(), Some(esm::builtin_source(name, names)));
                 }
             }
         }

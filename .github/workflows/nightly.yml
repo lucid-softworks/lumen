@@ -9,10 +9,8 @@ name: Nightly
 #                                that users grab to actually run programs
 # from https://github.com/lucid-softworks/lumen/releases/download/nightly/<asset>.
 on:
-  push:
-    branches: [main]
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 # Finish the active publish and retain only the newest pending build.
@@ -24,7 +22,24 @@ permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: scripts/publish-nightly.py
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish-nightly.py --check >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     strategy:
       matrix:
         include:
@@ -53,12 +68,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+        uses: ./.github/actions/rust-cache
         with:
-          version: '2.1.1'
-          cache-key-prefix: kache-release
-          max-size: '2GiB'
-          pr-comment: false
+          variant: release
       - name: Set the nightly version suffix
         run: echo "LUMEN_VERSION_SUFFIX=-nightly (${GITHUB_SHA:0:7})" >> "$GITHUB_ENV"
       - run: cargo build --locked --release -p lumen --bin lumen

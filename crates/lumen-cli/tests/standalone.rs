@@ -277,7 +277,11 @@ fn builtin_is_ready_for_a_callback_across_an_import_cycle() {
                 "entry.mjs",
                 r#"import "./caller.mjs";
                    import {basename} from "node:path";
-                   export function label() { return basename(import.meta.filename); }
+                   import {Database} from "bun:sqlite";
+                   import {file} from "bun";
+                   export function label() {
+                       return [basename(import.meta.filename), typeof Database, typeof file].join(" ");
+                   }
                    console.log("ready");"#,
             ),
             (
@@ -285,7 +289,7 @@ fn builtin_is_ready_for_a_callback_across_an_import_cycle() {
                 r#"import {label} from "./entry.mjs"; console.log(label());"#,
             ),
         ],
-        "entry.mjs\nready",
+        "entry.mjs function function\nready",
     );
 }
 

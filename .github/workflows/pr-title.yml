@@ -6,6 +6,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   title:
     name: Conventional PR title

@@ -52,6 +52,8 @@ class PromiseRejectionEvent extends Event {
   }
 }
 
+for (const event of [MessageEvent, CloseEvent, ErrorEvent, PromiseRejectionEvent]) defineTypeTag(event);
+
 // Event-handler IDL attribute (`onmessage` and friends): the assigned function participates in
 // dispatch as a real listener, so handler + addEventListener fire in registration order.
 function defineEventHandler(proto, name, afterSet) {
@@ -228,6 +230,7 @@ class BroadcastChannel extends EventTarget {
     }
   }
 }
+defineTypeTag(BroadcastChannel);
 defineEventHandler(BroadcastChannel.prototype, "message");
 defineEventHandler(BroadcastChannel.prototype, "messageerror");
 
