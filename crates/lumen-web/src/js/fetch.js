@@ -292,6 +292,7 @@ function drainStreamSync(stream) {
 // is no body.
 function makeBodyStream(owner) {
   return new ReadableStream({
+    type: "bytes",
     pull(controller) {
       if (owner[kConsumed]) {
         controller.error(new TypeError("body already consumed"));
