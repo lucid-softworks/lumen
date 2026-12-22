@@ -139,6 +139,44 @@ class EventTarget {
 const kSignalCreate = Symbol("AbortSignal-internal-create");
 // Signals the constructor has initialized: `instanceof` also accepts Object.create(prototype).
 const abortSignals = new WeakSet();
+const abortSignalRoots = new WeakMap();
+const abortSignalDependents = new WeakMap();
+
+function followAbortSignal(source) {
+  const signal = new AbortSignal(kSignalCreate);
+  if (source.aborted) {
+    signal.aborted = true;
+    signal.reason = source.reason;
+    return signal;
+  }
+  // Flatten chains so cloned Requests do not depend on intermediate signals surviving.
+  const root = abortSignalRoots.get(source)?.deref() ?? source;
+  let dependents = abortSignalDependents.get(root);
+  if (!dependents) {
+    dependents = { refs: [], sweepAt: 32, retained: new Set() };
+    abortSignalDependents.set(root, dependents);
+  } else if (dependents.refs.length >= dependents.sweepAt) {
+    // Give GC room to collect abandoned dependents without scanning on every Request.
+    dependents.refs = dependents.refs.filter((ref) => ref.deref() !== undefined);
+    dependents.sweepAt = Math.max(32, dependents.refs.length * 2);
+  }
+  dependents.refs.push(new WeakRef(signal));
+  abortSignalRoots.set(signal, new WeakRef(root));
+  return signal;
+}
+
+function updateAbortSignalRetention(signal) {
+  const root = abortSignalRoots.get(signal)?.deref();
+  if (root === undefined) return;
+  const retained = abortSignalDependents.get(root)?.retained;
+  if (!retained) return;
+  // Keep observable abort callbacks alive; an unobserved dependent can be collected.
+  if (typeof signal.onabort === "function" || signal._listeners.get("abort")?.length) {
+    retained.add(signal);
+  } else {
+    retained.delete(signal);
+  }
+}
 
 class AbortSignal extends EventTarget {
   constructor(token) {
@@ -147,7 +185,20 @@ class AbortSignal extends EventTarget {
     abortSignals.add(this);
     this.aborted = false;
     this.reason = undefined;
-    this.onabort = null;
+  }
+  #onabort = null;
+  get onabort() { return this.#onabort; }
+  set onabort(callback) {
+    this.#onabort = callback;
+    updateAbortSignalRetention(this);
+  }
+  addEventListener(type, callback, options) {
+    super.addEventListener(type, callback, options);
+    updateAbortSignalRetention(this);
+  }
+  removeEventListener(type, callback, options) {
+    super.removeEventListener(type, callback, options);
+    updateAbortSignalRetention(this);
   }
   throwIfAborted() {
     if (this.aborted) throw this.reason;
@@ -159,6 +210,26 @@ class AbortSignal extends EventTarget {
       reason !== undefined
         ? reason
         : new DOMException("signal is aborted without reason", "AbortError");
+    const toNotify = [];
+    const dependents = abortSignalDependents.get(this);
+    if (dependents) {
+      abortSignalDependents.delete(this);
+      for (const ref of dependents.refs) {
+        const signal = ref.deref();
+        if (!signal) continue;
+        abortSignalRoots.delete(signal);
+        if (!signal.aborted) {
+          signal.aborted = true;
+          signal.reason = this.reason;
+          toNotify.push(signal);
+        }
+      }
+    }
+    // State changes first so source listeners also observe already-aborted dependents.
+    this.#dispatchAbort();
+    for (const signal of toNotify) signal.#dispatchAbort();
+  }
+  #dispatchAbort() {
     const event = new Event("abort");
     if (typeof this.onabort === "function") {
       try {
