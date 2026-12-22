@@ -104,12 +104,16 @@ function invalidPackageExportSegment(segment) {
 }
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
-function packageExport(map, key, manifest, conditions) {
+function packageExport(map, key, manifest, conditions, imports = false) {
   // Select a valid target before probing the filesystem: a missing file is not a fallback.
   function select(target, capture) {
     return resolveExports(target, value => {
       const entry = typeof value === "string" &&
         (capture === undefined ? value : value.replaceAll("*", () => capture));
+      // Package imports can point to an installed package as well as a local file.
+      if (imports && entry && !entry.startsWith("./") && !/^[.#/\\]/.test(entry) &&
+          !entry.includes(":") && !entry.includes("\\") &&
+          !entry.split("/").some(invalidPackageExportSegment)) return entry;
       if (!entry || !entry.startsWith("./") ||
           entry.slice(2).split(/[\/\\]/).some(invalidPackageExportSegment)) {
         throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
@@ -118,8 +122,8 @@ function packageExport(map, key, manifest, conditions) {
       return entry;
     }, conditions);
   }
-  if (typeof map === "string" || Array.isArray(map) ||
-      !Object.keys(map).some(k => k.startsWith("."))) {
+  if (!imports && (typeof map === "string" || Array.isArray(map) ||
+      !Object.keys(map).some(k => k.startsWith(".")))) {
     return key === "." ? select(map) : null;
   }
   if (Object.hasOwn(map, key)) return select(map[key]);
@@ -200,6 +204,21 @@ function loadNodeModules(name, start, conditions, paths) {
   return null;
 }
 
+function resolvePackageImport(specifier, fromDir, conditions) {
+  const scope = nearestPackageScope(fromDir);
+  const map = scope?.config.imports;
+  const entry = map && typeof map === "object" && !Array.isArray(map) &&
+    packageExport(map, specifier, scope.manifest, conditions, true);
+  if (!entry) {
+    throw Object.assign(new Error("Package import '" + specifier + "' is not defined"),
+      {code: "ERR_PACKAGE_IMPORT_NOT_DEFINED"});
+  }
+  if (!entry.startsWith("./")) return defaultResolveFilename(entry, scope.root, conditions);
+  const target = packageExportFilename(scope.root, entry, scope.manifest);
+  if (readIfFile(target)) return __node.realpath(target);
+  throw Object.assign(new Error("Cannot find module '" + target + "'"), {code: "MODULE_NOT_FOUND"});
+}
+
 let bundledPaths;
 let bundledBodies;
 
@@ -221,6 +240,7 @@ function defaultResolveFilename(specifier, fromDir, conditions, paths) {
     e.code = "MODULE_NOT_FOUND";
     throw e;
   }
+  if (specifier.startsWith("#")) return resolvePackageImport(specifier, fromDir, conditions);
   const found = loadNodeModules(specifier, fromDir, conditions, paths);
   if (found) return __node.realpath(found);
   const e = new Error(`Cannot find module '${specifier}'`);
@@ -660,6 +680,21 @@ function findPackageJSON(specifier, base) {
     if (parent === dir) return undefined;
     dir = parent;
   }
+}
+
+// A package scope ends at its nearest manifest or a node_modules boundary.
+function nearestPackageScope(start) {
+  let dir = path.resolve(start);
+  while (path.basename(dir) !== "node_modules") {
+    const manifest = path.join(dir, "package.json");
+    if (__node.isFile(manifest)) {
+      return {root: dir, manifest, config: JSON.parse(__node.readText(manifest))};
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
 }
 
 // syncBuiltinESMExports(): a no-op. Node uses it to push CJS monkeypatches of a builtin onto that
