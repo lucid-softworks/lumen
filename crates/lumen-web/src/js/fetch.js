@@ -643,7 +643,13 @@ function fetch(input, init = {}) {
   });
 }
 
-globalThis.Headers = Headers;
-globalThis.Request = Request;
-globalThis.Response = Response;
+Object.defineProperty(globalThis, "Headers", {
+  value: Headers, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Request", {
+  value: Request, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Response", {
+  value: Response, writable: true, enumerable: false, configurable: true,
+});
 globalThis.fetch = fetch;

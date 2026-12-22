@@ -304,4 +304,6 @@ function decodeMultipart(bytes, boundary) {
 
 globalThis.Blob = Blob;
 globalThis.File = File;
-globalThis.FormData = FormData;
+Object.defineProperty(globalThis, "FormData", {
+  value: FormData, writable: true, enumerable: false, configurable: true,
+});
