@@ -1,5 +1,7 @@
 // Capture the raw op namespaces; everything below closes over these. Runs in one IIFE.
 "use strict";
+// The timer wrappers bootstrap before node:async_hooks.
+let notifyTimerInit;
 const __node = globalThis.__node;
 const __os = globalThis.__os;
 const __zlib = globalThis.__zlib;

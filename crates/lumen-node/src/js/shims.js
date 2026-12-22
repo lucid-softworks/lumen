@@ -637,6 +637,22 @@ __builtins.set("tty", {
 // Track explicit synchronous resource scopes, including nested and bound calls.
 {
   let nextId = 1;
+  const initHooks = new Set();
+  function createHook(callbacks) {
+    const init = callbacks.init;
+    if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
+    return {
+      init,
+      enable() { if (init) initHooks.add(this); return this; },
+      disable() { initHooks.delete(this); return this; },
+    };
+  }
+  function notifyInit(id, type, trigger, resource) {
+    for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
+  }
+  notifyTimerInit = handle => {
+    if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
+  };
   const root = {};
   let current = null;
   class AsyncResource {
@@ -644,6 +660,7 @@ __builtins.set("tty", {
       this.type = type;
       this._id = nextId++;
       this._trigger = typeof options === "number" ? options : (options.triggerAsyncId ?? current?._id ?? 0);
+      if (initHooks.size) notifyInit(this._id, type, this._trigger, this);
     }
     runInAsyncScope(fn, thisArg, ...args) {
       const previous = current;
@@ -685,7 +702,7 @@ __builtins.set("tty", {
     executionAsyncId: () => current?._id ?? 0,
     triggerAsyncId: () => current?._trigger ?? 0,
     executionAsyncResource: () => current || root,
-    createHook: () => ({ enable() { return this; }, disable() { return this; } }),
+    createHook,
     AsyncLocalStorage: class AsyncLocalStorage {
       run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
       getStore() { return this._store; }
