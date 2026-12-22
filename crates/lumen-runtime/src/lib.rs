@@ -8,15 +8,17 @@
 //! A loop turn, in order (see [`Runtime::run_to_completion`]):
 //! 1. drain **microtasks** (promise reactions and queued callbacks),
 //! 2. run ordinary queued **callbacks**, such as `process.nextTick`,
-//! 3. run **immediates**,
+//! 3. run one batch of **immediates**,
 //! 4. fire due **timers**,
-//! 5. dispatch ready **completions** from the threadpool.
+//! 5. dispatch a bounded batch of ready **completions** from the threadpool.
 //! When entering the loop, also run already-due timers before the first immediate phase.
 //! Then block on the completion channel until the next timer deadline (or indefinitely if
-//! only completions remain). The loop exits when nothing is pending anywhere. A readiness
+//! only completions remain). Only referenced work keeps the loop alive. A readiness
 //! reactor (epoll/kqueue) would need raw syscalls and stays out unless explicitly authorized;
 //! threadpool + completions is libuv's own fs strategy and covers everything we host today.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,9 @@ pub use lumen_host::{Completion, Ctx, Value};
 
 /// Workers for blocking work. libuv's default; revisit when async fs lands and has numbers.
 const POOL_SIZE: usize = 4;
+
+// Give timers and callbacks another turn even when producers never stop posting.
+const COMPLETIONS_PER_TURN: usize = 64;
 
 /// Select public Node modules. Host globals and private dependencies remain installed.
 /// This controls module resolution and is not a security boundary.
@@ -685,80 +690,10 @@ impl Runtime {
         }
     }
 
-    /// Like [`run_to_completion`](Runtime::run_to_completion), but for a Worker: it does NOT exit
-    /// when idle (the armed message inbox keeps it alive), and it returns promptly when `stop` is
-    /// set — a cooperative terminate that also drops any still-pending timers. The blocking wait
-    /// polls `stop` on a short interval so a `terminate()` from another thread is noticed even
-    /// with no message or timer due.
-    pub fn run_worker_loop(&mut self, stop: &std::sync::atomic::AtomicBool) {
-        use std::sync::atomic::Ordering;
-        let poll = Duration::from_millis(50);
-        let mut first_turn = true;
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            self.engine.run_microtasks();
-            self.rejection_checkpoint();
-            loop {
-                let mut progressed = false;
-                for (cb, args) in self.take_queued_callbacks() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args);
-                }
-                // Check liveness while the initial immediate batch is still queued.
-                if first_turn {
-                    first_turn = false;
-                    for (cb, args) in self.take_due_timers() {
-                        progressed = true;
-                        self.fire(&cb, &args);
-                    }
-                }
-                for (cb, args) in self.take_immediates() {
-                    progressed = true;
-                    self.fire(&cb, &args);
-                }
-                for (cb, args) in self.take_due_timers() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args);
-                }
-                while let Ok(done) = self.completions.try_recv() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.dispatch(done);
-                }
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if !progressed {
-                    break;
-                }
-            }
-            if stop.load(Ordering::SeqCst) || self.idle() {
-                return;
-            }
-            let wait = match self.next_timer_deadline() {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline <= now {
-                        continue;
-                    }
-                    (deadline - now).min(poll)
-                }
-                None => poll,
-            };
-            if let Ok(done) = self.completions.recv_timeout(wait) {
-                self.dispatch(done);
-            }
-        }
+    /// Workers keep a referenced inbox task and poll for cooperative termination
+    /// even when the channel has no messages and there is no timer deadline.
+    pub fn run_worker_loop(&mut self, stop: &AtomicBool) {
+        self.drive_event_loop(Some(stop));
     }
 
     fn builtin_names(&mut self, property: &str) -> String {
@@ -831,103 +766,102 @@ impl Runtime {
         self.pool.spawn_blocking(id, work);
     }
 
-    /// Run the loop until nothing is pending: no microtasks, no queued callbacks, no live
-    /// timers, no in-flight tasks.
+    /// Run until no queued callbacks, jobs or referenced handles remain.
     pub fn run_to_completion(&mut self) {
+        self.drive_event_loop(None);
+    }
+
+    fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
+        self.rejections == Rejections::Fatal
+            || self.engine.is_interrupted()
+            || stop.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn drive_event_loop(&mut self, stop: Option<&AtomicBool>) {
         let mut first_turn = true;
-        loop {
-            // Run everything already runnable. Each JS entry is followed by a microtask
-            // checkpoint, matching the "after every macrotask" model.
-            self.engine.run_microtasks();
-            self.rejection_checkpoint();
-            if self.rejections == Rejections::Fatal {
+        let mut callbacks = VecDeque::new();
+        if self.stopped(stop) {
+            return;
+        }
+        self.engine.run_microtasks();
+        self.rejection_checkpoint();
+
+        while !self.stopped(stop) {
+            // Swap empty buffers back into the queues. JS can enqueue the next
+            // batch while this one runs, without extending the current turn.
+            self.take_queued_callbacks(&mut callbacks);
+            let mut progressed = !callbacks.is_empty();
+            while let Some((cb, args)) = callbacks.pop_front() {
+                if self.stopped(stop) {
+                    return;
+                }
+                self.fire_with_rejections(&cb, &args);
+            }
+            if first_turn {
+                first_turn = false;
+                // Check liveness while the startup immediates are still queued.
+                progressed |= self.fire_due_timers(stop);
+            }
+            if self.stopped(stop) {
                 return;
             }
-            loop {
-                let mut progressed = false;
-                for (cb, args) in self.take_queued_callbacks() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
+            if self.immediates_ready() {
+                self.immediates().begin_phase();
+                while !self.stopped(stop) {
+                    let Some((cb, args)) = self.immediates().pop_active() else {
+                        break;
+                    };
                     progressed = true;
                     self.fire_with_rejections(&cb, &args);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                // Check liveness while the initial immediate batch is still queued.
-                if first_turn {
-                    first_turn = false;
-                    for (cb, args) in self.take_due_timers() {
-                        if self.engine.is_interrupted() {
-                            return;
-                        }
-                        progressed = true;
-                        self.fire_with_rejections(&cb, &args);
-                        if self.rejections == Rejections::Fatal {
-                            return;
-                        }
-                    }
-                }
-                for (cb, args) in self.take_immediates() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                for (cb, args) in self.take_due_timers() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                while let Ok(done) = self.completions.try_recv() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.dispatch(done);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                if !progressed {
-                    break;
                 }
             }
-
+            progressed |= self.fire_due_timers(stop);
+            for _ in 0..COMPLETIONS_PER_TURN {
+                if self.stopped(stop) {
+                    return;
+                }
+                let Ok(done) = self.completions.try_recv() else {
+                    break;
+                };
+                progressed = true;
+                self.dispatch(done);
+            }
+            // A web-style rejection listener may have queued more jobs.
+            if self.engine.has_pending_jobs() {
+                self.engine.run_microtasks();
+                self.rejection_checkpoint();
+                continue;
+            }
+            if progressed {
+                continue;
+            }
             if self.idle() {
                 return;
             }
-
-            // Blocked: only a timer deadline or a task completion can make progress now.
-            match self.next_timer_deadline() {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline > now {
-                        if let Ok(done) = self.completions.recv_timeout(deadline - now) {
-                            self.dispatch(done);
-                            if self.rejections == Rejections::Fatal {
-                                return;
-                            }
-                        }
-                    }
-                }
+            // Only a timer, completion, signal or worker stop can wake us.
+            let mut wait = self
+                .next_timer_deadline()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if stop.is_some() {
+                let poll = Duration::from_millis(50);
+                wait = Some(wait.map_or(poll, |delay| delay.min(poll)));
+            }
+            let done = match wait {
+                Some(delay) if delay.is_zero() => continue,
+                Some(delay) => match self.completions.recv_timeout(delay) {
+                    Ok(done) => done,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
                 None => match self.completions.recv() {
-                    Ok(done) => self.dispatch(done),
-                    // The pool is gone (unreachable while `self.pool` lives); nothing can
-                    // ever complete, so pending tasks are abandoned rather than spun on.
+                    Ok(done) => done,
                     Err(_) => return,
                 },
+            };
+            if self.stopped(stop) {
+                return;
             }
+            self.dispatch(done);
         }
     }
 
@@ -951,40 +885,55 @@ impl Runtime {
         !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
     }
 
-    fn take_immediates(&mut self) -> Vec<(Value, Vec<Value>)> {
-        self.engine
-            .ctx()
-            .host_mut::<lumen_timers::Immediates>()
-            .map(lumen_timers::Immediates::take)
-            .unwrap_or_default()
+    fn immediates(&mut self) -> &mut lumen_timers::Immediates {
+        self.engine.ctx().host_mut().expect("timers installed")
     }
 
-    fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>)> {
+    fn immediates_ready(&mut self) -> bool {
+        let queue = self.immediates();
+        queue.has_pending() || (!queue.is_empty() && !self.idle())
+    }
+
+    fn take_queued_callbacks(&mut self, callbacks: &mut VecDeque<(Value, Vec<Value>)>) {
         let state = self.engine.ctx().op_state();
-        let mut callbacks = match state.get_mut::<CallbackQueue>() {
-            Some(q) => std::mem::take(&mut q.queue).into(),
-            None => Vec::new(),
-        };
+        if let Some(q) = state.get_mut::<CallbackQueue>() {
+            std::mem::swap(callbacks, &mut q.queue);
+        }
         if let Some(cb) = state
             .get_mut::<sigint::Watch>()
             .and_then(sigint::Watch::pending)
         {
-            callbacks.push((cb, Vec::new()));
+            callbacks.push_back((cb, Vec::new()));
         }
-        callbacks
     }
 
-    fn take_due_timers(&mut self) -> Vec<(Value, Vec<Value>)> {
-        // Even an already-due unref'd timer must not keep an otherwise idle runtime alive.
-        // When a referenced timer/task or queued work exists, all due timers may still fire.
+    fn fire_due_timers(&mut self, stop: Option<&AtomicBool>) -> bool {
+        let Some(phase) = self
+            .engine
+            .ctx()
+            .host_mut::<lumen_timers::Timers>()
+            .and_then(|timers| timers.begin_phase())
+        else {
+            return false;
+        };
+        // Include unreferenced timers only when other work keeps the loop alive.
         if self.idle() {
-            return Vec::new();
+            return false;
         }
-        let now = Instant::now();
-        match self.engine.ctx().host_mut::<lumen_timers::Timers>() {
-            Some(t) => t.take_due(now),
-            None => Vec::new(),
+        let mut fired = false;
+        while !self.stopped(stop) {
+            let Some((cb, args)) = self
+                .engine
+                .ctx()
+                .host_mut::<lumen_timers::Timers>()
+                .and_then(|timers| timers.pop_due(&phase))
+            else {
+                break;
+            };
+            fired = true;
+            self.fire_with_rejections(&cb, &args);
         }
+        fired
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {

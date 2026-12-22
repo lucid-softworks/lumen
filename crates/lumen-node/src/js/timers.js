@@ -1,20 +1,17 @@
 // node:timers and node:timers/promises.
 //
-// The globals `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/`setImmediate` exist (the
-// timer op crate). `setTimeout`/`setInterval` return cancellable ids; `setImmediate` is fire-once
-// and returns nothing, so here it is wrapped in a small cancellable handle so `clearImmediate`
-// can actually cancel it (never a silent no-op). `timers/promises` layers Node's promise/async-
-// iterator forms — with `AbortSignal` support — over those same primitives.
+// The native queues own callback arguments and cancellation. Node wraps their
+// numeric IDs with handles and layers promise and AbortSignal support on top.
 
 {
   const rawSetTimeout = globalThis.setTimeout;
   const gClearTimeout = globalThis.clearTimeout;
   const rawSetInterval = globalThis.setInterval;
   const gClearInterval = globalThis.clearInterval;
-  const gSetImmediate = globalThis.setImmediate;
+  const scheduleImmediate = globalThis.__timers.scheduleImmediate;
+  const setImmediateRef = globalThis.__timers.setImmediateRef;
   const setTimerRef = globalThis.__timers.setRef;
   const cancelImmediate = globalThis.__timers.cancelImmediate;
-  const immediateCallbacks = new WeakMap();
   delete globalThis.__timers;
 
   // Keep the raw numeric ids in the timer substrate for web embedders. Node exposes handles
@@ -39,40 +36,39 @@
     if (domains.active) callback = domains.active.bind(callback);
     return bindTimerContext ? bindTimerContext(callback) : callback;
   }
-  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(bindTimer(callback), delay, ...args));
-  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(bindTimer(callback), delay, ...args));
+  // Avoid the iterator and argument spread for the common no-extra-args case.
+  const gSetTimeout = (callback, delay, ...args) => {
+    callback = bindTimer(callback);
+    return new Timeout(args.length ? rawSetTimeout(callback, delay, ...args) : rawSetTimeout(callback, delay));
+  };
+  const gSetInterval = (callback, delay, ...args) => {
+    callback = bindTimer(callback);
+    return new Timeout(args.length ? rawSetInterval(callback, delay, ...args) : rawSetInterval(callback, delay));
+  };
   globalThis.setTimeout = gSetTimeout;
   globalThis.setInterval = gSetInterval;
   globalThis.setImmediate = setImmediate;
   globalThis.clearImmediate = clearImmediate;
 
   // --- setImmediate / clearImmediate as cancellable handles ------------------------------------
+  const immediateId = Symbol("immediateId");
   class Immediate {
-    constructor() { this._cleared = false; }
-    ref() { return this; }
-    unref() { return this; }
-    hasRef() { return true; }
+    constructor(id) {
+      this[immediateId] = id;
+      this._referenced = true;
+    }
+    ref() { this._referenced = true; setImmediateRef(this[immediateId], true); return this; }
+    unref() { this._referenced = false; setImmediateRef(this[immediateId], false); return this; }
+    hasRef() { return this._referenced; }
     [Symbol.dispose]() { clearImmediate(this); }
   }
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
     callback = bindTimer(callback);
-    const handle = new Immediate();
-    const run = () => {
-      immediateCallbacks.delete(handle);
-      if (!handle._cleared) callback(...args);
-    };
-    immediateCallbacks.set(handle, run);
-    gSetImmediate(run);
-    return handle;
+    return new Immediate(args.length ? scheduleImmediate(callback, ...args) : scheduleImmediate(callback));
   }
   function clearImmediate(handle) {
-    if (handle && typeof handle === "object") {
-      handle._cleared = true;
-      const run = immediateCallbacks.get(handle);
-      if (run) cancelImmediate(run);
-      immediateCallbacks.delete(handle);
-    }
+    if (handle instanceof Immediate) cancelImmediate(handle[immediateId]);
   }
 
   // --- legacy "unenrolled timer" API (deprecated, still exported) -------------------------------
@@ -131,6 +127,7 @@
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve(value);
       });
+      if (options.ref === false) handle.unref();
       const onAbort = () => { clearImmediate(handle); reject(abortReason(signal)); };
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
     });

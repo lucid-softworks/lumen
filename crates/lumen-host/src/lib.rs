@@ -411,10 +411,11 @@ pub type TaskDecoder = fn(&mut Ctx, Box<dyn Any + Send>) -> Result<Vec<Value>, V
 
 /// In-flight async tasks: `TaskId -> (JS callback, payload decoder)`. Lives in [`OpState`];
 /// the op that spawns work registers here, the loop settles from [`TaskCompletion`]s. The
-/// event loop stays alive while this is non-empty.
+/// event loop stays alive while any registered task is referenced.
 #[derive(Default)]
 pub struct TaskRegistry {
     next: TaskId,
+    referenced: usize,
     map: std::collections::HashMap<TaskId, TaskEntry>,
 }
 
@@ -435,6 +436,7 @@ impl TaskRegistry {
     pub fn register(&mut self, on_ok: Value, on_err: Option<Value>, decode: TaskDecoder) -> TaskId {
         let id = self.next;
         self.next += 1;
+        self.referenced += 1;
         self.map.insert(
             id,
             TaskEntry {
@@ -451,17 +453,21 @@ impl TaskRegistry {
     }
     /// Claim a completed task's settlement entry (a missing id means it was cancelled).
     pub fn take(&mut self, id: TaskId) -> Option<TaskEntry> {
-        self.map.remove(&id)
+        let entry = self.map.remove(&id)?;
+        self.referenced -= usize::from(!entry.unref);
+        Some(entry)
     }
     /// Mark a pending task as `unref`'d (see [`TaskEntry::unref`]).
     pub fn set_unref(&mut self, id: TaskId) {
         if let Some(e) = self.map.get_mut(&id) {
+            self.referenced -= usize::from(!e.unref);
             e.unref = true;
         }
     }
     /// Re-`ref` a pending task so it keeps the loop alive again (Node's `handle.ref()`).
     pub fn set_ref(&mut self, id: TaskId) {
         if let Some(e) = self.map.get_mut(&id) {
+            self.referenced += usize::from(e.unref);
             e.unref = false;
         }
     }
@@ -471,7 +477,7 @@ impl TaskRegistry {
     /// Whether any *ref*'d (loop-keeping) task is pending. Unref'd tasks are ignored — they
     /// settle if they complete but must not hold the process open.
     pub fn has_ref_pending(&self) -> bool {
-        self.map.values().any(|e| !e.unref)
+        self.referenced != 0
     }
 }
 

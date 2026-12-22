@@ -66,13 +66,18 @@ typed host-state slot, and event-loop hooks — for a runtime layer to be assemb
 independent op crates, without leaking the interpreter's internals into the published API.
 On top of that:
 
-- **Event loop** (`lumen-runtime`) — a single loop thread owns the (`!Send`) engine; blocking
-  work runs on a std thread pool and completes back over `mpsc`. No epoll/kqueue reactor
-  (that would need raw syscalls); the thread-pool-plus-completion model is libuv's own fs
-  strategy. Each turn drains microtasks, queued callbacks, due timers, and I/O completions,
-  then blocks until the next event.
-- **Timers** (`lumen-timers`) — `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/
-  `setImmediate`, plus `queueMicrotask`.
+- **Event loop** (`lumen-runtime`) — the main realm and each worker run the same scheduler
+  on the thread that owns their engine. Blocking work runs on a std thread pool and returns
+  over `mpsc`. Each turn runs queued callbacks, one batch of immediates, due timers and up
+  to 64 completions. A continuously busy channel therefore yields to timers and callbacks.
+  The loop also checks due timers before the first immediate batch and runs a microtask
+  checkpoint after each callback. When no work is ready, it waits on the channel until
+  the next deadline, with shorter waits for signal listeners and worker termination.
+- **Timers** (`lumen-timers`) — a deadline heap orders timers. A stalled interval fires once
+  instead of replaying every missed tick. Immediates scheduled during a batch run on the next
+  turn. Both queues claim callbacks just before dispatch so an earlier callback can still
+  cancel a later one. Unreferenced handles can fire while other work keeps the loop alive.
+  Run the standard-library benchmark driver in `scripts/bench-event-loop.rs` to compare builds.
 - **`console` and `process`** — streaming `console.*`; `process.argv`/`env`/`platform`/
   `cwd()`/`exit()`/`nextTick()`.
 - **Filesystem** (`lumen-fs`) — synchronous ops (`readFileSync`, `writeFileSync`,

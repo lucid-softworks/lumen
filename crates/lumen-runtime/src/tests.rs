@@ -3560,3 +3560,147 @@ fn http_upgrade_transfers_live_sockets() {
     );
     assert_eq!(out.lines(), ["101 echo hello"]);
 }
+
+#[test]
+fn immediate_batch_preserves_args_checkpoints_and_live_cancellation() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const log = tag => console.log(tag);
+        setImmediate((a, b) => {
+            console.log(a + b);
+            setImmediate(log, "next turn");
+            setTimeout(log, 0, "timer");
+            Promise.resolve().then(() => {
+                console.log("microtask");
+                clearImmediate(cancelled);
+            });
+        }, 19, 23);
+        const cancelled = setImmediate(log, "cancelled");
+        setImmediate(log, "same turn");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["42", "microtask", "same turn", "timer", "next turn"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn unreferenced_immediates_survive_until_other_work_keeps_the_loop_alive() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const handle = setImmediate(() => console.log("ran"));
+        console.log(handle.hasRef(), handle.unref().unref() === handle, handle.hasRef());
+        require("node:timers/promises").setImmediate("promise", {ref: false}).then(console.log);
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(out.lines(), ["true true false", "false"]);
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log(handle.ref().ref() === handle, handle.hasRef());
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true true false",
+            "false",
+            "true true",
+            "true",
+            "ran",
+            "promise"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn earlier_timer_can_cancel_another_already_due_timer() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        setTimeout(() => {
+            console.log("first");
+            clearTimeout(other);
+        }, 0);
+        const other = setTimeout(() => console.log("cancelled"), 0);
+        "#,
+    );
+    assert_eq!(out.lines(), ["first"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
+    for worker in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.define_global("count", 0, |ctx, _, _| {
+            Ok(Value::Num(*ctx.op_state().get::<usize>().unwrap() as f64))
+        });
+        rt.engine
+            .eval(
+                "setImmediate(() => setImmediate(() => console.log(count())))",
+                false,
+            )
+            .unwrap();
+        let state = rt.engine.ctx().op_state();
+        let task = state.get_mut::<TaskRegistry>().unwrap().register(
+            Value::Undefined,
+            None,
+            |_, _| unreachable!(),
+        );
+        let sender = state.get::<CompletionSender>().unwrap();
+        for n in 0..=COMPLETIONS_PER_TURN {
+            assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
+                let queue = ctx.op_state();
+                let expected = queue.get_mut::<usize>().unwrap();
+                assert_eq!(*expected, n);
+                *expected += 1;
+                Ok(())
+            }));
+        }
+        state.put(0usize);
+        if worker {
+            rt.run_worker_loop(&AtomicBool::new(false));
+        } else {
+            rt.run_to_completion();
+        }
+        assert_eq!(out.lines(), [COMPLETIONS_PER_TURN.to_string()]);
+        assert_eq!(
+            *rt.engine.ctx().op_state().get::<usize>().unwrap(),
+            COMPLETIONS_PER_TURN + 1
+        );
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[test]
+fn rejection_listener_jobs_run_before_the_loop_sleeps() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        // A fallback keeps this regression bounded if the loop sleeps too early.
+        const fallback = setTimeout(() => console.log("slept"), 100);
+        onunhandledrejection = event => {
+            event.preventDefault();
+            queueMicrotask(() => {
+                clearTimeout(fallback);
+                console.log("job");
+            });
+        };
+        Promise.reject("handled");
+        "#,
+    );
+    assert_eq!(out.lines(), ["job"]);
+    assert!(err.lines().is_empty());
+}
