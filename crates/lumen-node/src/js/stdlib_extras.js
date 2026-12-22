@@ -843,11 +843,15 @@ __builtins.set("sys", __builtins.get("util"));
     },
   };
 
-  // Modern Node throws for internal bindings; lumen exposes none.
-  proc.binding = function (name) {
+  const uvBinding = { getErrorMap: () => __builtins.get("util").getSystemErrorMap() };
+  proc._linkedBinding = function (name) {
     throw new Error("process.binding('" + name + "') is not supported in lumen");
   };
-  proc._linkedBinding = proc.binding;
+  proc.binding = function (name) {
+    if (name === "fs") return fsBinding;
+    if (name === "uv") return uvBinding;
+    return proc._linkedBinding(name);
+  };
 
   // Not supported: replacing the process image / changing OS identity can't be done honestly
   // without the underlying syscall, and silently "succeeding" would misrepresent the result.
