@@ -38,8 +38,18 @@ const __asyncContext = (() => {
   }
 
   function fatalHook(error) {
-    process.stderr.write(String(error.stack || error) + "\n");
-    process.exit(1);
+    let message = "Error: async hook threw an unprintable value";
+    try {
+      const stack = error?.stack;
+      message = typeof stack === "string" ? stack : "Error: " + String(error);
+    } catch {
+      // Getters and coercion methods on a thrown value can throw again.
+    }
+    try {
+      process.stderr.write(message + "\n");
+    } finally {
+      process.exit(1);
+    }
   }
 
   function emit(name, ...args) {
