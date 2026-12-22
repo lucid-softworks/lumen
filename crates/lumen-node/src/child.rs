@@ -478,6 +478,10 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     })
     .map_err(|e| {
         let error = ctx.make_error("Error", format!("spawnSync {cmd}: {e}"));
+        #[cfg(unix)]
+        if let Some(errno) = e.raw_os_error() {
+            let _ = ctx.member_set(&error, "errno", Value::Num(-f64::from(errno)));
+        }
         let code = match e.kind() {
             std::io::ErrorKind::NotFound => "ENOENT",
             std::io::ErrorKind::PermissionDenied => "EACCES",
