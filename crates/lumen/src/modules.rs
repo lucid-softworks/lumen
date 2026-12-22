@@ -111,6 +111,24 @@ enum Resolution {
 }
 
 impl Interp {
+    /// Explicit export names for a host's static interop scan. Do not load
+    /// dependencies or execute the module while discovering names.
+    #[cfg(feature = "embed")]
+    pub fn explicit_export_names(source: &str) -> Vec<String> {
+        let Ok(body) = crate::parser::parse_module(source) else {
+            return Vec::new();
+        };
+        let tables = build_export_tables(&body, &HashMap::new());
+        let mut names: Vec<_> = tables
+            .local_exports
+            .into_keys()
+            .chain(tables.indirect.into_keys())
+            .chain(tables.star_as.into_keys())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     /// The runtime exposes already-installed builtins through synthetic leaf
     /// modules. Initialize their export bindings before a cyclic dependency
     /// can call back into the importing module.
