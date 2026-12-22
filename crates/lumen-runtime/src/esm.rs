@@ -107,9 +107,21 @@ fn resolve(
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
-    // `file://` specifier) to a plain path for the filesystem resolver.
+    // `file://` specifier) to a plain path for the filesystem resolver, keeping query/hash on the key.
     let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
+    let referrer = referrer
+        .split_once(['?', '#'])
+        .map_or(referrer, |(p, _)| p);
     let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
+    let fragment_start = usize::from(specifier.starts_with('#'));
+    let (specifier, suffix) = match specifier[fragment_start..].find(['?', '#']) {
+        Some(i) => {
+            let cut = fragment_start + i;
+            (&specifier[..cut], &specifier[cut..])
+        }
+        None => (specifier, ""),
+    };
+    let with_suffix = |(key, src): (String, String)| (format!("{key}{suffix}"), src);
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
@@ -142,7 +154,7 @@ fn resolve(
             .unwrap_or_else(|_| file.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        return Some((key, read_raw(&file, attr_type)?));
+        return Some(with_suffix((key, read_raw(&file, attr_type)?)));
     }
 
     if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
@@ -151,7 +163,7 @@ fn resolve(
         // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
         // Node's own rule. (A misresolved-as-ESM CJS file would expose no named exports.)
         let cjs = !file_is_esm(&file);
-        return load_as_module(&file, cjs);
+        return load_as_module(&file, cjs).map(with_suffix);
     }
 
     if specifier.starts_with('#') {
@@ -172,17 +184,17 @@ fn resolve(
             return None;
         }
         let file = dir.join(relative);
-        return load_as_module(&file, !file_is_esm(&file));
+        return load_as_module(&file, !file_is_esm(&file)).map(with_suffix);
     }
 
     if let Some(file) = mapped {
-        return load_as_module(&file, !file_is_esm(&file));
+        return load_as_module(&file, !file_is_esm(&file)).map(with_suffix);
     }
 
     // Bare package name.
     let from = Path::new(referrer).parent()?;
     let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
-    load_as_module(&file, !is_esm_pkg)
+    load_as_module(&file, !is_esm_pkg).map(with_suffix)
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
