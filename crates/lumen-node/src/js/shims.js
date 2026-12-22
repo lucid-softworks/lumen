@@ -466,8 +466,10 @@
     Url: function Url() {},
     domainToASCII: (d) => punycode.toASCII(String(d).toLowerCase()),
     domainToUnicode: (d) => punycode.toUnicode(String(d).toLowerCase()),
-    fileURLToPath: (u) => (typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, ""),
-    pathToFileURL: (p) => new URL("file://" + p),
+    // Escape the characters a file path may contain that the URL parser would otherwise read as
+    // URL syntax (or drop, for ASCII tab/CR/LF) so the round trip keeps the path unchanged.
+    fileURLToPath: (u) => decodeURIComponent((typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, "")),
+    pathToFileURL: (p) => new URL("file://" + String(p).replace(/[%#?\t\n\r]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))),
   });
 }
 

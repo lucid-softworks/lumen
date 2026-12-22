@@ -1150,6 +1150,27 @@ fn bun_sqlite_attach_honors_readonly_uri() {
 }
 
 #[test]
+fn node_url_file_path_round_trips_special_characters() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb"]) {
+            const back = fileURLToPath(pathToFileURL(p));
+            console.log(back === p);
+        }
+        console.log(pathToFileURL("/tmp/a#b").href);
+        console.log(fileURLToPath("file:///tmp/a%20b"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true", "true", "true", "true", "true", "true", "true", "file:///tmp/a%23b", "/tmp/a b"]
+    );
+}
+
+#[test]
 fn bun_sqlite_file_control_reaches_native_sqlite() {
     let dir = TempDir::new("sqlite-file-control");
     let database = dir.path("control.sqlite");
