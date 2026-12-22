@@ -76,7 +76,9 @@ fn win32_paths_accept_a_posix_working_directory() {
         assert.notEqual(process.cwd(), "/");
         assert.equal(win32.resolve("C:file"), "C:" + win32.resolve("file"));
         assert.equal(win32.toNamespacedPath("C:file"), "\\\\?\\C:" + win32.resolve("file"));
-        assert.equal(win32.resolve("."), process.cwd());
+        assert.equal(win32.resolve("."), process.cwd().replaceAll("/", "\\"));
+        assert.equal(win32.relative(".", "file"), "file");
+        assert.equal(win32.relative("file", "."), "..");
         assert.equal(win32.relative("\\a\\b", "\\"), "..\\..");
     "#);
 }
