@@ -41,8 +41,15 @@
   // to undefined; a literal sidesteps that). The direct eval runs in the with-scope, so `code`'s
   // free identifiers bind through the proxy. JSON.stringify escapes the source so it cannot break
   // out of the literal.
-  const runWithSandbox = (code, sandbox) => {
+  const runWithSandbox = (code, sandbox, options) => {
     const runner = new Function("_", "with (_) { return eval(" + JSON.stringify(code) + "); }");
+    const load = options?.importModuleDynamically;
+    if (load !== undefined && load !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER) {
+      if (typeof load !== "function") throw new TypeError("Expected a dynamic import callback");
+      const referrer = options instanceof Script ? options : new Script(code, options);
+      __node.vmImportHook(runner, (specifier, opts) =>
+        load(specifier, referrer, opts?.with ?? {}, "evaluation"));
+    }
     return runner(proxyFor(sandbox));
   };
 
@@ -62,6 +69,7 @@
 
   class Script {
     constructor(code, options = {}) {
+      this.importModuleDynamically = options?.importModuleDynamically;
       this.code = code === undefined ? "undefined" : String(code);
       this.filename = (options && options.filename) || "evalmachine.<anonymous>";
       // Compile eagerly so a SyntaxError surfaces at construction, like Node. `new Function`
@@ -79,10 +87,10 @@
       if (!contexts.has(contextifiedObject)) {
         throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
       }
-      return execute(options, () => runWithSandbox(this.code, contextifiedObject));
+      return execute(options, () => runWithSandbox(this.code, contextifiedObject, this));
     }
     runInNewContext(sandbox, options) {
-      return execute(options, () => runWithSandbox(this.code, contextify(sandbox)));
+      return execute(options, () => runWithSandbox(this.code, contextify(sandbox), this));
     }
     createCachedData() {
       throw new Error("vm.Script.createCachedData is not supported in lumen");
@@ -96,9 +104,9 @@
     if (!contexts.has(contextifiedObject)) {
       throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
     }
-    return execute(options, () => runWithSandbox(String(code), contextifiedObject));
+    return execute(options, () => runWithSandbox(String(code), contextifiedObject, options));
   };
-  const runInNewContext = (code, sandbox, options) => execute(options, () => runWithSandbox(String(code), contextify(sandbox)));
+  const runInNewContext = (code, sandbox, options) => execute(options, () => runWithSandbox(String(code), contextify(sandbox), options));
   const createScript = (code, options) => new Script(code, options);
 
   // `compileFunction(code, params, options)` — a real function compiled from the body + named

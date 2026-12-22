@@ -338,6 +338,16 @@ operations! {
                         }
                     }
                 }
+                #[cfg(feature = "embed")]
+                if let Some(hook) = self.peek_binding("%importhook%", env) {
+                    let p = self.new_promise();
+                    let args = [Value::Str(s), opts_val.unwrap_or(Value::Undefined)];
+                    match self.invoke(hook, Value::Undefined, &args) {
+                        Ok(value) => self.resolve_promise(&p, value),
+                        Err(reason) => self.reject_promise(&p, reason),
+                    }
+                    return Ok(p);
+                }
                 // Capture the importing module's `import.meta` lexically (the
                 // `%importmeta%` binding), so the referrer is correct even when this
                 // `import()` runs from an async continuation after `await`.

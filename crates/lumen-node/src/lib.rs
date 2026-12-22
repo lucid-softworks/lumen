@@ -70,6 +70,12 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "vmImportHook" (2) => |ctx, _, args| {
+                        if let [runner, hook, ..] = args {
+                            ctx.set_function_import_hook(runner, hook.clone());
+                        }
+                        Ok(Value::Undefined)
+                    },
                     "vmHas" (2) => op_vm_has,
                     "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
