@@ -1062,6 +1062,11 @@ impl Regex {
         Ok(re)
     }
 
+    #[cfg(lumen_x64)]
+    pub(crate) fn ascii_start_table(&self) -> Option<&[bool; 256]> {
+        self.first_lut.as_deref()
+    }
+
     /// Whether a match could begin with element `c` — the [`FirstFilter::Atoms`] predicate.
     /// Only a rejection skips work. Every candidate still runs the full matcher.
     fn first_matches(&self, atoms: &[Rep], c: u32) -> bool {

@@ -1,9 +1,11 @@
 """Publish the rolling prerelease without deleting the previous downloads."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -11,11 +13,35 @@ def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def publish(directory, sha, attempt):
+def asset_names():
     targets = ("aarch64-apple-darwin", "x86_64-apple-darwin",
                "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
     names = [f"{binary}-{target}" for binary in ("lumen", "lumen-cli") for target in targets]
     names.append("lumen-x86_64-pc-windows-msvc.exe")
+    return names
+
+
+def published(sha):
+    # Listing avoids treating an API error as a missing release on first publication.
+    raw = run("gh", "api", "--paginate", "repos/{owner}/{repo}/releases?per_page=100",
+              "--jq", '.[] | select(.tag_name == "nightly" and .draft == false)')
+    if not raw:
+        return False
+    release = json.loads(raw)
+    assets = release["assets"]
+    return (
+        release["prerelease"]
+        and release["target_commitish"] == sha
+        and release["name"] == f"nightly ({sha[:7]})"
+        and release["body"] == f"Automated nightly build of {sha}."
+        and sorted(a["name"] for a in assets) == sorted(asset_names())
+        and all(a["state"] == "uploaded" and a["size"] > 0 and a.get("digest") for a in assets)
+        and run("git", "ls-remote", "origin", "refs/tags/nightly").split("\t")[0] == sha
+    )
+
+
+def publish(directory, sha, attempt):
+    names = asset_names()
     files = [directory / name for name in names]
     for file in files:
         if not file.stat().st_size:
@@ -81,5 +107,11 @@ def publish(directory, sha, attempt):
 
 
 if __name__ == "__main__":
-    publish(Path("dist"), os.environ["GITHUB_SHA"],
-            f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}")
+    sha = os.environ["GITHUB_SHA"]
+    if sys.argv[1:] == ["--check"]:
+        build = os.environ["GITHUB_EVENT_NAME"] != "schedule" or not published(sha)
+        print(f"build={str(build).lower()}")
+    elif len(sys.argv) == 1:
+        publish(Path("dist"), sha, f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}")
+    else:
+        sys.exit("Expected --check or no arguments")

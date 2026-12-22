@@ -16,6 +16,7 @@ fn register_chains_async_hooks_on_dynamic_import() {
         export async function load(url, context, next) {
           const result = await next(url, context);
           if (url.endsWith("/target.mjs")) result.source = result.source.replace("= 1", "= 42");
+          else console.log(url, context.format, result.format);
           return result;
         }
     "#,
@@ -28,6 +29,9 @@ fn register_chains_async_hooks_on_dynamic_import() {
         register("./hooks.mjs", import.meta.url, {data:"alias"});
         const mod = await import("alias");
         console.log(mod.value, mod === await import("./target.mjs"));
+        await import("node:os");
+        await import("bun");
+        await import("bun:sqlite");
     "#,
     )
     .unwrap();
@@ -38,5 +42,16 @@ fn register_chains_async_hooks_on_dynamic_import() {
         .unwrap();
     fs::remove_dir_all(root).unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "42 true");
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "42 true",
+            "node:os builtin builtin",
+            "bun builtin builtin",
+            "bun:sqlite builtin builtin",
+        ]
+    );
 }

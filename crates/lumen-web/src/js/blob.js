@@ -140,7 +140,10 @@ function makeFormDataIterator(form, kind) {
 }
 
 class FormData {
-  constructor() {
+  constructor(form = undefined) {
+    if (form !== undefined) {
+      throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    }
     this[kEntries] = [];
   }
   append(name, value, filename) {

@@ -107,7 +107,12 @@ function create() {
 domainModule.Domain = Domain;
 domainModule.create = create;
 domainModule.createDomain = create;
-domainModule.active = null;
+let activeDomain = null;
+Object.defineProperty(domainModule, "active", {
+  configurable: true, enumerable: true,
+  get() { return activeDomain; },
+  set(domain) { activeDomain = domain; refreshTimerHooks?.(); },
+});
 domainModule._stack = stack;
 
 __builtins.set("domain", domainModule);

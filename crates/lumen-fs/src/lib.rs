@@ -45,7 +45,7 @@ pub fn extension() -> Extension {
                     // Positional / fd-based ops backing node:fs's fd surface and FileHandle.
                     "preadSync" (3) => op_pread_sync,
                     "pwriteSync" (3) => op_pwrite_sync,
-                    "fstatSync" (1) => op_fstat_sync,
+                    "fstatSync" (2) => op_fstat_sync,
                     "ftruncateSync" (2) => op_ftruncate_sync,
                     "fsyncSync" (1) => op_fsync_sync,
                     "fdatasyncSync" (1) => op_fdatasync_sync,
@@ -78,7 +78,7 @@ pub fn extension() -> Extension {
                     "closeSync" (1) => op_close_sync,
                     "preadSync" (3) => op_pread_sync,
                     "pwriteSync" (3) => op_pwrite_sync,
-                    "fstatSync" (1) => op_fstat_sync,
+                    "fstatSync" (2) => op_fstat_sync,
                     "ftruncateSync" (2) => op_ftruncate_sync,
                     "fsyncSync" (1) => op_fsync_sync,
                     "fdatasyncSync" (1) => op_fdatasync_sync,
@@ -119,6 +119,8 @@ fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
     let error = ctx.make_error("Error", format!("{op} '{path}': {e}"));
     if e.kind() == std::io::ErrorKind::NotFound {
         let _ = ctx.set_member(&error, "code", Value::str("ENOENT"));
+    } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+        let _ = ctx.set_member(&error, "code", Value::str("EEXIST"));
     }
     error
 }
@@ -187,7 +189,23 @@ fn op_readdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 
 /// The `ResourceTable` entry for an open file. `RefCell` because reads/writes need `&mut
 /// File` while the table hands out shared `Rc`s.
-type FsHandle = RefCell<File>;
+struct FsHandle {
+    file: RefCell<File>,
+    // OpenOptions requires write access for create_new even when the
+    // descriptor requested by the caller is read-only.
+    read_only: bool,
+}
+
+impl FsHandle {
+    fn check_write(&self, ctx: &mut Ctx) -> Result<(), Value> {
+        if self.read_only {
+            let error = ctx.make_error("Error", "EBADF: descriptor is read-only");
+            ctx.member_set(&error, "code", Value::str("EBADF"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
 fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     #[cfg(unix)]
@@ -210,6 +228,13 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         opts.mode(bits as u32);
     }
     let file = match mode.as_str() {
+        "rx" => opts.read(true).write(true).create_new(true).open(&path),
+        "wx" | "wx+" | "ax" | "ax+" => opts
+            .read(mode.ends_with('+'))
+            .write(true)
+            .append(mode.starts_with('a'))
+            .create_new(true)
+            .open(&path),
         "r" => opts.read(true).open(&path),
         "w" => opts.write(true).create(true).truncate(true).open(&path),
         "a" => opts.append(true).create(true).open(&path),
@@ -225,7 +250,10 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         other => return Err(ctx.make_error("TypeError", format!("openSync: bad mode '{other}'"))),
     }
     .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
-    let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
+    let rid = ctx.resource_table().add(FsHandle {
+        file: RefCell::new(file),
+        read_only: mode == "rx",
+    });
     Ok(Value::Num(rid as f64))
 }
 
@@ -242,6 +270,7 @@ fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let handle = fd_handle(ctx, args)?;
     let mut bytes = Vec::new();
     handle
+        .file
         .borrow_mut()
         .read_to_end(&mut bytes)
         .map_err(|e| io_error(ctx, "readSync", "fd", e))?;
@@ -253,7 +282,9 @@ fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let data = arg_string(ctx, args, 1)?;
     let handle = fd_handle(ctx, args)?;
+    handle.check_write(ctx)?;
     handle
+        .file
         .borrow_mut()
         .write_all(data.as_bytes())
         .map_err(|e| io_error(ctx, "writeSync", "fd", e))?;
@@ -286,6 +317,7 @@ fn close_fd_with(
     ctx.resource_table().close(fd as u32);
     let file = std::rc::Rc::try_unwrap(handle)
         .map_err(|_| ctx.make_error("Error", "cannot close a borrowed file"))?
+        .file
         .into_inner();
     close(file).map_err(|e| {
         // Preserve common close(2)/CloseHandle failures without a new OS crate.
@@ -414,7 +446,7 @@ fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
         return Ok(buf);
     }
     let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
+    let mut file = handle.file.borrow_mut();
     let mut buf = vec![0u8; cap];
     let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
         Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
@@ -455,7 +487,8 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     };
     let position = args.get(2).and_then(|v| v.as_num_opt());
     let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
+    handle.check_write(ctx)?;
+    let mut file = handle.file.borrow_mut();
     if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
         file.seek(SeekFrom::Start(pos as u64))
             .map_err(|e| io_error(ctx, "write", "fd", e))?;
@@ -466,12 +499,18 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 }
 
 /// A Node `Stats`-shaped raw object from a handle's metadata (JS `makeStats` adds the methods).
-fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
+fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
+    };
+    let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
+        t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        })
     };
     let ft = meta.file_type();
     let kind = if ft.is_file() {
@@ -484,30 +523,45 @@ fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         "other"
     };
     let o = Value::Obj(ctx.new_object());
-    let set = |k: &str, v: f64, ctx: &mut Ctx| {
-        let _ = ctx.set_member(&o, k, Value::Num(v));
+    let set = |k: &str, v: i128, ctx: &mut Ctx| {
+        let value = if bigint {
+            Value::bigint_from_i128(v)
+        } else {
+            Value::Num(v as f64)
+        };
+        let _ = ctx.set_member(&o, k, value);
     };
-    set("size", meta.len() as f64, ctx);
-    set("mtimeMs", ms(meta.modified()), ctx);
-    set("atimeMs", ms(meta.accessed()), ctx);
-    set("birthtimeMs", ms(meta.created()), ctx);
+    // Numbers keep the fraction of a millisecond; BigInts carry it in a separate `Ns` field.
+    let set_time = |name: &str, ms: f64, ns: i128, ctx: &mut Ctx| {
+        if bigint {
+            set(&format!("{name}Ms"), ns / 1_000_000, ctx);
+            set(&format!("{name}Ns"), ns, ctx);
+        } else {
+            let _ = ctx.set_member(&o, &format!("{name}Ms"), Value::Num(ms));
+        }
+    };
+    set("size", meta.len() as i128, ctx);
+    set_time("mtime", ms(meta.modified()), ns(meta.modified()), ctx);
+    set_time("atime", ms(meta.accessed()), ns(meta.accessed()), ctx);
+    set_time("birthtime", ms(meta.created()), ns(meta.created()), ctx);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        set("mode", meta.mode() as f64, ctx);
-        set(
-            "ctimeMs",
+        set("mode", meta.mode() as i128, ctx);
+        set_time(
+            "ctime",
             meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             ctx,
         );
-        set("ino", meta.ino() as f64, ctx);
-        set("dev", meta.dev() as f64, ctx);
-        set("nlink", meta.nlink() as f64, ctx);
-        set("uid", meta.uid() as f64, ctx);
-        set("gid", meta.gid() as f64, ctx);
-        set("rdev", meta.rdev() as f64, ctx);
-        set("blksize", meta.blksize() as f64, ctx);
-        set("blocks", meta.blocks() as f64, ctx);
+        set("ino", meta.ino() as i128, ctx);
+        set("dev", meta.dev() as i128, ctx);
+        set("nlink", meta.nlink() as i128, ctx);
+        set("uid", meta.uid() as i128, ctx);
+        set("gid", meta.gid() as i128, ctx);
+        set("rdev", meta.rdev() as i128, ctx);
+        set("blksize", meta.blksize() as i128, ctx);
+        set("blocks", meta.blocks() as i128, ctx);
     }
     #[cfg(not(unix))]
     {
@@ -515,38 +569,42 @@ fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         let readonly = meta.permissions().readonly();
         set(
             "mode",
-            (type_bits | if readonly { 0o444 } else { 0o666 }) as f64,
+            (type_bits | if readonly { 0o444 } else { 0o666 }) as i128,
             ctx,
         );
-        set("ctimeMs", ms(meta.modified()), ctx);
-        set("ino", 0.0, ctx);
-        set("dev", 0.0, ctx);
-        set("nlink", 1.0, ctx);
-        set("uid", 0.0, ctx);
-        set("gid", 0.0, ctx);
-        set("rdev", 0.0, ctx);
-        set("blksize", 4096.0, ctx);
-        set("blocks", ((meta.len() + 511) / 512) as f64, ctx);
+        set_time("ctime", ms(meta.modified()), ns(meta.modified()), ctx);
+        set("ino", 0, ctx);
+        set("dev", 0, ctx);
+        set("nlink", 1, ctx);
+        set("uid", 0, ctx);
+        set("gid", 0, ctx);
+        set("rdev", 0, ctx);
+        set("blksize", 4096, ctx);
+        set("blocks", ((meta.len() + 511) / 512) as i128, ctx);
     }
     let _ = ctx.set_member(&o, "kind", Value::str(kind));
     o
 }
 
-/// `fstatSync(fd)`.
+/// `fstatSync(fd, bigint)`.
 fn op_fstat_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     let meta = handle
+        .file
         .borrow()
         .metadata()
         .map_err(|e| io_error(ctx, "fstat", "fd", e))?;
-    Ok(stat_value(ctx, &meta))
+    let bigint = matches!(args.get(1), Some(Value::Bool(true)));
+    Ok(stat_value(ctx, &meta, bigint))
 }
 
 /// `ftruncateSync(fd, len)`.
 fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let len = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let handle = fd_handle(ctx, args)?;
+    handle.check_write(ctx)?;
     handle
+        .file
         .borrow()
         .set_len(if len.is_finite() && len >= 0.0 {
             len as u64
@@ -561,6 +619,7 @@ fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
 fn op_fsync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     handle
+        .file
         .borrow()
         .sync_all()
         .map_err(|e| io_error(ctx, "fsync", "fd", e))?;
@@ -571,6 +630,7 @@ fn op_fsync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 fn op_fdatasync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     handle
+        .file
         .borrow()
         .sync_data()
         .map_err(|e| io_error(ctx, "fdatasync", "fd", e))?;
@@ -589,6 +649,7 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     #[cfg(not(unix))]
     let perms = {
         let mut p = handle
+            .file
             .borrow()
             .metadata()
             .map_err(|e| io_error(ctx, "fchmod", "fd", e))?
@@ -597,6 +658,7 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         p
     };
     handle
+        .file
         .borrow()
         .set_permissions(perms)
         .map_err(|e| io_error(ctx, "fchmod", "fd", e))?;
@@ -609,7 +671,7 @@ fn op_fchown_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     let handle = fd_handle(ctx, args)?;
     #[cfg(unix)]
     {
-        let result = std::os::unix::fs::fchown(&*handle.borrow(), Some(uid), Some(gid))
+        let result = std::os::unix::fs::fchown(&*handle.file.borrow(), Some(uid), Some(gid))
             .map(|()| Value::Undefined)
             .map_err(|error| io_error(ctx, "fchown", "fd", error));
         result
@@ -630,7 +692,7 @@ fn op_futimes_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::io::AsRawFd;
-        let fd = handle.borrow().as_raw_fd();
+        let fd = handle.file.borrow().as_raw_fd();
         let times = [timeval_from_secs(atime), timeval_from_secs(mtime)];
         // SAFETY: `fd` is a live descriptor from the handle; `times` is a valid 2-element array.
         let rc = unsafe { futimes(fd, times.as_ptr()) };
@@ -766,7 +828,10 @@ mod close_tests {
         let ctx = engine.ctx();
         let path = std::env::temp_dir().join(format!("lumen-close-error-{}", std::process::id()));
         let file = File::create(&path).unwrap();
-        let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
+        let rid = ctx.resource_table().add(FsHandle {
+            file: RefCell::new(file),
+            read_only: false,
+        });
         let result = close_fd_with(ctx, rid.into(), |file| {
             drop(file);
             Err(std::io::Error::other("simulated write-back failure"))

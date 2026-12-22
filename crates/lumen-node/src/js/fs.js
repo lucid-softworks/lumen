@@ -2,16 +2,17 @@
 // (lumen-fs) plus the `__node` filesystem ops (real stat metadata, rm, rename, copy, …).
 // readFile returns a string with an encoding argument, else a Buffer.
 
-// Node's `Stats`. Built from the raw fields `__node.stat`/`lstat`/native fstat return.
-class Stats {
+// Node's `Stats` and, for `{ bigint: true }`, `BigIntStats`. Built from the raw fields
+// `__node.stat`/`lstat`/native fstat return.
+class StatsBase {
   constructor(raw) {
     this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
     this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
     this.blksize = raw.blksize; this.blocks = raw.blocks;
     this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
     this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
-    this.atime = new Date(raw.atimeMs); this.mtime = new Date(raw.mtimeMs);
-    this.ctime = new Date(raw.ctimeMs); this.birthtime = new Date(raw.birthtimeMs);
+    this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
+    this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
     this._kind = raw.kind;
   }
   isFile() { return this._kind === "file"; }
@@ -22,9 +23,17 @@ class Stats {
   isFIFO() { return false; }
   isSocket() { return false; }
 }
+class Stats extends StatsBase {}
+class BigIntStats extends StatsBase {
+  constructor(raw) {
+    super(raw);
+    this.atimeNs = raw.atimeNs; this.mtimeNs = raw.mtimeNs;
+    this.ctimeNs = raw.ctimeNs; this.birthtimeNs = raw.birthtimeNs;
+  }
+}
 
-function makeStats(raw) {
-  return new Stats(raw);
+function makeStats(raw, bigint = false) {
+  return bigint ? new BigIntStats(raw) : new Stats(raw);
 }
 
 // A Dirent (readdir withFileTypes).
@@ -130,14 +139,17 @@ function fsError(code, syscall, path, extra) {
   return err;
 }
 
-// Map a Node open-flags string (or numeric flag) to lumen-fs's r/w/a/r+/w+/a+ mode. The
-// exclusive ('x') and sync ('s') qualifiers are accepted but not separately enforced (lumen-fs
-// has no O_EXCL); the read/write/append intent is honoured.
+// Preserve exclusive creation through to the native open operation.
 function flagToMode(flags) {
   if (flags == null) return "r";
   if (typeof flags === "number") {
     const c = nodeFs.constants;
     const rw = flags & 3; // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
+    if ((flags & c.O_CREAT) && (flags & c.O_EXCL)) {
+      if (rw === 0) return "rx";
+      const mode = flags & c.O_APPEND ? "ax" : "wx";
+      return rw === 1 ? mode : mode + "+";
+    }
     if (flags & c.O_APPEND) return rw === 0 ? "a" : "a+";
     if (flags & c.O_TRUNC || flags & c.O_CREAT) return rw === 2 ? "w+" : "w";
     if (rw === 2) return "r+";
@@ -146,10 +158,14 @@ function flagToMode(flags) {
   switch (String(flags)) {
     case "r": case "rs": return "r";
     case "r+": case "rs+": return "r+";
-    case "w": case "wx": return "w";
-    case "w+": case "wx+": return "w+";
-    case "a": case "ax": return "a";
-    case "a+": case "ax+": return "a+";
+    case "w": return "w";
+    case "wx": case "xw": return "wx";
+    case "w+": return "w+";
+    case "wx+": case "xw+": return "wx+";
+    case "a": return "a";
+    case "ax": case "xa": return "ax";
+    case "a+": return "a+";
+    case "ax+": case "xa+": return "ax+";
     default: return "r";
   }
 }
@@ -302,12 +318,14 @@ const nodeFs = {
     __node.link(toPath(existing), toPath(path));
   },
   statSync(path, options = undefined) {
-    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   lstatSync(path, options = undefined) {
-    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   readlinkSync(path) {
     return __node.readlink(toPath(path));
@@ -354,8 +372,9 @@ const nodeFs = {
   closeSync(fd) {
     __fs_native.closeSync(fd);
   },
-  fstatSync(fd) {
-    return makeStats(__fs_native.fstatSync(fd));
+  fstatSync(fd, options = undefined) {
+    const bigint = !!options?.bigint;
+    return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
     __fs_native.ftruncateSync(fd, Number(len) || 0);
@@ -472,6 +491,17 @@ function callbackify(syncFn) {
 
 const readFileCallback = callbackify(nodeFs.readFileSync);
 nodeFs.readFile = function (...args) {
+  // Ordinary path reads use the pool. Keep descriptor position, caller-owned
+  // buffers and intercepted low-level bindings on their existing paths.
+  if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
+      !args[0].startsWith("file://")) {
+    if (args.length === 2 && typeof args[1] === "function") {
+      return __node.readBytesAsync(args[0], args[1], Buffer.prototype);
+    }
+    if (args.length === 3 && args[1] == null && typeof args[2] === "function") {
+      return __node.readBytesAsync(args[0], args[2], Buffer.prototype);
+    }
+  }
   // Node rejects a malformed buffer immediately, not via the eventual callback.
   if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
   const [path, options] = args;
@@ -499,7 +529,7 @@ nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
-const lstatRequired = (path) => makeStats(__node.lstat(toPath(path)));
+const lstatRequired = (path, options) => nodeFs.lstatSync(path, { bigint: options?.bigint });
 nodeFs.lstat = callbackify(lstatRequired);
 nodeFs.fstat = callbackify(nodeFs.fstatSync);
 nodeFs.statfs = callbackify(nodeFs.statfsSync);
@@ -1186,7 +1216,7 @@ class FileHandle {
   }
   chmod(mode) { return promisedCall(() => nodeFs.fchmodSync(this.fd, mode)); }
   chown(uid, gid) { return promisedCall(() => nodeFs.fchownSync(this.fd, uid, gid)); }
-  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd)); }
+  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd, options)); }
   truncate(len) { return promisedCall(() => nodeFs.ftruncateSync(this.fd, len || 0)); }
   utimes(atime, mtime) { return promisedCall(() => nodeFs.futimesSync(this.fd, atime, mtime)); }
   sync() { return promisedCall(() => nodeFs.fsyncSync(this.fd)); }

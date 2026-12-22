@@ -45,6 +45,8 @@ mod for_in;
 mod initializer;
 #[cfg(lumen_jit)]
 pub(crate) mod region;
+#[cfg(lumen_x64)]
+pub(crate) mod string_fold;
 pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
@@ -836,9 +838,7 @@ pub struct Chunk {
     n_params: usize,
     /// The final parameter collects the remaining actual arguments into a fresh array.
     rest_slot: Option<u16>,
-    /// Slot holding the ordinary function's materialized `arguments` object. Only compiled for
-    /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
-    /// covering common variadic helpers.
+    /// Unmapped arguments, after the positional parameter slots.
     arguments_slot: Option<u16>,
     uses_this: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
@@ -891,6 +891,8 @@ pub struct Chunk {
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
     #[cfg(lumen_jit)]
     regions: std::cell::RefCell<Vec<region::Site>>,
+    #[cfg(lumen_x64)]
+    string_folds: std::cell::RefCell<Vec<string_fold::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     #[cfg(lumen_jit)]
@@ -2228,17 +2230,29 @@ fn compile_inner(
     }
     // Body facts the scanner already knows: `new.target` is an observation channel into the
     // activation that slots do not provide; `arguments` in an arrow is a free variable
-    // we do not model. Parameterless synchronous ordinary functions can materialize an unmapped
-    // arguments object into a dedicated slot when it is not captured (the common
-    // variadic-helper shape).
+    // we do not model. Strict functions never alias arguments to their formals.
+    // Keep non-simple lists on the interpreter since parameter initialization
+    // can observe arguments before the body runs, and rest normalizes the list.
     let scan = func.scan_flags();
     if scan & SCAN_NEW_TARGET != 0 {
         log_bail("fn", "new.target");
         return None;
     }
     let uses_arguments = scan & SCAN_ARGUMENTS != 0;
-    if uses_arguments && (func.is_arrow || func.is_async || !func.params.is_empty()) {
-        log_bail("fn", "arguments with arrow/async/parameters");
+    if uses_arguments
+        && (func.is_arrow
+            || func.is_async
+            || (!func.params.is_empty() && !func.is_strict)
+            || func.params.iter().any(|p| {
+                p.rest
+                    || p.default.is_some()
+                    || !matches!(&p.pattern, Pattern::Ident(n) if n != "arguments")
+            }))
+    {
+        log_bail(
+            "fn",
+            "arguments with arrow/async/mapped or complex parameters",
+        );
         return None;
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
@@ -2291,11 +2305,6 @@ fn compile_inner(
             .unwrap_or_default(),
         ..Compiler::default()
     };
-    if uses_arguments {
-        let slot = c.fresh_slot("arguments");
-        c.scope_bind("arguments", slot, false);
-        c.arguments_slot = Some(slot);
-    }
     // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
@@ -2348,6 +2357,11 @@ fn compile_inner(
         } else {
             c.scope_bind(name, slot, false);
         }
+    }
+    if uses_arguments {
+        let slot = c.fresh_slot("arguments");
+        c.scope_bind("arguments", slot, false);
+        c.arguments_slot = Some(slot);
     }
     // All incoming values occupy the leading positional slots. Allocate
     // destructured names after them so a field cannot overwrite a later
@@ -2543,6 +2557,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         initializer_plan: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         regions: Default::default(),
+        #[cfg(lumen_x64)]
+        string_folds: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         virtual_arguments: std::cell::OnceCell::new(),
@@ -2610,6 +2626,17 @@ impl Chunk {
     pub(crate) fn should_inline(&self, threshold: u32) -> bool {
         let runs = self.jit_runs.get().wrapping_add(1);
         self.jit_runs.set(runs);
+        #[cfg(lumen_x64)]
+        if (runs == threshold || runs == 8)
+            && self
+                .string_folds
+                .borrow()
+                .iter()
+                .any(string_fold::Site::active)
+        {
+            // Keep the installed loop plan and its live dependencies.
+            return false;
+        }
         runs == threshold
             || (cfg!(lumen_x64)
                 && runs == 8
@@ -7268,7 +7295,7 @@ impl Chunk {
         }
         let params = self.prepare_parameters(i, args);
         let activation = self.make_run_env(i, env, this_val, &params);
-        // Parameterized compiled functions do not materialize an arguments exotic, so only
+        // Rest and materialized arguments are mutually exclusive, so only
         // one slot needs replacing after the actual arguments move into the frame.
         let materialized = self
             .rest_slot

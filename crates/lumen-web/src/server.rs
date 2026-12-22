@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lumen_host::{CompletionSender, Ctx, TaskRegistry, ThreadPool, Value};
+use lumen_host::{CompletionSender, Ctx, TaskId, TaskRegistry, ThreadPool, Value};
 
 use crate::http::read_chunked;
 use crate::read_header_pairs;
@@ -115,6 +115,34 @@ struct ServerEntry {
     /// The fixed JS `__dispatch(serverId, connId, ...)` callback (same for every accept of
     /// this server); it looks the user handler up by id.
     dispatch: Value,
+    accept_task: Option<TaskId>,
+    unref: bool,
+}
+
+impl ServerEntry {
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut address = self.local_addr;
+        if address.ip().is_unspecified() {
+            address.set_ip(if address.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            });
+        }
+        let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+    }
+}
+
+// An embedded runtime can now finish with an accept still blocked on an idle listener.
+impl Drop for ServerRegistry {
+    fn drop(&mut self) {
+        for server in self.servers.values() {
+            server.close();
+        }
+    }
 }
 
 /// What one accept task sends back to the loop (all fields `Send`).
@@ -184,6 +212,8 @@ pub(crate) fn op_server_listen(
                 local_addr,
                 closed: Arc::clone(&closed),
                 dispatch: dispatch.clone(),
+                accept_task: None,
+                unref: false,
             },
         );
         id
@@ -281,20 +311,34 @@ pub(crate) fn op_server_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
         Some(Value::Num(n)) if *n >= 0.0 => *n as u64,
         _ => return Ok(Value::Undefined),
     };
-    let target = ctx
+    if let Some(server) = ctx
         .host_mut::<ServerRegistry>()
         .and_then(|reg| reg.servers.get(&id))
-        .map(|e| (Arc::clone(&e.closed), e.local_addr));
-    if let Some((closed, local_addr)) = target {
-        closed.store(true, Ordering::SeqCst);
-        // Connect to a concrete loopback address when bound to the wildcard, so the wake
-        // actually reaches our listener.
-        let wake_addr = if local_addr.ip().is_unspecified() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_addr.port())
+    {
+        server.close();
+    }
+    Ok(Value::Undefined)
+}
+
+/// Change only this listener's accept task; pending response writes remain referenced.
+pub(crate) fn op_server_ref(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Num(id), Value::Bool(referenced), ..] = args else {
+        return Ok(Value::Undefined);
+    };
+    if let Some(task) = ctx
+        .host_mut::<ServerRegistry>()
+        .and_then(|reg| reg.servers.get_mut(&(*id as u64)))
+        .and_then(|server| {
+            server.unref = !*referenced;
+            server.accept_task
+        })
+    {
+        let tasks = ctx.host_mut::<TaskRegistry>().expect("task registry");
+        if *referenced {
+            tasks.set_ref(task);
         } else {
-            local_addr
-        };
-        let _ = TcpStream::connect(wake_addr);
+            tasks.set_unref(task);
+        }
     }
     Ok(Value::Undefined)
 }
@@ -468,6 +512,16 @@ fn arm_accept(
         .host_mut::<TaskRegistry>()
         .expect("runtime installs the registry")
         .register(dispatch, None, decode_accept);
+    let server = ctx
+        .host_mut::<ServerRegistry>()
+        .and_then(|reg| reg.servers.get_mut(&server_id))
+        .expect("accept is armed for a registered listener");
+    server.accept_task = Some(id);
+    if server.unref {
+        ctx.host_mut::<TaskRegistry>()
+            .expect("task registry")
+            .set_unref(id);
+    }
     let spawn = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -521,6 +575,20 @@ fn accept_one(
                     head,
                 })
             }
+            Err(msg) if msg == INVALID_HEADER_TOKEN => {
+                // An empty method cannot be a parsed request. Pass the live
+                // socket to JS for clientError or the default 400 response.
+                return AcceptOutcome::Request(Accepted {
+                    stream,
+                    tracked,
+                    peer,
+                    method: String::new(),
+                    url: String::new(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    head: Vec::new(),
+                });
+            }
             Err(msg) => {
                 let _ = write_simple(&stream, 400, "Bad Request", msg.as_bytes());
                 // Keep serving: fall through to accept the next connection.
@@ -528,6 +596,8 @@ fn accept_one(
         }
     }
 }
+
+const INVALID_HEADER_TOKEN: &str = "Invalid header token";
 
 /// Parse a request off the socket: request line, headers, and a Content-Length/chunked body.
 /// Returns the method, URL, headers, body and buffered bytes after the request.
@@ -548,6 +618,7 @@ fn read_request(
     let mut parts = request_line.trim_end().split(' ');
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
+    let version = parts.next().unwrap_or("");
     if method.is_empty() {
         return Err("malformed request line".to_string());
     }
@@ -566,16 +637,36 @@ fn read_request(
         if header_bytes > MAX_HEADER_BYTES {
             return Err("request headers too large".to_string());
         }
-        let line = line.trim_end();
+        // Take off the line ending and nothing else: another CR belongs to the header.
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             break;
         }
-        if let Some(i) = line.find(':') {
-            headers.push((line[..i].to_string(), line[i + 1..].trim().to_string()));
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(INVALID_HEADER_TOKEN.into());
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(INVALID_HEADER_TOKEN.into());
         }
+        // `Headers` rejects these too, but by then the request has reached the handler.
+        if value.contains(['\0', '\r']) {
+            return Err(INVALID_HEADER_TOKEN.into());
+        }
+        headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
     }
 
-    let host = header(&headers, "host").unwrap_or_else(|| fallback_host.to_string());
+    let host = match header(&headers, "host") {
+        Some(host) => host,
+        None if version.eq_ignore_ascii_case("HTTP/1.1") => {
+            return Err("missing Host header".to_string());
+        }
+        None => fallback_host.to_string(),
+    };
     let url = if target.starts_with("http://") || target.starts_with("https://") {
         target // absolute-form (proxy requests)
     } else if target.starts_with('/') {
