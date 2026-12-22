@@ -418,20 +418,24 @@ bodyMixin(Request.prototype);
 class Response {
   constructor(body = null, init = {}) {
     init = init && typeof init === "object" ? init : {};
+    // Read each member once, in WebIDL dictionary order: they can be getters.
+    const { headers } = init;
     // A dictionary member set to `undefined` counts as absent (WebIDL), so `{ status: undefined }`
     // takes the default 200 rather than coercing to `Number(undefined)` → NaN.
-    this.status = init.status !== undefined ? Number(init.status) : 200;
+    const { status } = init;
+    this.status = status !== undefined ? Number(status) : 200;
+    const { statusText } = init;
+    this.statusText = statusText !== undefined ? String(statusText) : "";
     if (this.status < 200 || this.status > 599) {
       throw new RangeError(`invalid response status ${this.status}`);
     }
-    this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
     if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) {
       throw new TypeError("invalid response statusText");
     }
     if (body != null && [204, 205, 304].includes(this.status)) {
       throw new TypeError("response status cannot have a body");
     }
-    this.headers = new Headers(init.headers);
+    this.headers = new Headers(headers);
     this.url = "";
     this.redirected = false;
     initBody(this, body);
