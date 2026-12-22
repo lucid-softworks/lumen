@@ -1,7 +1,7 @@
 // node:domain — the legacy error-routing shim. Domains are deprecated in Node but the module still
 // ships; this is a minimal real implementation: run/bind/intercept execute callbacks with the
-// domain active and funnel synchronous throws to the domain's 'error' handler. lumen has no
-// async-context propagation, so a domain only spans the synchronous extent of run()/bind() calls.
+// domain active and funnel throws to the domain's 'error' handler. Timer registration
+// binds its callback to the domain active at scheduling time.
 
 const EventEmitter = __builtins.get("events");
 
