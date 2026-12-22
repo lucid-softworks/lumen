@@ -136,6 +136,11 @@ cargo build --release -p lumen --bin lumen
 target/release/lumen crates/lumen/benches/async_context_disabled.js
 ```
 
-The benchmark leaves both context and hooks unset. Compare the same script and checksums against
-a baseline release build on the same machine, alternating the binaries across several runs. Its
-results measure these workloads, not general application throughput.
+The benchmark leaves both context and hooks unset. It uses `performance.now()` when available
+and falls back to `Date.now()` in the standalone engine. Compare the same script and checksums
+against a baseline release build on the same machine, alternating the binaries across several
+runs. Use the same compiler, build options, and upstream changes in both builds. Comparing an
+older baseline against a branch that has merged newer upstream changes also measures those
+changes. Run benchmarks without concurrent builds or tests.
+
+These results measure the benchmark workloads, not general application throughput.

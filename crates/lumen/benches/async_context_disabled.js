@@ -1,9 +1,9 @@
 "use strict";
 
 // Promise and async workloads with no context or lifecycle hooks installed. Each case reports
-// the median of seven
-// timed runs after one warm-up run.
+// the median of seven timed runs after one warm-up run.
 const RUNS = 7;
+const now = globalThis.performance ? performance.now.bind(performance) : Date.now;
 
 function median(values) {
     const sorted = values.slice().sort((a, b) => a - b);
@@ -15,11 +15,11 @@ async function measure(name, body) {
     const times = [];
     let checksum = 0;
     for (let run = 0; run < RUNS; run++) {
-        const start = Date.now();
+        const start = now();
         checksum = await body();
-        times.push(Date.now() - start);
+        times.push(now() - start);
     }
-    console.log(name + " " + median(times) + " ms (checksum " + checksum + ")");
+    console.log(name + " " + median(times).toFixed(3) + " ms (checksum " + checksum + ")");
 }
 
 async function thenChain() {
