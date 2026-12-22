@@ -155,7 +155,7 @@ class URL {
   _recompose(patch) {
     const c = { ...this._c, ...patch };
     let href = `${c.scheme}:`;
-    if (c.host !== "" || c.scheme === "file") {
+    if (c.host !== "" || c.scheme === "file" || c.path.startsWith("//")) {
       href += "//";
       if (c.username !== "" || c.password !== "") {
         href += c.username;
@@ -207,7 +207,13 @@ class URL {
     return this._c.path;
   }
   set pathname(v) {
-    this._recompose({ path: String(v) });
+    v = String(v);
+    const { scheme, host, path } = this._c;
+    // An opaque path (`mailto:a@b`) cannot be replaced.
+    if (host === "" && scheme !== "file" && !path.startsWith("/")) return;
+    // The value is only ever a path: it must not run into the host, the query or the fragment.
+    v = v.replace(/[\t\n\r]/g, "").replace(/\?/g, "%3F").replace(/#/g, "%23");
+    this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
     return this._c.query;
