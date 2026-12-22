@@ -1243,6 +1243,8 @@ __builtins.set("process", globalThis.process);
     return result;
   };
   const runTest = (name, options, fn) => {
+    const skip = options?.skip;
+    if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
     const body = typeof options === "function" ? options : fn;
     const fail = error => {
       // A consumer can handle the returned rejection. The test still failed.
