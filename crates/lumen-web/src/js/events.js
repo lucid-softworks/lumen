@@ -129,6 +129,7 @@ class EventTarget {
 }
 
 const kSignalCreate = Symbol("AbortSignal-internal-create");
+const abortSignals = new WeakSet();
 
 class AbortSignal extends EventTarget {
   constructor(token) {
@@ -137,6 +138,7 @@ class AbortSignal extends EventTarget {
     this.aborted = false;
     this.reason = undefined;
     this.onabort = null;
+    abortSignals.add(this);
   }
   throwIfAborted() {
     if (this.aborted) throw this.reason;
