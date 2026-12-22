@@ -38,17 +38,21 @@ class TextDecoder {
       input = joined;
       this.#pending = null;
     }
+    let pending = null;
     if (stream) {
       const held = __encoding.incompleteSuffix(input);
       if (held) {
         // Copy the tail because the caller may reuse its buffer for the next chunk.
-        this.#pending = input.slice(input.length - held);
+        pending = input.slice(input.length - held);
         input = input.subarray(0, input.length - held);
       }
     }
     const atStart = !this.#started;
-    this.#started = stream && (this.#started || input.length > 0);
+    if (!stream) this.#started = false;
+    // A fatal error throws here, so nothing from the rejected chunk is kept.
     let s = __encoding.decode(input, this.fatal);
+    this.#pending = pending;
+    if (stream && input.length > 0) this.#started = true;
     if (atStart && !this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
   }
