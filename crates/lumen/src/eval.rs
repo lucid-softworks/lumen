@@ -2298,6 +2298,32 @@ impl Interp {
             // `with (obj)`: resolve against the object's properties if it has the name (the proxy
             // `has` trap and @@unscopables participate here). Rare — fall to the owned path.
             if let Some(obj @ Value::Obj(_)) = &b.with_obj {
+                // The VM proxy claims all writes to keep them in the sandbox.
+                // For identifier reads distinguish absence from a present
+                // property whose value is undefined. Ordinary property reads
+                // such as this.missing still use the proxy's normal get trap.
+                #[cfg(feature = "embed")]
+                if let Some(target) = b.vars.get("%sandbox%") {
+                    let target = target.value.clone();
+                    let receiver = obj.clone();
+                    let script_vars = b.parent.clone();
+                    drop(b);
+                    if self.js_has_property(&target, name)? {
+                        return Ok((self.get_member(&target, name)?, Some(receiver)));
+                    }
+                    let global = Value::Obj(self.global.clone());
+                    if self.js_has_property(&global, name)? {
+                        return Ok((self.get_member(&global, name)?, Some(receiver)));
+                    }
+                    // Script vars (including uninitialized var declarations)
+                    // live in the immediately enclosing variable environment.
+                    if let Some(parent) = script_vars {
+                        if let Some(binding) = parent.borrow().vars.get(name) {
+                            return Ok((binding.value.clone(), None));
+                        }
+                    }
+                    return Err(self.throw("ReferenceError", format!("{name} is not defined")));
+                }
                 let obj = obj.clone();
                 drop(b);
                 if self.with_has_binding(&obj, name)? {
@@ -4054,6 +4080,7 @@ impl Interp {
         &mut self,
         code: &str,
         proxy: &Value,
+        sandbox: &Value,
         names: &Value,
         hook: &Value,
     ) -> Result<Value, Value> {
@@ -4062,6 +4089,7 @@ impl Interp {
         let strict = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
         let vars = new_var_scope(Some(self.global_env.clone()));
         let object = new_with_scope(vars.clone(), proxy.clone());
+        bind(&object, "%sandbox%", sandbox.clone());
         let lex = new_scope(Some(object));
         self.eval_declaration_instantiation(&body, &vars, &lex, strict)
             .map_err(abrupt_value)?;

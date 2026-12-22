@@ -47,7 +47,7 @@
       hook = (specifier, opts) =>
         load(specifier, referrer, opts?.with ?? {}, "evaluation");
     }
-    return __node.vmRun(code, proxyFor(sandbox), contexts.get(sandbox), hook);
+    return __node.vmRun(code, proxyFor(sandbox), sandbox, contexts.get(sandbox), hook);
   };
 
   const contextify = (sandbox) => {
