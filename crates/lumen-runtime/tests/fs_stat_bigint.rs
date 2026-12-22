@@ -1,4 +1,4 @@
-use lumen_runtime::{Runtime, Value};
+use lumen_runtime::{Completion, Runtime, Value};
 
 #[test]
 fn stat_returns_bigints_when_asked() {
@@ -71,4 +71,32 @@ export default wrong.join("; ");
         panic!("the module exports a string");
     };
     assert_eq!(&*wrong, "");
+}
+
+// Half a millisecond before the epoch is millisecond 0, as in Node: the division truncates.
+#[test]
+fn bigint_times_before_the_epoch_truncate_toward_zero() {
+    let path = std::env::temp_dir().join(format!("lumen-stat-pre-epoch-{}", std::process::id()));
+    let time = std::time::UNIX_EPOCH - std::time::Duration::from_micros(500);
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(time))
+        .unwrap();
+    let source = r#"
+        const fs = require("node:fs");
+        const fd = fs.openSync(FILE, "r");
+        const seen = [fs.statSync(FILE, { bigint: true }), fs.fstatSync(fd, { bigint: true })];
+        fs.closeSync(fd);
+        for (const { mtimeMs, mtimeNs, mtime } of seen) {
+            if (mtimeNs !== -500000n || mtimeMs !== mtimeNs / 1000000n || mtime.getTime() !== 0) {
+                throw Error(`got ${mtimeNs} ns, ${mtimeMs} ms, ${mtime.getTime()}`);
+            }
+        }
+    "#
+    .replace("FILE", &format!("{:?}", path.to_str().unwrap()));
+    let result = Runtime::new().eval(&source).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    if let Completion::Throw { name, message } = result {
+        panic!("{name}: {message}");
+    }
 }

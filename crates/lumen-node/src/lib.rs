@@ -451,7 +451,7 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     // Numbers keep the fraction of a millisecond; BigInts carry it in a separate `Ns` field.
     let set_time = |name: &str, ms: f64, ns: i128, ctx: &mut Ctx| {
         if bigint {
-            set(&format!("{name}Ms"), ns.div_euclid(1_000_000), ctx);
+            set(&format!("{name}Ms"), ns / 1_000_000, ctx);
             set(&format!("{name}Ns"), ns, ctx);
         } else {
             let _ = ctx.set_member(&o, &format!("{name}Ms"), Value::Num(ms));
