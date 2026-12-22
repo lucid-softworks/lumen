@@ -215,6 +215,28 @@ impl Runtime {
             ctx.compile_commonjs(filename.as_str(), source.as_str())
         });
         engine.define_global("__requireEsm", 1, esm::require_esm);
+        engine.define_global("__registerImportHook", 1, |ctx, _, args| {
+            let Some(hook) = args.first().filter(|value| value.is_callable()) else {
+                return Err(ctx.make_error("TypeError", "Expected an import hook"));
+            };
+            ctx.set_dynamic_import_hook(hook.clone());
+            Ok(lumen_host::Value::Undefined)
+        });
+        engine.define_global("__fetchImportSource", 2, |ctx, _, args| {
+            use lumen_host::Value;
+            let [Value::Str(specifier), Value::Str(parent), ..] = args else {
+                return Err(ctx.make_error("TypeError", "Expected specifier and parent URL"));
+            };
+            let (key, source) = ctx.fetch_import_source(specifier.as_str(), parent.as_str())?;
+            Ok(ctx.make_array(vec![Value::from_string(key), Value::from_string(source)]))
+        });
+        engine.define_global("__importSource", 2, |ctx, _, args| {
+            use lumen_host::Value;
+            let [Value::Str(key), Value::Str(source), ..] = args else {
+                return Err(ctx.make_error("TypeError", "Expected module key and source"));
+            };
+            Ok(ctx.import_source(key.to_string(), source.to_string()))
+        });
         process::install_data_props(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
