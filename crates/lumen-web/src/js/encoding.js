@@ -85,8 +85,15 @@ function atob(data) {
   return out;
 }
 
-function structuredClone(value) {
-  // No transfer list yet; throws DataCloneError exactly where the spec does.
+const transferBuffer = ArrayBuffer.prototype.transfer;
+function structuredClone(value, options = {}) {
+  const transfers = new Set();
+  for (const buffer of options?.transfer ?? []) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.detached || transfers.has(buffer)) {
+      throw new DOMException("Invalid or duplicate transferable", "DataCloneError");
+    }
+    transfers.add(buffer);
+  }
   const seen = new Map();
   const clone = (v) => {
     if (typeof v === "function" || typeof v === "symbol") {
@@ -104,8 +111,12 @@ function structuredClone(value) {
       seen.set(v, c);
       return c;
     }
-    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
-      const c = new v.constructor(v);
+    if (ArrayBuffer.isView(v)) {
+      // Multiple views must keep their offsets and share one cloned backing store.
+      const buffer = clone(v.buffer);
+      const c = v instanceof DataView
+        ? new DataView(buffer, v.byteOffset, v.byteLength)
+        : new v.constructor(buffer, v.byteOffset, v.length);
       seen.set(v, c);
       return c;
     }
@@ -139,7 +150,10 @@ function structuredClone(value) {
     for (const k of Object.keys(v)) o[k] = clone(v[k]);
     return o;
   };
-  return clone(value);
+  // A failed clone must leave all of the sender's buffers attached.
+  const result = clone(value);
+  for (const buffer of transfers) transferBuffer.call(buffer, 0);
+  return result;
 }
 
 globalThis.TextEncoder = TextEncoder;
