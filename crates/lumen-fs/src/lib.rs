@@ -356,13 +356,53 @@ fn op_pread_buffer_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
 fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     let length = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let position = args.get(2).and_then(|v| v.as_num_opt());
-    let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
     let cap = if length.is_finite() && length > 0.0 {
         length as usize
     } else {
         0
     };
+    if matches!(args.first(), Some(Value::Num(fd)) if *fd == 0.0) {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0; cap.min(65536)];
+        let read = if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
+            // A redirected regular file can be seekable. Clone the descriptor
+            // so positional reads never take ownership of process stdin.
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                std::io::stdin()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .and_then(|fd| read_at_position(&mut File::from(fd), &mut buf, pos as u64))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pos;
+                Err(std::io::Error::from(std::io::ErrorKind::NotSeekable))
+            }
+        } else {
+            std::io::stdin().read(&mut buf)
+        };
+        let n = read.map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotSeekable => "ESPIPE",
+                std::io::ErrorKind::WouldBlock => "EAGAIN",
+                std::io::ErrorKind::Interrupted => "EINTR",
+                _ if e.raw_os_error() == Some(9) => "EBADF",
+                _ => "EIO",
+            };
+            let error = ctx.make_error("Error", format!("{code}: {e}, read"));
+            let _ = ctx.member_set(&error, "code", Value::str(code));
+            let _ = ctx.member_set(&error, "syscall", Value::str("read"));
+            error
+        })?;
+        buf.truncate(n);
+        return Ok(buf);
+    }
+    let handle = fd_handle(ctx, args)?;
+    let mut file = handle.borrow_mut();
     let mut buf = vec![0u8; cap];
     let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
         Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
