@@ -100,7 +100,9 @@ class EventTarget {
       event.currentTarget = this;
       const list = this._listeners.get(event.type);
       if (list) {
-        for (const entry of [...list]) {
+        // At the target, capture listeners run first (DOM "inner invoke" per phase).
+        const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
+        for (const entry of ordered) {
           if (event._immediateStopped) break;
           if (entry.removed) continue;
           if (entry.once) {
