@@ -203,7 +203,7 @@ function loadNodeModules(name, start, conditions, paths) {
 let bundledPaths;
 let bundledBodies;
 
-function defaultResolveFilename(specifier, fromDir, conditions, paths) {
+function defaultResolveFilename(specifier, fromDir, conditions = workerConditions, paths) {
   if (paths !== undefined && (!Array.isArray(paths) || paths.some(dir => typeof dir !== "string"))) {
     throw Object.assign(new TypeError("options.paths must be an array of strings"), {code: "ERR_INVALID_ARG_TYPE"});
   }
@@ -251,8 +251,21 @@ function fileUrlToPath(u) {
   p = p.replace(/^\/([A-Za-z]:)/, "$1");
   return decodeURIComponent(p);
 }
+// The worker bootstrap runs once per realm before its entry point. Snapshot
+// conditions independently of later changes to the public process.execArgv.
+const workerConditions = [];
+function setWorkerConditions(args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--conditions" || arg === "-C") {
+      if (i + 1 < args.length) workerConditions.push(args[++i]);
+    } else if (arg.startsWith("--conditions=") || arg.startsWith("-C=")) {
+      workerConditions.push(arg.slice(arg.indexOf("=") + 1));
+    }
+  }
+}
 function hookConditions() {
-  return ["require", "node", "default"];
+  return ["require", "node", "default", ...workerConditions];
 }
 
 // Compose the registered hooks of one kind around `defaultStep`, newest hook outermost. Each
@@ -298,8 +311,8 @@ function hasHook(kind) {
 // winning url back into the internal filename form ("node:x" or an absolute path).
 function resolveFilename(specifier, fromDir, parentFilename) {
   if (!hasHook("resolve")) return defaultResolveFilename(specifier, fromDir);
-  const defaultStep = (spec, _context) => {
-    const filename = defaultResolveFilename(String(spec), fromDir);
+  const defaultStep = (spec, context) => {
+    const filename = defaultResolveFilename(String(spec), fromDir, context.conditions);
     return {
       url: filename.startsWith("node:") ? filename : pathToFileUrl(filename),
       shortCircuit: true,
