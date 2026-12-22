@@ -38,3 +38,44 @@ fn buffer_fill_repeats_strings_and_byte_views() {
         )
         .unwrap();
 }
+
+#[test]
+fn buffer_fill_ignores_own_properties_that_shadow_a_view() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import assert from "node:assert";
+            const store = Buffer.from("....");
+            const shadow = (view, values) => {
+              for (const [key, value] of Object.entries(values)) Object.defineProperty(view, key, { value });
+              return view;
+            };
+            const tail = (values) => shadow(Buffer.from(store.buffer, store.byteOffset + 2, 2), values);
+            const elsewhere = { buffer: new ArrayBuffer(8), byteOffset: store.byteOffset, byteLength: 4 };
+
+            const v = tail({ byteOffset: store.byteOffset });
+            v.fill("ab");
+            assert.strictEqual(store.toString(), "..ab");
+            tail(elsewhere).fill("cd");
+            assert.strictEqual(store.toString(), "..cd");
+            tail(elsewhere).fill("e");
+            assert.strictEqual(store.toString(), "..ee");
+            tail(elsewhere).fill(102, 1);
+            assert.strictEqual(store.toString(), "..ef");
+            // As in Node, a longer `length` can't reach past the end of the view.
+            for (const value of ["ab", "a", 1]) {
+              assert.throws(() => tail({ length: 4 }).fill(value), { code: "ERR_BUFFER_OUT_OF_BOUNDS" });
+            }
+            assert.strictEqual(store.toString(), "..ef");
+
+            // The pattern is read from where its view really is, too.
+            const source = new Uint8Array([49, 50, 51, 52]).buffer;
+            const zeros = { byteOffset: 0, byteLength: 4, length: 4 };
+            assert.strictEqual(Buffer.alloc(4).fill(shadow(new Uint8Array(source, 2, 2), zeros)).toString(), "3434");
+            assert.strictEqual(Buffer.alloc(4).fill(shadow(new DataView(source, 1, 2), zeros)).toString(), "2323");
+            assert.strictEqual(Buffer.alloc(3, shadow(new Uint8Array(source, 2, 2), zeros)).toString(), "343");
+            "#,
+            "buffer_fill_shadowed.mjs",
+        )
+        .unwrap_or_else(|error| panic!("{error:?}"));
+}

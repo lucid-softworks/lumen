@@ -133,6 +133,19 @@ function fillIndex(value, name, max) {
   return value;
 }
 
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
+const [typedArrayBounds, dataViewBounds] = [typedArrayPrototype, DataView.prototype].map((prototype) =>
+  ["buffer", "byteOffset", "byteLength"].map((key) => Object.getOwnPropertyDescriptor(prototype, key).get));
+
+// The bytes a view really covers. Its own properties can shadow `byteOffset` and the others, which would move the
+// range elsewhere in the backing store, so this asks the built-in getters.
+function bytesOfView(view) {
+  const bounds = typedArrayTag.call(view) === undefined ? dataViewBounds : typedArrayBounds;
+  const [buffer, byteOffset, byteLength] = bounds.map((getter) => getter.call(view));
+  return new Uint8Array(buffer, byteOffset, byteLength);
+}
+
 // fill(value[, offset[, end]][, encoding]): repeat a byte, an encoded string or a byte view.
 function fillBytes(buf, value, offset, end, encoding) {
   if (typeof value === "string") {
@@ -159,19 +172,24 @@ function fillBytes(buf, value, offset, end, encoding) {
     end = end === undefined ? buf.length : fillIndex(end, "end", buf.length);
   }
   if (offset >= end) return buf;
+  const bytes = bytesOfView(buf);
+  if (end > bytes.length) {
+    throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds");
+  }
 
   let pattern;
   if (typeof value === "string" && value !== "") pattern = bytesFromString(value, encoding);
-  else if (ArrayBuffer.isView(value)) pattern = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  else if (ArrayBuffer.isView(value)) pattern = bytesOfView(value);
   if (pattern === undefined || pattern.length === 1) {
     const byte = pattern ? pattern[0] : value & 0xff;
-    return Uint8Array.prototype.fill.call(buf, byte, offset, end);
+    bytes.fill(byte, offset, end);
+    return buf;
   }
   if (pattern.length === 0) {
     throw fillError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'value' is invalid. Received ${typeof value === "string" ? `'${value}'` : "an empty view"}`);
   }
   // Write the pattern once, then keep doubling the filled part.
-  const target = new Uint8Array(buf.buffer, buf.byteOffset + offset, end - offset);
+  const target = bytes.subarray(offset, end);
   target.set(pattern.subarray(0, target.length));
   for (let done = pattern.length; done < target.length; done *= 2) {
     target.set(target.subarray(0, Math.min(done, target.length - done)), done);
