@@ -70,11 +70,11 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
-                    "vmImportHook" (2) => |ctx, _, args| {
-                        if let [runner, hook, ..] = args {
-                            ctx.set_function_import_hook(runner, hook.clone());
-                        }
-                        Ok(Value::Undefined)
+                    "vmRun" (4) => |ctx, _, args| {
+                        let [Value::Str(code), proxy, names, hook, ..] = args else {
+                            return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
+                        };
+                        ctx.run_sandbox_script(code, proxy, names, hook)
                     },
                     "vmHas" (2) => op_vm_has,
                     "vmGet" (2) => op_vm_get,

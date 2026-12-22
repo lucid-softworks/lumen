@@ -4045,6 +4045,58 @@ impl Interp {
         self.perform_eval(&code, env, true)
     }
 
+    /// Run a script with the sandbox proxy as its object environment. Functions
+    /// close over the script's own lexical scope and see later sandbox updates.
+    #[cfg(feature = "embed")]
+    pub fn run_sandbox_script(
+        &mut self,
+        code: &str,
+        proxy: &Value,
+        names: &Value,
+        hook: &Value,
+    ) -> Result<Value, Value> {
+        let body = crate::parser::parse_script(code, false)
+            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        let strict = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
+        let vars = new_var_scope(Some(self.global_env.clone()));
+        let object = new_with_scope(vars.clone(), proxy.clone());
+        let lex = new_scope(Some(object));
+        self.eval_declaration_instantiation(&body, &vars, &lex, strict)
+            .map_err(abrupt_value)?;
+        for name in lex.borrow().vars.keys() {
+            if matches!(self.member_get(names, name)?, Value::Bool(true)) {
+                return Err(self.make_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+        }
+        // Publish hoisted functions before executing the first statement, so
+        // they are available both to this script and to subsequent scripts.
+        let functions: Vec<_> = vars
+            .borrow()
+            .vars
+            .iter()
+            .filter(|(_, binding)| binding.value.is_callable())
+            .map(|(name, binding)| (name.to_string(), binding.value.clone()))
+            .collect();
+        for (name, function) in functions {
+            self.set_member(proxy, &name, function)
+                .map_err(abrupt_value)?;
+            self.set_member(names, &name, Value::Bool(true))
+                .map_err(abrupt_value)?;
+        }
+        bind(&vars, "this", proxy.clone());
+        if !matches!(hook, Value::Undefined) {
+            bind(&vars, "%importhook%", hook.clone());
+        }
+        let saved = self.strict;
+        self.strict = strict;
+        let result = self.run_eval_body(&body, &lex);
+        self.strict = saved;
+        result.map_err(abrupt_value)
+    }
+
     /// PerformEval: parse `code`, set up its variable + lexical environments, run
     /// EvalDeclarationInstantiation, then execute the body.
     ///

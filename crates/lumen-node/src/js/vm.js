@@ -17,7 +17,7 @@
   const indirectEval = eval;
   const runInGlobal = (code) => (0, indirectEval)(code);
 
-  const contexts = new WeakSet();
+  const contexts = new WeakMap();
 
   // Build the `with`-scope proxy over a contextified sandbox (see file header).
   const proxyFor = (sandbox) =>
@@ -36,21 +36,18 @@
       },
     });
 
-  // `with (proxy) { return eval("<code>") }` — a *direct* eval whose argument is a baked-in string
-  // literal (the proxy's `has` claims every name, so a `code` *parameter* would itself be shadowed
-  // to undefined; a literal sidesteps that). The direct eval runs in the with-scope, so `code`'s
-  // free identifiers bind through the proxy. JSON.stringify escapes the source so it cannot break
-  // out of the literal.
+  // Keep declared names separate from ordinary sandbox properties, which
+  // subsequent scripts may shadow with lexical declarations.
   const runWithSandbox = (code, sandbox, options) => {
-    const runner = new Function("_", "with (_) { return eval(" + JSON.stringify(code) + "); }");
+    let hook;
     const load = options?.importModuleDynamically;
     if (load !== undefined && load !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER) {
       if (typeof load !== "function") throw new TypeError("Expected a dynamic import callback");
       const referrer = options instanceof Script ? options : new Script(code, options);
-      __node.vmImportHook(runner, (specifier, opts) =>
-        load(specifier, referrer, opts?.with ?? {}, "evaluation"));
+      hook = (specifier, opts) =>
+        load(specifier, referrer, opts?.with ?? {}, "evaluation");
     }
-    return runner(proxyFor(sandbox));
+    return __node.vmRun(code, proxyFor(sandbox), contexts.get(sandbox), hook);
   };
 
   const contextify = (sandbox) => {
@@ -58,7 +55,7 @@
     if (typeof sandbox !== "object" || sandbox === null) {
       throw new TypeError("The \"contextObject\" argument must be an object.");
     }
-    contexts.add(sandbox);
+    if (!contexts.has(sandbox)) contexts.set(sandbox, Object.create(null));
     return sandbox;
   };
 
