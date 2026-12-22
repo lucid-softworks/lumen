@@ -54,8 +54,11 @@ function btoa(data) {
 function atob(data) {
   let s = String(data).replace(/[\t\n\f\r ]/g, "");
   if (s.length % 4 === 0) s = s.replace(/==?$/, "");
-  if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) {
-    throw new DOMException("atob: invalid base64", "InvalidCharacterError");
+  if (/[^A-Za-z0-9+/]/.test(s)) {
+    throw new DOMException("Invalid character", "InvalidCharacterError");
+  }
+  if (s.length % 4 === 1) {
+    throw new DOMException("The string to be decoded is not correctly encoded.", "InvalidCharacterError");
   }
   let out = "";
   for (let i = 0; i < s.length; i += 4) {
