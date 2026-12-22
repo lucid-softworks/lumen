@@ -138,6 +138,20 @@ impl Interp {
         };
         let env = new_scope(Some(self.global_env.clone()));
         crate::eval::bind(&env, "%importmeta%", self.build_import_meta(filename));
+        // CommonJS bundles use a bare `self` to detect a worker. Shadow the
+        // platform alias only in the wrapper, preserving real worker scopes,
+        // user-supplied globals and the five CommonJS arguments.
+        let global = self.global.borrow();
+        if global.props.get("postMessage").is_none()
+            && global.props.get("document").is_none()
+            && global
+                .props
+                .get("self")
+                .is_some_and(|p| self.strict_equals(&p.value(), &self.global_this()))
+        {
+            crate::eval::bind(&env, "self", Value::Undefined);
+        }
+        drop(global);
         Ok(self.make_function(function, env))
     }
 
