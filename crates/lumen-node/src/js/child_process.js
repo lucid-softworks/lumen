@@ -112,6 +112,8 @@ class ChildProcess extends EventEmitter {
       (code) => {
         this.exitCode = code;
         this.emit("exit", code, null);
+        // Writable.destroy queues close once, ahead of the child's close.
+        if (this.stdin) this.stdin.destroy();
         // 'close' should follow once stdio has flushed; a microtask is close enough here.
         queueMicrotask(() => this.emit("close", code, null));
       },
