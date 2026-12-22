@@ -1156,17 +1156,29 @@ fn node_url_file_path_round_trips_special_characters() {
         &mut rt,
         r#"
         const { pathToFileURL, fileURLToPath } = require("node:url");
-        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb"]) {
-            const back = fileURLToPath(pathToFileURL(p));
-            console.log(back === p);
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a "]) {
+            const url = pathToFileURL(p);
+            console.log(fileURLToPath(url) === p && fileURLToPath(url.href) === p);
         }
         console.log(pathToFileURL("/tmp/a#b").href);
+        console.log(pathToFileURL("/tmp/a ").href);
         console.log(fileURLToPath("file:///tmp/a%20b"));
+        console.log(fileURLToPath("file:///tmp/a%252Fb"));
+        console.log(fileURLToPath("file:///tmp/a?q#f"));
+        for (const bad of ["file:///tmp/a%2Fb", "file:///tmp/a%2fb"]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
         "#,
     );
     assert_eq!(
         out.lines(),
-        ["true", "true", "true", "true", "true", "true", "true", "file:///tmp/a%23b", "/tmp/a b"]
+        [
+            "true", "true", "true", "true", "true", "true", "true", "true",
+            "file:///tmp/a%23b", "file:///tmp/a%20",
+            "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
+            "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
+        ]
     );
 }
 

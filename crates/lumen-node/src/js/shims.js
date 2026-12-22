@@ -466,10 +466,23 @@
     Url: function Url() {},
     domainToASCII: (d) => punycode.toASCII(String(d).toLowerCase()),
     domainToUnicode: (d) => punycode.toUnicode(String(d).toLowerCase()),
-    // Escape the characters a file path may contain that the URL parser would otherwise read as
-    // URL syntax (or drop, for ASCII tab/CR/LF) so the round trip keeps the path unchanged.
-    fileURLToPath: (u) => decodeURIComponent((typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, "")),
-    pathToFileURL: (p) => new URL("file://" + String(p).replace(/[%#?\t\n\r]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))),
+    // The URL parser reads "#", "?", and trailing spaces as URL syntax and drops ASCII tab, CR and LF,
+    // so those are escaped before parsing. fileURLToPath reads only the pathname and decodes it once.
+    fileURLToPath: (u) => {
+      const url = typeof u === "string" ? new URL(u) : u;
+      if (url.protocol !== "file:") {
+        const e = new TypeError("The URL must be of scheme file");
+        e.code = "ERR_INVALID_URL_SCHEME";
+        throw e;
+      }
+      if (/%2f/i.test(url.pathname)) {
+        const e = new TypeError("File URL path must not include encoded / characters");
+        e.code = "ERR_INVALID_FILE_URL_PATH";
+        throw e;
+      }
+      return decodeURIComponent(url.pathname);
+    },
+    pathToFileURL: (p) => new URL("file://" + String(p).replace(/[%#?\t\n\r ]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))),
   });
 }
 
