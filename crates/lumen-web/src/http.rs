@@ -362,10 +362,11 @@ impl ResponseBody {
     }
 }
 
-struct Chunked<R> {
+pub(crate) struct Chunked<R> {
     reader: R,
     remaining: usize,
-    budget: u64,
+    pending_crlf: bool,
+    budget: Option<u64>,
     done: bool,
 }
 
@@ -374,7 +375,18 @@ impl<R: BufRead> Chunked<R> {
         Self {
             reader,
             remaining: 0,
-            budget: MAX_BODY,
+            pending_crlf: false,
+            budget: Some(MAX_BODY),
+            done: false,
+        }
+    }
+
+    pub(crate) fn new_unbounded(reader: R) -> Self {
+        Self {
+            reader,
+            remaining: 0,
+            pending_crlf: false,
+            budget: None,
             done: false,
         }
     }
@@ -385,6 +397,14 @@ impl<R: BufRead> Read for Chunked<R> {
         use std::io::Error;
         if self.done || buf.is_empty() {
             return Ok(0);
+        }
+        if self.pending_crlf {
+            let mut crlf = [0; 2];
+            self.reader.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(Error::other("invalid chunk terminator"));
+            }
+            self.pending_crlf = false;
         }
         if self.remaining == 0 {
             let mut line = String::new();
@@ -403,10 +423,13 @@ impl<R: BufRead> Read for Chunked<R> {
                     }
                 }
             }
-            self.budget = self
-                .budget
-                .checked_sub(size as u64)
-                .ok_or_else(|| Error::other("response body too large"))?;
+            if let Some(budget) = self.budget {
+                self.budget = Some(
+                    budget
+                        .checked_sub(size as u64)
+                        .ok_or_else(|| Error::other("response body too large"))?,
+                );
+            }
             self.remaining = size;
         }
         let limit = buf.len().min(self.remaining);
@@ -416,11 +439,7 @@ impl<R: BufRead> Read for Chunked<R> {
         }
         self.remaining -= n;
         if self.remaining == 0 {
-            let mut crlf = [0; 2];
-            self.reader.read_exact(&mut crlf)?;
-            if crlf != *b"\r\n" {
-                return Err(Error::other("invalid chunk terminator"));
-            }
+            self.pending_crlf = true;
         }
         Ok(n)
     }
