@@ -588,19 +588,14 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
 
-function cpSyncImpl(src, dest, opts) {
-  const o = opts || {};
+function copyEntry(src, dest, o) {
   const p = pathMod();
   const srcStat = o.dereference ? nodeFs.statSync(src) : nodeFs.lstatSync(src);
   if (srcStat.isDirectory()) {
     if (!o.recursive) throw fsError("EISDIR", "cp", src, "recursive option not set for a directory");
     nodeFs.mkdirSync(dest, { recursive: true });
-    for (const entry of __fs_native.readdirSync(toPath(src))) {
-      cpSyncImpl(p.join(toPath(src), entry), p.join(toPath(dest), entry), o);
-    }
-    return;
+    return __fs_native.readdirSync(toPath(src));
   }
-  if (o.filter && !o.filter(toPath(src), toPath(dest))) return;
   // Check the directory entry itself, including dangling links, before
   // unlinking a destination or writing through it.
   const copyLink = srcStat.isSymbolicLink() && !o.dereference;
@@ -626,11 +621,29 @@ function cpSyncImpl(src, dest, opts) {
     nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
   }
 }
-nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
+function cpSyncImpl(src, dest, o = {}) {
+  if (o.filter && !o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
+}
+async function cpPromise(src, dest, options) {
+  const o = options || {};
+  if (!o.filter) return nodeFs.cpSync(src, dest, o);
+  src = toPath(src);
+  dest = toPath(dest);
+  if (!await o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) await cpPromise(p.join(src, entry), p.join(dest, entry), o);
+}
+nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(toPath(src), toPath(dest), options || {}); };
 nodeFs.cp = function (src, dest, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
   process.nextTick(() => {
-    try { cpSyncImpl(src, dest, options); cb(null); } catch (e) { cb(e); }
+    cpPromise(src, dest, options).then(() => cb(null), cb);
   });
 };
 
@@ -1232,7 +1245,7 @@ const fsPromises = {
   rename: promised(nodeFs.renameSync),
   copyFile: promised(nodeFs.copyFileSync),
   link: promised(nodeFs.linkSync),
-  cp: promised(nodeFs.cpSync),
+  cp: cpPromise,
   stat: promised(nodeFs.statSync),
   lstat: promised(lstatRequired),
   statfs: promised(nodeFs.statfsSync),
