@@ -116,7 +116,10 @@
       this[kErr](withIndent(this, "Assertion failed" + (msg ? ": " + msg : "")));
     },
     // Behind a pipe (never a TTY) there is nothing to clear — a no-op, as in Node.
-    clear() {},
+    clear() {
+      const output = this?.[kStdout] ?? process.stdout;
+      if (output.isTTY && process.env.TERM !== "dumb") output.write("\x1b[1;1H\x1b[0J");
+    },
     count(label = "default") {
       label = String(label);
       const c = this[kCounts] || (this[kCounts] = new Map());
