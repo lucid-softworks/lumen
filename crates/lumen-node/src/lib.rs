@@ -70,6 +70,7 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "isArrayBuffer" (1) => op_is_array_buffer,
                     "vmRun" (6) => |ctx, _, args| {
                         let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
                             return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
@@ -257,6 +258,12 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     ))
 }
 
+fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(
+        ctx.is_array_buffer(args.first().unwrap_or(&Value::Undefined)),
+    ))
+}
+
 fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     Ok(Value::Bool(true))
 }
@@ -438,6 +445,17 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
 
 /// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
+    fs_error_with_dest(ctx, op, path, None, e)
+}
+
+/// `fs_error` for the operations that take a second path, which becomes `error.dest`.
+fn fs_error_with_dest(
+    ctx: &mut Ctx,
+    op: &str,
+    path: &str,
+    dest: Option<&str>,
+    e: &std::io::Error,
+) -> Value {
     let code = match e.kind() {
         std::io::ErrorKind::InvalidInput => "EINVAL",
         std::io::ErrorKind::NotADirectory => "ENOTDIR",
@@ -453,13 +471,20 @@ fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
             _ => "EIO",
         },
     };
-    let err = ctx.make_error("Error", format!("{code}: {e}, {op} '{path}'"));
+    let mut message = format!("{code}: {e}, {op} '{path}'");
+    if let Some(dest) = dest {
+        message.push_str(&format!(" -> '{dest}'"));
+    }
+    let err = ctx.make_error("Error", message);
     let _ = ctx.set_member(&err, "code", Value::str(code));
     #[cfg(unix)]
     if let Some(errno) = e.raw_os_error() {
         let _ = ctx.set_member(&err, "errno", Value::Num(-f64::from(errno)));
     }
     let _ = ctx.set_member(&err, "path", Value::str(path));
+    if let Some(dest) = dest {
+        let _ = ctx.set_member(&err, "dest", Value::str(dest));
+    }
     let _ = ctx.set_member(&err, "syscall", Value::str(op));
     err
 }
@@ -564,7 +589,7 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         .to_string();
     match std::fs::rename(&from, &to) {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "rename", &from, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "rename", &from, Some(&to), &e)),
     }
 }
 
@@ -627,11 +652,11 @@ fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     if mode & 4 != 0 {
         return force_clone(&from, &to, mode & 1 != 0)
             .map(|()| Value::Undefined)
-            .map_err(|e| fs_error(ctx, "copyfile", &from, &e));
+            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
     }
     match std::fs::copy(&from, &to) {
         Ok(_) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "copyfile", &from, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
     }
 }
 
@@ -693,7 +718,13 @@ fn op_symlink(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     };
     match r {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "symlink", &link, &e)),
+        Err(e) => Err(fs_error_with_dest(
+            ctx,
+            "symlink",
+            &target,
+            Some(&link),
+            &e,
+        )),
     }
 }
 
@@ -838,7 +869,7 @@ fn op_link(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
         .to_string();
     match std::fs::hard_link(&existing, &new) {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "link", &existing, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "link", &existing, Some(&new), &e)),
     }
 }
 

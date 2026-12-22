@@ -27,8 +27,13 @@ use std::path::{Path, PathBuf};
 pub struct BuiltinModules(pub HashMap<String, Option<String>>);
 
 pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> String {
+    let default = if name == "bun:sqlite" {
+        "__m.default"
+    } else {
+        "__m"
+    };
     let mut source = format!(
-        "const __m = globalThis.__esmBuiltin({});\nexport default __m;\n",
+        "const __m = globalThis.__esmBuiltin({});\nexport default {default};\n",
         js_string_literal(name)
     );
     for key in keys {
@@ -86,14 +91,15 @@ fn resolve(
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
 ) -> Option<(String, String)> {
-    // Builtins: `node:fs` or a bare `fs`/`path`/… name.
-    let bare = specifier.strip_prefix("node:").unwrap_or(specifier);
-    if let Some(src) = builtins
-        .0
-        .get(&format!("node:{bare}"))
-        .filter(|_| specifier != "sqlite")
-    {
-        return Some((format!("node:{bare}"), src.clone()?));
+    // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
+    if let Some(src) = builtins.0.get(specifier) {
+        return Some((specifier.to_owned(), src.clone()?));
+    }
+    if specifier != "sqlite" {
+        let key = format!("node:{specifier}");
+        if let Some(src) = builtins.0.get(&key) {
+            return Some((key, src.clone()?));
+        }
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a

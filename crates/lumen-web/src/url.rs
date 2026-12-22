@@ -142,15 +142,23 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     } else if is_special(&scheme) {
         Err(format!("invalid URL '{input}': special scheme without //"))
     } else {
-        // Opaque path (mailto:, data:, javascript:); kept verbatim.
         let (path, query, fragment) = split_query_fragment(rest);
+        let mut path = path.to_owned();
+        // In an opaque path, only the space immediately before '?' or '#' is escaped.
+        if !path.starts_with('/')
+            && path.ends_with(' ')
+            && (!query.is_empty() || !fragment.is_empty())
+        {
+            path.pop();
+            path.push_str("%20");
+        }
         Ok(Some(Url {
             scheme,
             username: String::new(),
             password: String::new(),
             host: String::new(),
             port: None,
-            path: path.to_string(),
+            path,
             query: query.to_string(),
             fragment: fragment.to_string(),
         }))

@@ -119,6 +119,84 @@ function searchBytes(buf, value, offset, encoding, reverse) {
   return -1;
 }
 
+function fillError(ErrorType, code, message) {
+  return Object.assign(new ErrorType(message), { code });
+}
+
+function fillIndex(value, name, max) {
+  if (typeof value !== "number") {
+    throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be of type number. Received ${value === null ? "null" : `type ${typeof value}`}`);
+  }
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw fillError(RangeError, "ERR_OUT_OF_RANGE", `The value of "${name}" is out of range. It must be an integer >= 0 && <= ${max}. Received ${value}`);
+  }
+  return value;
+}
+
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
+const [typedArrayBounds, dataViewBounds] = [typedArrayPrototype, DataView.prototype].map((prototype) =>
+  ["buffer", "byteOffset", "byteLength"].map((key) => Object.getOwnPropertyDescriptor(prototype, key).get));
+
+// The bytes a view really covers. Its own properties can shadow `byteOffset` and the others, which would move the
+// range elsewhere in the backing store, so this asks the built-in getters.
+function bytesOfView(view) {
+  const bounds = typedArrayTag.call(view) === undefined ? dataViewBounds : typedArrayBounds;
+  const [buffer, byteOffset, byteLength] = bounds.map((getter) => getter.call(view));
+  return new Uint8Array(buffer, byteOffset, byteLength);
+}
+
+// fill(value[, offset[, end]][, encoding]): repeat a byte, an encoded string or a byte view.
+function fillBytes(buf, value, offset, end, encoding) {
+  if (typeof value === "string") {
+    if (offset === undefined || typeof offset === "string") {
+      encoding = offset;
+      offset = undefined;
+    } else if (typeof end === "string") {
+      encoding = end;
+      end = undefined;
+    }
+    if (encoding != null && typeof encoding !== "string") {
+      throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "encoding" argument must be of type string. Received type ${typeof encoding}`);
+    }
+    if (encoding && !Buffer.isEncoding(encoding)) {
+      throw fillError(TypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${encoding}`);
+    }
+  }
+  // Without an offset the whole buffer is filled, whatever `end` is.
+  if (offset === undefined) {
+    offset = 0;
+    end = buf.length;
+  } else {
+    offset = fillIndex(offset, "offset", Number.MAX_SAFE_INTEGER);
+    end = end === undefined ? buf.length : fillIndex(end, "end", buf.length);
+  }
+  if (offset >= end) return buf;
+  const bytes = bytesOfView(buf);
+  if (end > bytes.length) {
+    throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", "Attempt to access memory outside buffer bounds");
+  }
+
+  let pattern;
+  if (typeof value === "string" && value !== "") pattern = bytesFromString(value, encoding);
+  else if (ArrayBuffer.isView(value)) pattern = bytesOfView(value);
+  if (pattern === undefined || pattern.length === 1) {
+    const byte = pattern ? pattern[0] : value & 0xff;
+    bytes.fill(byte, offset, end);
+    return buf;
+  }
+  if (pattern.length === 0) {
+    throw fillError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'value' is invalid. Received ${typeof value === "string" ? `'${value}'` : "an empty view"}`);
+  }
+  // Write the pattern once, then keep doubling the filled part.
+  const target = bytes.subarray(offset, end);
+  target.set(pattern.subarray(0, target.length));
+  for (let done = pattern.length; done < target.length; done *= 2) {
+    target.set(target.subarray(0, Math.min(done, target.length - done)), done);
+  }
+  return buf;
+}
+
 class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
@@ -135,15 +213,7 @@ class Buffer extends Uint8Array {
   }
   static alloc(size, fill, enc) {
     const b = new Buffer(size);
-    if (fill !== undefined && fill !== 0) {
-      if (typeof fill === "string") {
-        const src = bytesFromString(fill, enc);
-        for (let i = 0; i < size; i++) b[i] = src.length ? src[i % src.length] : 0;
-      } else {
-        b.fill(fill & 0xff);
-      }
-    }
-    return b;
+    return fill === undefined || fill === 0 || b.length === 0 ? b : fillBytes(b, fill, 0, b.length, enc);
   }
   static allocUnsafe(size) {
     return new Buffer(size);
@@ -207,6 +277,9 @@ class Buffer extends Uint8Array {
   }
   slice(start, end) {
     return this.subarray(start, end);
+  }
+  fill(value, offset, end, encoding) {
+    return fillBytes(this, value, offset, end, encoding);
   }
   indexOf(value, offset, encoding) {
     return searchBytes(this, value, offset, encoding, false);

@@ -92,6 +92,25 @@ function stringWidth(str, _opts) {
 }
 
 // ---- deepEquals / deepMatch -------------------------------------------------------------------
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const isArrayBuffer = __node.isArrayBuffer;
+
+function arrayBufferLength(value) {
+  // Check the receiver without throwing for ordinary objects or depending on its prototype.
+  if (!isArrayBuffer(value)) return null;
+  try {
+    return arrayBufferByteLength.call(value);
+  } catch {
+    return null;
+  }
+}
+
+function equalBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 function deepEquals(a, b, strict) {
   return eq(a, b, !!strict, new Set());
 }
@@ -99,6 +118,12 @@ function eq(a, b, strict, seen) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
     return !strict && a == b && typeof a === typeof b ? a === b : a === b;
+  }
+  const aBufferLength = arrayBufferLength(a), bBufferLength = arrayBufferLength(b);
+  if (aBufferLength !== null || bBufferLength !== null) {
+    if (aBufferLength !== bBufferLength) return false;
+    // A detached buffer has zero bytes, and constructing a view of it throws.
+    return aBufferLength === 0 || equalBytes(new Uint8Array(a), new Uint8Array(b));
   }
   if (seen.has(a)) return true;
   seen.add(a);
@@ -112,10 +137,7 @@ function eq(a, b, strict, seen) {
     return true;
   }
   if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    const ua = toU8(a), ub = toU8(b);
-    if (ua.length !== ub.length) return false;
-    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-    return true;
+    return equalBytes(toU8(a), toU8(b));
   }
   if (a instanceof Map || b instanceof Map) {
     if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
@@ -931,8 +953,13 @@ function serve(options) {
       return server;
     },
     fetch(req) { return fetchHandler(typeof req === "string" ? new Request(req) : req, server); },
-    ref() {}, unref() {},
-    requestIP() { return null },
+    ref() { lu.ref(); return server; },
+    unref() { lu.unref(); return server; },
+    requestIP(request) {
+      if (arguments.length === 0) throw new TypeError("Missing Request object");
+      if (!(request instanceof Request)) throw new TypeError("Expected Request object");
+      return lu[Symbol.for("lumen.http.requestPeer")](request);
+    },
     // server.publish(topic, data): every subscriber, including the would-be publisher.
     publish(topic, data, _compress) { return publishTo(topic, data, null); },
     subscriberCount(topic) { const s = topics.get(String(topic)); return s ? s.size : 0; },
