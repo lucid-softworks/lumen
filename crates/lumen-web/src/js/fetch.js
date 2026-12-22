@@ -314,6 +314,9 @@ const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
+    if (init.signal !== undefined && init.signal !== null && !(init.signal instanceof AbortSignal)) {
+      throw new TypeError("Failed to construct 'Request': member signal is not of type AbortSignal.");
+    }
     if (input instanceof Request) {
       this.url = input.url;
       this.method = init.method ? String(init.method).toUpperCase() : input.method;
@@ -325,13 +328,13 @@ class Request {
         this._bodyBytes = input._bodyBytes;
         this[kSourceStream] = input[kSourceStream];
       }
-      this.signal = init.signal || input.signal || null;
+      this.signal = init.signal === undefined ? (input.signal || null) : init.signal;
     } else {
       this.url = new URL(String(input)).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
-      this.signal = init.signal || null;
+      this.signal = init.signal === undefined ? null : init.signal;
     }
     const integrity = init.integrity;
     this[kIntegrity] = integrity === undefined
