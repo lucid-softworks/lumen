@@ -21,7 +21,11 @@
   // whose liveness can be changed independently of cancellation, and accepts their numeric
   // primitive in either clear function. Reference state remains observable after cancellation.
   class Timeout {
-    constructor(id) { this._id = id; this._referenced = true; }
+    constructor(id) {
+      this._id = id;
+      this._referenced = true;
+      notifyTimerInit?.(this);
+    }
     ref() { this._referenced = true; setTimerRef(this._id, true); return this; }
     unref() { this._referenced = false; setTimerRef(this._id, false); return this; }
     hasRef() { return this._referenced; }
