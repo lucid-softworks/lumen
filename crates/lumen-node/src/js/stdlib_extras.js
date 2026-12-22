@@ -612,6 +612,10 @@ __builtins.set("sys", __builtins.get("util"));
 {
   const EventEmitter = __builtins.get("events");
   const proc = globalThis.process;
+  for (const stream of [proc.stdout, proc.stderr]) {
+    Object.setPrototypeOf(stream, EventEmitter.prototype);
+    EventEmitter.init.call(stream);
+  }
   const EMITTER_METHODS = [
     "on", "off", "once", "emit", "addListener", "removeListener", "removeAllListeners",
     "prependListener", "prependOnceListener", "listeners", "rawListeners", "listenerCount",

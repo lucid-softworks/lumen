@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use lumen_host::{ops, Ctx, Extension, OpState, Value};
+use lumen_host::{ops, CallbackQueue, Ctx, Extension, OpState, Value};
 
 pub(crate) fn extension() -> Extension {
     Extension {
@@ -39,6 +39,8 @@ impl OutputCounts {
     }
 }
 
+pub(crate) struct OutputErrorHandler(pub Value);
+
 // Both process streams and the native console write to these sinks. Keep
 // counters separate from ConsoleOut so embedders can replace the writers.
 pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
@@ -50,16 +52,28 @@ pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
     } else {
         &mut sinks.out
     };
+    let mut broken = false;
     let mut written = 0;
     while written < bytes.len() {
         match sink.write(&bytes[written..]) {
             Ok(0) => break,
             Ok(n) => written += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => {
+                broken = e.kind() == std::io::ErrorKind::BrokenPipe;
+                break;
+            }
         }
     }
-    let _ = sink.flush();
+    broken |= sink
+        .flush()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe);
+    if broken {
+        if let Some(handler) = ctx.host_mut::<OutputErrorHandler>() {
+            let cb = handler.0.clone();
+            CallbackQueue::enqueue(ctx.op_state(), cb, vec![Value::Bool(to_err)]);
+        }
+    }
     ctx.host_mut::<OutputCounts>().unwrap().0[usize::from(to_err)] += written as u64;
 }
 
