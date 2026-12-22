@@ -270,11 +270,8 @@ function drainStreamSync(stream) {
       throw new TypeError("a body ReadableStream must produce its data synchronously in this runtime");
     }
     if (r.done) break;
-    let chunk = r.value;
-    if (typeof chunk === "string") chunk = new TextEncoder().encode(chunk);
-    else if (chunk instanceof ArrayBuffer) chunk = new Uint8Array(chunk);
-    else if (ArrayBuffer.isView(chunk)) chunk = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    else if (!(chunk instanceof Uint8Array)) throw new TypeError("ReadableStream chunk is not binary data");
+    const chunk = r.value;
+    if (!(chunk instanceof Uint8Array)) throw new TypeError("a body ReadableStream chunk must be a Uint8Array");
     parts.push(chunk);
     total += chunk.length;
   }
