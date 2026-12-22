@@ -147,6 +147,9 @@ class URLSearchParams {
   }
 }
 
+// The schemes whose paths treat a backslash as a slash.
+const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
+
 class URL {
   constructor(input, base) {
     this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
@@ -211,10 +214,11 @@ class URL {
     const { scheme, host, path } = this._c;
     // An opaque path (`mailto:a@b`) cannot be replaced.
     if (host === "" && scheme !== "file" && !path.startsWith("/")) return;
-    // The value is only ever a path: it must not run into the host, the query or the fragment.
-    v = v.replace(/[\t\n\r]/g, "").replace(/\?/g, "%3F").replace(/#/g, "%23");
-    // Parsing the new URL trims spaces and control characters from its end, so they have to be encoded by then.
-    v = v.replace(/[\x00-\x20\x7f-\x9f]/g, encodeURIComponent);
+    v = v.toWellFormed().replace(/[\t\n\r]/g, "");
+    if (SPECIAL_SCHEMES.has(scheme)) v = v.replace(/\\/g, "/");
+    // The value is only ever a path, so whatever could end it early is encoded: `?`, `#`, and the spaces that parsing
+    // the new URL would trim. These are all the characters that a path can't hold. Existing escapes are kept.
+    v = v.replace(/[^!$-;=@-_a-z|~]/gu, encodeURIComponent);
     this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
