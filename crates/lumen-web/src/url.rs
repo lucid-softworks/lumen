@@ -383,6 +383,14 @@ mod tests {
         assert_eq!(p("foo:a^b").href(), "foo:a^b");
         let resolved = parse("c^d", Some("http://x.com/a^b/")).unwrap();
         assert_eq!(resolved.path, "/a%5Eb/c%5Ed");
+        let dotted = [
+            p("https://example.org/a/.\t./b"),
+            parse(".\t./b", Some("https://example.org/a/")).unwrap(),
+        ];
+        for url in dotted {
+            assert_eq!(url.path, "/b");
+            assert_eq!(p(&url.href()).href(), url.href());
+        }
     }
 
     #[test]
