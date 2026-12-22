@@ -16,6 +16,8 @@ const __asyncContext = (() => {
   let deliveringDestroy = false;
   let pendingHookUpdate = false;
   let domainErrorHandler;
+  let resourceBefore;
+  let resourceAfter;
   const managedResourceKey = Symbol("managedResource");
 
   function executionInfo() {
@@ -238,6 +240,12 @@ const __asyncContext = (() => {
     }
   }
 
+  function restoreResource() {
+    current = stack.pop();
+    activeDepth--;
+    if (pendingHookUpdate && activeDepth === 0) updatePromiseHooks();
+  }
+
   class AsyncResource {
     #context;
     #info;
@@ -269,32 +277,54 @@ const __asyncContext = (() => {
       emit("init", this.#info.id, type, trigger, resource);
     }
 
-    _before() {
-      stack.push(current);
-      current = { ...this.#info, job: ops.currentJob() };
-      activeDepth++;
-      emit("before", current.id);
+    static {
+      // The host bridge must use the same private lifecycle operations as runInAsyncScope().
+      resourceBefore = (resource) => resource.#before();
+      resourceAfter = (resource) => resource.#after();
     }
 
-    _after() {
+    #before() {
+      const next = { ...this.#info, job: ops.currentJob() };
+      stack.push(current);
+      current = next;
+      activeDepth++;
+      try {
+        emit("before", current.id);
+      } catch (error) {
+        // Host callers do not invoke after when entry fails.
+        restoreResource();
+        throw error;
+      }
+    }
+
+    #after() {
       try {
         emit("after", current.id);
       } finally {
-        current = stack.pop();
-        activeDepth--;
-        if (pendingHookUpdate && activeDepth === 0) updatePromiseHooks();
+        restoreResource();
       }
     }
 
     runInAsyncScope(callback, thisArg, ...args) {
       checkFunction(callback);
-      const previous = ops.exchange(this.#context);
-      this._before();
+      let previous = ops.capture();
+      let entered = false;
       try {
+        this.#before();
+        entered = true;
+        previous = ops.exchange(this.#context);
         return Reflect.apply(callback, thisArg, args);
       } finally {
-        this._after();
+        // Node runs resource hooks in the caller's store, with the resource's execution ID.
         ops.exchange(previous);
+        if (entered) {
+          try {
+            this.#after();
+          } catch (error) {
+            ops.exchange(previous);
+            throw error;
+          }
+        }
       }
     }
 
@@ -429,8 +459,8 @@ const __asyncContext = (() => {
 
   ops.setLifecycle({
     init: (type) => new AsyncResource(type, { requireManualDestroy: true }),
-    before: (resource) => resource._before(),
-    after: (resource) => resource._after(),
+    before: resourceBefore,
+    after: resourceAfter,
     destroy: (resource) => resource.emitDestroy(),
     checkpoint,
     error: error => routeError(error),

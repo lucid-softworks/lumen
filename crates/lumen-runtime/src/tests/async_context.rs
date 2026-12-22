@@ -88,6 +88,133 @@ fn async_resources_and_hooks_match_node() {
 }
 
 #[test]
+fn async_resource_collisions_and_nested_scopes_match_node() {
+    assert_matches_node(include_str!("fixtures/async_resource_scope.js"));
+}
+
+#[test]
+fn async_resource_hook_store_changes_match_node() {
+    assert_matches_node(
+        r#"
+        const assert = require('node:assert/strict');
+        const { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId } =
+            require('node:async_hooks');
+        const storage = new AsyncLocalStorage();
+        const resource = storage.run('resource', () => new AsyncResource('scope'));
+        const caller = executionAsyncId();
+        const events = [];
+        const hook = createHook({
+            before(id) {
+                if (id !== resource.asyncId()) return;
+                assert.equal(executionAsyncId(), id);
+                events.push(['before', storage.getStore()]);
+                storage.enterWith('before');
+            },
+            after(id) {
+                if (id !== resource.asyncId()) return;
+                assert.equal(executionAsyncId(), id);
+                events.push(['after', storage.getStore()]);
+                storage.enterWith('after');
+            },
+        }).enable();
+
+        storage.run('caller', () => {
+            resource.runInAsyncScope(() => {
+                assert.equal(executionAsyncId(), resource.asyncId());
+                events.push(['callback', storage.getStore()]);
+                storage.enterWith('callback');
+            });
+            assert.equal(executionAsyncId(), caller);
+            events.push(['returned', storage.getStore()]);
+        });
+        hook.disable();
+        assert.equal(storage.getStore(), undefined);
+        assert.equal(executionAsyncId(), caller);
+        console.log(JSON.stringify(events));
+        "#,
+    );
+}
+
+#[test]
+fn failed_resource_lifecycle_operations_restore_state_and_flush_hook_updates() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for phase in ["before", "after"] {
+            let (mut runtime, _, errors) = test_runtime();
+            runtime.engine().set_tier(tier);
+            runtime.engine().set_tier_threshold(0);
+            let source = format!(
+                "const failingPhase = {phase:?};\n{}",
+                r#"
+                const assert = require('node:assert/strict');
+                const async = require('node:async_hooks');
+                const storage = new async.AsyncLocalStorage();
+                const outer = storage.run('outer', () => new async.AsyncResource('outer'));
+                const inner = storage.run('inner', () => new async.AsyncResource('inner'));
+                const caller = async.executionAsyncId();
+                const expected = new Error('lifecycle failure');
+                let entered = false;
+                let hook;
+                const callbacks = {};
+                callbacks[failingPhase] = id => {
+                    if (id !== inner.asyncId()) return;
+                    assert.equal(storage.getStore(), 'outer');
+                    assert.equal(async.executionAsyncId(), inner.asyncId());
+                    hook.disable();
+                    storage.enterWith('failed hook');
+                    throw expected;
+                };
+                hook = async.createHook(callbacks).enable();
+
+                // Async hook errors normally terminate the process. Force reporting to throw
+                // so cleanup can be checked without changing production exception semantics.
+                const exit = process.exit;
+                const write = process.stderr.write;
+                process.exit = () => { throw expected; };
+                process.stderr.write = () => true;
+                try {
+                    storage.run('caller', () => {
+                        outer.runInAsyncScope(() => {
+                            assert.throws(() => inner.runInAsyncScope(() => {
+                                entered = true;
+                                assert.equal(storage.getStore(), 'inner');
+                                assert.equal(async.executionAsyncId(), inner.asyncId());
+                            }), error => error === expected);
+                            assert.equal(entered, failingPhase === 'after');
+                            assert.equal(storage.getStore(), 'outer');
+                            assert.equal(async.executionAsyncId(), outer.asyncId());
+                            inner.runInAsyncScope(() => {
+                                assert.equal(storage.getStore(), 'inner');
+                                assert.equal(async.executionAsyncId(), inner.asyncId());
+                            });
+                            assert.equal(storage.getStore(), 'outer');
+                            assert.equal(async.executionAsyncId(), outer.asyncId());
+                        });
+                        assert.equal(storage.getStore(), 'caller');
+                        assert.equal(async.executionAsyncId(), caller);
+                    });
+                } finally {
+                    process.exit = exit;
+                    process.stderr.write = write;
+                }
+                assert.equal(storage.getStore(), undefined);
+                assert.equal(async.executionAsyncId(), caller);
+                "#,
+            );
+            eval_ok(&mut runtime, &source);
+            assert!(
+                errors.lines().is_empty(),
+                "{tier:?}, {phase}: {:?}",
+                errors.lines()
+            );
+            assert!(
+                !runtime.engine().ctx().promise_hooks_enabled(),
+                "deferred hook removal was not flushed: {tier:?}, {phase}"
+            );
+        }
+    }
+}
+
+#[test]
 fn v8_promise_hooks_match_node_traces() {
     let scenarios = include_str!("../../../lumen/src/tests/fixtures/promise_hooks.js");
     let source = format!(
