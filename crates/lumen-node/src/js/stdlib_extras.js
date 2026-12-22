@@ -1211,13 +1211,19 @@ __builtins.set("process", globalThis.process);
 {
   const test = (name, options, fn) => {
     const body = typeof options === "function" ? options : fn;
+    const fail = error => {
+      // A consumer can handle the returned rejection. The test still failed.
+      if (!process.exitCode) process.exitCode = 1;
+      console.error(`test "${name}" failed:`, error && error.message);
+    };
+    let result;
     try {
-      const r = body && body({ name, diagnostic() {}, mock: test.mock });
-      return r && typeof r.then === "function" ? r : Promise.resolve();
-    } catch (e) {
-      console.error(`test "${name}" failed:`, e && e.message);
-      return Promise.reject(e);
+      result = Promise.resolve(body && body({ name, diagnostic() {}, mock: test.mock }));
+    } catch (error) {
+      result = Promise.reject(error);
     }
+    result.catch(fail);
+    return result;
   };
   test.test = test;
   test.it = test;
