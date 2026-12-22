@@ -719,7 +719,12 @@ const WORKER_JS: &str = r#"
       let path = String(scriptURL);
       if (path.startsWith("file://")) path = path.slice(7);
       const name = options.name;
-      const init = serialize({name: name === undefined ? "" : String(name), data: options.data});
+      const value = options.preload;
+      const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];
+      for (const path of preload) {
+        if (typeof path !== "string" || !path) throw new TypeError("Worker preload expects module paths");
+      }
+      const init = serialize({name: name === undefined ? "" : String(name), data: options.data, preload});
       this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args), {init}).id;
     }
     postMessage(message, _transfer) {
@@ -808,6 +813,10 @@ const WORKER_SCOPE_JS: &str = r#"
 
   // A worker-side uncaught error propagates to the parent's Worker.onerror.
   globalThis.onerror = (message) => { report(String(message)); return true; };
+
+  // Load plugins in the new realm, after worker globals and before the entry.
+  // Relative preload paths use the same cwd-based require as the worker.
+  for (const path of init.preload ?? []) require(path);
 })();
 "#;
 

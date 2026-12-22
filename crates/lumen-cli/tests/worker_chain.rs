@@ -29,3 +29,48 @@ new Worker(process.cwd()+"/0.cjs").on("exit", n => console.log("exit", n));
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "exit 0");
 }
+
+#[test]
+fn web_worker_preloads_runtime_plugins_before_entry() {
+    let root = std::env::temp_dir().join(format!("lumen-worker-plugin-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("common.js"), "module.exports = 'original'").unwrap();
+    fs::write(
+        root.join("worker.js"),
+        "postMessage(require('./common.js'))",
+    )
+    .unwrap();
+    fs::write(
+        root.join("plugin.cjs"),
+        r#"
+        Bun.plugin({ name: "worker-loader", setup(builder) {
+            builder.onLoad({ filter: /common\.js$/ }, () => ({
+                contents: 'module.exports = "transformed"', loader: "js"
+            }));
+        }});
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.cjs"),
+        r#"
+        require("./plugin.cjs");
+        console.log("main", require("./common.js"));
+        const worker = new Worker("./worker.js", { preload: "./plugin.cjs" });
+        worker.onmessage = e => { console.log("worker", e.data); process.exit(0); };
+        worker.onerror = e => { console.error(e.message); process.exit(1); };
+        "#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .current_dir(&root)
+        .arg("main.cjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "main transformed\nworker transformed\n"
+    );
+}
