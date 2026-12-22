@@ -50,6 +50,32 @@ fn util_inspect_preserves_null_prototype_map_set_and_arraybuffer() {
             throw Error(`ordinary property lost: ${inspect(lookalike)}`);
         }
 
+        const record = { value: 42 };
+        Object.defineProperty(record, '__abMaxByteLength', { value: 0, writable: true });
+        if (!inspect(record).includes('value: 42')) {
+            throw Error(`ordinary descriptor-spoofed property lost: ${inspect(record)}`);
+        }
+        for (const prop of ['byteLength', 'detached', 'maxByteLength', 'resizable', 'immutable']) {
+            const getter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, prop).get;
+            let threw = false;
+            try { getter.call(record); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw) {
+                throw Error(`ArrayBuffer.prototype.${prop} accepted descriptor-spoofed object`);
+            }
+        }
+
+        const viewBuf = new Uint8Array([0x0a, 0x0b]).buffer;
+        const viewBufOut = inspect(viewBuf);
+        if (!viewBufOut.includes('0a 0b') || viewBufOut.includes('detached')) {
+            throw Error(`unexpected view.buffer inspect: ${viewBufOut}`);
+        }
+
+        const frozen = Object.freeze(new ArrayBuffer(3));
+        const frozenOut = inspect(frozen);
+        if (!frozenOut.includes('ArrayBuffer') || !frozenOut.includes('00 00 00') || frozenOut.includes('detached')) {
+            throw Error(`unexpected frozen ArrayBuffer inspect: ${frozenOut}`);
+        }
+
         // Normal Map and Set keep their standard formatting.
         if (inspect(new Map([[1, 2]])) !== 'Map(1) { 1 => 2 }') {
             throw Error(`normal Map inspect changed: ${inspect(new Map([[1, 2]]))}`);

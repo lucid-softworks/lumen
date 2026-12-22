@@ -2402,6 +2402,10 @@ impl Interp {
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
     }
 
+    pub fn is_array_buffer(&self, v: &Value) -> bool {
+        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer))
+    }
+
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
     /// their host values are collected together once no escaped object/function reaches them.
     pub fn set_realm_value_for_host(&mut self, global: &Value, key: &'static str, value: Value) {

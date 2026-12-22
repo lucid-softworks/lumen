@@ -98,23 +98,16 @@ function formatValue(value, options, seen, depth) {
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
-    const abSlot = Object.getOwnPropertyDescriptor(value, "__abMaxByteLength");
-    if (abSlot && abSlot.writable && !abSlot.enumerable && !abSlot.configurable) {
-      let byteLength;
-      let detached = false;
-      try {
-        byteLength = abByteLengthGetter.call(value);
-        detached = abDetachedGetter.call(value);
-      } catch {}
-      if (byteLength !== undefined) {
-        const nullProto = Object.getPrototypeOf(value) === null;
-        const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
-        if (detached) return `${header} { (detached), [byteLength]: 0 }`;
-        const bytes = new Uint8Array(value);
-        const hex = [...bytes.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
-        const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
-        return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
-      }
+    if (__node.isArrayBuffer(value)) {
+      const byteLength = abByteLengthGetter.call(value);
+      const detached = abDetachedGetter.call(value);
+      const nullProto = Object.getPrototypeOf(value) === null;
+      const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
+      if (detached) return `${header} { (detached), [byteLength]: 0 }`;
+      const bytes = new Uint8Array(value);
+      const hex = [...bytes.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+      const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
+      return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
     }
     const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
     const ctor = value.constructor && value.constructor.name;
