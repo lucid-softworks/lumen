@@ -3094,7 +3094,7 @@ impl Interp {
     /// GetTemplateObject: one frozen strings array (with a frozen `.raw`) per template *site* —
     /// re-evaluating the same site passes the identical object.
     fn template_object(&mut self, quasis: &[(Option<String>, String)]) -> Result<Value, Abrupt> {
-        let site = quasis.as_ptr() as usize;
+        let site = (Rc::as_ptr(&self.global) as usize, quasis.as_ptr() as usize);
         let strings = match self.template_cache.get(&site) {
             Some(v) => v.clone(),
             None => {
