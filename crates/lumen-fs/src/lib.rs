@@ -116,7 +116,11 @@ fn arg_string(ctx: &mut Ctx, args: &[Value], i: usize) -> Result<String, Value> 
 }
 
 fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
-    ctx.make_error("Error", format!("{op} '{path}': {e}"))
+    let error = ctx.make_error("Error", format!("{op} '{path}': {e}"));
+    if e.kind() == std::io::ErrorKind::NotFound {
+        let _ = ctx.set_member(&error, "code", Value::str("ENOENT"));
+    }
+    error
 }
 
 // ---- sync path ops ----
