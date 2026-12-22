@@ -1245,31 +1245,56 @@ __builtins.set("process", globalThis.process);
       setup = Promise.resolve().then(() => runHooks(before));
       setup.catch(hookError);
     }
-    const result = setup.then(() => runTest(name, options, fn));
+    const result = setup.then(() => {
+      const running = runTest(name, options, fn);
+      running.catch(error => console.error('test "' + name + '" failed:', error && error.message));
+      return running;
+    });
     result.then(finish, () => {
       if (!process.exitCode) process.exitCode = 1;
       return finish();
     });
     return result;
   };
-  const runTest = (name, options, fn) => {
+  async function runTest(name, options, fn) {
     const skip = options?.skip;
     if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
     const body = typeof options === "function" ? options : fn;
-    const fail = error => {
-      // A consumer can handle the returned rejection. The test still failed.
-      if (!process.exitCode) process.exitCode = 1;
-      console.error(`test "${name}" failed:`, error && error.message);
+    const cleanup = [];
+    let failed = false, reason;
+    const record = error => {
+      if (!failed) reason = error;
+      failed = true;
     };
-    let result;
-    try {
-      result = Promise.resolve(body && body({ name, diagnostic() {}, mock: test.mock }));
-    } catch (error) {
-      result = Promise.reject(error);
+    // Each parent has its own serial queue. A child can be awaited from the
+    // body without waiting for the parent or triggering root cleanup.
+    let children = Promise.resolve();
+    const subtest = (title, opts, callback) => {
+      const result = children.then(() => runTest(title, opts, callback));
+      children = result.catch(record);
+      return result;
+    };
+    for (const flag of ["skip", "only", "todo"]) {
+      subtest[flag] = (title, opts, callback) => typeof opts === "function"
+        ? subtest(title, {[flag]: true}, opts)
+        : subtest(title, {...opts, [flag]: true}, callback);
     }
-    result.catch(fail);
-    return result;
-  };
+    const context = {
+      name, diagnostic() {}, mock: test.mock, test: subtest,
+      after(hook) {
+        if (typeof hook !== "function") throw new TypeError("Expected a cleanup function");
+        cleanup.push(hook);
+      },
+    };
+    let value;
+    try { if (body) value = await body(context); } catch (error) { record(error); }
+    await children;
+    for (const hook of cleanup) {
+      try { await hook(context); } catch (error) { record(error); }
+    }
+    if (failed && !options?.todo) throw reason;
+    return value;
+  }
   test.test = test;
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };
