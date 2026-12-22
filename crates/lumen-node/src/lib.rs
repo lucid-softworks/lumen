@@ -61,6 +61,7 @@ pub fn extension() -> Extension {
                 "__node",
                 ops![
                     "vmTimeout" (2) => op_vm_timeout,
+                    "cookieFields" (1) => op_cookie_fields,
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
@@ -220,6 +221,23 @@ fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
     Ok(ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string())
+}
+
+// Return alternating names and values to avoid allocating a JS array per field.
+// Keep decoding in JS so malformed escapes retain their original spelling.
+fn op_cookie_fields(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(header)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Expected a cookie header"));
+    };
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let mut fields = Vec::new();
+    for field in header.split(';') {
+        if let Some((name, value)) = field.split_once('=') {
+            fields.push(Value::str(name.trim_matches(whitespace)));
+            fields.push(Value::str(value.trim_matches(whitespace)));
+        }
+    }
+    Ok(ctx.make_array(fields))
 }
 
 fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
