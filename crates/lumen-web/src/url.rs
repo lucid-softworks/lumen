@@ -41,7 +41,8 @@ impl Url {
 
     pub fn href(&self) -> String {
         let mut out = format!("{}:", self.scheme);
-        if !self.host.is_empty() || self.scheme == "file" {
+        // With no host, a path that starts with `//` would otherwise be read back as one.
+        if !self.host.is_empty() || self.scheme == "file" || self.path.starts_with("//") {
             out.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
                 out.push_str(&self.username);
@@ -107,6 +108,13 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     let rest = &input[colon + 1..];
 
     if let Some(rest) = rest.strip_prefix("//") {
+        // A special URL other than `file:` cannot have an empty host, so any further slashes
+        // before the authority are skipped: `http:///x/y` is `http://x/y`.
+        let rest = if is_special(&scheme) && scheme != "file" {
+            rest.trim_start_matches('/')
+        } else {
+            rest
+        };
         let (authority_and_path, query, fragment) = split_query_fragment(rest);
         let (authority, path) = match authority_and_path.find('/') {
             Some(i) => (&authority_and_path[..i], &authority_and_path[i..]),
@@ -209,28 +217,29 @@ fn split_query_fragment(s: &str) -> (&str, &str, &str) {
     (path, query, fragment)
 }
 
-/// Resolve `.`/`..` segments; preserves a trailing slash.
+/// Resolve `.`/`..` segments. Empty segments are significant (`/a//b` is not `/a/b`), and a
+/// trailing `.` or `..` leaves a trailing slash.
 fn normalize_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                out.pop();
+    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let last = segments.peek().is_none();
+        match segment {
+            "." | ".." => {
+                if segment == ".." {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
             }
             s => out.push(s),
         }
     }
-    let mut s = String::from("/");
-    s.push_str(&out.join("/"));
-    if trailing_slash && s.len() > 1 {
-        s.push('/');
-    }
-    s
+    format!("/{}", out.join("/"))
 }
 
 /// RFC 3986-style relative resolution against an already-parsed base.
@@ -318,6 +327,33 @@ mod tests {
         assert_eq!(p("http://x.com/a/b/../c/./d").path, "/a/c/d");
         assert_eq!(p("http://x.com/a/..").path, "/");
         assert_eq!(p("http://x.com/a/b/").path, "/a/b/");
+        assert_eq!(p("http://x.com/a/b/..").path, "/a/");
+        assert_eq!(p("http://x.com/a/.").path, "/a/");
+    }
+
+    #[test]
+    fn empty_path_segments_are_kept() {
+        assert_eq!(p("http://x.com//a//b//").path, "//a//b//");
+        assert_eq!(p("http://x.com/a//../b").path, "/a/b");
+        assert_eq!(p("file:////a").href(), "file:////a");
+        assert_eq!(p("foo:////a").href(), "foo:////a");
+        assert_eq!(
+            parse("c//d", Some("http://x.com/a//b")).unwrap().path,
+            "/a//c//d"
+        );
+    }
+
+    #[test]
+    fn extra_slashes_before_a_special_host_are_skipped() {
+        assert_eq!(p("http:///x.com/a").href(), "http://x.com/a");
+        let base = Some("http://example.org/a/b");
+        assert_eq!(parse("///y.com", base).unwrap().href(), "http://y.com/");
+        assert_eq!(parse("////y.com/z", base).unwrap().href(), "http://y.com/z");
+        assert!(parse("///", base).is_err());
+        assert_eq!(
+            parse("///a/b", Some("file:///x")).unwrap().href(),
+            "file:///a/b"
+        );
     }
 
     #[test]
