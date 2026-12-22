@@ -89,6 +89,7 @@ class MessagePort extends EventTarget {
     this._queue = [];
     this._started = false;
     this._closed = false;
+    this._closing = false; // the other port closed, but messages are still queued here
   }
   postMessage(message, options) {
     if (this._closed) return;
@@ -111,11 +112,26 @@ class MessagePort extends EventTarget {
     for (const data of queued) {
       setTimeout(() => this._dispatch(data), 0);
     }
+    if (this._closing) setTimeout(() => this._otherClosed(), 0);
   }
   close() {
+    if (this._closed) return;
     this._closed = true;
-    if (this._other) this._other._other = null;
+    const other = this._other;
     this._other = null;
+    setTimeout(() => this.dispatchEvent(new Event("close")), 0);
+    if (other) {
+      other._other = null;
+      // Runs after the timers that deliver messages posted before the close.
+      setTimeout(() => other._otherClosed(), 0);
+    }
+  }
+  _otherClosed() {
+    if (this._closed) return;
+    this._closing = this._queue.length > 0;
+    if (this._closing) return; // start() delivers them and closes this port afterwards
+    this._closed = true;
+    this.dispatchEvent(new Event("close"));
   }
   _deliver(data) {
     if (this._closed) return;
@@ -132,6 +148,7 @@ class MessagePort extends EventTarget {
 }
 defineEventHandler(MessagePort.prototype, "message", (port) => port.start());
 defineEventHandler(MessagePort.prototype, "messageerror");
+defineEventHandler(MessagePort.prototype, "close");
 
 class MessageChannel {
   constructor() {
