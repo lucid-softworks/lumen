@@ -79,7 +79,9 @@ On top of that:
   turn. Both queues claim callbacks just before dispatch so an earlier callback can still
   cancel a later one. Unreferenced handles can fire while other work keeps the loop alive.
   Immediate handles query both native queues for `hasRef()`. Clearing or claiming the callback
-  removes its reference. Run the standard-library driver in `scripts/bench-event-loop.rs` to
+  removes its reference. Node invokes the callback with the original handle as `this`, so
+  `this.hasRef()` is already false inside a regular function.
+  Run the standard-library driver in `scripts/bench-event-loop.rs` to
   compare release builds. Set `LUMEN_TIER=interp` for a separate interpreter-only run.
 - **`console` and `process`** — streaming `console.*`; `process.argv`/`env`/`platform`/
   `cwd()`/`exit()`/`nextTick()`.

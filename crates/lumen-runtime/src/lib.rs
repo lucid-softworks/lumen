@@ -808,11 +808,11 @@ impl Runtime {
             if self.immediates_ready() {
                 self.immediates().begin_phase();
                 while !self.stopped(stop) {
-                    let Some((cb, args)) = self.immediates().pop_active() else {
+                    let Some((cb, receiver, args)) = self.immediates().pop_active() else {
                         break;
                     };
                     progressed = true;
-                    self.fire_with_rejections(&cb, &args);
+                    self.fire_callback(&cb, receiver, &args);
                 }
             }
             progressed |= self.fire_due_timers(stop);
@@ -989,10 +989,14 @@ impl Runtime {
     }
 
     fn fire_with_rejections(&mut self, callback: &Value, args: &[Value]) {
+        self.fire_callback(callback, Value::Undefined, args);
+    }
+
+    fn fire_callback(&mut self, callback: &Value, receiver: Value, args: &[Value]) {
         if self.rejections == Rejections::Report {
-            return self.fire(callback, args);
+            return self.fire(callback, receiver, args);
         }
-        if let Err(e) = self.engine.call_function(callback, Value::Undefined, args) {
+        if let Err(e) = self.engine.call_function(callback, receiver, args) {
             self.report_uncaught(&e);
         }
         self.engine.run_microtasks();
@@ -1000,11 +1004,11 @@ impl Runtime {
     }
 
     /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
-    fn fire(&mut self, callback: &Value, args: &[Value]) {
+    fn fire(&mut self, callback: &Value, receiver: Value, args: &[Value]) {
         if self.engine.is_interrupted() {
             return;
         }
-        if let Err(e) = self.engine.call_function(callback, Value::Undefined, args) {
+        if let Err(e) = self.engine.call_function(callback, receiver, args) {
             if !self.engine.is_interrupted() {
                 self.report_uncaught(&e);
             }

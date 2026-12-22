@@ -7,10 +7,10 @@
 //! queues on a separate callback list for the loop's immediate phase, not on the timer heap.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque, hash_map};
+use std::collections::{hash_map, BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use lumen_host::{Ctx, Extension, Value, ops};
+use lumen_host::{ops, Ctx, Extension, HostHandle, Value};
 
 /// The extension a runtime installs: the timer globals and the two callback stores.
 pub fn extension() -> Extension {
@@ -49,7 +49,7 @@ pub fn extension() -> Extension {
 /// cancellation normally indexes the slot directly. After compaction or
 /// interleaved delayed timers we can still binary-search the remaining IDs.
 struct ReadyQueue<D> {
-    slots: VecDeque<(u64, D, Option<Callback>)>,
+    slots: VecDeque<(u64, Option<(D, Callback)>)>,
     live: usize,
 }
 
@@ -116,13 +116,13 @@ impl Callback {
 }
 
 impl<D> ReadyQueue<D> {
-    fn push(&mut self, id: u64, deadline: D, callback: Value, args: Vec<Value>) {
+    fn push(&mut self, id: u64, data: D, callback: Value, args: Vec<Value>) {
         self.slots
-            .push_back((id, deadline, Some(Callback::new(callback, args))));
+            .push_back((id, Some((data, Callback::new(callback, args)))));
         self.live += 1;
     }
 
-    fn slot(&mut self, id: u64) -> Option<&mut Option<Callback>> {
+    fn slot(&mut self, id: u64) -> Option<&mut Option<(D, Callback)>> {
         let first = self.slots.front()?.0;
         let offset = id.checked_sub(first)? as usize;
         let index = if self.slots.get(offset).is_some_and(|slot| slot.0 == id) {
@@ -132,7 +132,7 @@ impl<D> ReadyQueue<D> {
         } else {
             return None;
         };
-        Some(&mut self.slots[index].2)
+        Some(&mut self.slots[index].1)
     }
 
     // As in Bun's immediate queue, recycle ordinary batches but give
@@ -147,18 +147,18 @@ impl<D> ReadyQueue<D> {
 
     #[inline]
     fn cancel(&mut self, id: u64) -> Option<bool> {
-        let referenced = *self.slot(id)?.take()?.reference();
+        let referenced = *self.slot(id)?.take()?.1.reference();
         self.live -= 1;
         if self.live == 0 {
             self.reset();
         } else if self.slots.len() > self.live * 2 + 32 {
-            self.slots.retain(|slot| slot.2.is_some());
+            self.slots.retain(|slot| slot.1.is_some());
         }
         Some(referenced)
     }
 
-    fn pop(&mut self) -> Option<Callback> {
-        while let Some((_, _, slot)) = self.slots.pop_front() {
+    fn pop(&mut self) -> Option<(D, Callback)> {
+        while let Some((_, slot)) = self.slots.pop_front() {
             if let Some(entry) = slot {
                 self.live -= 1;
                 if self.live == 0 {
@@ -178,15 +178,15 @@ pub struct Immediates {
     proto: Option<Value>,
     bind: Option<Value>,
     next_id: u64,
-    pending: ReadyQueue<()>,
-    active: ReadyQueue<()>,
+    pending: ReadyQueue<Option<HostHandle>>,
+    active: ReadyQueue<Option<HostHandle>>,
     referenced: usize,
 }
 
 impl Immediates {
-    fn schedule(&mut self, callback: Value, args: Vec<Value>) -> u64 {
+    fn schedule(&mut self, callback: Value, args: Vec<Value>, receiver: Option<HostHandle>) -> u64 {
         self.next_id += 1;
-        self.pending.push(self.next_id, (), callback, args);
+        self.pending.push(self.next_id, receiver, callback, args);
         self.referenced += 1;
         self.next_id
     }
@@ -196,11 +196,12 @@ impl Immediates {
             .slot(id)
             .or_else(|| self.active.slot(id))?
             .as_mut()
+            .map(|(_, entry)| entry)
     }
 
     fn set_ref(&mut self, id: u64, referenced: bool) {
         let slot = self.pending.slot(id).or_else(|| self.active.slot(id));
-        if let Some(Some(entry)) = slot {
+        if let Some(Some((_, entry))) = slot {
             update_ref(&mut self.referenced, entry.reference(), referenced);
         }
     }
@@ -219,9 +220,15 @@ impl Immediates {
         }
     }
 
-    pub fn pop_active(&mut self) -> Option<(Value, Vec<Value>)> {
-        let entry = self.active.pop()?;
-        Some(entry.claim(&mut self.referenced))
+    pub fn pop_active(&mut self) -> Option<(Value, Value, Vec<Value>)> {
+        // Remove the reference before invoking JS, but keep the exact handle as this.
+        let (receiver, entry) = self.active.pop()?;
+        let (callback, args) = entry.claim(&mut self.referenced);
+        Some((
+            callback,
+            receiver.map_or(Value::Undefined, HostHandle::into_value),
+            args,
+        ))
     }
 
     fn cancel(&mut self, id: u64) {
@@ -234,7 +241,9 @@ impl Immediates {
         let mut batch = Vec::with_capacity(self.active.live + self.pending.live);
         while !self.is_empty() {
             self.begin_phase();
-            batch.extend(std::iter::from_fn(|| self.pop_active()));
+            batch.extend(std::iter::from_fn(|| {
+                self.pop_active().map(|(cb, _, args)| (cb, args))
+            }));
         }
         batch
     }
@@ -339,7 +348,7 @@ impl Timers {
     }
 
     fn set_ref(&mut self, id: u64, referenced: bool) {
-        if let Some(Some(entry)) = self.ready.slot(id) {
+        if let Some(Some((_, entry))) = self.ready.slot(id) {
             update_ref(&mut self.referenced, entry.reference(), referenced);
         } else if let Some(entry) = self.entries.get_mut(&id) {
             update_ref(&mut self.referenced, &mut entry.referenced, referenced);
@@ -353,11 +362,15 @@ impl Timers {
             .ready
             .slots
             .front()
-            .is_some_and(|slot| slot.2.is_none())
+            .is_some_and(|slot| slot.1.is_none())
         {
             self.ready.slots.pop_front();
         }
-        let ready = self.ready.slots.front().map(|(id, at, _)| (*at, *id));
+        let ready = self
+            .ready
+            .slots
+            .front()
+            .and_then(|(id, slot)| slot.as_ref().map(|(at, _)| (*at, *id)));
         while let Some(&Reverse((at, id))) = self.heap.peek() {
             if let Some((time, first)) = ready {
                 if (time, first) < (at, id) {
@@ -395,7 +408,7 @@ impl Timers {
                 break;
             }
             if ready {
-                let entry = self.ready.pop()?;
+                let (_, entry) = self.ready.pop()?;
                 return Some(entry.claim(&mut self.referenced));
             }
             self.heap.pop();
@@ -498,7 +511,7 @@ fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Val
         return Ok(Value::Num(id as f64));
     };
     let init = timers.init.clone();
-    let handle = ctx.new_host_handle(&proto, TIMEOUT, id);
+    let handle = HostHandle::new(&proto, TIMEOUT, id).into_value();
     if let Some(init) = init {
         ctx.invoke(init, Value::Undefined, std::slice::from_ref(&handle))?;
     }
@@ -596,12 +609,15 @@ fn op_set_immediate(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Va
         extra.reserve_exact(args.len());
         extra.extend_from_slice(&args[1..]);
     }
-    let id = queue.schedule(callback, extra);
-    let proto = queue.proto.clone();
-    Ok(match proto {
-        Some(proto) => ctx.new_host_handle(&proto, IMMEDIATE, id),
-        None => Value::Undefined,
-    })
+    let receiver = queue
+        .proto
+        .as_ref()
+        .map(|proto| HostHandle::new(proto, IMMEDIATE, queue.next_id + 1));
+    let handle = receiver
+        .as_ref()
+        .map_or(Value::Undefined, HostHandle::value);
+    queue.schedule(callback, extra, receiver);
+    Ok(handle)
 }
 
 #[cfg(test)]
@@ -692,10 +708,10 @@ mod tests {
     #[test]
     fn cancellation_bounds_stale_immediate_ids_and_never_reuses_handles() {
         let mut queue = Immediates::default();
-        let keep = queue.schedule(Value::Undefined, vec![]);
+        let keep = queue.schedule(Value::Undefined, vec![], None);
         queue.set_ref(keep, false);
         for _ in 0..512 {
-            let id = queue.schedule(Value::Undefined, vec![]);
+            let id = queue.schedule(Value::Undefined, vec![], None);
             queue.cancel(id);
             queue.cancel(id);
             queue.set_ref(id, true);
@@ -739,15 +755,15 @@ mod tests {
         let now = Instant::now();
         timers.heap.clear();
         timers.heap.push(Reverse((now, second)));
-        for (_, at, _) in &mut timers.ready.slots {
-            *at = now;
+        for (_, entry) in &mut timers.ready.slots {
+            entry.as_mut().unwrap().0 = now;
         }
         let phase = TimerPhase {
             now,
             last_id: first + 2,
         };
         timers.schedule(Value::Num(4.0), vec![], Duration::ZERO, false);
-        timers.ready.slots.back_mut().unwrap().1 = now;
+        timers.ready.slots.back_mut().unwrap().1.as_mut().unwrap().0 = now;
         for expected in [1.0, 2.0, 3.0] {
             assert_eq!(
                 timers.pop_due(&phase).unwrap().0.as_num_opt(),

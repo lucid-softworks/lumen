@@ -3845,7 +3845,7 @@ fn hot_callbacks_keep_their_own_scope_receiver_and_error_handling() {
         function make(i) {
             return function add(x, y) {
                 "use strict";
-                if (this !== undefined) throw Error("wrong receiver");
+                if (this.hasRef()) throw Error("still referenced");
                 totals[i] += x + y;
             };
         }
@@ -3864,4 +3864,44 @@ fn hot_callbacks_keep_their_own_scope_receiver_and_error_handling() {
     );
     assert_eq!(out.lines(), ["bound", "proxy", "403,420"]);
     assert!(err.lines().is_empty());
+}
+
+#[test]
+fn immediate_receiver_is_the_dispatched_handle_across_tiers() {
+    for tier in [
+        lumen_host::Tier::Interp,
+        lumen_host::Tier::Bytecode,
+        lumen_host::Tier::Jit,
+    ] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.set_tier(tier);
+        rt.engine.set_tier_threshold(0);
+        eval_ok(
+            &mut rt,
+            r#"
+            const h = setImmediate(function () {
+                "use strict";
+                console.log(this === h, this.hasRef());
+            });
+            const handles = [];
+            let done = 0;
+            function check(a, b) {
+                "use strict";
+                if (this !== handles[done] || this.hasRef()) throw Error("wrong handle");
+                if ((done % 2 ? a + b : arguments.length) !== (done % 2 ? 42 : 0)) throw Error("wrong arguments");
+                if (++done === handles.length) console.log(done);
+            }
+            for (let i = 0; i < 80; i++) {
+                handles.push(i % 2 ? setImmediate(check, 40, 2) : setImmediate(check));
+            }
+            function reaction() {
+                "use strict";
+                if (this !== undefined) throw Error("wrong reaction receiver");
+            }
+            for (let i = 0; i < 40; i++) Promise.resolve(i).then(reaction);
+            "#,
+        );
+        assert_eq!(out.lines(), ["true false", "80"]);
+        assert!(err.lines().is_empty());
+    }
 }

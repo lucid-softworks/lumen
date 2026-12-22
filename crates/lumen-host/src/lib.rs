@@ -20,7 +20,9 @@ use std::sync::{mpsc, Arc, Mutex};
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
-pub use lumen::embed::{Ctx, NativeClosure, NativeFn, OpState, ResourceId, ResourceTable, Value};
+pub use lumen::embed::{
+    Ctx, HostHandle, NativeClosure, NativeFn, OpState, ResourceId, ResourceTable, Value,
+};
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;

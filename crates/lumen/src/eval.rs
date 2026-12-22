@@ -3836,7 +3836,9 @@ impl Interp {
             JobHandler::Callback(callback) => {
                 // Unlike a promise reaction, a callback receives no arguments
                 // and its return value is ignored, even when it is thenable.
-                if let Err(Abrupt::Throw(error)) = self.call_callback(&callback, &[]) {
+                if let Err(Abrupt::Throw(error)) =
+                    self.call_callback(&callback, Value::Undefined, &[])
+                {
                     let _ = self.call(job.result, Value::Undefined, &[error]);
                 }
                 return;
@@ -3941,7 +3943,7 @@ impl Interp {
             }
         };
         if handler.is_callable() {
-            match self.call_callback(&handler, std::slice::from_ref(&job.value)) {
+            match self.call_callback(&handler, Value::Undefined, std::slice::from_ref(&job.value)) {
                 Ok(r) => self.resolve_promise(&job.result, r),
                 Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
                 Err(_) => {}

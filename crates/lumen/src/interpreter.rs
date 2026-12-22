@@ -2595,13 +2595,6 @@ impl Interp {
         Value::Obj(Object::new(proto.as_obj().cloned()))
     }
 
-    /// Create an object with an unforgeable, non-enumerable host token.
-    /// The embedder owns the kind namespace and the lifetime of the ID.
-    #[inline]
-    pub fn new_host_handle(&self, proto: &Value, kind: u8, id: u64) -> Value {
-        Value::Obj(Object::host_handle(proto.as_obj().cloned(), kind, id))
-    }
-
     /// Check the internal brand without consulting user-controlled properties.
     #[inline]
     pub fn host_handle_id(&self, handle: &Value, kind: u8) -> Option<u64> {
@@ -5870,20 +5863,30 @@ impl Interp {
     /// Repeated host and promise callbacks with compiled synchronous bodies
     /// can borrow the live closure and code directly. The ordinary entry
     /// still handles tiering, proxies, bound functions and realm transitions.
-    pub(crate) fn call_callback(&mut self, callee: &Value, args: &[Value]) -> Completion {
+    pub(crate) fn call_callback(
+        &mut self,
+        callee: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Completion {
         if self.tier == crate::bytecode::Tier::Jit
             && !self.multi_realm()
             && !self.constructing
             && matches!(self.new_target, Value::Undefined)
         {
-            if let Some(result) = self.try_compiled_callback(callee, args) {
+            if let Some(result) = self.try_compiled_callback(callee, &this, args) {
                 return result;
             }
         }
-        self.call(callee.clone(), Value::Undefined, args)
+        self.call(callee.clone(), this, args)
     }
 
-    fn try_compiled_callback(&mut self, callee: &Value, args: &[Value]) -> Option<Completion> {
+    fn try_compiled_callback(
+        &mut self,
+        callee: &Value,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Completion> {
         let obj = callee.as_obj()?;
         let user = match &obj.borrow().call {
             Callable::User(user) => user.clone(),
@@ -5909,7 +5912,11 @@ impl Interp {
             strict: func.is_strict,
             extra: None,
         });
-        let this = self.bind_compiled_this(func, chunk, Value::Undefined, false);
+        let this = if chunk.uses_this() {
+            self.bind_compiled_this(func, chunk, this.clone(), false)
+        } else {
+            Value::Undefined
+        };
         let result = self.run_compiled_chunk(func, chunk, &user.env, this, args, false);
         self.fn_frames.pop();
         Some(self.finish_call(result))

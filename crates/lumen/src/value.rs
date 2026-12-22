@@ -9,6 +9,29 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+/// A strong, pointer-sized reference to a branded host object. A pending
+/// native callback can retain its receiver without a full JS value slot.
+#[cfg(feature = "embed")]
+pub struct HostHandle(Gc);
+
+#[cfg(feature = "embed")]
+impl HostHandle {
+    #[inline]
+    pub fn new(proto: &Value, kind: u8, id: u64) -> Self {
+        Self(Object::host_handle(proto.as_obj().cloned(), kind, id))
+    }
+
+    #[inline]
+    pub fn value(&self) -> Value {
+        Value::Obj(self.0.clone())
+    }
+
+    #[inline]
+    pub fn into_value(self) -> Value {
+        Value::Obj(self.0)
+    }
+}
+
 #[cfg(feature = "embed")]
 /// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
 #[derive(Clone)]
