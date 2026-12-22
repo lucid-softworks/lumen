@@ -75,26 +75,35 @@ impl Url {
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
     // Tabs and newlines are dropped anywhere in a URL, before `.` and `..` are recognised.
-    let input = &*input.replace(['\t', '\n', '\r'], "");
-    let mut url = match (try_parse_absolute(input)?, base) {
-        (Some(url), _) => url,
-        (None, Some(base)) => {
-            let base = try_parse_absolute(&base.trim().replace(['\t', '\n', '\r'], ""))?
-                .ok_or_else(|| format!("invalid base URL '{base}'"))?;
-            resolve(input, base)?
-        }
-        (None, None) => {
-            return Err(format!(
-                "invalid URL '{input}' (relative, and no base given)"
-            ));
-        }
-    };
-    // An opaque path (`mailto:a@b`) has its own rules. The module loader, workers and
-    // `fileURLToPath` read a `file:` path as it is, so it has to stay unescaped.
-    if url.scheme != "file" && url.path.starts_with('/') {
+    let strip = |s: &str| s.replace(['\t', '\n', '\r'], "");
+    let mut url = parse_trimmed(&strip(input), base.map(strip).as_deref())?;
+    if url.scheme == "file" {
+        // `pathToFileURL` puts a path here as it is, and `fileURLToPath`, workers and the
+        // module loader read it back the same way, so it stays unescaped and complete.
+        return match parse_trimmed(input, base) {
+            Ok(raw) if raw.scheme == "file" => Ok(raw),
+            _ => Ok(url),
+        };
+    }
+    // An opaque path (`mailto:a@b`) has its own rules.
+    if url.path.starts_with('/') {
         url.path = encode_path(&url.path);
     }
     Ok(url)
+}
+
+fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
+    if let Some(url) = try_parse_absolute(input)? {
+        return Ok(url);
+    }
+    let Some(base) = base else {
+        return Err(format!(
+            "invalid URL '{input}' (relative, and no base given)"
+        ));
+    };
+    let base =
+        try_parse_absolute(base.trim())?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
+    resolve(input, base)
 }
 
 /// `Some(url)` when input has a scheme, `None` when it's relative.

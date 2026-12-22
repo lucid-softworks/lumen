@@ -30,6 +30,17 @@ fn url_encodes_the_path() {
 }
 
 #[test]
+fn file_paths_with_tabs_and_newlines_round_trip() {
+    run(r#"
+        import assert from "node:assert";
+        import { pathToFileURL, fileURLToPath } from "node:url";
+        for (const path of ["/tmp/a\tb", "/tmp/a\rb", "/tmp/a\nb"]) {
+            assert.strictEqual(fileURLToPath(pathToFileURL(path)), path);
+        }
+    "#);
+}
+
+#[test]
 fn fetch_requests_the_encoded_path() {
     run(r#"
         import assert from "node:assert";
