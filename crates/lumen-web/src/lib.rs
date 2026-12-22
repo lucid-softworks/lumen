@@ -471,11 +471,19 @@ fn decode_chunk(
 /// Build the raw-response object the JS glue wraps into a `Response`.
 fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     let result = *payload
-        .downcast::<Result<http::HttpResponse, String>>()
+        .downcast::<Result<http::HttpResponse, http::FetchError>>()
         .expect("http payload");
     let response = match result {
         Ok(r) => r,
-        Err(message) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::Other(message)) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::Refused(message)) => {
+            let cause = ctx.make_error("Error", message);
+            let _ = ctx.set_member(&cause, "code", Value::str("ECONNREFUSED"));
+            let _ = ctx.set_member(&cause, "syscall", Value::str("connect"));
+            let error = ctx.make_error("TypeError", "fetch failed");
+            let _ = ctx.set_member(&error, "cause", cause);
+            return Err(error);
+        }
     };
     let obj = Value::Obj(ctx.new_object());
     let _ = ctx.set_member(&obj, "status", Value::Num(response.status as f64));
