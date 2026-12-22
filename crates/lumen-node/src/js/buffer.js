@@ -53,7 +53,7 @@ function stringFromBytes(bytes, enc, start, end) {
   enc = normEncoding(enc);
   switch (enc) {
     case "utf8":
-      return new TextDecoder().decode(view);
+      return new TextDecoder("utf-8", { ignoreBOM: true }).decode(view);
     case "ascii": {
       let s = "";
       for (const b of view) s += String.fromCharCode(b & 0x7f);
