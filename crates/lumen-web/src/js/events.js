@@ -106,13 +106,16 @@ class EventTarget {
     try {
       event.target = this;
       event.currentTarget = this;
-      const list = this._listeners.get(event.type);
-      if (list) {
-        for (const entry of [...list]) {
+      // At the target, capture listeners run first. Each phase checks propagation and takes its own
+      // listener snapshot (DOM "invoke").
+      for (const capture of [true, false]) {
+        if (event._propagationStopped) break;
+        const list = this._listeners.get(event.type) ?? [];
+        for (const entry of list.filter((l) => l.capture === capture)) {
           if (event._immediateStopped) break;
           if (entry.removed) continue;
           if (entry.once) {
-            this.removeEventListener(event.type, entry.callback, { capture: entry.capture });
+            this.removeEventListener(event.type, entry.callback, { capture });
           }
           try {
             if (typeof entry.callback === "function") {
