@@ -190,10 +190,7 @@ fn exchange(
     } else {
         "close"
     };
-    let host_header = match u.port {
-        Some(p) => format!("{}:{}", u.host, p),
-        None => u.host.clone(),
-    };
+    let host_header = u.host_header();
     let mut req = format!(
         "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\n",
         u.path, u.query

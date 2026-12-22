@@ -87,9 +87,7 @@ impl Pools {
         let Some(origin) = self.origin(url) else {
             return Ok(None);
         };
-        let host = url
-            .port
-            .map_or_else(|| url.host.clone(), |port| format!("{}:{port}", url.host));
+        let host = url.host_header();
         let request = hpack::request(&host, &format!("{}{}", url.path, url.query), accept, gzip);
         if request.len() > 16384 {
             return Ok(None);

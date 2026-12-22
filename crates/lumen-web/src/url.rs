@@ -60,6 +60,14 @@ impl Url {
             None => format!("{}://{}", self.scheme, self.host),
         }
     }
+
+    /// HTTP `Host` header value (omits scheme-default ports stripped by `parse`).
+    pub(crate) fn host_header(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
 }
 
 /// `input` parsed on its own, or resolved against `base` when relative.
@@ -319,5 +327,16 @@ mod tests {
         assert_eq!(u.scheme, "mailto");
         assert_eq!(u.path, "a@b.c");
         assert_eq!(u.href(), "mailto:a@b.c");
+    }
+
+    #[test]
+    fn host_header_preserves_explicit_non_default_ports() {
+        assert_eq!(p("https://example.com:80/events").host_header(), "example.com:80");
+        assert_eq!(p("http://example.com:443/events").host_header(), "example.com:443");
+        assert_eq!(p("wss://example.com:80/ws").host_header(), "example.com:80");
+        assert_eq!(p("http://example.com:80/events").host_header(), "example.com");
+        assert_eq!(p("https://example.com:443/events").host_header(), "example.com");
+        assert_eq!(p("https://[::1]:80/events").host_header(), "[::1]:80");
+        assert_eq!(p("http://[::1]:80/events").host_header(), "[::1]");
     }
 }
