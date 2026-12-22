@@ -213,6 +213,16 @@ class Buffer extends Uint8Array {
   readUInt32BE(o = 0) {
     return ((this[o] << 24) | (this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3]) >>> 0;
   }
+  writeBigUInt64LE(value, offset = 0) {
+    if (typeof value !== "bigint") throw new TypeError("Expected a BigInt value");
+    if (typeof offset !== "number") throw new TypeError("Expected a numeric offset");
+    if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError("Value outside uint64 range");
+    if (!Number.isInteger(offset) || offset < 0 || offset > this.length - 8) {
+      throw new RangeError("Offset outside buffer bounds");
+    }
+    new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, true);
+    return offset + 8;
+  }
   writeUInt32LE(v, o = 0) {
     this[o] = v & 0xff;
     this[o + 1] = (v >>> 8) & 0xff;
@@ -221,6 +231,10 @@ class Buffer extends Uint8Array {
     return o + 4;
   }
 }
+
+Object.defineProperty(Buffer.prototype, "writeBigUint64LE", {
+  value: Buffer.prototype.writeBigUInt64LE, writable: true, configurable: true,
+});
 
 // Node deprecated SlowBuffer (it used to return an un-pooled Buffer); we never pool, so it is just
 // an un-pooled allocation.
