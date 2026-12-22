@@ -719,6 +719,22 @@ __builtins.set("tty", {
   notifyTimerInit = handle => {
     if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
   };
+  function bindContext(fn) {
+    if (typeof fn !== "function") return fn;
+    const captured = stores;
+    return function (...args) {
+      return withStores(captured, Reflect.apply, fn, this, args);
+    };
+  }
+  enablePropagation = () => {
+    if (bindTimerContext) return;
+    // Capture at registration, even for promises settled from another scope.
+    const then = Promise.prototype.then;
+    Promise.prototype.then = function thenWithContext(fulfilled, rejected) {
+      return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
+    };
+    bindTimerContext = bindContext;
+  };
   const root = {};
   let current = null;
   class AsyncResource {
