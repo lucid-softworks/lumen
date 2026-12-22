@@ -36,10 +36,12 @@ class DatabaseSync {
   #db;
   #path;
   #options;
+  #allowExtension;
   constructor(path, options = {}) {
     if (typeof path !== "string") throw new TypeError("Expected a SQLite path");
     this.#path = path;
     this.#options = options;
+    this.#allowExtension = Boolean(options.allowExtension);
     if (options.open !== false) this.open();
   }
   get isOpen() { return !!this.#db; }
@@ -64,7 +66,7 @@ class DatabaseSync {
       throw err;
     }
     if (!allow) return;
-    if (!this.#options.allowExtension) {
+    if (!this.#allowExtension) {
       const err = new Error(
         "Cannot enable extension loading because it was disabled at database creation.",
       );
