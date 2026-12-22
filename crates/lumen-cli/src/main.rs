@@ -207,6 +207,15 @@ fn main() -> ExitCode {
         runtime.engine().set_tier_threshold(n);
     }
 
+    // A piped /dev/stdin has no regular file for the module loader to
+    // reopen. Use the same reader as implicit stdin, leaving redirects alone.
+    #[cfg(unix)]
+    if file.as_deref() == Some("/dev/stdin") {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo()) {
+            file = None;
+        }
+    }
     let result = if let Some(code) = eval_source {
         run_source(&mut runtime, &code)
     } else if let Some(path) = file {
