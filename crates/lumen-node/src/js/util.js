@@ -699,11 +699,10 @@ function isOptionLikeValue(value) {
 function tokenizeArgs(args, options) {
   const tokens = [];
   const remaining = args.slice();
-  let groupCount = 0;
   while (remaining.length > 0) {
     const arg = remaining.shift();
     const nextArg = remaining[0];
-    let index = args.length - remaining.length - 1 - groupCount;
+    let index = args.length - remaining.length - 1;
 
     if (arg === "--") {
       tokens.push({ kind: "option-terminator", index });
@@ -714,42 +713,26 @@ function tokenizeArgs(args, options) {
     const isShort = arg.length >= 2 && arg[0] === "-" && arg[1] !== "-";
     const isLong = arg.length > 2 && arg[0] === "-" && arg[1] === "-";
 
-    if (isShort && arg.length === 2) {
-      // lone short option: -f
-      const short = arg[1];
-      const long = findLongFromShort(short, options) ?? short;
-      let value;
-      let inlineValue;
-      if (optionType(long, options) === "string" && nextArg !== undefined) {
-        value = remaining.shift();
-        inlineValue = false;
-      }
-      tokens.push({ kind: "option", name: long, rawName: arg, index, value, inlineValue });
-      continue;
-    }
-
-    if (isShort && arg.length > 2) {
-      const firstShort = arg[1];
-      const firstLong = findLongFromShort(firstShort, options);
-      if (optionType(firstLong, options) === "string") {
-        // -xVALUE : first short is a string option, remainder is its inline value
-        tokens.push({ kind: "option", name: firstLong, rawName: `-${firstShort}`, index, value: arg.slice(2), inlineValue: true });
-        continue;
-      }
-      // short option group: expand and reprocess
-      const expanded = [];
+    if (isShort) {
+      // Emit every option from this argv entry at its original index.
+      // Only a string option can consume the remainder or the next argument.
       for (let c = 1; c < arg.length; c++) {
         const short = arg[c];
-        const long = findLongFromShort(short, options);
-        if (optionType(long, options) !== "string" || c === arg.length - 1) {
-          expanded.push(`-${short}`);
-        } else {
-          expanded.push(`-${arg.slice(c)}`);
-          break;
+        const long = findLongFromShort(short, options) ?? short;
+        const takesValue = optionType(long, options) === "string";
+        let value, inlineValue;
+        if (takesValue) {
+          if (c + 1 < arg.length) {
+            value = arg.slice(c + 1);
+            inlineValue = true;
+          } else if (nextArg !== undefined) {
+            value = remaining.shift();
+            inlineValue = false;
+          }
         }
+        tokens.push({ kind: "option", name: long, rawName: "-" + short, index, value, inlineValue });
+        if (takesValue) break;
       }
-      remaining.unshift(...expanded);
-      groupCount += expanded.length - 1;
       continue;
     }
 
