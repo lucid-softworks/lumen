@@ -55,3 +55,24 @@ fn read_sync_handles_stdin_and_pending_readline_input() {
         "4 .abcd.\nEAGAIN read\n"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_dev_stdin_reads_piped_script() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .arg("/dev/stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"console.log(1)")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"1\n");
+}
