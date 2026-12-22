@@ -18,6 +18,7 @@ class Readable extends Stream {
     if (typeof opts.read === "function") this._read = opts.read;
   }
   _read() {}
+  get readableDidRead() { return !!this._readableState.dataEmitted; }
   get readableLength() { return this._readableState.length; }
   get readableHighWaterMark() { return this._readableState.highWaterMark; }
   get readableObjectMode() { return this._readableState.objectMode; }
@@ -31,7 +32,10 @@ class Readable extends Stream {
     }
     if (state.destroyed) return false;
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
-    if (state.flowing) this.emit("data", chunk);
+    if (state.flowing) {
+      state.dataEmitted = true;
+      this.emit("data", chunk);
+    }
     else { state.buffer.push(chunk); state.length += state.objectMode ? 1 : chunk.length; this.emit("readable"); }
     return state.length < state.highWaterMark;
   }
@@ -40,6 +44,7 @@ class Readable extends Stream {
     const state = this._readableState;
     if (state.objectMode) {
       if (state.buffer.length === 0) return null;
+      state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
       maybeEmitEnd(this);
@@ -60,6 +65,7 @@ class Readable extends Stream {
       if (chunk.length <= remaining) { chunks.push(state.buffer.shift()); remaining -= chunk.length; }
       else { chunks.push(chunk.slice(0, remaining)); state.buffer[0] = chunk.slice(remaining); remaining = 0; }
     }
+    state.dataEmitted = true;
     state.length -= wanted;
     const chunk = state.encoding ? chunks.join("") : Buffer.concat(chunks.map(value => Buffer.from(value)), wanted);
     maybeEmitEnd(this);
@@ -162,6 +168,7 @@ function flow(stream) {
   while (state.flowing && state.buffer.length) {
     const chunk = state.buffer.shift();
     state.length -= state.objectMode ? 1 : chunk.length;
+    state.dataEmitted = true;
     stream.emit("data", chunk);
   }
   maybeEmitEnd(stream);
@@ -585,7 +592,7 @@ function isWritable(stream) {
 }
 function isDisturbed(stream) {
   const r = stream && stream._readableState;
-  return !!(r && (r.flowing !== null || r.endEmitted || r.ended));
+  return !!(r && (r.dataEmitted || (r.destroyed && !r.endEmitted)));
 }
 
 let defaultHighWaterMark = 65536;
