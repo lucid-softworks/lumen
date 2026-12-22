@@ -44,6 +44,20 @@ const iterated = two();
 for await (const _ of iterated) break;
 check("left an iteration", iterated, true, false, false);
 
+const response = new Response("hi");
+const body = response.body;
+check("response body", body, false, false, true);
+await response.text();
+check("used response body", body, true, false, false);
+const late = new Response("hi");
+await late.text();
+check("response body first looked at after use", late.body, true, false, false);
+for (const used of [body, late.body]) {
+    try { used.getReader(); wrong.push("a used body can be read again"); } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+    }
+}
+
 export default wrong.join("; ");
 "#,
             "web-stream-state-helpers.mjs",
