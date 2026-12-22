@@ -18,6 +18,7 @@
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
 
+use crate::jsx;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -220,12 +221,7 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
 /// Exact paths entries are local aliases, even when their keys look like URLs.
 /// Do not apply the application's tsconfig to imports inside dependencies.
 fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
-    let from = std::path::absolute(from).ok()?;
-    let root = from
-        .ancestors()
-        .take_while(|dir| !dir.ends_with("node_modules"))
-        .find(|dir| dir.join("tsconfig.json").is_file())?;
-    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    let (root, config) = read_tsconfig(from)?;
     let options = json_field(&config, "compilerOptions")?;
     let paths = json_field(options, "paths")?;
     let mut targets = json_field(paths, specifier)?.strip_prefix('[')?;
@@ -237,6 +233,35 @@ fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
         }
         targets = rest.trim_start().strip_prefix(',')?;
     }
+}
+
+/// The nearest tsconfig.json at or above `from`, with its directory.
+fn read_tsconfig(from: &Path) -> Option<(PathBuf, String)> {
+    let from = std::path::absolute(from).ok()?;
+    let root = from
+        .ancestors()
+        .take_while(|dir| !dir.ends_with("node_modules"))
+        .find(|dir| dir.join("tsconfig.json").is_file())?;
+    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    Some((root.to_path_buf(), config))
+}
+
+/// Lower the JSX of `file` with the factories its tsconfig names, or React's.
+pub(crate) fn transform_jsx(file: &Path, source: &str) -> Result<String, String> {
+    let config = std::path::absolute(file)
+        .ok()
+        .and_then(|file| read_tsconfig(file.parent()?));
+    let option = |name| {
+        let options = json_field(&config.as_ref()?.1, "compilerOptions")?;
+        json_string_field(options, name)
+    };
+    jsx::transform(
+        source,
+        option("jsxFactory").as_deref().unwrap_or(jsx::FACTORY),
+        option("jsxFragmentFactory")
+            .as_deref()
+            .unwrap_or(jsx::FRAGMENT),
+    )
 }
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
@@ -373,7 +398,7 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
-            crate::jsx::transform(&text).unwrap_or(text)
+            transform_jsx(file, &text).unwrap_or(text)
         }
         "cjs" | "cts" => cjs_wrapper(&key, source_of(file)),
         _ if cjs_default => cjs_wrapper(&key, source_of(file)),

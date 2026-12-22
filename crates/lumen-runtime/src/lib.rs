@@ -497,7 +497,8 @@ impl Runtime {
             std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         // A `.jsx` entry is lowered to plain JS before the engine parses it.
         let source = if path.ends_with(".jsx") {
-            jsx::transform(&source).map_err(|e| format!("JSX transform failed for {path}: {e}"))?
+            esm::transform_jsx(std::path::Path::new(path), &source)
+                .map_err(|e| format!("JSX transform failed for {path}: {e}"))?
         } else {
             source
         };
@@ -528,7 +529,7 @@ impl Runtime {
             self.engine.set_module_loader_attrs(loader);
             let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
             if key.ends_with(".jsx") {
-                jsx::transform(&source)?
+                esm::transform_jsx(std::path::Path::new(key), &source)?
             } else {
                 source
             }

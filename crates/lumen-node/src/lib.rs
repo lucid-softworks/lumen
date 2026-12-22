@@ -297,7 +297,7 @@ fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
     let source = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    jsx::transform(&source)
+    jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT)
         .map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
