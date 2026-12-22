@@ -101,12 +101,25 @@ fn resolve(
     let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
     let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
 
+    let mapped = if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+        || specifier.starts_with('#')
+        || specifier.starts_with("node:")
+    {
+        None
+    } else {
+        resolve_tsconfig_path(specifier, Path::new(referrer).parent()?)
+    };
+
     // A `with { type: "json" | "text" | "bytes" }` import wants the file's RAW contents — the
     // engine synthesizes the wrapper module itself. No CJS/ESM classification, no JSX transform:
     // the attribute defines the module type, whatever the extension says (importing a `.js` file
     // as text is a spec-tested case).
     if matches!(attr_type, Some("json" | "text" | "bytes")) {
-        let file = if specifier.starts_with("./")
+        let file = if let Some(file) = mapped {
+            file
+        } else if specifier.starts_with("./")
             || specifier.starts_with("../")
             || specifier.starts_with('/')
         {
@@ -149,6 +162,10 @@ fn resolve(
             return None;
         }
         let file = dir.join(relative);
+        return load_as_module(&file, !file_is_esm(&file));
+    }
+
+    if let Some(file) = mapped {
         return load_as_module(&file, !file_is_esm(&file));
     }
 
@@ -198,6 +215,28 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
                 .unwrap_or(text)
         }
     })
+}
+
+/// Exact paths entries are local aliases, even when their keys look like URLs.
+/// Do not apply the application's tsconfig to imports inside dependencies.
+fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
+    let from = std::path::absolute(from).ok()?;
+    let root = from
+        .ancestors()
+        .take_while(|dir| !dir.ends_with("node_modules"))
+        .find(|dir| dir.join("tsconfig.json").is_file())?;
+    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    let options = json_field(&config, "compilerOptions")?;
+    let paths = json_field(options, "paths")?;
+    let mut targets = json_field(paths, specifier)?.strip_prefix('[')?;
+    let base = root.join(json_string_field(options, "baseUrl").unwrap_or_default());
+    loop {
+        let (target, rest) = parse_string_prefix(targets)?;
+        if let Some(file) = resolve_file_or_dir(&normalize(&base.join(target))) {
+            return Some(file);
+        }
+        targets = rest.trim_start().strip_prefix(',')?;
+    }
 }
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
@@ -867,12 +906,16 @@ fn json_field<'a>(json: &'a str, field: &str) -> Option<&'a str> {
 
 /// Parse a JSON string literal from `s` (leading whitespace allowed, then the opening `"`).
 fn parse_string(s: &str) -> Option<String> {
+    parse_string_prefix(s).map(|(value, _)| value)
+}
+
+fn parse_string_prefix(s: &str) -> Option<(String, &str)> {
     let rest = s.trim_start().strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => return Some(out),
+            '"' => return Some((out, chars.as_str())),
             '\\' => out.push(chars.next()?),
             other => out.push(other),
         }
