@@ -192,6 +192,14 @@ cost. It uses registry unpacked size and file count when available, or
 the sizes of existing store indexes and compressed archives. Without
 hints, the queue preserves the resolver’s order.
 
+When an online install starts with an empty store, dispatchers can start
+downloads without probing for each missing archive and index. Extractors
+create package directories as the responses arrive. On Unix they write the
+first batch of verified indexes in a private directory. Once all workers
+finish, Lumen publishes the directory by rename. If another installer has
+already populated the index, Lumen merges the verified records by key.
+An existing store containing only tarballs still uses the normal cache lookup.
+
 Up to eight dispatch threads handle multiple outstanding HTTP/2 requests
 each. Ready headers wake the dispatcher. The network permit stays with
 the response until its body is released. Download workers pass archives to a separate extraction pool that grows
@@ -298,3 +306,16 @@ files per package respectively. Each group of ten has one root and nine
 transitive packages. These are small, unique files on a local registry.
 External registry latency, lifecycle builds and disk-cold reads are outside
 the scope of this benchmark.
+
+To measure the filesystem work separately, run the following control on Unix.
+
+```sh
+cargo test --release --locked --offline --no-default-features -p lumen-cli \
+  --test package_manager bench_cold_files -- --ignored --nocapture
+```
+
+It times creating and writing 800 and 4,800 small files with and without a
+hard link per file. It prepares the directories, paths and bytes before
+timing, alternates the order, then checks every link count. The medians
+exclude registry access, archive processing, index publication and project
+links. This control helps explain filesystem costs on the test machine.

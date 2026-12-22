@@ -218,3 +218,72 @@ fn bench_install() {
         }
     }
 }
+
+// Separate filesystem control for cold installs. Prepare names, bytes and
+// directories before timing. No child processes, registry, unpacking,
+// checksums, indexes, plans or symlinks are included in these numbers.
+#[test]
+#[ignore = "filesystem microbenchmark"]
+fn bench_cold_files() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let workers = std::thread::available_parallelism().unwrap().get().min(12);
+    for (count, files) in [(100, 8), (400, 12)] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..=7 {
+            for turn in 0..2 {
+                let link = (round + turn) % 2;
+                let temp = TempDir::new();
+                let store = temp.path();
+                for i in 0..64 {
+                    fs::create_dir(store.join(i.to_string())).unwrap();
+                }
+                let mut jobs = vec![Vec::new(); workers];
+                for id in 0..count {
+                    let dir = store.join(format!("fixture-{id}"));
+                    fs::create_dir(&dir).unwrap();
+                    for n in 0..files {
+                        let data = format!("module.exports = 'fixture-{id}/{n}';\n");
+                        let blob = store.join(format!("{}/{id}-{n}", (id * files + n) % 64));
+                        jobs[id % workers].push((dir.join(n.to_string()), blob, data));
+                    }
+                }
+                let start = Instant::now();
+                std::thread::scope(|scope| {
+                    for batch in &jobs {
+                        scope.spawn(move || {
+                            for (path, blob, data) in batch {
+                                let mut out = fs::OpenOptions::new()
+                                    .create_new(true)
+                                    .write(true)
+                                    .mode(0o444)
+                                    .open(path)
+                                    .unwrap();
+                                out.write_all(data.as_bytes()).unwrap();
+                                drop(out);
+                                if link == 1 {
+                                    fs::hard_link(path, blob).unwrap();
+                                }
+                            }
+                        });
+                    }
+                });
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                if round > 0 {
+                    samples[link].push(ms);
+                }
+                for (path, _, _) in jobs.iter().flatten() {
+                    assert_eq!(fs::metadata(path).unwrap().nlink(), (link + 1) as u64);
+                }
+            }
+        }
+        for col in &mut samples {
+            col.sort_by(f64::total_cmp);
+        }
+        println!(
+            "{} files, {workers} workers: write {:.3} ms, write + hard link {:.3} ms",
+            count * files,
+            samples[0][3],
+            samples[1][3]
+        );
+    }
+}
