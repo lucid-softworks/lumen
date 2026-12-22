@@ -10,6 +10,8 @@ class TextEncoder {
 }
 
 class TextDecoder {
+  #pending;
+  #seen = false;
   constructor(label = "utf-8", options = {}) {
     const l = String(label).toLowerCase();
     if (l !== "utf-8" && l !== "utf8" && l !== "unicode-1-1-utf-8") {
@@ -20,14 +22,24 @@ class TextDecoder {
     this.fatal = !!options.fatal;
     this.ignoreBOM = !!options.ignoreBOM;
   }
-  decode(input) {
-    if (input === undefined) return "";
+  decode(input = new Uint8Array(0), options = {}) {
+    const stream = !!options?.stream;
     if (input instanceof ArrayBuffer) input = new Uint8Array(input);
     else if (input instanceof DataView) {
       input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     }
-    let s = __encoding.decode(input, this.fatal);
-    if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    const pending = this.#pending;
+    const seen = this.#seen;
+    this.#pending = undefined;
+    this.#seen = false;
+    const result = __encoding.decode(input, this.fatal, stream, pending);
+    let s = result;
+    if (stream) {
+      s = result[0];
+      this.#pending = result[1];
+      this.#seen = seen || s.length > 0;
+    }
+    if (!seen && !this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
   }
 }
