@@ -27,3 +27,24 @@ fn text_decoder_streaming() {
         )
         .unwrap();
 }
+
+#[test]
+fn text_decoder_accepts_shared_array_buffer() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const shared = new SharedArrayBuffer(2);
+            const bytes = new Uint8Array(shared);
+            bytes.set([104, 105]);
+            const decoder = new TextDecoder();
+            if (decoder.decode(bytes) !== "hi") throw Error("shared view");
+            if (decoder.decode(shared) !== "hi") throw Error("shared buffer");
+
+            bytes.set([0xe2, 0x82]);
+            if (decoder.decode(shared, {stream:true}) !== "" ||
+                decoder.decode(Uint8Array.of(0xac)) !== "€") throw Error("shared prefix");
+            "#,
+            "text_decoder_shared_array_buffer.mjs",
+        )
+        .unwrap();
+}

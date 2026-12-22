@@ -24,7 +24,7 @@ class TextDecoder {
   }
   decode(input = new Uint8Array(0), options = {}) {
     const stream = !!options?.stream;
-    if (input instanceof ArrayBuffer) input = new Uint8Array(input);
+    if (input instanceof ArrayBuffer || input instanceof SharedArrayBuffer) input = new Uint8Array(input);
     else if (input instanceof DataView) {
       input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     }
