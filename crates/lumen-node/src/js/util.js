@@ -435,6 +435,8 @@ const ANSI_CODES = {
   bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
 };
 
+inspect.colors = ANSI_CODES;
+
 // Matches ANSI/VT escape sequences (CSI colour/style codes and OSC strings).
 const ANSI_PATTERN = /[][[\]()#;?]*(?:(?:(?:\d{1,4}(?:;\d{0,4})*)?[0-9A-ORZcf-nqry=><~])|(?:[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?)/g;
 
@@ -446,19 +448,31 @@ function stripVTControlCharacters(str) {
 function styleText(fmt, text, options) {
   if (typeof text !== "string") throw new TypeError('The "text" argument must be of type string.');
   const opts = options || {};
-  // Honour an explicitly non-TTY stream by returning the text unstyled, like Node. With no stream
-  // hint we apply the codes (lumen has no reliable isTTY on its stdout wrapper).
-  if (opts.stream && opts.stream.isTTY === false) return text;
+  if (opts.validateStream !== undefined && typeof opts.validateStream !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.validateStream must be a boolean");
+  }
+  if (opts.validateStream !== false && opts.stream?.isTTY === false) return text;
   const formats = Array.isArray(fmt) ? fmt : [fmt];
   let open = "";
   let close = "";
+  const restore = new Map();
   for (const name of formats) {
-    const code = ANSI_CODES[name];
+    const code = Object.hasOwn(inspect.colors, name) ? inspect.colors[name] : undefined;
     if (code === undefined) {
       throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'format' must be a valid color/style. Received ${JSON.stringify(name)}`);
     }
-    open += `[${code[0]}m`;
-    close = `[${code[1]}m${close}`;
+    const start = "\x1b[" + code[0] + "m";
+    const end = "\x1b[" + code[1] + "m";
+    open += start;
+    close = end + close;
+    // Colors share a reset code. The last selected color is the active one.
+    restore.set(end, start);
+  }
+  if (text.includes("\x1b[")) {
+    text = text.replace(/\x1b\[\d+m/g, sequence => {
+      if (sequence === "\x1b[0m") return sequence + open;
+      return sequence + (restore.get(sequence) || "");
+    });
   }
   return `${open}${text}${close}`;
 }
