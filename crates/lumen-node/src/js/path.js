@@ -196,6 +196,68 @@ function makePath(sep, isWin) {
   return path;
 }
 
+function parsePosix(path) {
+  if (typeof path !== "string") {
+    throw new TypeError(`The "path" argument must be of type string. Received ${typeof path}`);
+  }
+  const ret = { root: "", dir: "", base: "", ext: "", name: "" };
+  if (path.length === 0) return ret;
+  const isAbsolute = path.charCodeAt(0) === 47;
+  let start;
+  if (isAbsolute) {
+    ret.root = "/";
+    start = 1;
+  } else {
+    start = 0;
+  }
+  let startDot = -1;
+  let startPart = 0;
+  let end = -1;
+  let matchedSlash = true;
+  let i = path.length - 1;
+  let preDotState = 0;
+
+  for (; i >= start; --i) {
+    const code = path.charCodeAt(i);
+    if (code === 47) {
+      if (!matchedSlash) {
+        startPart = i + 1;
+        break;
+      }
+      continue;
+    }
+    if (end === -1) {
+      matchedSlash = false;
+      end = i + 1;
+    }
+    if (code === 46) {
+      if (startDot === -1) startDot = i;
+      else if (preDotState !== 1) preDotState = 1;
+    } else if (startDot !== -1) {
+      preDotState = -1;
+    }
+  }
+
+  if (end !== -1) {
+    const startIdx = startPart === 0 && isAbsolute ? 1 : startPart;
+    if (
+      startDot === -1 ||
+      preDotState === 0 ||
+      (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)
+    ) {
+      ret.base = ret.name = path.slice(startIdx, end);
+    } else {
+      ret.name = path.slice(startIdx, startDot);
+      ret.base = path.slice(startIdx, end);
+      ret.ext = path.slice(startDot, end);
+    }
+  }
+
+  if (startPart > 0) ret.dir = path.slice(0, startPart - 1);
+  else if (isAbsolute) ret.dir = "/";
+  return ret;
+}
+
 const posix = makePath("/", false);
 // These lexical operations need no JS callbacks. Keep their public wrappers and names
 // while avoiding arrays of path segments and intermediate JS strings on each call.
@@ -204,6 +266,7 @@ Object.assign(posix, {
   join(...paths) { return __node.pathJoinPosix(...paths); },
   resolve(...paths) { return __node.pathResolvePosix(...paths); },
   dirname(p) { return __node.pathDirnamePosix(p); },
+  parse: parsePosix,
 });
 const win32 = makePath("\\", true);
 posix.posix = posix;
