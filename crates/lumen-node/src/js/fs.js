@@ -591,19 +591,26 @@ function cpSyncImpl(src, dest, opts) {
     }
     return;
   }
-  if (srcStat.isSymbolicLink() && !o.dereference) {
+  if (o.filter && !o.filter(toPath(src), toPath(dest))) return;
+  // Check the directory entry itself, including dangling links, before
+  // unlinking a destination or writing through it.
+  const copyLink = srcStat.isSymbolicLink() && !o.dereference;
+  const noOverwrite = o.force === false || (o.errorOnExist && !o.force);
+  const existing = (copyLink || noOverwrite) && nodeFs.lstatSync(dest, {throwIfNoEntry:false});
+  if (noOverwrite && existing) {
+    if (o.errorOnExist) {
+      throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
+    }
+    return;
+  }
+  if (copyLink) {
     const target = nodeFs.readlinkSync(src);
-    try { nodeFs.unlinkSync(dest); } catch {}
+    if (existing) nodeFs.unlinkSync(dest);
     nodeFs.symlinkSync(target, dest);
     return;
   }
-  if (o.filter && !o.filter(toPath(src), toPath(dest))) return;
   const parent = p.dirname(toPath(dest));
   if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
-  if (o.errorOnExist && !o.force && nodeFs.existsSync(dest)) {
-    throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
-  }
-  if (!o.force && o.errorOnExist !== true && nodeFs.existsSync(dest) && o.force === false) return;
   nodeFs.copyFileSync(src, dest, o.mode);
 }
 nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
