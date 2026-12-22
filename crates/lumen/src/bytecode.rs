@@ -5282,6 +5282,7 @@ fn run_vm(
         };
     }
     loop {
+        i.poll_execution()?;
         chunk.record_inline_location(i, *pc, slots);
         let op = chunk.ops[*pc];
         *pc += 1;
@@ -10836,6 +10837,26 @@ pub(crate) unsafe extern "C" fn jit_pop_handler(
     sp
 }
 
+/// Called only at canonical bytecode boundaries. No slot expansion or stack mutation
+/// is needed: on interruption the normal throw epilogue owns all live operands.
+pub(crate) unsafe extern "C" fn jit_poll(
+    ctx: *mut crate::jit::JitCtx,
+    _pc: u32,
+    sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let ctx = &mut *ctx;
+    let i = &mut *ctx.interp;
+    #[cfg(test)]
+    if let Some(control) = &i.execution_control {
+        control.record_native_poll();
+    }
+    if let Err(error) = i.poll_execution() {
+        ctx.error = Some(error);
+        return crate::jit::SpFlag { sp, flag: 1 };
+    }
+    crate::jit::SpFlag { sp, flag: 0 }
+}
+
 /// Record an uncatchable termination abrupt completion on `ctx` (from a JIT loop safepoint).
 pub(crate) unsafe extern "C" fn jit_terminate(
     ctx: *mut crate::jit::JitCtx,
@@ -10855,7 +10876,7 @@ pub(crate) unsafe extern "C" fn jit_unwind(
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
     // Only thrown completions are catchable; anything else propagates out.
-    if !matches!(ctx.error, Some(Abrupt::Throw(_))) {
+    if (*ctx.interp).execution_cancelled() || !matches!(ctx.error, Some(Abrupt::Throw(_))) {
         return crate::jit::SpFlag {
             sp: std::ptr::null_mut(),
             flag: sp as u64,

@@ -60,8 +60,9 @@ class ServerResponse extends Writable {
     this._chunks = [];
     this.socket = req ? req.socket : {};
     this.connection = this.socket;
-    // Resolved by the Lumen.serve bridge when end() fires.
-    this._done = new Promise((resolve) => { this._resolveDone = resolve; });
+    // Synchronous end() needs no promise or extra microtask.
+    this._output = null;
+    this._resolveDone = null;
   }
 
   setHeader(name, value) {
@@ -133,12 +134,13 @@ class ServerResponse extends Writable {
     for (const c of this._chunks) total += c.length;
     const body = Buffer.concat(this._chunks, total);
     // Hand the collected response to the Lumen.serve bridge.
-    this._resolveDone({
+    this._output = {
       status: this.statusCode,
       statusText: this.statusMessage,
-      headers: headerPairs(this._headers),
+      headers: this._headers.size ? headerPairs(this._headers) : undefined,
       body,
-    });
+    };
+    if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
 }
@@ -153,10 +155,10 @@ function headerPairs(map) {
   return pairs;
 }
 
-class Server extends EventEmitter {
+class Server extends __builtins.get("net").Server {
   constructor(opts, handler) {
-    super();
     if (typeof opts === "function") { handler = opts; opts = {}; }
+    super(opts);
     if (handler) this.on("request", handler);
     this._lumen = null;
     this.listening = false;
@@ -178,9 +180,23 @@ class Server extends EventEmitter {
       }
     }
 
+    const scope = __builtins.get("async_hooks").AsyncLocalStorage.snapshot();
     this._lumen = Lumen.serve(
-      (request, info) => this._dispatch(request, info),
-      { hostname: host === "localhost" ? "127.0.0.1" : host, port: Number(port) },
+      (request, info) => this._dispatch(request, info, scope),
+      {
+        hostname: host === "localhost" ? "127.0.0.1" : host, port: Number(port),
+        [Symbol.for("lumen.http.invalidHeader")]: takeSocket => {
+          if (!this.listenerCount("clientError")) return false;
+          const socket = new (__builtins.get("net").Socket)();
+          const error = Object.assign(new Error("Parse Error: Invalid header token"), {
+            code: "HPE_INVALID_HEADER_TOKEN", reason: "Invalid header token",
+          });
+          socket._adopt(__net.adoptHttp(takeSocket()));
+          try { scope(() => this.emit("clientError", error, socket)); }
+          catch (err) { socket.destroy(); throw err; }
+          return true;
+        },
+      },
     );
     this.listening = true;
     if (cb) this.once("listening", cb);
@@ -192,7 +208,7 @@ class Server extends EventEmitter {
     return this._lumen ? { address: this._lumen.hostname, family: "IPv4", port: this._lumen.port } : null;
   }
 
-  async _dispatch(request, info) {
+  async _dispatch(request, info, scope) {
     const socket = {
       remoteAddress: info && info.remoteAddr ? info.remoteAddr.hostname : undefined,
       remotePort: info && info.remoteAddr ? info.remoteAddr.port : undefined,
@@ -215,7 +231,7 @@ class Server extends EventEmitter {
       req.socket = req.connection = raw;
       req.complete = true;
       try {
-        this.emit("upgrade", req, raw, head ? Buffer.from(head) : Buffer.alloc(0));
+        scope(() => this.emit("upgrade", req, raw, head ? Buffer.from(head) : Buffer.alloc(0)));
       } catch (error) {
         raw.destroy();
         throw error;
@@ -225,18 +241,21 @@ class Server extends EventEmitter {
     const res = new ServerResponse(req);
 
     // Feed the (already buffered) request body into the Readable, then EOF.
-    const bodyBuf = Buffer.from(await request.arrayBuffer());
+    const bodyBuf = request.method === "GET" || request.method === "HEAD"
+      ? null : Buffer.from(await request.arrayBuffer());
     if (this.listenerCount("request") === 0) {
       res.writeHead(404);
       res.end();
     } else {
-      this.emit("request", req, res);
-      if (bodyBuf.length) req.push(bodyBuf);
-      req.push(null);
-      req.complete = true;
+      scope(() => {
+        this.emit("request", req, res);
+        if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
+        req.push(null);
+        req.complete = true;
+      });
     }
 
-    const out = await res._done;
+    const out = res._output ?? await new Promise(resolve => { res._resolveDone = resolve; });
     return new Response(out.body.length ? out.body : null, {
       status: out.status,
       statusText: out.statusText,
@@ -424,7 +443,7 @@ class ClientRequest extends OutgoingMessage {
 
   // fetch consumes the transport. An Upgrade request instead hands the open
   // socket and any bytes following the 101 headers directly to the caller.
-  _sendUpgrade() {
+  _sendUpgrade(address) {
     if (this._bodyChunks.length) throw new Error("Upgrade requests with a body are unsupported");
     if (!HTTP_TOKEN.test(this.method) || /[^\x21-\x7e]/.test(this.path))
       throw new TypeError("Invalid HTTP request line");
@@ -438,8 +457,8 @@ class ClientRequest extends OutgoingMessage {
       }
     }
     const socket = this._opts.createConnection
-      ? this._opts.createConnection({ ...this._opts, host: this.host, port: this.port })
-      : __builtins.get("net").connect(this.port, this.host);
+      ? this._opts.createConnection({ ...this._opts, host: address, port: this.port })
+      : __builtins.get("net").connect(this.port, address);
     this.socket = this.connection = this._upgradeSocket = socket;
     const fail = error => this.destroy(error);
     const ended = () => fail(new Error("Socket closed before upgrade"));
@@ -486,11 +505,37 @@ class ClientRequest extends OutgoingMessage {
     socket.once("connect", () => socket.write(request + "\r\n"));
   }
 
+  async _resolveAddress() {
+    const { lookup, blockList, family, hints } = this._opts;
+    const net = __builtins.get("net");
+    let address = this.host.replace(/^\[|\]$/g, "");
+    if (!net.isIP(address)) {
+      const resolve = lookup || __builtins.get("dns").lookup;
+      address = await new Promise((done, fail) => {
+        resolve(address, { family: family || 0, hints: hints || 0, all: false },
+          (error, ip) => error ? fail(error) : done(ip));
+      });
+    }
+    const version = net.isIP(address);
+    if (!version) throw Object.assign(new TypeError("Invalid IP address"), { code: "ERR_INVALID_IP_ADDRESS" });
+    if (blockList && blockList.check(address, version === 6 ? "ipv6" : "ipv4")) {
+      throw Object.assign(new Error("IP address is blocked: " + address), { code: "ERR_IP_BLOCKED" });
+    }
+    return address;
+  }
+
   async _send() {
     if (this.aborted || this.destroyed) return;
     this.headersSent = true;
+    let address;
+    if (this._opts.lookup || this._opts.blockList) {
+      try { address = await this._resolveAddress(); }
+      catch (error) { if (!this.aborted && !this.destroyed) this.destroy(error); return; }
+      if (this.aborted || this.destroyed) return;
+      this.socket.remoteAddress = address;
+    }
     if (this.hasHeader("upgrade") && this.protocol === "http:") {
-      try { this._sendUpgrade(); } catch (error) { this.destroy(error); }
+      try { this._sendUpgrade(address || this.host); } catch (error) { this.destroy(error); }
       return;
     }
     const url = `${this.protocol}//${this.host}${this.port ? ":" + this.port : ""}${this.path}`;
@@ -513,6 +558,7 @@ class ClientRequest extends OutgoingMessage {
         body,
         signal: this._controller.signal,
         redirect: "manual",
+        [Symbol.for("lumen.http.connectAddress")]: address,
       });
     } catch (err) {
       this._clearTimer();

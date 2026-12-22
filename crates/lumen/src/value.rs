@@ -9,6 +9,25 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+#[cfg(feature = "embed")]
+/// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
+#[derive(Clone)]
+pub struct WeakObject(std::rc::Weak<RefCell<Object>>);
+
+#[cfg(feature = "embed")]
+impl WeakObject {
+    pub fn new(value: &Value) -> Option<Self> {
+        match value {
+            Value::Obj(object) => Some(Self(Rc::downgrade(object))),
+            _ => None,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Value> {
+        self.0.upgrade().map(Value::Obj)
+    }
+}
+
 /// A native (Rust-implemented) function. It can only throw (via `Err`), never break/return/continue,
 /// so a plain `Result<Value, Value>` (Err = the thrown value) is the whole contract.
 pub type NativeFn = fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;

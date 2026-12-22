@@ -87,6 +87,7 @@ jobs:
     if: github.ref_type == 'tag'
     permissions:
       contents: write
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -96,8 +97,14 @@ jobs:
           sparse-checkout: |
             crates/lumen/CHANGELOG.md
             scripts/release-notes.sh
+            scripts/release-credits.py
       - name: Extract release notes from the tagged changelog
-        run: bash scripts/release-notes.sh "$GITHUB_REF_NAME" < crates/lumen/CHANGELOG.md > release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < crates/lumen/CHANGELOG.md |
+            python3 scripts/release-credits.py > release-notes.md
       - uses: actions/download-artifact@v4
         with:
           path: dist

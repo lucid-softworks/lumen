@@ -885,7 +885,8 @@ fn op_last_insert_rowid(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Valu
     let db = db_ptr(ctx, id)?;
     let api = state(ctx).api.as_ref().unwrap();
     let n = unsafe { (api.last_insert_rowid)(db) };
-    if safe {
+    // A rounded identifier can select a different row on the next query.
+    if safe || n.unsigned_abs() > 9_007_199_254_740_991 {
         Ok(Value::bigint_from_i64(n))
     } else {
         Ok(Value::Num(n as f64))

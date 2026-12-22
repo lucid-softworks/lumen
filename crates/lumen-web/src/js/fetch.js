@@ -638,12 +638,19 @@ function fetch(input, init = {}) {
         settled = true;
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
-      }
+      },
+      init?.[Symbol.for("lumen.http.connectAddress")]
     );
   });
 }
 
-globalThis.Headers = Headers;
-globalThis.Request = Request;
-globalThis.Response = Response;
+Object.defineProperty(globalThis, "Headers", {
+  value: Headers, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Request", {
+  value: Request, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Response", {
+  value: Response, writable: true, enumerable: false, configurable: true,
+});
 globalThis.fetch = fetch;

@@ -21,6 +21,24 @@ fn substring<const ASCII: bool>(
     this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    // Numeric bounds on a primitive ASCII string cannot invoke user code.
+    // Saturating casts truncate fractions and map NaN and negatives to zero.
+    if let (Value::Str(s), [Value::Num(start), Value::Num(end), ..]) = (&this, args) {
+        if ASCII && s.ascii_hint() {
+            #[cfg(test)]
+            ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
+            let a = (*start as usize).min(s.len());
+            let b = (*end as usize).min(s.len());
+            let (lo, hi) = (a.min(b), a.max(b));
+            if lo == 0 && hi == s.len() {
+                return Ok(this);
+            }
+            if hi - lo == 1 {
+                return Ok(Value::Str(crate::jstr::unit_lstr(s.as_bytes()[lo] as u16)));
+            }
+            return Ok(Value::str(&s[lo..hi]));
+        }
+    }
     let s = this_string(i, &this)?;
     // A clear hint is inconclusive, so use the existing complete UTF-16 path then.
     // Determine length before argument coercion, retaining the original receiver string.
@@ -114,6 +132,24 @@ mod tests {
             var long='abcdefghijklmnopqrstuvwxyz'.repeat(8);
             assert(sub(long,26,52)==='abcdefghijklmnopqrstuvwxyz');
         "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn recursive_prefixes_preserve_the_original_strings() {
+        check(
+            r#"
+            function lcs(a,b) {
+                if (!a.length || !b.length) return 0;
+                if (a[a.length-1] === b[b.length-1])
+                    return 1+lcs(sub(a,0,a.length-1),sub(b,0,b.length-1));
+                return Math.max(lcs(sub(a,0,a.length-1),b),lcs(a,sub(b,0,b.length-1)));
+            }
+            var s='abcd';
+            assert(lcs(s,'acbd')===3 && s==='abcd');
+            assert(sub(s,2,1)==='b' && sub(s,0,Infinity)===s);
+            "#,
             true,
         );
     }

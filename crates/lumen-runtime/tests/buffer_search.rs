@@ -47,3 +47,22 @@ fn file_stream_buffers_keep_independent_storage_and_exact_lengths() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn buffer_search() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const b = Buffer.from("abcabc");
+            for (const v of ["a", Buffer.from("a"), 97, new Uint8Array([97])]) {
+              if (b.indexOf(v) !== 0 || b.lastIndexOf(v) !== 3 || !b.includes(v)) throw Error("needle");
+            }
+            if (b.indexOf("bc", -3) !== 4 || b.lastIndexOf("bc", 3) !== 1 ||
+                b.indexOf("6263", "hex") !== 1 || b.lastIndexOf("a", Infinity) !== 3 ||
+                b.lastIndexOf("", -1) !== 5 || b.includes("ca", 3) ||
+                Buffer.from("éa").indexOf("a") !== 2) throw Error("byte offset");
+            "#,
+            "buffer_search.mjs",
+        )
+        .unwrap();
+}

@@ -10,6 +10,8 @@ class TextEncoder {
 }
 
 class TextDecoder {
+  #pending;
+  #seen = false;
   constructor(label = "utf-8", options = {}) {
     const l = String(label).toLowerCase();
     if (l !== "utf-8" && l !== "utf8" && l !== "unicode-1-1-utf-8") {
@@ -20,14 +22,24 @@ class TextDecoder {
     this.fatal = !!options.fatal;
     this.ignoreBOM = !!options.ignoreBOM;
   }
-  decode(input) {
-    if (input === undefined) return "";
+  decode(input = new Uint8Array(0), options = {}) {
+    const stream = !!options?.stream;
     if (input instanceof ArrayBuffer) input = new Uint8Array(input);
     else if (input instanceof DataView) {
       input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     }
-    let s = __encoding.decode(input, this.fatal);
-    if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    const pending = this.#pending;
+    const seen = this.#seen;
+    this.#pending = undefined;
+    this.#seen = false;
+    const result = __encoding.decode(input, this.fatal, stream, pending);
+    let s = result;
+    if (stream) {
+      s = result[0];
+      this.#pending = result[1];
+      this.#seen = seen || s.length > 0;
+    }
+    if (!seen && !this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
   }
 }
@@ -73,8 +85,15 @@ function atob(data) {
   return out;
 }
 
-function structuredClone(value) {
-  // No transfer list yet; throws DataCloneError exactly where the spec does.
+const transferBuffer = ArrayBuffer.prototype.transfer;
+function structuredClone(value, options = {}) {
+  const transfers = new Set();
+  for (const buffer of options?.transfer ?? []) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.detached || transfers.has(buffer)) {
+      throw new DOMException("Invalid or duplicate transferable", "DataCloneError");
+    }
+    transfers.add(buffer);
+  }
   const seen = new Map();
   const clone = (v) => {
     if (typeof v === "function" || typeof v === "symbol") {
@@ -92,8 +111,12 @@ function structuredClone(value) {
       seen.set(v, c);
       return c;
     }
-    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
-      const c = new v.constructor(v);
+    if (ArrayBuffer.isView(v)) {
+      // Multiple views must keep their offsets and share one cloned backing store.
+      const buffer = clone(v.buffer);
+      const c = v instanceof DataView
+        ? new DataView(buffer, v.byteOffset, v.byteLength)
+        : new v.constructor(buffer, v.byteOffset, v.length);
       seen.set(v, c);
       return c;
     }
@@ -127,7 +150,10 @@ function structuredClone(value) {
     for (const k of Object.keys(v)) o[k] = clone(v[k]);
     return o;
   };
-  return clone(value);
+  // A failed clone must leave all of the sender's buffers attached.
+  const result = clone(value);
+  for (const buffer of transfers) transferBuffer.call(buffer, 0);
+  return result;
 }
 
 globalThis.TextEncoder = TextEncoder;

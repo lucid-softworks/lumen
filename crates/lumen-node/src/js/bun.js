@@ -974,7 +974,7 @@ const dns = {
 };
 
 // ---- resolve / resolveSync (over the module resolver) -----------------------------------------
-function makeResolver(specifier, parent) {
+function makeResolver(specifier, parent, options) {
   const Module = __builtins.get("module");
   if (!Module || typeof Module.createRequire !== "function") {
     throw new Error("module resolver unavailable");
@@ -985,12 +985,16 @@ function makeResolver(specifier, parent) {
   }
   const anchor = from.endsWith("/") ? from + "__resolver__.js" : from;
   const req = Module.createRequire(anchor);
-  return req.resolve(String(specifier));
+  const conditions = options?.conditions;
+  if (conditions !== undefined && (!Array.isArray(conditions) || conditions.some(key => typeof key !== "string"))) {
+    throw new TypeError("conditions must be an array of strings");
+  }
+  return req.resolve(String(specifier), {conditions});
 }
-function resolveSync(specifier, parent) { return makeResolver(specifier, parent); }
-function resolve(specifier, parent) {
+function resolveSync(specifier, parent, options) { return makeResolver(specifier, parent, options); }
+function resolve(specifier, parent, options) {
   return new Promise((res, rej) => {
-    try { res(makeResolver(specifier, parent)); } catch (e) { rej(e); }
+    try { res(makeResolver(specifier, parent, options)); } catch (e) { rej(e); }
   });
 }
 
