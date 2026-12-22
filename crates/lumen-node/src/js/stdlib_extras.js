@@ -1206,10 +1206,39 @@ __builtins.set("process", globalThis.process);
 }
 
 // ---- node:test --------------------------------------------------------------------------------
-// A minimal runner: tests execute eagerly and surface failures. lumen has no test-reporter
-// integration, so this is just enough for a module that imports node:test to load and run.
+// Share setup across root tests. Defer it until synchronous registration
+// finishes and wait for all test bodies before running root cleanup.
 {
+  const before = [], after = [];
+  let setup;
+  let pending = 0;
+  const hookError = error => {
+    if (!process.exitCode) process.exitCode = 1;
+    console.error("test hook failed:", error);
+  };
+  async function runHooks(hooks) {
+    for (const hook of hooks) await hook();
+  }
+  async function finish() {
+    if (--pending !== 0) return;
+    for (const hook of after.splice(0)) {
+      try { await hook(); } catch (error) { hookError(error); }
+    }
+  }
   const test = (name, options, fn) => {
+    pending++;
+    if (!setup) {
+      setup = Promise.resolve().then(() => runHooks(before));
+      setup.catch(hookError);
+    }
+    const result = setup.then(() => runTest(name, options, fn));
+    result.then(finish, () => {
+      if (!process.exitCode) process.exitCode = 1;
+      return finish();
+    });
+    return result;
+  };
+  const runTest = (name, options, fn) => {
     const body = typeof options === "function" ? options : fn;
     const fail = error => {
       // A consumer can handle the returned rejection. The test still failed.
@@ -1229,8 +1258,8 @@ __builtins.set("process", globalThis.process);
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };
   test.suite = test.describe;
-  test.before = () => {};
-  test.after = () => {};
+  test.before = fn => { before.push(fn); };
+  test.after = fn => { after.push(fn); };
   test.beforeEach = () => {};
   test.afterEach = () => {};
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
