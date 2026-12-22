@@ -23,7 +23,12 @@ function normalizeStdio(stdio) {
 // env object -> array of [key, value] pairs (or undefined to inherit).
 function envPairs(env) {
   if (!env || typeof env !== "object") return undefined;
-  return Object.keys(env).map((k) => [k, String(env[k])]);
+  const pairs = [];
+  for (const key of Object.keys(env)) {
+    const value = env[key];
+    if (value !== undefined) pairs.push([key, String(value)]);
+  }
+  return pairs;
 }
 
 // Pipe methods are chainable, like the Socket instances returned by Node.
