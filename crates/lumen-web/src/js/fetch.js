@@ -162,7 +162,7 @@ function initBody(owner, body) {
     owner._bodyBytes = new TextEncoder().encode(body);
     contentType = "text/plain;charset=UTF-8";
   } else if (body instanceof URLSearchParams) {
-    owner._bodyBytes = new TextEncoder().encode(body.toString());
+    owner._bodyBytes = new TextEncoder().encode(formEncode(body._list));
     contentType = "application/x-www-form-urlencoded;charset=UTF-8";
   } else {
     owner._bodyBytes = toBodyBytes(body);
@@ -252,7 +252,7 @@ function toBodyBytes(body) {
   if (body instanceof ArrayBuffer) return new Uint8Array(body);
   if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
   if (body instanceof ReadableStream) return drainStreamSync(body);
-  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString());
+  if (body instanceof URLSearchParams) return new TextEncoder().encode(formEncode(body._list));
   return new TextEncoder().encode(String(body));
 }
 
