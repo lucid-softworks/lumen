@@ -612,6 +612,10 @@ function cpSyncImpl(src, dest, opts) {
   const parent = p.dirname(toPath(dest));
   if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
   nodeFs.copyFileSync(src, dest, o.mode);
+  if (o.preserveTimestamps) {
+    // Use the snapshot taken before reading the source can change its atime.
+    nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
+  }
 }
 nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
 nodeFs.cp = function (src, dest, options, cb) {
