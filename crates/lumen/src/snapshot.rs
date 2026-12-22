@@ -2213,7 +2213,9 @@ mod tests {
     #[test]
     fn roundtrip_real_web_glue() {
         // The actual runtime glue — the thing the build-time snapshot will encode.
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../lumen-web/src/js/");
+        // Read the crate's path at run time: CI builds this test on one machine and runs it on another.
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let dir = format!("{manifest_dir}/../lumen-web/src/js/");
         for file in [
             "events.js",
             "encoding.js",
