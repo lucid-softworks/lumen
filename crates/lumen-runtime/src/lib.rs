@@ -106,6 +106,9 @@ enum Rejections {
     Fatal,
 }
 
+struct MicrotaskReporter(Value);
+struct FatalCallback;
+
 pub struct Runtime {
     rejections: Rejections,
     engine: Engine,
@@ -272,6 +275,11 @@ impl Runtime {
                         proc.emit('uncaughtExceptionMonitor', error, origin);
                         return proc.emit('uncaughtException', error, origin);
                     }
+                    const fireWebError = globalThis.__lumen_fire_error;
+                    globalThis.__lumen_fire_error = function (error, proc) {
+                        if (fireWebError(error)) return true;
+                        return proc ? emitNodeException(proc, error, "uncaughtException") : false;
+                    };
                     globalThis.__lumen_fire_rejection = function (promise, reason, proc) {
                         if (suppressedWebRejection(promise, reason)) return true;
                         if (!proc) return false;
@@ -320,7 +328,6 @@ impl Runtime {
         );
         // Capture the runtime's original reporter, independent of later
         // changes to the global reportError or Promise methods.
-        struct MicrotaskReporter(Value);
         let report = engine
             .ctx()
             .member_get(&global, "reportError")
@@ -372,6 +379,23 @@ impl Runtime {
     /// Embedders and workers retain their web-style reporting behavior.
     pub fn throw_unhandled_rejections(&mut self) {
         self.rejections = Rejections::Throw;
+        // queueMicrotask uses the engine's callback reporter rather than fire().
+        // Install the same CLI policy there without changing global reportError.
+        let fire = self.fire_error.clone();
+        let process = self.process.clone();
+        let reporter = self.engine.ctx().new_native_fn(
+            "reportCallbackError",
+            1,
+            std::rc::Rc::new(move |ctx, _, args| {
+                let error = args.first().cloned().unwrap_or(Value::Undefined);
+                report_cli_exception(ctx, &fire, &process, error);
+                Ok(Value::Undefined)
+            }),
+        );
+        self.engine
+            .ctx()
+            .op_state()
+            .put(MicrotaskReporter(reporter));
         self.engine
             .ctx()
             .op_state()
@@ -995,10 +1019,20 @@ impl Runtime {
         }
     }
 
-    /// An exception escaped a loop-fired callback. Node prints and keeps the loop alive (we
-    /// don't model `process.on('uncaughtException')`/exit semantics yet).
+    /// CLI callback exceptions are fatal unless handled. Embedders and workers
+    /// retain their web-style reporting policy.
     fn report_uncaught(&mut self, error: &Value) {
         if self.engine.is_interrupted() {
+            return;
+        }
+        if self.rejections == Rejections::Throw {
+            report_cli_exception(
+                self.engine.ctx(),
+                &self.fire_error,
+                &self.process,
+                error.clone(),
+            );
+            self.check_fatal_callback();
             return;
         }
         // HTML "report an exception": the global `onerror` handler runs first; returning `true`
@@ -1035,6 +1069,14 @@ impl Runtime {
         }
     }
 
+    fn check_fatal_callback(&mut self) -> bool {
+        if self.engine.ctx().host_mut::<FatalCallback>().is_some() {
+            self.rejections = Rejections::Fatal;
+            return true;
+        }
+        false
+    }
+
     fn rejection_checkpoint(&mut self) {
         match self.rejections {
             Rejections::Report => return self.report_unhandled_rejections(),
@@ -1043,7 +1085,13 @@ impl Runtime {
         }
         let proc = self.process.clone();
         loop {
+            if self.check_fatal_callback() {
+                return;
+            }
             self.drain_cli_ticks();
+            if self.rejections == Rejections::Fatal {
+                return;
+            }
             let pending = self.engine.take_unhandled_rejections_full();
             if pending.is_empty() {
                 return;
@@ -1089,14 +1137,39 @@ impl Runtime {
                 ran = true;
                 if let Err(e) = self.engine.call_function(&cb, Value::Undefined, &args) {
                     self.report_uncaught(&e);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
             }
             if !ran {
                 return;
             }
             self.engine.run_microtasks();
+            if self.check_fatal_callback() {
+                return;
+            }
         }
     }
+}
+
+fn report_cli_exception(ctx: &mut Ctx, fire: &Value, process: &Value, error: Value) {
+    if ctx.host_mut::<FatalCallback>().is_some() {
+        return;
+    }
+    let unhandled = match ctx.invoke(
+        fire.clone(),
+        Value::Undefined,
+        &[error.clone(), process.clone()],
+    ) {
+        Ok(Value::Bool(true)) => return,
+        Err(handler_error) => handler_error,
+        _ => error,
+    };
+    ctx.op_state().put(FatalCallback);
+    let text = console::describe_error(ctx, &unhandled);
+    console::write_err_line(ctx, format!("Uncaught {text}"));
+    let _ = ctx.member_set(process, "exitCode", Value::Num(1.0));
 }
 
 #[cfg(test)]
