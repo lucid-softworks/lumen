@@ -13,7 +13,7 @@
 // Honest throws (semantics lumen cannot honor): SHARE_ENV (realms snapshot the env; there is no
 // shared store), a non-empty transferList (messages are always copied — no SharedArrayBuffer or
 // port transfer), the stdin/stdout/stderr capture options (workers share the process stdio),
-// moveMessagePortToContext, postMessageToThread. BroadcastChannel is the same-realm web one.
+// moveMessagePortToContext, postMessageToThread. BroadcastChannel uses the runtime worker registry.
 {
   const EventEmitter = __builtins.get("events");
   const pathMod = __builtins.get("path");

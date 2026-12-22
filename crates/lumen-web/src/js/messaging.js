@@ -1,6 +1,6 @@
 // Channel messaging (HTML §9.4) + the web event classes beyond the DOM core: MessageEvent,
 // CloseEvent, ErrorEvent, PromiseRejectionEvent, MessageChannel/MessagePort (in-process
-// entangled pair), BroadcastChannel (same-realm), and AbortSignal.any. Message data is
+// entangled pair), BroadcastChannel, and AbortSignal.any. Message data is
 // serialized SYNCHRONOUSLY at postMessage time via structuredClone and delivered as a task;
 // each BroadcastChannel receiver gets its own clone (mutation isolation, like the spec's
 // per-destination deserialize).
@@ -161,12 +161,20 @@ class BroadcastChannel extends EventTarget {
       broadcastChannels.set(this.name, set);
     }
     set.add(this);
+    this._subscription = globalThis.__lumenWorkerOps?.subscribe(this.name, bytes => {
+      if (!this._closed) this.dispatchEvent(new MessageEvent("message", {
+        data: globalThis.__deserializeClone(bytes),
+      }));
+    });
   }
   postMessage(message) {
     if (this._closed) {
       throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
     }
     const data = structuredClone(message); // serialize now, once
+    if (this._subscription !== undefined) {
+      globalThis.__lumenWorkerOps.broadcast(this._subscription, globalThis.__serializeForClone(data));
+    }
     const peers = [...(broadcastChannels.get(this.name) ?? [])].filter(
       (c) => c !== this && !c._closed,
     );
@@ -179,6 +187,10 @@ class BroadcastChannel extends EventTarget {
   }
   close() {
     this._closed = true;
+    if (this._subscription !== undefined) {
+      globalThis.__lumenWorkerOps.unsubscribe(this._subscription);
+      this._subscription = undefined;
+    }
     const set = broadcastChannels.get(this.name);
     if (set) {
       set.delete(this);
