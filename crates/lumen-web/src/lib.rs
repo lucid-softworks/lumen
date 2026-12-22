@@ -60,7 +60,11 @@ pub fn extension() -> Extension {
             ),
             (
                 "__encoding",
-                ops!["encode" (1) => op_encode, "decode" (2) => op_decode],
+                ops![
+                    "encode" (1) => op_encode,
+                    "decode" (2) => op_decode,
+                    "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
+                ],
             ),
             ("__url", ops!["parse" (2) => op_url_parse]),
             ("__http", ops!["request" (6) => op_http_request]),
