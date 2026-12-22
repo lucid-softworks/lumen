@@ -70,6 +70,7 @@ pub fn extension() -> Extension {
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
+                    "proxyTarget" (1) => op_proxy_target,
                     "isProxy" (1) => op_is_proxy,
                     "isArrayBuffer" (1) => op_is_array_buffer,
                     "vmRun" (6) => |ctx, _, args| {
@@ -251,6 +252,13 @@ fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
         _ => Vec::new(),
     };
     Ok(ctx.make_array(names))
+}
+
+fn op_proxy_target(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.proxy_target_value(value))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

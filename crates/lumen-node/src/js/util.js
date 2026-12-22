@@ -18,11 +18,126 @@ function inspect(value, opts) {
   return formatValue(value, options, new Set(), 0);
 }
 inspect.custom = Symbol.for("nodejs.util.inspect.custom");
-inspect.defaultOptions = { depth: 2 };
+inspect.defaultOptions = { depth: 2, maxArrayLength: 100 };
 
 function normalizeInspectOptions(opts) {
-  if (typeof opts === "boolean") return { depth: 2, showHidden: opts, colors: false };
-  return { depth: 2, showHidden: false, colors: false, ...(opts || {}) };
+  if (typeof opts === "boolean") return { depth: 2, showHidden: opts, colors: false, maxArrayLength: 100 };
+  return { depth: 2, showHidden: false, colors: false, maxArrayLength: 100, ...(opts || {}) };
+}
+
+const stringEscapes = { "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r", "\\": "\\\\", "'": "\\'" };
+
+// Quote a string with whichever quote it does not contain, keeping it on one line.
+function quoteString(value) {
+  if (!/[\x00-\x1f'\\\x7f-\x9f]/.test(value)) return `'${value}'`;
+  const quote = !value.includes("'") ? "'"
+    : !value.includes('"') ? '"'
+    : !value.includes("`") && !value.includes("${") ? "`"
+    : "'";
+  const escaped = value.replace(/[\x00-\x1f'\\\x7f-\x9f]/g, (c) => c === "'" && quote !== "'" ? c
+    : stringEscapes[c] || `\\x${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+  return quote + escaped + quote;
+}
+
+const formatNumber = (value) => Object.is(value, -0) ? "-0" : String(value);
+
+// Accessors are described rather than called: printing an object must not run its getters.
+function formatProperty(object, key, options, seen, depth) {
+  const descriptor = Object.getOwnPropertyDescriptor(object, key);
+  if (descriptor && descriptor.get) return descriptor.set ? "[Getter/Setter]" : "[Getter]";
+  if (descriptor && descriptor.set) return "[Setter]";
+  return formatValue(descriptor ? descriptor.value : object[key], options, seen, depth);
+}
+
+// `object[key]` for the parts of an object that inspect() looks at itself, taking an accessor for a missing value.
+function dataProperty(object, key) {
+  for (let owner = object; owner !== null; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    if (descriptor) return descriptor.value;
+  }
+}
+
+// What a proxy stands for: its innermost target, or null if it has been revoked. Reading through the
+// proxy itself would run its traps.
+function unwrapProxy(value) {
+  for (let target; (target = __node.proxyTarget(value)) !== undefined;) value = target;
+  return value;
+}
+
+// A class can replace its `name` with something that isn't a string, or with a getter that throws.
+function functionName(fn) {
+  try {
+    const { name } = unwrapProxy(fn);
+    return name ? String(name) : "";
+  } catch {
+    return "";
+  }
+}
+
+// The name of the nearest class. An accessor called `constructor`, or one that isn't a function, says nothing.
+function constructorName(object) {
+  for (let owner = object; owner !== null; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
+    const name = descriptor && typeof descriptor.value === "function" && functionName(descriptor.value);
+    if (name) return name;
+  }
+}
+
+const { toString: regExpToString } = RegExp.prototype;
+const { getTime: dateGetTime, toISOString: dateToISOString } = Date.prototype;
+
+// Undefined when `value` only inherits from the class, as `Object.create(Date.prototype)` does.
+function callBuiltIn(method, value) {
+  try {
+    return method.call(value);
+  } catch {}
+}
+
+function formatError(error) {
+  const stack = dataProperty(error, "stack");
+  if (stack && typeof stack === "string") return stack;
+  // Either can be replaced by any value. Converting an object could run its code.
+  const [name = "Error", message = ""] = ["name", "message"].map((key) => {
+    const value = dataProperty(error, key);
+    return value === undefined || Object(value) === value ? undefined : String(value);
+  });
+  return message ? `${name}: ${message}` : name;
+}
+
+// Calls the object's own inspect method, if it has one. Its answer is printed in place of the object
+// unless that is the object itself. Undefined when there is nothing to print instead.
+function formatCustom(value, original, options, seen, depth) {
+  const custom = options.customInspect === false ? undefined : value[inspect.custom];
+  // A class's prototype has the method too, but none of the state that it expects.
+  if (typeof custom !== "function" || dataProperty(value, "constructor")?.prototype === value) return;
+  const remaining = options.depth === null ? null : options.depth - depth;
+  const result = custom.call(original, remaining, { stylize: (text) => text, ...options }, inspect);
+  if (result === original) return;
+  return typeof result === "string" ? result : formatValue(result, options, seen, depth);
+}
+
+const isArrayIndex = (key) => String(key >>> 0) === key;
+
+// The entries of an array, up to `limit` items. A run of empty slots counts as one item.
+function formatEntries(array, limit, options, seen, depth) {
+  const items = [];
+  let index = 0;
+  let filled; // The indexes that hold something, looked up at the first empty slot.
+  let next = 0;
+  while (index < array.length && items.length < limit) {
+    if (Object.prototype.hasOwnProperty.call(array, index)) {
+      items.push(formatProperty(array, index++, options, seen, depth));
+      continue;
+    }
+    filled ??= Object.keys(array).filter(isArrayIndex).map(Number);
+    while (filled[next] < index) next++;
+    const end = filled[next] < array.length ? filled[next] : array.length;
+    items.push(`<${end - index} empty item${end - index > 1 ? "s" : ""}>`);
+    index = end;
+  }
+  const rest = array.length - index;
+  if (rest > 0) items.push(`... ${rest} more item${rest > 1 ? "s" : ""}`);
+  return items;
 }
 
 const mapSizeGetter = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
@@ -34,7 +149,7 @@ const abDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 
 
 // Decimal text of a number or BigInt, in groups of three when `numericSeparator` is set.
 function formatNumeric(value, numericSeparator) {
-  const text = String(value);
+  const text = formatNumber(value);
   const suffix = typeof value === "bigint" ? "n" : "";
   const parts = numericSeparator && /^(-?\d+)(?:\.(\d+))?$/.exec(text);
   if (!parts) return text + suffix; // Also NaN, Infinity and exponent notation.
@@ -46,7 +161,7 @@ function formatNumeric(value, numericSeparator) {
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
-      return depth === 0 ? value : `'${value.replace(/'/g, "\\'")}'`;
+      return quoteString(value);
     case "number":
     case "bigint":
       return formatNumeric(value, options.numericSeparator);
@@ -56,33 +171,43 @@ function formatValue(value, options, seen, depth) {
       return "undefined";
     case "symbol":
       return value.toString();
-    case "function": {
-      const name = value.name ? `: ${value.name}` : " (anonymous)";
-      return `[Function${name}]`;
-    }
   }
   if (value === null) return "null";
 
-  // Custom inspect hook (debug, many libs).
-  if (typeof value[inspect.custom] === "function") {
-    return String(value[inspect.custom](depth, options));
+  const original = value;
+  value = unwrapProxy(value);
+  if (value === null) return "<Revoked Proxy>";
+
+  const custom = formatCustom(value, original, options, seen, depth);
+  if (custom !== undefined) return custom;
+  if (typeof value === "function") {
+    const name = functionName(value);
+    return name ? `[Function: ${name}]` : "[Function (anonymous)]";
   }
-  if (value instanceof Error) return value.stack || `${value.name}: ${value.message}`;
-  if (value instanceof RegExp) return value.toString();
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+  if (value instanceof Error) return formatError(value);
+  if (value instanceof RegExp) {
+    const text = callBuiltIn(regExpToString, value);
+    if (text !== undefined) return text;
+  }
+  if (value instanceof Date) {
+    const time = callBuiltIn(dateGetTime, value);
+    if (time !== undefined) return Number.isNaN(time) ? "Invalid Date" : callBuiltIn(dateToISOString, value);
+  }
   if (typeof Buffer !== "undefined" && Buffer.isBuffer && Buffer.isBuffer(value)) {
     const hex = [...value.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
     return `<Buffer ${hex}${value.length > 50 ? " ..." : ""}>`;
   }
 
   if (seen.has(value)) return "[Circular *1]";
-  if (depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
+  if (options.depth !== null && depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
   seen.add(value);
   try {
-    if (Array.isArray(value)) {
-      const items = Array.prototype.map.call(value, (v) => formatValue(v, options, seen, depth + 1));
+    const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
+    if (typedArray || Array.isArray(value)) {
+      const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
+      const items = formatEntries(value, limit, options, seen, depth + 1);
       for (const key of Object.keys(value)) {
-        if (String(key >>> 0) === key && Number(key) < value.length) continue;
+        if (isArrayIndex(key) && Number(key) < value.length) continue;
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (!descriptor) continue;
         const label = /^[A-Za-z_$][\w$]*$/.test(key) ? key : "'" + key.replace(/'/g, "\\'") + "'";
@@ -90,7 +215,8 @@ function formatValue(value, options, seen, depth) {
           : descriptor.get ? "[Getter]" : "[Setter]";
         items.push(label + ": " + text);
       }
-      return `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
+      const list = items.length === 0 ? "[]" : `[ ${items.join(", ")} ]`;
+      return typedArray ? `${constructorName(value)}(${value.length}) ${list}` : list;
     }
     let mapSize;
     try { mapSize = mapSizeGetter.call(value); } catch {}
@@ -121,13 +247,17 @@ function formatValue(value, options, seen, depth) {
       const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
       return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
     }
-    const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
-    const ctor = value.constructor && value.constructor.name;
+    let keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
+    const symbols = options.showHidden ? [] : Object.getOwnPropertySymbols(value);
+    if (symbols.length > 0) {
+      keys = keys.concat(symbols.filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)));
+    }
+    const ctor = constructorName(value);
     const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
     if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
     const items = keys.map((k) => {
-      const label = typeof k === "symbol" ? `[${k.toString()}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? k : `'${k}'`;
-      return `${label}: ${formatValue(value[k], options, seen, depth + 1)}`;
+      const label = typeof k === "symbol" ? `[${k.toString()}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? k : quoteString(k);
+      return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
     });
     return `${prefix}{ ${items.join(", ")} }`;
   } finally {
@@ -138,6 +268,21 @@ function formatValue(value, options, seen, depth) {
 // ---- format -----------------------------------------------------------------------------------
 
 const formatRegExp = /%[sdifjoOc%]/g;
+
+// Whether `%s` would only reach a built-in toString(), which says less than inspect() does.
+function hasBuiltInToString(value) {
+  value = unwrapProxy(value);
+  if (value === null) return true;
+  const methods = ["toString", Symbol.toPrimitive].filter((key) => typeof value[key] === "function");
+  if (methods.length === 0) return true;
+  const hasOwnMethod = (owner) => methods.some((key) => Object.prototype.hasOwnProperty.call(owner, key));
+  let owner = value;
+  while (owner !== null && !hasOwnMethod(owner)) owner = Object.getPrototypeOf(owner);
+  if (owner === value || owner === null) return false;
+  const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
+  const constructor = descriptor && descriptor.value;
+  return typeof constructor === "function" && globalThis[constructor.name] === constructor;
+}
 
 function formatWithOptions(inspectOptions, ...args) {
   const first = args[0];
@@ -154,13 +299,14 @@ function formatWithOptions(inspectOptions, ...args) {
       switch (match) {
         case "%s":
           if (typeof arg === "number" || typeof arg === "bigint") return formatNumeric(arg, numericSeparator);
-          return typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
+          return typeof arg === "object" && arg !== null && hasBuiltInToString(arg)
+            ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
         case "%d":
-          return formatNumeric(typeof arg === "bigint" ? arg : Number(arg), numericSeparator);
+          return typeof arg === "symbol" ? "NaN" : formatNumeric(typeof arg === "bigint" ? arg : Number(arg), numericSeparator);
         case "%i":
-          return formatNumeric(typeof arg === "bigint" ? arg : parseInt(arg, 10), numericSeparator);
+          return typeof arg === "symbol" ? "NaN" : formatNumeric(typeof arg === "bigint" ? arg : parseInt(arg, 10), numericSeparator);
         case "%f":
-          return formatNumeric(parseFloat(arg), numericSeparator);
+          return typeof arg === "symbol" ? "NaN" : formatNumeric(parseFloat(arg), numericSeparator);
         case "%j":
           try { return JSON.stringify(arg); } catch { return "[Circular]"; }
         case "%o":
@@ -175,7 +321,7 @@ function formatWithOptions(inspectOptions, ...args) {
   }
   for (; a < args.length; a++) {
     const arg = args[a];
-    str += (str ? " " : "") + (typeof arg === "string" ? arg : inspect(arg, inspectOptions));
+    str += (a > 0 ? " " : "") + (typeof arg === "string" ? arg : inspect(arg, inspectOptions));
   }
   return str;
 }
