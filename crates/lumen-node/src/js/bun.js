@@ -2226,7 +2226,16 @@ Object.defineProperty(Bun, "postgres", {
     if (!defaultPostgresClient) {
       const url = process.env.POSTGRES_URL || process.env.PGURL || process.env.PG_URL ||
         (/^postgres(?:ql)?:/i.test(process.env.DATABASE_URL || "") ? process.env.DATABASE_URL : "postgres://localhost/postgres");
-      defaultPostgresClient = new Bun.SQL(url);
+      // Keep the default query tag and its methods while allowing a URL
+      // invocation to construct a separate, independently closable client.
+      defaultPostgresClient = new Proxy(new Bun.SQL(url), {
+        apply(target, receiver, args) {
+          if (typeof args[0] === "string" && /^postgres(?:ql)?:/i.test(args[0])) {
+            return new Bun.SQL(args[0], args[1]);
+          }
+          return Reflect.apply(target, receiver, args);
+        },
+      });
     }
     return defaultPostgresClient;
   },
