@@ -3770,12 +3770,18 @@ impl Interp {
         let mut done = Vec::new();
         self.pending_async_waits.retain(|wait| {
             let outcome = wait.outcome(now);
-            done.extend(outcome.map(|outcome| (wait.promise.clone(), outcome)));
-            outcome.is_none()
+            let waiting = outcome.is_none();
+            done.extend(outcome.map(|outcome| (outcome, wait.promise.clone())));
+            waiting
         });
+        done.sort_by(|(a, _), (b, _)| a.cmp(b));
         let settled = !done.is_empty();
-        for (promise, outcome) in done {
-            self.resolve_promise(&promise, Value::str(outcome));
+        for (outcome, promise) in done {
+            let result = match outcome {
+                AsyncWaitOutcome::Notified(_) => "ok",
+                AsyncWaitOutcome::TimedOut(_) => "timed-out",
+            };
+            self.resolve_promise(&promise, Value::str(result));
         }
         settled
     }

@@ -47,6 +47,41 @@ setTimeout(() => {
 }
 
 #[test]
+fn notified_waits_resolve_in_the_order_they_were_notified() {
+    check(
+        "notify-order",
+        r#"
+const a = new Int32Array(new SharedArrayBuffer(8));
+for (const i of [0, 1]) {
+  Atomics.waitAsync(a, i, 0).value.then(() => console.log(i));
+}
+Atomics.notify(a, 1);
+Atomics.notify(a, 0);
+setTimeout(() => {}, 50);
+"#,
+        &["1", "0"],
+    );
+}
+
+#[test]
+fn waits_that_time_out_resolve_by_deadline_after_the_notified_ones() {
+    check(
+        "timeout-order",
+        r#"
+const a = new Int32Array(new SharedArrayBuffer(12));
+for (const [i, timeout] of [[0, 20], [1, 10], [2, 5000]]) {
+  Atomics.waitAsync(a, i, 0, timeout).value.then((v) => console.log(i, v));
+}
+const end = Date.now() + 40;
+while (Date.now() < end);
+Atomics.notify(a, 2);
+setTimeout(() => {}, 50);
+"#,
+        &["2 ok", "1 timed-out", "0 timed-out"],
+    );
+}
+
+#[test]
 fn a_wait_times_out_while_the_loop_runs() {
     check(
         "timed-out",

@@ -68,7 +68,8 @@ pub fn monotonic_now_ms() -> f64 {
 
 /// A futex-like wait table for `Atomics.wait`/`notify`, keyed by `(shared-memory id, byte index)`.
 /// Each blocked waiter registers an individual wake handle so `notify` can wake an exact count.
-pub type Waiter = Arc<(Mutex<bool>, Condvar)>;
+/// The handle holds its place in the order of all wakes once it is woken.
+pub type Waiter = Arc<(Mutex<Option<u64>>, Condvar)>;
 fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
     static T: OnceLock<Mutex<HashMap<(u64, usize), Vec<Waiter>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(Default::default()))
@@ -76,7 +77,7 @@ fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
 /// Add a waiter to the list for `(id, index)` without blocking. `Atomics.waitAsync` registers
 /// synchronously, so a notify later in the same job sees it.
 pub fn futex_register(id: u64, index: usize) -> Waiter {
-    let waiter: Waiter = Arc::new((Mutex::new(false), Condvar::new()));
+    let waiter: Waiter = Arc::new((Mutex::new(None), Condvar::new()));
     wait_table()
         .lock()
         .unwrap()
@@ -104,20 +105,23 @@ pub(crate) struct AsyncWait {
     pub(crate) index: usize,
     pub(crate) deadline: Option<std::time::Instant>,
 }
+/// How an `Atomics.waitAsync` ended. The order is the one the promises resolve in: notified waits
+/// as they were notified, then the others as they ran out of time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AsyncWaitOutcome {
+    Notified(u64),
+    TimedOut(std::time::Instant),
+}
 impl AsyncWait {
-    /// What the promise resolves to, or `None` while still waiting.
-    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<&'static str> {
-        if *self.waiter.0.lock().unwrap() {
-            return Some("ok");
+    /// How the wait ended, or `None` while still waiting.
+    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<AsyncWaitOutcome> {
+        if let Some(order) = *self.waiter.0.lock().unwrap() {
+            return Some(AsyncWaitOutcome::Notified(order));
         }
-        if self.deadline.is_none_or(|deadline| deadline > now) {
-            return None;
-        }
-        Some(if futex_unregister(&self.waiter, self.id, self.index) {
-            "timed-out"
-        } else {
-            "ok"
-        })
+        let deadline = self.deadline.filter(|deadline| *deadline <= now)?;
+        // Off the list already: another thread's notify is about to set the order.
+        futex_unregister(&self.waiter, self.id, self.index)
+            .then_some(AsyncWaitOutcome::TimedOut(deadline))
     }
 }
 impl Drop for AsyncWait {
@@ -144,7 +148,7 @@ pub fn futex_block(
         Some(dur) => {
             let deadline = std::time::Instant::now() + dur;
             loop {
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 let now = std::time::Instant::now();
@@ -153,7 +157,7 @@ pub fn futex_block(
                 }
                 let (g, res) = cvar.wait_timeout(woken, deadline - now).unwrap();
                 woken = g;
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 if res.timed_out() {
@@ -162,7 +166,7 @@ pub fn futex_block(
             }
         }
         None => loop {
-            if *woken {
+            if woken.is_some() {
                 break true;
             }
             woken = cvar.wait(woken).unwrap();
@@ -176,6 +180,7 @@ pub fn futex_block(
 }
 /// Wake up to `max` (`<0` ⇒ all) waiters on `(id, index)`, returning how many were woken.
 pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let to_wake: Vec<Waiter> = {
         let mut t = wait_table().lock().unwrap();
         if let Some(v) = t.get_mut(&(id, index)) {
@@ -192,7 +197,7 @@ pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
     let count = to_wake.len() as u64;
     for w in to_wake {
         let (lock, cvar) = &*w;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap() = Some(ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         cvar.notify_all();
     }
     count
