@@ -542,7 +542,8 @@ fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let result = if recursive {
-        std::fs::create_dir_all(&p)
+        // `create_dir_all` fails on a trailing `.`, which `components` drops.
+        std::fs::create_dir_all(Path::new(&p).components().collect::<std::path::PathBuf>())
     } else {
         std::fs::create_dir(&p)
     };
