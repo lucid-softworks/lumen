@@ -232,7 +232,17 @@ class Writable extends Stream {
       return this;
     }
     if (chunk != null) this.write(chunk, encoding);
-    if (state.ended) return this;
+    if (state.ended) {
+      if (cb && state.finished) {
+        const error = Object.assign(new Error("Cannot call end after a stream was finished"), {
+          code: "ERR_STREAM_ALREADY_FINISHED",
+        });
+        queueMicrotask(() => cb(error));
+      } else if (cb) {
+        this.once("finish", cb);
+      }
+      return this;
+    }
     state.ended = true;
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
@@ -256,6 +266,7 @@ class Writable extends Stream {
     if (!state.corked && state.corkBuffer.length) this._queueBatch(state.corkBuffer.splice(0));
   }
   setDefaultEncoding() { return this; }
+  get writableCorked() { return this._writableState.corked; }
   get writableLength() { return this._writableState.length; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
