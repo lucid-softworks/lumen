@@ -8279,6 +8279,52 @@ fn bytecode_property_inline_cache() {
 }
 
 #[test]
+fn compiled_strict_arguments_with_formals() {
+    let src = r#"
+        function read(a, b) {
+            "use strict";
+            var original = arguments[0];
+            a = 8;
+            arguments[1] = 9;
+            return [original, arguments[0], a, b, arguments[1], arguments.length, arguments[2]].join();
+        }
+        function mapped(a) { arguments[0] = 7; return a; }
+        function wrapper(x) {
+            "use strict";
+            return arguments.length < 2 ? x : arguments[1](x);
+        }
+        function drive() {
+            var out;
+            for (var i = 0; i < 100; ++i) {
+                out = read(1, 2, 3) + "|" + read(4) + "|" + wrapper(5) + "|" +
+                    wrapper(5, function(n) { return n + 1; });
+            }
+            return out + "|" + mapped(0);
+        }
+        drive();
+    "#;
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        e.interp.tier_threshold = 0;
+        let Completion::Value(result) = e.eval(src, false).expect("parse") else {
+            panic!("arguments test threw");
+        };
+        assert_eq!(result, "1,1,8,2,9,3,3|4,4,8,,9,1,|5|6|7");
+        let env = e.interp.global_env.clone();
+        for name in ["read", "wrapper"] {
+            let Ok(crate::value::Value::Obj(obj)) = e.interp.get_var(name, &env) else {
+                panic!("expected {name}");
+            };
+            let crate::value::Callable::User(user) = &obj.borrow().call else {
+                panic!("expected user function");
+            };
+            assert!(matches!(user.func.code.get(), Some(Some(_))), "{name}");
+        }
+    }
+}
+
+#[test]
 fn compiled_parameterless_arguments_object() {
     // Parameterless variadic helpers can keep `arguments` in a VM/JIT slot. The object is still
     // fresh per call, exposes the real callee in sloppy code, poisons it in strict code, and
@@ -10961,6 +11007,46 @@ fn array_methods_coerce_primitive() {
         matches!(Engine::new().eval("Array.prototype.indexOf.call(null,1)", false), Ok(Completion::Throw{ref name,..}) if name=="TypeError")
     );
 }
+#[test]
+fn string_match_rechecks_flags_exec_and_symbol_overrides() {
+    assert_eq!(
+        run(r#"
+            var re = /(b)/y, log = "";
+            re.lastIndex = 1;
+            var m = "abc".match(re);
+            log += m[1] + m.index + re.lastIndex + RegExp.$1;
+            Object.defineProperty(re, "flags", {get() { log += "f"; return ""; }});
+            re.exec = function(s) { log += s; return null; };
+            "abc".match(re);
+            re[Symbol.match] = function(s) { return s + "!"; };
+            log + "z".match(re)
+        "#),
+        "b12bfabcz!"
+    );
+}
+
+#[test]
+fn dense_concat_preserves_identity_and_observable_fallback_order() {
+    assert_eq!(
+        run(r#"
+            var obj = {}, a = [obj], b = [2, 3], c = a.concat([], b);
+            b[0] = 4;
+            var log = "";
+            Object.defineProperty(a, "constructor", { get() {
+                log += "C";
+                return { get [Symbol.species]() { log += "S"; return Array; } };
+            }});
+            Object.defineProperty(b, Symbol.isConcatSpreadable, { get() {
+                log += "B"; a[0] = null; return true;
+            }});
+            Object.defineProperty(b, 1, { get() { log += "I"; return 5; } });
+            var d = a.concat(b);
+            [c[0] === obj, c[1], c.length, d[0] === obj, d[1], d[2], log].join();
+        "#),
+        "true,2,3,true,4,5,CSBI"
+    );
+}
+
 #[test]
 fn array_concat_slice_holes() {
     assert_eq!(run("[1,,3].concat([4]).hasOwnProperty(1)"), "false");
@@ -19083,6 +19169,45 @@ fn jit_closure_names_and_constructor_fields_are_instance_local() {
         ),
         "changed/Item/false/false/true/true/499/498/true/true"
     );
+}
+
+#[test]
+fn closure_fields_survive_collection_and_prototype_materialization() {
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+            function factory(i) {
+                var C = function(x) { this.x = x + i; };
+                C.id = i;
+                C.label = "item" + i;
+                C.active = true;
+                return C;
+            }
+            var last, previous;
+            for (var i = 0; i < 100; i++) { previous = last; last = factory(i); }
+            "#,
+            false,
+        )
+        .unwrap();
+    engine.interp.gc_collect();
+    let result = engine
+        .eval(
+            r#"
+        var keys = Object.getOwnPropertyNames(last);
+        var p = last.prototype;
+        last.ref = previous;
+        delete last.active;
+        [keys.join(), last.label, last.id, last.ref.id, last.active,
+         p.constructor === last, p !== previous.prototype, (new last(7)).x].join("/");
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if
+        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]

@@ -100,19 +100,46 @@ struct FunctionEntries {
     owner: std::rc::Weak<std::cell::RefCell<Object>>,
     function: Rc<crate::ast::Function>,
     object_proto: Gc,
-    name: Option<Value>,
-    ready: OnceCell<Vec<Entry>>,
+    fields: FunctionFields,
+    ready: OnceCell<Box<[Entry]>>,
+}
+
+// Keep the common undecorated closure allocation-free. Once a creation
+// cache appends fields, keep the three standard descriptors in the same
+// vector, leaving the prototype placeholder untouched until observation.
+#[cfg(target_arch = "x86_64")]
+enum FunctionFields {
+    Initial(Option<Value>),
+    Extended(Vec<Entry>),
 }
 
 #[cfg(target_arch = "x86_64")]
 impl FunctionEntries {
+    fn len(&self) -> usize {
+        match &self.fields {
+            FunctionFields::Initial(_) => 3,
+            FunctionFields::Extended(fields) => fields.len(),
+        }
+    }
+
+    fn fields(&self, capacity: usize) -> Vec<Entry> {
+        match &self.fields {
+            FunctionFields::Initial(name) => {
+                let mut fields = Vec::with_capacity(capacity);
+                fields.extend_from_slice(&self.function.fn_maps.get().unwrap().0.entries);
+                if let Some(name) = name {
+                    fields[1].1.set_value(name.clone());
+                }
+                fields
+            }
+            FunctionFields::Extended(fields) => fields.clone(),
+        }
+    }
+
     fn materialize(&self) -> &[Entry] {
         self.ready.get_or_init(|| {
-            let (map, proto) = self.function.fn_maps.get().unwrap();
-            let mut entries = map.entries.to_vec();
-            if let Some(name) = &self.name {
-                entries[1].1.set_value(name.clone());
-            }
+            let (_, proto) = self.function.fn_maps.get().unwrap();
+            let mut entries = self.fields(3);
             let mut props = proto.as_ref().unwrap().clone();
             props.entries[0]
                 .1
@@ -120,7 +147,7 @@ impl FunctionEntries {
             let prototype =
                 Object::new_with_parts(Some(self.object_proto.clone()), props, Exotic::None);
             entries[2].1.set_value(Value::Obj(prototype));
-            entries
+            entries.into_boxed_slice()
         })
     }
 }
@@ -187,6 +214,10 @@ impl Pending {
 
 #[cfg(target_arch = "x86_64")]
 impl Props {
+    #[cfg(lumen_x64)]
+    pub(crate) fn readable_function_fields(&self) -> bool {
+        matches!(&self.entries.storage, Storage::Function(f) if f.ready.get().is_some())
+    }
     pub(in crate::value) fn has_eager_entries(&self) -> bool {
         matches!(self.entries.storage, Storage::Inline(_) | Storage::Heap(_))
     }
@@ -228,7 +259,7 @@ impl Props {
             owner: Rc::downgrade(owner),
             function,
             object_proto,
-            name,
+            fields: FunctionFields::Initial(name),
             ready: OnceCell::new(),
         });
     }
@@ -237,8 +268,13 @@ impl Props {
         if let Storage::Graph(g) = &self.entries.storage {
             return Some(g.keys.iter().map(|k| &**k).collect());
         }
-        if matches!(self.entries.storage, Storage::Function(_)) {
-            return Some(vec!["length", "name", "prototype"]);
+        if let Storage::Function(f) = &self.entries.storage {
+            return Some(match &f.fields {
+                FunctionFields::Initial(_) => vec!["length", "name", "prototype"],
+                FunctionFields::Extended(fields) => {
+                    fields.iter().take(4).map(|(k, _)| &**k).collect()
+                }
+            });
         }
         let Storage::Pending(p) = &self.entries.storage else {
             return None;
@@ -320,8 +356,8 @@ impl Entries {
             if let Storage::Graph(g) = &self.storage {
                 return g.keys.len();
             }
-            if matches!(self.storage, Storage::Function(_)) {
-                return 3;
+            if let Storage::Function(f) = &self.storage {
+                return f.len();
             }
             if let Storage::Pending(p) = &self.storage {
                 return p.template.fields.len();
@@ -367,7 +403,7 @@ impl Entries {
             self.storage = Storage::Heap(v);
         } else if let Storage::Function(f) = &mut self.storage {
             f.materialize();
-            let v = f.ready.take().unwrap();
+            let v = f.ready.take().unwrap().into_vec();
             self.len = v.len();
             self.storage = Storage::Heap(v);
         } else if let Storage::Pending(p) = &mut self.storage {
@@ -385,7 +421,7 @@ impl Entries {
             Storage::Heap(v) => v.capacity(),
             Storage::Suffix(v) => v.len(),
             Storage::Pending(p) => p.template.fields.len(),
-            Storage::Function(_) => 3,
+            Storage::Function(f) => f.len(),
             Storage::Graph(g) => g.keys.len(),
         }
     }
@@ -406,6 +442,20 @@ impl Entries {
 
     #[cold]
     fn grow_and_push(&mut self, item: Entry) {
+        // Only primitive data can stay deferred: the GC and iterative drop
+        // walks may skip an unobserved function's properties.
+        if let Storage::Function(f) = &mut self.storage {
+            if f.ready.get().is_none() && !item.1.accessor() && item.1.with_object(|_| ()).is_none()
+            {
+                if let FunctionFields::Initial(_) = f.fields {
+                    f.fields = FunctionFields::Extended(f.fields(6));
+                }
+                if let FunctionFields::Extended(fields) = &mut f.fields {
+                    fields.push(item);
+                    return;
+                }
+            }
+        }
         if matches!(
             self.storage,
             Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
@@ -600,6 +650,37 @@ impl Drop for Entries {
 mod tests {
     use super::*;
     use crate::value::Value;
+
+    #[test]
+    fn cached_primitive_appends_keep_function_prototype_deferred() {
+        let mut engine = crate::Engine::new();
+        engine
+            .eval(
+                "function make(x) { return function() { return x; }; } var f = make(1);",
+                false,
+            )
+            .unwrap();
+        let env = engine.interp.global_env.clone();
+        let Ok(Value::Obj(f)) = engine.interp.get_var("f", &env) else {
+            panic!("missing closure");
+        };
+        let mut object = f.borrow_mut();
+        let props = &mut object.props;
+        for key in ["first", "second"] {
+            let (key, shape) = super::super::shapes::named_transition(props.shape, key);
+            props.append_new(key, Property::plain(Value::Num(42.0)), shape);
+        }
+        assert_eq!(props.entries.len(), 5);
+        assert!(matches!(&props.entries.storage, Storage::Function(f) if f.ready.get().is_none()));
+        assert!(matches!(
+            props.get("second").unwrap().value(),
+            Value::Num(42.0)
+        ));
+        assert!(matches!(
+            props.get("prototype").unwrap().value(),
+            Value::Obj(_)
+        ));
+    }
 
     #[test]
     fn moves_clones_spills_and_removals_balance_ownership() {
