@@ -91,6 +91,34 @@ function stringFromBytes(bytes, enc, start, end) {
   }
 }
 
+function searchBytes(buf, value, offset, encoding, reverse) {
+  if (typeof offset === "string") {
+    encoding = offset;
+    offset = undefined;
+  }
+  offset = Number(offset);
+  if (Number.isNaN(offset)) offset = reverse ? buf.length : 0;
+  offset = Math.trunc(offset);
+  if (typeof value === "number") {
+    const search = reverse ? Uint8Array.prototype.lastIndexOf : Uint8Array.prototype.indexOf;
+    return search.call(buf, value & 255, offset);
+  }
+  if (typeof value === "string") value = bytesFromString(value, encoding);
+  if (!(value instanceof Uint8Array)) throw new TypeError("Expected a string, number or Uint8Array");
+  if (offset < 0) offset += buf.length;
+  if (!value.length) return Math.max(0, Math.min(offset, buf.length));
+  const last = buf.length - value.length;
+  const step = normEncoding(encoding) === "utf16le" ? 2 : 1;
+  let i = reverse ? Math.min(offset, last) : Math.max(offset, 0);
+  i = Math.floor(i / step) * step;
+  for (; i >= 0 && i <= last; i += reverse ? -step : step) {
+    let j = 0;
+    while (j < value.length && buf[i + j] === value[j]) j++;
+    if (j === value.length) return i;
+  }
+  return -1;
+}
+
 class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
@@ -179,6 +207,15 @@ class Buffer extends Uint8Array {
   }
   slice(start, end) {
     return this.subarray(start, end);
+  }
+  indexOf(value, offset, encoding) {
+    return searchBytes(this, value, offset, encoding, false);
+  }
+  lastIndexOf(value, offset, encoding) {
+    return searchBytes(this, value, offset, encoding, true);
+  }
+  includes(value, offset, encoding) {
+    return this.indexOf(value, offset, encoding) !== -1;
   }
   equals(other) {
     if (!(other instanceof Uint8Array) || other.length !== this.length) return false;
