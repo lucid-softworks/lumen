@@ -1,8 +1,8 @@
 //! A pragmatic WHATWG-URL subset: absolute parsing, relative resolution, special-scheme
 //! default ports, path normalization. Deliberately NOT implemented yet (each is a visible
-//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected), full
-//! percent-encode sets (existing escapes pass through untouched), file-URL windows drive
-//! quirks.
+//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected),
+//! percent-encode sets outside the path and for `file:` paths (existing escapes pass through
+//! untouched), file-URL windows drive quirks.
 
 /// Parsed components. `port` is `None` when absent or the scheme default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,17 +74,25 @@ impl Url {
 /// `input` parsed on its own, or resolved against `base` when relative.
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
-    if let Some(url) = try_parse_absolute(input)? {
-        return Ok(url);
-    }
-    let Some(base) = base else {
-        return Err(format!(
-            "invalid URL '{input}' (relative, and no base given)"
-        ));
+    let mut url = match (try_parse_absolute(input)?, base) {
+        (Some(url), _) => url,
+        (None, Some(base)) => {
+            let base = try_parse_absolute(base.trim())?
+                .ok_or_else(|| format!("invalid base URL '{base}'"))?;
+            resolve(input, base)?
+        }
+        (None, None) => {
+            return Err(format!(
+                "invalid URL '{input}' (relative, and no base given)"
+            ));
+        }
     };
-    let base =
-        try_parse_absolute(base.trim())?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
-    resolve(input, base)
+    // An opaque path (`mailto:a@b`) has its own rules. The module loader, workers and
+    // `fileURLToPath` read a `file:` path as it is, so it has to stay unescaped.
+    if url.scheme != "file" && url.path.starts_with('/') {
+        url.path = encode_path(&url.path);
+    }
+    Ok(url)
 }
 
 /// `Some(url)` when input has a scheme, `None` when it's relative.
@@ -242,6 +250,35 @@ fn normalize_path(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// Escape the characters of the path percent-encode set. Existing escapes are kept, and tabs and
+/// newlines are dropped, as they are anywhere in a URL.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '\t' | '\n' | '\r' => {}
+            ' '
+            | '"'
+            | '#'
+            | '<'
+            | '>'
+            | '?'
+            | '^'
+            | '`'
+            | '{'
+            | '}'
+            | '\0'..='\x1f'
+            | '\x7f'.. => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// RFC 3986-style relative resolution against an already-parsed base.
 fn resolve(input: &str, base: Url) -> Result<Url, String> {
     if let Some(rest) = input.strip_prefix("//") {
@@ -329,6 +366,23 @@ mod tests {
         assert_eq!(p("http://x.com/a/b/").path, "/a/b/");
         assert_eq!(p("http://x.com/a/b/..").path, "/a/");
         assert_eq!(p("http://x.com/a/.").path, "/a/");
+    }
+
+    #[test]
+    fn paths_are_percent_encoded() {
+        assert_eq!(
+            p("http://x.com/a^b?c^d#e^f").href(),
+            "http://x.com/a%5Eb?c^d#e^f"
+        );
+        assert_eq!(
+            p("http://x.com/a \"<>`{}é/|~'[]").path,
+            "/a%20%22%3C%3E%60%7B%7D%C3%A9/|~'[]"
+        );
+        assert_eq!(p("http://x.com/%5e%zz/a\t\nb\x01c").path, "/%5e%zz/ab%01c");
+        assert_eq!(p("foo:/a^b").href(), "foo:/a%5Eb");
+        assert_eq!(p("foo:a^b").href(), "foo:a^b");
+        let resolved = parse("c^d", Some("http://x.com/a^b/")).unwrap();
+        assert_eq!(resolved.path, "/a%5Eb/c%5Ed");
     }
 
     #[test]
