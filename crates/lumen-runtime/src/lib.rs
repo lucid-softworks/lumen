@@ -505,7 +505,18 @@ impl Runtime {
             .unwrap_or_else(|_| std::path::PathBuf::from(path))
             .to_string_lossy()
             .into_owned();
-        self.eval_module(&source, &key).map(|_| ())
+        let result = self.eval_module(&source, &key).map(|_| ());
+        if result.is_err() {
+            if let Err(error) = self.engine.module_namespace(&key) {
+                let ctx = self.engine.ctx();
+                if ctx.is_error_value(&error) {
+                    if let Ok(Value::Str(stack)) = ctx.member_get(&error, "stack") {
+                        return Err(stack.to_string());
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// Compile the entry without executing application code.

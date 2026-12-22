@@ -98,6 +98,8 @@ pub enum NsBinding {
 /// A parsed + linked module: its body, scope, namespace object, resolved export tables, and
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
+    statement_lines: Vec<u32>,
+    importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,
     env: Env,
@@ -403,10 +405,21 @@ impl Interp {
             .put(ModuleSourceTransform { matches, transform });
     }
 
-    fn parse_module_source(&mut self, key: &str, source: String) -> Result<Vec<Stmt>, Abrupt> {
-        let parse = |ctx: &mut Self, text: &str| {
-            ctx.parse_cached(text, true)
-                .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
+    fn parse_module_source(
+        &mut self,
+        key: &str,
+        source: String,
+        lines: &mut Vec<u32>,
+    ) -> Result<Vec<Stmt>, Abrupt> {
+        let mut parse = |ctx: &mut Self, text: &str| {
+            // Cached bodies predate statement metadata. Keep the file frame
+            // when a line is unavailable instead of inventing a position.
+            if ctx.compile_cache.is_some() {
+                ctx.parse_cached(text, true)
+            } else {
+                crate::parser::parse_module_with_lines(text, Some(lines))
+            }
+            .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
         };
         #[cfg(feature = "embed")]
         if let Some(hook) = self
@@ -445,7 +458,8 @@ impl Interp {
             Some(s) => s,
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
-        let body = Rc::new(self.parse_module_source(key, src)?);
+        let mut lines = Vec::new();
+        let body = Rc::new(self.parse_module_source(key, src, &mut lines)?);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
@@ -483,6 +497,7 @@ impl Interp {
         }
 
         self.register_body(key, body, resolved, dep_keys);
+        self.module_recs.get_mut(key).unwrap().statement_lines = lines;
         // Recurse: parse each dependency (fetched during specifier resolution above).
         for (canon, dsrc) in dep_srcs {
             if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
@@ -548,6 +563,8 @@ impl Interp {
         self.module_recs.insert(
             key.to_string(),
             ModuleRec {
+                statement_lines: Vec::new(),
+                importer: None,
                 native: None,
                 body: body.clone(),
                 env: env.clone(),
@@ -1177,6 +1194,52 @@ impl Interp {
         deps.iter().all(|d| self.ready_for_sync(d, seen))
     }
 
+    /// Prepend the failing top-level statement and the static import chain.
+    /// Work on native frames only, without invoking user-defined stack getters.
+    pub(crate) fn add_module_frames(&self, error: &Value, key: &str, index: usize) {
+        let Some(obj) = error.as_obj() else { return };
+        let Some(limit) = self.error_stack_limit() else {
+            return;
+        };
+        let mut object = obj.borrow_mut();
+        let crate::value::Exotic::Error(frames) = &mut object.exotic else {
+            return;
+        };
+        let Some(names) = frames.as_mut() else { return };
+        let mut trace = Vec::new();
+        let mut current = key;
+        let mut position = index;
+        while trace.len() < limit {
+            let rec = &self.module_recs[current];
+            let frame = match rec.statement_lines.get(position) {
+                Some(line) => format!("{current}:{line}"),
+                None => current.to_owned(),
+            };
+            trace.push(Some(Rc::<str>::from(frame)));
+            let Some(parent) = rec.importer.as_deref() else {
+                break;
+            };
+            let caller = &self.module_recs[parent];
+            let Some(idx) = caller.body.iter().position(|stmt| {
+                let spec = match stmt {
+                    Stmt::Import(d) => dep_map_key(&d.source, d.attr_type.as_deref()),
+                    Stmt::ExportNamed {
+                        source: Some(s), ..
+                    }
+                    | Stmt::ExportAll { source: s, .. } => s.to_string(),
+                    _ => return false,
+                };
+                caller.resolved.get(&spec).is_some_and(|dep| dep == current)
+            }) else {
+                break;
+            };
+            current = parent;
+            position = idx;
+        }
+        trace.extend(names.iter().take(limit - trace.len()).cloned());
+        *names = trace.into();
+    }
+
     fn evaluate_module(&mut self, key: &str) -> Result<(), Abrupt> {
         {
             let rec = &self.module_recs[key];
@@ -1238,7 +1301,7 @@ impl Interp {
         let saved_strict = self.strict;
         self.import_meta = Some(meta);
         self.strict = true;
-        let result = self.run_list_with_entry(&body, &env, native);
+        let result = self.run_list_at(&body, &env, native, Some(key));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
 
@@ -1372,6 +1435,10 @@ impl Interp {
             if deferred.contains(dep) {
                 self.defer_async_deps(key, dep, stack, index);
                 continue;
+            }
+            let child = self.module_recs.get_mut(dep).unwrap();
+            if !child.started && !child.evaluated {
+                child.importer = Some(key.to_owned());
             }
             self.inner_module_evaluation_async(dep, stack, index);
             if self.module_recs[dep.as_str()].on_stack {
@@ -1531,7 +1598,7 @@ impl Interp {
                     let saved_strict = i.strict;
                     i.import_meta = Some(meta);
                     i.strict = true;
-                    let result = i.run_list_with_entry(&body, &env, native);
+                    let result = i.run_list_at(&body, &env, native, Some(&module_key));
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
                     match result {
@@ -1581,7 +1648,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.run_list_with_entry(&body, &env, native);
+        let result = self.run_list_at(&body, &env, native, Some(key));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;
