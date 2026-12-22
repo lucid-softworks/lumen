@@ -521,6 +521,20 @@ fn accept_one(
                     head,
                 })
             }
+            Err(msg) if msg == INVALID_HEADER_TOKEN => {
+                // An empty method cannot be a parsed request. Pass the live
+                // socket to JS for clientError or the default 400 response.
+                return AcceptOutcome::Request(Accepted {
+                    stream,
+                    tracked,
+                    peer,
+                    method: String::new(),
+                    url: String::new(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    head: Vec::new(),
+                });
+            }
             Err(msg) => {
                 let _ = write_simple(&stream, 400, "Bad Request", msg.as_bytes());
                 // Keep serving: fall through to accept the next connection.
@@ -528,6 +542,8 @@ fn accept_one(
         }
     }
 }
+
+const INVALID_HEADER_TOKEN: &str = "Invalid header token";
 
 /// Parse a request off the socket: request line, headers, and a Content-Length/chunked body.
 /// Returns the method, URL, headers, body and buffered bytes after the request.
@@ -566,13 +582,21 @@ fn read_request(
         if header_bytes > MAX_HEADER_BYTES {
             return Err("request headers too large".to_string());
         }
-        let line = line.trim_end();
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
         }
-        if let Some(i) = line.find(':') {
-            headers.push((line[..i].to_string(), line[i + 1..].trim().to_string()));
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(INVALID_HEADER_TOKEN.into());
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(INVALID_HEADER_TOKEN.into());
         }
+        headers.push((name.to_string(), value.trim().to_string()));
     }
 
     let host = header(&headers, "host").unwrap_or_else(|| fallback_host.to_string());

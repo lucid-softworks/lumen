@@ -148,23 +148,36 @@
   }
 
   // A simple, real recordable histogram (used by monitorEventLoopDelay and createHistogram).
-  function makeHistogram() {
+  function makeHistogram(capacity = Infinity) {
     let samples = [];
+    let count = 0, min = Infinity, max = -Infinity, mean = 0, m2 = 0;
     return {
-      record(value) { samples.push(Number(value)); },
+      // Keep lifetime statistics online. For continuous monitoring only,
+      // bound the sample window used for percentile queries.
+      record(value) {
+        const n = Number(value);
+        samples[count % capacity] = n;
+        count++;
+        min = Math.min(min, n);
+        max = Math.max(max, n);
+        const delta = n - mean;
+        mean += delta / count;
+        m2 += delta * (n - mean);
+      },
       recordDelta() {},
       enable() { return true; },
       disable() { return true; },
-      reset() { samples = []; },
-      get count() { return samples.length; },
-      get min() { return samples.length ? Math.min(...samples) : 0; },
-      get max() { return samples.length ? Math.max(...samples) : 0; },
-      get mean() { return samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0; },
-      get stddev() {
-        if (samples.length < 2) return 0;
-        const m = samples.reduce((a, b) => a + b, 0) / samples.length;
-        return Math.sqrt(samples.reduce((a, b) => a + (b - m) ** 2, 0) / samples.length);
+      reset() {
+        samples = [];
+        count = mean = m2 = 0;
+        min = Infinity;
+        max = -Infinity;
       },
+      get count() { return count; },
+      get min() { return count ? min : 0; },
+      get max() { return count ? max : 0; },
+      get mean() { return mean; },
+      get stddev() { return count ? Math.sqrt(m2 / count) : 0; },
       get exceeds() { return 0; },
       percentile(p) {
         if (samples.length === 0) return 0;
@@ -203,10 +216,35 @@
     PerformanceObserverEntryList,
     constants,
     createHistogram: () => makeHistogram(),
-    monitorEventLoopDelay: () => {
-      // lumen exposes no loop-lag signal, so this histogram stays empty; enable/disable/reset are
-      // real, the recorded delay is honestly zero.
-      const h = makeHistogram();
+    monitorEventLoopDelay: ({ resolution = 10 } = {}) => {
+      if (typeof resolution !== "number") throw new TypeError("resolution must be a number");
+      if (!Number.isSafeInteger(resolution) || resolution < 1 || resolution > 2147483647) {
+        throw new RangeError("resolution must be a positive timer delay");
+      }
+      const h = makeHistogram(4096);
+      let timer = null;
+      let previous;
+      const sample = () => {
+        if (timer === null) return;
+        const current = now();
+        h.record(Math.round((current - previous) * 1e6));
+        previous = current;
+        // Schedule from the actual firing time so a stall does not produce
+        // a burst of catch-up samples. Monitoring alone must not keep JS alive.
+        timer = setTimeout(sample, resolution).unref();
+      };
+      h.enable = () => {
+        if (timer !== null) return false;
+        previous = now();
+        timer = setTimeout(sample, resolution).unref();
+        return true;
+      };
+      h.disable = () => {
+        if (timer === null) return false;
+        clearTimeout(timer);
+        timer = null;
+        return true;
+      };
       return h;
     },
   });
@@ -486,7 +524,26 @@
   const notEqual = (a, b, m) => { if (a == b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
   const deepEqual = (a, b, m) => { if (!deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepEqual" }); };
   const notDeepEqual = (a, b, m) => { if (deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepEqual" }); };
-  const deepStrictEqual = (a, b, m) => { if (!deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" }); };
+  function prototypeLabel(proto) {
+    if (proto === null) return "null";
+    // Inspect data descriptors only. Formatting a failure must not run
+    // application getters on the compared objects or their constructors.
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    const name = typeof ctor === "function" && Object.getOwnPropertyDescriptor(ctor, "name")?.value;
+    return typeof name === "string" && name ? name + ".prototype" : "anonymous prototype";
+  }
+  const deepStrictEqual = (a, b, m) => {
+    if (deepEq(a, b, true)) return;
+    if (m === undefined && a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+      try {
+        const actual = Object.getPrototypeOf(a), expected = Object.getPrototypeOf(b);
+        if (actual !== expected) {
+          m = "Different prototypes (actual " + prototypeLabel(actual) + ", expected " + prototypeLabel(expected) + ")";
+        }
+      } catch { /* A proxy can refuse inspection. Keep the original assertion failure. */ }
+    }
+    throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" });
+  };
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
@@ -601,8 +658,9 @@
 }
 
 // ---- node:string_decoder ----------------------------------------------------------------------
-// Streaming multibyte-safe decode (a chunk can split a UTF-8 sequence). Backed by TextDecoder's
-// own streaming mode for utf-8; other encodings fall back to Buffer.toString per-chunk.
+// Streaming multibyte-safe decode (a chunk can split a character). Backed by TextDecoder's own
+// streaming mode for utf-8. UTF-16LE and base64 hold incomplete units back for the next chunk;
+// the remaining encodings map every byte on its own, so Buffer.toString per-chunk is enough.
 {
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
@@ -610,17 +668,30 @@
   function StringDecoder(encoding) {
     this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
     this._utf8 = this.encoding === "utf8";
-    if (this._utf8) this._dec = new TextDecoder("utf-8");
+    if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
+    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
+    this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    return Buffer.from(buffer).toString(this.encoding);
+    const bytes = Buffer.from(buffer);
+    if (this._unit === 1) return bytes.toString(this.encoding);
+    const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
+    let end = data.length - (data.length % this._unit);
+    // A high surrogate waits for its low half.
+    if (this._utf16 && end > 0 && (data[end - 1] & 0xfc) === 0xd8) end -= 2;
+    this._pending = Buffer.from(data.subarray(end));
+    return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
     let out = "";
     if (buffer && buffer.length) out += this.write(buffer);
-    if (this._utf8) out += this._dec.decode();
-    return out;
+    if (this._utf8) return out + this._dec.decode();
+    // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
+    const left = this._pending;
+    this._pending = Buffer.alloc(0);
+    return out + left.toString(this.encoding, 0, this._utf16 ? left.length & ~1 : left.length);
   };
   __builtins.set("string_decoder", { StringDecoder });
 }
@@ -637,6 +708,47 @@ __builtins.set("tty", {
 // Track explicit synchronous resource scopes, including nested and bound calls.
 {
   let nextId = 1;
+  // Copy on write so a captured scope can be re-entered independently.
+  let stores = new Map();
+  let enablePropagation;
+  function withStores(next, fn, ...args) {
+    const previous = stores;
+    stores = next;
+    try { return fn(...args); }
+    finally { stores = previous; }
+  }
+  const initHooks = new Set();
+  function createHook(callbacks) {
+    const init = callbacks.init;
+    if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
+    return {
+      init,
+      enable() { if (init) initHooks.add(this); return this; },
+      disable() { initHooks.delete(this); return this; },
+    };
+  }
+  function notifyInit(id, type, trigger, resource) {
+    for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
+  }
+  notifyTimerInit = handle => {
+    if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
+  };
+  function bindContext(fn) {
+    if (typeof fn !== "function") return fn;
+    const captured = stores;
+    return function (...args) {
+      return withStores(captured, Reflect.apply, fn, this, args);
+    };
+  }
+  enablePropagation = () => {
+    if (bindTimerContext) return;
+    // Capture at registration, even for promises settled from another scope.
+    const then = Promise.prototype.then;
+    Promise.prototype.then = function thenWithContext(fulfilled, rejected) {
+      return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
+    };
+    bindTimerContext = bindContext;
+  };
   const root = {};
   let current = null;
   class AsyncResource {
@@ -644,6 +756,7 @@ __builtins.set("tty", {
       this.type = type;
       this._id = nextId++;
       this._trigger = typeof options === "number" ? options : (options.triggerAsyncId ?? current?._id ?? 0);
+      if (initHooks.size) notifyInit(this._id, type, this._trigger, this);
     }
     runInAsyncScope(fn, thisArg, ...args) {
       const previous = current;
@@ -685,13 +798,25 @@ __builtins.set("tty", {
     executionAsyncId: () => current?._id ?? 0,
     triggerAsyncId: () => current?._trigger ?? 0,
     executionAsyncResource: () => current || root,
-    createHook: () => ({ enable() { return this; }, disable() { return this; } }),
+    createHook,
     AsyncLocalStorage: class AsyncLocalStorage {
-      run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
-      getStore() { return this._store; }
-      enterWith(store) { this._store = store; }
-      exit(cb, ...args) { const prev = this._store; this._store = undefined; try { return cb(...args); } finally { this._store = prev; } }
-      disable() { this._store = undefined; }
+      constructor() { enablePropagation?.(); this._key = Symbol(); }
+      static snapshot() {
+        const captured = stores;
+        return (fn, ...args) => withStores(captured, fn, ...args);
+      }
+      run(store, cb, ...args) {
+        return withStores(new Map(stores).set(this._key, store), cb, ...args);
+      }
+      getStore() { return stores.get(this._key); }
+      enterWith(store) { stores = new Map(stores).set(this._key, store); }
+      exit(cb, ...args) { return this.run(undefined, cb, ...args); }
+      disable() {
+        stores = new Map(stores);
+        stores.delete(this._key);
+        // Invalidate values in previously captured scopes too.
+        this._key = Symbol();
+      }
     },
   });
 }

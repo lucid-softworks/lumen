@@ -21,10 +21,6 @@
 
 const __servers = new Map(); // serverId -> { handler, onError, resolveFinished }
 
-// Connection bookkeeping for WebSocket upgrades: each Request delivered by __dispatch carries its
-// connection id under this symbol so Lumen.upgradeWebSocket(request) can hand the socket over.
-const __conn = Symbol("lumen.serve.connection");
-
 // Response.error() has status 0 and cannot be written to an HTTP connection.
 function __isHttpResponse(response) {
   return response instanceof Response && Number.isInteger(response.status)
@@ -55,6 +51,13 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
 }
 
 async function __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
+  if (method === "") {
+    if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
+    await new Promise((resolve, reject) => {
+      __http_server.respond(connId, 400, "Bad Request", [], new Uint8Array(0), resolve, reject);
+    }).catch(() => {});
+    return;
+  }
   let response;
   let conn;
   try {
@@ -62,8 +65,9 @@ async function __handleRequest(entry, connId, method, url, headerPairs, bodyByte
     // The Request constructor rejects a body on GET/HEAD; only attach one otherwise.
     if (method !== "GET" && method !== "HEAD" && bodyBytes !== undefined) init.body = bodyBytes;
     const request = new Request(url, init);
-    conn = { connId, upgraded: false, remoteAddress: remoteHost };
-    request[__conn] = conn;
+    conn = { connId, upgraded: false, remoteAddress: remoteHost, url: request.url,
+      method: request.method, key: request.headers.get("sec-websocket-key") };
+    serverConnections.set(request, conn);
     const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
     if (request.headers.has("upgrade")) {
       info.takeUpgrade = () => {
@@ -123,14 +127,15 @@ async function __handleRequest(entry, connId, method, url, headerPairs, bodyByte
 // After a successful upgrade the serve handler's return value is ignored (the 101 already went
 // out); the request cannot be responded to or upgraded twice.
 function upgradeWebSocket(request, options = {}) {
-  const conn = request ? request[__conn] : undefined;
+  const conn = serverConnections.get(request);
   if (!conn) {
     throw new TypeError("upgradeWebSocket: the request was not delivered by Lumen.serve");
   }
   if (conn.upgraded) throw new Error("upgradeWebSocket: connection already upgraded");
   const upgrade = request.headers.get("upgrade");
   const key = request.headers.get("sec-websocket-key");
-  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key) return null;
+  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key || key !== conn.key ||
+      request.url !== conn.url || request.method !== conn.method) return null;
 
   // Extra response headers: Headers | plain object | [name, value] pairs.
   const pairs = [];
@@ -202,7 +207,8 @@ function serve(a, b) {
   const finished = new Promise((resolve) => {
     resolveFinished = resolve;
   });
-  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false };
+  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false,
+    onInvalidHeader: options[Symbol.for("lumen.http.invalidHeader")] };
   __servers.set(serverId, entry);
 
   const shutdown = () => {
@@ -222,6 +228,7 @@ function serve(a, b) {
   return {
     hostname,
     port: boundPort,
+    get pendingRequests() { return entry.active.size; },
     finished,
     shutdown,
     closeAllConnections() {

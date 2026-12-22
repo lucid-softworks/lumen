@@ -9,7 +9,15 @@ class TextEncoder {
   }
 }
 
+// An own property on a DataView must not move the decoded range outside the view.
+const { apply: dataViewApply } = Reflect;
+const [dataViewBuffer, dataViewOffset, dataViewLength] = ["buffer", "byteOffset", "byteLength"].map(
+  (name) => Object.getOwnPropertyDescriptor(DataView.prototype, name).get,
+);
+
 class TextDecoder {
+  #pending;
+  #seen = false;
   constructor(label = "utf-8", options = {}) {
     const l = String(label).toLowerCase();
     if (l !== "utf-8" && l !== "utf8" && l !== "unicode-1-1-utf-8") {
@@ -20,14 +28,29 @@ class TextDecoder {
     this.fatal = !!options.fatal;
     this.ignoreBOM = !!options.ignoreBOM;
   }
-  decode(input) {
-    if (input === undefined) return "";
+  decode(input = new Uint8Array(0), options = {}) {
+    const stream = !!options?.stream;
     if (input instanceof ArrayBuffer) input = new Uint8Array(input);
     else if (input instanceof DataView) {
-      input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      input = new Uint8Array(
+        dataViewApply(dataViewBuffer, input, []),
+        dataViewApply(dataViewOffset, input, []),
+        dataViewApply(dataViewLength, input, []),
+      );
     }
-    let s = __encoding.decode(input, this.fatal);
-    if (!this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
+    const pending = this.#pending;
+    const seen = this.#seen;
+    this.#pending = undefined;
+    // Decoding throws on a fatal error, which does not restart a stream that has produced text.
+    this.#seen = stream && seen;
+    const result = __encoding.decode(input, this.fatal, stream, pending);
+    let s = result;
+    if (stream) {
+      s = result[0];
+      this.#pending = result[1];
+      this.#seen = seen || s.length > 0;
+    }
+    if (!seen && !this.ignoreBOM && s.charCodeAt(0) === 0xfeff) s = s.slice(1);
     return s;
   }
 }
@@ -54,8 +77,11 @@ function btoa(data) {
 function atob(data) {
   let s = String(data).replace(/[\t\n\f\r ]/g, "");
   if (s.length % 4 === 0) s = s.replace(/==?$/, "");
-  if (s.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(s)) {
-    throw new DOMException("atob: invalid base64", "InvalidCharacterError");
+  if (/[^A-Za-z0-9+/]/.test(s)) {
+    throw new DOMException("Invalid character", "InvalidCharacterError");
+  }
+  if (s.length % 4 === 1) {
+    throw new DOMException("The string to be decoded is not correctly encoded.", "InvalidCharacterError");
   }
   let out = "";
   for (let i = 0; i < s.length; i += 4) {
@@ -70,8 +96,15 @@ function atob(data) {
   return out;
 }
 
-function structuredClone(value) {
-  // No transfer list yet; throws DataCloneError exactly where the spec does.
+const transferBuffer = ArrayBuffer.prototype.transfer;
+function structuredClone(value, options = {}) {
+  const transfers = new Set();
+  for (const buffer of options?.transfer ?? []) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.detached || transfers.has(buffer)) {
+      throw new DOMException("Invalid or duplicate transferable", "DataCloneError");
+    }
+    transfers.add(buffer);
+  }
   const seen = new Map();
   const clone = (v) => {
     if (typeof v === "function" || typeof v === "symbol") {
@@ -89,8 +122,12 @@ function structuredClone(value) {
       seen.set(v, c);
       return c;
     }
-    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
-      const c = new v.constructor(v);
+    if (ArrayBuffer.isView(v)) {
+      // Multiple views must keep their offsets and share one cloned backing store.
+      const buffer = clone(v.buffer);
+      const c = v instanceof DataView
+        ? new DataView(buffer, v.byteOffset, v.byteLength)
+        : new v.constructor(buffer, v.byteOffset, v.length);
       seen.set(v, c);
       return c;
     }
@@ -124,7 +161,10 @@ function structuredClone(value) {
     for (const k of Object.keys(v)) o[k] = clone(v[k]);
     return o;
   };
-  return clone(value);
+  // A failed clone must leave all of the sender's buffers attached.
+  const result = clone(value);
+  for (const buffer of transfers) transferBuffer.call(buffer, 0);
+  return result;
 }
 
 globalThis.TextEncoder = TextEncoder;

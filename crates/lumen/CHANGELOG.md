@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11](https://github.com/lucid-softworks/lumen/compare/v0.1.10...v0.1.11) - 2026-12-22
+
+### Added
+
+- *(lumen)* trace host resources and isolate module state by realm ([#689](https://github.com/lucid-softworks/lumen/pull/689))
+- *(lumen)* support nested execution deadlines and host cancellation ([#688](https://github.com/lucid-softworks/lumen/pull/688))
+- *(module)* register asynchronous hooks for dynamic imports ([#620](https://github.com/lucid-softworks/lumen/pull/620))
+
+### Fixed
+
+- *(vm)* distinguish missing identifiers from undefined sandbox properties ([#696](https://github.com/lucid-softworks/lumen/pull/696))
+- *(esm)* discover named exports from literal CommonJS require spreads ([#693](https://github.com/lucid-softworks/lumen/pull/693))
+- *(vm)* publish script functions and reject conflicting lexical declarations ([#682](https://github.com/lucid-softworks/lumen/pull/682))
+- *(vm)* keep dynamic import callbacks in the evaluated lexical scope ([#676](https://github.com/lucid-softworks/lumen/pull/676))
+- *(intl)* format long Chinese and Japanese Gregorian dates year first ([#666](https://github.com/lucid-softworks/lumen/pull/666))
+- *(engine)* qualify class method frames in error stacks ([#641](https://github.com/lucid-softworks/lumen/pull/641))
+- *(intl)* use zero default fraction digits for AFN ([#612](https://github.com/lucid-softworks/lumen/pull/612))
+- *(cjs)* avoid detecting the main thread as a web worker ([#611](https://github.com/lucid-softworks/lumen/pull/611))
+
+### Performance
+
+- *(engine)* streamline numeric substring calls on ASCII strings ([#652](https://github.com/lucid-softworks/lumen/pull/652))
+- *(engine)* copy large array spreads through packed storage ([#597](https://github.com/lucid-softworks/lumen/pull/597))
+- *(engine)* reclaim deleted Map prefixes during FIFO eviction ([#579](https://github.com/lucid-softworks/lumen/pull/579))
+- *(engine)* borrow computed string keys for object overwrites ([#527](https://github.com/lucid-softworks/lumen/pull/527))
+- *(engine)* reuse the prefix shape after a matching tail delete ([#535](https://github.com/lucid-softworks/lumen/pull/535))
+- *(engine)* dispatch ordinary getters after one prototype walk ([#513](https://github.com/lucid-softworks/lumen/pull/513))
+- *(engine)* forward implicit typed array species constructors directly ([#515](https://github.com/lucid-softworks/lumen/pull/515))
+- *(engine)* update array integrity flags in place ([#514](https://github.com/lucid-softworks/lumen/pull/514))
+- *(engine)* bulk fill non-shared byte views ([#512](https://github.com/lucid-softworks/lumen/pull/512))
+
+### Testing
+
+- *(engine)* track array fill and seal costs side by side ([#634](https://github.com/lucid-softworks/lumen/pull/634))
+
 ## [0.1.10](https://github.com/lucid-softworks/lumen/compare/v0.1.9...v0.1.10) - 2026-12-21
 
 ### Fixed

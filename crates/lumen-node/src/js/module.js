@@ -37,7 +37,7 @@ function loadAsFile(p) {
 }
 
 // Resolve nested require conditions before legacy package entry points.
-function resolveExports(target, select = value => typeof value === "string" ? value : undefined) {
+function resolveExports(target, select = value => typeof value === "string" ? value : undefined, conditions) {
   if (target === null) return null;
   if (typeof target !== "object") return select(target);
   if (Array.isArray(target)) {
@@ -45,7 +45,7 @@ function resolveExports(target, select = value => typeof value === "string" ? va
     let last;
     for (const choice of target) {
       try {
-        const entry = resolveExports(choice, select);
+        const entry = resolveExports(choice, select, conditions);
         if (entry != null) return entry;
         if (entry === null) last = null;
       } catch (error) {
@@ -57,8 +57,8 @@ function resolveExports(target, select = value => typeof value === "string" ? va
     return last;
   }
   for (const key of Object.keys(target)) {
-    if (![".", "require", "node", "module-sync", "default"].includes(key)) continue;
-    const entry = resolveExports(target[key], select);
+    if (![".", "require", "node", "module-sync", "default"].includes(key) && !conditions?.includes(key)) continue;
+    const entry = resolveExports(target[key], select, conditions);
     if (entry !== undefined) return entry;
   }
   return undefined;
@@ -104,22 +104,26 @@ function invalidPackageExportSegment(segment) {
 }
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
-function packageExport(map, key, manifest) {
+function packageExport(map, key, manifest, conditions, imports = false) {
   // Select a valid target before probing the filesystem: a missing file is not a fallback.
   function select(target, capture) {
     return resolveExports(target, value => {
       const entry = typeof value === "string" &&
         (capture === undefined ? value : value.replaceAll("*", () => capture));
+      // Package imports can point to an installed package as well as a local file.
+      if (imports && entry && !entry.startsWith("./") && !/^[.#/\\]/.test(entry) &&
+          !entry.includes(":") && !entry.includes("\\") &&
+          !entry.split("/").some(invalidPackageExportSegment)) return entry;
       if (!entry || !entry.startsWith("./") ||
           entry.slice(2).split(/[\/\\]/).some(invalidPackageExportSegment)) {
         throw Object.assign(new Error(`Invalid package export target in ${manifest}`),
           { code: "ERR_INVALID_PACKAGE_TARGET" });
       }
       return entry;
-    });
+    }, conditions);
   }
-  if (typeof map === "string" || Array.isArray(map) ||
-      !Object.keys(map).some(k => k.startsWith("."))) {
+  if (!imports && (typeof map === "string" || Array.isArray(map) ||
+      !Object.keys(map).some(k => k.startsWith(".")))) {
     return key === "." ? select(map) : null;
   }
   if (Object.hasOwn(map, key)) return select(map[key]);
@@ -162,35 +166,42 @@ function packageExportFilename(root, entry, manifest) {
 }
 
 // Share package exports and legacy file/directory resolution between local and global roots.
-function loadNodeModules(name, start) {
+function loadNodeModules(name, start, conditions, paths) {
   const parts = name.split("/");
   const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
   const key = parts.length ? "./" + parts.join("/") : ".";
+  function exportedFile(root, manifest, map) {
+    const entry = packageExport(map, key, manifest, conditions);
+    if (!entry) {
+      throw Object.assign(new Error("Package subpath '" + key + "' is not exported by " + manifest),
+        { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+    }
+    const target = /[%?#]/.test(entry)
+      ? packageExportFilename(root, entry, manifest)
+      : path.join(root, entry);
+    if (readIfFile(target)) return target;
+    throw Object.assign(new Error("Cannot find module '" + target + "'"), { code: "MODULE_NOT_FOUND" });
+  }
   function inRoot(base) {
     const root = path.join(base, pkg);
     const manifest = path.join(root, "package.json");
     if (__node.isFile(manifest)) {
       const map = JSON.parse(__node.readText(manifest)).exports;
-      if (map != null) {
-        const entry = packageExport(map, key, manifest);
-        if (!entry) {
-          throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
-            { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
-        }
-        const target = /[%?#]/.test(entry)
-          ? packageExportFilename(root, entry, manifest)
-          : path.join(root, entry);
-        if (readIfFile(target)) return target;
-        throw Object.assign(new Error(`Cannot find module '${target}'`), { code: "MODULE_NOT_FOUND" });
-      }
+      if (map != null) return exportedFile(root, manifest, map);
     }
     const candidate = path.join(base, name);
     return loadAsFile(candidate) || loadAsDirectory(candidate);
   }
-  for (const base of nodeModulePaths(start)) {
+  const scope = nearestPackageScope(start);
+  if (scope && scope.config.name === pkg && scope.config.exports != null) {
+    return exportedFile(scope.root, scope.manifest, scope.config.exports);
+  }
+  const roots = paths === undefined ? nodeModulePaths(start) : new Set(paths.flatMap(nodeModulePaths));
+  for (const base of roots) {
     const found = inRoot(base);
     if (found) return found;
   }
+  if (paths?.length === 0) return null;
   for (const base of globalModulePaths()) {
     const found = inRoot(base);
     if (found) return found;
@@ -198,23 +209,44 @@ function loadNodeModules(name, start) {
   return null;
 }
 
+function resolvePackageImport(specifier, fromDir, conditions) {
+  const scope = nearestPackageScope(fromDir);
+  const map = scope?.config.imports;
+  const entry = map && typeof map === "object" && !Array.isArray(map) &&
+    packageExport(map, specifier, scope.manifest, conditions, true);
+  if (!entry) {
+    throw Object.assign(new Error("Package import '" + specifier + "' is not defined"),
+      {code: "ERR_PACKAGE_IMPORT_NOT_DEFINED"});
+  }
+  if (!entry.startsWith("./")) return defaultResolveFilename(entry, scope.root, conditions);
+  const target = packageExportFilename(scope.root, entry, scope.manifest);
+  if (readIfFile(target)) return __node.realpath(target);
+  throw Object.assign(new Error("Cannot find module '" + target + "'"), {code: "MODULE_NOT_FOUND"});
+}
+
 let bundledPaths;
 let bundledBodies;
 
-function defaultResolveFilename(specifier, fromDir) {
-  const bundled = bundledPaths?.get(fromDir)?.get(specifier);
+function defaultResolveFilename(specifier, fromDir, conditions = workerConditions, paths) {
+  if (paths !== undefined && (!Array.isArray(paths) || paths.some(dir => typeof dir !== "string"))) {
+    throw Object.assign(new TypeError("options.paths must be an array of strings"), {code: "ERR_INVALID_ARG_TYPE"});
+  }
+  const bundled = paths === undefined && bundledPaths?.get(fromDir)?.get(specifier);
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
   if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
-    const base = path.resolve(fromDir, specifier);
-    const found = loadAsFile(base) || loadAsDirectory(base);
-    if (found) return __node.realpath(found);
+    for (const dir of paths ?? [fromDir]) {
+      const base = path.resolve(dir, specifier);
+      const found = loadAsFile(base) || loadAsDirectory(base);
+      if (found) return __node.realpath(found);
+    }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
     e.code = "MODULE_NOT_FOUND";
     throw e;
   }
-  const found = loadNodeModules(specifier, fromDir);
+  if (specifier.startsWith("#")) return resolvePackageImport(specifier, fromDir, conditions);
+  const found = loadNodeModules(specifier, fromDir, conditions, paths);
   if (found) return __node.realpath(found);
   const e = new Error(`Cannot find module '${specifier}'`);
   e.code = "MODULE_NOT_FOUND";
@@ -244,8 +276,21 @@ function fileUrlToPath(u) {
   p = p.replace(/^\/([A-Za-z]:)/, "$1");
   return decodeURIComponent(p);
 }
+// The worker bootstrap runs once per realm before its entry point. Snapshot
+// conditions independently of later changes to the public process.execArgv.
+const workerConditions = [];
+function setWorkerConditions(args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--conditions" || arg === "-C") {
+      if (i + 1 < args.length) workerConditions.push(args[++i]);
+    } else if (arg.startsWith("--conditions=") || arg.startsWith("-C=")) {
+      workerConditions.push(arg.slice(arg.indexOf("=") + 1));
+    }
+  }
+}
 function hookConditions() {
-  return ["require", "node", "default"];
+  return ["require", "node", "default", ...workerConditions];
 }
 
 // Compose the registered hooks of one kind around `defaultStep`, newest hook outermost. Each
@@ -291,8 +336,8 @@ function hasHook(kind) {
 // winning url back into the internal filename form ("node:x" or an absolute path).
 function resolveFilename(specifier, fromDir, parentFilename) {
   if (!hasHook("resolve")) return defaultResolveFilename(specifier, fromDir);
-  const defaultStep = (spec, _context) => {
-    const filename = defaultResolveFilename(String(spec), fromDir);
+  const defaultStep = (spec, context) => {
+    const filename = defaultResolveFilename(String(spec), fromDir, context.conditions);
     return {
       url: filename.startsWith("node:") ? filename : pathToFileUrl(filename),
       shortCircuit: true,
@@ -355,6 +400,12 @@ function loadViaHooks(module, filename) {
     conditions: hookConditions(),
     importAttributes: {},
   });
+  // Preserve the plugin object by reference. The ESM wrapper uses
+  // module.exports as its default, including non-JSON values and cycles.
+  if (result.format === "object") {
+    module.exports = result.exports;
+    return true;
+  }
   if (result.source == null) return false; // addon or builtin: extension dispatch handles it
   const source = hookSourceToString(result.source);
   if (result.format === "json") {
@@ -420,7 +471,7 @@ function makeRequire(fromDir, parentModule) {
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
   // (only actual loads do) — verified against `node -e`.
-  require.resolve = (specifier) => defaultResolveFilename(String(specifier), fromDir);
+  require.resolve = (specifier, options) => defaultResolveFilename(String(specifier), fromDir, options?.conditions, options?.paths);
   require.cache = Object.create(null);
   require.main = mainModule;
   Object.defineProperty(require, "cache", {
@@ -649,6 +700,21 @@ function findPackageJSON(specifier, base) {
   }
 }
 
+// A package scope ends at its nearest manifest or a node_modules boundary.
+function nearestPackageScope(start) {
+  let dir = path.resolve(start);
+  while (path.basename(dir) !== "node_modules") {
+    const manifest = path.join(dir, "package.json");
+    if (__node.isFile(manifest)) {
+      return {root: dir, manifest, config: JSON.parse(__node.readText(manifest))};
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 // syncBuiltinESMExports(): a no-op. Node uses it to push CJS monkeypatches of a builtin onto that
 // builtin's ESM named exports. lumen's ESM builtins re-read the live module object at import time
 // (see __esmBuiltin below), so there is nothing to re-sync; returns undefined like Node.
@@ -668,15 +734,64 @@ function setSourceMapsSupport(enabled, options) {
     generatedCode: !!(options && options.generatedCode),
   };
 }
-// A minimal SourceMap: it stores the payload it is given (Node exposes `payload`/`lineLengths`),
-// but lumen decodes no mappings, so findEntry/findOrigin resolve to empty results.
+// Source map v3 stores signed, base64 VLQ deltas. Only the generated
+// column resets at a line break. A missing name is local to its segment.
+const sourceMapEntries = new WeakMap();
+function decodeMappings(payload) {
+  const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const entries = [];
+  let source = 0, line = 0, column = 0, name = 0, generatedLine = 0;
+  for (const row of (payload.mappings || "").split(";")) {
+    let generatedColumn = 0;
+    for (const segment of row.split(",")) {
+      if (!segment) continue;
+      const fields = [];
+      let value = 0, scale = 1;
+      for (const char of segment) {
+        const digit = digits.indexOf(char);
+        if (digit < 0 || scale > 2 ** 30) return [];
+        value += (digit & 31) * scale;
+        if (digit & 32) { scale *= 32; continue; }
+        fields.push((value & 1 ? -1 : 1) * Math.floor(value / 2));
+        value = 0;
+        scale = 1;
+      }
+      if (scale !== 1 || ![1, 4, 5].includes(fields.length)) return [];
+      generatedColumn += fields[0];
+      const entry = {generatedLine, generatedColumn};
+      if (fields.length > 1) {
+        source += fields[1];
+        line += fields[2];
+        column += fields[3];
+        entry.originalSource = payload.sources[source];
+        entry.originalLine = line;
+        entry.originalColumn = column;
+        if (fields.length === 5) entry.name = payload.names?.[name += fields[4]];
+      }
+      entries.push(entry);
+    }
+    generatedLine++;
+  }
+  return entries;
+}
+
 function SourceMap(payload, opts) {
   const lineLengths = (opts && opts.lineLengths) || [];
   Object.defineProperty(this, "payload", { enumerable: true, get: () => payload });
   Object.defineProperty(this, "lineLengths", { enumerable: true, get: () => lineLengths });
 }
-SourceMap.prototype.findEntry = function () {
-  return {};
+SourceMap.prototype.findEntry = function (line, column) {
+  if (!sourceMapEntries.has(this)) sourceMapEntries.set(this, decodeMappings(this.payload));
+  const entries = sourceMapEntries.get(this);
+  let lo = 0, hi = entries.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const entry = entries[mid];
+    if (entry.generatedLine < line || (entry.generatedLine === line && entry.generatedColumn <= column)) {
+      lo = mid + 1;
+    } else hi = mid;
+  }
+  return lo ? { ...entries[lo - 1] } : {};
 };
 SourceMap.prototype.findOrigin = function () {
   return {};
@@ -737,9 +852,75 @@ function registerHooks(hooks) {
   };
 }
 
-// The async loader-thread hook machinery remains unavailable. For sync hooks, use registerHooks.
-function register() {
-  throw new Error("node:module register() (async ESM loader hooks) is not supported in lumen; module.registerHooks (the sync API) is");
+// Async hooks run in this realm. The engine hands dynamic imports back to
+// the chain, then links the returned source under its canonical cache key.
+const importHooks = [];
+function asyncChain(hooks, kind, fallback) {
+  let next = fallback;
+  for (const entry of hooks) {
+    if (!entry.loader[kind]) continue;
+    const previous = next;
+    next = async (input, context) => {
+      let delegated = false;
+      const result = await entry.loader[kind](input, context, (value, ctx = context) => {
+        delegated = true;
+        return previous(value, ctx);
+      });
+      if (!delegated && result?.shortCircuit !== true) {
+        const error = new Error(kind + " hook must call next or short circuit");
+        error.code = "ERR_LOADER_CHAIN_INCOMPLETE";
+        throw error;
+      }
+      return result;
+    };
+  }
+  return next;
+}
+async function runImportHooks(specifier, parentURL) {
+  const hooks = importHooks.slice();
+  for (const entry of hooks) await entry.ready;
+  const sources = new Map();
+  function fetchSource(name, parent) {
+    const [key, source] = __fetchImportSource(name, parent);
+    const url = key.startsWith("node:") ? key : pathToFileUrl(key);
+    sources.set(url, {key, source});
+    return {url, format: key.startsWith("node:") ? "builtin" : "module"};
+  }
+  const resolve = asyncChain(hooks, "resolve", async (name, ctx) => fetchSource(name, ctx.parentURL));
+  const context = {parentURL, conditions:["node", "import", "default"], importAttributes:{}};
+  const {url, format} = await resolve(specifier, context);
+  if (typeof url !== "string") throw new TypeError("resolve hook must return a URL");
+  const load = asyncChain(hooks, "load", async name => {
+    const canonical = sources.has(name) ? name : fetchSource(name, parentURL).url;
+    return {format: canonical.startsWith("node:") ? "builtin" : "module", source: sources.get(canonical).source};
+  });
+  const result = await load(url, {format, importAttributes:context.importAttributes});
+  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
+  if (result.format !== "module" && result.format !== "builtin") {
+    throw new TypeError("Unsupported loader format: " + result.format);
+  }
+  if (result.source == null) throw new TypeError("load hook must return module source");
+  const source = typeof result.source === "string" ? result.source : new TextDecoder().decode(result.source);
+  return __importSource(key, source);
+}
+function register(specifier, parentURL, options = {}) {
+  if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+    options = parentURL;
+    parentURL = options.parentURL;
+  }
+  const base = String(parentURL || pathToFileUrl(process.cwd() + "/"));
+  const name = String(specifier);
+  const parentPath = fileUrlToPath(base);
+  const directory = base.endsWith("/") ? parentPath : path.dirname(parentPath);
+  const filename = name.startsWith("file://") ? fileUrlToPath(name) : defaultResolveFilename(name, directory);
+  const loader = __requireEsm(filename);
+  if (!loader) throw new TypeError("register requires an ES module loader");
+  for (const key of ["initialize", "resolve", "load"]) {
+    if (loader[key] !== undefined && typeof loader[key] !== "function") throw new TypeError(key + " must be a function");
+  }
+  const ready = loader.initialize?.(options.data);
+  importHooks.push({loader, ready});
+  __registerImportHook(runImportHooks);
 }
 const stripTypeScriptTypes = globalThis.__lumenStripTypeScriptTypes;
 

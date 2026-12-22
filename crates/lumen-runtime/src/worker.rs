@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use lumen_host::{ops, CompletionSender, Ctx, Extension, TaskId, TaskRegistry, Value};
 
@@ -59,6 +59,86 @@ enum ToMain {
 pub(crate) struct WorkerRegistry {
     next: u64,
     workers: HashMap<u64, WorkerEntry>,
+    broadcasts: BroadcastHub,
+    subscriptions: HashMap<TaskId, Arc<Subscription>>,
+    realm: u64,
+}
+
+// A runtime and its descendants share only Send handles. Weak entries let
+// dropping a worker release its subscriptions even without explicit close().
+type BroadcastHub = Arc<Mutex<Vec<Weak<Subscription>>>>;
+
+struct Subscription {
+    realm: u64,
+    name: String,
+    sender: CompletionSender,
+    task: TaskId,
+}
+
+fn subscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Str(name), callback, ..] = args else {
+        return Err(ctx.make_error("TypeError", "invalid broadcast subscription"));
+    };
+    let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
+    let tasks = ctx.host_mut::<TaskRegistry>().unwrap();
+    let task = tasks.register(callback.clone(), None, |_, _| unreachable!("updates only"));
+    tasks.set_unref(task);
+    let reg = registry(ctx);
+    let sub = Arc::new(Subscription {
+        realm: reg.realm,
+        name: name.to_string(),
+        sender,
+        task,
+    });
+    let mut hub = reg.broadcasts.lock().unwrap();
+    hub.retain(|entry| entry.strong_count() > 0);
+    hub.push(Arc::downgrade(&sub));
+    reg.subscriptions.insert(task, sub);
+    Ok(Value::Num(task as f64))
+}
+
+fn unsubscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(Value::Num(id)) = args.first() {
+        let task = *id as TaskId;
+        if registry(ctx).subscriptions.remove(&task).is_some() {
+            ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn broadcast(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Num(id), data, ..] = args else {
+        return Ok(Value::Undefined);
+    };
+    let reg = registry(ctx);
+    let Some(source) = reg.subscriptions.get(&(*id as TaskId)) else {
+        return Ok(Value::Undefined);
+    };
+    // The web implementation already dispatches to local peers.
+    let peers: Vec<_> = reg
+        .broadcasts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|peer| peer.realm != source.realm && peer.name == source.name)
+        .collect();
+    if peers.is_empty() {
+        return Ok(Value::Undefined);
+    }
+    let bytes = Arc::new(
+        ctx.typed_array_bytes(data)
+            .ok_or_else(|| ctx.make_error("TypeError", "invalid broadcast data"))?,
+    );
+    for peer in peers {
+        let bytes = bytes.clone();
+        peer.sender.post(peer.task, false, move |ctx, callback| {
+            let data = ctx.make_uint8array(&bytes)?;
+            ctx.invoke(callback, Value::Undefined, &[data]).map(|_| ())
+        });
+    }
+    Ok(Value::Undefined)
 }
 
 struct WorkerEntry {
@@ -94,12 +174,13 @@ struct MainInboxResult {
 
 /// What the spawned thread needs to build and run the worker realm.
 struct WorkerSpec {
+    broadcasts: BroadcastHub,
     /// The entry: a path, or the source itself when `is_eval`.
     entry: String,
     is_module: bool,
     is_node: bool,
     is_eval: bool,
-    /// Structured-clone bytes of `{ workerData, argv, env, envData, entry }` (node mode).
+    /// Structured-clone bytes of the web or Node worker initialization options.
     init: Option<Vec<u8>>,
     thread_id: u64,
 }
@@ -165,6 +246,7 @@ fn op_worker_spawn_with(
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
 
     let spec = WorkerSpec {
+        broadcasts: registry(ctx).broadcasts.clone(),
         entry,
         is_module,
         is_node,
@@ -399,6 +481,9 @@ fn run_worker(
     interrupt: Arc<AtomicBool>,
 ) {
     let mut rt = Runtime::new();
+    let reg = registry(rt.engine().ctx());
+    reg.broadcasts = spec.broadcasts.clone();
+    reg.realm = spec.thread_id;
     rt.engine().set_interrupt_flag(Arc::clone(&interrupt));
     lumen_host::install(rt.engine(), &[worker_scope_extension()]);
     rt.engine().ctx().op_state().put(WorkerSelf {
@@ -413,14 +498,16 @@ fn run_worker(
     // The per-realm bootstrap: DedicatedWorkerGlobalScope for web workers, the worker_threads
     // wiring (parentPort/workerData/threadId/process patches) for node workers. Evaluated only in
     // worker realms, so it lives here rather than in the shared glue.
-    let boot = if spec.is_node {
+    if spec.init.is_some() || spec.is_node {
         let ctx = rt.engine().ctx();
         let global = ctx.global_this();
-        let _ = ctx.set_member(
-            &global,
-            "__lumenWorkerThreadId",
-            Value::Num(spec.thread_id as f64),
-        );
+        if spec.is_node {
+            let _ = ctx.set_member(
+                &global,
+                "__lumenWorkerThreadId",
+                Value::Num(spec.thread_id as f64),
+            );
+        }
         if let Some(bytes) = &spec.init {
             match ctx.make_uint8array(bytes) {
                 Ok(arr) => {
@@ -433,6 +520,8 @@ fn run_worker(
                 }
             }
         }
+    }
+    let boot = if spec.is_node {
         NODE_WORKER_SCOPE_JS
     } else {
         WORKER_SCOPE_JS
@@ -667,6 +756,9 @@ pub(crate) fn extension() -> Extension {
         namespaces: &[(
             "__worker",
             ops![
+                "subscribe" (2) => subscribe,
+                "unsubscribe" (1) => unsubscribe,
+                "broadcast" (2) => broadcast,
                 "spawn" (4) => op_worker_spawn,
                 "post" (2) => op_worker_post,
                 "terminate" (1) => op_worker_terminate,
@@ -714,7 +806,14 @@ const WORKER_JS: &str = r#"
       const isModule = options.type === "module";
       let path = String(scriptURL);
       if (path.startsWith("file://")) path = path.slice(7);
-      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args)).id;
+      const name = options.name;
+      const value = options.preload;
+      const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];
+      for (const path of preload) {
+        if (typeof path !== "string" || !path) throw new TypeError("Worker preload expects module paths");
+      }
+      const init = serialize({name: name === undefined ? "" : String(name), data: options.data, preload});
+      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args), {init}).id;
     }
     postMessage(message, _transfer) {
       if (this.#terminated) return;
@@ -770,6 +869,11 @@ const WORKER_SCOPE_JS: &str = r#"
   const serialize = globalThis.__serializeForClone;
   const deserialize = globalThis.__deserializeClone;
 
+  const init = deserialize(globalThis.__lumenWorkerInit);
+  delete globalThis.__lumenWorkerInit;
+  globalThis.name = init.name;
+  Object.defineProperty(Worker, "data", {value: init.data, enumerable: true});
+
   // The global scope acts as an EventTarget for message/messageerror/error.
   const target = new EventTarget();
   globalThis.addEventListener = target.addEventListener.bind(target);
@@ -797,6 +901,10 @@ const WORKER_SCOPE_JS: &str = r#"
 
   // A worker-side uncaught error propagates to the parent's Worker.onerror.
   globalThis.onerror = (message) => { report(String(message)); return true; };
+
+  // Load plugins in the new realm, after worker globals and before the entry.
+  // Relative preload paths use the same cwd-based require as the worker.
+  for (const path of init.preload ?? []) require(path);
 })();
 "#;
 
@@ -833,6 +941,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let spec = WorkerSpec {
+            broadcasts: BroadcastHub::default(),
             entry,
             is_module: true,
             is_node: false,

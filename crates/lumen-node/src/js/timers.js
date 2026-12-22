@@ -21,7 +21,11 @@
   // whose liveness can be changed independently of cancellation, and accepts their numeric
   // primitive in either clear function. Reference state remains observable after cancellation.
   class Timeout {
-    constructor(id) { this._id = id; this._referenced = true; }
+    constructor(id) {
+      this._id = id;
+      this._referenced = true;
+      notifyTimerInit?.(this);
+    }
     ref() { this._referenced = true; setTimerRef(this._id, true); return this; }
     unref() { this._referenced = false; setTimerRef(this._id, false); return this; }
     hasRef() { return this._referenced; }
@@ -29,10 +33,18 @@
     close() { gClearTimeout(this._id); return this; }
     [Symbol.dispose]() { gClearTimeout(this._id); }
   }
-  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(callback, delay, ...args));
-  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(callback, delay, ...args));
+  const domains = __builtins.get("domain");
+  function bindTimer(callback) {
+    if (typeof callback !== "function") return callback;
+    if (domains.active) callback = domains.active.bind(callback);
+    return bindTimerContext ? bindTimerContext(callback) : callback;
+  }
+  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(bindTimer(callback), delay, ...args));
+  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(bindTimer(callback), delay, ...args));
   globalThis.setTimeout = gSetTimeout;
   globalThis.setInterval = gSetInterval;
+  globalThis.setImmediate = setImmediate;
+  globalThis.clearImmediate = clearImmediate;
 
   // --- setImmediate / clearImmediate as cancellable handles ------------------------------------
   class Immediate {
@@ -44,6 +56,7 @@
   }
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
+    callback = bindTimer(callback);
     const handle = new Immediate();
     const run = () => {
       immediateCallbacks.delete(handle);

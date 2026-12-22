@@ -101,12 +101,25 @@ fn resolve(
     let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
     let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
 
+    let mapped = if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+        || specifier.starts_with('#')
+        || specifier.starts_with("node:")
+    {
+        None
+    } else {
+        resolve_tsconfig_path(specifier, Path::new(referrer).parent()?)
+    };
+
     // A `with { type: "json" | "text" | "bytes" }` import wants the file's RAW contents — the
     // engine synthesizes the wrapper module itself. No CJS/ESM classification, no JSX transform:
     // the attribute defines the module type, whatever the extension says (importing a `.js` file
     // as text is a spec-tested case).
     if matches!(attr_type, Some("json" | "text" | "bytes")) {
-        let file = if specifier.starts_with("./")
+        let file = if let Some(file) = mapped {
+            file
+        } else if specifier.starts_with("./")
             || specifier.starts_with("../")
             || specifier.starts_with('/')
         {
@@ -149,6 +162,10 @@ fn resolve(
             return None;
         }
         let file = dir.join(relative);
+        return load_as_module(&file, !file_is_esm(&file));
+    }
+
+    if let Some(file) = mapped {
         return load_as_module(&file, !file_is_esm(&file));
     }
 
@@ -198,6 +215,28 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
                 .unwrap_or(text)
         }
     })
+}
+
+/// Exact paths entries are local aliases, even when their keys look like URLs.
+/// Do not apply the application's tsconfig to imports inside dependencies.
+fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
+    let from = std::path::absolute(from).ok()?;
+    let root = from
+        .ancestors()
+        .take_while(|dir| !dir.ends_with("node_modules"))
+        .find(|dir| dir.join("tsconfig.json").is_file())?;
+    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    let options = json_field(&config, "compilerOptions")?;
+    let paths = json_field(options, "paths")?;
+    let mut targets = json_field(paths, specifier)?.strip_prefix('[')?;
+    let base = root.join(json_string_field(options, "baseUrl").unwrap_or_default());
+    loop {
+        let (target, rest) = parse_string_prefix(targets)?;
+        if let Some(file) = resolve_file_or_dir(&normalize(&base.join(target))) {
+            return Some(file);
+        }
+        targets = rest.trim_start().strip_prefix(',')?;
+    }
 }
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
@@ -330,6 +369,7 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
             let text = std::fs::read_to_string(file).ok()?;
             format!("export default JSON.parse({});", js_string_literal(&text))
         }
+        "wasm" => wasm_source(&std::fs::read(file).ok()?),
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
@@ -340,6 +380,49 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         _ => std::fs::read_to_string(file).ok()?,
     };
     Some((key, source))
+}
+
+// Use the same bytes for discovering the bindings and instantiating the
+// module. A string literal avoids building an AST node per input byte.
+fn wasm_source(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let (imports, exports) = match lumen_web::wasm_module_names(bytes) {
+        Ok(names) => names,
+        Err(error) => {
+            return format!(
+                "throw new WebAssembly.CompileError({});",
+                js_string_literal(&error)
+            )
+        }
+    };
+    let mut source = String::from("const imports = Object.create(null);\n");
+    for (index, name) in imports.iter().enumerate() {
+        let name = js_string_literal(name);
+        writeln!(
+            source,
+            "import * as m{index} from {name}; imports[{name}] = m{index};"
+        )
+        .unwrap();
+    }
+    let binary: String = bytes.iter().map(|&b| char::from(b)).collect();
+    writeln!(
+        source,
+        "const bytes = Uint8Array.from({}, c => c.charCodeAt(0));",
+        js_string_literal(&binary)
+    )
+    .unwrap();
+    source.push_str(
+        "const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);\n",
+    );
+    for (index, name) in exports.iter().enumerate() {
+        let name = js_string_literal(name);
+        writeln!(
+            source,
+            "const e{index} = instance.exports[{name}]; export {{ e{index} as {name} }};"
+        )
+        .unwrap();
+    }
+    source
 }
 
 /// Explicit module extensions override the package type. For `.js` and `.ts`, the nearest
@@ -402,13 +485,14 @@ fn collect_cjs_exports(
     names: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
 ) {
-    for name in scan_cjs_exports(src) {
+    let mut spreads = Vec::new();
+    for name in scan_cjs_exports(src, &mut spreads) {
         add_export(names, seen, &name);
     }
     if depth >= 4 {
         return; // guard against cycles / pathological chains
     }
-    for spec in reexport_requires(src) {
+    for spec in reexport_requires(src).into_iter().chain(spreads) {
         if !spec.starts_with('.') {
             continue; // only follow relative re-exports (a bare package is its own module)
         }
@@ -417,7 +501,13 @@ fn collect_cjs_exports(
             .and_then(|d| resolve_relative_cjs(&d.join(&spec)))
         {
             if let Ok(sub) = std::fs::read_to_string(&target) {
-                collect_cjs_exports(&sub, &target, depth + 1, names, seen);
+                if file_is_esm(&target) {
+                    for name in lumen_host::Ctx::explicit_export_names(&sub) {
+                        add_export(names, seen, &name);
+                    }
+                } else {
+                    collect_cjs_exports(&sub, &target, depth + 1, names, seen);
+                }
             }
         }
     }
@@ -469,7 +559,7 @@ fn reexport_requires(src: &str) -> Vec<String> {
 /// the two dominant shapes: direct assignment (`exports.X =` / `module.exports.X =`) and the
 /// `Object.defineProperty(exports, "X", …)` that transpiled ESM emits. A miss just means a name
 /// isn't re-exported (same as before); a false positive is a harmless `undefined` export.
-fn scan_cjs_exports(src: &str) -> Vec<String> {
+fn scan_cjs_exports(src: &str, spreads: &mut Vec<String>) -> Vec<String> {
     let bytes = src.as_bytes();
     let mut names: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -506,7 +596,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
         let rest = src[i + "module.exports".len()..].trim_start();
         if let Some(rest) = rest.strip_prefix('=') {
             if let Some(rest) = rest.trim_start().strip_prefix('{') {
-                for key in object_key_list(rest) {
+                for key in object_key_list(rest, spreads) {
                     add_export(&mut names, &mut seen, &key);
                 }
             }
@@ -518,7 +608,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
         let rest = &src[i + "__export(".len()..];
         if let Some(comma) = rest.find(',') {
             if let Some(obj) = rest[comma + 1..].trim_start().strip_prefix('{') {
-                for key in object_key_list(obj) {
+                for key in object_key_list(obj, &mut Vec::new()) {
                     add_export(&mut names, &mut seen, &key);
                 }
             }
@@ -530,7 +620,7 @@ fn scan_cjs_exports(src: &str) -> Vec<String> {
 
 /// The top-level keys of an object literal, given the text just past its opening `{`. Handles
 /// shorthand (`{ a, b }`), `key:` pairs, string keys, and nested braces/brackets/parens/strings.
-fn object_key_list(after_brace: &str) -> Vec<String> {
+fn object_key_list(after_brace: &str, spreads: &mut Vec<String>) -> Vec<String> {
     let b = after_brace.as_bytes();
     let mut keys = Vec::new();
     let mut depth = 1usize; // already inside the outer `{`
@@ -539,6 +629,25 @@ fn object_key_list(after_brace: &str) -> Vec<String> {
     while i < b.len() {
         let c = b[i];
         match c {
+            b'.' if depth == 1 && expect_key && b[i..].starts_with(b"...") => {
+                // Only a top-level spread of a literal require re-exports its keys.
+                let rest = after_brace[i + 3..].trim_start();
+                if let Some(arg) = rest
+                    .strip_prefix("require")
+                    .and_then(|s| s.trim_start().strip_prefix('('))
+                {
+                    let arg = arg.trim_start();
+                    if let Some(spec) = leading_string_literal(arg) {
+                        if let Some(tail) = arg[spec.len() + 2..].trim_start().strip_prefix(')') {
+                            if tail.trim_start().starts_with([',', '}']) {
+                                spreads.push(spec);
+                            }
+                        }
+                    }
+                }
+                expect_key = false;
+                i += 3;
+            }
             b'{' | b'[' | b'(' => {
                 depth += 1;
                 expect_key = false;
@@ -823,12 +932,16 @@ fn json_field<'a>(json: &'a str, field: &str) -> Option<&'a str> {
 
 /// Parse a JSON string literal from `s` (leading whitespace allowed, then the opening `"`).
 fn parse_string(s: &str) -> Option<String> {
+    parse_string_prefix(s).map(|(value, _)| value)
+}
+
+fn parse_string_prefix(s: &str) -> Option<(String, &str)> {
     let rest = s.trim_start().strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => return Some(out),
+            '"' => return Some((out, chars.as_str())),
             '\\' => out.push(chars.next()?),
             other => out.push(other),
         }

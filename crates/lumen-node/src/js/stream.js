@@ -18,6 +18,7 @@ class Readable extends Stream {
     if (typeof opts.read === "function") this._read = opts.read;
   }
   _read() {}
+  get readableDidRead() { return !!this._readableState.dataEmitted; }
   get readableLength() { return this._readableState.length; }
   get readableHighWaterMark() { return this._readableState.highWaterMark; }
   get readableObjectMode() { return this._readableState.objectMode; }
@@ -31,7 +32,10 @@ class Readable extends Stream {
     }
     if (state.destroyed) return false;
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
-    if (state.flowing) this.emit("data", chunk);
+    if (state.flowing) {
+      state.dataEmitted = true;
+      this.emit("data", chunk);
+    }
     else { state.buffer.push(chunk); state.length += state.objectMode ? 1 : chunk.length; this.emit("readable"); }
     return state.length < state.highWaterMark;
   }
@@ -40,6 +44,7 @@ class Readable extends Stream {
     const state = this._readableState;
     if (state.objectMode) {
       if (state.buffer.length === 0) return null;
+      state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
       maybeEmitEnd(this);
@@ -60,6 +65,7 @@ class Readable extends Stream {
       if (chunk.length <= remaining) { chunks.push(state.buffer.shift()); remaining -= chunk.length; }
       else { chunks.push(chunk.slice(0, remaining)); state.buffer[0] = chunk.slice(remaining); remaining = 0; }
     }
+    state.dataEmitted = true;
     state.length -= wanted;
     const chunk = state.encoding ? chunks.join("") : Buffer.concat(chunks.map(value => Buffer.from(value)), wanted);
     maybeEmitEnd(this);
@@ -162,6 +168,7 @@ function flow(stream) {
   while (state.flowing && state.buffer.length) {
     const chunk = state.buffer.shift();
     state.length -= state.objectMode ? 1 : chunk.length;
+    state.dataEmitted = true;
     stream.emit("data", chunk);
   }
   maybeEmitEnd(stream);
@@ -393,6 +400,13 @@ function completeWrite(stream, entry, error) {
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.
 class Duplex extends Readable {
+  _resetForReconnect() {
+    const {encoding, highWaterMark} = this._readableState;
+    this._readableState = new Readable({encoding, highWaterMark})._readableState;
+    if (this.listenerCount("data")) this._readableState.flowing = true;
+    this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
+    this.readable = this.writable = true;
+  }
   constructor(opts = {}) {
     super(opts);
     this._writableState = writableState(this, opts);
@@ -513,6 +527,18 @@ function runPipeline(args, cb, drainOutput) {
   const parts = args.flat();
   if (parts.length < 2) throw new Error("pipeline requires at least 2 streams");
 
+  // Validate every receiving stage before pipe() installs listeners or starts
+  // flowing. An empty source still needs a destination with end().
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (typeof part === "function") continue;
+    if (typeof part?.write !== "function" || typeof part.end !== "function") {
+      const err = new TypeError("The pipeline destination must be a writable stream");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+  }
+
   const nodes = [];
   let done = false;
   const finish = (err) => {
@@ -585,7 +611,7 @@ function isWritable(stream) {
 }
 function isDisturbed(stream) {
   const r = stream && stream._readableState;
-  return !!(r && (r.flowing !== null || r.endEmitted || r.ended));
+  return !!(r && (r.dataEmitted || (r.destroyed && !r.endEmitted)));
 }
 
 let defaultHighWaterMark = 65536;

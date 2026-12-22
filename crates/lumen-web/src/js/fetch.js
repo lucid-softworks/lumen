@@ -76,8 +76,10 @@ class Headers {
 }
 
 const kRequestMode = Symbol("requestMode");
+const kRequestCache = Symbol("requestCache");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
+const kIntegrity = Symbol("integrity");
 
 // Clones share the read promise at their current position. A branch only
 // retains chunks that it has not passed yet. No reads start until pull().
@@ -292,6 +294,7 @@ function drainStreamSync(stream) {
 // is no body.
 function makeBodyStream(owner) {
   return new ReadableStream({
+    type: "bytes",
     pull(controller) {
       if (owner[kConsumed]) {
         controller.error(new TypeError("body already consumed"));
@@ -305,6 +308,9 @@ function makeBodyStream(owner) {
   });
 }
 
+// Only a Request delivered by serve (or a copy derived from it) can
+// carry the one-shot upgrade capability. Headers alone are insufficient.
+const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
@@ -327,6 +333,10 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    const integrity = init.integrity;
+    this[kIntegrity] = integrity === undefined
+      ? (input instanceof Request ? input[kIntegrity] : "")
+      : String(integrity);
     if (["CONNECT", "TRACE", "TRACK"].includes(this.method)) {
       throw new TypeError("forbidden request method");
     }
@@ -344,6 +354,16 @@ class Request {
     if (!["cors", "same-origin", "no-cors"].includes(this[kRequestMode])) {
       throw new TypeError("invalid request mode");
     }
+    const cache = init.cache;
+    this[kRequestCache] = cache === undefined
+      ? (input instanceof Request ? input[kRequestCache] : "default")
+      : String(cache);
+    if (!["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"].includes(this[kRequestCache])) {
+      throw new TypeError("invalid request cache mode");
+    }
+    if (this[kRequestCache] === "only-if-cached" && this[kRequestMode] !== "same-origin") {
+      throw new TypeError("'only-if-cached' can be set only with 'same-origin' mode");
+    }
     if (this[kRequestMode] === "no-cors") {
       if (!["GET", "HEAD", "POST"].includes(this.method) || this[kSourceStream] !== undefined) {
         throw new TypeError("unsupported method or streaming body for no-cors mode");
@@ -356,10 +376,22 @@ class Request {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
     this[kConsumed] = false;
+    const source = input instanceof Request ? input : init instanceof Request ? init : null;
+    const conn = source && serverConnections.get(source);
+    if (conn && this.url === conn.url && this.method === conn.method &&
+        this.headers.get("sec-websocket-key") === conn.key) {
+      serverConnections.set(this, conn);
+    }
   }
+  get duplex() {
+    if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
+    return "half";
+  }
+  get integrity() { return this[kIntegrity]; }
   get credentials() {
     return this[kCredentials];
   }
+  get cache() { return this[kRequestCache]; }
   get mode() {
     return this[kRequestMode];
   }
@@ -368,16 +400,19 @@ class Request {
       throw new TypeError("cannot clone a used Request");
     }
     this._materialize(); // can't tee a deferred stream; buffer it, then both share the bytes
-    return new Request(this.url, {
+    return new Request(this, {
       method: this.method,
       mode: this[kRequestMode],
+      cache: this[kRequestCache],
       credentials: this[kCredentials],
       headers: this.headers,
       body: this._bodyBytes,
       signal: this.signal,
+      integrity: this[kIntegrity],
     });
   }
 }
+Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 bodyMixin(Request.prototype);
 
 class Response {
@@ -437,6 +472,38 @@ class Response {
 }
 bodyMixin(Response.prototype);
 
+// Compare only entries using the strongest supported algorithm. Buffer
+// before exposing a response and leave the verified bytes unread for callers.
+async function verifyIntegrity(response, metadata) {
+  let strongest = 0;
+  const expected = [];
+  for (const entry of metadata.split(/[\t\n\f\r ]+/)) {
+    const match = /^sha(256|384|512)-([A-Za-z0-9+/_-]+={0,2})(?:\?.*)?$/.exec(entry);
+    if (!match) continue;
+    const strength = Number(match[1]);
+    if (strength < strongest) continue;
+    if (strength > strongest) expected.length = 0;
+    strongest = strength;
+    expected.push(match[2].replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, ""));
+  }
+  if (!strongest) return response;
+  const network = response[kNetwork];
+  const bytes = network ? await consumeNetwork(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
+  const hash = strongest === 256 ? __crypto.sha256(bytes) : __crypto.integrityDigest(bytes, strongest === 384);
+  const actual = btoa(String.fromCharCode(...hash)).replace(/=+$/, "");
+  if (!expected.includes(actual)) {
+    const error = new TypeError("fetch failed");
+    error.cause = new Error("integrity mismatch");
+    throw error;
+  }
+  if (network) {
+    response[kNetwork] = undefined;
+    response[kConsumed] = false;
+    response._bodyBytes = bytes;
+  }
+  return response;
+}
+
 function fetch(input, init = {}) {
   return new Promise((resolve, reject) => {
     let request;
@@ -475,6 +542,18 @@ function fetch(input, init = {}) {
     };
     if (signal) signal.addEventListener("abort", onAbort);
 
+    function complete(response) {
+      if (!request[kIntegrity]) {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(response);
+        return;
+      }
+      verifyIntegrity(response, request[kIntegrity]).then(resolve, reject).finally(() => {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+      });
+    }
     // A supplied dispatcher owns the entire exchange. Never retry directly
     // on a dispatch error, since that can bypass the caller's connection policy.
     if (dispatcher != null) {
@@ -534,8 +613,7 @@ function fetch(input, init = {}) {
               for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
               response._bodyBytes = bytes;
             }
-            finish();
-            resolve(response);
+            complete(response);
           },
           onError: fail,
         });
@@ -550,8 +628,6 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
         const response = new Response(null, {
           status: raw.status,
           statusText: raw.statusText,
@@ -560,19 +636,26 @@ function fetch(input, init = {}) {
         if (raw.readBody) response[kNetwork] = {read: raw.readBody};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
-        resolve(response);
+        complete(response);
       },
       (err) => {
         if (settled) return;
         settled = true;
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
-      }
+      },
+      init?.[Symbol.for("lumen.http.connectAddress")]
     );
   });
 }
 
-globalThis.Headers = Headers;
-globalThis.Request = Request;
-globalThis.Response = Response;
+Object.defineProperty(globalThis, "Headers", {
+  value: Headers, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Request", {
+  value: Request, writable: true, enumerable: false, configurable: true,
+});
+Object.defineProperty(globalThis, "Response", {
+  value: Response, writable: true, enumerable: false, configurable: true,
+});
 globalThis.fetch = fetch;

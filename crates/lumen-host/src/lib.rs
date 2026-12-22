@@ -32,6 +32,8 @@ pub mod deflate;
 
 /// SHA-256 shared by Web Crypto and node:crypto.
 pub mod sha256;
+/// SHA-512 family shared by fetch integrity checks and node:crypto.
+pub mod sha512;
 
 /// Brotli (RFC 7932) codec (std-only), for node:zlib brotli* APIs.
 pub mod brotli;

@@ -31,6 +31,14 @@ fn is_special(scheme: &str) -> bool {
 }
 
 impl Url {
+    /// The `Host` header value. `port` is already `None` for the scheme's default port.
+    pub fn host_header(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
     pub fn href(&self) -> String {
         let mut out = format!("{}:", self.scheme);
         if !self.host.is_empty() || self.scheme == "file" {
@@ -277,6 +285,24 @@ mod tests {
         assert_eq!(p("http://x.com:80").href(), "http://x.com/");
         assert_eq!(p("https://x.com:443/a").href(), "https://x.com/a");
         assert_eq!(p("http://x.com:8080").port, Some(8080));
+    }
+
+    #[test]
+    fn host_header_keeps_ports_that_are_not_the_scheme_default() {
+        for (url, expected) in [
+            ("http://x.com/", "x.com"),
+            ("http://x.com:80/", "x.com"),
+            ("http://x.com:443/", "x.com:443"),
+            ("https://x.com/", "x.com"),
+            ("https://x.com:443/", "x.com"),
+            ("https://x.com:80/", "x.com:80"),
+            ("ws://x.com:80/", "x.com"),
+            ("wss://x.com:443/", "x.com"),
+            ("wss://x.com:80/", "x.com:80"),
+            ("https://[::1]:80/", "[::1]:80"),
+        ] {
+            assert_eq!(p(url).host_header(), expected, "{url}");
+        }
     }
 
     #[test]

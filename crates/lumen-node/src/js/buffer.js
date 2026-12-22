@@ -23,10 +23,10 @@ function bytesFromString(str, enc) {
       return out;
     }
     case "hex": {
-      const clean = str.replace(/[^0-9a-fA-F]/g, "");
-      const n = clean.length >> 1;
+      const prefix = str.match(/^[0-9a-fA-F]*/)[0];
+      const n = prefix.length >>> 1;
       const out = new Uint8Array(n);
-      for (let i = 0; i < n; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+      for (let i = 0; i < n; i++) out[i] = parseInt(prefix.substr(i * 2, 2), 16);
       return out;
     }
     case "base64":
@@ -53,7 +53,7 @@ function stringFromBytes(bytes, enc, start, end) {
   enc = normEncoding(enc);
   switch (enc) {
     case "utf8":
-      return new TextDecoder().decode(view);
+      return new TextDecoder("utf-8", { ignoreBOM: true }).decode(view);
     case "ascii": {
       let s = "";
       for (const b of view) s += String.fromCharCode(b & 0x7f);
@@ -89,6 +89,34 @@ function stringFromBytes(bytes, enc, start, end) {
     default:
       throw new TypeError(`Unknown encoding: ${enc}`);
   }
+}
+
+function searchBytes(buf, value, offset, encoding, reverse) {
+  if (typeof offset === "string") {
+    encoding = offset;
+    offset = undefined;
+  }
+  offset = Number(offset);
+  if (Number.isNaN(offset)) offset = reverse ? buf.length : 0;
+  offset = Math.trunc(offset);
+  if (typeof value === "number") {
+    const search = reverse ? Uint8Array.prototype.lastIndexOf : Uint8Array.prototype.indexOf;
+    return search.call(buf, value & 255, offset);
+  }
+  if (typeof value === "string") value = bytesFromString(value, encoding);
+  if (!(value instanceof Uint8Array)) throw new TypeError("Expected a string, number or Uint8Array");
+  if (offset < 0) offset += buf.length;
+  if (!value.length) return Math.max(0, Math.min(offset, buf.length));
+  const last = buf.length - value.length;
+  const step = normEncoding(encoding) === "utf16le" ? 2 : 1;
+  let i = reverse ? Math.min(offset, last) : Math.max(offset, 0);
+  i = Math.floor(i / step) * step;
+  for (; i >= 0 && i <= last; i += reverse ? -step : step) {
+    let j = 0;
+    while (j < value.length && buf[i + j] === value[j]) j++;
+    if (j === value.length) return i;
+  }
+  return -1;
 }
 
 class Buffer extends Uint8Array {
@@ -142,6 +170,7 @@ class Buffer extends Uint8Array {
   }
   static byteLength(str, enc) {
     if (typeof str !== "string") return str.byteLength ?? str.length ?? 0;
+    if (normEncoding(enc) === "hex") return str.length >>> 1;
     return bytesFromString(str, enc).length;
   }
   static concat(list, totalLength) {
@@ -179,6 +208,15 @@ class Buffer extends Uint8Array {
   slice(start, end) {
     return this.subarray(start, end);
   }
+  indexOf(value, offset, encoding) {
+    return searchBytes(this, value, offset, encoding, false);
+  }
+  lastIndexOf(value, offset, encoding) {
+    return searchBytes(this, value, offset, encoding, true);
+  }
+  includes(value, offset, encoding) {
+    return this.indexOf(value, offset, encoding) !== -1;
+  }
   equals(other) {
     if (!(other instanceof Uint8Array) || other.length !== this.length) return false;
     for (let i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
@@ -213,6 +251,16 @@ class Buffer extends Uint8Array {
   readUInt32BE(o = 0) {
     return ((this[o] << 24) | (this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3]) >>> 0;
   }
+  writeBigUInt64LE(value, offset = 0) {
+    if (typeof value !== "bigint") throw new TypeError("Expected a BigInt value");
+    if (typeof offset !== "number") throw new TypeError("Expected a numeric offset");
+    if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError("Value outside uint64 range");
+    if (!Number.isInteger(offset) || offset < 0 || offset > this.length - 8) {
+      throw new RangeError("Offset outside buffer bounds");
+    }
+    new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, true);
+    return offset + 8;
+  }
   writeUInt32LE(v, o = 0) {
     this[o] = v & 0xff;
     this[o + 1] = (v >>> 8) & 0xff;
@@ -221,6 +269,10 @@ class Buffer extends Uint8Array {
     return o + 4;
   }
 }
+
+Object.defineProperty(Buffer.prototype, "writeBigUint64LE", {
+  value: Buffer.prototype.writeBigUInt64LE, writable: true, configurable: true,
+});
 
 // Node deprecated SlowBuffer (it used to return an un-pooled Buffer); we never pool, so it is just
 // an un-pooled allocation.

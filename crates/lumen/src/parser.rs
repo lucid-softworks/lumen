@@ -74,7 +74,7 @@ pub fn parse_script_eval(
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
-    let body = p.parse_stmts_until_eof()?;
+    let body = p.parse_stmts_until_eof(None)?;
     if p.has_private_names {
         // A direct eval sees the private names visible where it was called.
         let mut st = PrivateNames::default();
@@ -104,6 +104,13 @@ pub fn parse_script_eval(
 /// Parse a module (always strict; `import`/`export` are allowed only here). Modules permit top-level
 /// `await`, so `await` is treated as a keyword at the module's top level.
 pub fn parse_module(src: &str) -> Result<Vec<Stmt>, ParseError> {
+    parse_module_with_lines(src, None)
+}
+
+pub(crate) fn parse_module_with_lines(
+    src: &str,
+    lines: Option<&mut Vec<u32>>,
+) -> Result<Vec<Stmt>, ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
     let (tokens, has_private_names) = tokenize_for_parser(src, false).map_err(|e| ParseError {
@@ -147,7 +154,7 @@ pub fn parse_module(src: &str) -> Result<Vec<Stmt>, ParseError> {
         single_stmt: false,
         in_static_block: false,
     };
-    let body = p.parse_stmts_until_eof()?;
+    let body = p.parse_stmts_until_eof(lines)?;
     validate_module(&body)?;
     if p.has_private_names {
         validate_private_names(&body).map_err(|message| ParseError {
@@ -712,10 +719,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_stmts_until_eof(&mut self) -> Result<Vec<Stmt>, ParseError> {
+    fn parse_stmts_until_eof(
+        &mut self,
+        mut lines: Option<&mut Vec<u32>>,
+    ) -> Result<Vec<Stmt>, ParseError> {
         let mut out = Vec::new();
         while !self.at_eof() {
             self.top_level = true;
+            if let Some(lines) = &mut lines {
+                lines.push(self.line());
+            }
             out.push(self.parse_stmt()?);
             // Any duplicate-__proto__ record not forgiven by a destructuring reinterpretation
             // inside this statement is a genuine object-literal early error.

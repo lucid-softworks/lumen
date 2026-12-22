@@ -8,7 +8,7 @@
 //! - **CORS / credentials** — server runtime, no origin model (matches fetch here).
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use lumen_host::{Ctx, SpawnHandle, TaskRegistry, Value};
 
+use crate::http::Chunked;
 use crate::url;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
@@ -39,7 +40,7 @@ struct SseEntry {
 /// The connect task result: the open stream + the response status, or an error.
 struct ConnectResult {
     id: u64,
-    outcome: Result<Box<dyn SseStream>, ConnectError>,
+    outcome: Result<Box<dyn Read + Send>, ConnectError>,
 }
 
 enum ConnectError {
@@ -59,7 +60,7 @@ struct ReadResult {
 }
 
 struct StreamReader {
-    stream: Box<dyn SseStream>,
+    stream: Box<dyn Read + Send>,
     closed: Arc<AtomicBool>,
 }
 
@@ -132,7 +133,7 @@ pub(crate) fn op_sse_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Res
 
 /// GET `target` with the SSE request headers, following redirects, and validate the response is
 /// a `text/event-stream` 200 — returning the still-open stream positioned at the body start.
-fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn SseStream>, ConnectError> {
+fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn Read + Send>, ConnectError> {
     let mut target = target.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let u = url::parse(&target, None).map_err(ConnectError::Fatal)?;
@@ -154,11 +155,7 @@ fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn SseStream>, 
             Box::new(tcp)
         };
 
-        let host_header = if u.port.is_some() && u.port != Some(80) {
-            format!("{}:{}", u.host, port)
-        } else {
-            u.host.clone()
-        };
+        let host_header = u.host_header();
         let mut path = if u.path.is_empty() {
             "/".to_string()
         } else {
@@ -199,6 +196,7 @@ fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn SseStream>, 
             .unwrap_or(0);
         let mut location = None;
         let mut content_type = String::new();
+        let mut chunked = false;
         for line in lines {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
@@ -208,6 +206,11 @@ fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn SseStream>, 
                 location = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("content-type") {
                 content_type = v.to_ascii_lowercase();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = v
+                    .rsplit(',')
+                    .next()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"));
             }
         }
 
@@ -224,7 +227,12 @@ fn open_stream(target: &str, last_event_id: &str) -> Result<Box<dyn SseStream>, 
                         "EventSource response Content-Type is '{content_type}', not text/event-stream"
                     )));
                 }
-                return Ok(stream);
+                let body: Box<dyn Read + Send> = if chunked {
+                    Box::new(Chunked::new_unbounded(BufReader::new(stream)))
+                } else {
+                    stream
+                };
+                return Ok(body);
             }
             301 | 302 | 303 | 307 | 308 => {
                 let Some(loc) = location else {
@@ -474,5 +482,150 @@ pub mod testing {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn spawn_raw(response: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            stream.write_all(response).expect("write response");
+        });
+        port
+    }
+
+    #[test]
+    fn open_stream_decodes_chunked_sse_body() {
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n\
+              9\r\ndata: hel\r\n\
+              a\r\nlo world\n\n\r\n\
+              0\r\n\r\n",
+        );
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut body = String::new();
+        reader.read_to_string(&mut body).expect("read body");
+        assert_eq!(body, "data: hello world\n\n");
+    }
+
+    #[test]
+    fn open_stream_decodes_chunked_with_extensions_and_trailers() {
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              transfer-encoding: Chunked\r\n\r\n\
+              d;ext=1\r\ndata: first\n\n\r\n\
+              0\r\nX-Trailer: done\r\n\r\n",
+        );
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut body = String::new();
+        reader.read_to_string(&mut body).expect("read body");
+        assert_eq!(body, "data: first\n\n");
+    }
+
+    #[test]
+    fn open_stream_streams_chunk_before_eof() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("read head");
+                head.push(byte[0]);
+            }
+            // Deliberately withhold the trailing \r\n until the client reads the event.
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n\
+                      c\r\ndata: live\n\n",
+                )
+                .expect("write first chunk");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("client did not receive event before trailing CRLF");
+            stream.write_all(b"\r\n0\r\n\r\n").expect("write terminator");
+        });
+
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut buf = [0u8; 12];
+        reader.read_exact(&mut buf).expect("read first chunk");
+        assert_eq!(&buf, b"data: live\n\n");
+        tx.send(()).expect("signal server");
+        assert_eq!(reader.read(&mut buf).expect("read eof"), 0);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn open_stream_rejects_malformed_chunk_terminator() {
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n\
+              c\r\ndata: live\n\nXX\
+              0\r\n\r\n",
+        );
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut buf = [0u8; 12];
+        reader.read_exact(&mut buf).expect("read payload");
+        assert_eq!(&buf, b"data: live\n\n");
+        let err = reader.read(&mut buf).expect_err("expected terminator error");
+        assert!(
+            err.to_string().contains("invalid chunk terminator"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn open_stream_preserves_unchunked_sse_body() {
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              Connection: close\r\n\r\n\
+              data: plain\n\n",
+        );
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut body = String::new();
+        reader.read_to_string(&mut body).expect("read body");
+        assert_eq!(body, "data: plain\n\n");
     }
 }

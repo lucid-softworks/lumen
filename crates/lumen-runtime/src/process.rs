@@ -63,6 +63,7 @@ pub(crate) fn extension() -> Extension {
                     "cwd" (0) => op_cwd,
                     "exit" (1) => op_exit,
                     "nextTick" (1) => op_next_tick,
+                    "_watchSigint" (1) => crate::sigint::watch,
                 ],
             ),
             // Internal primitives the js_init below wraps into process.stdout/stderr/hrtime, then
@@ -70,9 +71,23 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    "isTerminal" (1) => |_, _, args| {
+                        use std::io::IsTerminal;
+                        Ok(Value::Bool(if matches!(args.first(), Some(Value::Bool(true))) {
+                            std::io::stderr().is_terminal()
+                        } else {
+                            std::io::stdout().is_terminal()
+                        }))
+                    },
                     "bytesWritten" (1) => |ctx, _, args| {
                         let to_err = matches!(args.first(), Some(Value::Bool(true)));
                         Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
+                    },
+                    "onOutputError" (1) => |ctx, _, args| {
+                        if let Some(cb) = args.first().filter(|v| v.is_callable()) {
+                            ctx.op_state().put(crate::console::OutputErrorHandler(cb.clone()));
+                        }
+                        Ok(Value::Undefined)
                     },
                     "writeStdout" (1) => op_write_stdout,
                     "writeStderr" (1) => op_write_stderr,
@@ -98,6 +113,7 @@ pub(crate) fn extension() -> Extension {
                     "setgroups" (1) => op_setgroups,
                     "initgroups" (2) => op_initgroups,
                     "metrics" (0) => op_metrics,
+                    "rss" (0) => op_rss,
                 ],
             ),
         ],
@@ -115,6 +131,7 @@ const JS_INIT: &str = r#"(() => {
   const readStdin = proc.readStdin;
   const rawExecve = proc.execve;
   const metrics = proc.metrics;
+  const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
 
@@ -136,23 +153,31 @@ const JS_INIT: &str = r#"(() => {
 
   const makeStream = (writeFn, fd) => ({
     get bytesWritten() { return proc.bytesWritten(fd === 2); },
+    // Output descriptors have no buffered input to return.
+    read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: false,
+    isTTY: proc.isTerminal(fd === 2),
     fd,
     columns: 80,
     rows: 24,
-    // morgan/debug attach listeners; accept and ignore them (nothing emits).
-    on() { return this; },
-    once() { return this; },
-    removeListener() { return this; },
     cork() {},
     uncork() {},
   });
   Object.defineProperty(process, "stdout", { value: makeStream(proc.writeStdout, 1), enumerable: true, configurable: true });
   Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
   Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
+  Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
+
+  proc.onOutputError(toErr => {
+    const stream = toErr ? process.stderr : process.stdout;
+    if (!stream.listenerCount?.("error")) return;
+    const error = new Error("write EPIPE");
+    error.code = "EPIPE";
+    error.syscall = "write";
+    stream.emit("error", error);
+  });
 
   const raw = proc.hrtime;
   const hrtime = (prev) => {
@@ -384,6 +409,16 @@ fn op_hrtime(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         Value::Num(e.as_secs() as f64),
         Value::Num(e.subsec_nanos() as f64),
     ]))
+}
+
+// RSS-only callers do not need CPU counters or system/cgroup memory limits.
+// Leave the full metrics path responsible for platform-specific fallbacks.
+fn op_rss(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    #[cfg(unix)]
+    if let Some(bytes) = current_rss_bytes() {
+        return Ok(Value::Num(bytes as f64));
+    }
+    Ok(Value::Undefined)
 }
 
 /// Real per-process CPU, resident-memory, and kernel resource counters from `getrusage(2)`.

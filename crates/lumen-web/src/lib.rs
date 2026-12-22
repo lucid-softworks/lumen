@@ -49,6 +49,16 @@ pub use sse::testing as sse_testing;
 mod wasm;
 mod wasm_ops;
 
+/// Names needed to link a binary module into the host's ESM graph.
+pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
+    let module = wasm::decode(bytes)?;
+    let mut imports: Vec<_> = module.imports.iter().map(|i| i.module.clone()).collect();
+    imports.sort();
+    imports.dedup();
+    let exports = module.exports.iter().map(|e| e.name.clone()).collect();
+    Ok((imports, exports))
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "web",
@@ -60,7 +70,11 @@ pub fn extension() -> Extension {
             ),
             (
                 "__encoding",
-                ops!["encode" (1) => op_encode, "decode" (2) => op_decode],
+                ops![
+                    "encode" (1) => op_encode,
+                    "decode" (4) => op_decode,
+                    "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
+                ],
             ),
             ("__url", ops!["parse" (2) => op_url_parse]),
             ("__http", ops!["request" (6) => op_http_request]),
@@ -81,6 +95,7 @@ pub fn extension() -> Extension {
                     "fill" (1) => op_random_fill,
                     "uuid" (0) => op_uuid,
                     "sha256" (1) => op_sha256,
+                    "integrityDigest" (2) => op_integrity_digest,
                 ],
             ),
             (
@@ -207,22 +222,54 @@ fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     ctx.make_uint8array(s.as_bytes())
 }
 
-/// `(u8array, fatal)`; the glue has already converted ArrayBuffer inputs to views.
+/// Retain only a possible unfinished scalar. Invalid prefixes must be
+/// decoded (or rejected in fatal mode) in the chunk where they occur.
+fn incomplete_utf8(bytes: &[u8]) -> usize {
+    for len in 1..=bytes.len().min(3) {
+        let tail = &bytes[bytes.len() - len..];
+        if tail[0] >= 0xc2 {
+            if let Err(error) = std::str::from_utf8(tail) {
+                if error.valid_up_to() == 0 && error.error_len().is_none() {
+                    return len;
+                }
+            }
+            break;
+        }
+    }
+    0
+}
+
 fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().unwrap_or(&Value::Undefined);
-    let Some(bytes) = ctx.typed_array_bytes(v) else {
+    let Some(mut bytes) = ctx.typed_array_bytes(v) else {
         return Err(ctx.make_error("TypeError", "TextDecoder.decode expects a BufferSource"));
     };
+    if let Some(mut prefix) = args.get(3).and_then(|v| ctx.typed_array_bytes(v)) {
+        prefix.extend_from_slice(&bytes);
+        bytes = prefix;
+    }
     let fatal = matches!(args.get(1), Some(Value::Bool(true)));
-    if fatal {
-        match String::from_utf8(bytes) {
-            Ok(s) => Ok(Value::from_string(s)),
-            Err(_) => Err(ctx.make_error("TypeError", "TextDecoder: invalid utf-8 (fatal)")),
+    let stream = matches!(args.get(2), Some(Value::Bool(true)));
+    let mut pending = Value::Undefined;
+    if stream {
+        let len = incomplete_utf8(&bytes);
+        if len != 0 {
+            let end = bytes.len() - len;
+            pending = ctx.make_uint8array(&bytes[end..])?;
+            bytes.truncate(end);
         }
+    }
+    let text = if fatal {
+        String::from_utf8(bytes)
+            .map_err(|_| ctx.make_error("TypeError", "TextDecoder: invalid utf-8 (fatal)"))?
     } else {
-        Ok(Value::from_string(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let value = Value::from_string(text);
+    if stream {
+        Ok(ctx.make_array(vec![value, pending]))
+    } else {
+        Ok(value)
     }
 }
 
@@ -305,6 +352,20 @@ fn op_uuid(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value>
     )))
 }
 
+fn op_integrity_digest(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    use lumen_host::sha512::{sha512_core, sha512_variant};
+    let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) else {
+        return Err(ctx.make_error("TypeError", "digest expects a BufferSource"));
+    };
+    let variant = if matches!(args.get(1), Some(Value::Bool(true))) {
+        1
+    } else {
+        0
+    };
+    let (init, len) = sha512_variant(variant);
+    ctx.make_uint8array(&sha512_core(&bytes, init, len))
+}
+
 fn op_sha256(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().unwrap_or(&Value::Undefined);
     let Some(bytes) = ctx.typed_array_bytes(v) else {
@@ -370,6 +431,14 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
     let headers = read_header_pairs(ctx, args.get(2).unwrap_or(&Value::Undefined))?;
+    let address = match args.get(6) {
+        Some(Value::Str(ip)) => Some(
+            ip.as_str()
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| ctx.make_error("TypeError", "Invalid connection address"))?,
+        ),
+        _ => None,
+    };
     let body = match args.get(3) {
         None | Some(Value::Undefined) | Some(Value::Null) => None,
         Some(v) => match ctx.typed_array_bytes(v) {
@@ -393,7 +462,13 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         .expect("runtime installs the spawn handle")
         .clone();
     spawn.spawn_blocking(id, move || {
-        Box::new(http::request(&method, &target, &headers, body.as_deref()))
+        Box::new(http::request(
+            &method,
+            &target,
+            &headers,
+            body.as_deref(),
+            address,
+        ))
     });
     Ok(Value::Undefined)
 }

@@ -422,6 +422,12 @@ function plugin(definition) {
           if (!rule.filter.test(path)) continue;
           const result = rule.callback({ path, namespace: "file", loader: context.format });
           if (isThenable(result)) throw new Error("Bun.plugin onLoad callbacks must be synchronous in the runtime loader");
+          if (result?.loader === "object") {
+            if (result.exports === null || typeof result.exports !== "object") {
+              throw new TypeError("Bun.plugin object loader requires an exports object");
+            }
+            return { format: "object", exports: result.exports, shortCircuit: true };
+          }
           if (result && result.contents !== undefined) {
             const loader = result.loader || "js";
             if (!["js", "jsx", "json"].includes(loader)) throw new Error(`Bun.plugin loader '${loader}' is not supported by the runtime loader`);
@@ -937,7 +943,7 @@ function serve(options) {
     port: lu.port,
     hostname: lu.hostname,
     development: !!options.development,
-    pendingRequests: 0,
+    get pendingRequests() { return lu.pendingRequests; },
     get pendingWebSockets() { return liveSockets.size; },
     get url() { return new URL(`http://${lu.hostname}:${lu.port}/`); },
     stop(_closeActive) { return lu.shutdown(); },
@@ -990,7 +996,7 @@ const dns = {
 };
 
 // ---- resolve / resolveSync (over the module resolver) -----------------------------------------
-function makeResolver(specifier, parent) {
+function makeResolver(specifier, parent, options) {
   const Module = __builtins.get("module");
   if (!Module || typeof Module.createRequire !== "function") {
     throw new Error("module resolver unavailable");
@@ -1001,12 +1007,16 @@ function makeResolver(specifier, parent) {
   }
   const anchor = from.endsWith("/") ? from + "__resolver__.js" : from;
   const req = Module.createRequire(anchor);
-  return req.resolve(String(specifier));
+  const conditions = options?.conditions;
+  if (conditions !== undefined && (!Array.isArray(conditions) || conditions.some(key => typeof key !== "string"))) {
+    throw new TypeError("conditions must be an array of strings");
+  }
+  return req.resolve(String(specifier), {conditions});
 }
-function resolveSync(specifier, parent) { return makeResolver(specifier, parent); }
-function resolve(specifier, parent) {
+function resolveSync(specifier, parent, options) { return makeResolver(specifier, parent, options); }
+function resolve(specifier, parent, options) {
   return new Promise((res, rej) => {
-    try { res(makeResolver(specifier, parent)); } catch (e) { rej(e); }
+    try { res(makeResolver(specifier, parent, options)); } catch (e) { rej(e); }
   });
 }
 
@@ -2248,7 +2258,16 @@ Object.defineProperty(Bun, "postgres", {
     if (!defaultPostgresClient) {
       const url = process.env.POSTGRES_URL || process.env.PGURL || process.env.PG_URL ||
         (/^postgres(?:ql)?:/i.test(process.env.DATABASE_URL || "") ? process.env.DATABASE_URL : "postgres://localhost/postgres");
-      defaultPostgresClient = new Bun.SQL(url);
+      // Keep the default query tag and its methods while allowing a URL
+      // invocation to construct a separate, independently closable client.
+      defaultPostgresClient = new Proxy(new Bun.SQL(url), {
+        apply(target, receiver, args) {
+          if (typeof args[0] === "string" && /^postgres(?:ql)?:/i.test(args[0])) {
+            return new Bun.SQL(args[0], args[1]);
+          }
+          return Reflect.apply(target, receiver, args);
+        },
+      });
     }
     return defaultPostgresClient;
   },

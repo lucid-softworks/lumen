@@ -49,6 +49,10 @@ fn compares_array_buffer_bytes_not_properties() {
             Object.setPrototypeOf(sub, null);
             check(sub, empty, true, "detached null-prototype subclass");
             check(moved, buffer(7, 8), true, "transferred bytes");
+            const left = { __abMaxByteLength: 0, value: 1 };
+            const right = { __abMaxByteLength: 0, value: 2 };
+            check(left, right, false, "ordinary properties still matter");
+            check(left, empty, false, "ordinary object versus empty buffer");
             const inherited = Object.create(ArrayBuffer.prototype);
             check(empty, inherited, false, "buffer versus unbranded object");
             check(inherited, Object.create(ArrayBuffer.prototype), true, "ordinary inherited objects");
