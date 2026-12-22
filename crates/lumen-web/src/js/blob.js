@@ -279,10 +279,16 @@ function decodeMultipart(bytes, boundary) {
     let ctype = "";
     for (const line of headerText.split("\r\n")) {
       if (/^content-disposition:/i.test(line)) {
-        const nm = /name="([^"]*)"/i.exec(line);
-        if (nm) name = nm[1].replace(/%22/g, '"').replace(/%0A/g, "\n");
-        const fn = /filename="([^"]*)"/i.exec(line);
-        if (fn) filename = fn[1].replace(/%22/g, '"');
+        // Consume complete parameters so a filename or quoted semicolon
+        // cannot be mistaken for the field name.
+        const params = /;\s*([\w-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;"]+))/g;
+        let param;
+        while ((param = params.exec(line)) !== null) {
+          const key = param[1].toLowerCase();
+          const value = (param[2] ?? param[3]).replace(/\\(["\\])/g, "$1").replace(/%22/g, '"');
+          if (key === "name" && name === null) name = value.replace(/%0A/g, "\n");
+          if (key === "filename" && filename === null) filename = value;
+        }
       } else if (/^content-type:/i.test(line)) {
         ctype = line.slice(line.indexOf(":") + 1).trim();
       }
