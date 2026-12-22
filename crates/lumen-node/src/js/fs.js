@@ -102,6 +102,10 @@ function validateReadBounds(buffer, offset, length) {
 
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
+function openPath(p) {
+  return p instanceof Uint8Array && process.platform !== "win32" ? p : toPath(p);
+}
+
 function toPath(p) {
   if (typeof p === "string" && !p.startsWith("file://")) return p;
   if (p instanceof URL) return __builtins.get("url").fileURLToPath(p);
@@ -126,14 +130,17 @@ function fsError(code, syscall, path, extra) {
   return err;
 }
 
-// Map a Node open-flags string (or numeric flag) to lumen-fs's r/w/a/r+/w+/a+ mode. The
-// exclusive ('x') and sync ('s') qualifiers are accepted but not separately enforced (lumen-fs
-// has no O_EXCL); the read/write/append intent is honoured.
+// Preserve exclusive creation through to the native open operation.
 function flagToMode(flags) {
   if (flags == null) return "r";
   if (typeof flags === "number") {
     const c = nodeFs.constants;
     const rw = flags & 3; // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
+    if ((flags & c.O_CREAT) && (flags & c.O_EXCL)) {
+      if (rw === 0) return "rx";
+      const mode = flags & c.O_APPEND ? "ax" : "wx";
+      return rw === 1 ? mode : mode + "+";
+    }
     if (flags & c.O_APPEND) return rw === 0 ? "a" : "a+";
     if (flags & c.O_TRUNC || flags & c.O_CREAT) return rw === 2 ? "w+" : "w";
     if (rw === 2) return "r+";
@@ -142,10 +149,14 @@ function flagToMode(flags) {
   switch (String(flags)) {
     case "r": case "rs": return "r";
     case "r+": case "rs+": return "r+";
-    case "w": case "wx": return "w";
-    case "w+": case "wx+": return "w+";
-    case "a": case "ax": return "a";
-    case "a+": case "ax+": return "a+";
+    case "w": return "w";
+    case "wx": case "xw": return "wx";
+    case "w+": return "w+";
+    case "wx+": case "xw+": return "wx+";
+    case "a": return "a";
+    case "ax": case "xa": return "ax";
+    case "a+": return "a+";
+    case "ax+": case "xa+": return "ax+";
     default: return "r";
   }
 }
@@ -233,6 +244,11 @@ const nodeFs = {
       const fd = nodeFs.openSync(path, options.flag || "r");
       try { return readFileInto(fd, options); } finally { nodeFs.closeSync(fd); }
     }
+    // Route byte paths through openSync so they reach the OS without UTF-8 decoding.
+    if (path instanceof Uint8Array && process.platform !== "win32") {
+      const fd = nodeFs.openSync(path, options?.flag || "r");
+      try { return nodeFs.readFileSync(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
       const bytes = nodeFs.readvBytes(path);
@@ -250,14 +266,14 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(toPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(toPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a");
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
@@ -286,8 +302,8 @@ const nodeFs = {
   renameSync(from, to) {
     __node.rename(toPath(from), toPath(to));
   },
-  copyFileSync(from, to) {
-    __node.copyFile(toPath(from), toPath(to));
+  copyFileSync(from, to, mode = 0) {
+    __node.copyFile(toPath(from), toPath(to), mode);
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -340,7 +356,7 @@ const nodeFs = {
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
     if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(toPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), mode);
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
@@ -377,6 +393,13 @@ const nodeFs = {
   readSync(fd, buffer, offset, length, position) {
     const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
     validateReadBounds(buffer, off, len);
+    // The stream pump owns the blocking stdin lock until its read completes.
+    if (fd === 0 && len > 0 && process.stdin?._readableState?.reading) {
+      const error = new Error("EAGAIN: resource temporarily unavailable, read");
+      error.code = "EAGAIN";
+      error.syscall = "read";
+      throw error;
+    }
     const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
     new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
@@ -572,38 +595,62 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
 
-function cpSyncImpl(src, dest, opts) {
-  const o = opts || {};
+function copyEntry(src, dest, o) {
   const p = pathMod();
   const srcStat = o.dereference ? nodeFs.statSync(src) : nodeFs.lstatSync(src);
   if (srcStat.isDirectory()) {
     if (!o.recursive) throw fsError("EISDIR", "cp", src, "recursive option not set for a directory");
     nodeFs.mkdirSync(dest, { recursive: true });
-    for (const entry of __fs_native.readdirSync(toPath(src))) {
-      cpSyncImpl(p.join(toPath(src), entry), p.join(toPath(dest), entry), o);
+    return __fs_native.readdirSync(toPath(src));
+  }
+  // Check the directory entry itself, including dangling links, before
+  // unlinking a destination or writing through it.
+  const copyLink = srcStat.isSymbolicLink() && !o.dereference;
+  const noOverwrite = o.force === false || (o.errorOnExist && !o.force);
+  const existing = (copyLink || noOverwrite) && nodeFs.lstatSync(dest, {throwIfNoEntry:false});
+  if (noOverwrite && existing) {
+    if (o.errorOnExist) {
+      throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
     }
     return;
   }
-  if (srcStat.isSymbolicLink() && !o.dereference) {
+  if (copyLink) {
     const target = nodeFs.readlinkSync(src);
-    try { nodeFs.unlinkSync(dest); } catch {}
+    if (existing) nodeFs.unlinkSync(dest);
     nodeFs.symlinkSync(target, dest);
     return;
   }
-  if (o.filter && !o.filter(toPath(src), toPath(dest))) return;
   const parent = p.dirname(toPath(dest));
   if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
-  if (o.errorOnExist && !o.force && nodeFs.existsSync(dest)) {
-    throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
+  nodeFs.copyFileSync(src, dest, o.mode);
+  if (o.preserveTimestamps) {
+    // Use the snapshot taken before reading the source can change its atime.
+    nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
   }
-  if (!o.force && o.errorOnExist !== true && nodeFs.existsSync(dest) && o.force === false) return;
-  nodeFs.copyFileSync(src, dest);
 }
-nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
+function cpSyncImpl(src, dest, o = {}) {
+  if (o.filter && !o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
+}
+async function cpPromise(src, dest, options) {
+  const o = options || {};
+  if (!o.filter) return nodeFs.cpSync(src, dest, o);
+  src = toPath(src);
+  dest = toPath(dest);
+  if (!await o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) await cpPromise(p.join(src, entry), p.join(dest, entry), o);
+}
+nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(toPath(src), toPath(dest), options || {}); };
 nodeFs.cp = function (src, dest, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
   process.nextTick(() => {
-    try { cpSyncImpl(src, dest, options); cb(null); } catch (e) { cb(e); }
+    cpPromise(src, dest, options).then(() => cb(null), cb);
   });
 };
 
@@ -1130,7 +1177,7 @@ class FileHandle {
     });
   }
   readFile(options) {
-    return promisedCall(() => nodeFs.readFileSync(this.fd, options));
+    return readFilePromise(this.fd, options);
   }
   writeFile(data, options) {
     return new Promise((resolve, reject) => {
@@ -1164,13 +1211,36 @@ function promisedCall(fn) {
 }
 const promised = (syncFn) => (...args) => promisedCall(() => syncFn(...args));
 
+let pendingFileReads = 0;
+async function readFilePromise(path, options) {
+  pendingFileReads++;
+  try {
+    return await promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options));
+  } finally {
+    pendingFileReads--;
+  }
+}
+
+async function writeStream(path, source, options) {
+  const own = !(path instanceof FileHandle);
+  const fd = own ? nodeFs.openSync(path, options?.flag || "w", options?.mode) : path.fd;
+  try {
+    for await (const chunk of source) {
+      nodeFs.writeFileSync(fd, chunk, options);
+    }
+  } finally {
+    if (own) nodeFs.closeSync(fd);
+  }
+}
+
 const fsPromises = {
-  readFile: (path, options) =>
-    promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options)),
-  writeFile: (path, data, options) =>
-    path instanceof FileHandle
+  readFile: readFilePromise,
+  writeFile(path, data, options) {
+    if (typeof data?.[Symbol.asyncIterator] === "function") return writeStream(path, data, options);
+    return path instanceof FileHandle
       ? path.writeFile(data, options)
-      : promisedCall(() => nodeFs.writeFileSync(path, data, options)),
+      : promisedCall(() => nodeFs.writeFileSync(path, data, options));
+  },
   appendFile: (path, data, options) =>
     promisedCall(() => nodeFs.appendFileSync(path instanceof FileHandle ? path.fd : path, data, options)),
   open: (path, flags, mode) => promisedCall(() => new FileHandle(nodeFs.openSync(path, flags, mode))),
@@ -1182,7 +1252,7 @@ const fsPromises = {
   rename: promised(nodeFs.renameSync),
   copyFile: promised(nodeFs.copyFileSync),
   link: promised(nodeFs.linkSync),
-  cp: promised(nodeFs.cpSync),
+  cp: cpPromise,
   stat: promised(nodeFs.statSync),
   lstat: promised(lstatRequired),
   statfs: promised(nodeFs.statfsSync),

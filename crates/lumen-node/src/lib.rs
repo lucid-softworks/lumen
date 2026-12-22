@@ -70,6 +70,12 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "vmRun" (6) => |ctx, _, args| {
+                        let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
+                            return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
+                        };
+                        ctx.run_sandbox_script(code, proxy, sandbox, names, hook, global)
+                    },
                     "vmHas" (2) => op_vm_has,
                     "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
@@ -95,7 +101,7 @@ pub fn extension() -> Extension {
                     "rm" (3) => op_rm,
                     "mkdir" (2) => op_mkdir,
                     "rename" (2) => op_rename,
-                    "copyFile" (2) => op_copy_file,
+                    "copyFile" (3) => op_copy_file,
                     "readdirTypes" (1) => op_readdir_types,
                     "readlink" (1) => op_readlink,
                     "symlink" (2) => op_symlink,
@@ -433,9 +439,13 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
 /// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
     let code = match e.kind() {
+        std::io::ErrorKind::InvalidInput => "EINVAL",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
         std::io::ErrorKind::AlreadyExists => "EEXIST",
+        std::io::ErrorKind::Unsupported => "ENOTSUP",
+        std::io::ErrorKind::CrossesDevices => "EXDEV",
         _ => match e.raw_os_error() {
             Some(20) => "ENOTDIR",
             Some(21) => "EISDIR",
@@ -445,6 +455,10 @@ fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
     };
     let err = ctx.make_error("Error", format!("{code}: {e}, {op} '{path}'"));
     let _ = ctx.set_member(&err, "code", Value::str(code));
+    #[cfg(unix)]
+    if let Some(errno) = e.raw_os_error() {
+        let _ = ctx.set_member(&err, "errno", Value::Num(-f64::from(errno)));
+    }
     let _ = ctx.set_member(&err, "path", Value::str(path));
     let _ = ctx.set_member(&err, "syscall", Value::str(op));
     err
@@ -487,16 +501,34 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let force = matches!(args.get(2), Some(Value::Bool(true)));
-    let path = std::path::Path::new(&p);
-    let result = if path.is_dir() {
-        if recursive {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_dir(path)
-        }
+    // A trailing separator makes even lstat follow the final symlink.
+    // Inspect and remove the same unadorned path so recursive deletion
+    // never traverses a link before failing to remove it as a directory.
+    let trimmed = p.trim_end_matches(std::path::is_separator);
+    let path = if trimmed.is_empty() || Path::new(&p).parent().is_none() {
+        p.as_str()
     } else {
-        std::fs::remove_file(path)
+        trimmed
     };
+    let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+        if metadata.is_dir() {
+            // Reject a final dot before remove_dir_all can empty the directory
+            // and only then fail to remove the dot entry.
+            #[cfg(unix)]
+            if path == "." || path.ends_with("/.") {
+                return Err(std::io::Error::from_raw_os_error(22));
+            }
+            if recursive {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_dir(path)
+            }
+        } else if path.len() != p.len() {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        } else {
+            std::fs::remove_file(path)
+        }
+    });
     match result {
         Ok(()) => Ok(Value::Undefined),
         // `force` swallows a missing path, as Node's rmSync does.
@@ -535,12 +567,67 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     }
 }
 
-/// `copyFile(from, to)`.
+// FICLONE is _IOW(0x94, 9, int) on Linux targets using the generic ioctl ABI.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    let source = File::open(from)?;
+    let metadata = source.metadata()?;
+    let mut options = File::options();
+    options.write(true).create_new(true).mode(0o600);
+    let (dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            // Do not truncate an existing destination before knowing cloning works.
+            (File::options().write(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    // SAFETY: FICLONE takes the source fd by value. Both files remain open.
+    if unsafe { ioctl(dest.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) } < 0 {
+        let error = Error::last_os_error();
+        if created {
+            let _ = std::fs::remove_file(to);
+        }
+        return Err(match error.raw_os_error() {
+            Some(25 | 95) => ErrorKind::Unsupported.into(),
+            _ => error,
+        });
+    }
+    dest.set_len(metadata.len())?;
+    dest.set_permissions(metadata.permissions())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
     let to = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
+    let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
+    if mode & 4 != 0 {
+        return force_clone(&from, &to, mode & 1 != 0)
+            .map(|()| Value::Undefined)
+            .map_err(|e| fs_error(ctx, "copyfile", &from, &e));
+    }
     match std::fs::copy(&from, &to) {
         Ok(_) => Ok(Value::Undefined),
         Err(e) => Err(fs_error(ctx, "copyfile", &from, &e)),

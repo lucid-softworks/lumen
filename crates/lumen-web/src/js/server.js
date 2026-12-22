@@ -51,6 +51,13 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
 }
 
 async function __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
+  if (method === "") {
+    if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
+    await new Promise((resolve, reject) => {
+      __http_server.respond(connId, 400, "Bad Request", [], new Uint8Array(0), resolve, reject);
+    }).catch(() => {});
+    return;
+  }
   let response;
   let conn;
   try {
@@ -200,7 +207,8 @@ function serve(a, b) {
   const finished = new Promise((resolve) => {
     resolveFinished = resolve;
   });
-  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false };
+  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false,
+    onInvalidHeader: options[Symbol.for("lumen.http.invalidHeader")] };
   __servers.set(serverId, entry);
 
   const shutdown = () => {

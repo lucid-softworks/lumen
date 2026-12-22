@@ -159,12 +159,13 @@ function fdNotSupported(what) {
 // Pump: one-shot reads re-armed after each completion (same pattern as child_process stdio). The
 // pending native read is also what keeps the event loop alive while the socket is open.
 function pumpSocket(socket) {
+  const attempt = socket._attempt;
   (async () => {
     for (;;) {
       const id = socket._id;
       if (id === null) return;
       const chunk = await new Promise((resolve, reject) => __net.read(id, resolve, reject));
-      if (socket._id === null) return; // destroyed while the read was in flight
+      if (socket._id !== id || attempt !== socket._attempt) return;
       if (chunk === null) {
         // Peer half-closed (FIN): emit 'end'. A non-allowHalfOpen socket then ends its own side —
         // but only AFTER the 'end' listeners have run, so `s.on('end', () => s.end(reply))` (the
@@ -183,7 +184,7 @@ function pumpSocket(socket) {
       socket.push(Buffer.from(chunk));
     }
   })().catch((e) => {
-    if (socket._id !== null) socket.destroy(e);
+    if (attempt === socket._attempt && socket._id !== null) socket.destroy(e);
   });
 }
 
@@ -212,6 +213,7 @@ class Socket extends Duplex {
     this._timeoutTimer = null;
     this._pendingNoDelay = undefined;
     this._pendingKeepAlive = undefined;
+    this._attempt = 0;
     this._deferRead = !!options._deferRead;
   }
 
@@ -246,38 +248,38 @@ class Socket extends Duplex {
       options = norm[0];
       cb = norm[1];
     }
-    if (options.path !== undefined) {
-      const path = String(options.path);
-      if (cb) this.once("connect", cb);
-      this.connecting = true;
-      new Promise((resolve, reject) => __net.connectPath(path, (...d) => resolve(d), reject)).then(
-        (desc) => {
-          if (this.destroyed) { __net.close(desc[0]); return; }
-          this._adopt(desc);
-          this._resetTimeout();
-          this.emit("connect");
-          this.emit("ready");
-        },
-        (err) => { this.connecting = false; this.destroy(err); },
-      );
-      return this;
-    }
-    const port = Number(options.port);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    const path = options.path === undefined ? undefined : String(options.path);
+    const port = path === undefined ? Number(options.port) : undefined;
+    if (path === undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
       throw new RangeError(`"port" option should be >= 0 and < 65536. Received ${options.port}.`);
     }
     const host = options.host !== undefined ? String(options.host) : "localhost";
-    if (cb) this.once("connect", cb);
+    if (this._closeEmitted) {
+      this._resetForReconnect();
+      this.destroyed = this._sawEof = this._hadError = false;
+      this._closeEmitted = this._closeDelivered = false;
+      this._peerWriteError = undefined;
+      this.bytesRead = this.bytesWritten = 0;
+      this.pending = true;
+    }
+    // A destroyed attempt can still complete after its close listener reconnects.
+    const attempt = ++this._attempt;
+    if (cb) this.once("connect", () => { if (attempt === this._attempt) cb.call(this); });
     this.connecting = true;
-    new Promise((resolve, reject) => __net.connect(host, port, (...d) => resolve(d), reject)).then(
+    new Promise((resolve, reject) => {
+      const connected = (...desc) => resolve(desc);
+      if (path !== undefined) __net.connectPath(path, connected, reject);
+      else __net.connect(host, port, connected, reject);
+    }).then(
       (desc) => {
-        if (this.destroyed) { __net.close(desc[0]); return; }
-        this._adopt(desc);
+        if (this.destroyed || attempt !== this._attempt) { __net.close(desc[0]); return; }
+        try { this._adopt(desc); } catch (err) { this.destroy(err); return; }
         this._resetTimeout();
         this.emit("connect");
         this.emit("ready");
       },
       (err) => {
+        if (attempt !== this._attempt || this.destroyed) return;
         this.connecting = false;
         this.destroy(err);
       },

@@ -35,7 +35,9 @@
   }
   const domains = __builtins.get("domain");
   function bindTimer(callback) {
-    return domains.active && typeof callback === "function" ? domains.active.bind(callback) : callback;
+    if (typeof callback !== "function") return callback;
+    if (domains.active) callback = domains.active.bind(callback);
+    return bindTimerContext ? bindTimerContext(callback) : callback;
   }
   const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(bindTimer(callback), delay, ...args));
   const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(bindTimer(callback), delay, ...args));

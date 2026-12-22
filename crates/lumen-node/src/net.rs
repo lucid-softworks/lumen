@@ -256,6 +256,7 @@ fn io_code(e: &std::io::Error) -> &'static str {
         ConnectionReset => "ECONNRESET",
         ConnectionAborted => "ECONNABORTED",
         NotConnected => "ENOTCONN",
+        InvalidInput => "EINVAL",
         AddrInUse => "EADDRINUSE",
         AddrNotAvailable => "EADDRNOTAVAIL",
         BrokenPipe => "EPIPE",
@@ -749,7 +750,7 @@ fn op_set_no_delay(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
 }
 
 /// `(socketId, on, initialDelayMs)` — `socket.setKeepAlive`, via `setsockopt(SO_KEEPALIVE)` on
-/// unix (std exposes no keepalive). A no-op returning `false` elsewhere.
+/// Linux and macOS. Propagate socket option failures to the caller.
 fn op_set_keep_alive(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u64(args, 0);
     let on = matches!(args.get(1), Some(Value::Bool(true)));
@@ -761,12 +762,18 @@ fn op_set_keep_alive(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, 
     let Some(stream) = stream else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(
-        stream
-            .tcp()
-            .map(|tcp| set_keep_alive(tcp, on, (delay_ms / 1000.0) as i32))
-            .unwrap_or(false),
-    ))
+    let Some(tcp) = stream.tcp() else {
+        return Ok(Value::Bool(false));
+    };
+    // Keep whole-second truncation but never turn a positive interval into zero.
+    let idle = if delay_ms > 0.0 {
+        ((delay_ms / 1000.0) as i32).max(1)
+    } else {
+        0
+    };
+    set_keep_alive(tcp, on, idle)
+        .map_err(|e| net_error_value(ctx, &net_err("setsockopt", &e, None)))?;
+    Ok(Value::Bool(true))
 }
 
 /// `(socketId)` — `socket.address()`; `null` if the socket is gone.
@@ -1832,7 +1839,7 @@ fn set_ipv6_unicast_hops(_socket: &UdpSocket, _hops: i32) -> std::io::Result<()>
 // ---- SO_KEEPALIVE via setsockopt (std exposes no keepalive) -------------------------------------
 
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
-fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> bool {
+fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     #[cfg(target_os = "linux")]
@@ -1872,30 +1879,33 @@ fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> bool {
         )
     };
     if rc != 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     if on && idle_secs > 0 {
         #[cfg(target_os = "linux")]
         let idle_opt = TCP_KEEPIDLE;
         #[cfg(target_os = "macos")]
         let idle_opt = TCP_KEEPALIVE;
-        // SAFETY: as above; failure to tune the idle interval is non-fatal (keepalive is still on).
-        unsafe {
+        // SAFETY: as above, with the live idle interval as optval.
+        let rc = unsafe {
             setsockopt(
                 fd,
                 IPPROTO_TCP,
                 idle_opt,
                 &idle_secs as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
-            );
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
-fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> bool {
-    false
+fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]

@@ -5,7 +5,6 @@
 //! `Throw`, while statements additionally produce `Return`/`Break`/`Continue` completions.
 
 mod arrays;
-mod heap_graph;
 mod bindings;
 pub(crate) mod buffers;
 mod cached_call;
@@ -15,6 +14,7 @@ mod deep_property;
 mod element_access;
 pub(crate) mod field_method;
 mod fresh_call;
+mod heap_graph;
 mod this_binding;
 pub(crate) use bindings::BindingLayout;
 pub use bindings::VarMap;
@@ -366,6 +366,24 @@ impl Binding {
     }
 }
 
+pub(crate) struct CoroutineSymbols {
+    symbols: Rc<RefCell<HashMap<String, Rc<crate::value::SymbolData>>>>,
+}
+
+impl CoroutineSymbols {
+    pub(crate) fn capture() -> Self {
+        Self {
+            symbols: SYM_FOR.with(|r| r.borrow().clone()),
+        }
+    }
+
+    pub(crate) fn replace(self) -> Self {
+        Self {
+            symbols: SYM_FOR.with(|r| r.replace(self.symbols)),
+        }
+    }
+}
+
 /// Break cycles between a completed activation and its private closures.
 /// Return true if a later attempt could release additional owners.
 /// Each counted binding is the sole owner of its function, which in turn
@@ -622,36 +640,43 @@ pub(crate) fn update_abrupt_empty(a: Abrupt, v: Value) -> Abrupt {
 
 thread_local! {
     /// The GlobalSymbolRegistry (`Symbol.for`): shared by every realm (incl. ShadowRealms).
-    static SYM_FOR: std::cell::RefCell<HashMap<String, Rc<crate::value::SymbolData>>> =
-        RefCell::new(Default::default());
+    static SYM_FOR: RefCell<Rc<RefCell<HashMap<String, Rc<crate::value::SymbolData>>>>> =
+        RefCell::new(Rc::new(RefCell::new(HashMap::new())));
+}
+
+fn with_symbols<T>(
+    f: impl FnOnce(&RefCell<HashMap<String, Rc<crate::value::SymbolData>>>) -> T,
+) -> T {
+    let registry = SYM_FOR.with(|m| m.borrow().clone());
+    f(&registry)
 }
 
 /// Reset the `Symbol.for` registry (a fresh Engine starts a fresh agent, but ShadowRealms and
 /// synthesized realms inside one engine keep sharing it).
 pub(crate) fn sym_for_reset() {
-    SYM_FOR.with(|m| m.borrow_mut().clear());
+    with_symbols(|m| m.borrow_mut().clear());
 }
 
 /// Look up a `Symbol.for` registry entry.
 pub(crate) fn sym_for_get(key: &str) -> Option<Rc<crate::value::SymbolData>> {
-    SYM_FOR.with(|m| m.borrow().get(key).cloned())
+    with_symbols(|m| m.borrow().get(key).cloned())
 }
 
 /// Register a `Symbol.for` symbol.
 pub(crate) fn sym_for_insert(key: String, sym: Rc<crate::value::SymbolData>) {
-    SYM_FOR.with(|m| {
+    with_symbols(|m| {
         m.borrow_mut().insert(key, sym);
     });
 }
 
 /// Whether `sym` is a registered `Symbol.for` symbol (Symbol.keyFor's check).
 pub(crate) fn sym_for_contains(sym: &Rc<crate::value::SymbolData>) -> bool {
-    SYM_FOR.with(|m| m.borrow().values().any(|r| Rc::ptr_eq(r, sym)))
+    with_symbols(|m| m.borrow().values().any(|r| Rc::ptr_eq(r, sym)))
 }
 
 /// The registry key of a registered symbol, if any.
 pub(crate) fn sym_for_key_of(sym: &Rc<crate::value::SymbolData>) -> Option<String> {
-    SYM_FOR.with(|m| {
+    with_symbols(|m| {
         m.borrow()
             .iter()
             .find(|(_, r)| Rc::ptr_eq(r, sym))
@@ -814,6 +839,8 @@ fn stub_slot(shape: u32, name: &str) -> usize {
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // consumed incrementally as the asm thunk lands
 pub(crate) struct InterpLayout {
+    /// Copied to background compilation jobs along with the measured offsets.
+    pub interruptible: bool,
     #[cfg(target_arch = "x86_64")]
     pub latin1_units: usize,
     #[cfg(target_arch = "x86_64")]
@@ -890,7 +917,10 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     i.frame_pool.0.clear();
     i.frame_pool.0 = saved_pool;
     let (Some(fnf), Some(fp)) = (fnf, fp) else {
-        return InterpLayout::default(); // valid: false
+        return InterpLayout {
+            interruptible: i.execution_control.is_some(),
+            ..Default::default()
+        };
     };
     // Pin the buffers in the interpreter. Native code must not embed a pointer
     // to the compiling thread's TLS, especially across coroutine handoffs.
@@ -898,6 +928,7 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     i.jit_latin1_units
         .get_or_insert_with(|| Box::new(std::array::from_fn(|n| crate::jstr::unit_lstr(n as u16))));
     InterpLayout {
+        interruptible: i.execution_control.is_some(),
         #[cfg(target_arch = "x86_64")]
         latin1_units: off(&i.jit_latin1_units as *const _ as usize),
         #[cfg(target_arch = "x86_64")]
@@ -971,6 +1002,8 @@ struct AsyncFrame {
 }
 
 pub struct Interp {
+    pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
+    pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
     resumed_async: Option<Rc<AsyncFrame>>,
     parked_async: crate::fasthash::FastMap<usize, Rc<AsyncFrame>>,
@@ -1029,8 +1062,8 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, std::rc::Weak<RefCell<crate::value::Object>>>,
     /// Strong pins for every global scope a call cache has ever recorded (see
     /// [`crate::bytecode::CallIc::global_env`]): the cached same-realm proof compares the scope
-    /// address raw, so those addresses must never be recycled. Bounded by the number of realms
-    /// (which the engine keeps alive anyway).
+    /// address raw, so those addresses must never be recycled. GC empties unreachable scopes,
+    /// retaining only their identity allocation until this interpreter is dropped.
     pub(crate) global_env_pins: Vec<Env>,
     /// The coroutine body currently executing through this interpreter (0 = the main driver);
     /// stamps `FnFrame::coro` so a dead worker's frames can be evicted precisely.
@@ -1121,10 +1154,10 @@ pub struct Interp {
     /// Default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub(crate) import_base: String,
     /// Loaded module namespace objects, keyed by canonical specifier (for `import()` + caching).
-    pub(crate) modules: std::collections::HashMap<String, Value>,
+    pub(crate) modules: crate::modules::RealmModuleMap<Value>,
     /// Full module records (parsed body, environment, resolved export tables, evaluation status),
     /// keyed by canonical specifier. Drives the two-phase Instantiate/Evaluate module linking.
-    pub(crate) module_recs: std::collections::HashMap<String, crate::modules::ModuleRec>,
+    pub(crate) module_recs: crate::modules::RealmModuleMap<crate::modules::ModuleRec>,
     /// Host module loader: `(specifier, referrer, attr_type)` → `(canonical_key, source)`.
     /// `attr_type` is the import's `with { type: ... }` attribute — an attribute-aware host
     /// returns RAW file contents for `json`/`text`/`bytes` (binary latin-1-decoded, one char per
@@ -1213,6 +1246,17 @@ pub struct Interp {
     /// Each holds its own intrinsics; the shared side tables (proxies, buffers, …) and well-known
     /// symbols are common, so objects cross realm boundaries freely.
     pub(crate) realms: crate::fasthash::FastMap<usize, RealmState>,
+    /// Detached realms remain usable while an escaped object or function reaches their intrinsics.
+    pub(crate) retired_realms: crate::fasthash::FastSet<usize>,
+    /// Host graph components (e.g. DOM trees): reaching any member retains all members.
+    /// Providers hold weak handles only, and must not execute JS or allocate JS objects.
+    host_gc_groups: crate::fasthash::FastMap<usize, Rc<dyn Fn() -> Vec<Vec<Value>>>>,
+    pub(crate) realm_host_roots:
+        crate::fasthash::FastMap<usize, crate::fasthash::FastMap<&'static str, Value>>,
+    pub(crate) realm_host_resources: crate::fasthash::FastMap<
+        usize,
+        std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+    >,
     /// Original Promise constructor and resolve method for direct-await guards.
     pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
@@ -1280,8 +1324,8 @@ pub struct Interp {
     /// ordinary, non-constructor function).
     pub(crate) tco_ok: bool,
     /// GetTemplateObject cache: one frozen strings array per tagged-template *site* (AST node),
-    /// so the same site always passes the identical object. Keyed by the quasis slice address.
-    pub(crate) template_cache: std::collections::HashMap<usize, Value>,
+    /// so the same site always passes the identical object. Keyed by realm and quasis address.
+    pub(crate) template_cache: std::collections::HashMap<(usize, usize), Value>,
     /// True while class field initializer code runs: a direct eval from there may not contain an
     /// `arguments` reference (arrows inherit the context; ordinary functions clear it).
     pub(crate) in_field_init_code: bool,
@@ -1303,7 +1347,7 @@ pub struct Interp {
     /// Accessing a property of one evaluates the module (then the entry is removed).
     pub(crate) deferred_ns: crate::fasthash::FastMap<usize, String>,
     /// module key → its (single) deferred namespace object.
-    pub(crate) deferred_ns_objs: crate::fasthash::FastMap<String, Value>,
+    pub(crate) deferred_ns_objs: crate::modules::RealmModuleMap<Value>,
     /// Promise-state forwarding: when a native super() grafts a fresh promise's state onto the
     /// subclass `this`, the original object's resolvers redirect here.
     pub(crate) promise_forward: crate::fasthash::FastMap<usize, Value>,
@@ -1312,7 +1356,7 @@ pub struct Interp {
     /// parameter bindings.
     pub(crate) mapped_arguments: crate::fasthash::FastMap<usize, (Env, Vec<Option<String>>)>,
     /// Source-phase imports: canonical module key → its (cached) ModuleSource object.
-    pub(crate) module_source_objs: crate::fasthash::FastMap<String, Value>,
+    pub(crate) module_source_objs: crate::modules::RealmModuleMap<Value>,
     /// WeakRef targets kept alive through the host turn, shared across realms of an agent.
     pub(crate) kept_targets: Rc<RefCell<crate::fasthash::FastMap<usize, Value>>>,
     /// FinalizationRegistry registrations (ptr → unregister tokens), for `unregister`'s result.
@@ -1475,6 +1519,7 @@ pub const MAX_STR_LEN: usize = 1 << 26; // ~67M
 /// A realm's intrinsics: the global object, its environment, and the per-realm prototypes/constructors
 /// installed by `builtins::install`. Well-known symbols and the engine side tables are shared, not here.
 pub struct RealmState {
+    import_base: String,
     pub global: Gc,
     pub global_env: Env,
     pub object_proto: Gc,
@@ -1493,6 +1538,7 @@ impl Interp {
     /// Snapshot the current realm's intrinsics so they can be swapped out and back.
     fn snapshot_realm(&self) -> RealmState {
         RealmState {
+            import_base: self.import_base.clone(),
             global: self.global.clone(),
             global_env: self.global_env.clone(),
             object_proto: self.object_proto.clone(),
@@ -1510,6 +1556,8 @@ impl Interp {
 
     /// Install a realm's intrinsics as the active ones.
     fn restore_realm(&mut self, r: &RealmState) {
+        self.import_base = r.import_base.clone();
+        self.modules.set_realm(Rc::as_ptr(&r.global) as usize);
         self.global = r.global.clone();
         self.global_env = r.global_env.clone();
         self.object_proto = r.object_proto.clone();
@@ -1528,7 +1576,7 @@ impl Interp {
     /// well-known symbols are shared with the creating realm so `@@iterator` etc. match cross-realm.
     /// Whether a SECOND realm exists (`$262.createRealm`). `Interp::new` always registers the
     /// main realm, so `realms.is_empty()` never distinguishes anything — cross-realm dispatch
-    /// only becomes possible once another realm joins, and realms are never removed. Every
+    /// only becomes possible once another realm joins. Detached, unreachable realms are collected. Every
     /// single-realm fast-path gate keys on this.
     #[inline]
     pub(crate) fn multi_realm(&self) -> bool {
@@ -1576,6 +1624,7 @@ impl Interp {
         self.boolean_proto = boolean_proto;
         self.symbol_proto = symbol_proto;
         self.global = global.clone();
+        self.modules.set_realm(Rc::as_ptr(&global) as usize);
         self.global_env = new_var_scope(None);
         self.error_protos = Default::default();
         self.extra_protos = Default::default();
@@ -1647,8 +1696,26 @@ impl Interp {
 struct ErrorStackSources(HashMap<usize, Gc>);
 
 impl RealmState {
+    fn object_roots(&self) -> impl Iterator<Item = &Gc> {
+        [
+            &self.global,
+            &self.object_proto,
+            &self.function_proto,
+            &self.array_proto,
+            &self.string_proto,
+            &self.number_proto,
+            &self.boolean_proto,
+            &self.symbol_proto,
+        ]
+        .into_iter()
+        .chain(self.error_protos.values())
+        .chain(self.eval_fn.iter())
+        .chain(self.extra_protos.values())
+    }
+
     fn snapshot_clone(&self) -> RealmState {
         RealmState {
+            import_base: self.import_base.clone(),
             global: self.global.clone(),
             global_env: self.global_env.clone(),
             object_proto: self.object_proto.clone(),
@@ -1686,7 +1753,7 @@ const WELL_KNOWN_SYMBOLS: &[&str] = &[
 ];
 
 impl Interp {
-    pub(crate) fn new() -> Interp {
+    fn new_empty() -> Interp {
         let object_proto = Object::new(None);
         let function_proto = Object::new(Some(object_proto.clone()));
         let array_proto = Object::new(Some(object_proto.clone()));
@@ -1701,7 +1768,10 @@ impl Interp {
         let symbol_proto = Object::new(Some(object_proto.clone()));
         let global = Object::new(Some(object_proto.clone()));
         let global_env = new_var_scope(None);
-        let mut interp = Interp {
+        let module_realm = Rc::new(std::cell::Cell::new(Rc::as_ptr(&global) as usize));
+        Interp {
+            execution_control: None,
+            execution_tick: 0,
             global,
             global_env,
             object_proto,
@@ -1728,8 +1798,8 @@ impl Interp {
             short_circuit: false,
             import_meta: None,
             import_base: String::new(),
-            modules: Default::default(),
-            module_recs: Default::default(),
+            modules: crate::modules::RealmModuleMap::new(module_realm.clone()),
+            module_recs: crate::modules::RealmModuleMap::new(module_realm.clone()),
             module_loader: None,
             module_ns: Default::default(),
             #[cfg(feature = "embed")]
@@ -1794,6 +1864,10 @@ impl Interp {
             htmldda: Vec::new(),
             ctor_caller_realm: None,
             realms: Default::default(),
+            retired_realms: Default::default(),
+            host_gc_groups: Default::default(),
+            realm_host_roots: Default::default(),
+            realm_host_resources: Default::default(),
             promise_intrinsics: Default::default(),
             unhandled_rejections: Default::default(),
             temporal: Default::default(),
@@ -1826,15 +1900,19 @@ impl Interp {
             decorator_initializers: Vec::new(),
             annexb_fn_sync: Default::default(),
             deferred_ns: Default::default(),
-            deferred_ns_objs: Default::default(),
+            deferred_ns_objs: crate::modules::RealmModuleMap::new(module_realm.clone()),
             promise_forward: Default::default(),
             mapped_arguments: Default::default(),
-            module_source_objs: Default::default(),
+            module_source_objs: crate::modules::RealmModuleMap::new(module_realm.clone()),
             kept_targets: Default::default(),
             fr_tokens: Default::default(),
             async_gen_busy: std::collections::HashSet::new(),
             async_gen_queue: Default::default(),
-        };
+        }
+    }
+
+    pub(crate) fn new() -> Interp {
+        let mut interp = Self::new_empty();
         crate::builtins::install(&mut interp);
         // `this` at the top level is the global object (sloppy mode).
         let g = Value::Obj(interp.global.clone());
@@ -1858,6 +1936,14 @@ impl Interp {
         interp
     }
 
+    /// Release the VM's roots before a final cycle collection. A bare interpreter has no
+    /// builtin cycles and runs no JavaScript; externally held values remain valid heap roots.
+    pub(crate) fn dispose_for_host(&mut self) {
+        let previous = std::mem::replace(self, Self::new_empty());
+        drop(previous);
+        self.gc_collect();
+    }
+
     // ----- error helpers ----------------------------------------------------------------------
 
     pub fn make_error(&self, kind: &str, message: impl Into<String>) -> Value {
@@ -1877,10 +1963,28 @@ impl Interp {
         Value::Obj(obj)
     }
     /// Snapshot the current call stack as the `\n    at <fn>` lines for an error's `stack`.
-    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
-    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
-    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+    // Only inspect the immediate class scope. A nested function must not
+    // inherit its enclosing method's qualifier. Never invoke JS accessors.
+    fn method_class_name(callee: &Gc, call: &Callable) -> Option<Value> {
+        let Callable::User(user) = call else {
+            return None;
+        };
+        let scope = user.env.try_borrow().ok()?;
+        let ctor = if let Some(binding) = scope.vars.get("%thisctor%") {
+            binding.value.as_obj()?
+        } else {
+            // Static class methods have the constructor as their home object.
+            scope.vars.get("%superproto%")?;
+            scope.vars.get("%homeobject%")?.value.as_obj()?
+        };
+        if Rc::ptr_eq(ctor, callee) {
+            return None;
+        }
+        let object = ctor.try_borrow().ok()?;
+        Some(object.props.get("name")?.value())
+    }
+
+    pub(crate) fn error_stack_limit(&self) -> Option<usize> {
         #[cfg(feature = "embed")]
         let limit = match self
             .host_state
@@ -1903,12 +2007,27 @@ impl Interp {
         };
         #[cfg(not(feature = "embed"))]
         let limit = usize::MAX;
+        Some(limit)
+    }
+
+    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
+    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
+    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
+    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+        let limit = self.error_stack_limit()?;
         let mut names = Vec::new();
         for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
             let b = callee.borrow();
             names.push(match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => Some(Rc::from(&*s)),
+                Some(Value::Str(s)) if !s.is_empty() => {
+                    match Self::method_class_name(&callee, &b.call) {
+                        Some(Value::Str(class)) if !class.is_empty() => {
+                            Some(Rc::from(format!("{class}.{s}")))
+                        }
+                        _ => Some(Rc::from(&*s)),
+                    }
+                }
                 _ => None,
             });
         }
@@ -2283,6 +2402,78 @@ impl Interp {
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
     }
 
+    /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
+    /// their host values are collected together once no escaped object/function reaches them.
+    pub fn set_realm_value_for_host(&mut self, global: &Value, key: &'static str, value: Value) {
+        if let Some(ptr) = self.object_addr(global) {
+            self.realm_host_roots
+                .entry(ptr)
+                .or_default()
+                .insert(key, value);
+        }
+    }
+
+    pub fn realm_value_for_host(&self, global: &Value, key: &str) -> Option<Value> {
+        self.realm_host_roots
+            .get(&self.object_addr(global)?)?
+            .get(key)
+            .cloned()
+    }
+
+    /// Attach non-JavaScript host data to a realm's lifetime. The resource must not itself own
+    /// strong JavaScript values; register those separately with set_realm_value_for_host.
+    pub fn set_realm_resource_for_host<T: 'static>(&mut self, global: &Value, resource: Rc<T>) {
+        if let Some(ptr) = self.object_addr(global) {
+            self.realm_host_resources
+                .entry(ptr)
+                .or_default()
+                .insert(std::any::TypeId::of::<T>(), resource);
+        }
+    }
+
+    pub fn realm_resource_for_host<T: 'static>(&self, global: &Value) -> Option<Rc<T>> {
+        self.realm_host_resources
+            .get(&self.object_addr(global)?)?
+            .get(&std::any::TypeId::of::<T>())?
+            .clone()
+            .downcast()
+            .ok()
+    }
+
+    /// Release the host's ownership of a child realm. Collection preserves a realm while any
+    /// escaped object/function reaches its global, prototypes, or lexical environment.
+    pub fn retire_realm_for_host(&mut self, global: &Value) {
+        if let Some(ptr) = self.object_addr(global) {
+            if self.realms.contains_key(&ptr) {
+                self.retired_realms.insert(ptr);
+            }
+        }
+    }
+
+    /// Register native graph components for this realm. The callback must only upgrade weak
+    /// handles; its returned values are internal graph edges, not external roots.
+    pub fn set_gc_groups_for_host(
+        &mut self,
+        global: &Value,
+        provider: Rc<dyn Fn() -> Vec<Vec<Value>>>,
+    ) {
+        if let Some(ptr) = self.object_addr(global) {
+            self.host_gc_groups.insert(ptr, provider);
+        }
+    }
+
+    /// Evaluate a module in the active realm using the installed host loader.
+    pub fn eval_module_for_host(&mut self, source: &str, key: &str) -> Result<Value, Value> {
+        self.load_module(key, source).map_err(abrupt_value)
+    }
+
+    pub fn set_import_base_for_host(&mut self, base: &str) {
+        self.import_base = base.to_string();
+        if let Some(realm) = self.realms.get_mut(&(Rc::as_ptr(&self.global) as usize)) {
+            realm.import_base = base.to_string();
+        }
+    }
+
     /// Opt this realm into the host's V8 Error.stackTraceLimit policy. Hold the intrinsic,
     /// not a mutable global binding or Error.prototype.constructor.
     #[cfg(feature = "embed")]
@@ -2520,7 +2711,8 @@ impl Interp {
     pub fn is_interrupted(&self) -> bool {
         // SAFETY: `interrupt_ptr` points either to the `'static` `NO_INTERRUPT` or to the
         // `Arc<AtomicBool>` owned by `self.interrupt` for the entire lifetime of `self`.
-        deadline_elapsed()
+        self.execution_cancelled()
+            || deadline_elapsed()
             || unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
     }
 
@@ -2921,6 +3113,8 @@ impl Interp {
         // names. Release all borrows before any getter or proxy can run with the receiver.
         if let Value::Obj(object) = base {
             if let Some(value) = Self::plain_data_read(object, key, 3) {
+                // Native array operations can repeat this fast path without entering JS.
+                self.poll_execution()?;
                 return Ok(value);
             }
         }
@@ -3870,6 +4064,7 @@ impl Interp {
         key: &str,
         receiver: Value,
     ) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         // An `import defer` namespace evaluates its module on string-keyed access.
         if let Value::Obj(o) = base {
             self.defer_trigger(o, Some(key))?;
@@ -4270,6 +4465,7 @@ impl Interp {
         value: Value,
         receiver: Value,
     ) -> Result<bool, Abrupt> {
+        self.poll_execution()?;
         // A mapped `arguments` index aliases its parameter binding: writes update the parameter
         // (and the own property, so unmapped reads and enumeration stay consistent).
         if !self.mapped_arguments.is_empty() {
@@ -4966,6 +5162,7 @@ impl Interp {
     /// comparison in machine code and enter this path only when collection is actually due.
     #[inline]
     pub(crate) fn gc_check_amortized(&mut self) -> Result<(), Abrupt> {
+        self.poll_execution()?;
         self.gc_tick = self.gc_tick.wrapping_add(1);
         if self.gc_tick & GC_CALL_POLL_MASK == 0 {
             self.gc_check()
@@ -4991,6 +5188,7 @@ impl Interp {
     }
 
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {
+        self.poll_execution()?;
         self.check_interrupt()?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
@@ -5062,6 +5260,13 @@ impl Interp {
             visit(&user.env);
         }
         let ptr = Rc::as_ptr(o) as usize;
+        if let Some(bindings) = self.module_ns.get(&ptr) {
+            for binding in bindings.values() {
+                if let crate::modules::NsBinding::Live(env, _) = binding {
+                    visit(env);
+                }
+            }
+        }
         if let Some((env, _)) = self.mapped_arguments.get(&ptr) {
             visit(env);
         }
@@ -5070,7 +5275,76 @@ impl Interp {
         }
     }
 
+    /// Heap values in pointer-keyed side tables are edges of their owning object, not
+    /// permanent external roots. Include them in both reference counting and tracing.
+    fn visit_object_edges(&self, object: &Gc, mut visit: impl FnMut(&Gc)) {
+        crate::value::gc_edges::visit(object, &mut visit);
+        if let Some(buffers::Backing::Private(buffer) | buffers::Backing::Published(buffer)) =
+            self.typed_arrays.backing(&(Rc::as_ptr(object) as usize))
+        {
+            visit(buffer);
+        }
+        let ptr = Rc::as_ptr(object) as usize;
+        let mut add = |value: &Value| {
+            if let Value::Obj(o) = value {
+                visit(o);
+            }
+        };
+        if let Some(bindings) = self.module_ns.get(&ptr) {
+            for binding in bindings.values() {
+                if let crate::modules::NsBinding::Static(value) = binding {
+                    add(value);
+                }
+            }
+        }
+        if let Some(forward) = self.promise_forward.get(&ptr) {
+            add(forward);
+        }
+        if let Some(tokens) = self.fr_tokens.get(&ptr) {
+            for token in tokens {
+                add(token);
+            }
+        }
+        if let Some(info) = self.class_info.get(&ptr) {
+            for value in &info.instance_initializers {
+                add(value);
+            }
+            for field in &info.fields {
+                for value in &field.transforms {
+                    add(value);
+                }
+            }
+            for (_, property) in &info.private_members {
+                add(&property.value());
+                if let Some(value) = property.getter() {
+                    add(value);
+                }
+                if let Some(value) = property.setter() {
+                    add(value);
+                }
+            }
+        }
+    }
+
+    fn module_values(&self, realm: usize) -> impl Iterator<Item = &Value> {
+        self.modules
+            .values_in(realm)
+            .chain(self.module_source_objs.values_in(realm))
+            .chain(self.deferred_ns_objs.values_in(realm))
+            .chain(
+                self.module_recs
+                    .values_in(realm)
+                    .flat_map(|rec| rec.values()),
+            )
+    }
+
     pub(crate) fn gc_collect(&mut self) {
+        // Run embedder callbacks before the collector repurposes registry slots.
+        let host_groups: Vec<_> = self
+            .host_gc_groups
+            .values()
+            .flat_map(|provider| provider())
+            .collect();
         let _inline_roots = self.inline_gc_roots();
         let mut scratch = std::mem::take(&mut self.gc_scratch);
         crate::value::gc_snapshot_into::<true>(&mut scratch.live);
@@ -5092,12 +5366,18 @@ impl Interp {
         let s_internal = &mut scratch.s_internal;
         let s_mark = &mut scratch.s_mark;
 
+        for value in host_groups.iter().flatten() {
+            if let Value::Obj(object) = value {
+                let b = object.borrow();
+                b.gc_internal.set(b.gc_internal.get() + 1);
+            }
+        }
         // The snapshot reset internal counts. Count edges between heap nodes.
         for o in live {
             // Object.prototype is always held by this interpreter. Count every
             // reference, but only schedule a second walk if it can reach more.
             let mut leaf = true;
-            crate::value::gc_edges::visit(o, |p| {
+            self.visit_object_edges(o, |p| {
                 leaf &= Rc::ptr_eq(p, &self.object_proto);
                 let pb = p.borrow();
                 pb.gc_internal.set(pb.gc_internal.get() + 1);
@@ -5159,6 +5439,76 @@ impl Interp {
             b.gc_mark.set(GcMark::Unmarked);
             b.gc_internal.set(b.gc_internal.get() + 1);
         }
+        // A retired realm registry is an internal owner, not a permanent root. Treat its
+        // intrinsics, lexical environment and private host values as one graph component. If
+        // any of its anchors is reachable (e.g. an escaped child function), marking below
+        // retains the entire realm so cross-realm calls and host primitives remain valid.
+        let mut realm_anchors = crate::fasthash::FastMap::<usize, usize>::default();
+        let mut realm_scopes = crate::fasthash::FastMap::<usize, usize>::default();
+        for &id in &self.retired_realms {
+            let Some(realm) = self.realms.get(&id) else {
+                continue;
+            };
+            for object in realm.object_roots() {
+                let b = object.borrow();
+                b.gc_internal.set(b.gc_internal.get() + 1);
+                realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+            }
+            let env_id = Rc::as_ptr(&realm.global_env) as usize;
+            if let Some(&k) = sidx.get(&env_id) {
+                s_internal[k] += 1;
+            }
+            realm_scopes.insert(env_id, id);
+            for value in self.module_values(id) {
+                if let Value::Obj(object) = value {
+                    let b = object.borrow();
+                    b.gc_internal.set(b.gc_internal.get() + 1);
+                    realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                }
+            }
+            for record in self.module_recs.values_in(id) {
+                let ptr = Rc::as_ptr(record.env()) as usize;
+                if let Some(&k) = sidx.get(&ptr) {
+                    s_internal[k] += 1;
+                }
+                realm_scopes.insert(ptr, id);
+            }
+            if let Some(values) = self.realm_host_roots.get(&id) {
+                for value in values.values() {
+                    if let Value::Obj(object) = value {
+                        let b = object.borrow();
+                        b.gc_internal.set(b.gc_internal.get() + 1);
+                        realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                    }
+                }
+            }
+        }
+        for ((id, _), value) in &self.template_cache {
+            if self.retired_realms.contains(id) {
+                if let Value::Obj(object) = value {
+                    let b = object.borrow();
+                    b.gc_internal.set(b.gc_internal.get() + 1);
+                    realm_anchors.insert(Rc::as_ptr(object) as usize, *id);
+                }
+            }
+        }
+        // IsHTMLDDA's identity registry is bookkeeping, just like gc_pins. Otherwise its
+        // Function.prototype reference would keep every retired realm alive forever.
+        for object in &self.htmldda {
+            let b = object.borrow();
+            b.gc_internal.set(b.gc_internal.get() + 1);
+        }
+        if let Some(last) = &self.regexp_last {
+            let b = last.ctor.borrow();
+            b.gc_internal.set(b.gc_internal.get() + 1);
+        }
+        // Call-cache identity pins must not retain the contents of detached global scopes.
+        for env in &self.global_env_pins {
+            if let Some(&k) = sidx.get(&(Rc::as_ptr(env) as usize)) {
+                s_internal[k] += 1;
+            }
+        }
+        let mut reached_realms = crate::fasthash::FastSet::<usize>::default();
         // Roots: nodes with a reference from outside the heap graph (the Rust call stack, the
         // Interp's own fields, module/realm registries, coroutine threads). `strong_count`
         // includes exactly one clone held by the snapshot, so external refs == strong - internal - 1.
@@ -5224,7 +5574,7 @@ impl Interp {
         loop {
             if let Some(o) = stack.pop() {
                 let mut mark = |p: &Gc| mark_object(p, stack);
-                crate::value::gc_edges::visit(&o, &mut mark);
+                self.visit_object_edges(&o, &mut mark);
                 let ptr = Rc::as_ptr(&o) as usize;
                 if !pending.is_empty() {
                     if let Some(values) = pending.remove(&ptr) {
@@ -5265,7 +5615,101 @@ impl Interp {
                 });
                 continue;
             }
-            let Some(e) = sstack.pop() else { break };
+            if stack.is_empty() && sstack.is_empty() {
+                for group in &host_groups {
+                    if group
+                        .iter()
+                        .any(|value| matches!(value, Value::Obj(o) if o.borrow().gc_marked()))
+                    {
+                        for value in group {
+                            if let Value::Obj(object) = value {
+                                if !object.borrow().gc_marked() {
+                                    object.borrow().gc_mark.set(GcMark::Marked);
+                                    stack.push(object.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                // The ordinary graph queues may have newly reached an anchor or global scope.
+                // Expand each retired realm once, before processing those queues. No cloned roots
+                // are retained during the root-count phase above.
+                let reached: Vec<_> = live
+                    .iter()
+                    .filter(|o| o.borrow().gc_marked())
+                    .filter_map(|o| realm_anchors.get(&(Rc::as_ptr(o) as usize)).copied())
+                    .chain(
+                        scopes
+                            .iter()
+                            .enumerate()
+                            .filter(|(k, _)| s_mark[*k])
+                            .filter_map(|(_, e)| {
+                                realm_scopes.get(&(Rc::as_ptr(e) as usize)).copied()
+                            }),
+                    )
+                    .filter(|id| !reached_realms.contains(id))
+                    .collect();
+                for id in reached {
+                    if !reached_realms.insert(id) {
+                        continue;
+                    }
+                    for value in self.module_values(id) {
+                        if let Value::Obj(object) = value {
+                            if !object.borrow().gc_marked() {
+                                object.borrow().gc_mark.set(GcMark::Marked);
+                                stack.push(object.clone());
+                            }
+                        }
+                    }
+                    for record in self.module_recs.values_in(id) {
+                        if let Some(&k) = sidx.get(&(Rc::as_ptr(record.env()) as usize)) {
+                            if !s_mark[k] {
+                                s_mark[k] = true;
+                                sstack.push(record.env().clone());
+                            }
+                        }
+                    }
+                    for ((owner, _), value) in &self.template_cache {
+                        if *owner == id {
+                            if let Value::Obj(object) = value {
+                                if !object.borrow().gc_marked() {
+                                    object.borrow().gc_mark.set(GcMark::Marked);
+                                    stack.push(object.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(realm) = self.realms.get(&id) {
+                        for object in realm.object_roots() {
+                            if !object.borrow().gc_marked() {
+                                object.borrow().gc_mark.set(GcMark::Marked);
+                                stack.push(object.clone());
+                            }
+                        }
+                        if let Some(&k) = sidx.get(&(Rc::as_ptr(&realm.global_env) as usize)) {
+                            if !s_mark[k] {
+                                s_mark[k] = true;
+                                sstack.push(realm.global_env.clone());
+                            }
+                        }
+                    }
+                    if let Some(values) = self.realm_host_roots.get(&id) {
+                        for value in values.values() {
+                            if let Value::Obj(object) = value {
+                                if !object.borrow().gc_marked() {
+                                    object.borrow().gc_mark.set(GcMark::Marked);
+                                    stack.push(object.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if stack.is_empty() && sstack.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let Some(e) = sstack.pop() else { continue };
             let b = e.borrow();
             if let Some(p) = &b.parent {
                 if let Some(&k) = sidx.get(&(Rc::as_ptr(p) as usize)) {
@@ -5315,7 +5759,9 @@ impl Interp {
                     garbage += 1;
                 }
                 let ptr = Rc::as_ptr(o) as usize;
-                // Module namespaces are retained in the module registry.
+                self.module_ns.remove(&ptr);
+                self.eval_realm_fns.remove(&ptr);
+                self.fr_tokens.remove(&ptr);
                 // The snapshot keeps the object alive during side-table eviction.
                 self.deferred_ns.remove(&ptr);
                 if matches!(o.borrow().exotic, Exotic::Proxy(_)) {
@@ -5362,6 +5808,32 @@ impl Interp {
                 b.with_obj = None;
             }
         }
+        let dead_realms: Vec<_> = self
+            .retired_realms
+            .iter()
+            .copied()
+            .filter(|id| !reached_realms.contains(id))
+            .collect();
+        for id in dead_realms {
+            self.modules.remove_realm(id);
+            self.module_recs.remove_realm(id);
+            self.module_source_objs.remove_realm(id);
+            self.deferred_ns_objs.remove_realm(id);
+            self.realms.remove(&id);
+            self.realm_host_roots.remove(&id);
+            self.realm_host_resources.remove(&id);
+            self.host_gc_groups.remove(&id);
+            self.retired_realms.remove(&id);
+            self.template_cache.retain(|(owner, _), _| *owner != id);
+        }
+        self.htmldda.retain(|o| o.borrow().gc_marked());
+        if self
+            .regexp_last
+            .as_ref()
+            .is_some_and(|last| !last.ctor.borrow().gc_marked())
+        {
+            self.regexp_last = None;
+        }
         // Release the snapshot handles before returning the scratch buffers. A high threshold
         // confines the expensive platform pressure-relief call to phase changes, not ordinary
         // generational churn.
@@ -5376,6 +5848,7 @@ impl Interp {
     // ----- calling ----------------------------------------------------------------------------
 
     pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
             self.depth -= 1;
@@ -9085,6 +9558,9 @@ impl Interp {
                     }
                 }
                 Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Terminate) if self.execution_cancelled() => {
+                    return Err(Value::Undefined)
+                }
                 Err(_) => return Ok(last), // stray break/continue/return at top level: stop
             }
         }
@@ -9501,6 +9977,54 @@ mod gc_tests {
     use super::*;
 
     #[test]
+    fn escaped_function_retains_retired_realm_until_release() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let child = i.create_realm();
+        let resource = Rc::new(42);
+        let weak = Rc::downgrade(&resource);
+        i.set_realm_resource_for_host(&child, resource);
+        let escaped = i
+            .eval_in_realm(&child, "(function() { return 42; })")
+            .ok()
+            .unwrap();
+        i.retire_realm_for_host(&child);
+        drop(child);
+        i.gc_collect();
+        assert!(weak.upgrade().is_some());
+        drop(escaped);
+        i.gc_collect();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn realm_module_failures_do_not_poison_other_realms() {
+        let mut engine = crate::Engine::new();
+        engine.set_module_loader(|spec, _| match spec {
+            "broken" => Some(("broken".into(), "export const =".into())),
+            "cycle" => Some(("cycle".into(), "import 'entry'".into())),
+            "entry" => Some(("entry".into(), "import 'cycle'; import 'broken'".into())),
+            _ => None,
+        });
+        let i = &mut engine.interp;
+        let child = i.create_realm();
+        let parent = i.snapshot_realm();
+        assert!(i
+            .eval_module_for_host("import 'cycle'; import 'broken'", "entry")
+            .is_err());
+        assert!(i.eval_module_for_host("import 'entry'", "cycle").is_err());
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        assert!(i
+            .eval_module_for_host("export const answer = 42", "entry")
+            .is_ok());
+        i.restore_realm(&parent);
+        assert!(i
+            .eval_module_for_host("export const answer = 42", "entry")
+            .is_err());
+    }
+
+    #[test]
     fn completed_activations_retry_private_callbacks_without_retaining_results() {
         let mut engine = crate::Engine::new();
         // Arrows have no prototype.constructor back edge. Ordinary functions
@@ -9614,6 +10138,75 @@ mod gc_tests {
         assert!(matches!(
             engine.eval("kept.self === kept", false).unwrap(),
             crate::Completion::Value(result) if result == "true"
+        ));
+    }
+    fn empty_property_cache(
+    ) -> [std::cell::Cell<crate::bytecode::IcState>; crate::bytecode::PROP_IC_WAYS] {
+        std::array::from_fn(|_| std::cell::Cell::new(crate::bytecode::IcState::EMPTY))
+    }
+
+    #[test]
+    fn stub_cache_retains_name_storage_for_reads_and_absence() {
+        for initial_present in [true, false] {
+            let engine = crate::Engine::new();
+            let object = Object::new(None);
+            if initial_present {
+                object
+                    .borrow_mut()
+                    .props
+                    .insert("first", Property::plain(Value::Num(1.0)));
+            }
+            object
+                .borrow_mut()
+                .props
+                .insert("FIRST", Property::plain(Value::Num(2.0)));
+            let name: Rc<str> = Rc::from("first");
+            let first = empty_property_cache();
+            engine.interp.try_ic_get(&object, &name, &first[0]).unwrap();
+            assert_eq!(Rc::strong_count(&name), 2);
+            let name: Rc<str> = Rc::from("FIRST");
+            let second = empty_property_cache();
+            assert!(
+                matches!(
+                    engine.interp.try_ic_get(&object, &name, &second[0]),
+                    Some(Value::Num(2.0))
+                ),
+                "stale name reused a read/absence cache"
+            );
+        }
+    }
+
+    #[test]
+    fn stub_cache_retains_name_storage_for_writes() {
+        let mut engine = crate::Engine::new();
+        let object = Object::new(None);
+        object
+            .borrow_mut()
+            .props
+            .insert("first", Property::plain(Value::Num(1.0)));
+        object
+            .borrow_mut()
+            .props
+            .insert("FIRST", Property::plain(Value::Num(2.0)));
+        let name: Rc<str> = Rc::from("first");
+        let first = empty_property_cache();
+        assert!(engine
+            .interp
+            .try_ic_set(&object, &name, &mut Value::Num(3.0), &first[0]));
+        assert_eq!(Rc::strong_count(&name), 2);
+        let name: Rc<str> = Rc::from("FIRST");
+        let second = empty_property_cache();
+        assert!(engine
+            .interp
+            .try_ic_set(&object, &name, &mut Value::Num(4.0), &second[0]));
+        let object = object.borrow();
+        assert!(
+            matches!(object.props.get("first").unwrap().value(), Value::Num(3.0)),
+            "stale name wrote another property"
+        );
+        assert!(matches!(
+            object.props.get("FIRST").unwrap().value(),
+            Value::Num(4.0)
         ));
     }
 }

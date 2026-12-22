@@ -16,12 +16,14 @@ impl Drop for Owned {
 pub enum Mode {
     Ccm,
     Ocb,
+    ChaCha20Poly1305,
 }
 
 impl Mode {
     fn fetch(self, lib: &Library) -> Result<Owned, String> {
         let name = match self {
             Self::Ccm => c"AES-128-CCM",
+            Self::ChaCha20Poly1305 => c"CHACHA20-POLY1305",
             Self::Ocb => c"AES-256-OCB",
         };
         unsafe {
@@ -55,7 +57,10 @@ impl Mode {
         tag: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
         let ccm = matches!(self, Self::Ccm);
-        let valid = if ccm {
+        let chacha = matches!(self, Self::ChaCha20Poly1305);
+        let valid = if chacha {
+            key.len() == 32 && iv.len() == 12 && tag_len == 16
+        } else if ccm {
             key.len() == 16
                 && (7..=13).contains(&iv.len())
                 && (4..=16).contains(&tag_len)
@@ -110,12 +115,14 @@ impl Mode {
             check(ctrl(ctx.0, SET_IVLEN, iv.len() as c_int, null_mut()))?;
             let len = tag_len as c_int;
             let tag_ptr = mac.as_mut_ptr().cast();
-            check(ctrl(
-                ctx.0,
-                SET_TAG,
-                len,
-                if ccm && enc == 0 { tag_ptr } else { null_mut() },
-            ))?;
+            if !chacha {
+                check(ctrl(
+                    ctx.0,
+                    SET_TAG,
+                    len,
+                    if ccm && enc == 0 { tag_ptr } else { null_mut() },
+                ))?;
+            }
             check(init(
                 ctx.0,
                 null_mut(),

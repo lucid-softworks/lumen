@@ -16,7 +16,7 @@
   const TAG = {
     UNDEFINED: 0, NULL: 1, TRUE: 2, FALSE: 3, NUMBER: 4, STRING: 5, BIGINT: 6,
     ARRAY: 7, OBJECT: 8, MAP: 9, SET: 10, DATE: 11, REGEXP: 12,
-    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16,
+    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16, DOM_EXCEPTION: 17,
   };
   // Ordered so an index survives round-trips; BUFFER is handled separately (it is Uint8Array too).
   const VIEW_CTORS = [
@@ -77,6 +77,11 @@
         throw err;
       }
       if (this._ref(value)) return;
+      if (value instanceof DOMException) {
+        this._byte(TAG.DOM_EXCEPTION);
+        this._writeString(value.message);
+        return this._writeString(value.name);
+      }
       if (Array.isArray(value)) {
         this._byte(TAG.ARRAY);
         this.writeUint32(value.length);
@@ -178,6 +183,11 @@
         case TAG.STRING: return this._readString();
         case TAG.BIGINT: return BigInt(this._readString());
         case TAG.REF: return this._objs[this.readUint32()];
+        case TAG.DOM_EXCEPTION: {
+          const error = new DOMException(this._readString(), this._readString());
+          this._objs.push(error);
+          return error;
+        }
         case TAG.ARRAY: {
           const n = this.readUint32();
           const arr = [];
@@ -377,15 +387,15 @@
 }
 
 // ---- node:inspector (and node:inspector/promises) ---------------------------------------------
-// No V8 inspector is attached; the correct state is "inert", not a pretend session. Session.post
-// reports the unavailability honestly (callback error / rejected promise); the module shape
+// No V8 inspector is attached. Fail at connection time, including for promise sessions.
+// Direct post calls still report the error via callback or rejected promise. The module shape
 // otherwise mirrors Node's (open/close/url/waitForDebugger, the Network domain, `console`).
 {
   const noop = () => {};
   const unavailable = () => new Error("node:inspector is not available in lumen");
   class Session {
-    connect() {}
-    connectToMainThread() {}
+    connect() { throw unavailable(); }
+    connectToMainThread() { throw unavailable(); }
     disconnect() {}
     post(_method, _params, callback) {
       const cb = typeof _params === "function" ? _params : callback;
@@ -706,21 +716,12 @@ __builtins.set("sys", __builtins.get("util"));
   };
 
   // Real: parse a .env file (default ".env") and assign into process.env. Throws if unreadable.
+  const parseEnvFile = __builtins.get("util").parseEnv;
   proc.loadEnvFile = function (path) {
     const fs = __builtins.get("fs");
     const text = fs.readFileSync(path == null ? ".env" : path, "utf8");
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line[0] === "#") continue;
-      const eq = line.indexOf("=");
-      if (eq === -1) continue;
-      const key = line.slice(0, eq).trim();
-      if (!key) continue;
-      let val = line.slice(eq + 1).trim();
-      const q = val[0];
-      if ((q === '"' || q === "'") && val[val.length - 1] === q) val = val.slice(1, -1);
-      proc.env[key] = val;
-    }
+    const parsed = parseEnvFile(text);
+    for (const key of Object.keys(parsed)) proc.env[key] = parsed[key];
   };
 
   // Real: dlopen a native addon into module.exports via the N-API loader (dylib.rs / napi.rs).
@@ -757,7 +758,11 @@ __builtins.set("sys", __builtins.get("util"));
       signalsCount: m[11], voluntaryContextSwitches: m[12], involuntaryContextSwitches: m[13],
     };
   };
-  proc.getActiveResourcesInfo = () => [];
+  proc.getActiveResourcesInfo = () => {
+    const resources = activeTimerResources();
+    for (let i = 0; i < pendingFileReads; i++) resources.push("FSReqPromise");
+    return resources;
+  };
 
   // Honest build-feature booleans (false where lumen genuinely lacks the capability, e.g. tls).
   proc.features = {
@@ -869,7 +874,10 @@ __builtins.set("sys", __builtins.get("util"));
       return result;
     },
   };
-  const uvBinding = { getErrorMap: () => __builtins.get("util").getSystemErrorMap() };
+  const uvBinding = {
+    errname: errno => __builtins.get("util").getSystemErrorName(errno),
+    getErrorMap: () => __builtins.get("util").getSystemErrorMap(),
+  };
   proc._linkedBinding = function (name) {
     throw new Error("process.binding('" + name + "') is not supported in lumen");
   };
@@ -915,7 +923,13 @@ __builtins.set("sys", __builtins.get("util"));
     const pump = async () => {
       try {
         for (;;) {
-          const chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          stdin._readableState.reading = true;
+          let chunk;
+          try {
+            chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          } finally {
+            stdin._readableState.reading = false;
+          }
           if (chunk === null) {
             stdin.push(null);
             return;
@@ -1197,25 +1211,87 @@ __builtins.set("process", globalThis.process);
 }
 
 // ---- node:test --------------------------------------------------------------------------------
-// A minimal runner: tests execute eagerly and surface failures. lumen has no test-reporter
-// integration, so this is just enough for a module that imports node:test to load and run.
+// Share setup across root tests. Defer it until synchronous registration
+// finishes and wait for all test bodies before running root cleanup.
 {
-  const test = (name, options, fn) => {
-    const body = typeof options === "function" ? options : fn;
-    try {
-      const r = body && body({ name, diagnostic() {}, mock: test.mock });
-      return r && typeof r.then === "function" ? r : Promise.resolve();
-    } catch (e) {
-      console.error(`test "${name}" failed:`, e && e.message);
-      return Promise.reject(e);
-    }
+  const before = [], after = [];
+  let setup;
+  let pending = 0;
+  const hookError = error => {
+    if (!process.exitCode) process.exitCode = 1;
+    console.error("test hook failed:", error);
   };
+  async function runHooks(hooks) {
+    for (const hook of hooks) await hook();
+  }
+  async function finish() {
+    if (--pending !== 0) return;
+    for (const hook of after.splice(0)) {
+      try { await hook(); } catch (error) { hookError(error); }
+    }
+  }
+  const test = (name, options, fn) => {
+    pending++;
+    if (!setup) {
+      setup = Promise.resolve().then(() => runHooks(before));
+      setup.catch(hookError);
+    }
+    const result = setup.then(() => {
+      const running = runTest(name, options, fn);
+      running.catch(error => console.error('test "' + name + '" failed:', error && error.message));
+      return running;
+    });
+    result.then(finish, () => {
+      if (!process.exitCode) process.exitCode = 1;
+      return finish();
+    });
+    return result;
+  };
+  async function runTest(name, options, fn) {
+    const skip = options?.skip;
+    if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
+    const body = typeof options === "function" ? options : fn;
+    const cleanup = [];
+    let failed = false, reason;
+    const record = error => {
+      if (!failed) reason = error;
+      failed = true;
+    };
+    // Each parent has its own serial queue. A child can be awaited from the
+    // body without waiting for the parent or triggering root cleanup.
+    let children = Promise.resolve();
+    const subtest = (title, opts, callback) => {
+      const result = children.then(() => runTest(title, opts, callback));
+      children = result.catch(record);
+      return result;
+    };
+    for (const flag of ["skip", "only", "todo"]) {
+      subtest[flag] = (title, opts, callback) => typeof opts === "function"
+        ? subtest(title, {[flag]: true}, opts)
+        : subtest(title, {...opts, [flag]: true}, callback);
+    }
+    const context = {
+      name, diagnostic() {}, mock: test.mock, test: subtest,
+      after(hook) {
+        if (typeof hook !== "function") throw new TypeError("Expected a cleanup function");
+        cleanup.push(hook);
+      },
+    };
+    let value;
+    try { if (body) value = await body(context); } catch (error) { record(error); }
+    await children;
+    for (const hook of cleanup) {
+      try { await hook(context); } catch (error) { record(error); }
+    }
+    if (failed && !options?.todo) throw reason;
+    return value;
+  }
   test.test = test;
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };
   test.suite = test.describe;
-  test.before = () => {};
-  test.after = () => {};
+  test.before = fn => { before.push(fn); };
+  test.after = fn => { after.push(fn); };
   test.beforeEach = () => {};
   test.afterEach = () => {};
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
