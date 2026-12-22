@@ -524,7 +524,26 @@
   const notEqual = (a, b, m) => { if (a == b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
   const deepEqual = (a, b, m) => { if (!deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepEqual" }); };
   const notDeepEqual = (a, b, m) => { if (deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepEqual" }); };
-  const deepStrictEqual = (a, b, m) => { if (!deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" }); };
+  function prototypeLabel(proto) {
+    if (proto === null) return "null";
+    // Inspect data descriptors only. Formatting a failure must not run
+    // application getters on the compared objects or their constructors.
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    const name = typeof ctor === "function" && Object.getOwnPropertyDescriptor(ctor, "name")?.value;
+    return typeof name === "string" && name ? name + ".prototype" : "anonymous prototype";
+  }
+  const deepStrictEqual = (a, b, m) => {
+    if (deepEq(a, b, true)) return;
+    if (m === undefined && a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+      try {
+        const actual = Object.getPrototypeOf(a), expected = Object.getPrototypeOf(b);
+        if (actual !== expected) {
+          m = "Different prototypes (actual " + prototypeLabel(actual) + ", expected " + prototypeLabel(expected) + ")";
+        }
+      } catch { /* A proxy can refuse inspection. Keep the original assertion failure. */ }
+    }
+    throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" });
+  };
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
