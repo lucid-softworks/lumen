@@ -2,16 +2,17 @@
 // (lumen-fs) plus the `__node` filesystem ops (real stat metadata, rm, rename, copy, …).
 // readFile returns a string with an encoding argument, else a Buffer.
 
-// Node's `Stats`. Built from the raw fields `__node.stat`/`lstat`/native fstat return.
-class Stats {
+// Node's `Stats` and, for `{ bigint: true }`, `BigIntStats`. Built from the raw fields
+// `__node.stat`/`lstat`/native fstat return.
+class StatsBase {
   constructor(raw) {
     this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
     this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
     this.blksize = raw.blksize; this.blocks = raw.blocks;
     this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
     this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
-    this.atime = new Date(raw.atimeMs); this.mtime = new Date(raw.mtimeMs);
-    this.ctime = new Date(raw.ctimeMs); this.birthtime = new Date(raw.birthtimeMs);
+    this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
+    this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
     this._kind = raw.kind;
   }
   isFile() { return this._kind === "file"; }
@@ -22,9 +23,17 @@ class Stats {
   isFIFO() { return false; }
   isSocket() { return false; }
 }
+class Stats extends StatsBase {}
+class BigIntStats extends StatsBase {
+  constructor(raw) {
+    super(raw);
+    this.atimeNs = raw.atimeNs; this.mtimeNs = raw.mtimeNs;
+    this.ctimeNs = raw.ctimeNs; this.birthtimeNs = raw.birthtimeNs;
+  }
+}
 
-function makeStats(raw) {
-  return new Stats(raw);
+function makeStats(raw, bigint = false) {
+  return bigint ? new BigIntStats(raw) : new Stats(raw);
 }
 
 // A Dirent (readdir withFileTypes).
@@ -309,12 +318,14 @@ const nodeFs = {
     __node.link(toPath(existing), toPath(path));
   },
   statSync(path, options = undefined) {
-    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   lstatSync(path, options = undefined) {
-    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   readlinkSync(path) {
     return __node.readlink(toPath(path));
@@ -361,8 +372,9 @@ const nodeFs = {
   closeSync(fd) {
     __fs_native.closeSync(fd);
   },
-  fstatSync(fd) {
-    return makeStats(__fs_native.fstatSync(fd));
+  fstatSync(fd, options = undefined) {
+    const bigint = !!options?.bigint;
+    return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
     __fs_native.ftruncateSync(fd, Number(len) || 0);
@@ -517,7 +529,7 @@ nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
-const lstatRequired = (path) => makeStats(__node.lstat(toPath(path)));
+const lstatRequired = (path, options) => nodeFs.lstatSync(path, { bigint: options?.bigint });
 nodeFs.lstat = callbackify(lstatRequired);
 nodeFs.fstat = callbackify(nodeFs.fstatSync);
 nodeFs.statfs = callbackify(nodeFs.statfsSync);
@@ -1204,7 +1216,7 @@ class FileHandle {
   }
   chmod(mode) { return promisedCall(() => nodeFs.fchmodSync(this.fd, mode)); }
   chown(uid, gid) { return promisedCall(() => nodeFs.fchownSync(this.fd, uid, gid)); }
-  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd)); }
+  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd, options)); }
   truncate(len) { return promisedCall(() => nodeFs.ftruncateSync(this.fd, len || 0)); }
   utimes(atime, mtime) { return promisedCall(() => nodeFs.futimesSync(this.fd, atime, mtime)); }
   sync() { return promisedCall(() => nodeFs.fsyncSync(this.fd)); }
