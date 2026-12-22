@@ -31,3 +31,31 @@ console.log(found.stdout);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "ok");
 }
+
+#[test]
+fn spawn_sync_uses_the_current_environment_and_explicit_overrides() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            const {spawnSync} = require("node:child_process");
+            process.env.LUMEN_EXAMPLE = "first";
+            process.env = {...process.env, LUMEN_EXAMPLE: "second"};
+            for (const options of [{}, {env:process.env}, {env:{LUMEN_EXAMPLE:"third"}}, {}]) {
+                const result = spawnSync(process.execPath,
+                    ["-e", "console.log(process.env.LUMEN_EXAMPLE)"], options);
+                if (result.status !== 0) throw result.error || Error(String(result.stderr));
+                console.log(String(result.stdout).trim());
+            }
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["second", "second", "third", "second"]
+    );
+}
