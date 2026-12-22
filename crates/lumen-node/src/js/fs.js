@@ -50,6 +50,56 @@ function makeDirent(name, kind, parentPath) {
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
+function outOfRange(name, requirement, received) {
+  const err = new RangeError(
+    `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
+  );
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+function assertBufferView(buffer) {
+  if (!ArrayBuffer.isView(buffer)) {
+    throw Object.assign(
+      new TypeError('The "buffer" argument must be an instance of Buffer, TypedArray, or DataView'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+}
+
+function resolveReadParams(buffer, offset, length, position) {
+  assertBufferView(buffer);
+  if (offset != null && typeof offset === "object") {
+    const o = offset;
+    const off = o.offset == null ? 0 : o.offset;
+    const len = o.length == null ? buffer.byteLength - off : o.length;
+    const pos = o.position == null ? null : o.position;
+    return [off, len, pos];
+  }
+  const off = offset == null ? 0 : offset;
+  const len = length == null ? buffer.byteLength - off : length;
+  const pos = position == null ? null : position;
+  return [off, len, pos];
+}
+
+function validateReadBounds(buffer, offset, length) {
+  assertBufferView(buffer);
+  if (typeof offset !== "number" || !Number.isInteger(offset)) {
+    throw outOfRange("offset", "an integer", offset);
+  }
+  if (offset < 0 || offset > buffer.byteLength) {
+    throw outOfRange("offset", `>= 0 && <= ${buffer.byteLength}`, offset);
+  }
+  if (
+    typeof length !== "number" ||
+    Number.isNaN(length) ||
+    length < 0 ||
+    length > buffer.byteLength - offset
+  ) {
+    throw outOfRange("length", `>= 0 && <= ${buffer.byteLength - offset}`, length);
+  }
+}
+
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
 function toPath(p) {
@@ -100,8 +150,52 @@ function flagToMode(flags) {
   }
 }
 
+function validateReadFileBuffer(buffer) {
+  if (buffer !== undefined && typeof buffer !== "function" && !ArrayBuffer.isView(buffer)) {
+    throw Object.assign(new TypeError("options.buffer must be a view or allocator function"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
+// Read into the caller's view without allocating the entire file a second time.
+function readFileInto(fd, options) {
+  const stat = nodeFs.fstatSync(fd);
+  const size = stat.isFile() ? stat.size : 0;
+  const allocate = typeof options.buffer === "function";
+  const view = allocate ? options.buffer(size) : options.buffer;
+  const field = allocate ? "options.buffer()" : "options.buffer";
+  if (!ArrayBuffer.isView(view)) {
+    throw Object.assign(new TypeError(field + " must be a Buffer, TypedArray or DataView"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  const buffer = new Buffer(view.buffer, view.byteOffset, view.byteLength);
+  const tooSmall = () => Object.assign(new TypeError(field + ".byteLength is too small for the file"), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+  if (size > buffer.length) throw tooSmall();
+  const limit = size || buffer.length;
+  let pos = 0;
+  while (pos < limit) {
+    const n = nodeFs.readSync(fd, buffer, pos, Math.min(65536, limit - pos), null);
+    if (n === 0) break;
+    pos += n;
+  }
+  // Pipes and virtual files can report size zero. Only probe if the view filled up.
+  if (!size && pos === limit && nodeFs.readSync(fd, Buffer.alloc(1), 0, 1, null)) throw tooSmall();
+  const result = new Buffer(view.buffer, view.byteOffset, pos);
+  return options.encoding ? result.toString(options.encoding) : result;
+}
+
 const nodeFs = {
   readFileSync(path, options) {
+    if (options && options.buffer !== undefined) {
+      validateReadFileBuffer(options.buffer);
+      if (typeof path === "number") return readFileInto(path, options);
+      const fd = nodeFs.openSync(path, options.flag || "r");
+      try { return readFileInto(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
       const bytes = nodeFs.readvBytes(path);
@@ -143,7 +237,7 @@ const nodeFs = {
   readdirSync(path, options) {
     const p = toPath(path);
     if (options && options.withFileTypes) {
-      return __node.readdirTypes(p).map(([name, kind]) => makeDirent(name, kind, p));
+      return __node.readdirTypes(p, true).map(([name, kind]) => makeDirent(name, kind, p));
     }
     const names = __fs_native.readdirSync(p);
     return encOf(options) === "buffer" ? names.map((n) => Buffer.from(n, "utf8")) : names;
@@ -243,18 +337,10 @@ const nodeFs = {
     return Buffer.concat(chunks, total);
   },
   readSync(fd, buffer, offset, length, position) {
-    // Options-object overload: readSync(fd, buffer, { offset, length, position }).
-    if (offset != null && typeof offset === "object") {
-      const o = offset;
-      offset = o.offset || 0;
-      length = o.length == null ? buffer.length - offset : o.length;
-      position = o.position == null ? null : o.position;
-    }
-    offset = offset || 0;
-    if (length == null) length = buffer.length - offset;
-    const pos = position == null ? -1 : position;
-    const bytes = __fs_native.preadSync(fd, length, pos);
-    buffer.set(bytes, offset);
+    const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
+    validateReadBounds(buffer, off, len);
+    const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
+    new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
   },
   writeSync(fd, data, a, b, c) {
@@ -330,7 +416,12 @@ function callbackify(syncFn) {
   };
 }
 
-nodeFs.readFile = callbackify(nodeFs.readFileSync);
+const readFileCallback = callbackify(nodeFs.readFileSync);
+nodeFs.readFile = function (...args) {
+  // Node rejects a malformed buffer immediately, not via the eventual callback.
+  if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
+  return readFileCallback(...args);
+};
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
 nodeFs.mkdir = callbackify(nodeFs.mkdirSync);
@@ -385,15 +476,21 @@ nodeFs.exists = function (path, cb) {
 nodeFs.read = function (fd, a, b, c, d, e) {
   let buffer, offset, length, position, cb;
   if (typeof a === "function") {
-    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.length; position = null;
+    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.byteLength; position = null;
   } else if (a != null && typeof a === "object" && !ArrayBuffer.isView(a)) {
-    const o = a; buffer = o.buffer || Buffer.alloc(16384);
-    offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
-    position = o.position == null ? null : o.position; cb = b;
+    buffer = a.buffer || Buffer.alloc(16384);
+    [offset, length, position] = resolveReadParams(buffer, a);
+    cb = b;
+  } else if (typeof b === "function") {
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer);
+    cb = b;
   } else {
-    buffer = a; offset = b || 0; length = c == null ? buffer.length - offset : c;
-    position = d == null ? null : d; cb = e;
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer, b, c, d);
+    cb = (b != null && typeof b === "object") ? c : e;
   }
+  validateReadBounds(buffer, offset, length);
   process.nextTick(() => {
     try { const n = nodeFs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); }
     catch (err) { cb(err); }
@@ -585,8 +682,44 @@ nodeFs.opendir = function (path, options, cb) {
 // ---- openAsBlob ----
 nodeFs.openAsBlob = function (path, options) {
   try {
-    const bytes = __node.readBytes(toPath(path));
-    return Promise.resolve(new Blob([bytes], { type: (options && options.type) || "" }));
+    const file = pathMod().resolve(toPath(path));
+    const original = nodeFs.statSync(file);
+    function checkFile() {
+      let current;
+      try { current = nodeFs.statSync(file); } catch { /* removed or inaccessible */ }
+      if (!current || current.dev !== original.dev || current.ino !== original.ino ||
+          current.size !== original.size || current.mtimeMs !== original.mtimeMs ||
+          current.ctimeMs !== original.ctimeMs) {
+        throw new DOMException("The backing file has changed", "NotReadableError");
+      }
+    }
+    // Keep the buffered Blob representation, including for slices, but check
+    // the original file when a consumer actually reads the snapshot.
+    class FileBlob extends Blob {
+      async text() { checkFile(); return super.text(); }
+      async arrayBuffer() { checkFile(); return super.arrayBuffer(); }
+      async bytes() { checkFile(); return super.bytes(); }
+      slice(start, end, type) {
+        const part = super.slice(start, end, type);
+        return new FileBlob([part], { type: part.type });
+      }
+      stream() {
+        return new ReadableStream({
+          pull: controller => {
+            try {
+              checkFile();
+              const chunk = super.stream().getReader()._readSync();
+              if (!chunk.done) controller.enqueue(chunk.value);
+              controller.close();
+            } catch (error) {
+              controller.error(error);
+            }
+          },
+        });
+      }
+    }
+    const bytes = __node.readBytes(file);
+    return Promise.resolve(new FileBlob([bytes], { type: (options && options.type) || "" }));
   } catch (e) {
     return Promise.reject(e);
   }
@@ -918,9 +1051,9 @@ class FileHandle {
     return new Promise((resolve, reject) => {
       try {
         if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
-          const o = buffer; buffer = o.buffer || Buffer.alloc(16384);
-          offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
-          position = o.position == null ? null : o.position;
+          const opts = buffer;
+          buffer = opts.buffer || Buffer.alloc(16384);
+          [offset, length, position] = resolveReadParams(buffer, opts);
         }
         const bytesRead = nodeFs.readSync(this.fd, buffer, offset, length, position);
         resolve({ bytesRead, buffer });
@@ -948,13 +1081,7 @@ class FileHandle {
     });
   }
   readFile(options) {
-    return new Promise((resolve, reject) => {
-      try {
-        const bytes = nodeFs.readvBytes(this.fd);
-        const enc = encOf(options);
-        resolve(enc ? bytes.toString(enc) : bytes);
-      } catch (e) { reject(e); }
-    });
+    return promisedCall(() => nodeFs.readFileSync(this.fd, options));
   }
   writeFile(data, options) {
     return new Promise((resolve, reject) => {

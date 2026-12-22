@@ -106,6 +106,10 @@ impl Column {
 /// object edges and are discarded whenever the key-to-slot map changes.
 #[derive(Clone, Default)]
 pub(in crate::value) struct NamedIndex {
+    // The previous and resulting shapes of the last named append. Only
+    // removal of that exact tail can return to the previous layout.
+    pub(super) last_append: Option<(u32, u32)>,
+    pub(super) front: usize,
     pub(super) slots: crate::fasthash::FastMap<Rc<str>, usize>,
     pub(super) hint: std::cell::Cell<usize>,
     pub(super) strings: OnceCell<Box<[OnceCell<crate::lstr::LStr>]>>,
@@ -188,6 +192,13 @@ impl DenseStorage {
     ) -> Option<&mut crate::fasthash::FastMap<Rc<str>, usize>> {
         let index = Rc::make_mut(self.0.as_mut()?).index.get_mut()?;
         index.strings.take();
+        // General mutations expect physical slots. Rebase once after a run of front deletes.
+        if index.front != 0 {
+            for slot in index.slots.values_mut() {
+                *slot -= index.front;
+            }
+            index.front = 0;
+        }
         Some(&mut index.slots)
     }
     /// Keep short stacks in the sidecar's existing inline storage. Detach

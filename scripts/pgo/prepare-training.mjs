@@ -5,8 +5,12 @@ const directory=path.resolve(process.env.LUMEN_PGO_DIR);
 const fixtures=path.join(directory,'training');
 fs.mkdirSync(fixtures,{recursive:true});
 const bench=fs.readFileSync('crates/lumen/benches/engine.rs','utf8');
-const workloads=[...bench.matchAll(/const ([A-Z_]+): &str = ("(?:\\[\s\S]|[^"\\])*");/g)].map(([,name,literal])=>({name,source:JSON.parse(literal.replace(/\\\n\s*/g,''))}));
-if(workloads.length!==8)throw Error('Expected all eight existing engine workloads');
+const workloads=[...bench.matchAll(/const ([A-Z_][A-Z_0-9]*): &str = ("(?:\\[\s\S]|[^"\\])*");/g)].map(([,name,literal])=>({name,source:JSON.parse(literal.replace(/\\\n\s*/g,''))}));
+// Keep the training baseline intact while allowing new engine benchmarks.
+const required = ['FIB', 'ARITH_LOOP', 'ARRAY_OPS', 'OBJECT_PROPS', 'STRING_OPS',
+  'SLICE_NON_ASCII', 'JSON_ROUNDTRIP', 'REGEX_OPS', 'SORT_OPS'];
+const missing = required.filter(name => !workloads.some(workload => workload.name === name));
+if (missing.length) throw Error('Missing engine workloads: ' + missing.join(', '));
 const fib=workloads.find(workload=>workload.name==='FIB');
 if(!fib?.source.endsWith(')(28)'))throw Error('Unexpected Fibonacci workload');
 fib.source=fib.source.slice(0,-5)+')(18)';

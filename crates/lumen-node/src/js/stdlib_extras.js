@@ -435,8 +435,7 @@ __builtins.set("sys", __builtins.get("util"));
   __builtins.set("stream/promises", {
     finished: (s, opts) =>
       new Promise((resolve, reject) => stream.finished(s, opts || {}, (err) => (err ? reject(err) : resolve()))),
-    pipeline: (...args) =>
-      new Promise((resolve, reject) => stream.pipeline(...args, (err) => (err ? reject(err) : resolve()))),
+    pipeline: stream.promises.pipeline,
   });
 }
 
@@ -732,10 +731,13 @@ __builtins.set("sys", __builtins.get("util"));
   // Real state, no real source-map support yet: toggle the flag setSourceMapsEnabled reads back.
   proc.setSourceMapsEnabled = function (val) { proc.sourceMapsEnabled = !!val; };
 
-  // Native OS process counters. Heap-specific fields stay zero until the engine exposes allocator
-  // accounting, while RSS/CPU/resource counters are real getrusage(2) measurements.
+  // The managed heap has no byte counter yet. ArrayBuffer storage is one known
+  // part of external memory; RSS/CPU/resource counters come from native metrics.
   const metrics = () => proc._nativeMetrics();
-  const memoryUsage = () => ({ rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
+  const memoryUsage = () => {
+    const arrayBuffers = __node.arrayBufferStorageBytes();
+    return { rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: arrayBuffers, arrayBuffers };
+  };
   memoryUsage.rss = () => metrics()[0];
   proc.memoryUsage = memoryUsage;
   proc.availableMemory = () => metrics()[14];
@@ -1144,4 +1146,25 @@ __builtins.set("process", globalThis.process);
   test.afterEach = () => {};
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
   __builtins.set("test", test);
+
+  async function* tap(source) {
+    yield "TAP version 13\n";
+    for await (const { type, data } of source) {
+      const indent = "    ".repeat(data.nesting || 0);
+      const line = value => String(value).replace(/[\r\n]+/g, " ");
+      if (type === "test:start") yield indent + "# Subtest: " + line(data.name) + "\n";
+      else if (type === "test:pass" || type === "test:fail") {
+        let result = type === "test:pass" ? "ok " : "not ok ";
+        result += data.testNumber + " - " + line(data.name);
+        const directive = data.skip || data.todo;
+        if (directive) {
+          result += data.skip ? " # SKIP" : " # TODO";
+          if (typeof directive === "string") result += " " + line(directive);
+        }
+        yield indent + result + "\n";
+      } else if (type === "test:plan") yield indent + "1.." + data.count + "\n";
+      else if (type === "test:diagnostic") yield indent + "# " + line(data.message) + "\n";
+    }
+  }
+  __builtins.set("test/reporters", { tap });
 }

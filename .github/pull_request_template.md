@@ -16,8 +16,8 @@ them in the PR. -->
 ## Risks and follow-ups
 
 <!-- Note material risks, breaking changes, migration/rollback needs, deviations
-from standards, and remaining work. Link follow-up issues when available.
-Write "None" when there are none. -->
+from standards, and remaining work. For each follow-up, link an existing issue
+or open one and link it here. Write "None" when there are none. -->
 
 ## Disclosure
 

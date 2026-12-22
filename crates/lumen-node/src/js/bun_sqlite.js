@@ -46,8 +46,14 @@
 
   function isBinary(v) {
     return typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView
-      ? ArrayBuffer.isView(v)
+      ? ArrayBuffer.isView(v) || v instanceof ArrayBuffer
       : v instanceof Uint8Array;
+  }
+
+  // The native BLOB binder reads a typed array's exact byte range. A bare
+  // ArrayBuffer spans its entire allocation, including a zero-length BLOB.
+  function bindValue(stmtId, index, value) {
+    S.bind(stmtId, index, value instanceof ArrayBuffer ? new Uint8Array(value) : value);
   }
 
   // Bind one call's arguments onto a statement. Positional counts must match exactly; named
@@ -82,7 +88,7 @@
         if (positional.length !== count) {
           throw new Error(`SQLite query expected ${count} values, received ${positional.length}`);
         }
-        for (let i = 0; i < count; i++) S.bind(stmtId, i + 1, positional[i]);
+        for (let i = 0; i < count; i++) bindValue(stmtId, i + 1, positional[i]);
         return true;
       }
       // Named dict. Strict mode looks up each parameter by its *bare* name ("a" for "$a") and
@@ -95,12 +101,12 @@
         if (strict) {
           const bare = name.slice(1);
           if (Object.prototype.hasOwnProperty.call(named, bare)) {
-            S.bind(stmtId, i, named[bare]);
+            bindValue(stmtId, i, named[bare]);
           } else {
             throw new Error(`Missing parameter "${bare}"`);
           }
         } else if (Object.prototype.hasOwnProperty.call(named, name)) {
-          S.bind(stmtId, i, named[name]);
+          bindValue(stmtId, i, named[name]);
         }
       }
       return true;

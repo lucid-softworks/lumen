@@ -16,7 +16,7 @@ pub(crate) struct HttpResponse {
     pub status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Option<ResponseBody>,
     /// Where the response actually came from (after redirects).
     pub url: String,
 }
@@ -26,12 +26,33 @@ const MAX_REDIRECTS: usize = 5;
 /// Response-body cap so a hostile server can't balloon the worker (32 MiB).
 const MAX_BODY: u64 = 32 << 20;
 
+#[derive(Debug)]
+pub(crate) enum FetchError {
+    Refused(String),
+    Other(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+// Registry clients use the same connection helpers but expose plain diagnostics.
+impl From<FetchError> for String {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::Refused(message) | FetchError::Other(message) => message,
+        }
+    }
+}
+
 pub(crate) fn request(
     method: &str,
     target: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, FetchError> {
     let mut method = method.to_ascii_uppercase();
     let mut target = target.to_string();
     let mut body = body.map(|b| b.to_vec());
@@ -39,7 +60,7 @@ pub(crate) fn request(
         let u = url::parse(&target, None)?;
         match u.scheme.as_str() {
             "http" | "https" => {}
-            other => return Err(format!("fetch: unsupported scheme '{other}'")),
+            other => return Err(format!("fetch: unsupported scheme '{other}'").into()),
         }
         let response = one_request(&method, &u, headers, body.as_deref())?;
         match response.status {
@@ -67,7 +88,7 @@ pub(crate) fn request(
             }
         }
     }
-    Err(format!("fetch '{target}': too many redirects"))
+    Err(format!("fetch '{target}': too many redirects").into())
 }
 
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
@@ -82,14 +103,14 @@ fn one_request(
     u: &url::Url,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
-    exchange(method, u, headers, body, connect(u, None)?, None)
+) -> Result<HttpResponse, FetchError> {
+    exchange(method, u, headers, body, connect(u, None)?, None).map_err(Into::into)
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
 type IdleConnections = HashMap<String, Vec<(Duration, Connection)>>;
 
-fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String> {
+fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, FetchError> {
     let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 });
     let address = (u.host.trim_matches(['[', ']']), port);
     let stream = match pool {
@@ -115,7 +136,14 @@ fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String>
         }
         None => TcpStream::connect(address),
     }
-    .map_err(|e| format!("fetch '{}': connect: {e}", u.href()))?;
+    .map_err(|e| {
+        let message = format!("fetch '{}': connect: {e}", u.href());
+        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+            FetchError::Refused(message)
+        } else {
+            FetchError::Other(message)
+        }
+    })?;
     if pool.is_some() {
         stream.set_nodelay(true).ok();
     }
@@ -125,7 +153,7 @@ fn tcp(u: &url::Url, pool: Option<&RegistryClient>) -> Result<TcpStream, String>
     Ok(stream)
 }
 
-fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, String> {
+fn connect(u: &url::Url, pool: Option<&RegistryClient>) -> Result<Connection, FetchError> {
     let stream = tcp(u, pool)?;
     let stream: Box<dyn ReadWrite + Send> = if u.scheme == "https" {
         let host = u.host.trim_matches(['[', ']']);
@@ -228,7 +256,7 @@ fn exchange(
         }
     }
 
-    let mut body = Vec::new();
+    let mut body = None;
     if let Some((pool, consume)) = registry {
         let length = header(&headers_out, "content-length").and_then(|s| s.parse::<u64>().ok());
         let encoding = header(&headers_out, "transfer-encoding");
@@ -278,9 +306,24 @@ fn exchange(
                 .or_default()
                 .push((latency.unwrap(), reader));
         }
-    } else {
-        body = read_body(&mut reader, &headers_out, method, status)
-            .map_err(|e| format!("fetch '{}': body: {e}", u.href()))?;
+    } else if method != "HEAD" && !matches!(status, 100..=199 | 204 | 304) {
+        let chunked = header(&headers_out, "transfer-encoding")
+            .is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+        let length = header(&headers_out, "content-length").and_then(|s| s.parse::<u64>().ok());
+        body = Some(if chunked {
+            ResponseBody {
+                reader: Box::new(Chunked::new(reader)),
+                remaining: None,
+            }
+        } else {
+            if length.is_some_and(|n| n > MAX_BODY) {
+                return Err("response body too large".into());
+            }
+            ResponseBody {
+                reader: Box::new(reader.take(length.unwrap_or(MAX_BODY))),
+                remaining: length,
+            }
+        });
     }
     Ok(HttpResponse {
         status,
@@ -294,41 +337,40 @@ fn exchange(
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
-fn read_body(
-    reader: &mut impl BufRead,
-    headers: &[(String, String)],
-    method: &str,
-    status: u16,
-) -> std::io::Result<Vec<u8>> {
-    if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
-        return Ok(Vec::new());
-    }
-    if header(headers, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        return read_chunked(reader);
-    }
-    if let Some(len) = header(headers, "content-length").and_then(|v| v.parse::<u64>().ok()) {
-        if len > MAX_BODY {
-            return Err(std::io::Error::other("response body too large"));
-        }
-        let mut body = vec![0u8; len as usize];
-        reader.read_exact(&mut body)?;
-        return Ok(body);
-    }
-    // No framing: Connection: close means read to EOF.
-    let mut body = Vec::new();
-    reader.take(MAX_BODY).read_to_end(&mut body)?;
-    Ok(body)
+/// The socket stays idle between reads. Only the buffered reader's prefix
+/// is retained until a consumer explicitly requests the next chunk.
+pub(crate) struct ResponseBody {
+    reader: Box<dyn Read + Send>,
+    remaining: Option<u64>,
 }
 
-struct Chunked<'a, R> {
-    reader: &'a mut R,
+impl ResponseBody {
+    pub fn next_chunk(mut self) -> Result<(Vec<u8>, Option<Self>), String> {
+        let mut bytes = vec![0; 64 * 1024];
+        let n = self.reader.read(&mut bytes).map_err(|e| e.to_string())?;
+        bytes.truncate(n);
+        if let Some(left) = &mut self.remaining {
+            *left -= n as u64;
+            if *left == 0 {
+                return Ok((bytes, None));
+            }
+            if n == 0 {
+                return Err("incomplete response body".into());
+            }
+        }
+        Ok((bytes, (n != 0).then_some(self)))
+    }
+}
+
+struct Chunked<R> {
+    reader: R,
     remaining: usize,
     budget: u64,
     done: bool,
 }
 
-impl<'a, R: BufRead> Chunked<'a, R> {
-    fn new(reader: &'a mut R) -> Self {
+impl<R: BufRead> Chunked<R> {
+    fn new(reader: R) -> Self {
         Self {
             reader,
             remaining: 0,
@@ -338,7 +380,7 @@ impl<'a, R: BufRead> Chunked<'a, R> {
     }
 }
 
-impl<R: BufRead> Read for Chunked<'_, R> {
+impl<R: BufRead> Read for Chunked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::io::Error;
         if self.done || buf.is_empty() {

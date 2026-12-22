@@ -216,7 +216,19 @@
 // Classic (non-percent-strict) parse/stringify. `qs`/body-parser can use `querystring` for simple
 // bodies; Express's default query parser is `qs` (its own package), so this is the fallback path.
 {
-  const qsUnescape = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  function qsUnescape(s, decodeSpaces) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return unescapeBuffer(s, decodeSpaces).toString();
+    }
+  }
+  function decodeFormComponent(s, isValue = false) {
+    const text = s.replace(/\+/g, " ");
+    // Node's form parser skips '+' while detecting an encoded byte in values, but not in keys.
+    const encoded = isValue ? /%\+*[0-9a-f]\+*[0-9a-f]/i : /%[0-9a-f]{2}/i;
+    return encoded.test(s) ? qsUnescape(text) : text;
+  }
   const qsEscape = (s) => encodeURIComponent(s);
 
   function parse(str, sep = "&", eq = "=") {
@@ -226,8 +238,8 @@
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = qsUnescape(part); v = ""; }
-      else { k = qsUnescape(part.slice(0, idx)); v = qsUnescape(part.slice(idx + eq.length)); }
+      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
+      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -236,14 +248,25 @@
     return obj;
   }
 
+  const numberIsFinite = Number.isFinite;
+  function stringifyPrimitive(value) {
+    switch (typeof value) {
+      case "string": return value;
+      case "number": return numberIsFinite(value) ? "" + value : "";
+      case "boolean":
+      case "bigint": return "" + value;
+      default: return "";
+    }
+  }
+
   function stringify(obj, sep = "&", eq = "=") {
     if (obj === null || typeof obj !== "object") return "";
     const pairs = [];
     for (const k of Object.keys(obj)) {
       const ek = qsEscape(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(String(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(v == null ? "" : String(v))}`);
+      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
+      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -297,10 +320,20 @@
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
       if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
-      url.host = host;
-      const colon = host.lastIndexOf(":");
-      if (colon >= 0) { url.hostname = host.slice(0, colon); url.port = host.slice(colon + 1); }
-      else url.hostname = host;
+      // A colon in a bracketed IPv6 hostname is not a port separator.
+      const bracketed = host.startsWith("[");
+      const endBracket = bracketed ? host.indexOf("]") : -1;
+      const colon = bracketed ? endBracket + 1 : host.indexOf(":");
+      const name = colon < 0 ? host : host.slice(0, colon);
+      const suffix = colon < 0 ? "" : host.slice(colon);
+      if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
+        const error = new TypeError("Invalid port in url");
+        error.code = "ERR_INVALID_ARG_VALUE";
+        throw error;
+      }
+      url.port = suffix.length > 1 ? suffix.slice(1) : null;
+      url.hostname = bracketed ? name.slice(1, -1) : name;
+      url.host = name + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -601,18 +634,33 @@ __builtins.set("tty", {
 });
 
 // ---- node:async_hooks -------------------------------------------------------------------------
-// A no-op AsyncResource / hook surface. lumen has no async-context tracking; on-finished/raw-body
-// use `AsyncResource.bind` only to preserve context we don't model, so binding is identity.
+// Track explicit synchronous resource scopes, including nested and bound calls.
 {
   let nextId = 1;
+  const root = {};
+  let current = null;
   class AsyncResource {
-    constructor(type) { this.type = type; this._id = nextId++; }
-    runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); }
-    bind(fn) { return fn; }
+    constructor(type, options = {}) {
+      this.type = type;
+      this._id = nextId++;
+      this._trigger = typeof options === "number" ? options : (options.triggerAsyncId ?? current?._id ?? 0);
+    }
+    runInAsyncScope(fn, thisArg, ...args) {
+      const previous = current;
+      current = this;
+      try { return Reflect.apply(fn, thisArg, args); }
+      finally { current = previous; }
+    }
+    bind(fn, thisArg) {
+      const resource = this;
+      return function (...args) {
+        return resource.runInAsyncScope(fn, thisArg === undefined ? this : thisArg, ...args);
+      };
+    }
     emitDestroy() { return this; }
     asyncId() { return this._id; }
-    triggerAsyncId() { return 0; }
-    static bind(fn) { return fn; }
+    triggerAsyncId() { return this._trigger; }
+    static bind(fn, type, thisArg) { return new AsyncResource(type || fn.name).bind(fn, thisArg); }
   }
   __builtins.set("async_hooks", {
     AsyncResource,
@@ -634,9 +682,9 @@ __builtins.set("tty", {
       RANDOMBYTESREQUEST: 58, RANDOMPRIMEREQUEST: 59, SCRYPTREQUEST: 60, SIGNREQUEST: 61,
       TLSWRAP: 62, VERIFYREQUEST: 63,
     }),
-    executionAsyncId: () => 0,
-    triggerAsyncId: () => 0,
-    executionAsyncResource: () => ({}),
+    executionAsyncId: () => current?._id ?? 0,
+    triggerAsyncId: () => current?._trigger ?? 0,
+    executionAsyncResource: () => current || root,
     createHook: () => ({ enable() { return this; }, disable() { return this; } }),
     AsyncLocalStorage: class AsyncLocalStorage {
       run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }

@@ -2,11 +2,12 @@
 # we never publish to crates.io — release-plz only manages versions + CHANGELOGs from Conventional
 # Commits.
 [workspace]
+changelog_config = "cliff.toml"
 publish = false              # do not push any crate to crates.io
 git_release_enable = false   # the binary GitHub release is created by release.yml on the tag
 git_tag_name = "v{{ version }}"   # so the Release workflow's `v*` trigger fires
 # Treat the workspace as one product: all crates share a version and a single tag.
-dependencies_update = true
+dependencies_update = false  # Keep unrelated dependency upgrades out of release PRs.
 
 # Only the `lumen` package mints the shared v{{ version }} tag — a second create of the same ref
 # from test262-runner 422s with "Reference already exists" (which failed the first release run).

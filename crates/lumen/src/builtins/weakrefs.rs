@@ -2,35 +2,53 @@
 
 use super::*;
 
-/// WeakRef / FinalizationRegistry. lumen's collector never observably reclaims during a test, so
-/// WeakRef holds its target (deref always returns it) and FinalizationRegistry callbacks never fire.
+/// AddToKeptObjects on construction and on a successful dereference. Repeated
+/// dereferences in a long job should not grow this set.
+fn keep_target(i: &mut Interp, target: &Value) {
+    let key = match target {
+        Value::Obj(o) => Rc::as_ptr(o) as usize,
+        Value::Sym(s) => Rc::as_ptr(s) as usize,
+        _ => unreachable!(),
+    };
+    i.kept_targets
+        .borrow_mut()
+        .entry(key)
+        .or_insert_with(|| target.clone());
+}
+
 pub(super) fn install_weak_refs(it: &mut Interp) {
     let wr_proto = Object::new(Some(it.object_proto.clone()));
     it.def_method(&wr_proto, "deref", 0, |i, this, _| {
-        if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("\u{0}weakref-target")) {
-            return Err(i.make_error("TypeError", "deref called on a non-WeakRef"));
-        }
-        Ok(this
+        let target = this
             .as_obj()
-            .and_then(|o| {
-                o.borrow()
-                    .props
-                    .get("\u{0}weakref-target")
-                    .map(|p| p.value())
+            .and_then(|o| match &o.borrow().exotic {
+                Exotic::WeakRefObject(w) => Some(w.upgrade().map(Value::Obj)),
+                Exotic::WeakRefSymbol(w) => Some(w.upgrade().map(Value::Sym)),
+                _ => None,
             })
-            .unwrap_or(Value::Undefined))
+            .ok_or_else(|| i.make_error("TypeError", "deref called on a non-WeakRef"))?;
+        if let Some(v) = &target {
+            keep_target(i, v);
+        }
+        Ok(target.unwrap_or(Value::Undefined))
     });
     let wr_ctor = it.make_native("WeakRef", 1, |i, _t, a| {
         if !i.constructing {
             return Err(i.make_error("TypeError", "WeakRef requires 'new'"));
         }
         let target = arg(a, 0);
-        if !can_be_held_weakly(i, &target) {
-            return Err(i.make_error("TypeError", "WeakRef target must be an object or symbol"));
-        }
+        let slot = match &target {
+            Value::Obj(o) => Exotic::WeakRefObject(Rc::downgrade(o)),
+            Value::Sym(s) if can_be_held_weakly(i, &target) => {
+                Exotic::WeakRefSymbol(Rc::downgrade(s))
+            }
+            _ => {
+                return Err(i.make_error("TypeError", "WeakRef target must be an object or symbol"))
+            }
+        };
         let obj = new_from_ctor(i, "WeakRef")?;
-        // The key is \0-prefixed so it is invisible to every own-property enumeration path.
-        set_internal(&obj, "\u{0}weakref-target", target);
+        obj.borrow_mut().exotic = slot;
+        keep_target(i, &target);
         Ok(Value::Obj(obj))
     });
     it.extra_protos.insert("WeakRef", wr_proto.clone());
@@ -69,7 +87,7 @@ pub(super) fn install_weak_refs(it: &mut Interp) {
             return Err(i.make_error("TypeError", "unregister token cannot be held weakly"));
         }
         // Track the registration so unregister can report whether anything matched. (Cleanup
-        // callbacks never fire — nothing is collected during a run — but the cell bookkeeping
+        // callbacks are not implemented, but the cell bookkeeping
         // is still observable.)
         if !matches!(token, Value::Undefined) {
             if let Value::Obj(o) = &this {
@@ -130,4 +148,35 @@ pub(super) fn install_weak_refs(it: &mut Interp) {
         );
     }
     set_builtin(&it.global, "FinalizationRegistry", Value::Obj(fr_ctor));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Completion, Engine};
+
+    #[test]
+    fn weakref_after_host_checkpoint() {
+        let mut engine = Engine::new();
+        let script = r#"
+            var seen;
+            var live = {};
+            var ref = new WeakRef(live);
+            var temporary = new WeakRef({});
+            Promise.resolve().then(() => { seen = !!temporary.deref(); });
+        "#;
+        engine.eval(script, false).unwrap();
+        engine.interp.gc_collect();
+        let inspect = "seen && temporary.deref() === undefined && ref.deref() === live";
+        assert!(
+            matches!(engine.eval(inspect, false).unwrap(), Completion::Value(v) if v == "true")
+        );
+        let drop_last = "ref.deref(); live = null; ref.deref() !== undefined";
+        assert!(
+            matches!(engine.eval(drop_last, false).unwrap(), Completion::Value(v) if v == "true")
+        );
+        engine.interp.gc_collect();
+        assert!(
+            matches!(engine.eval("ref.deref()", false).unwrap(), Completion::Value(v) if v == "undefined")
+        );
+    }
 }

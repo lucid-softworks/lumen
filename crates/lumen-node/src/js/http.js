@@ -99,7 +99,10 @@ class ServerResponse extends Writable {
   writeHead(statusCode, statusMessage, headers) {
     this.statusCode = statusCode;
     if (typeof statusMessage === "string") this.statusMessage = statusMessage;
-    else headers = statusMessage;
+    else {
+      if (!this.statusMessage) this.statusMessage = STATUS_CODES[statusCode] || "unknown";
+      headers = statusMessage;
+    }
     if (headers) {
       if (Array.isArray(headers)) {
         for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
@@ -112,7 +115,7 @@ class ServerResponse extends Writable {
     this.headersSent = true;
     return this;
   }
-  flushHeaders() { this.headersSent = true; }
+  flushHeaders() { this._implicitHeader(); }
   writeContinue() {}
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
 
@@ -132,7 +135,7 @@ class ServerResponse extends Writable {
     // Hand the collected response to the Lumen.serve bridge.
     this._resolveDone({
       status: this.statusCode,
-      statusText: this.statusMessage || STATUS_CODES[this.statusCode] || "",
+      statusText: this.statusMessage,
       headers: headerPairs(this._headers),
       body,
     });
@@ -242,12 +245,19 @@ class Server extends EventEmitter {
   }
 
   close(cb) {
-    if (this._lumen) this._lumen.shutdown();
     this.listening = false;
-    if (cb) queueMicrotask(() => cb());
-    queueMicrotask(() => this.emit("close"));
+    if (cb) this.once("close", cb);
+    if (!this._closing) {
+      this._closing = true;
+      const stopped = this._lumen ? this._lumen.shutdown() : Promise.resolve();
+      stopped.then(() => {
+        this._closing = false;
+        this.emit("close");
+      });
+    }
     return this;
   }
+  closeAllConnections() { if (this._lumen) this._lumen.closeAllConnections(); }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   address_ = null;
 }

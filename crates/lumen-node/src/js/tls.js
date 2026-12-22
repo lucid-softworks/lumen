@@ -29,6 +29,13 @@
       this._closeEmitted = false;
       this._sawEof = false;
       this._serverSide = false;
+      // Keep writes in the Duplex queue until there is a native session.
+      const state = this._writableState;
+      const dispatch = state.dispatch;
+      state.dispatch = () => {
+        if (this.connecting) this._resumeWrite = dispatch;
+        else dispatch();
+      };
       if (wrappedSocket) this._upgrade(wrappedSocket, options);
     }
 
@@ -50,7 +57,7 @@
           this.emit("secureConnect");
           this.emit("ready");
         },
-        error => this.destroy(error),
+        error => this._handshakeFailed(error),
       );
       return this;
     }
@@ -63,10 +70,19 @@
       socket._id = null; socket.destroyed = true; socket.readable = false; socket.writable = false;
       this.connecting = true; this.servername = servername; this._rejectUnauthorized = options.rejectUnauthorized !== false;
       new Promise((resolve, reject) => __tls.upgrade(id, servername, alpn, options.rejectUnauthorized !== false, (...descriptor) => resolve(descriptor), reject)).then(
-        descriptor => { this._adopt(descriptor); this.emit("connect"); this.emit("secureConnect"); this.emit("ready"); },
-        error => this.destroy(error),
+        descriptor => { if (this.destroyed) { __tls.close(descriptor[0]); return; } this._adopt(descriptor); this.emit("connect"); this.emit("secureConnect"); this.emit("ready"); },
+        error => this._handshakeFailed(error),
       );
       return this;
+    }
+
+    _handshakeFailed(error) {
+      if (this.destroyed) return;
+      if (/unexpected eof|connection reset|TLS handshake failed \(SSL error 5/i.test(error.message)) {
+        error.code = "ECONNRESET";
+        this.push(null);
+      }
+      this.destroy(error);
     }
 
     _adopt(descriptor, serverSide = false) {
@@ -84,6 +100,10 @@
       this.authorizationError = this.authorized ? null : "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
       this._serverSide = serverSide;
       this._pump();
+      if (this._resumeWrite) {
+        queueMicrotask(this._resumeWrite);
+        this._resumeWrite = null;
+      }
     }
 
     async _pump() {
@@ -117,6 +137,18 @@
     destroy(error) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      const canceled = [];
+      if (this.connecting) {
+        const state = this._writableState;
+        if (state.active) canceled.push(state.active);
+        for (const entry of state.pending.slice(state.pendingIndex)) canceled.push(entry);
+        for (const entry of state.corkBuffer) canceled.push(entry);
+        state.active = this._resumeWrite = null;
+        state.pending = [];
+        state.corkBuffer = [];
+        state.pendingIndex = state.corked = state.length = 0;
+        state.needDrain = false;
+      }
       this.connecting = false;
       const id = this._id;
       this._id = null;
@@ -125,7 +157,15 @@
       this.writable = false;
       if (!this._closeEmitted) {
         this._closeEmitted = true;
-        queueMicrotask(() => { if (error) this.emit("error", error); this.emit("close", !!error); });
+        queueMicrotask(() => {
+          if (error) this.emit("error", error);
+          if (canceled.length) {
+            const reason = new Error("TLS write canceled");
+            reason.code = "ECANCELED";
+            for (const entry of canceled) if (entry.cb) entry.cb(reason);
+          }
+          this.emit("close", !!error);
+        });
       }
       return this;
     }

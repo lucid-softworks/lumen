@@ -1,8 +1,6 @@
 name: Scripts
 
-# Runs the shell-based tests for the helper scripts in scripts/ (e.g. the Octane benchmark runner's
-# scripts/run-octane.test.sh) on every push and pull request, so their logic can't silently rot.
-# These tests stub out cargo and the lumen binary, so they need only bash — no Rust build.
+# Test helper scripts without building Rust.
 on:
   push:
     branches: [main]
@@ -15,9 +13,15 @@ permissions:
 
 jobs:
   test:
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - run: node --test scripts/rerun-ci.test.mjs
       - name: Run scripts/*.test.sh
         run: |
           shopt -s nullglob

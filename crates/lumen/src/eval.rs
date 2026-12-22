@@ -793,6 +793,9 @@ impl Interp {
         mut frame: Vec<Disposable>,
         result: Completion,
     ) -> Completion {
+        if matches!(result, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         // A null/undefined `await using` resource left an await-only marker (no method): the
         // block's end still performs one Await even with nothing to dispose.
         let mut await_pending = false;
@@ -2098,6 +2101,9 @@ impl Interp {
             }
             other => other,
         };
+        if matches!(after_catch, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         if let Some(fin) = finalizer {
             // An abrupt completion in `finally` overrides the try/catch completion; its normal
             // value is discarded (the try/catch completion stands). A pending tail call from the
@@ -3730,6 +3736,9 @@ impl Interp {
                 }
             });
             for f in due {
+                // Each host timer starts a new turn, after the preceding microtasks.
+                self.drain_microtasks();
+                self.kept_targets.borrow_mut().clear();
                 let _ = self.call(f, Value::Undefined, &[]);
                 resolved_any = true;
             }
@@ -3747,9 +3756,17 @@ impl Interp {
         }
     }
 
+    pub(crate) fn finish_agent_turn(&mut self) {
+        self.run_agent_event_loop();
+        self.kept_targets.borrow_mut().clear();
+    }
+
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
-        while let Some(job) = self.microtasks.pop_front() {
+        while !self.is_interrupted() {
+            let Some(job) = self.microtasks.pop_front() else {
+                break;
+            };
             self.run_job(job, true);
         }
     }
@@ -4850,6 +4867,11 @@ impl Interp {
                 fields: inst_fields,
                 field_env: inst_env,
                 derived,
+                implicit_super: derived
+                    && !class
+                        .members
+                        .iter()
+                        .any(|m| m.kind == MemberKind::Constructor),
                 instance_initializers: instance_inits,
                 private_members: priv_members,
             },
@@ -5176,9 +5198,7 @@ impl Interp {
                 // constructors that require `new`. Run it, then graft its own props onto `this`.
                 let saved = self.constructing;
                 self.constructing = true;
-                let made = self
-                    .dispatch_native(&call, this.clone(), args)
-                    .map_err(Abrupt::Throw);
+                let made = self.dispatch_native(&call, this.clone(), args);
                 self.constructing = saved;
                 let made = made?;
                 if let (Value::Obj(src), Value::Obj(dst)) = (&made, this) {

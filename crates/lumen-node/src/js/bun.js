@@ -83,7 +83,9 @@ function stringWidth(str, _opts) {
   let w = 0;
   for (const ch of s) {
     const cp = ch.codePointAt(0);
-    if (cp === 0 || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x0300 && cp <= 0x036f)) continue;
+    // Nonprinting C0 and C1 controls (including DEL) occupy no terminal columns.
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) continue;
+    if ((cp >= 0x200b && cp <= 0x200f) || (cp >= 0x0300 && cp <= 0x036f)) continue;
     w += isWide(cp) ? 2 : 1;
   }
   return w;
@@ -607,7 +609,7 @@ async function write(dest, data) {
   else if (typeof Response !== "undefined" && data instanceof Response) bytes = Buffer.from(new Uint8Array(await data.arrayBuffer()));
   else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) bytes = Buffer.from(toU8(data));
   else if (Array.isArray(data)) bytes = Buffer.concat(data.map((d) => Buffer.from(toU8(d))));
-  else bytes = Buffer.from(String(data), "utf8");
+  else throw new TypeError("Unsupported data for Bun.write");
   nodeFs.writeFileSync(path, bytes);
   return bytes.length;
 }
@@ -1089,45 +1091,12 @@ function color(input, format) {
 }
 
 // ---- TOML -------------------------------------------------------------------------------------
-// A pragmatic TOML parser: tables/[[array-of-tables]], dotted keys, inline tables/arrays (may span
-// lines), basic+literal strings, ints/floats (with underscores), bools; datetimes fall through as
-// strings. Not a full TOML 1.0 validator, but covers the common config shapes.
-function stripTomlComment(line) {
-  let inS = null;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (inS) { if (c === inS) inS = null; }
-    else if (c === '"' || c === "'") inS = c;
-    else if (c === "#") return line.slice(0, i);
-  }
-  return line;
-}
-function tomlBalanced(s) {
-  let depth = 0, inS = null;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (inS) { if (c === inS) inS = null; continue; }
-    if (c === '"' || c === "'") inS = c;
-    else if (c === "[" || c === "{") depth++;
-    else if (c === "]" || c === "}") depth--;
-  }
-  return depth <= 0 && !inS;
-}
-function splitDottedKey(s) {
-  const parts = [];
-  let cur = "", inS = null;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (inS) { if (c === inS) inS = null; else cur += c; }
-    else if (c === '"' || c === "'") inS = c;
-    else if (c === ".") { parts.push(cur.trim()); cur = ""; }
-    else cur += c;
-  }
-  parts.push(cur.trim());
-  return parts.map((p) => p.replace(/^["']|["']$/g, ""));
-}
+// One left-to-right cursor over the document. Every key goes through `keyPath` and every string
+// through `string`, so quoting, escapes and comments mean the same thing in table headers, dotted
+// keys, inline tables, arrays and values that span lines. Malformed structure throws Bun's
+// SyntaxError message. Number and date syntax is not validated: datetimes stay strings, and a bare
+// token that is not a known scalar is returned as text.
 function tomlScalar(tok) {
-  tok = tok.trim();
   if (tok === "true") return true;
   if (tok === "false") return false;
   const noUnd = tok.replace(/_/g, "");
@@ -1136,114 +1105,217 @@ function tomlScalar(tok) {
   if (/^0o[0-7]+$/.test(noUnd)) return parseInt(noUnd.slice(2), 8);
   if (/^0b[01]+$/.test(noUnd)) return parseInt(noUnd.slice(2), 2);
   if (/^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$/.test(noUnd) && /[.eE]/.test(noUnd)) return parseFloat(noUnd);
-  if (tok === "inf" || tok === "+inf") return Infinity;
-  if (tok === "-inf") return -Infinity;
-  if (tok === "nan") return NaN;
+  if (/^[+-]?inf$/.test(tok)) return tok[0] === "-" ? -Infinity : Infinity;
+  if (/^[+-]?nan$/.test(tok)) return NaN;
   return tok;
 }
-function tomlParseValue(s, i) {
-  while (i < s.length && /\s/.test(s[i])) i++;
-  const ch = s[i];
-  if (ch === '"' || ch === "'") {
-    // triple-quoted?
-    if (s.slice(i, i + 3) === ch + ch + ch) {
-      const end = s.indexOf(ch + ch + ch, i + 3);
-      const raw = s.slice(i + 3, end === -1 ? s.length : end);
-      return [raw.replace(/^\r?\n/, ""), (end === -1 ? s.length : end + 3)];
-    }
-    let j = i + 1, out = "";
-    while (j < s.length && s[j] !== ch) {
-      if (ch === '"' && s[j] === "\\") {
-        const n = s[j + 1];
-        out += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n === '"' ? '"' : n === "\\" ? "\\" : n;
-        j += 2;
-      } else { out += s[j++]; }
-    }
-    return [out, j + 1];
-  }
-  if (ch === "[") {
-    const arr = [];
-    let j = i + 1;
-    for (;;) {
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === "]") return [arr, j + 1];
-      if (j >= s.length) throw new SyntaxError("Unterminated TOML array");
-      const [v, nj] = tomlParseValue(s, j);
-      arr.push(v);
-      j = nj;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === "]") return [arr, j + 1];
-      if (s[j] !== ",") throw new SyntaxError("Expected ',' or ']' in TOML array");
-      j++;
-    }
-  }
-  if (ch === "{") {
-    const obj = {};
-    let j = i + 1;
-    while (j < s.length) {
-      while (j < s.length && (/\s/.test(s[j]) || s[j] === ",")) j++;
-      if (s[j] === "}") { j++; break; }
-      let k = "";
-      while (j < s.length && s[j] !== "=" && s[j] !== "}") k += s[j++];
-      if (s[j] === "=") j++;
-      const [v, nj] = tomlParseValue(s, j);
-      obj[k.trim().replace(/^["']|["']$/g, "")] = v;
-      j = nj;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      if (s[j] === ",") j++;
-      else if (s[j] === "}") { j++; break; }
-    }
-    return [obj, j];
-  }
-  let j = i;
-  while (j < s.length && !",]}\n".includes(s[j])) j++;
-  return [tomlScalar(s.slice(i, j)), j];
-}
-function tomlNav(root, keys, isArray) {
-  let cur = root;
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    const last = i === keys.length - 1;
-    if (last && isArray) {
-      if (!Array.isArray(cur[k])) cur[k] = [];
-      const entry = {};
-      cur[k].push(entry);
-      return entry;
-    }
-    if (cur[k] == null) cur[k] = {};
-    else if (Array.isArray(cur[k])) cur = cur[k][cur[k].length - 1];
-    if (!Array.isArray(cur[k])) cur = cur[k];
-  }
-  return cur;
-}
+const TOML_ESCAPES = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
+const TOML_HEX_ESCAPES = { x: [2, "A hex"], u: [4, "A Unicode"], U: [8, "A Unicode"] };
 function parseTOML(src) {
-  const root = {};
-  let cur = root;
-  const lines = String(src).split(/\r?\n/);
-  for (let li = 0; li < lines.length; li++) {
-    let line = stripTomlComment(lines[li]).trim();
-    if (!line) continue;
-    if (line[0] === "[") {
-      const isArray = line[1] === "[";
-      const close = isArray ? line.indexOf("]]") : line.indexOf("]");
-      const inner = line.slice(isArray ? 2 : 1, close).trim();
-      cur = tomlNav(root, splitDottedKey(inner), isArray);
-      continue;
+  const s = String(src).replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
+  let i = 0;
+  // How each table came to be, which decides what may add to it later: "implied" by a longer header,
+  // "header", "dotted" key, or "inline". Arrays made by [[header]] are in `tableArrays`.
+  const origin = new Map(), tableArrays = new Set();
+
+  const fail = (msg) => { throw new SyntaxError("TOML Parse error: " + msg); };
+  if (s.includes("\r")) fail("Bare carriage return is not allowed; use \\r\\n or \\n");
+  const show = (at) => {
+    if (at >= s.length) return "end of file";
+    const c = s.codePointAt(at);
+    if (c > 0x20 && c < 0x7f) return `'${s[at]}'`;
+    // Bun names other characters by their first UTF-8 byte.
+    const byte = c < 0x80 ? c : c < 0x800 ? 0xc0 | c >> 6 : c < 0x10000 ? 0xe0 | c >> 12 : 0xf0 | c >> 18;
+    return `(0x${byte.toString(16).toUpperCase().padStart(2, "0")})`;
+  };
+  const blank = () => { while (s[i] === " " || s[i] === "\t") i++; };
+  const comment = () => { if (s[i] === "#") { i = s.indexOf("\n", i); if (i < 0) i = s.length; } };
+  const lines = () => { for (;;) { blank(); comment(); if (s[i] !== "\n") return; i++; } };
+  const lineEnd = (what) => {
+    blank();
+    comment();
+    if (i < s.length && s[i] !== "\n") fail("Expected a newline or end of file after a " + what);
+  };
+
+  function string(multiline) {
+    const q = s[i], basic = q === '"', long = multiline && s.startsWith(q + q + q, i);
+    i += long ? 3 : 1;
+    if (long && s[i] === "\n") i++;
+    let out = "", from = i;
+    for (;;) {
+      if (i >= s.length) fail("Unterminated string");
+      const c = s[i];
+      if (c === q) {
+        if (!long) { out += s.slice(from, i++); return out; }
+        let run = 1;
+        while (s[i + run] === q) run++;
+        // Up to two quotes may sit against the closing three.
+        if (run > 5) fail("Too many quotes at the end of a multi-line string");
+        i += run;
+        if (run >= 3) return out + s.slice(from, i - 3);
+      } else if (c === "\n" && !long) {
+        fail(basic ? "Unterminated string; newlines must be escaped in basic strings"
+          : "Unterminated string; literal strings cannot contain newlines");
+      } else if (basic && c === "\\") {
+        out += s.slice(from, i++) + escape(long);
+        from = i;
+      } else if ((c < " " && c !== "\t" && c !== "\n") || c === "\x7f") {
+        fail(basic ? `Control character must be escaped in a string: ${show(i)}`
+          : `Control character is not allowed in a literal string: ${show(i)}`);
+      } else i++;
     }
-    let eq = -1, inS = null;
-    for (let i = 0; i < line.length; i++) {
-      const c = line[i];
-      if (inS) { if (c === inS) inS = null; }
-      else if (c === '"' || c === "'") inS = c;
-      else if (c === "=") { eq = i; break; }
+  }
+  // Decode the escape after a backslash. In a multi-line string a backslash at the end of a line
+  // removes the newline and all leading whitespace after it.
+  function escape(long) {
+    if (i >= s.length) fail("Unterminated escape sequence");
+    const c = s[i];
+    if (Object.hasOwn(TOML_ESCAPES, c)) { i++; return TOML_ESCAPES[c]; }
+    if (Object.hasOwn(TOML_HEX_ESCAPES, c)) {
+      const [size, name] = TOML_HEX_ESCAPES[c], hex = s.slice(i + 1, i + 1 + size);
+      if (hex.length < size || /[^0-9a-fA-F]/.test(hex)) fail(`${name} escape must be followed by exactly ${size} hex digits`);
+      const code = parseInt(hex, 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code < 0xe000)) fail("Escaped code point must be a Unicode scalar value");
+      i += 1 + size;
+      return String.fromCodePoint(code);
     }
-    if (eq === -1) continue;
-    let keyPart = line.slice(0, eq).trim();
-    let valPart = line.slice(eq + 1).trim();
-    while (!tomlBalanced(valPart) && li + 1 < lines.length) { li++; valPart += "\n" + stripTomlComment(lines[li]); }
-    const keys = splitDottedKey(keyPart);
-    const target = keys.length > 1 ? tomlNav(cur, keys.slice(0, -1), false) : cur;
-    target[keys[keys.length - 1]] = tomlParseValue(valPart, 0)[0];
+    const at = i;
+    if (long) {
+      blank();
+      if (s[i] === "\n") { while (s[i] === "\n" || s[i] === " " || s[i] === "\t") i++; return ""; }
+    }
+    return fail(`Invalid escape sequence: ${show(at)}`);
+  }
+
+  // `a."b.c".d` as ["a", "b.c", "d"], leaving the cursor on whatever follows the key.
+  function keyPath() {
+    const path = [];
+    for (;;) {
+      blank();
+      if (s[i] === '"' || s[i] === "'") path.push(string(false));
+      else {
+        const from = i;
+        while (i < s.length && /[A-Za-z0-9_-]/.test(s[i])) i++;
+        if (i === from) fail(`Expected a key but found ${show(i)}`);
+        path.push(s.slice(from, i));
+      }
+      blank();
+      if (s[i] !== ".") return path;
+      i++;
+    }
+  }
+  // Defining, not assigning, keeps a key named `__proto__` an ordinary key.
+  const put = (table, key, value) => {
+    Object.defineProperty(table, key, { value, writable: true, enumerable: true, configurable: true });
+    return value;
+  };
+  const newTable = (how) => { const table = {}; origin.set(table, how); return table; };
+  function keyValue(table) {
+    const path = keyPath();
+    if (s[i] !== "=") fail(`Expected '=' after a key but found ${show(i)}`);
+    i++;
+    blank();
+    if (i >= s.length) fail("Missing value after '='");
+    if (s[i] === "\n") fail("Missing value after '='; values must be on the same line");
+    const last = path.pop(), v = value();
+    for (const key of path) {
+      if (!Object.hasOwn(table, key)) table = put(table, key, newTable("dotted"));
+      else {
+        const how = origin.get(table[key]);
+        if (!how) fail(`Cannot redefine key '${key}'`);
+        if (how !== "dotted") fail(`Cannot extend table '${key}' with a dotted key`);
+        table = table[key];
+      }
+    }
+    if (Object.hasOwn(table, last)) fail(`Cannot redefine key '${last}'`);
+    put(table, last, v);
+  }
+  // Follow a [header] or [[header]] from the root and return the table it opens.
+  function openTable(path, isArray) {
+    const last = path.pop();
+    let table = path.reduce((parent, key) => {
+      if (!Object.hasOwn(parent, key)) return put(parent, key, newTable("implied"));
+      const next = parent[key];
+      if (tableArrays.has(next)) return next[next.length - 1];
+      if (origin.get(next) === "inline") fail(`Cannot extend inline table '${key}'`);
+      if (Array.isArray(next)) fail(`Cannot extend array '${key}'`);
+      return origin.has(next) ? next : fail(`Cannot redefine key '${key}' as a table`);
+    }, root);
+    const old = Object.hasOwn(table, last) ? table[last] : undefined, how = origin.get(old);
+    if (Array.isArray(old) && !tableArrays.has(old)) fail(`Cannot extend array '${last}'`);
+    if (isArray) {
+      if (how) fail(`Cannot redefine table '${last}' as an array of tables`);
+      if (old !== undefined && !tableArrays.has(old)) fail(`Cannot redefine key '${last}' as an array of tables`);
+      const list = old || put(table, last, []);
+      tableArrays.add(list);
+      table = newTable("header");
+      list.push(table);
+      return table;
+    }
+    if (old === undefined) return put(table, last, newTable("header"));
+    if (tableArrays.has(old)) fail(`Cannot redefine array of tables '${last}' as a table`);
+    if (!how) fail(`Cannot redefine key '${last}' as a table`);
+    if (how !== "implied") fail(`Cannot redefine ${how === "inline" ? "inline table" : "table"} '${last}'`);
+    origin.set(old, "header");
+    return old;
+  }
+
+  function value() {
+    const c = s[i];
+    if (c === '"' || c === "'") return string(true);
+    if (c === "[") {
+      const arr = [];
+      i++;
+      for (lines(); s[i] !== "]"; lines()) {
+        if (i >= s.length) fail("Unterminated array; expected ']'");
+        arr.push(value());
+        lines();
+        if (s[i] === ",") i++;
+        else if (s[i] !== "]") fail(`Expected ',' or ']' in an array but found ${show(i)}`);
+      }
+      i++;
+      return arr;
+    }
+    if (c === "{") {
+      const table = newTable("inline");
+      i++;
+      for (lines(); s[i] !== "}"; lines()) {
+        if (i >= s.length) fail("Unterminated inline table; expected '}'");
+        keyValue(table);
+        lines();
+        if (s[i] === ",") i++;
+        else if (s[i] !== "}") fail(`Expected ',' or '}' in an inline table but found ${show(i)}`);
+      }
+      i++;
+      return table;
+    }
+    const from = i;
+    const bare = () => { while (i < s.length && !" \t\n,[]{}#\"'=".includes(s[i])) i++; };
+    bare();
+    if (i === from) fail(`Expected a value but found ${show(i)}`);
+    // A date and a time may be separated by one space; Bun joins them with a T.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s.slice(from, i)) && /^ \d{2}:/.test(s.slice(i, i + 4))) {
+      const date = s.slice(from, i++), time = i;
+      bare();
+      return date + "T" + s.slice(time, i);
+    }
+    return tomlScalar(s.slice(from, i));
+  }
+
+  const root = newTable("header");
+  let table = root;
+  for (lines(); i < s.length; lines()) {
+    if (s[i] !== "[") { keyValue(table); lineEnd("key/value pair"); continue; }
+    const isArray = s[i + 1] === "[", close = isArray ? "]]" : "]";
+    i += close.length;
+    const path = keyPath();
+    if (!s.startsWith(close, i)) {
+      if (isArray && s[i] === "]") i++;
+      fail(`Expected '${close}' to close ${isArray ? "an array-of-tables" : "a table"} header but found ${show(i)}`);
+    }
+    i += close.length;
+    lineEnd("table header");
+    table = openTable(path, isArray);
   }
   return root;
 }
@@ -1746,9 +1818,10 @@ async function build(options) {
   return { success: logs.length === 0, outputs, logs };
 }
 
-function heapSnapshotData() {
+function heapSnapshotData(v8 = false) {
   const objectCount = __node.heapObjectCount();
   const estimatedBytes = objectCount * 128;
+  const graph = v8 ? __node.heapGraph() : null;
   return {
     snapshot: {
       meta: {
@@ -1761,20 +1834,20 @@ function heapSnapshotData() {
         sample_fields: ["timestamp_us", "last_assigned_id"],
         location_fields: ["object_index", "script_id", "line", "column"],
       },
-      node_count: 1,
-      edge_count: 0,
+      node_count: graph ? graph[0].length / 7 : 1,
+      edge_count: graph ? graph[1].length / 3 : 0,
       trace_function_count: 0,
       lumen_object_count: objectCount,
     },
-    nodes: [0, 0, 1, estimatedBytes, 0, 0, 0],
-    edges: [], trace_function_infos: [], trace_tree: [], samples: [], locations: [],
-    strings: [`(Lumen heap: ${objectCount} live objects)`],
+    nodes: graph ? graph[0] : [0, 0, 1, estimatedBytes, 0, 0, 0],
+    edges: graph ? graph[1] : [], trace_function_infos: [], trace_tree: [], samples: [], locations: [],
+    strings: graph ? graph[2] : [`(Lumen heap: ${objectCount} live objects)`],
   };
 }
 
 function generateHeapSnapshot(format = "jsc", outputFormat) {
   if (format === "v8") {
-    const json = JSON.stringify(heapSnapshotData());
+    const json = JSON.stringify(heapSnapshotData(true));
     if (outputFormat === "arraybuffer") {
       const bytes = Buffer.from(json);
       return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -2001,8 +2074,8 @@ function semverOneComparator(tok) {
     let hi;
     if (p.major !== 0) hi = { major: p.major + 1, minor: 0, patch: 0, pre: [] };
     else if (p.minor === null) hi = { major: 1, minor: 0, patch: 0, pre: [] };
-    else if (p.minor !== 0) hi = { major: 0, minor: p.minor + 1, patch: 0, pre: [] };
-    else hi = { major: 0, minor: 0, patch: (p.patch ?? 0) + 1, pre: [] };
+    else if (p.minor !== 0 || p.patch === null) hi = { major: 0, minor: p.minor + 1, patch: 0, pre: [] };
+    else hi = { major: 0, minor: 0, patch: p.patch + 1, pre: [] };
     return [{ op: ">=", v: semverFill(p) }, { op: "<", v: hi }];
   }
   if (op === "~" || op === "~>") {

@@ -438,7 +438,10 @@ pub(crate) fn take_stream(ctx: &mut Ctx, id: u64) -> Result<TcpStream, Value> {
 
 fn path_err(syscall: &'static str, path: String, error: std::io::Error) -> NetErr {
     NetErr {
-        code: io_code(&error),
+        code: match error.kind() {
+            std::io::ErrorKind::InvalidInput => "EINVAL",
+            _ => io_code(&error),
+        },
         syscall,
         message: error.to_string(),
         address: Some(path),
@@ -507,6 +510,68 @@ fn decode_connect(
     }
 }
 
+#[cfg(unix)]
+fn connect_path(path: &str) -> std::io::Result<UnixStream> {
+    // Linux accepts a full sun_path without a trailing NUL. std reserves one byte
+    // for it, so only this exact length needs a direct connect(2).
+    #[cfg(target_os = "linux")]
+    if let Ok(bytes) = <&[u8; 108]>::try_from(path.as_bytes()) {
+        if !bytes.contains(&0) {
+            return connect_full_path(bytes);
+        }
+    }
+    UnixStream::connect(path)
+}
+
+#[cfg(target_os = "linux")]
+fn connect_full_path(path: &[u8; 108]) -> std::io::Result<UnixStream> {
+    use std::os::fd::FromRawFd;
+
+    #[repr(C)]
+    struct SockAddrUn {
+        family: u16,
+        path: [u8; 108],
+    }
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, addr: *const SockAddrUn, len: u32) -> i32;
+    }
+
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
+    )) {
+        2
+    } else {
+        1
+    };
+    const SOCK_CLOEXEC: i32 = if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        0x400000
+    } else {
+        0o2000000
+    };
+
+    let addr = SockAddrUn {
+        family: AF_UNIX as u16,
+        path: *path,
+    };
+    // SAFETY: socket takes only integers and returns a fresh descriptor on success.
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: transfer sole ownership immediately so a failed connect closes the fd.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: stream keeps fd live and addr is a fully initialized Linux sockaddr_un.
+    if unsafe { connect(fd, &addr, std::mem::size_of_val(&addr) as u32) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 fn op_connect_path(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let path = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
@@ -520,7 +585,7 @@ fn op_connect_path(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
             decode_connect,
         );
         completions(ctx).run_blocking(id, move || {
-            let result = UnixStream::connect(&path)
+            let result = connect_path(&path)
                 .map(NetStream::Unix)
                 .map_err(|error| path_err("connect", path, error));
             Box::new(result)

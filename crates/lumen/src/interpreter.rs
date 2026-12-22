@@ -5,6 +5,7 @@
 //! `Throw`, while statements additionally produce `Return`/`Break`/`Continue` completions.
 
 mod arrays;
+mod heap_graph;
 mod bindings;
 pub(crate) mod buffers;
 mod cached_call;
@@ -573,6 +574,20 @@ pub fn nearest_var_env(env: &Env) -> Env {
     }
 }
 
+thread_local! {
+    // RegExp runs on the JS thread without an interpreter reference.
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn deadline_elapsed() -> bool {
+    DEADLINE
+        .get()
+        .is_some_and(|end| std::time::Instant::now() >= end)
+}
+
+/// Fallback interrupt flag when no external interrupt source is attached.
+static NO_INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A non-local completion. Expressions only raise `Throw`; the rest flow out of statements.
 pub enum Abrupt {
     Throw(Value),
@@ -581,6 +596,9 @@ pub enum Abrupt {
     /// (`Value::Empty` when none), per the spec's UpdateEmpty bookkeeping.
     Break(Option<String>, Value),
     Continue(Option<String>, Value),
+    /// Uncatchable host termination (e.g. `Worker.terminate()`): bypasses all `try`/`catch`/
+    /// `finally` and `using` handlers.
+    Terminate,
 }
 
 pub type Completion = Result<Value, Abrupt>;
@@ -945,7 +963,17 @@ impl GcScratch {
     }
 }
 
+// Only suspended callers keep frames alive. Weak links avoid retaining an
+// entire chain of completed async functions or JS objects.
+struct AsyncFrame {
+    name: String,
+    parent: std::rc::Weak<AsyncFrame>,
+}
+
 pub struct Interp {
+    active_async: Option<Rc<AsyncFrame>>,
+    resumed_async: Option<Rc<AsyncFrame>>,
+    parked_async: crate::fasthash::FastMap<usize, Rc<AsyncFrame>>,
     #[cfg(feature = "embed")]
     pub(crate) native_properties:
         crate::fasthash::FastMap<&'static str, Rc<crate::native::properties::Site>>,
@@ -1199,6 +1227,13 @@ pub struct Interp {
     pub(crate) temporal_cal: crate::fasthash::FastMap<usize, std::rc::Rc<str>>,
     /// The microtask queue (drained after the main script by [`crate::Engine::eval`]).
     pub(crate) microtasks: std::collections::VecDeque<Job>,
+    /// External cooperative interrupt flag (e.g. from `Worker.terminate()`). Kept alive here so
+    /// `interrupt_ptr` remains valid for the lifetime of `Interp`.
+    #[allow(dead_code)]
+    pub(crate) interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Cached non-null pointer to the active interrupt flag (`&NO_INTERRUPT` when `interrupt` is
+    /// `None`). Always valid for the lifetime of `Interp`.
+    pub(crate) interrupt_ptr: *const std::sync::atomic::AtomicBool,
     /// Embedder host state (typed slots + resource table); see [`crate::host`]. Reached from
     /// native fns via [`Interp::op_state`] — the only way, since `NativeFn` cannot capture.
     pub(crate) host_state: crate::host::OpState,
@@ -1278,6 +1313,8 @@ pub struct Interp {
     pub(crate) mapped_arguments: crate::fasthash::FastMap<usize, (Env, Vec<Option<String>>)>,
     /// Source-phase imports: canonical module key → its (cached) ModuleSource object.
     pub(crate) module_source_objs: crate::fasthash::FastMap<String, Value>,
+    /// WeakRef targets kept alive through the host turn, shared across realms of an agent.
+    pub(crate) kept_targets: Rc<RefCell<crate::fasthash::FastMap<usize, Value>>>,
     /// FinalizationRegistry registrations (ptr → unregister tokens), for `unregister`'s result.
     pub(crate) fr_tokens: crate::fasthash::FastMap<usize, Vec<Value>>,
     /// Async generators mid-step (running or parked at an `await`): further next/return/throw
@@ -1374,6 +1411,8 @@ pub struct ClassInfo {
     pub field_env: Env,
     /// True if the class has an `extends` clause (derived: `this` is set up by `super()`).
     pub derived: bool,
+    /// A synthesized derived constructor only forwards the original arguments.
+    pub implicit_super: bool,
     /// Instance initializers registered by decorators via `context.addInitializer`, run on each new
     /// instance after its fields are set, with `this` = the instance.
     pub instance_initializers: Vec<Value>,
@@ -1602,6 +1641,11 @@ impl Interp {
     }
 }
 
+/// Per-realm Error constructors registered by an embedder that opts into V8 stack limits.
+#[cfg(feature = "embed")]
+#[derive(Default)]
+struct ErrorStackSources(HashMap<usize, Gc>);
+
 impl RealmState {
     fn snapshot_clone(&self) -> RealmState {
         RealmState {
@@ -1755,7 +1799,12 @@ impl Interp {
             temporal: Default::default(),
             temporal_cal: Default::default(),
             microtasks: std::collections::VecDeque::new(),
+            interrupt: None,
+            interrupt_ptr: &NO_INTERRUPT,
             host_state: Default::default(),
+            active_async: None,
+            resumed_async: None,
+            parked_async: Default::default(),
             generators: Default::default(),
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
@@ -1781,6 +1830,7 @@ impl Interp {
             promise_forward: Default::default(),
             mapped_arguments: Default::default(),
             module_source_objs: Default::default(),
+            kept_targets: Default::default(),
             fr_tokens: Default::default(),
             async_gen_busy: std::collections::HashSet::new(),
             async_gen_queue: Default::default(),
@@ -1830,18 +1880,50 @@ impl Interp {
     /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
     /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
     /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Rc<str> {
-        let mut out = String::new();
-        for frame in self.reflected_frames().iter().rev() {
+    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+        #[cfg(feature = "embed")]
+        let limit = match self
+            .host_state
+            .get::<ErrorStackSources>()
+            .and_then(|sources| sources.0.get(&(Rc::as_ptr(&self.global) as usize)))
+        {
+            Some(ctor) => match ctor
+                .try_borrow()
+                .ok()?
+                .props
+                .get("stackTraceLimit")
+                .map(Property::value)
+            {
+                // The cast truncates and saturates: negative values and NaN become zero.
+                Some(Value::Num(n)) => n as usize,
+                // V8 reads only an own numeric data property; do not invoke user code here.
+                _ => return None,
+            },
+            None => usize::MAX,
+        };
+        #[cfg(not(feature = "embed"))]
+        let limit = usize::MAX;
+        let mut names = Vec::new();
+        for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
-            out.push_str("\n    at ");
             let b = callee.borrow();
-            match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => out.push_str(&s),
-                _ => out.push_str("<anonymous>"),
+            names.push(match b.props.get("name").map(|p| p.value()) {
+                Some(Value::Str(s)) if !s.is_empty() => Some(Rc::from(&*s)),
+                _ => None,
+            });
+        }
+        // After await, the original physical frames have unwound. Include
+        // resumed callers in the same stackTraceLimit budget.
+        if let Some(frame) = self.resumed_async.as_ref().filter(|_| names.len() < limit) {
+            names.push(Some(Rc::from(frame.name.as_str())));
+            let mut parent = frame.parent.upgrade();
+            while names.len() < limit {
+                let Some(caller) = parent else { break };
+                names.push(Some(Rc::from(format!("async {}", caller.name))));
+                parent = caller.parent.upgrade();
             }
         }
-        Rc::from(out.as_str())
+        Some(names.into())
     }
 
     pub fn throw(&self, kind: &str, message: impl Into<String>) -> Abrupt {
@@ -2163,6 +2245,26 @@ impl Interp {
         crate::builtins::json_is_array(self, v)
     }
 
+    /// Read a sandbox binding with live global fallback. The scope claims
+    /// every identifier, so no name can be masked by @@unscopables.
+    pub fn sandbox_get(&mut self, target: &Value, key: &Value) -> Result<Value, Value> {
+        let read = |ctx: &mut Self, name: &str| {
+            if ctx.js_has_property(target, name).map_err(abrupt_value)? {
+                ctx.member_get(target, name)
+            } else {
+                ctx.member_get(&ctx.global_this(), name)
+            }
+        };
+        if let Value::Str(name) = key {
+            return read(self, name);
+        }
+        let name = self.to_property_key(key).map_err(abrupt_value)?;
+        if crate::builtins::well_known_key(self, "unscopables").as_deref() == Some(name.as_str()) {
+            return Ok(Value::Undefined);
+        }
+        read(self, &name)
+    }
+
     pub fn has_own_value(&mut self, obj: &Value, key: &Value) -> Result<bool, Value> {
         let key = self.to_property_key(key).map_err(abrupt_value)?;
         crate::builtins::has_own_property_trapped(self, obj, &key)
@@ -2179,6 +2281,42 @@ impl Interp {
     pub fn is_proxy_value(&self, v: &Value) -> bool {
         self.object_addr(v)
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
+    }
+
+    /// Opt this realm into the host's V8 Error.stackTraceLimit policy. Hold the intrinsic,
+    /// not a mutable global binding or Error.prototype.constructor.
+    #[cfg(feature = "embed")]
+    pub fn enable_error_stack_limits_for_host(&mut self, constructor: &Value) {
+        if let Some(ctor) = constructor.as_obj() {
+            if !self.host_state.has::<ErrorStackSources>() {
+                self.host_state.put(ErrorStackSources::default());
+            }
+            self.host_state
+                .get_mut::<ErrorStackSources>()
+                .unwrap()
+                .0
+                .insert(Rc::as_ptr(&self.global) as usize, ctor.clone());
+        }
+    }
+
+    /// Frame names captured when this error was created, without evaluating its JS properties.
+    #[cfg(feature = "embed")]
+    pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
+        let object = value.as_obj()?;
+        match &object.borrow().exotic {
+            Exotic::Error(frames) => {
+                let names = frames.as_ref().as_ref()?;
+                Some(
+                    self.make_array(
+                        names
+                            .iter()
+                            .map(|name| name.clone().map_or(Value::Null, Value::str))
+                            .collect(),
+                    ),
+                )
+            }
+            _ => None,
+        }
     }
 
     /// Run lumen's cycle collector and return the number of reclaimed heap objects.
@@ -2347,6 +2485,54 @@ impl Interp {
         Value::Obj(Object::new(proto))
     }
 
+    /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
+    #[cfg(feature = "embed")]
+    pub(crate) fn set_interrupt_flag(
+        &mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.interrupt_ptr = std::sync::Arc::as_ptr(&flag);
+        self.interrupt = Some(flag);
+    }
+
+    /// Invoke under the earliest enclosing deadline. None indicates timeout.
+    pub fn invoke_with_timeout(
+        &mut self,
+        callback: Value,
+        millis: u32,
+    ) -> Option<Result<Value, Value>> {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(millis.into());
+        let outer = DEADLINE.get();
+        DEADLINE.set(Some(outer.map_or(end, |d| d.min(end))));
+        // Compiled back edges only poll the worker flag. Use bytecode safepoints here.
+        let tier = self.tier;
+        if tier == crate::bytecode::Tier::Jit {
+            self.tier = crate::bytecode::Tier::Bytecode;
+        }
+        let result = self.invoke(callback, Value::Undefined, &[]);
+        self.tier = tier;
+        DEADLINE.set(outer);
+        (std::time::Instant::now() < end).then_some(result)
+    }
+
+    /// Whether an external interrupt (e.g. `Worker.terminate()`) has been requested.
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        // SAFETY: `interrupt_ptr` points either to the `'static` `NO_INTERRUPT` or to the
+        // `Arc<AtomicBool>` owned by `self.interrupt` for the entire lifetime of `self`.
+        deadline_elapsed()
+            || unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    #[inline]
+    pub(crate) fn check_interrupt(&self) -> Result<(), Abrupt> {
+        if self.is_interrupted() {
+            Err(Abrupt::Terminate)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Invoke a native callable (bare `fn` or data-carrying closure) — the shared body for the
     /// call/construct/super dispatch paths.
     pub(crate) fn dispatch_native(
@@ -2354,14 +2540,20 @@ impl Interp {
         call: &Callable,
         this: Value,
         args: &[Value],
-    ) -> Result<Value, Value> {
-        match call {
+    ) -> Result<Value, Abrupt> {
+        let res = match call {
             Callable::Native(f) => f(self, this, args),
             Callable::NativeData(data) => {
                 let f = data.func.clone();
                 f(self, this, args)
             }
             _ => unreachable!("dispatch_native on a non-native callable"),
+        };
+        match res {
+            Ok(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Ok(v) => Ok(v),
+            Err(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Err(e) => Err(Abrupt::Throw(e)),
         }
     }
 
@@ -2926,8 +3118,14 @@ impl Interp {
     ) -> Result<Value, Abrupt> {
         match base {
             Value::Obj(o) => {
-                if let Some(v) = self.try_ic_get(o, name, cache) {
+                let mut getter = None;
+                if let Some(v) = self.lookup_ic(o, name, cache, &mut getter) {
                     return Ok(v);
+                }
+                // The walk has released all object borrows. Invoke the live
+                // getter with the original receiver, without a second lookup.
+                if let Some(getter) = getter {
+                    return self.call(getter, base.clone(), &[]);
                 }
             }
             // Primitive receivers: named non-index reads (`"x".replace`, `(1).toFixed`) resolve
@@ -3020,6 +3218,17 @@ impl Interp {
         name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Option<Value> {
+        self.lookup_ic(o, name, cache, &mut None)
+    }
+
+    #[inline(always)]
+    fn lookup_ic(
+        &self,
+        o: &Gc,
+        name: &Rc<str>,
+        cache: &std::cell::Cell<crate::bytecode::IcState>,
+        getter: &mut Option<Value>,
+    ) -> Option<Value> {
         let shape = o.borrow().props.shape();
         for k in 0..crate::bytecode::PROP_IC_WAYS {
             let st = self.ic_way(cache, k).get();
@@ -3035,7 +3244,7 @@ impl Interp {
                 return Some(v);
             }
         }
-        self.ic_get_rederive(o, name, cache)
+        self.ic_get_rederive(o, name, cache, getter)
     }
 
     /// Cache way `k` of a property site (sites allocate `PROP_IC_WAYS` consecutive cells — see
@@ -3193,6 +3402,7 @@ impl Interp {
         o: &Gc,
         name: &Rc<str>,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        getter: &mut Option<Value>,
     ) -> Option<Value> {
         use crate::bytecode::{IcState, IC_MAX_DEPTH};
         type ObjCell = std::cell::RefCell<Object>;
@@ -3228,7 +3438,12 @@ impl Interp {
                 if let Some(slot) = b.props.slot_of(name) {
                     let (_, p) = b.props.entry_at(slot).unwrap();
                     if p.accessor() {
-                        return None; // getter — must run through [[Get]]
+                        // Never publish an accessor as a data IC. Preserve
+                        // legacy Function reflection and exotic receiver rules.
+                        if plain_chain && !matches!(name.as_ref(), "caller" | "arguments") {
+                            *getter = p.getter().cloned();
+                        }
+                        return None;
                     }
                     let v = p.value();
                     if depth >= 4 {
@@ -4776,6 +4991,7 @@ impl Interp {
     }
 
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {
+        self.check_interrupt()?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
         if scope_registry_len() > self.scope_gc_next {
@@ -5123,6 +5339,7 @@ impl Interp {
                     self.shared_buffers.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);
+                    self.parked_async.remove(&ptr);
                     self.async_gens.remove(&ptr);
                     self.async_gen_busy.remove(&ptr);
                     self.async_gen_queue.remove(&ptr);
@@ -5361,9 +5578,9 @@ impl Interp {
         }
         let r = match call {
             Callable::None => Err(self.throw("TypeError", "value is not a function")),
-            Callable::Native(_) | Callable::NativeData(_) => self
-                .dispatch_native(&call, this, args)
-                .map_err(Abrupt::Throw),
+            Callable::Native(_) | Callable::NativeData(_) => {
+                self.dispatch_native(&call, this, args)
+            }
             Callable::User(user) => {
                 // A class constructor cannot be [[Call]]ed. (Empty-map guard: this runs on every
                 // single call, and most programs define no classes.)
@@ -6170,7 +6387,12 @@ impl Interp {
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
         let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-        let mut r = nf(self, receiver, args_ref).map_err(Abrupt::Throw);
+        let mut r = match nf(self, receiver, args_ref) {
+            Ok(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Ok(v) => Ok(v),
+            Err(_) if self.is_interrupted() => Err(Abrupt::Terminate),
+            Err(e) => Err(Abrupt::Throw(e)),
+        };
         self.constructing = saved_ctor;
         self.new_target = saved_nt;
         while r.is_ok() {
@@ -6767,9 +6989,7 @@ impl Interp {
             let saved_ctor = std::mem::replace(&mut self.constructing, true);
             let saved_nt = std::mem::replace(&mut self.new_target, callee.clone());
             let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-            let r = self
-                .dispatch_native(&call, Value::Undefined, args_ref)
-                .map_err(Abrupt::Throw);
+            let r = self.dispatch_native(&call, Value::Undefined, args_ref);
             self.constructing = saved_ctor;
             self.new_target = saved_nt;
             unsafe {
@@ -8045,6 +8265,15 @@ impl Interp {
         let promise = self.new_promise();
         // A synchronously completing async function never needs a pinned
         // coroutine entry. Only publish the coroutine if it actually suspends.
+        let frame = Rc::new(AsyncFrame {
+            name: func.name.clone().unwrap_or_else(|| "<anonymous>".into()),
+            parent: self
+                .active_async
+                .as_ref()
+                .map(Rc::downgrade)
+                .unwrap_or_default(),
+        });
+        let previous = self.active_async.replace(frame);
         self.resume_async(
             coro,
             promise.clone(),
@@ -8052,6 +8281,7 @@ impl Interp {
             false,
             true,
         );
+        self.active_async = previous;
         Ok(promise)
     }
 
@@ -8122,7 +8352,12 @@ impl Interp {
             Some(c) => c,
             None => return,
         };
+        let frame = self.parked_async.remove(&key);
+        let active = std::mem::replace(&mut self.active_async, frame.clone());
+        let resumed = std::mem::replace(&mut self.resumed_async, frame);
         self.resume_async(coro, promise, signal, draining, false);
+        self.resumed_async = resumed;
+        self.active_async = active;
     }
 
     fn resume_async(
@@ -8144,6 +8379,9 @@ impl Interp {
                 let key = Rc::as_ptr(o) as usize;
                 if initial {
                     self.gc_pin(o);
+                }
+                if let Some(frame) = &self.active_async {
+                    self.parked_async.insert(key, frame.clone());
                 }
                 self.generators.insert(key, coro);
                 // A primitive cannot be a thenable. Its internal wrapper would
@@ -8543,9 +8781,7 @@ impl Interp {
                 let saved_nt = self.new_target.clone();
                 self.constructing = true;
                 self.new_target = new_target;
-                let r = self
-                    .dispatch_native(&call, Value::Undefined, args)
-                    .map_err(Abrupt::Throw);
+                let r = self.dispatch_native(&call, Value::Undefined, args);
                 self.constructing = saved;
                 self.new_target = saved_nt;
                 r

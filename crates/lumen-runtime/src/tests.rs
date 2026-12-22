@@ -47,6 +47,52 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
 }
 
 #[test]
+fn weakref_keeps_objects_only_through_the_current_turn() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        function temporary() {
+            const o = {};
+            o.self = o;
+            return new WeakRef(o);
+        }
+        async function asyncRef() {
+            let o = {};
+            const ref = new WeakRef(o);
+            await Promise.resolve();
+            o = null;
+            return ref;
+        }
+        let live = { n: 42 };
+        const reachable = new WeakRef(live), cycle = temporary();
+        asyncRef().then(ref => {
+            Bun.gc(true);
+            console.log("microtask", !!cycle.deref(), !!ref.deref());
+            setTimeout(() => {
+                Bun.gc(true);
+                console.log("later", cycle.deref(), ref.deref(), reachable.deref() === live);
+                live = null;
+                Bun.gc(true);
+                console.log("same turn", reachable.deref().n);
+                setTimeout(() => { Bun.gc(true); console.log("released", reachable.deref()); }, 0);
+            }, 0);
+        });
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "microtask true true",
+            "later undefined undefined true",
+            "same turn 42",
+            "released undefined",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn microtasks_share_promise_order_and_report_callback_exceptions() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -550,17 +596,77 @@ fn node_timers_immediate_dispose_cancels_callback() {
 }
 
 #[test]
-fn next_tick_and_set_immediate_run_before_timers() {
+fn next_tick_and_set_immediate_run_before_a_future_timer() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
         &mut rt,
         r#"
-        setTimeout(() => console.log("timer"), 0);
-        setImmediate(() => console.log("immediate"));
+        const timer = setTimeout(() => console.log("unexpected timer"), 60_000);
+        setImmediate(() => {
+            console.log("immediate");
+            clearTimeout(timer);
+        });
         process.nextTick((tag) => console.log("tick", tag), 42);
         "#,
     );
-    assert_eq!(out.lines(), ["immediate", "tick 42", "timer"]);
+    assert_eq!(out.lines(), ["tick 42", "immediate"]);
+}
+
+fn wait_for_scheduled_timer_without_pumping_loop(rt: &mut Runtime, source: &str) {
+    assert!(matches!(
+        rt.engine.eval(source, false),
+        Ok(Completion::Value(_))
+    ));
+    let deadline = rt.next_timer_deadline().expect("timer scheduled");
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
+#[test]
+fn already_due_timer_runs_before_startup_immediate() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        setTimeout(() => console.log("timer"), 1);
+        setImmediate(() => console.log("immediate"));
+        process.nextTick(() => console.log("tick"));
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["tick", "timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn live_immediate_keeps_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        require("node:timers").setImmediate(() => console.log("immediate"));
+        setTimeout(() => console.log("timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn cleared_immediate_does_not_keep_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        const { setImmediate, clearImmediate } = require("node:timers");
+        const handle = setImmediate(() => console.log("unexpected immediate"));
+        clearImmediate(handle);
+        setTimeout(() => console.log("unexpected timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert!(out.lines().is_empty());
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -623,6 +729,32 @@ fn spawn_blocking_completion_settles_on_the_loop() {
 }
 
 #[test]
+fn console_renders_empty_array_metadata() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const rows = [];
+        rows.command = "INSERT";
+        rows.count = 1;
+        Object.defineProperty(rows, "hidden", { value: 7 });
+        console.log("result", rows);
+        Object.defineProperty(rows, "extra", { enumerable: true, get() { throw Error("getter"); } });
+        console.log(rows);
+        console.log("ordinary", [1, 2]);
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "result [ command: 'INSERT', count: 1 ]",
+            "[ command: 'INSERT', count: 1, extra: [Getter] ]",
+            "ordinary 1,2"
+        ]
+    );
+}
+
+#[test]
 fn console_streams_and_renders_common_values() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -638,6 +770,25 @@ fn console_streams_and_renders_common_values() {
         ["s 1.5 true null undefined Symbol(sym) 1,2 [object Object]"]
     );
     assert_eq!(err.lines(), ["careful", "bad"]);
+}
+
+#[test]
+fn process_streams_count_bytes_independently() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { stdout, stderr } = process;
+        if (stdout.bytesWritten !== 0 || stderr.bytesWritten !== 0) throw Error("initial");
+        stdout.write("é");
+        stdout.end(Buffer.from("ab"));
+        stderr.write("xyz");
+        console.log(stdout.bytesWritten, stderr.bytesWritten);
+        console.error(stdout.bytesWritten, stderr.bytesWritten);
+    "#,
+    );
+    assert_eq!(out.lines(), ["éab4 3"]);
+    assert_eq!(err.lines(), ["xyz8 3"]);
 }
 
 #[test]
@@ -854,7 +1005,7 @@ fn bun_jsc_uses_live_heap_gc_and_microtask_instrumentation() {
         const v8Snapshot = Bun.generateHeapSnapshot("v8");
         const parsed = JSON.parse(v8Snapshot);
         const jscSnapshot = Bun.generateHeapSnapshot();
-        console.log(parsed.snapshot.node_count === 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
+        console.log(parsed.snapshot.node_count > 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
         console.log(Bun.gc() >= 0, Bun.shrink() >= 0);
         "#,
     );
@@ -923,6 +1074,32 @@ fn bun_mmap_tracks_file_reads_and_shared_writes() {
         ),
     );
     assert_eq!(out.lines(), ["true 4 2", "8", "42"]);
+}
+
+#[test]
+fn bun_sqlite_attach_honors_readonly_uri() {
+    let dir = TempDir::new("sqlite-attach");
+    let path = dir.path("fixture.db");
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+        const {{ Database }} = require("bun:sqlite");
+        const fixture = new Database({path:?}, {{create: true}});
+        fixture.exec("CREATE TABLE t(v); INSERT INTO t VALUES(42)");
+        fixture.close();
+        const db = new Database(":memory:");
+        const uri = require("node:url").pathToFileURL({path:?}).href + "?mode=ro";
+        db.run("ATTACH DATABASE ? AS aux", [uri]);
+        console.log(db.query("SELECT v FROM aux.t").get().v);
+        try {{ db.exec("INSERT INTO aux.t VALUES(43)"); }}
+        catch (e) {{ console.log(e.message.includes("readonly")); }}
+        db.close();
+    "#
+        ),
+    );
+    assert_eq!(out.lines(), ["42", "true"]);
 }
 
 #[test]
@@ -1117,6 +1294,21 @@ fn web_encoding_and_base64() {
         "#,
     );
     assert_eq!(out.lines(), ["7 hi \u{1F600}", "TWFu Man", "TextDecoder"]);
+}
+
+#[test]
+fn web_text_decoder_accepts_dataview() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([0xff, 0x68, 0x69, 0xff]);
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        console.log(decoder.decode(new DataView(bytes.buffer, 1, 2)));
+        console.log(decoder.decode(new DataView(bytes.buffer, 4, 0)) === "");
+        "#,
+    );
+    assert_eq!(out.lines(), ["hi", "true"]);
 }
 
 #[test]
@@ -1978,6 +2170,21 @@ fn worker_bidirectional_conversation() {
 }
 
 #[test]
+fn worker_entry_error_includes_parent_realm_error() {
+    let lines = worker_drive(
+        &[("fail.js", r#"throw new Error("example");"#)],
+        r#"
+        const w = new Worker("{DIR}/fail.js");
+        w.onerror = e => {
+            console.log(e.message, e.error instanceof Error, e.error?.message);
+            w.terminate();
+        };
+        "#,
+    );
+    assert_eq!(lines, ["Error: example true example"]);
+}
+
+#[test]
 fn worker_error_propagates_to_onerror() {
     let lines = worker_drive(
         &[(
@@ -1986,11 +2193,14 @@ fn worker_error_propagates_to_onerror() {
         )],
         r#"
         const w = new Worker("{DIR}/boom.mjs", { type: "module" });
-        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent); w.terminate(); };
+        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent, e.error instanceof RangeError, e.error?.message); w.terminate(); };
         w.postMessage(42);
         "#,
     );
-    assert_eq!(lines, ["onerror Uncaught RangeError: bad: 42 true"]);
+    assert_eq!(
+        lines,
+        ["onerror Uncaught RangeError: bad: 42 true true bad: 42"]
+    );
 }
 
 #[test]
@@ -3250,6 +3460,12 @@ fn node_sqlite_sync_statements() {
         if (process.getBuiltinModule("sqlite") !== undefined ||
             process.getBuiltinModule("node:sqlite").DatabaseSync !== DatabaseSync) throw Error("prefix");
         const db = new DatabaseSync(":memory:");
+        db.exec("CREATE TABLE blobs (c)");
+        const bytes = new Uint8Array([7,8,9]);
+        const put = db.prepare("INSERT INTO blobs VALUES (?)");
+        for (const value of [bytes, bytes.buffer, new ArrayBuffer(0), null]) put.run(value);
+        const rows = db.prepare("SELECT typeof(c) AS kind, hex(c) AS data FROM blobs ORDER BY rowid").all();
+        console.log(rows.map(r => r.kind + "/" + r.data).join(","));
         db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, price INTEGER)");
         const insert = db.prepare("INSERT INTO items VALUES (?, ?)");
         for (let i=0; i<16; ++i) insert.run(i, i+1);
@@ -3260,7 +3476,15 @@ fn node_sqlite_sync_statements() {
         console.log(db.isOpen, require("module").isBuiltin("sqlite"));
     "#,
     );
-    assert_eq!(out.lines(), ["true 5 true", "true 136", "false false"]);
+    assert_eq!(
+        out.lines(),
+        [
+            "blob/070809,blob/070809,blob/,null/",
+            "true 5 true",
+            "true 136",
+            "false false"
+        ]
+    );
 }
 
 #[test]

@@ -151,16 +151,17 @@ class TracingChannel {
       throw err;
     }
     this.end.publish(context);
-    this.asyncStart.publish(context);
     return Promise.resolve(promise).then(
       (result) => {
         context.result = result;
+        this.asyncStart.publish(context);
         this.asyncEnd.publish(context);
         return result;
       },
       (err) => {
         context.error = err;
         this.error.publish(context);
+        this.asyncStart.publish(context);
         this.asyncEnd.publish(context);
         throw err;
       },

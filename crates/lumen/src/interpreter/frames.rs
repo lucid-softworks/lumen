@@ -170,6 +170,32 @@ impl Interp {
         frames
     }
 
+    /// Snapshot names for the host, starting at the caller of the innermost matching
+    /// activation. Do not expose live functions or invoke user-defined name getters.
+    pub fn stack_frame_names_above(&self, cutoff: &Value, limit: usize) -> Vec<Value> {
+        let Value::Obj(function) = cutoff else {
+            return Vec::new();
+        };
+        let frames = self.reflected_frames();
+        let identity = Rc::as_ptr(function) as usize;
+        let Some(end) = frames.iter().rposition(|frame| frame.fn_ptr == identity) else {
+            return Vec::new();
+        };
+        frames[..end]
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee.borrow().props.get("name").map(|p| p.value());
+                match name {
+                    Some(Value::Str(name)) if !name.is_empty() => Value::Str(name),
+                    _ => Value::Null,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn inline_gc_roots(&self) -> Vec<Gc> {
         let mut roots = Vec::new();
         for frame in &self.fn_frames {

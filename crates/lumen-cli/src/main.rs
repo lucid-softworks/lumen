@@ -11,6 +11,8 @@
 
 mod pm;
 mod standalone;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod title;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
@@ -114,7 +116,14 @@ fn pin_current_cpu() -> std::io::Result<()> {
     Ok(())
 }
 
+fn start_runtime(tier: Option<lumen_host::Tier>) -> Runtime {
+    Runtime::try_with_tier(tier)
+        .unwrap_or_else(|e| die(1, &format!("cannot start runtime worker pool: {e}")))
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    title::prepare();
     #[cfg(target_os = "linux")]
     if std::env::var("LUMEN_CPU_AFFINITY").as_deref() == Ok("current") {
         if let Err(e) = pin_current_cpu() {
@@ -123,11 +132,14 @@ fn main() -> ExitCode {
     }
     match standalone::embedded() {
         Ok(Some(image)) => {
-            let mut runtime = Runtime::new();
+            let mut runtime = start_runtime(None);
+            runtime.throw_unhandled_rejections();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            title::install(runtime.engine());
             if let Err(e) = runtime.run_aot(&image) {
                 return report_error(1, format!("Uncaught {e}"));
             }
-            return ExitCode::SUCCESS;
+            return finish_runtime(runtime);
         }
         Ok(None) => {}
         Err(e) => die(1, &format!("cannot read launcher: {e}")),
@@ -185,7 +197,12 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut runtime = Runtime::with_tier(tier);
+    let mut runtime = start_runtime(tier);
+    if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
+        runtime.throw_unhandled_rejections();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    title::install(runtime.engine());
     if let Some(n) = threshold {
         runtime.engine().set_tier_threshold(n);
     }
@@ -222,13 +239,21 @@ fn main() -> ExitCode {
     if let Err(message) = result {
         return report_error(1, message);
     }
+    finish_runtime(runtime)
+}
+
+fn finish_runtime(mut runtime: Runtime) -> ExitCode {
+    let code = match runtime.emit_process_exit() {
+        Ok(code) => code,
+        Err(error) => return report_error(1, format!("Uncaught {error}")),
+    };
     // All runtime resources and worker threads are cleaned up before final process exit.
     // Cached free allocation blocks can then be reclaimed with the process address space.
     drop(runtime);
     #[cfg(not(target_arch = "wasm32"))]
-    lumen_host::ClassAlloc::exit(0);
+    lumen_host::ClassAlloc::exit(code);
     #[cfg(target_arch = "wasm32")]
-    ExitCode::SUCCESS
+    ExitCode::from(code as u8)
 }
 
 /// Evaluate + loop to quiescence; uncaught top-level throws exit 1 (console output already

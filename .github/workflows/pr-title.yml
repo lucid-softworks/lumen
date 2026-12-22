@@ -9,13 +9,19 @@ permissions: {}
 jobs:
   title:
     name: Conventional PR title
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - name: Validate title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          # Only types with a published section in cliff.toml.
+          types='bench|build|chore|ci|docs|example|feat|fix|perf|refactor|revert|style|test'
           pattern="^($types)(\\([^()[:space:]]+\\))?!?: [^[:space:]]"
           if [[ ! "$PR_TITLE" =~ $pattern ]]; then
             echo "::error::Use type(scope): description, e.g. perf(lumen): optimize constructor initialization. Scope and ! are optional."

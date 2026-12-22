@@ -2069,9 +2069,11 @@ function generateKeyPair(type, options, cb) {
 // ---- AES ciphers (native __crypto ops; see lumen-node/src/crypto.rs) ---------------------------
 // Real: aes-{128,192,256}-{ecb,cbc,ctr,gcm}, streaming update/final with Node's buffer-holdback,
 // PKCS#7 auto-padding, GCM AAD/auth-tag (variable tag lengths) — all bit-exact with Node v22.
-// Everything else (chacha20, des, cfb/ofb/ccm/ocb/xts, …) throws honestly, naming the algorithm.
+// AES-128-CCM and AES-256-OCB use the optional system OpenSSL 3 provider.
 
 const CIPHERS = {
+  "aes-128-ccm": { mode: "ccm", name: "id-aes128-ccm", nid: 896, blockSize: 1, ivLength: 12, keyLength: 16, native: true },
+  "aes-256-ocb": { mode: "ocb", name: "aes-256-ocb", nid: 960, blockSize: 16, ivLength: 12, keyLength: 32, native: true },
   "aes-128-ecb": { mode: "ecb", name: "aes-128-ecb", nid: 418, blockSize: 16, keyLength: 16 },
   "aes-128-cbc": { mode: "cbc", name: "aes-128-cbc", nid: 419, blockSize: 16, ivLength: 16, keyLength: 16 },
   "aes-128-ctr": { mode: "ctr", name: "aes-128-ctr", nid: 904, blockSize: 1, ivLength: 16, keyLength: 16 },
@@ -2097,14 +2099,15 @@ function codedError(Ctor, message, code) {
 function resolveCipherName(algorithm) {
   let name = String(algorithm).toLowerCase();
   if (CIPHER_ALIASES[name]) name = CIPHER_ALIASES[name];
-  return CIPHERS[name];
+  const info = CIPHERS[name];
+  return info && info.native && !__crypto.hasAead(info.mode === "ccm") ? undefined : info;
 }
 
 function initCipher(self, algorithm, key, iv, options, isDecipher) {
   const info = resolveCipherName(algorithm);
   if (!info) {
     throw new Error(
-      `node:crypto cipher '${algorithm}' is not supported in lumen (aes-{128,192,256}-{ecb,cbc,ctr,gcm} only)`,
+      `node:crypto cipher '${algorithm}' is not supported in lumen`,
     );
   }
   const keyBytes = toBytes(key);
@@ -2117,6 +2120,20 @@ function initCipher(self, algorithm, key, iv, options, isDecipher) {
       throw codedError(TypeError, "Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
     }
     ivBytes = null;
+  } else if (info.native) {
+    const ccm = info.mode === "ccm";
+    if (!ivBytes || ivBytes.length < (ccm ? 7 : 1) || ivBytes.length > (ccm ? 13 : 15)) {
+      throw codedError(TypeError, "Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+    }
+    const n = options && options.authTagLength;
+    if (!Number.isInteger(n) || n > 16 || (ccm ? n < 4 || n % 2 !== 0 : n < 1)) {
+      throw codedError(TypeError, "Invalid authentication tag length", "ERR_CRYPTO_INVALID_AUTH_TAG");
+    }
+    self._tagLenExplicit = true;
+    self._tagLen = n;
+    self._aad = new Uint8Array(0);
+    self._authTag = null;
+    self._tag = null;
   } else if (info.mode === "gcm") {
     if (!ivBytes || ivBytes.length === 0) {
       throw codedError(TypeError, "Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
@@ -2217,6 +2234,10 @@ function cipherUpdate(self, data, inputEncoding, outputEncoding) {
   const mode = self._info.mode;
   if (mode === "ecb" || mode === "cbc") {
     out = blockUpdate(self, bytes);
+  } else if (self._info.native) {
+    // Use one authenticated operation. Do not release plaintext before verification.
+    self._buf = concatBytes(self._buf, bytes);
+    out = new Uint8Array(0);
   } else {
     out = keystreamXor(self, bytes);
     if (mode === "gcm") self._ct = concatBytes(self._ct, self._decipher ? bytes : out);
@@ -2235,7 +2256,17 @@ function cipherFinal(self, outputEncoding) {
   self._state = 2;
   const mode = self._info.mode;
   let out = new Uint8Array(0);
-  if (mode === "ecb" || mode === "cbc") {
+  if (self._info.native) {
+    if (self._decipher && !self._authTag) throw badDecrypt();
+    if (self._plaintextLength !== undefined && self._plaintextLength !== self._buf.length) throw wrongFinalBlock();
+    out = __crypto.nativeAead(mode === "ccm", self._key, self._iv, self._aad, self._buf,
+      self._tagLen, self._decipher ? self._authTag : null);
+    if (!self._decipher) {
+      self._tag = out.slice(out.length - self._tagLen);
+      out = out.subarray(0, out.length - self._tagLen);
+    }
+    self._buf = new Uint8Array(0);
+  } else if (mode === "ecb" || mode === "cbc") {
     if (!self._decipher) {
       if (self._autoPadding) {
         const padLen = 16 - self._buf.length;
@@ -2282,8 +2313,13 @@ function cipherFinal(self, outputEncoding) {
 }
 
 function cipherSetAAD(self, buffer, options) {
-  if (self._info.mode !== "gcm" || self._state !== 0) {
+  if ((!self._info.native && self._info.mode !== "gcm") || self._state !== 0) {
     throw codedError(Error, "Invalid state for operation setAAD", "ERR_CRYPTO_INVALID_STATE");
+  }
+  if (self._info.mode === "ccm") {
+    if (!options || !Number.isSafeInteger(options.plaintextLength) || options.plaintextLength < 0)
+      throw new TypeError("CCM requires plaintextLength");
+    self._plaintextLength = options.plaintextLength;
   }
   self._aad = concatBytes(self._aad, toBytes(buffer, options && options.encoding));
   return self;
@@ -2307,7 +2343,7 @@ class Cipheriv {
     return cipherSetAAD(this, buffer, options);
   }
   getAuthTag() {
-    if (this._info.mode !== "gcm" || this._state !== 2 || this._tag === null) {
+    if ((!this._info.native && this._info.mode !== "gcm") || this._state !== 2 || this._tag === null) {
       throw codedError(Error, "Invalid state for operation getAuthTag", "ERR_CRYPTO_INVALID_STATE");
     }
     return Buffer.from(this._tag);
@@ -2332,7 +2368,7 @@ class Decipheriv {
     return cipherSetAAD(this, buffer, options);
   }
   setAuthTag(tag, encoding) {
-    if (this._info.mode !== "gcm" || this._state === 2) {
+    if ((!this._info.native && this._info.mode !== "gcm") || this._state === 2) {
       throw codedError(Error, "Invalid state for operation setAuthTag", "ERR_CRYPTO_INVALID_STATE");
     }
     const t = toBytes(tag, encoding);
@@ -2350,7 +2386,8 @@ class Decipheriv {
 function getCipherInfo(nameOrNid, options) {
   let info;
   if (typeof nameOrNid === "number") {
-    info = Object.values(CIPHERS).find((c) => c.nid === nameOrNid);
+    const name = Object.keys(CIPHERS).find(key => CIPHERS[key].nid === nameOrNid);
+    if (name) info = resolveCipherName(name);
   } else {
     info = resolveCipherName(nameOrNid);
   }
@@ -2361,7 +2398,11 @@ function getCipherInfo(nameOrNid, options) {
   if (options && options.keyLength !== undefined && options.keyLength !== info.keyLength) return undefined;
   if (options && options.ivLength !== undefined) {
     if (info.mode === "ecb") return undefined;
-    if (info.mode === "gcm") {
+    if (info.native) {
+      const ccm = info.mode === "ccm";
+      if (options.ivLength < (ccm ? 7 : 1) || options.ivLength > (ccm ? 13 : 15)) return undefined;
+      result.ivLength = options.ivLength;
+    } else if (info.mode === "gcm") {
       if (options.ivLength < 1) return undefined;
       result.ivLength = options.ivLength; // GCM accepts variable IV sizes; Node echoes the query
     } else if (options.ivLength !== 16) {
@@ -2564,7 +2605,7 @@ const crypto = {
 
   // -- real: introspection / config --
   // Introspection lists exactly the cipher and named-curve sets lumen implements.
-  getCiphers: () => Object.keys(CIPHERS).slice().sort(),
+  getCiphers: () => Object.keys(CIPHERS).filter(resolveCipherName).sort(),
   getCurves: () => ["P-256", "prime256v1", "secp256r1"],
   getCipherInfo,
   getFips: () => 0,
