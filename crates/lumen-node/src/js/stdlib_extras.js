@@ -757,7 +757,11 @@ __builtins.set("sys", __builtins.get("util"));
       signalsCount: m[11], voluntaryContextSwitches: m[12], involuntaryContextSwitches: m[13],
     };
   };
-  proc.getActiveResourcesInfo = () => [];
+  proc.getActiveResourcesInfo = () => {
+    const resources = activeTimerResources();
+    for (let i = 0; i < pendingFileReads; i++) resources.push("FSReqPromise");
+    return resources;
+  };
 
   // Honest build-feature booleans (false where lumen genuinely lacks the capability, e.g. tls).
   proc.features = {

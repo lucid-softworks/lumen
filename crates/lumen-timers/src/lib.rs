@@ -25,7 +25,11 @@ pub fn extension() -> Extension {
         ],
         namespaces: &[(
             "__timers",
-            ops!["setRef" (2) => op_set_ref, "cancelImmediate" (1) => op_cancel_immediate],
+            ops![
+                "setRef" (2) => op_set_ref,
+                "cancelImmediate" (1) => op_cancel_immediate,
+                "activeResources" (0) => op_active_resources,
+            ],
         )],
         state_init: Some(|state| {
             state.put(Timers::default());
@@ -198,6 +202,20 @@ fn op_set_timeout(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 
 fn op_set_interval(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     schedule_op(ctx, args, true)
+}
+
+fn op_active_resources(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let mut resources: Vec<_> = ctx
+        .host_mut::<Timers>()
+        .expect("timers state installed")
+        .entries
+        .values()
+        .filter(|entry| entry.referenced)
+        .map(|_| Value::str("Timeout"))
+        .collect();
+    let immediates = ctx.host_mut::<Immediates>().expect("immediates installed");
+    resources.extend(immediates.0.iter().map(|_| Value::str("Immediate")));
+    Ok(ctx.make_array(resources))
 }
 
 fn op_set_ref(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

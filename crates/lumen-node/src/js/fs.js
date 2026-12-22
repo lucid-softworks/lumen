@@ -1137,7 +1137,7 @@ class FileHandle {
     });
   }
   readFile(options) {
-    return promisedCall(() => nodeFs.readFileSync(this.fd, options));
+    return readFilePromise(this.fd, options);
   }
   writeFile(data, options) {
     return new Promise((resolve, reject) => {
@@ -1171,9 +1171,18 @@ function promisedCall(fn) {
 }
 const promised = (syncFn) => (...args) => promisedCall(() => syncFn(...args));
 
+let pendingFileReads = 0;
+async function readFilePromise(path, options) {
+  pendingFileReads++;
+  try {
+    return await promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options));
+  } finally {
+    pendingFileReads--;
+  }
+}
+
 const fsPromises = {
-  readFile: (path, options) =>
-    promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options)),
+  readFile: readFilePromise,
   writeFile: (path, data, options) =>
     path instanceof FileHandle
       ? path.writeFile(data, options)
