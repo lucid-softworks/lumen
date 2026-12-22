@@ -33,10 +33,16 @@
     close() { gClearTimeout(this._id); return this; }
     [Symbol.dispose]() { gClearTimeout(this._id); }
   }
-  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(callback, delay, ...args));
-  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(callback, delay, ...args));
+  const domains = __builtins.get("domain");
+  function bindTimer(callback) {
+    return domains.active && typeof callback === "function" ? domains.active.bind(callback) : callback;
+  }
+  const gSetTimeout = (callback, delay, ...args) => new Timeout(rawSetTimeout(bindTimer(callback), delay, ...args));
+  const gSetInterval = (callback, delay, ...args) => new Timeout(rawSetInterval(bindTimer(callback), delay, ...args));
   globalThis.setTimeout = gSetTimeout;
   globalThis.setInterval = gSetInterval;
+  globalThis.setImmediate = setImmediate;
+  globalThis.clearImmediate = clearImmediate;
 
   // --- setImmediate / clearImmediate as cancellable handles ------------------------------------
   class Immediate {
@@ -48,6 +54,7 @@
   }
   function setImmediate(callback, ...args) {
     if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
+    callback = bindTimer(callback);
     const handle = new Immediate();
     const run = () => {
       immediateCallbacks.delete(handle);
