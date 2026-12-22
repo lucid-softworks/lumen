@@ -1201,12 +1201,26 @@ async function readFilePromise(path, options) {
   }
 }
 
+async function writeStream(path, source, options) {
+  const own = !(path instanceof FileHandle);
+  const fd = own ? nodeFs.openSync(path, options?.flag || "w", options?.mode) : path.fd;
+  try {
+    for await (const chunk of source) {
+      nodeFs.writeFileSync(fd, chunk, options);
+    }
+  } finally {
+    if (own) nodeFs.closeSync(fd);
+  }
+}
+
 const fsPromises = {
   readFile: readFilePromise,
-  writeFile: (path, data, options) =>
-    path instanceof FileHandle
+  writeFile(path, data, options) {
+    if (typeof data?.[Symbol.asyncIterator] === "function") return writeStream(path, data, options);
+    return path instanceof FileHandle
       ? path.writeFile(data, options)
-      : promisedCall(() => nodeFs.writeFileSync(path, data, options)),
+      : promisedCall(() => nodeFs.writeFileSync(path, data, options));
+  },
   appendFile: (path, data, options) =>
     promisedCall(() => nodeFs.appendFileSync(path instanceof FileHandle ? path.fd : path, data, options)),
   open: (path, flags, mode) => promisedCall(() => new FileHandle(nodeFs.openSync(path, flags, mode))),
