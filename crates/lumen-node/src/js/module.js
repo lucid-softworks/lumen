@@ -1008,14 +1008,22 @@ const PROCESS_EXPORTS = [
 // modules and the duplicate node:module alias.
 const __BUILTIN_NAMES = [...__builtins.keys()].filter(name => name !== "bun" && !name.includes(":"));
 const __esmBuiltinExports = {};
-for (const name of __BUILTIN_NAMES) {
+// Bun specifiers are ESM keys in their own right. Keep the builder's Node list separate.
+for (const name of [...__BUILTIN_NAMES, "bun", "bun:sqlite"]) {
+  const key = name === "bun" || name.startsWith("bun:") ? name : "node:" + name;
   // Reserve disabled names so the ESM resolver cannot fall back to node_modules.
   if (!__allowsBuiltin(name)) {
-    __esmBuiltinExports["node:" + name] = null;
+    __esmBuiltinExports[key] = null;
     continue;
   }
   const m = __builtins.get(name);
-  __esmBuiltinExports["node:" + name] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
+  // Synthetic exports read every property at evaluation time. Keep service clients lazy.
+  if (name === "bun") {
+    __esmBuiltinExports[key] = Object.keys(m).filter(k => !["redis", "s3", "sql", "postgres"].includes(k));
+    continue;
+  }
+  __esmBuiltinExports[key] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
 }
+globalThis.__esmBuiltinNames = Object.keys(__esmBuiltinExports).join(",");
 globalThis.__esmBuiltinExports = __esmBuiltinExports;
 globalThis.__builtinNames = __BUILTIN_NAMES.join(",");

@@ -33,6 +33,26 @@ fn selected_modules_and_exports() {
 }
 
 #[test]
+fn bun_esm_imports_share_commonjs_exports() {
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import bun, { file } from "bun";
+            import Database, { Database as NamedDatabase } from "bun:sqlite";
+            if (typeof file !== "function" || file !== require("bun").file || bun !== Bun)
+                throw Error("bun");
+            if (typeof Database !== "function" || Database !== NamedDatabase ||
+                Database !== require("bun:sqlite").Database)
+                throw Error("bun:sqlite");
+            if ((await import("bun:sqlite")).Database !== Database) throw Error("dynamic import");
+            "#,
+            "bun.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
 fn disabled_modules_and_unknown_names() {
     assert!(Runtime::builder().with_builtins(["typo"]).build().is_err());
     let mut runtime = Runtime::builder().build().unwrap();
@@ -40,6 +60,8 @@ fn disabled_modules_and_unknown_names() {
         "import 'fs'",
         "import 'node:fs'",
         "import 'node:sqlite'",
+        "import 'bun'",
+        "import 'bun:sqlite'",
         "await import('node:path')",
     ]
     .iter()
