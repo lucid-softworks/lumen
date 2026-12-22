@@ -27,6 +27,29 @@ fn capture_listeners_run_first_at_the_target() {
 
             target.addEventListener("test", (event) => event.stopImmediatePropagation(), true);
             dispatch("capture 1,capture 2");
+
+            // Each group takes its listeners when it starts, so one added during capture still runs.
+            const adding = new EventTarget();
+            seen.length = 0;
+            adding.addEventListener("test", () => {
+                seen.push("capture");
+                adding.addEventListener("test", () => seen.push("added capture"), true);
+                adding.addEventListener("test", () => seen.push("added bubble"));
+            }, { capture: true, once: true });
+            adding.dispatchEvent(new Event("test"));
+            if (seen.join() !== "capture,added bubble") throw Error(`added: ${seen}`);
+
+            // stopPropagation() lets the rest of the capture group run and skips the other group.
+            const stopping = new EventTarget();
+            seen.length = 0;
+            stopping.addEventListener("test", () => seen.push("bubble"));
+            stopping.addEventListener("test", (event) => {
+                seen.push("stop");
+                event.stopPropagation();
+            }, true);
+            stopping.addEventListener("test", () => seen.push("next capture"), true);
+            stopping.dispatchEvent(new Event("test"));
+            if (seen.join() !== "stop,next capture") throw Error(`stopped: ${seen}`);
             "#,
         )
         .unwrap();
