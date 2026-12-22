@@ -400,6 +400,13 @@ function completeWrite(stream, entry, error) {
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.
 class Duplex extends Readable {
+  _resetForReconnect() {
+    const {encoding, highWaterMark} = this._readableState;
+    this._readableState = new Readable({encoding, highWaterMark})._readableState;
+    if (this.listenerCount("data")) this._readableState.flowing = true;
+    this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
+    this.readable = this.writable = true;
+  }
   constructor(opts = {}) {
     super(opts);
     this._writableState = writableState(this, opts);
