@@ -7,10 +7,10 @@
 //! queues on a separate callback list for the loop's immediate phase, not on the timer heap.
 
 use std::cmp::Reverse;
-use std::collections::{hash_map, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque, hash_map};
 use std::time::{Duration, Instant};
 
-use lumen_host::{ops, Ctx, Extension, Value};
+use lumen_host::{Ctx, Extension, Value, ops};
 
 /// The extension a runtime installs: the timer globals and the two callback stores.
 pub fn extension() -> Extension {
@@ -27,9 +27,12 @@ pub fn extension() -> Extension {
             "__timers",
             ops![
                 "setRef" (2) => op_set_ref,
-                "scheduleImmediate" (1) => op_schedule_immediate,
+                "installHandles" (2) => op_install_handles,
+                "setHooks" (2) => op_set_hooks,
+                "timerId" (1) => op_timer_id,
                 "setImmediateRef" (2) => op_set_immediate_ref,
-                "cancelImmediate" (1) => op_cancel_immediate,
+                "immediateHasRef" (1) => op_immediate_has_ref,
+                "clearImmediate" (1) => op_cancel_immediate,
                 "activeResources" (0) => op_active_resources,
             ],
         )],
@@ -42,43 +45,163 @@ pub fn extension() -> Extension {
     }
 }
 
-/// A phase takes only the IDs. Callbacks stay addressable until their turn,
-/// so an earlier callback can still cancel a later one in the same batch.
-#[derive(Default)]
-pub struct Immediates {
-    next_id: u64,
-    pending: VecDeque<u64>,
-    active: VecDeque<u64>,
-    entries: HashMap<u64, Immediate>,
-    referenced: usize,
+/// Keep ready work in delivery order. IDs increase monotonically, so a
+/// cancellation normally indexes the slot directly. After compaction or
+/// interleaved delayed timers we can still binary-search the remaining IDs.
+struct ReadyQueue<D> {
+    slots: VecDeque<(u64, D, Option<Callback>)>,
+    live: usize,
 }
 
-struct Immediate {
-    callback: Value,
-    args: Vec<Value>,
-    referenced: bool,
+impl<D> Default for ReadyQueue<D> {
+    fn default() -> Self {
+        Self {
+            slots: VecDeque::new(),
+            live: 0,
+        }
+    }
+}
+
+// Keep the common case inline. When arguments are supplied, store the
+// function last so dispatch can pop it without shifting any arguments.
+enum Callback {
+    Bare {
+        function: Value,
+        referenced: bool,
+    },
+    WithArgs {
+        values: Box<[Value]>,
+        referenced: bool,
+    },
+}
+
+impl Callback {
+    fn new(function: Value, mut args: Vec<Value>) -> Self {
+        if args.is_empty() {
+            Self::Bare {
+                function,
+                referenced: true,
+            }
+        } else {
+            args.push(function);
+            Self::WithArgs {
+                values: args.into_boxed_slice(),
+                referenced: true,
+            }
+        }
+    }
+
+    fn reference(&mut self) -> &mut bool {
+        match self {
+            Self::Bare { referenced, .. } | Self::WithArgs { referenced, .. } => referenced,
+        }
+    }
+
+    fn claim(self, count: &mut usize) -> (Value, Vec<Value>) {
+        match self {
+            Self::Bare {
+                function,
+                referenced,
+            } => {
+                *count -= usize::from(referenced);
+                (function, Vec::new())
+            }
+            Self::WithArgs { values, referenced } => {
+                *count -= usize::from(referenced);
+                let mut args = values.into_vec();
+                (args.pop().unwrap(), args)
+            }
+        }
+    }
+}
+
+impl<D> ReadyQueue<D> {
+    fn push(&mut self, id: u64, deadline: D, callback: Value, args: Vec<Value>) {
+        self.slots
+            .push_back((id, deadline, Some(Callback::new(callback, args))));
+        self.live += 1;
+    }
+
+    fn slot(&mut self, id: u64) -> Option<&mut Option<Callback>> {
+        let first = self.slots.front()?.0;
+        let offset = id.checked_sub(first)? as usize;
+        let index = if self.slots.get(offset).is_some_and(|slot| slot.0 == id) {
+            offset
+        } else if id <= self.slots.back()?.0 {
+            self.slots.binary_search_by_key(&id, |slot| slot.0).ok()?
+        } else {
+            return None;
+        };
+        Some(&mut self.slots[index].2)
+    }
+
+    // As in Bun's immediate queue, recycle ordinary batches but give
+    // unusually large buffers back after the last callback.
+    fn reset(&mut self) {
+        if self.slots.capacity() > 128 * 1024 {
+            self.slots = VecDeque::new();
+        } else {
+            self.slots.clear();
+        }
+    }
+
+    #[inline]
+    fn cancel(&mut self, id: u64) -> Option<bool> {
+        let referenced = *self.slot(id)?.take()?.reference();
+        self.live -= 1;
+        if self.live == 0 {
+            self.reset();
+        } else if self.slots.len() > self.live * 2 + 32 {
+            self.slots.retain(|slot| slot.2.is_some());
+        }
+        Some(referenced)
+    }
+
+    fn pop(&mut self) -> Option<Callback> {
+        while let Some((_, _, slot)) = self.slots.pop_front() {
+            if let Some(entry) = slot {
+                self.live -= 1;
+                if self.live == 0 {
+                    self.reset();
+                }
+                return Some(entry);
+            }
+        }
+        None
+    }
+}
+
+/// Callbacks stay addressable until their turn, so an earlier callback
+/// can still cancel a later one in the same batch.
+#[derive(Default)]
+pub struct Immediates {
+    proto: Option<Value>,
+    bind: Option<Value>,
+    next_id: u64,
+    pending: ReadyQueue<()>,
+    active: ReadyQueue<()>,
+    referenced: usize,
 }
 
 impl Immediates {
     fn schedule(&mut self, callback: Value, args: Vec<Value>) -> u64 {
         self.next_id += 1;
-        let id = self.next_id;
-        self.entries.insert(
-            id,
-            Immediate {
-                callback,
-                args,
-                referenced: true,
-            },
-        );
-        self.pending.push_back(id);
+        self.pending.push(self.next_id, (), callback, args);
         self.referenced += 1;
-        id
+        self.next_id
+    }
+
+    fn entry(&mut self, id: u64) -> Option<&mut Callback> {
+        self.pending
+            .slot(id)
+            .or_else(|| self.active.slot(id))?
+            .as_mut()
     }
 
     fn set_ref(&mut self, id: u64, referenced: bool) {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            update_ref(&mut self.referenced, &mut entry.referenced, referenced);
+        let slot = self.pending.slot(id).or_else(|| self.active.slot(id));
+        if let Some(Some(entry)) = slot {
+            update_ref(&mut self.referenced, entry.reference(), referenced);
         }
     }
 
@@ -87,48 +210,28 @@ impl Immediates {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.pending.live == 0 && self.active.live == 0
     }
 
-    /// Nested immediates go into the next phase. An interrupted runtime can
-    /// resume the active queue without losing the remaining callback IDs.
     pub fn begin_phase(&mut self) {
-        if self.active.is_empty() {
+        if self.active.live == 0 {
             std::mem::swap(&mut self.active, &mut self.pending);
         }
     }
 
     pub fn pop_active(&mut self) -> Option<(Value, Vec<Value>)> {
-        while let Some(id) = self.active.pop_front() {
-            if let Some(callback) = self.claim(id) {
-                return Some(callback);
-            }
-        }
-        None
-    }
-
-    fn claim(&mut self, id: u64) -> Option<(Value, Vec<Value>)> {
-        let entry = self.entries.remove(&id)?;
-        self.referenced -= usize::from(entry.referenced);
-        Some((entry.callback, entry.args))
+        let entry = self.active.pop()?;
+        Some(entry.claim(&mut self.referenced))
     }
 
     fn cancel(&mut self, id: u64) {
-        if self.claim(id).is_none() {
-            return;
-        }
-        // Bound stale IDs even if a script repeatedly schedules and cancels
-        // without yielding. The active batch is already bounded by its snapshot.
-        if self.entries.is_empty() {
-            self.pending.clear();
-            self.active.clear();
-        } else if self.pending.len() > self.entries.len() * 2 + 32 {
-            self.pending.retain(|id| self.entries.contains_key(id));
+        if let Some(referenced) = self.pending.cancel(id).or_else(|| self.active.cancel(id)) {
+            self.referenced -= usize::from(referenced);
         }
     }
 
     pub fn take(&mut self) -> Vec<(Value, Vec<Value>)> {
-        let mut batch = Vec::with_capacity(self.entries.len());
+        let mut batch = Vec::with_capacity(self.active.live + self.pending.live);
         while !self.is_empty() {
             self.begin_phase();
             batch.extend(std::iter::from_fn(|| self.pop_active()));
@@ -160,7 +263,11 @@ struct Entry {
 /// skipped when they surface, with occasional compaction to reclaim stale nodes.
 #[derive(Default)]
 pub struct Timers {
+    proto: Option<Value>,
+    bind: Option<Value>,
+    init: Option<Value>,
     next_id: u64,
+    ready: ReadyQueue<Instant>,
     heap: BinaryHeap<Reverse<(Instant, u64)>>,
     entries: HashMap<u64, Entry>,
     referenced: usize,
@@ -182,6 +289,11 @@ impl Timers {
         };
         self.next_id += 1;
         let id = self.next_id;
+        self.referenced += 1;
+        if delay.is_zero() {
+            self.ready.push(id, Instant::now(), callback, args);
+            return id;
+        }
         self.entries.insert(
             id,
             Entry {
@@ -191,13 +303,14 @@ impl Timers {
                 referenced: true,
             },
         );
-        self.referenced += 1;
         self.heap.push(Reverse((Instant::now() + delay, id)));
         id
     }
 
     fn clear(&mut self, id: u64) {
-        if let Some(entry) = self.entries.remove(&id) {
+        if let Some(referenced) = self.ready.cancel(id) {
+            self.referenced -= usize::from(referenced);
+        } else if let Some(entry) = self.entries.remove(&id) {
             self.referenced -= usize::from(entry.referenced);
             self.compact_cancelled();
         }
@@ -226,27 +339,47 @@ impl Timers {
     }
 
     fn set_ref(&mut self, id: u64, referenced: bool) {
-        if let Some(entry) = self.entries.get_mut(&id) {
+        if let Some(Some(entry)) = self.ready.slot(id) {
+            update_ref(&mut self.referenced, entry.reference(), referenced);
+        } else if let Some(entry) = self.entries.get_mut(&id) {
             update_ref(&mut self.referenced, &mut entry.referenced, referenced);
         }
     }
 
-    /// When the loop may sleep until. Pops cancelled heap nodes so a cleared timer can't
-    /// produce a busy-wakeup loop.
-    pub fn next_deadline(&mut self) -> Option<Instant> {
-        while let Some(Reverse((deadline, id))) = self.heap.peek().copied() {
+    /// Merge the monotonic zero-delay FIFO and the deadline heap in (time, ID)
+    /// order. Discard tombstones before choosing either queue.
+    fn next(&mut self) -> Option<(Instant, u64, bool)> {
+        while self
+            .ready
+            .slots
+            .front()
+            .is_some_and(|slot| slot.2.is_none())
+        {
+            self.ready.slots.pop_front();
+        }
+        let ready = self.ready.slots.front().map(|(id, at, _)| (*at, *id));
+        while let Some(&Reverse((at, id))) = self.heap.peek() {
+            if let Some((time, first)) = ready {
+                if (time, first) < (at, id) {
+                    return Some((time, first, true));
+                }
+            }
             if self.entries.contains_key(&id) {
-                return Some(deadline);
+                return Some((at, id, false));
             }
             self.heap.pop();
         }
-        None
+        ready.map(|(at, id)| (at, id, true))
+    }
+
+    pub fn next_deadline(&mut self) -> Option<Instant> {
+        self.next().map(|(at, _, _)| at)
     }
 
     /// Freeze both time and insertion order, including on coarse clocks where
     /// a zero-delay timer created by a callback can have the same timestamp.
-    pub fn begin_phase(&self) -> Option<TimerPhase> {
-        let Reverse((deadline, _)) = *self.heap.peek()?;
+    pub fn begin_phase(&mut self) -> Option<TimerPhase> {
+        let deadline = self.next_deadline()?;
         let now = Instant::now();
         (deadline <= now).then_some(TimerPhase {
             now,
@@ -257,9 +390,13 @@ impl Timers {
     /// Claim one due timer just before calling JS. Earlier callbacks can still
     /// clear later timers, and one-shot arguments move out without a clone.
     pub fn pop_due(&mut self, phase: &TimerPhase) -> Option<(Value, Vec<Value>)> {
-        while let Some(Reverse((deadline, id))) = self.heap.peek().copied() {
+        while let Some((deadline, id, ready)) = self.next() {
             if deadline > phase.now || id > phase.last_id {
                 break;
+            }
+            if ready {
+                let entry = self.ready.pop()?;
+                return Some(entry.claim(&mut self.referenced));
             }
             self.heap.pop();
             let hash_map::Entry::Occupied(slot) = self.entries.entry(id) else {
@@ -300,8 +437,35 @@ pub struct TimerPhase {
     last_id: u64,
 }
 
-/// WHATWG timer-initialization steps, abridged: coerce the delay (NaN/negative -> 0), stash
-/// callback + extra args, return the id as a Number.
+// These brands keep clearImmediate and clearTimeout independent even if
+// handles share a numeric ID or their JS prototypes are changed.
+const TIMEOUT: u8 = 1;
+const IMMEDIATE: u8 = 2;
+
+fn op_install_handles(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    ctx.host_mut::<Timers>().unwrap().proto = args.first().cloned();
+    ctx.host_mut::<Immediates>().unwrap().proto = args.get(1).cloned();
+    Ok(Value::Undefined)
+}
+
+// Enter JS at registration only while domains, async context or init hooks
+// need it. Never retain a borrow of the queues across a reentrant JS call.
+fn op_set_hooks(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let bind = args.first().filter(|v| v.is_callable()).cloned();
+    let timers = ctx.host_mut::<Timers>().unwrap();
+    timers.bind = bind.clone();
+    timers.init = args.get(1).filter(|v| v.is_callable()).cloned();
+    ctx.host_mut::<Immediates>().unwrap().bind = bind;
+    Ok(Value::Undefined)
+}
+
+fn op_timer_id(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|v| ctx.host_handle_id(v, TIMEOUT))
+        .map_or(Value::Undefined, |id| Value::Num(id as f64)))
+}
+
 fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
@@ -309,6 +473,10 @@ fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Val
             let kind = if repeat { "setInterval" } else { "setTimeout" };
             return Err(ctx.make_error("TypeError", format!("{kind} expects a function")));
         }
+    };
+    let callback = match ctx.host_mut::<Timers>().unwrap().bind.clone() {
+        Some(bind) => ctx.invoke(bind, Value::Undefined, &[callback])?,
+        None => callback,
     };
     let ms = match args.get(1) {
         Some(v) => ctx.coerce_number(v)?,
@@ -319,10 +487,22 @@ fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Val
     } else {
         0
     });
-    let extra: Vec<Value> = args.iter().skip(2).cloned().collect();
+    let mut extra = Vec::new();
+    if args.len() > 2 {
+        extra.reserve_exact(args.len() - 1);
+        extra.extend_from_slice(&args[2..]);
+    }
     let timers = ctx.host_mut::<Timers>().expect("timers state installed");
     let id = timers.schedule(callback, extra, delay, repeat);
-    Ok(Value::Num(id as f64))
+    let Some(proto) = timers.proto.clone() else {
+        return Ok(Value::Num(id as f64));
+    };
+    let init = timers.init.clone();
+    let handle = ctx.new_host_handle(&proto, TIMEOUT, id);
+    if let Some(init) = init {
+        ctx.invoke(init, Value::Undefined, std::slice::from_ref(&handle))?;
+    }
+    Ok(handle)
 }
 
 fn op_set_timeout(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -373,39 +553,55 @@ fn op_clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::Undefined)
 }
 
-fn op_cancel_immediate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(id) = args.first().and_then(Value::as_num_opt) {
-        ctx.host_mut::<Immediates>().unwrap().cancel(id as u64);
+fn op_cancel_immediate(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(id) = args.first().and_then(|v| ctx.host_handle_id(v, IMMEDIATE)) {
+        ctx.host_mut::<Immediates>().unwrap().cancel(id);
     }
     Ok(Value::Undefined)
 }
 
-fn op_set_immediate_ref(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(id) = args.first().and_then(Value::as_num_opt) {
+fn op_immediate_has_ref(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(|v| ctx.host_handle_id(v, IMMEDIATE));
+    let queue = ctx.host_mut::<Immediates>().unwrap();
+    Ok(Value::Bool(
+        id.and_then(|id| queue.entry(id))
+            .is_some_and(|entry| *entry.reference()),
+    ))
+}
+
+fn op_set_immediate_ref(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(id) = args.first().and_then(|v| ctx.host_handle_id(v, IMMEDIATE)) {
         let referenced = matches!(args.get(1), Some(Value::Bool(true)));
         ctx.host_mut::<Immediates>()
             .unwrap()
-            .set_ref(id as u64, referenced);
+            .set_ref(id, referenced);
     }
     Ok(Value::Undefined)
 }
 
-// Preserve the raw global's return value for embedders.
-fn op_set_immediate(ctx: &mut Ctx, this: Value, args: &[Value]) -> Result<Value, Value> {
-    op_schedule_immediate(ctx, this, args)?;
-    Ok(Value::Undefined)
-}
-
-fn op_schedule_immediate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_set_immediate(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "setImmediate expects a function")),
     };
-    let id = ctx
-        .host_mut::<Immediates>()
-        .expect("immediates installed")
-        .schedule(callback, args[1..].to_vec());
-    Ok(Value::Num(id as f64))
+    let queue = ctx.host_mut::<Immediates>().expect("immediates installed");
+    let (queue, callback) = if let Some(bind) = queue.bind.clone() {
+        let bound = ctx.invoke(bind, Value::Undefined, &[callback])?;
+        (ctx.host_mut::<Immediates>().unwrap(), bound)
+    } else {
+        (queue, callback)
+    };
+    let mut extra = Vec::new();
+    if args.len() > 1 {
+        extra.reserve_exact(args.len());
+        extra.extend_from_slice(&args[1..]);
+    }
+    let id = queue.schedule(callback, extra);
+    let proto = queue.proto.clone();
+    Ok(match proto {
+        Some(proto) => ctx.new_host_handle(&proto, IMMEDIATE, id),
+        None => Value::Undefined,
+    })
 }
 
 #[cfg(test)]
@@ -504,9 +700,61 @@ mod tests {
             queue.cancel(id);
             queue.set_ref(id, true);
         }
-        assert!(queue.pending.len() <= 34);
+        assert!(queue.pending.slots.len() <= 34);
         assert!(!queue.has_pending());
         assert_eq!(queue.take().len(), 1);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fifo_compaction_preserves_sparse_timer_ids_and_ref_counts() {
+        let mut timers = Timers::default();
+        let first = timers.schedule(Value::Num(1.0), vec![], Duration::ZERO, false);
+        let delayed = timers.schedule(Value::Num(2.0), vec![], Duration::from_secs(60), false);
+        for _ in 0..200 {
+            let id = timers.schedule(Value::Undefined, vec![], Duration::ZERO, false);
+            timers.clear(id);
+        }
+        let last = timers.schedule(Value::Num(3.0), vec![], Duration::ZERO, false);
+        for id in [first, delayed, last] {
+            timers.set_ref(id, false);
+        }
+        assert!(!timers.has_pending());
+        timers.set_ref(last, true);
+        timers.clear(first);
+        let due = timers.take_due(Instant::now());
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.as_num_opt(), Some(3.0));
+        assert!(!timers.has_pending());
+        assert!(timers.next_deadline().is_some());
+    }
+
+    #[test]
+    fn ready_queue_merges_by_deadline_and_id_and_respects_phase_boundary() {
+        let mut timers = Timers::default();
+        let first = timers.schedule(Value::Num(1.0), vec![], Duration::ZERO, false);
+        let second = timers.schedule(Value::Num(2.0), vec![], Duration::from_secs(1), false);
+        timers.schedule(Value::Num(3.0), vec![], Duration::ZERO, false);
+        // Model a coarse clock without a sleep.
+        let now = Instant::now();
+        timers.heap.clear();
+        timers.heap.push(Reverse((now, second)));
+        for (_, at, _) in &mut timers.ready.slots {
+            *at = now;
+        }
+        let phase = TimerPhase {
+            now,
+            last_id: first + 2,
+        };
+        timers.schedule(Value::Num(4.0), vec![], Duration::ZERO, false);
+        timers.ready.slots.back_mut().unwrap().1 = now;
+        for expected in [1.0, 2.0, 3.0] {
+            assert_eq!(
+                timers.pop_due(&phase).unwrap().0.as_num_opt(),
+                Some(expected)
+            );
+        }
+        assert!(timers.pop_due(&phase).is_none());
+        assert_eq!(timers.take_due(now).len(), 1);
     }
 }

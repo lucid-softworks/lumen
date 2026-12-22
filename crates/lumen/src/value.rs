@@ -798,6 +798,11 @@ pub struct ProxySlots {
 #[allow(dead_code)]
 pub enum Exotic {
     None,
+    /// Opaque embedder token. Contains no JS references or addresses.
+    HostHandle {
+        kind: u8,
+        id: u64,
+    },
     Promise(Box<crate::interpreter::PromiseState>),
     Array,
     BoolWrap(bool),
@@ -881,6 +886,12 @@ impl Object {
 
     pub(crate) fn new(proto: Option<Gc>) -> Gc {
         Self::new_with_capacity(proto, 0)
+    }
+
+    /// Keep empty inline property storage out of the host call's arguments.
+    #[inline]
+    pub(crate) fn host_handle(proto: Option<Gc>, kind: u8, id: u64) -> Gc {
+        Self::allocate(proto, Props::new(), Exotic::HostHandle { kind, id })
     }
 
     /// Allocate an ordinary object's named-property vector at its known final size. Constructor

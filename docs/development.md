@@ -73,17 +73,21 @@ On top of that:
   The loop also checks due timers before the first immediate batch and runs a microtask
   checkpoint after each callback. When no work is ready, it waits on the channel until
   the next deadline, with shorter waits for signal listeners and worker termination.
-- **Timers** (`lumen-timers`) — a deadline heap orders timers. A stalled interval fires once
+- **Timers** (`lumen-timers`) — the loop compares the front of a zero-delay FIFO with the
+  earliest heap deadline, breaking ties by timer ID. A stalled interval fires once
   instead of replaying every missed tick. Immediates scheduled during a batch run on the next
   turn. Both queues claim callbacks just before dispatch so an earlier callback can still
   cancel a later one. Unreferenced handles can fire while other work keeps the loop alive.
-  Run the standard-library benchmark driver in `scripts/bench-event-loop.rs` to compare builds.
+  Immediate handles query both native queues for `hasRef()`. Clearing or claiming the callback
+  removes its reference. Run the standard-library driver in `scripts/bench-event-loop.rs` to
+  compare release builds. Set `LUMEN_TIER=interp` for a separate interpreter-only run.
 - **`console` and `process`** — streaming `console.*`; `process.argv`/`env`/`platform`/
   `cwd()`/`exit()`/`nextTick()`.
 - **Filesystem** (`lumen-fs`) — synchronous ops (`readFileSync`, `writeFileSync`,
   `existsSync`, `mkdirSync`, `readdirSync`, …), file handles via a resource table
   (`openSync`/`readSync`/`writeSync`/`closeSync`), and async `fs.promises.readFile`/
-  `writeFile` on the thread pool.
+  `writeFile` on the thread pool. Plain `fs.readFile(path, callback)` binary reads also run
+  on the pool. The owning realm constructs the Buffer and invokes the callback.
 - **Web platform** (`lumen-web`) — a growing slice of the WinterTC Minimum Common API:
   `Event`/`EventTarget`/`CustomEvent`/`AbortController`/`AbortSignal`/`DOMException`,
   `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`, `URL`/`URLSearchParams`,

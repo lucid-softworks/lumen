@@ -743,16 +743,19 @@ __builtins.set("tty", {
     if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
     return {
       init,
-      enable() { if (init) initHooks.add(this); return this; },
-      disable() { initHooks.delete(this); return this; },
+      enable() { if (init) initHooks.add(this); updateTimerInit(); return this; },
+      disable() { initHooks.delete(this); updateTimerInit(); return this; },
     };
   }
   function notifyInit(id, type, trigger, resource) {
     for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
   }
-  notifyTimerInit = handle => {
-    if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
-  };
+  function updateTimerInit() {
+    notifyTimerInit = initHooks.size
+      ? handle => notifyInit(nextId++, "Timeout", current?._id ?? 0, handle)
+      : undefined;
+    refreshTimerHooks();
+  }
   function bindContext(fn) {
     if (typeof fn !== "function") return fn;
     const captured = stores;
@@ -768,6 +771,7 @@ __builtins.set("tty", {
       return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
     };
     bindTimerContext = bindContext;
+    refreshTimerHooks();
   };
   const root = {};
   let current = null;

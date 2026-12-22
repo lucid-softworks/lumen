@@ -480,9 +480,12 @@ impl Engine {
         this: embed::Value,
         args: &[embed::Value],
     ) -> Result<embed::Value, embed::Value> {
-        self.interp
-            .call(func.clone(), this, args)
-            .map_err(interpreter::abrupt_value)
+        if matches!(this, embed::Value::Undefined) {
+            self.interp.call_callback(func, args)
+        } else {
+            self.interp.call(func.clone(), this, args)
+        }
+        .map_err(interpreter::abrupt_value)
     }
 
     /// Drain the microtask (promise-reaction) queue to quiescence.

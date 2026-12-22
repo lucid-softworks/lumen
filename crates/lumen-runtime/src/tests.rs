@@ -3589,6 +3589,24 @@ fn immediate_batch_preserves_args_checkpoints_and_live_cancellation() {
 }
 
 #[test]
+fn cleared_and_dispatched_immediates_cannot_be_referenced_again() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const a = setImmediate(() => console.log("cancelled"));
+        clearImmediate(a);
+        console.log(a.hasRef());
+        a.ref();
+        console.log(a.hasRef());
+        const b = setImmediate(() => console.log(b.hasRef()));
+        "#,
+    );
+    assert_eq!(out.lines(), ["false", "false", "false"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn unreferenced_immediates_survive_until_other_work_keeps_the_loop_alive() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -3702,5 +3720,148 @@ fn rejection_listener_jobs_run_before_the_loop_sleeps() {
         "#,
     );
     assert_eq!(out.lines(), ["job"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_handles_are_branded_and_keep_independent_id_spaces() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const t = setTimeout(() => console.log("timeout"), 0);
+        const i = setImmediate(() => console.log("immediate"));
+        clearImmediate(t);
+        clearImmediate(Object.create(i));
+        clearImmediate(+t);
+        clearTimeout(i);
+        console.log(t.constructor.name, i.constructor.name, typeof +t);
+        const cancelled = setTimeout(() => console.log("cancelled"), 0);
+        clearTimeout(+cancelled);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout Immediate number", "timeout", "immediate"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_context_is_captured_at_registration_and_hooks_can_reenter() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { AsyncLocalStorage, createHook } = require("node:async_hooks");
+        const storage = new AsyncLocalStorage();
+        const hook = createHook({ init(id, kind, trigger, resource) {
+            if (kind === "Timeout") {
+                hook.disable();
+                console.log(kind, resource.hasRef());
+                setImmediate(() => console.log("nested", storage.getStore()));
+            }
+        }});
+        storage.run("A", () => {
+            hook.enable();
+            setTimeout(() => console.log("timeout", storage.getStore()), 0);
+        });
+        storage.run("B", () => setImmediate(() => console.log("immediate", storage.getStore())));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout true", "timeout A", "nested A", "immediate B"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn callback_reads_deliver_owned_buffers_and_errors_asynchronously() {
+    let dir = TempDir::new("loop-read-buffer");
+    let file = dir.0.join("data");
+    std::fs::write(&file, [0, 0xff, 42]).unwrap();
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let sync = true;
+        const seen = [];
+        function record(item) {
+            if (sync) throw Error("synchronous read callback");
+            seen.push(item);
+            if (seen.length === 3) console.log(seen.sort().join(","));
+        }
+        for (let n = 0; n < 2; n++) fs.readFile("FILE", (err, buf) => {
+            if (err || !Buffer.isBuffer(buf)) throw err || Error("expected Buffer");
+            record(buf.toString("hex"));
+            buf[1] = 0;
+        });
+        fs.readFile("FILE.missing", (err, buf) => record(err.code + "-" + typeof buf));
+        sync = false;
+        "#
+        .replace("FILE", &file.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["00ff2a,00ff2a,ENOENT-undefined"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn pooled_reads_handle_empty_files_and_split_buffers() {
+    let dir = TempDir::new("loop-read-sizes");
+    for size in [0, 4095, 4096, 4097, 65537] {
+        std::fs::write(dir.0.join(size.to_string()), vec![0xdb; size]).unwrap();
+    }
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let done = 0;
+        for (const size of [0, 4095, 4096, 4097, 65537]) {
+            fs.readFile("DIR/" + size, null, (err, buf) => {
+                if (err) throw err;
+                if (buf.length !== size || (size && buf[size - 1] !== 219)) throw Error("bad read");
+                if (++done === 5) console.log("complete");
+            });
+        }
+        "#
+        .replace("DIR", &dir.0.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["complete"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn hot_callbacks_keep_their_own_scope_receiver_and_error_handling() {
+    let (mut rt, out, err) = test_runtime();
+    rt.engine.set_tier(lumen_host::Tier::Jit);
+    rt.engine.set_tier_threshold(0);
+    eval_ok(
+        &mut rt,
+        r#"
+        const totals = [0, 0];
+        function make(i) {
+            return function add(x, y) {
+                "use strict";
+                if (this !== undefined) throw Error("wrong receiver");
+                totals[i] += x + y;
+            };
+        }
+        const add = [make(0), make(1)];
+        for (let i = 0; i < 40; ++i) setImmediate(add[i % 2], i, 1);
+        const bound = (function() { console.log(this.label); }).bind({label: "bound"});
+        setImmediate(bound);
+        setImmediate(new Proxy(add[0], {
+            apply(target, receiver, args) {
+                console.log("proxy");
+                return Reflect.apply(target, receiver, args);
+            }
+        }), 2, 1);
+        setImmediate(() => console.log(totals.join(",")));
+        "#,
+    );
+    assert_eq!(out.lines(), ["bound", "proxy", "403,420"]);
     assert!(err.lines().is_empty());
 }

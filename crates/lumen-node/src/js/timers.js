@@ -1,75 +1,38 @@
 // node:timers and node:timers/promises.
 //
-// The native queues own callback arguments and cancellation. Node wraps their
-// numeric IDs with handles and layers promise and AbortSignal support on top.
-
+// The native queues own callback arguments and create branded handles with
+// these prototypes. Web embedders retain their raw, numeric timer IDs.
 {
-  const rawSetTimeout = globalThis.setTimeout;
-  const gClearTimeout = globalThis.clearTimeout;
-  const rawSetInterval = globalThis.setInterval;
-  const gClearInterval = globalThis.clearInterval;
-  const scheduleImmediate = globalThis.__timers.scheduleImmediate;
-  const setImmediateRef = globalThis.__timers.setImmediateRef;
-  const setTimerRef = globalThis.__timers.setRef;
-  const cancelImmediate = globalThis.__timers.cancelImmediate;
+  const { setTimeout: gSetTimeout, setInterval: gSetInterval, clearTimeout: gClearTimeout,
+    clearInterval: gClearInterval, setImmediate } = globalThis;
+  const { installHandles, setHooks, timerId, setRef, setImmediateRef, immediateHasRef, clearImmediate } = globalThis.__timers;
   delete globalThis.__timers;
 
-  // Keep the raw numeric ids in the timer substrate for web embedders. Node exposes handles
-  // whose liveness can be changed independently of cancellation, and accepts their numeric
-  // primitive in either clear function. Reference state remains observable after cancellation.
   class Timeout {
-    constructor(id) {
-      this._id = id;
-      this._referenced = true;
-      notifyTimerInit?.(this);
-    }
-    ref() { this._referenced = true; setTimerRef(this._id, true); return this; }
-    unref() { this._referenced = false; setTimerRef(this._id, false); return this; }
-    hasRef() { return this._referenced; }
-    [Symbol.toPrimitive]() { return this._id; }
-    close() { gClearTimeout(this._id); return this; }
-    [Symbol.dispose]() { gClearTimeout(this._id); }
+    get _id() { return timerId(this); }
+    ref() { this._referenced = true; setRef(timerId(this), true); return this; }
+    unref() { this._referenced = false; setRef(timerId(this), false); return this; }
+    hasRef() { return this._referenced !== false; }
+    [Symbol.toPrimitive]() { return timerId(this); }
+    close() { gClearTimeout(timerId(this)); return this; }
+    [Symbol.dispose]() { gClearTimeout(timerId(this)); }
   }
+  class Immediate {
+    ref() { setImmediateRef(this, true); return this; }
+    unref() { setImmediateRef(this, false); return this; }
+    hasRef() { return immediateHasRef(this); }
+    [Symbol.dispose]() { clearImmediate(this); }
+  }
+  installHandles(Timeout.prototype, Immediate.prototype);
+  globalThis.clearImmediate = clearImmediate;
+
   const domains = __builtins.get("domain");
   function bindTimer(callback) {
-    if (typeof callback !== "function") return callback;
     if (domains.active) callback = domains.active.bind(callback);
     return bindTimerContext ? bindTimerContext(callback) : callback;
   }
-  // Avoid the iterator and argument spread for the common no-extra-args case.
-  const gSetTimeout = (callback, delay, ...args) => {
-    callback = bindTimer(callback);
-    return new Timeout(args.length ? rawSetTimeout(callback, delay, ...args) : rawSetTimeout(callback, delay));
-  };
-  const gSetInterval = (callback, delay, ...args) => {
-    callback = bindTimer(callback);
-    return new Timeout(args.length ? rawSetInterval(callback, delay, ...args) : rawSetInterval(callback, delay));
-  };
-  globalThis.setTimeout = gSetTimeout;
-  globalThis.setInterval = gSetInterval;
-  globalThis.setImmediate = setImmediate;
-  globalThis.clearImmediate = clearImmediate;
-
-  // --- setImmediate / clearImmediate as cancellable handles ------------------------------------
-  const immediateId = Symbol("immediateId");
-  class Immediate {
-    constructor(id) {
-      this[immediateId] = id;
-      this._referenced = true;
-    }
-    ref() { this._referenced = true; setImmediateRef(this[immediateId], true); return this; }
-    unref() { this._referenced = false; setImmediateRef(this[immediateId], false); return this; }
-    hasRef() { return this._referenced; }
-    [Symbol.dispose]() { clearImmediate(this); }
-  }
-  function setImmediate(callback, ...args) {
-    if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
-    callback = bindTimer(callback);
-    return new Immediate(args.length ? scheduleImmediate(callback, ...args) : scheduleImmediate(callback));
-  }
-  function clearImmediate(handle) {
-    if (handle instanceof Immediate) cancelImmediate(handle[immediateId]);
-  }
+  refreshTimerHooks = () => setHooks(domains.active || bindTimerContext ? bindTimer : undefined, notifyTimerInit);
+  refreshTimerHooks();
 
   // --- legacy "unenrolled timer" API (deprecated, still exported) -------------------------------
   // Operates on an object carrying `_onTimeout` and `_idleTimeout` (ms). `active`/`_unrefActive`

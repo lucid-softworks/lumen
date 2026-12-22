@@ -97,6 +97,10 @@ fn main() {
         ("lumen_jit", matches!(arch.as_str(), "x86_64" | "aarch64")),
         ("lumen_x64", arch == "x86_64"),
         ("lumen_arm64", arch == "aarch64"),
+        (
+            "lumen_class_pages",
+            (os == "linux" && arch == "x86_64") || (os == "macos" && arch == "aarch64"),
+        ),
     ] {
         println!("cargo:rustc-check-cfg=cfg({name})");
         if enabled && matches!(os.as_str(), "linux" | "macos" | "windows") {
