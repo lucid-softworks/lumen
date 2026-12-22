@@ -70,7 +70,7 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
-                    "isNonSharedArrayBuffer" (1) => op_is_non_shared_array_buffer,
+                    "isArrayBuffer" (1) => op_is_array_buffer,
                     "vmRun" (6) => |ctx, _, args| {
                         let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
                             return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
@@ -258,13 +258,9 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     ))
 }
 
-fn op_is_non_shared_array_buffer(
-    ctx: &mut Ctx,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
+fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Bool(
-        ctx.is_non_shared_array_buffer_value(args.first().unwrap_or(&Value::Undefined)),
+        ctx.is_array_buffer(args.first().unwrap_or(&Value::Undefined)),
     ))
 }
 

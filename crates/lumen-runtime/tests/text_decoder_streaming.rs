@@ -27,3 +27,45 @@ fn text_decoder_streaming() {
         )
         .unwrap();
 }
+
+#[test]
+fn text_decoder_accepts_shared_array_buffer() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const shared = new SharedArrayBuffer(2);
+            const bytes = new Uint8Array(shared);
+            bytes.set([104, 105]);
+            const decoder = new TextDecoder();
+            if (decoder.decode(bytes) !== "hi") throw Error("shared view");
+            if (decoder.decode(shared) !== "hi") throw Error("shared buffer");
+
+            bytes.set([0xe2, 0x82]);
+            if (decoder.decode(shared, {stream:true}) !== "" ||
+                decoder.decode(Uint8Array.of(0xac)) !== "€") throw Error("shared prefix");
+            "#,
+            "text_decoder_shared_array_buffer.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn text_decoder_checks_shared_buffer_brand() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const decoder = new TextDecoder();
+            const buffer = new SharedArrayBuffer(1);
+            new Uint8Array(buffer)[0] = 65;
+            Object.setPrototypeOf(buffer, null);
+            if (decoder.decode(buffer) !== "A") throw Error("shared buffer without prototype");
+
+            const other = Object.assign(Object.create(SharedArrayBuffer.prototype), {0: 65, length: 1});
+            let error;
+            try { decoder.decode(other); } catch (e) { error = e; }
+            if (!(error instanceof TypeError)) throw Error("expected TypeError for non-buffer");
+            "#,
+            "text_decoder_shared_buffer_brand.mjs",
+        )
+        .unwrap();
+}

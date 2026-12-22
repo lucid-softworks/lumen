@@ -93,11 +93,11 @@ function stringWidth(str, _opts) {
 
 // ---- deepEquals / deepMatch -------------------------------------------------------------------
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
-const isNonSharedArrayBuffer = __node.isNonSharedArrayBuffer;
+const isArrayBuffer = __node.isArrayBuffer;
 
 function arrayBufferLength(value) {
   // Check the receiver without throwing for ordinary objects or depending on its prototype.
-  if (!isNonSharedArrayBuffer(value)) return null;
+  if (!isArrayBuffer(value)) return null;
   try {
     return arrayBufferByteLength.call(value);
   } catch {
@@ -954,7 +954,11 @@ function serve(options) {
     },
     fetch(req) { return fetchHandler(typeof req === "string" ? new Request(req) : req, server); },
     ref() {}, unref() {},
-    requestIP() { return null },
+    requestIP(request) {
+      if (arguments.length === 0) throw new TypeError("Missing Request object");
+      if (!(request instanceof Request)) throw new TypeError("Expected Request object");
+      return lu[Symbol.for("lumen.http.requestPeer")](request);
+    },
     // server.publish(topic, data): every subscriber, including the would-be publisher.
     publish(topic, data, _compress) { return publishTo(topic, data, null); },
     subscriberCount(topic) { const s = topics.get(String(topic)); return s ? s.size : 0; },
