@@ -1,8 +1,8 @@
 //! A pragmatic WHATWG-URL subset: absolute parsing, relative resolution, special-scheme
 //! default ports, path normalization. Deliberately NOT implemented yet (each is a visible
-//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected), full
-//! percent-encode sets (existing escapes pass through untouched), file-URL windows drive
-//! quirks.
+//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected),
+//! percent-encode sets outside the path and for `file:` paths (existing escapes pass through
+//! untouched), file-URL windows drive quirks.
 
 /// Parsed components. `port` is `None` when absent or the scheme default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +74,25 @@ impl Url {
 /// `input` parsed on its own, or resolved against `base` when relative.
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+    // Tabs and newlines are dropped anywhere in a URL, before `.` and `..` are recognised.
+    let strip = |s: &str| s.replace(['\t', '\n', '\r'], "");
+    let mut url = parse_trimmed(&strip(input), base.map(strip).as_deref())?;
+    if url.scheme == "file" {
+        // `pathToFileURL` puts a path here as it is, and `fileURLToPath`, workers and the
+        // module loader read it back the same way, so it stays unescaped and complete.
+        return match parse_trimmed(input, base) {
+            Ok(raw) if raw.scheme == "file" => Ok(raw),
+            _ => Ok(url),
+        };
+    }
+    // An opaque path (`mailto:a@b`) has its own rules.
+    if url.path.starts_with('/') {
+        url.path = encode_path(&url.path);
+    }
+    Ok(url)
+}
+
+fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     if let Some(url) = try_parse_absolute(input)? {
         return Ok(url);
     }
@@ -242,6 +261,33 @@ fn normalize_path(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// Escape the characters of the path percent-encode set. Existing escapes are kept.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            ' '
+            | '"'
+            | '#'
+            | '<'
+            | '>'
+            | '?'
+            | '^'
+            | '`'
+            | '{'
+            | '}'
+            | '\0'..='\x1f'
+            | '\x7f'.. => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// RFC 3986-style relative resolution against an already-parsed base.
 fn resolve(input: &str, base: Url) -> Result<Url, String> {
     if let Some(rest) = input.strip_prefix("//") {
@@ -329,6 +375,31 @@ mod tests {
         assert_eq!(p("http://x.com/a/b/").path, "/a/b/");
         assert_eq!(p("http://x.com/a/b/..").path, "/a/");
         assert_eq!(p("http://x.com/a/.").path, "/a/");
+    }
+
+    #[test]
+    fn paths_are_percent_encoded() {
+        assert_eq!(
+            p("http://x.com/a^b?c^d#e^f").href(),
+            "http://x.com/a%5Eb?c^d#e^f"
+        );
+        assert_eq!(
+            p("http://x.com/a \"<>`{}é/|~'[]").path,
+            "/a%20%22%3C%3E%60%7B%7D%C3%A9/|~'[]"
+        );
+        assert_eq!(p("http://x.com/%5e%zz/a\t\nb\x01c").path, "/%5e%zz/ab%01c");
+        assert_eq!(p("foo:/a^b").href(), "foo:/a%5Eb");
+        assert_eq!(p("foo:a^b").href(), "foo:a^b");
+        let resolved = parse("c^d", Some("http://x.com/a^b/")).unwrap();
+        assert_eq!(resolved.path, "/a%5Eb/c%5Ed");
+        let dotted = [
+            p("https://example.org/a/.\t./b"),
+            parse(".\t./b", Some("https://example.org/a/")).unwrap(),
+        ];
+        for url in dotted {
+            assert_eq!(url.path, "/b");
+            assert_eq!(p(&url.href()).href(), url.href());
+        }
     }
 
     #[test]
