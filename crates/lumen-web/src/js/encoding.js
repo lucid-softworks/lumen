@@ -9,6 +9,12 @@ class TextEncoder {
   }
 }
 
+// An own property on a DataView must not move the decoded range outside the view.
+const { apply: dataViewApply } = Reflect;
+const [dataViewBuffer, dataViewOffset, dataViewLength] = ["buffer", "byteOffset", "byteLength"].map(
+  (name) => Object.getOwnPropertyDescriptor(DataView.prototype, name).get,
+);
+
 class TextDecoder {
   #pending;
   #seen = false;
@@ -26,12 +32,17 @@ class TextDecoder {
     const stream = !!options?.stream;
     if (input instanceof ArrayBuffer || input instanceof SharedArrayBuffer) input = new Uint8Array(input);
     else if (input instanceof DataView) {
-      input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      input = new Uint8Array(
+        dataViewApply(dataViewBuffer, input, []),
+        dataViewApply(dataViewOffset, input, []),
+        dataViewApply(dataViewLength, input, []),
+      );
     }
     const pending = this.#pending;
     const seen = this.#seen;
     this.#pending = undefined;
-    this.#seen = false;
+    // Decoding throws on a fatal error, which does not restart a stream that has produced text.
+    this.#seen = stream && seen;
     const result = __encoding.decode(input, this.fatal, stream, pending);
     let s = result;
     if (stream) {

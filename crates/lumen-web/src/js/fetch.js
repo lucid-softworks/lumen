@@ -314,6 +314,10 @@ const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
+    const { signal } = init;
+    if (signal !== undefined && signal !== null && !abortSignals.has(signal)) {
+      throw new TypeError("Request signal must be an AbortSignal");
+    }
     if (input instanceof Request) {
       this.url = input.url;
       this.method = init.method ? String(init.method).toUpperCase() : input.method;
@@ -325,13 +329,13 @@ class Request {
         this._bodyBytes = input._bodyBytes;
         this[kSourceStream] = input[kSourceStream];
       }
-      this.signal = init.signal || input.signal || null;
+      this.signal = (signal === undefined ? input.signal : signal) ?? null;
     } else {
       this.url = new URL(String(input)).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
-      this.signal = init.signal || null;
+      this.signal = signal ?? null;
     }
     const integrity = init.integrity;
     this[kIntegrity] = integrity === undefined
@@ -383,6 +387,10 @@ class Request {
       serverConnections.set(this, conn);
     }
   }
+  get duplex() {
+    if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
+    return "half";
+  }
   get integrity() { return this[kIntegrity]; }
   get credentials() {
     return this[kCredentials];
@@ -408,6 +416,7 @@ class Request {
     });
   }
 }
+Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 bodyMixin(Request.prototype);
 
 class Response {

@@ -921,7 +921,7 @@ function serve(options) {
     port: lu.port,
     hostname: lu.hostname,
     development: !!options.development,
-    pendingRequests: 0,
+    get pendingRequests() { return lu.pendingRequests; },
     get pendingWebSockets() { return liveSockets.size; },
     get url() { return new URL(`http://${lu.hostname}:${lu.port}/`); },
     stop(_closeActive) { return lu.shutdown(); },
@@ -932,7 +932,11 @@ function serve(options) {
     },
     fetch(req) { return fetchHandler(typeof req === "string" ? new Request(req) : req, server); },
     ref() {}, unref() {},
-    requestIP() { return null },
+    requestIP(request) {
+      if (arguments.length === 0) throw new TypeError("Missing Request object");
+      if (!(request instanceof Request)) throw new TypeError("Expected Request object");
+      return lu[Symbol.for("lumen.http.requestPeer")](request);
+    },
     // server.publish(topic, data): every subscriber, including the would-be publisher.
     publish(topic, data, _compress) { return publishTo(topic, data, null); },
     subscriberCount(topic) { const s = topics.get(String(topic)); return s ? s.size : 0; },

@@ -458,11 +458,7 @@ fn handshake(u: &url::Url, key: &str, protocols: &str) -> Result<ConnectedSocket
         Box::new(tcp)
     };
 
-    let host_header = if u.port.is_some() && u.port != Some(80) {
-        format!("{}:{}", u.host, port)
-    } else {
-        u.host.clone()
-    };
+    let host_header = u.host_header();
     let mut path = if u.path.is_empty() {
         "/".to_string()
     } else {

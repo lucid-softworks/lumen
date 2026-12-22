@@ -70,6 +70,7 @@ pub fn extension() -> Extension {
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "isProxy" (1) => op_is_proxy,
+                    "isArrayBuffer" (1) => op_is_array_buffer,
                     "vmRun" (6) => |ctx, _, args| {
                         let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
                             return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
@@ -254,6 +255,12 @@ fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Bool(
         ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
+    ))
+}
+
+fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(
+        ctx.is_array_buffer(args.first().unwrap_or(&Value::Undefined)),
     ))
 }
 
@@ -542,7 +549,8 @@ fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let result = if recursive {
-        std::fs::create_dir_all(&p)
+        // `create_dir_all` fails on a trailing `.`, which `components` drops.
+        std::fs::create_dir_all(Path::new(&p).components().collect::<std::path::PathBuf>())
     } else {
         std::fs::create_dir(&p)
     };
