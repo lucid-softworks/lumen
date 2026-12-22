@@ -400,6 +400,12 @@ function plugin(definition) {
           if (!rule.filter.test(path)) continue;
           const result = rule.callback({ path, namespace: "file", loader: context.format });
           if (isThenable(result)) throw new Error("Bun.plugin onLoad callbacks must be synchronous in the runtime loader");
+          if (result?.loader === "object") {
+            if (result.exports === null || typeof result.exports !== "object") {
+              throw new TypeError("Bun.plugin object loader requires an exports object");
+            }
+            return { format: "object", exports: result.exports, shortCircuit: true };
+          }
           if (result && result.contents !== undefined) {
             const loader = result.loader || "js";
             if (!["js", "jsx", "json"].includes(loader)) throw new Error(`Bun.plugin loader '${loader}' is not supported by the runtime loader`);

@@ -355,6 +355,12 @@ function loadViaHooks(module, filename) {
     conditions: hookConditions(),
     importAttributes: {},
   });
+  // Preserve the plugin object by reference. The ESM wrapper uses
+  // module.exports as its default, including non-JSON values and cycles.
+  if (result.format === "object") {
+    module.exports = result.exports;
+    return true;
+  }
   if (result.source == null) return false; // addon or builtin: extension dispatch handles it
   const source = hookSourceToString(result.source);
   if (result.format === "json") {
