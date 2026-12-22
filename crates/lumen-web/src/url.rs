@@ -74,10 +74,12 @@ impl Url {
 /// `input` parsed on its own, or resolved against `base` when relative.
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+    // Tabs and newlines are dropped anywhere in a URL, before `.` and `..` are recognised.
+    let input = &*input.replace(['\t', '\n', '\r'], "");
     let mut url = match (try_parse_absolute(input)?, base) {
         (Some(url), _) => url,
         (None, Some(base)) => {
-            let base = try_parse_absolute(base.trim())?
+            let base = try_parse_absolute(&base.trim().replace(['\t', '\n', '\r'], ""))?
                 .ok_or_else(|| format!("invalid base URL '{base}'"))?;
             resolve(input, base)?
         }
@@ -250,13 +252,11 @@ fn normalize_path(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-/// Escape the characters of the path percent-encode set. Existing escapes are kept, and tabs and
-/// newlines are dropped, as they are anywhere in a URL.
+/// Escape the characters of the path percent-encode set. Existing escapes are kept.
 fn encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for c in path.chars() {
         match c {
-            '\t' | '\n' | '\r' => {}
             ' '
             | '"'
             | '#'

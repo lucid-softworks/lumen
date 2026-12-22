@@ -18,6 +18,14 @@ fn url_encodes_the_path() {
         const set = new URL("https://example.org/");
         set.pathname = "/a^b";
         assert.strictEqual(set.href, new URL("https://example.org/a^b").href);
+        for (const url of [
+            new URL("https://example.org/a/.\t./b"),
+            new URL(".\t./b", "https://example.org/a/"),
+        ]) {
+            assert.strictEqual(url.pathname, "/b");
+            assert.strictEqual(new URL(url.href).href, url.href);
+        }
+        assert.strictEqual(new URL("https://example.org/%5e%zz").pathname, "/%5e%zz");
     "#);
 }
 
