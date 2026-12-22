@@ -657,6 +657,16 @@ impl Interp {
         env: &Env,
         entry: Option<crate::snapshot::aot::Body>,
     ) -> Completion {
+        self.run_list_at(body, env, entry, None)
+    }
+
+    pub(crate) fn run_list_at(
+        &mut self,
+        body: &[Stmt],
+        env: &Env,
+        entry: Option<crate::snapshot::aot::Body>,
+        module: Option<&str>,
+    ) -> Completion {
         let has_using = body.iter().any(stmt_declares_using);
         if has_using {
             self.using_stack.push(Vec::new());
@@ -666,7 +676,7 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
-            for stmt in body {
+            for (index, stmt) in body.iter().enumerate() {
                 match self.exec_stmt(stmt, env) {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
@@ -674,6 +684,9 @@ impl Interp {
                         }
                     }
                     Err(e) => {
+                        if let (Some(key), Abrupt::Throw(error)) = (module, &e) {
+                            self.add_module_frames(error, key, index);
+                        }
                         result = Err(e);
                         break;
                     }

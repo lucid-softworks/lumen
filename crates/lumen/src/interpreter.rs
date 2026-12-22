@@ -2157,10 +2157,7 @@ impl Interp {
         Some(object.props.get("name")?.value())
     }
 
-    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
-    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
-    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
-    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+    pub(crate) fn error_stack_limit(&self) -> Option<usize> {
         #[cfg(feature = "embed")]
         let limit = match self
             .host_state
@@ -2183,6 +2180,14 @@ impl Interp {
         };
         #[cfg(not(feature = "embed"))]
         let limit = usize::MAX;
+        Some(limit)
+    }
+
+    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
+    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
+    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
+    fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
+        let limit = self.error_stack_limit()?;
         let mut names = Vec::new();
         for frame in self.reflected_frames().iter().rev().take(limit) {
             let callee = frame.callee();
