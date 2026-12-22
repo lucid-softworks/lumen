@@ -57,6 +57,15 @@ class CustomEvent extends Event {
 }
 Object.defineProperty(CustomEvent.prototype, "detail", { enumerable: true });
 
+// The Web IDL type tag: Object.prototype.toString.call(value) gives "[object <name>]".
+function defineTypeTag(interfaceObject) {
+  Object.defineProperty(interfaceObject.prototype, Symbol.toStringTag, {
+    value: interfaceObject.name,
+    configurable: true,
+  });
+}
+defineTypeTag(CustomEvent);
+
 const dispatchingEvents = new WeakSet();
 
 class EventTarget {

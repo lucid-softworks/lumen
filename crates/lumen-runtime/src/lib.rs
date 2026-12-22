@@ -425,7 +425,8 @@ impl Runtime {
             .put(process::CliNextTicks::default());
     }
 
-    /// The CLI's final synchronous exit notification, after the entry has drained.
+    /// The CLI's natural shutdown sequence: emit `beforeExit` (pumping the loop whenever a
+    /// listener schedules more work), then emit the final synchronous `exit` notification.
     /// Exit listeners may change the status but cannot start another turn of the loop.
     pub fn emit_process_exit(&mut self) -> Result<i32, String> {
         fn exit_code(ctx: &mut Ctx, process: &Value) -> Result<i32, Value> {
@@ -435,19 +436,50 @@ impl Runtime {
             }
         }
 
-        let process = &self.process;
+        let process = self.process.clone();
         let result = (|| {
+            while self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                let code = exit_code(self.engine.ctx(), &process)?;
+                let emit = self.engine.ctx().member_get(&process, "emit")?;
+                let emitted = self.engine.call_function(
+                    &emit,
+                    process.clone(),
+                    &[Value::str("beforeExit"), Value::Num(code.into())],
+                );
+                if let Err(error) = emitted {
+                    if self.rejections == Rejections::Throw {
+                        self.report_uncaught(&error);
+                    } else {
+                        return Err(error);
+                    }
+                }
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                    self.drain_cli_ticks();
+                }
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                    self.engine.run_microtasks();
+                    self.rejection_checkpoint();
+                }
+                if self.rejections == Rejections::Fatal
+                    || self.engine.is_interrupted()
+                    || self.idle()
+                {
+                    break;
+                }
+                self.run_to_completion();
+            }
+
             let ctx = self.engine.ctx();
-            ctx.member_set(process, "_exiting", Value::Bool(true))?;
-            let code = exit_code(ctx, process)?;
-            let emit = ctx.member_get(process, "emit")?;
+            ctx.member_set(&process, "_exiting", Value::Bool(true))?;
+            let code = exit_code(ctx, &process)?;
+            let emit = ctx.member_get(&process, "emit")?;
             self.engine.call_function(
                 &emit,
                 process.clone(),
                 &[Value::str("exit"), Value::Num(code.into())],
             )?;
             self.engine.run_microtasks();
-            exit_code(self.engine.ctx(), process)
+            exit_code(self.engine.ctx(), &process)
         })();
         result.map_err(|e| describe_error(self.engine.ctx(), &e))
     }
