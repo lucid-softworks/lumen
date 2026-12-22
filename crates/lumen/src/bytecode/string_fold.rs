@@ -362,24 +362,7 @@ impl Plan {
             if !matches!(data(i, &i.array_proto, &key, false)?, Value::Undefined) {
                 return None;
             }
-            let ctor = data(i, &i.array_proto, "constructor", false)?;
-            let ctor = ctor.as_obj()?;
-            let global = i.global.borrow();
-            let p = global.props.get("Array")?;
-            if p.accessor() || !matches!(p.value(),Value::Obj(c) if Rc::ptr_eq(&c,ctor)) {
-                return None;
-            }
-            let species = builtins::well_known_key(i, "species")?;
-            let b = ctor.borrow();
-            if !matches!(b.call,Callable::Native(n) if n as usize==builtins::nf_array_ctor as *const () as usize)
-            {
-                return None;
-            }
-            let getter = b.props.get(&species)?.getter()?;
-            if !matches!(&getter.as_obj()?.borrow().call,Callable::Native(n) if *n as usize==builtins::nf_species_getter as *const () as usize)
-            {
-                return None;
-            }
+            super::array_fold::default_array_species(i)?;
             for j in &self.concat {
                 let a = object(values, *j)?;
                 if !matches!(data(i, a, &key, false)?, Value::Undefined)

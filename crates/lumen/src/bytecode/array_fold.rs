@@ -94,6 +94,12 @@ pub(super) fn default_species(i: &Interp, o: &Gc) -> Option<()> {
     if o.borrow().props.contains("constructor") {
         return None;
     }
+    default_array_species(i)
+}
+
+/// A virtual array literal has no own constructor. Check the realm's
+/// original constructor and getter objects without invoking either.
+pub(super) fn default_array_species(i: &Interp) -> Option<()> {
     let ctor = own(&i.array_proto, "constructor")?;
     if !Rc::ptr_eq(&ctor, i.extra_protos.get("%ArrayConstructor%")?)
         || !Rc::ptr_eq(&ctor, &own(&i.global, "Array")?)

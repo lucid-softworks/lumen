@@ -2874,11 +2874,7 @@ fn install_species(it: &Interp, ctor: &Gc) {
     }
 }
 
-pub(crate) fn nf_species_getter(
-    _i: &mut Interp,
-    this: Value,
-    _a: &[Value],
-) -> Result<Value, Value> {
+fn nf_species_getter(_i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     Ok(this)
 }
 
