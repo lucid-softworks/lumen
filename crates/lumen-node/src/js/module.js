@@ -37,7 +37,7 @@ function loadAsFile(p) {
 }
 
 // Resolve nested require conditions before legacy package entry points.
-function resolveExports(target, select = value => typeof value === "string" ? value : undefined) {
+function resolveExports(target, select = value => typeof value === "string" ? value : undefined, conditions) {
   if (target === null) return null;
   if (typeof target !== "object") return select(target);
   if (Array.isArray(target)) {
@@ -45,7 +45,7 @@ function resolveExports(target, select = value => typeof value === "string" ? va
     let last;
     for (const choice of target) {
       try {
-        const entry = resolveExports(choice, select);
+        const entry = resolveExports(choice, select, conditions);
         if (entry != null) return entry;
         if (entry === null) last = null;
       } catch (error) {
@@ -57,8 +57,8 @@ function resolveExports(target, select = value => typeof value === "string" ? va
     return last;
   }
   for (const key of Object.keys(target)) {
-    if (![".", "require", "node", "module-sync", "default"].includes(key)) continue;
-    const entry = resolveExports(target[key], select);
+    if (![".", "require", "node", "module-sync", "default"].includes(key) && !conditions?.includes(key)) continue;
+    const entry = resolveExports(target[key], select, conditions);
     if (entry !== undefined) return entry;
   }
   return undefined;
@@ -104,7 +104,7 @@ function invalidPackageExportSegment(segment) {
 }
 
 // An exact key wins; for patterns Node prefers the longest prefix, then the longest key.
-function packageExport(map, key, manifest) {
+function packageExport(map, key, manifest, conditions) {
   // Select a valid target before probing the filesystem: a missing file is not a fallback.
   function select(target, capture) {
     return resolveExports(target, value => {
@@ -116,7 +116,7 @@ function packageExport(map, key, manifest) {
           { code: "ERR_INVALID_PACKAGE_TARGET" });
       }
       return entry;
-    });
+    }, conditions);
   }
   if (typeof map === "string" || Array.isArray(map) ||
       !Object.keys(map).some(k => k.startsWith("."))) {
@@ -162,7 +162,7 @@ function packageExportFilename(root, entry, manifest) {
 }
 
 // Share package exports and legacy file/directory resolution between local and global roots.
-function loadNodeModules(name, start) {
+function loadNodeModules(name, start, conditions) {
   const parts = name.split("/");
   const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
   const key = parts.length ? "./" + parts.join("/") : ".";
@@ -172,7 +172,7 @@ function loadNodeModules(name, start) {
     if (__node.isFile(manifest)) {
       const map = JSON.parse(__node.readText(manifest)).exports;
       if (map != null) {
-        const entry = packageExport(map, key, manifest);
+        const entry = packageExport(map, key, manifest, conditions);
         if (!entry) {
           throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
             { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
@@ -201,7 +201,7 @@ function loadNodeModules(name, start) {
 let bundledPaths;
 let bundledBodies;
 
-function defaultResolveFilename(specifier, fromDir) {
+function defaultResolveFilename(specifier, fromDir, conditions) {
   const bundled = bundledPaths?.get(fromDir)?.get(specifier);
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
@@ -214,7 +214,7 @@ function defaultResolveFilename(specifier, fromDir) {
     e.code = "MODULE_NOT_FOUND";
     throw e;
   }
-  const found = loadNodeModules(specifier, fromDir);
+  const found = loadNodeModules(specifier, fromDir, conditions);
   if (found) return __node.realpath(found);
   const e = new Error(`Cannot find module '${specifier}'`);
   e.code = "MODULE_NOT_FOUND";
@@ -426,7 +426,7 @@ function makeRequire(fromDir, parentModule) {
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
   // (only actual loads do) — verified against `node -e`.
-  require.resolve = (specifier) => defaultResolveFilename(String(specifier), fromDir);
+  require.resolve = (specifier, options) => defaultResolveFilename(String(specifier), fromDir, options?.conditions);
   require.cache = Object.create(null);
   require.main = mainModule;
   Object.defineProperty(require, "cache", {
