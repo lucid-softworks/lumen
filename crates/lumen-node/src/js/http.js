@@ -183,7 +183,20 @@ class Server extends __builtins.get("net").Server {
     const scope = __builtins.get("async_hooks").AsyncLocalStorage.snapshot();
     this._lumen = Lumen.serve(
       (request, info) => this._dispatch(request, info, scope),
-      { hostname: host === "localhost" ? "127.0.0.1" : host, port: Number(port) },
+      {
+        hostname: host === "localhost" ? "127.0.0.1" : host, port: Number(port),
+        [Symbol.for("lumen.http.invalidHeader")]: takeSocket => {
+          if (!this.listenerCount("clientError")) return false;
+          const socket = new (__builtins.get("net").Socket)();
+          const error = Object.assign(new Error("Parse Error: Invalid header token"), {
+            code: "HPE_INVALID_HEADER_TOKEN", reason: "Invalid header token",
+          });
+          socket._adopt(__net.adoptHttp(takeSocket()));
+          try { scope(() => this.emit("clientError", error, socket)); }
+          catch (err) { socket.destroy(); throw err; }
+          return true;
+        },
+      },
     );
     this.listening = true;
     if (cb) this.once("listening", cb);
