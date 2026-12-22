@@ -38,12 +38,23 @@ function makePath(sep, isWin) {
       if (c === "*") { re += "[^/]*"; i++; continue; }
       if (c === "?") { re += "[^/]"; i++; continue; }
       if (c === "[") {
-        const close = seg.indexOf("]", i + 2); // first ']' is literal when the class would be empty
-        if (close < 0) { re += "\\["; i++; continue; }
-        let cls = seg.slice(i + 1, close);
-        let neg = false;
-        if (cls[0] === "!" || cls[0] === "^") { neg = true; cls = cls.slice(1); }
-        re += "[" + (neg ? "^" : "") + cls.replace(/[\\\]^]/g, "\\$&") + "]";
+        let close = i + 1;
+        const neg = seg[close] === "!" || seg[close] === "^";
+        if (neg) close++;
+        let cls = "";
+        while (close < seg.length) {
+          if (seg[close] === "]" && cls) break;
+          // Consume the nested closing bracket as part of the POSIX token.
+          if (seg.startsWith("[:print:]", close)) {
+            cls += "\\x20-\\x7e";
+            close += "[:print:]".length;
+          } else {
+            const ch = seg[close++];
+            cls += "\\]^".includes(ch) ? "\\" + ch : ch;
+          }
+        }
+        if (close === seg.length) { re += "\\["; i++; continue; }
+        re += "[" + (neg ? "^" : "") + cls + "]";
         i = close + 1;
         continue;
       }
