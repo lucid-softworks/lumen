@@ -95,6 +95,7 @@ pub fn extension() -> Extension {
                     "fill" (1) => op_random_fill,
                     "uuid" (0) => op_uuid,
                     "sha256" (1) => op_sha256,
+                    "integrityDigest" (2) => op_integrity_digest,
                 ],
             ),
             (
@@ -317,6 +318,20 @@ fn op_uuid(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value>
         &s[16..20],
         &s[20..32]
     )))
+}
+
+fn op_integrity_digest(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    use lumen_host::sha512::{sha512_core, sha512_variant};
+    let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) else {
+        return Err(ctx.make_error("TypeError", "digest expects a BufferSource"));
+    };
+    let variant = if matches!(args.get(1), Some(Value::Bool(true))) {
+        1
+    } else {
+        0
+    };
+    let (init, len) = sha512_variant(variant);
+    ctx.make_uint8array(&sha512_core(&bytes, init, len))
 }
 
 fn op_sha256(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

@@ -78,6 +78,7 @@ class Headers {
 const kRequestMode = Symbol("requestMode");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
+const kIntegrity = Symbol("integrity");
 
 // Clones share the read promise at their current position. A branch only
 // retains chunks that it has not passed yet. No reads start until pull().
@@ -328,6 +329,10 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    const integrity = init.integrity;
+    this[kIntegrity] = integrity === undefined
+      ? (input instanceof Request ? input[kIntegrity] : "")
+      : String(integrity);
     if (["CONNECT", "TRACE", "TRACK"].includes(this.method)) {
       throw new TypeError("forbidden request method");
     }
@@ -358,6 +363,7 @@ class Request {
     }
     this[kConsumed] = false;
   }
+  get integrity() { return this[kIntegrity]; }
   get credentials() {
     return this[kCredentials];
   }
@@ -376,6 +382,7 @@ class Request {
       headers: this.headers,
       body: this._bodyBytes,
       signal: this.signal,
+      integrity: this[kIntegrity],
     });
   }
 }
@@ -438,6 +445,38 @@ class Response {
 }
 bodyMixin(Response.prototype);
 
+// Compare only entries using the strongest supported algorithm. Buffer
+// before exposing a response and leave the verified bytes unread for callers.
+async function verifyIntegrity(response, metadata) {
+  let strongest = 0;
+  const expected = [];
+  for (const entry of metadata.split(/[\t\n\f\r ]+/)) {
+    const match = /^sha(256|384|512)-([A-Za-z0-9+/_-]+={0,2})(?:\?.*)?$/.exec(entry);
+    if (!match) continue;
+    const strength = Number(match[1]);
+    if (strength < strongest) continue;
+    if (strength > strongest) expected.length = 0;
+    strongest = strength;
+    expected.push(match[2].replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, ""));
+  }
+  if (!strongest) return response;
+  const network = response[kNetwork];
+  const bytes = network ? await consumeNetwork(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
+  const hash = strongest === 256 ? __crypto.sha256(bytes) : __crypto.integrityDigest(bytes, strongest === 384);
+  const actual = btoa(String.fromCharCode(...hash)).replace(/=+$/, "");
+  if (!expected.includes(actual)) {
+    const error = new TypeError("fetch failed");
+    error.cause = new Error("integrity mismatch");
+    throw error;
+  }
+  if (network) {
+    response[kNetwork] = undefined;
+    response[kConsumed] = false;
+    response._bodyBytes = bytes;
+  }
+  return response;
+}
+
 function fetch(input, init = {}) {
   return new Promise((resolve, reject) => {
     let request;
@@ -476,6 +515,18 @@ function fetch(input, init = {}) {
     };
     if (signal) signal.addEventListener("abort", onAbort);
 
+    function complete(response) {
+      if (!request[kIntegrity]) {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(response);
+        return;
+      }
+      verifyIntegrity(response, request[kIntegrity]).then(resolve, reject).finally(() => {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+      });
+    }
     // A supplied dispatcher owns the entire exchange. Never retry directly
     // on a dispatch error, since that can bypass the caller's connection policy.
     if (dispatcher != null) {
@@ -535,8 +586,7 @@ function fetch(input, init = {}) {
               for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
               response._bodyBytes = bytes;
             }
-            finish();
-            resolve(response);
+            complete(response);
           },
           onError: fail,
         });
@@ -551,8 +601,6 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
         const response = new Response(null, {
           status: raw.status,
           statusText: raw.statusText,
@@ -561,7 +609,7 @@ function fetch(input, init = {}) {
         if (raw.readBody) response[kNetwork] = {read: raw.readBody};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
-        resolve(response);
+        complete(response);
       },
       (err) => {
         if (settled) return;
