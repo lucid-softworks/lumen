@@ -36,6 +36,11 @@ fn spawn_sync_returns_launch_failures_in_the_result() {
                 let thrown = false;
                 try { spawnSync("echo", ["a\0b"]); } catch { thrown = true; }
                 if (!thrown) throw Error("an argument with a NUL byte was accepted");
+                // So is an error of the caller's own getter, even one that has a code.
+                const sentinel = Object.assign(new Error("getter"), { code: "CUSTOM" });
+                let caught;
+                try { spawnSync("echo", [], { get cwd() { throw sentinel; } }); } catch (error) { caught = error; }
+                if (caught !== sentinel) throw Error(`the getter error was hidden: ${caught}`);
             } finally {
                 fs.rmSync(dir, { recursive: true });
             }

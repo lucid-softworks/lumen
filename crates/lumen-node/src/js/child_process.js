@@ -317,9 +317,11 @@ function spawnSync(command, args, options) {
     }
   }
   const env = envPairs(options.env ?? process.env);
+  // Read outside the try block: what a getter of the caller throws is not a launch failure.
+  const { cwd } = options;
   let res;
   try {
-    res = __child.execSync(cmd, argv, input, options.cwd, stdio, env);
+    res = __child.execSync(cmd, argv, input, cwd, stdio, env);
   } catch (error) {
     // An error of the operating system is part of the result; anything else is a bad argument.
     const codes = __builtins.get("os").constants.errno;
