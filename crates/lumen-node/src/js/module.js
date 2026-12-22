@@ -166,26 +166,31 @@ function loadNodeModules(name, start, conditions, paths) {
   const parts = name.split("/");
   const pkg = parts.splice(0, name.startsWith("@") ? 2 : 1).join("/");
   const key = parts.length ? "./" + parts.join("/") : ".";
+  function exportedFile(root, manifest, map) {
+    const entry = packageExport(map, key, manifest, conditions);
+    if (!entry) {
+      throw Object.assign(new Error("Package subpath '" + key + "' is not exported by " + manifest),
+        { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+    }
+    const target = /[%?#]/.test(entry)
+      ? packageExportFilename(root, entry, manifest)
+      : path.join(root, entry);
+    if (readIfFile(target)) return target;
+    throw Object.assign(new Error("Cannot find module '" + target + "'"), { code: "MODULE_NOT_FOUND" });
+  }
   function inRoot(base) {
     const root = path.join(base, pkg);
     const manifest = path.join(root, "package.json");
     if (__node.isFile(manifest)) {
       const map = JSON.parse(__node.readText(manifest)).exports;
-      if (map != null) {
-        const entry = packageExport(map, key, manifest, conditions);
-        if (!entry) {
-          throw Object.assign(new Error(`Package subpath '${key}' is not exported by ${manifest}`),
-            { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
-        }
-        const target = /[%?#]/.test(entry)
-          ? packageExportFilename(root, entry, manifest)
-          : path.join(root, entry);
-        if (readIfFile(target)) return target;
-        throw Object.assign(new Error(`Cannot find module '${target}'`), { code: "MODULE_NOT_FOUND" });
-      }
+      if (map != null) return exportedFile(root, manifest, map);
     }
     const candidate = path.join(base, name);
     return loadAsFile(candidate) || loadAsDirectory(candidate);
+  }
+  const scope = nearestPackageScope(start);
+  if (scope && scope.config.name === pkg && scope.config.exports != null) {
+    return exportedFile(scope.root, scope.manifest, scope.config.exports);
   }
   const roots = paths === undefined ? nodeModulePaths(start) : new Set(paths.flatMap(nodeModulePaths));
   for (const base of roots) {
@@ -673,6 +678,21 @@ function findPackageJSON(specifier, base) {
     if (parent === dir) return undefined;
     dir = parent;
   }
+}
+
+// A package scope ends at its nearest manifest or a node_modules boundary.
+function nearestPackageScope(start) {
+  let dir = path.resolve(start);
+  while (path.basename(dir) !== "node_modules") {
+    const manifest = path.join(dir, "package.json");
+    if (__node.isFile(manifest)) {
+      return {root: dir, manifest, config: JSON.parse(__node.readText(manifest))};
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
 }
 
 // syncBuiltinESMExports(): a no-op. Node uses it to push CJS monkeypatches of a builtin onto that
