@@ -99,7 +99,7 @@ struct WorkerSpec {
     is_module: bool,
     is_node: bool,
     is_eval: bool,
-    /// Structured-clone bytes of `{ workerData, argv, env, envData, entry }` (node mode).
+    /// Structured-clone bytes of the web or Node worker initialization options.
     init: Option<Vec<u8>>,
     thread_id: u64,
 }
@@ -413,14 +413,16 @@ fn run_worker(
     // The per-realm bootstrap: DedicatedWorkerGlobalScope for web workers, the worker_threads
     // wiring (parentPort/workerData/threadId/process patches) for node workers. Evaluated only in
     // worker realms, so it lives here rather than in the shared glue.
-    let boot = if spec.is_node {
+    if spec.init.is_some() || spec.is_node {
         let ctx = rt.engine().ctx();
         let global = ctx.global_this();
-        let _ = ctx.set_member(
-            &global,
-            "__lumenWorkerThreadId",
-            Value::Num(spec.thread_id as f64),
-        );
+        if spec.is_node {
+            let _ = ctx.set_member(
+                &global,
+                "__lumenWorkerThreadId",
+                Value::Num(spec.thread_id as f64),
+            );
+        }
         if let Some(bytes) = &spec.init {
             match ctx.make_uint8array(bytes) {
                 Ok(arr) => {
@@ -433,6 +435,8 @@ fn run_worker(
                 }
             }
         }
+    }
+    let boot = if spec.is_node {
         NODE_WORKER_SCOPE_JS
     } else {
         WORKER_SCOPE_JS
@@ -714,7 +718,9 @@ const WORKER_JS: &str = r#"
       const isModule = options.type === "module";
       let path = String(scriptURL);
       if (path.startsWith("file://")) path = path.slice(7);
-      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args)).id;
+      const name = options.name;
+      const init = serialize({name: name === undefined ? "" : String(name), data: options.data});
+      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args), {init}).id;
     }
     postMessage(message, _transfer) {
       if (this.#terminated) return;
@@ -769,6 +775,11 @@ const WORKER_SCOPE_JS: &str = r#"
   delete globalThis.__wself;
   const serialize = globalThis.__serializeForClone;
   const deserialize = globalThis.__deserializeClone;
+
+  const init = deserialize(globalThis.__lumenWorkerInit);
+  delete globalThis.__lumenWorkerInit;
+  globalThis.name = init.name;
+  Object.defineProperty(Worker, "data", {value: init.data, enumerable: true});
 
   // The global scope acts as an EventTarget for message/messageerror/error.
   const target = new EventTarget();
