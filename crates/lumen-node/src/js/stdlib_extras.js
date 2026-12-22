@@ -377,15 +377,15 @@
 }
 
 // ---- node:inspector (and node:inspector/promises) ---------------------------------------------
-// No V8 inspector is attached; the correct state is "inert", not a pretend session. Session.post
-// reports the unavailability honestly (callback error / rejected promise); the module shape
+// No V8 inspector is attached. Fail at connection time, including for promise sessions.
+// Direct post calls still report the error via callback or rejected promise. The module shape
 // otherwise mirrors Node's (open/close/url/waitForDebugger, the Network domain, `console`).
 {
   const noop = () => {};
   const unavailable = () => new Error("node:inspector is not available in lumen");
   class Session {
-    connect() {}
-    connectToMainThread() {}
+    connect() { throw unavailable(); }
+    connectToMainThread() { throw unavailable(); }
     disconnect() {}
     post(_method, _params, callback) {
       const cb = typeof _params === "function" ? _params : callback;
