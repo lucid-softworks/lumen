@@ -2083,6 +2083,7 @@ function generateKeyPair(type, options, cb) {
 // AES-128-CCM and AES-256-OCB use the optional system OpenSSL 3 provider.
 
 const CIPHERS = {
+  "chacha20-poly1305": { mode: "stream", name: "chacha20-poly1305", nid: 1018, ivLength: 12, keyLength: 32, native: true },
   "aes-128-ccm": { mode: "ccm", name: "id-aes128-ccm", nid: 896, blockSize: 1, ivLength: 12, keyLength: 16, native: true },
   "aes-256-ocb": { mode: "ocb", name: "aes-256-ocb", nid: 960, blockSize: 16, ivLength: 12, keyLength: 32, native: true },
   "aes-128-ecb": { mode: "ecb", name: "aes-128-ecb", nid: 418, blockSize: 16, keyLength: 16 },
@@ -2111,7 +2112,12 @@ function resolveCipherName(algorithm) {
   let name = String(algorithm).toLowerCase();
   if (CIPHER_ALIASES[name]) name = CIPHER_ALIASES[name];
   const info = CIPHERS[name];
-  return info && info.native && !__crypto.hasAead(info.mode === "ccm") ? undefined : info;
+  return info && info.native && !__crypto.hasAead(info.mode) ? undefined : info;
+}
+
+function validNativeIv(mode, length) {
+  if (mode === "stream") return length === 12;
+  return mode === "ccm" ? length >= 7 && length <= 13 : length >= 1 && length <= 15;
 }
 
 function initCipher(self, algorithm, key, iv, options, isDecipher) {
@@ -2133,11 +2139,12 @@ function initCipher(self, algorithm, key, iv, options, isDecipher) {
     ivBytes = null;
   } else if (info.native) {
     const ccm = info.mode === "ccm";
-    if (!ivBytes || ivBytes.length < (ccm ? 7 : 1) || ivBytes.length > (ccm ? 13 : 15)) {
+    if (!ivBytes || !validNativeIv(info.mode, ivBytes.length)) {
       throw codedError(TypeError, "Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
     }
-    const n = options && options.authTagLength;
-    if (!Number.isInteger(n) || n > 16 || (ccm ? n < 4 || n % 2 !== 0 : n < 1)) {
+    const stream = info.mode === "stream";
+    const n = options?.authTagLength ?? (stream ? 16 : undefined);
+    if (!Number.isInteger(n) || (stream && n !== 16) || n > 16 || (ccm ? n < 4 || n % 2 !== 0 : n < 1)) {
       throw codedError(TypeError, "Invalid authentication tag length", "ERR_CRYPTO_INVALID_AUTH_TAG");
     }
     self._tagLenExplicit = true;
@@ -2270,7 +2277,7 @@ function cipherFinal(self, outputEncoding) {
   if (self._info.native) {
     if (self._decipher && !self._authTag) throw badDecrypt();
     if (self._plaintextLength !== undefined && self._plaintextLength !== self._buf.length) throw wrongFinalBlock();
-    out = __crypto.nativeAead(mode === "ccm", self._key, self._iv, self._aad, self._buf,
+    out = __crypto.nativeAead(mode, self._key, self._iv, self._aad, self._buf,
       self._tagLen, self._decipher ? self._authTag : null);
     if (!self._decipher) {
       self._tag = out.slice(out.length - self._tagLen);
@@ -2410,8 +2417,7 @@ function getCipherInfo(nameOrNid, options) {
   if (options && options.ivLength !== undefined) {
     if (info.mode === "ecb") return undefined;
     if (info.native) {
-      const ccm = info.mode === "ccm";
-      if (options.ivLength < (ccm ? 7 : 1) || options.ivLength > (ccm ? 13 : 15)) return undefined;
+      if (!validNativeIv(info.mode, options.ivLength)) return undefined;
       result.ivLength = options.ivLength;
     } else if (info.mode === "gcm") {
       if (options.ivLength < 1) return undefined;
