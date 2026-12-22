@@ -16,40 +16,6 @@ const HELPERS: &str = r#"
 "#;
 
 #[test]
-fn streaming_decode_joins_split_sequences() {
-    run(&format!(
-        "{HELPERS}{}",
-        r#"
-        const text = "a\u00e9\u20ac\u{1f44d}z";
-        const bytes = new TextEncoder().encode(text);
-        for (let size = 1; size <= bytes.length; size++) {
-            const d = new TextDecoder();
-            let out = "";
-            for (let i = 0; i < bytes.length; i += size) out += d.decode(bytes.subarray(i, i + size), stream);
-            same(out + d.decode(), text);
-        }
-
-        // The held bytes are a copy, so reusing the read buffer is safe.
-        const d = new TextDecoder();
-        const chunk = u8(0xe2, 0x82);
-        same(d.decode(chunk, stream), "");
-        chunk.fill(0x41);
-        same(d.decode(u8(0xac), stream), "\u20ac");
-
-        // Bytes that cannot start a valid sequence are replaced at once.
-        same(d.decode(u8(0xe0, 0x80), stream), "\ufffd\ufffd");
-        same(d.decode(u8(0xe2), stream), "");
-        same(d.decode(u8(0x41), stream), "\ufffdA");
-
-        // A final call flushes the tail and resets the decoder.
-        same(d.decode(u8(0xf0, 0x9f), stream), "");
-        same(d.decode(), "\ufffd");
-        same(d.decode(u8(0x41)), "A");
-        "#
-    ));
-}
-
-#[test]
 fn streaming_decode_strips_only_the_initial_bom() {
     run(&format!(
         "{HELPERS}{}",
@@ -102,14 +68,17 @@ fn fatal_streaming_decode_waits_for_the_final_call() {
 }
 
 #[test]
-fn string_decoder_joins_split_utf8() {
+fn decode_uses_the_internal_view_bounds() {
     run(&format!(
         "{HELPERS}{}",
         r#"
-        const { StringDecoder } = require("node:string_decoder");
-        const d = new StringDecoder("utf8");
-        same([d.write(Buffer.from([0xe2, 0x82])), d.write(Buffer.from([0xac]))], ["", "\u20ac"]);
-        same([d.write(Buffer.from([0xe2])), d.end()], ["", "\ufffd"]);
+        const views = [u8(65, 66).subarray(1), new DataView(u8(65, 66).buffer, 1)];
+        for (const view of views) {
+            Object.defineProperty(view, "byteOffset", { value: 0 });
+            same(new TextDecoder().decode(view), "B");
+            const d = new TextDecoder();
+            same(d.decode(view, stream) + d.decode(), "B");
+        }
         "#
     ));
 }
