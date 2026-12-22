@@ -32,14 +32,26 @@ const setValues = Set.prototype.values;
 const abByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
 const abDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
 
+// Decimal text of a number or BigInt, in groups of three when `numericSeparator` is set.
+function formatNumeric(value, numericSeparator) {
+  const text = String(value);
+  const suffix = typeof value === "bigint" ? "n" : "";
+  const parts = numericSeparator && /^(-?\d+)(?:\.(\d+))?$/.exec(text);
+  if (!parts) return text + suffix; // Also NaN, Infinity and exponent notation.
+  const integer = parts[1].replace(/\B(?=(?:\d{3})+$)/g, "_");
+  const fraction = parts[2] ? "." + parts[2].replace(/\d{3}(?=\d)/g, "$&_") : "";
+  return integer + fraction + suffix;
+}
+
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
       return depth === 0 ? value : `'${value.replace(/'/g, "\\'")}'`;
     case "number":
-    case "boolean":
     case "bigint":
-      return String(value) + (typeof value === "bigint" ? "n" : "");
+      return formatNumeric(value, options.numericSeparator);
+    case "boolean":
+      return String(value);
     case "undefined":
       return "undefined";
     case "symbol":
@@ -129,6 +141,7 @@ const formatRegExp = /%[sdifjoOc%]/g;
 
 function formatWithOptions(inspectOptions, ...args) {
   const first = args[0];
+  const numericSeparator = inspectOptions?.numericSeparator;
   let str = "";
   let a = 0;
   if (typeof first === "string") {
@@ -140,13 +153,14 @@ function formatWithOptions(inspectOptions, ...args) {
       const arg = args[a++];
       switch (match) {
         case "%s":
-          return typeof arg === "bigint" ? `${arg}n` : typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
+          if (typeof arg === "number" || typeof arg === "bigint") return formatNumeric(arg, numericSeparator);
+          return typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
         case "%d":
-          return typeof arg === "bigint" ? `${arg}n` : String(Number(arg));
+          return formatNumeric(typeof arg === "bigint" ? arg : Number(arg), numericSeparator);
         case "%i":
-          return String(parseInt(arg, 10));
+          return formatNumeric(typeof arg === "bigint" ? arg : parseInt(arg, 10), numericSeparator);
         case "%f":
-          return String(parseFloat(arg));
+          return formatNumeric(parseFloat(arg), numericSeparator);
         case "%j":
           try { return JSON.stringify(arg); } catch { return "[Circular]"; }
         case "%o":

@@ -391,7 +391,7 @@ pub mod embed {
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
     /// [`Ctx::new_native_fn`] when the host function must capture state (N-API callbacks).
-    pub use crate::value::{NativeClosure, NativeFn, Value, WeakObject};
+    pub use crate::value::{HostHandle, NativeClosure, NativeFn, Value, WeakObject};
 }
 
 /// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
@@ -481,7 +481,7 @@ impl Engine {
         args: &[embed::Value],
     ) -> Result<embed::Value, embed::Value> {
         self.interp
-            .call(func.clone(), this, args)
+            .call_callback(func, this, args)
             .map_err(interpreter::abrupt_value)
     }
 

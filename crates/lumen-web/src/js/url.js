@@ -147,6 +147,9 @@ class URLSearchParams {
   }
 }
 
+// The schemes whose paths treat a backslash as a slash.
+const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
+
 class URL {
   constructor(input, base) {
     this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
@@ -155,7 +158,7 @@ class URL {
   _recompose(patch) {
     const c = { ...this._c, ...patch };
     let href = `${c.scheme}:`;
-    if (c.host !== "" || c.scheme === "file") {
+    if (c.host !== "" || c.scheme === "file" || c.path.startsWith("//")) {
       href += "//";
       if (c.username !== "" || c.password !== "") {
         href += c.username;
@@ -207,7 +210,16 @@ class URL {
     return this._c.path;
   }
   set pathname(v) {
-    this._recompose({ path: String(v) });
+    v = String(v);
+    const { scheme, host, path } = this._c;
+    // An opaque path (`mailto:a@b`) cannot be replaced.
+    if (host === "" && scheme !== "file" && !path.startsWith("/")) return;
+    v = v.toWellFormed().replace(/[\t\n\r]/g, "");
+    if (SPECIAL_SCHEMES.has(scheme)) v = v.replace(/\\/g, "/");
+    // The value is only ever a path, so whatever could end it early is encoded: `?`, `#`, and the spaces that parsing
+    // the new URL would trim. These are all the characters that a path can't hold. Existing escapes are kept.
+    v = v.replace(/[^!$-;=@-\]_a-z|~]/gu, encodeURIComponent);
+    this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
     return this._c.query;

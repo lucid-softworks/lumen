@@ -43,13 +43,25 @@
     }
   }
 
+  function missingArgument(name) {
+    const error = new TypeError(`The "${name}" argument must be specified`);
+    error.code = "ERR_MISSING_ARGS";
+    return error;
+  }
+
   class PerformanceObserverEntryList {
     constructor(entries) { this._entries = entries; }
     getEntries() { return this._entries.slice(); }
-    getEntriesByName(name, type) {
-      return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      return this._entries.filter((e) => e.name === name && (type == null || e.entryType === type));
     }
-    getEntriesByType(type) { return this._entries.filter((e) => e.entryType === type); }
+    getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return this._entries.filter((e) => e.entryType === type);
+    }
   }
 
   class PerformanceObserver {
@@ -131,9 +143,17 @@
       }
     };
     perf.getEntries = () => buffer.slice();
-    perf.getEntriesByName = (name, type) =>
-      buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-    perf.getEntriesByType = (type) => buffer.filter((e) => e.entryType === type);
+    perf.getEntriesByName = function getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      if (type !== undefined) type = `${type}`;
+      return buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    };
+    perf.getEntriesByType = function getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return buffer.filter((e) => e.entryType === type);
+    };
     perf.clearResourceTimings = () => {
       for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].entryType === "resource") buffer.splice(i, 1);
     };
@@ -723,16 +743,19 @@ __builtins.set("tty", {
     if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
     return {
       init,
-      enable() { if (init) initHooks.add(this); return this; },
-      disable() { initHooks.delete(this); return this; },
+      enable() { if (init) initHooks.add(this); updateTimerInit(); return this; },
+      disable() { initHooks.delete(this); updateTimerInit(); return this; },
     };
   }
   function notifyInit(id, type, trigger, resource) {
     for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
   }
-  notifyTimerInit = handle => {
-    if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
-  };
+  function updateTimerInit() {
+    notifyTimerInit = initHooks.size
+      ? handle => notifyInit(nextId++, "Timeout", current?._id ?? 0, handle)
+      : undefined;
+    refreshTimerHooks();
+  }
   function bindContext(fn) {
     if (typeof fn !== "function") return fn;
     const captured = stores;
@@ -748,6 +771,7 @@ __builtins.set("tty", {
       return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
     };
     bindTimerContext = bindContext;
+    refreshTimerHooks();
   };
   const root = {};
   let current = null;
