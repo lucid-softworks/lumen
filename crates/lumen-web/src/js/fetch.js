@@ -308,6 +308,9 @@ function makeBodyStream(owner) {
   });
 }
 
+// Only a Request delivered by serve (or a copy derived from it) can
+// carry the one-shot upgrade capability. Headers alone are insufficient.
+const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
@@ -373,6 +376,12 @@ class Request {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
     this[kConsumed] = false;
+    const source = input instanceof Request ? input : init instanceof Request ? init : null;
+    const conn = source && serverConnections.get(source);
+    if (conn && this.url === conn.url && this.method === conn.method &&
+        this.headers.get("sec-websocket-key") === conn.key) {
+      serverConnections.set(this, conn);
+    }
   }
   get integrity() { return this[kIntegrity]; }
   get credentials() {
@@ -387,7 +396,7 @@ class Request {
       throw new TypeError("cannot clone a used Request");
     }
     this._materialize(); // can't tee a deferred stream; buffer it, then both share the bytes
-    return new Request(this.url, {
+    return new Request(this, {
       method: this.method,
       mode: this[kRequestMode],
       cache: this[kRequestCache],
