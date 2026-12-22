@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { AsyncLocalStorage, AsyncResource } = require("node:async_hooks");
 const fs = require("node:fs");
+const originalThen = Promise.prototype.then;
 const storage = new AsyncLocalStorage();
 const other = new AsyncLocalStorage({ defaultValue: "default", name: "other" });
 const observations = [];
@@ -11,6 +12,7 @@ function observe(name) {
 assert.equal(other.name, "other");
 assert.equal(other.getStore(), "default");
 assert.equal(storage.getStore(), undefined);
+assert.equal(Promise.prototype.then, originalThen);
 
 const bound = storage.run("bound", () => AsyncLocalStorage.bind(function (value) {
   assert.equal(this.marker, "receiver");
@@ -37,6 +39,9 @@ async function work(name) {
   observe(name + ":start");
   await Promise.resolve();
   observe(name + ":await");
+  await Reflect.apply(originalThen, Promise.resolve(), [() => {
+    observe(name + ":saved-then");
+  }]);
   await new Promise(resolve => process.nextTick(() => {
     observe(name + ":tick");
     resolve();
