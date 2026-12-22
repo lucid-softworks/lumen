@@ -749,7 +749,7 @@ fn console_renders_empty_array_metadata() {
         [
             "result [ command: 'INSERT', count: 1 ]",
             "[ command: 'INSERT', count: 1, extra: [Getter] ]",
-            "ordinary 1,2"
+            "ordinary [ 1, 2 ]"
         ]
     );
 }
@@ -767,9 +767,43 @@ fn console_streams_and_renders_common_values() {
     );
     assert_eq!(
         out.lines(),
-        ["s 1.5 true null undefined Symbol(sym) 1,2 [object Object]"]
+        ["s 1.5 true null undefined Symbol(sym) [ 1, 2 ] { a: 1 }"]
     );
     assert_eq!(err.lines(), ["careful", "bad"]);
+}
+
+#[test]
+fn global_console_formats_its_arguments() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log({ PROBE: "hello" });
+        console.log("value=%s count=%d", "ok", 3);
+        console.info("%cred %cgreen", "color:red", "color:green");
+        console.log("100%", -0, 1n);
+        console.group("outer");
+        console.log("in\nside", { a: 1 });
+        console.warn("%s!", "careful");
+        console.groupEnd();
+        const { log } = console;
+        log("out", [1]);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "{ PROBE: 'hello' }",
+            "value=ok count=3",
+            "red green",
+            "100% -0 1n",
+            "outer",
+            "  in",
+            "  side { a: 1 }",
+            "out [ 1 ]",
+        ]
+    );
+    assert_eq!(err.lines(), ["  careful!"]);
 }
 
 #[test]

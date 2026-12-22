@@ -18,21 +18,46 @@ function inspect(value, opts) {
   return formatValue(value, options, new Set(), 0);
 }
 inspect.custom = Symbol.for("nodejs.util.inspect.custom");
-inspect.defaultOptions = { depth: 2 };
+inspect.defaultOptions = { depth: 2, maxArrayLength: 100 };
 
 function normalizeInspectOptions(opts) {
-  if (typeof opts === "boolean") return { depth: 2, showHidden: opts, colors: false };
-  return { depth: 2, showHidden: false, colors: false, ...(opts || {}) };
+  if (typeof opts === "boolean") return { depth: 2, showHidden: opts, colors: false, maxArrayLength: 100 };
+  return { depth: 2, showHidden: false, colors: false, maxArrayLength: 100, ...(opts || {}) };
+}
+
+const stringEscapes = { "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r", "\\": "\\\\", "'": "\\'" };
+
+// Quote a nested string with whichever quote it does not contain, keeping it on one line.
+function quoteString(value) {
+  const quote = !value.includes("'") ? "'"
+    : !value.includes('"') ? '"'
+    : !value.includes("`") && !value.includes("${") ? "`"
+    : "'";
+  const escaped = value.replace(/[\x00-\x1f'\\\x7f-\x9f]/g, (c) => c === "'" && quote !== "'" ? c
+    : stringEscapes[c] || `\\x${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+  return quote + escaped + quote;
+}
+
+const formatNumber = (value) => Object.is(value, -0) ? "-0" : String(value);
+
+// Accessors are described rather than called: printing an object must not run its getters.
+function formatProperty(object, key, options, seen, depth) {
+  const descriptor = Object.getOwnPropertyDescriptor(object, key);
+  if (descriptor && descriptor.get) return descriptor.set ? "[Getter/Setter]" : "[Getter]";
+  if (descriptor && descriptor.set) return "[Setter]";
+  return formatValue(object[key], options, seen, depth);
 }
 
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
-      return depth === 0 ? value : `'${value.replace(/'/g, "\\'")}'`;
+      return depth === 0 ? value : quoteString(value);
     case "number":
+      return formatNumber(value);
     case "boolean":
+      return String(value);
     case "bigint":
-      return String(value) + (typeof value === "bigint" ? "n" : "");
+      return `${value}n`;
     case "undefined":
       return "undefined";
     case "symbol":
@@ -60,8 +85,13 @@ function formatValue(value, options, seen, depth) {
   if (depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
   seen.add(value);
   try {
-    if (Array.isArray(value)) {
-      const items = Array.prototype.map.call(value, (v) => formatValue(v, options, seen, depth + 1));
+    const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
+    if (typedArray || Array.isArray(value)) {
+      const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
+      const shown = value.length > limit ? Array.prototype.slice.call(value, 0, limit) : value;
+      const items = Array.prototype.map.call(typedArray ? Array.from(shown) : shown, (v) => formatValue(v, options, seen, depth + 1));
+      const rest = value.length - shown.length;
+      if (rest > 0) items.push(`... ${rest} more item${rest > 1 ? "s" : ""}`);
       for (const key of Object.keys(value)) {
         if (String(key >>> 0) === key && Number(key) < value.length) continue;
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
@@ -71,7 +101,8 @@ function formatValue(value, options, seen, depth) {
           : descriptor.get ? "[Getter]" : "[Setter]";
         items.push(label + ": " + text);
       }
-      return `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
+      const list = `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
+      return typedArray ? `${value.constructor.name}(${value.length}) ${list}` : list;
     }
     if (value instanceof Map) {
       const items = [...value].map(([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`);
@@ -81,13 +112,15 @@ function formatValue(value, options, seen, depth) {
       const items = [...value].map((v) => formatValue(v, options, seen, depth + 1));
       return `Set(${value.size}) { ${items.join(", ")} }`;
     }
-    const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
+    const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value).concat(
+      Object.getOwnPropertySymbols(value).filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)),
+    );
     const ctor = value.constructor && value.constructor.name;
     const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
     if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
     const items = keys.map((k) => {
-      const label = typeof k === "symbol" ? `[${k.toString()}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? k : `'${k}'`;
-      return `${label}: ${formatValue(value[k], options, seen, depth + 1)}`;
+      const label = typeof k === "symbol" ? `[${k.toString()}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? k : quoteString(k);
+      return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
     });
     return `${prefix}{ ${items.join(", ")} }`;
   } finally {
@@ -98,6 +131,17 @@ function formatValue(value, options, seen, depth) {
 // ---- format -----------------------------------------------------------------------------------
 
 const formatRegExp = /%[sdifjoOc%]/g;
+
+// Whether `%s` would only reach a built-in toString(), which says less than inspect() does.
+function hasBuiltInToString(value) {
+  if (typeof value.toString !== "function") return true;
+  let owner = value;
+  while (owner !== null && !Object.prototype.hasOwnProperty.call(owner, "toString")) owner = Object.getPrototypeOf(owner);
+  if (owner === value || owner === null) return false;
+  const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
+  const constructor = descriptor && descriptor.value;
+  return typeof constructor === "function" && globalThis[constructor.name] === constructor;
+}
 
 function formatWithOptions(inspectOptions, ...args) {
   const first = args[0];
@@ -112,13 +156,16 @@ function formatWithOptions(inspectOptions, ...args) {
       const arg = args[a++];
       switch (match) {
         case "%s":
-          return typeof arg === "bigint" ? `${arg}n` : typeof arg === "object" && arg !== null ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
+          if (typeof arg === "number") return formatNumber(arg);
+          if (typeof arg === "bigint") return `${arg}n`;
+          return typeof arg === "object" && arg !== null && hasBuiltInToString(arg)
+            ? inspect(arg, { ...inspectOptions, depth: 0 }) : String(arg);
         case "%d":
-          return typeof arg === "bigint" ? `${arg}n` : String(Number(arg));
+          return typeof arg === "bigint" ? `${arg}n` : typeof arg === "symbol" ? "NaN" : formatNumber(Number(arg));
         case "%i":
-          return String(parseInt(arg, 10));
+          return typeof arg === "bigint" ? `${arg}n` : typeof arg === "symbol" ? "NaN" : formatNumber(parseInt(arg, 10));
         case "%f":
-          return String(parseFloat(arg));
+          return typeof arg === "symbol" ? "NaN" : formatNumber(parseFloat(arg));
         case "%j":
           try { return JSON.stringify(arg); } catch { return "[Circular]"; }
         case "%o":
@@ -133,7 +180,7 @@ function formatWithOptions(inspectOptions, ...args) {
   }
   for (; a < args.length; a++) {
     const arg = args[a];
-    str += (str ? " " : "") + (typeof arg === "string" ? arg : inspect(arg, inspectOptions));
+    str += (a > 0 ? " " : "") + (typeof arg === "string" ? arg : inspect(arg, inspectOptions));
   }
   return str;
 }
