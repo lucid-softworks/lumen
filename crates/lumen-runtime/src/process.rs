@@ -63,6 +63,7 @@ pub(crate) fn extension() -> Extension {
                     "cwd" (0) => op_cwd,
                     "exit" (1) => op_exit,
                     "nextTick" (1) => op_next_tick,
+                    "_watchSigint" (1) => crate::sigint::watch,
                 ],
             ),
             // Internal primitives the js_init below wraps into process.stdout/stderr/hrtime, then

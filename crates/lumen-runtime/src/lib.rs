@@ -32,6 +32,7 @@ mod esm;
 pub use esm::file_is_esm;
 mod jsx;
 mod process;
+mod sigint;
 mod standalone;
 mod worker;
 
@@ -926,10 +927,18 @@ impl Runtime {
     }
 
     fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>)> {
-        match self.engine.ctx().host_mut::<CallbackQueue>() {
+        let state = self.engine.ctx().op_state();
+        let mut callbacks = match state.get_mut::<CallbackQueue>() {
             Some(q) => std::mem::take(&mut q.queue).into(),
             None => Vec::new(),
+        };
+        if let Some(cb) = state
+            .get_mut::<sigint::Watch>()
+            .and_then(sigint::Watch::pending)
+        {
+            callbacks.push((cb, Vec::new()));
         }
+        callbacks
     }
 
     fn take_due_timers(&mut self) -> Vec<(Value, Vec<Value>)> {
@@ -946,10 +955,15 @@ impl Runtime {
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.engine
-            .ctx()
-            .host_mut::<lumen_timers::Timers>()?
-            .next_deadline()
+        let state = self.engine.ctx().op_state();
+        let deadline = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        // Bound signal dispatch latency during blocking waits without making
+        // a listener keep an otherwise idle runtime alive.
+        if state.has::<sigint::Watch>() {
+            let poll = Instant::now() + Duration::from_millis(10);
+            return Some(deadline.map_or(poll, |timer| timer.min(poll)));
+        }
+        deadline
     }
 
     /// Settle one completed task: decode the payload, then run the success callback — or the

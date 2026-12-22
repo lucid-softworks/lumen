@@ -608,8 +608,7 @@ __builtins.set("sys", __builtins.get("util"));
 
 // ---- node:process ----------------------------------------------------------------------------
 // Node's `process` is an EventEmitter (SIGINT/exit/beforeExit/…). lumen builds `process` in Rust
-// without that surface, so mix the emitter methods in here. Signals never fire (no handler
-// plumbing), but registering/removing listeners no longer throws, which is what tools rely on.
+// without that surface, so mix the emitter methods in here.
 {
   const EventEmitter = __builtins.get("events");
   const proc = globalThis.process;
@@ -1021,6 +1020,21 @@ __builtins.set("sys", __builtins.get("util"));
     if (event === "message" || event === "disconnect") startForkIpc();
     return processOn.call(this, event, listener);
   };
+
+  const watchSigint = proc._watchSigint;
+  delete proc._watchSigint;
+  const dispatchSigint = () => proc.emit("SIGINT", "SIGINT", 2);
+  for (const method of ["on", "once", "prependListener", "prependOnceListener", "removeListener", "removeAllListeners"]) {
+    const original = proc[method];
+    proc[method] = function (...args) {
+      const result = original.apply(this, args);
+      if (this === proc && (args[0] === "SIGINT" || (method === "removeAllListeners" && !args.length))) {
+        watchSigint(proc.listenerCount("SIGINT") ? dispatchSigint : null);
+      }
+      return result;
+    };
+  }
+  proc.addListener = proc.on;
 
   // Semi-internal underscore surface Node exposes as own keys. Honest no-ops / empty collectors;
   // _rawDebug writes straight to stderr (its one real behavior).
