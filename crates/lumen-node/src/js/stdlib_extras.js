@@ -1289,7 +1289,7 @@ __builtins.set("process", globalThis.process);
       try { await hook(context); } catch (error) { record(error); }
     }
     for (const hook of afterEach) {
-      try { await hook(context); } catch (error) { hookError(error); }
+      try { await hook(context); } catch (error) { record(error); }
     }
     if (failed && !options?.todo) throw reason;
     return value;

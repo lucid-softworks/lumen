@@ -69,3 +69,50 @@ fn node_test_rejected_before_skips_all_tests_and_runs_root_after() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn node_test_after_each_error_rejects_test_and_continues_cleanup() {
+    let source = r#"
+        globalThis.__events = [];
+        const { test, afterEach } = require('node:test');
+
+        afterEach((t) => {
+            globalThis.__events.push(`cleanup1:${t.name}`);
+            if (t.name === 'first') {
+                throw new Error('afterEach boom');
+            }
+        });
+        afterEach((t) => {
+            globalThis.__events.push(`cleanup2:${t.name}`);
+        });
+
+        const t1 = test('first', () => {
+            globalThis.__events.push('body1');
+        }).then(
+            () => 'fulfilled',
+            (e) => `rejected:${e.message}`,
+        );
+        const t2 = test('second', () => {
+            globalThis.__events.push('body2');
+            return 'ok2';
+        });
+        Promise.all([t1, t2]).then((o) => { globalThis.__outcomeText = o.join('|'); });
+    "#;
+    let mut rt = Runtime::new();
+    if let Completion::Throw { name, message } = rt.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    let check = r#"
+        const expectedEvents = 'body1,cleanup1:first,cleanup2:first,body2,cleanup1:second,cleanup2:second';
+        const actualEvents = globalThis.__events.join(',');
+        if (actualEvents !== expectedEvents) {
+            throw Error(`expected ${expectedEvents}, got ${actualEvents}`);
+        }
+        if (globalThis.__outcomeText !== 'rejected:afterEach boom|ok2') {
+            throw Error(`unexpected outcomes: ${globalThis.__outcomeText}`);
+        }
+    "#;
+    if let Completion::Throw { name, message } = rt.eval(check).unwrap() {
+        panic!("{name}: {message}");
+    }
+}
