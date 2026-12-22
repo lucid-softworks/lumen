@@ -43,13 +43,24 @@
     }
   }
 
+  function requireArgument(args, name) {
+    if (args.length > 0) return;
+    const error = new TypeError(`The "${name}" argument must be specified`);
+    error.code = "ERR_MISSING_ARGS";
+    throw error;
+  }
+
   class PerformanceObserverEntryList {
     constructor(entries) { this._entries = entries; }
     getEntries() { return this._entries.slice(); }
     getEntriesByName(name, type) {
+      requireArgument(arguments, "name");
       return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
     }
-    getEntriesByType(type) { return this._entries.filter((e) => e.entryType === type); }
+    getEntriesByType(type) {
+      requireArgument(arguments, "type");
+      return this._entries.filter((e) => e.entryType === type);
+    }
   }
 
   class PerformanceObserver {
@@ -131,9 +142,14 @@
       }
     };
     perf.getEntries = () => buffer.slice();
-    perf.getEntriesByName = (name, type) =>
-      buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-    perf.getEntriesByType = (type) => buffer.filter((e) => e.entryType === type);
+    perf.getEntriesByName = function getEntriesByName(name, type) {
+      requireArgument(arguments, "name");
+      return buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    };
+    perf.getEntriesByType = function getEntriesByType(type) {
+      requireArgument(arguments, "type");
+      return buffer.filter((e) => e.entryType === type);
+    };
     perf.clearResourceTimings = () => {
       for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].entryType === "resource") buffer.splice(i, 1);
     };
