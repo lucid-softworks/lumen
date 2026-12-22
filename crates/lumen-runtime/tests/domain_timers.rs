@@ -24,3 +24,22 @@ fn domain_timers() {
         )
         .unwrap();
 }
+
+#[test]
+fn overdue_and_queued_timer_cancellation_matches_node() {
+    let source = include_str!("fixtures/timer_cancellation.mjs");
+    let reference = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", source])
+        .output()
+        .expect("Node.js is required for timer cancellation differential tests");
+
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+
+    Runtime::new()
+        .eval_module(source, "timer_cancellation.mjs")
+        .unwrap();
+}

@@ -41,6 +41,8 @@
     const handle = new Timeout();
     const schedule = repeat ? rawSetInterval : rawSetTimeout;
     handle._id = schedule(() => {
+      // Cancellation may happen after the runtime has collected this callback's batch.
+      if (!activeTimers.has(handle._id)) return;
       try {
         __asyncContext.invokeCallback(handle[timerResource], callback, handle, args);
       } finally {

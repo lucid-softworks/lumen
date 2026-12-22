@@ -149,8 +149,8 @@ impl Timers {
         None
     }
 
-    /// Callbacks due at `now`, earliest first. Intervals are rescheduled (from their
-    /// deadline, not `now`, so periods don't drift); one-shots are removed.
+    /// Callbacks due at `now`, earliest first. Intervals restart their period from `now`
+    /// so missed periods produce one callback per batch; one-shots are removed.
     pub fn take_due(&mut self, now: Instant) -> Vec<(Value, Vec<Value>, AsyncScope)> {
         let mut due = Vec::new();
         while let Some(Reverse((deadline, id))) = self.heap.peek().copied() {
@@ -167,7 +167,7 @@ impl Timers {
                 entry.scope.clone(),
             ));
             match entry.repeat {
-                Some(period) => self.heap.push(Reverse((deadline + period, id))),
+                Some(period) => self.heap.push(Reverse((now + period, id))),
                 None => {
                     self.entries.remove(&id);
                 }
@@ -360,6 +360,32 @@ mod tests {
         timers.clear(id);
         timers.set_ref(id, true);
         assert!(!timers.has_pending());
+        assert!(timers.next_deadline().is_none());
+    }
+
+    #[test]
+    fn overdue_intervals_are_collected_once_before_they_can_be_cancelled() {
+        let mut timers = Timers::default();
+        let period = Duration::from_millis(1);
+        let id = timers.schedule(
+            Value::Undefined,
+            vec![],
+            period,
+            true,
+            AsyncScope::default(),
+        );
+        let first = timers.next_deadline().unwrap();
+        let late = first + period * 10;
+
+        let due = timers.take_due(late);
+
+        assert_eq!(due.len(), 1);
+        assert_eq!(timers.next_deadline(), Some(late + period));
+        assert!(timers.take_due(late).is_empty());
+
+        timers.clear(id);
+
+        assert!(timers.take_due(late + period).is_empty());
         assert!(timers.next_deadline().is_none());
     }
 
