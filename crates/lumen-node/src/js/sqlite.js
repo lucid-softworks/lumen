@@ -56,6 +56,23 @@ class DatabaseSync {
   }
   exec(sql) { this.#connection().exec(sql); }
   prepare(sql) { return new StatementSync(token, this.#connection().prepare(sql)); }
+  enableLoadExtension(allow) {
+    this.#connection();
+    if (typeof allow !== "boolean") {
+      const err = new TypeError('The "allow" argument must be a boolean.');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!allow) return;
+    if (!this.#options.allowExtension) {
+      const err = new Error(
+        "Cannot enable extension loading because it was disabled at database creation.",
+      );
+      err.code = "ERR_INVALID_STATE";
+      throw err;
+    }
+    throw new Error("Enabling extension loading is not supported on DatabaseSync.");
+  }
   close() {
     this.#connection().close();
     this.#db = undefined;
