@@ -433,6 +433,7 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
 /// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
     let code = match e.kind() {
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
         std::io::ErrorKind::AlreadyExists => "EEXIST",
@@ -489,16 +490,28 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let force = matches!(args.get(2), Some(Value::Bool(true)));
-    let path = std::path::Path::new(&p);
-    let result = if path.is_dir() {
-        if recursive {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_dir(path)
-        }
+    // A trailing separator makes even lstat follow the final symlink.
+    // Inspect and remove the same unadorned path so recursive deletion
+    // never traverses a link before failing to remove it as a directory.
+    let trimmed = p.trim_end_matches(std::path::is_separator);
+    let path = if trimmed.is_empty() || Path::new(&p).parent().is_none() {
+        p.as_str()
     } else {
-        std::fs::remove_file(path)
+        trimmed
     };
+    let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+        if metadata.is_dir() {
+            if recursive {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_dir(path)
+            }
+        } else if path.len() != p.len() {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        } else {
+            std::fs::remove_file(path)
+        }
+    });
     match result {
         Ok(()) => Ok(Value::Undefined),
         // `force` swallows a missing path, as Node's rmSync does.
