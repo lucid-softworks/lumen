@@ -869,7 +869,10 @@ __builtins.set("sys", __builtins.get("util"));
       return result;
     },
   };
-  const uvBinding = { getErrorMap: () => __builtins.get("util").getSystemErrorMap() };
+  const uvBinding = {
+    errname: errno => __builtins.get("util").getSystemErrorName(errno),
+    getErrorMap: () => __builtins.get("util").getSystemErrorMap(),
+  };
   proc._linkedBinding = function (name) {
     throw new Error("process.binding('" + name + "') is not supported in lumen");
   };
