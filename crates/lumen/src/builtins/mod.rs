@@ -46,8 +46,6 @@ pub(crate) use function_proto::nf_function_call;
 #[cfg(lumen_jit)]
 pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
 pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
-#[cfg(lumen_x64)]
-pub(crate) use regexp::regexp_test;
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
@@ -2829,6 +2827,8 @@ pub fn install(it: &mut Interp) {
     dataview::install_dataview(it);
     typedarray::install_shared_array_buffer(it);
     regexp::install_regexp(it);
+    #[cfg(lumen_x64)]
+    crate::bytecode::string_fold::remember(it);
     globals::install_globals(it);
     globals::install_console(it);
     host::install_host(it);

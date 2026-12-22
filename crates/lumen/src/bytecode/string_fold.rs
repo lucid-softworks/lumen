@@ -2,6 +2,7 @@
 //! once with symbolic elements, retaining only guarded loads, tests, output
 //! fragments and final stores. A miss restarts at the original loop header.
 //! No JS runs between validation and commit.
+use super::array_fold::own;
 use super::{Chunk, Op, UpdKind};
 use crate::{
     ast::Function,
@@ -18,6 +19,35 @@ use std::{
 mod record;
 const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 4 << 20;
+
+// Native entry points are shared by realms. Pin the actual function
+// objects alongside the other realm intrinsics before author code runs.
+pub(crate) fn remember(i: &mut Interp) {
+    for (method, key) in [
+        (Some(&i.function_proto), "call", "%FunctionCall%"),
+        (Some(&i.array_proto), "concat", "%ArrayConcat%"),
+        (
+            i.extra_protos.get("%ArrayConstructor%"),
+            "isArray",
+            "%ArrayIsArray%",
+        ),
+        (i.extra_protos.get("RegExp"), "test", "%RegExpTest%"),
+        (i.extra_protos.get("RegExp"), "exec", "%RegExpExec%"),
+    ]
+    .map(|(owner, name, key)| (owner.and_then(|o| own(o, name)), key))
+    {
+        if let Some(method) = method {
+            i.extra_protos.insert(key, method);
+        }
+    }
+}
+
+// A successful fold jumps over the native loop-header poll. Check live
+// deadlines here too, including guards installed after compilation.
+fn poll(i: &Interp) -> Option<()> {
+    (!i.is_interrupted() && !i.execution_control.as_ref().is_some_and(|c| c.expired()))
+        .then_some(())
+}
 
 pub(crate) fn candidate(ops: &[Op], pc: usize) -> Option<usize> {
     use Op::*;
@@ -58,7 +88,7 @@ enum Expected {
     Array,
     Object,
     User(Weak<Function>),
-    Native(usize),
+    Native(Weak<RefCell<crate::value::Object>>),
 }
 struct Input {
     source: Source,
@@ -71,12 +101,15 @@ struct Frame<'a> {
     counter: u16,
     limit: usize,
 }
+// Check each receiver and every traversed prototype instead of requiring
+// that no unrelated Proxy has ever been created in this interpreter.
 fn plain(i: &Interp, o: &Gc) -> bool {
     let b = o.borrow();
     !i.htmldda.iter().any(|h| Rc::ptr_eq(h, o))
         && b.ic_plain.get()
         && i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
         && !Rc::ptr_eq(o, &i.global)
+        && (!i.multi_realm() || !i.realms.contains_key(&(Rc::as_ptr(o) as usize)))
         && matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::NumWrap(_))
 }
 fn data(i: &Interp, o: &Gc, key: &str, write: bool) -> Option<Value> {
@@ -168,8 +201,18 @@ impl Expected {
         }
         let b = o.borrow();
         Some(match &b.call {
-            Callable::Native(n) => Self::Native(*n as usize),
-            Callable::User(u) if !u.env.borrow().under_with => Self::User(Rc::downgrade(&u.func)),
+            Callable::Native(_)
+                if Rc::ptr_eq(o, &i.function_proto)
+                    || Rc::ptr_eq(b.proto.as_ref()?, &i.function_proto) =>
+            {
+                Self::Native(Rc::downgrade(o))
+            }
+            Callable::User(u)
+                if !u.env.borrow().under_with
+                    && (!i.multi_realm() || super::iterator_entry::same_realm(i, &u.env)) =>
+            {
+                Self::User(Rc::downgrade(&u.func))
+            }
             Callable::None if matches!(b.exotic, Exotic::Array) => Self::Array,
             Callable::None => Self::Object,
             _ => return None,
@@ -180,7 +223,7 @@ impl Expected {
             (Self::Scalar(a), Some(Self::Scalar(b))) => same(a, &b),
             (Self::Object, Some(Self::Object)) | (Self::Array, Some(Self::Array)) => true,
             (Self::User(a), Some(Self::User(b))) => a.ptr_eq(&b),
-            (Self::Native(a), Some(Self::Native(b))) => *a == b,
+            (Self::Native(a), Some(Self::Native(b))) => a.ptr_eq(&b),
             _ => false,
         }
     }
@@ -373,7 +416,10 @@ impl Plan {
             }
         }
         if !self.regex.is_empty() {
-            if !builtins::literal_test_is_canonical(i) {
+            let proto = i.extra_protos.get("RegExp")?;
+            if !Rc::ptr_eq(&own(proto, "test")?, i.extra_protos.get("%RegExpTest%")?)
+                || !Rc::ptr_eq(&own(proto, "exec")?, i.extra_protos.get("%RegExpExec%")?)
+            {
                 return None;
             }
             for (j, re) in &self.regex {
@@ -462,6 +508,9 @@ impl Plan {
             values.push(v);
         }
         let a = object(&values, self.array?)?.borrow();
+        if f.i.multi_realm() && !Rc::ptr_eq(a.proto.as_ref()?, &f.i.array_proto) {
+            return None;
+        }
         if !matches!(a.props.length_property()?.value(), Value::Num(v) if v == f.limit as f64) {
             return None;
         }
@@ -487,7 +536,8 @@ impl Plan {
             return None;
         }
         let obj = row.borrow();
-        if !matches!(obj.exotic, Exotic::None)
+        if (f.i.multi_realm() && !Rc::ptr_eq(obj.proto.as_ref()?, &f.i.object_proto))
+            || !matches!(obj.exotic, Exotic::None)
             || !matches!(obj.call, Callable::None)
             || !obj.props.eager_storage()
         {
@@ -507,6 +557,7 @@ impl Plan {
         let mut selected = 0;
         let n = f.limit as i32;
         for index in 0..n {
+            poll(f.i)?;
             let mut found = false;
             if !self.arms.is_empty() {
                 let row = self.row(f, &values, index)?;
@@ -544,6 +595,9 @@ impl Plan {
                 out.reserve(out.len().checked_mul(f.limit)?.min(MAX_BYTES));
             }
         }
+        #[cfg(test)]
+        let _deadline = tests::before_commit(f.i);
+        poll(f.i)?;
         // No more fallible guards after the first store. Recording excluded
         // all reads of written keys, so intermediate values are unobservable.
         let mut env = f.env.borrow_mut();
@@ -561,20 +615,20 @@ impl Plan {
 }
 
 // The caller enters on fallthrough with live wide slots. No references
-// derived from the current activation survive this helper.
-pub(crate) unsafe extern "sysv64" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut Value) -> u32 {
+// derived from the current activation survive this helper. Return -1 to
+// terminate, 0 to retry normally, or 1 to skip the committed loop.
+pub(crate) unsafe extern "sysv64" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut Value) -> i32 {
     let ctx = unsafe { &*ctx };
     let c = unsafe { &*ctx.chunk };
     let i = unsafe { &*ctx.interp };
     let pc = pc as usize;
+    if poll(i).is_none() {
+        return -1;
+    }
     if ctx.slots_packed
         || ctx.stack_base != sp
         || ctx.opstat_enabled
         || ctx.callstat_enabled
-        || i.multi_realm()
-        || i.execution_control.is_some()
-        || i.is_interrupted()
-        || !i.inline_ic_safe.get()
         || i.constructing
         || !c.inline_location(pc).is_null()
         || i.depth + 64 >= crate::interpreter::MAX_EVAL_DEPTH
@@ -618,6 +672,9 @@ pub(crate) unsafe extern "sysv64" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut V
     }
     if site.plan.run(&frame, c, pc).is_none() {
         site.plan = Plan::default();
+        if i.is_interrupted() {
+            return -1;
+        }
         site.misses += 1;
         return 0;
     }
@@ -631,6 +688,37 @@ pub(crate) unsafe extern "sysv64" fn enter(ctx: *mut JitCtx, pc: u32, sp: *mut V
 mod tests {
     use crate::value::{Callable, Value};
     use crate::{bytecode::Tier, Completion, Engine};
+
+    use crate::execution::{ExecutionControl, ExecutionGuard};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Stop {
+        Cancel,
+        Deadline,
+        #[cfg(feature = "embed")]
+        Interrupt,
+    }
+    thread_local! {
+        static STOP: std::cell::Cell<Option<Stop>> = const { std::cell::Cell::new(None) };
+    }
+
+    // Inject a stop deterministically after the last row, without races or sleeps.
+    pub(super) fn before_commit(i: &crate::interpreter::Interp) -> Option<ExecutionGuard> {
+        match STOP.take()? {
+            Stop::Cancel => i.execution_control.as_ref().unwrap().cancel(),
+            Stop::Deadline => {
+                return Some(i.execution_control.as_ref().unwrap().enter(Duration::ZERO))
+            }
+            #[cfg(feature = "embed")]
+            Stop::Interrupt => i
+                .interrupt
+                .as_ref()
+                .unwrap()
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+        }
+        None
+    }
 
     const REDUCE: &str = r#"
         function collect(a, state, transform) {
@@ -657,6 +745,171 @@ mod tests {
             Completion::Value(v) => v,
             Completion::Throw { name, message } => panic!("{name} {message}"),
         }
+    }
+
+    #[test]
+    fn controlled_reduction_stops_before_any_stores() {
+        for stop in [
+            Stop::Cancel,
+            Stop::Deadline,
+            #[cfg(feature = "embed")]
+            Stop::Interrupt,
+        ] {
+            let mut e = Engine::new();
+            let control = ExecutionControl::default();
+            e.interp.set_execution_control(control.clone());
+            let _outer = control.enter(Duration::from_secs(60));
+            #[cfg(feature = "embed")]
+            e.set_interrupt_flag(Default::default());
+            e.set_tier(Tier::Jit);
+            e.set_tier_threshold(0);
+            eval(&mut e, REDUCE);
+            eval(
+                &mut e,
+                "var other=$262.createRealm(), dest={}; drive(printItem)",
+            );
+            assert_arms(&mut e, 2);
+            let env = e.interp.global_env.clone();
+            let Ok(Value::Obj(dest)) = e.interp.get_var("dest", &env) else {
+                panic!()
+            };
+            STOP.set(Some(stop));
+            let result = e
+                .eval(
+                    r#"
+                try { collect(values, dest, printItem) }
+                catch(e) { dest.caught = true }
+                finally { dest.done = true }
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(STOP.take().is_none());
+            // Worker interruption stops the script with its previous completion.
+            // Only sticky host cancellation is reported as a thrown completion.
+            assert_eq!(
+                matches!(result, Completion::Throw { .. }),
+                control.is_cancelled()
+            );
+            assert!(e.interp.is_interrupted());
+            for key in ["position", "final", "caught", "done"] {
+                assert!(!dest.borrow().props.contains(key), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn regexp_guards_follow_the_active_realm_after_warmup() {
+        let mut e = Engine::new();
+        e.set_tier(Tier::Jit);
+        e.set_tier_threshold(0);
+        eval(&mut e, REDUCE);
+        eval(
+            &mut e,
+            r#"
+            function printerFor(re) {
+                return function(row) { return re.test(row.text) ? "!" : row.text; };
+            }
+            var printer = printerFor(/[!]/);
+            drive(printer);
+        "#,
+        );
+        assert_arms(&mut e, 1);
+        assert_eq!(
+            eval(&mut e, "var other = $262.createRealm(); drive(printer)"),
+            "ABC"
+        );
+        assert_arms(&mut e, 1);
+        // The foreign function has the same Rust entry point.
+        assert_eq!(
+            eval(
+                &mut e,
+                "RegExp.prototype.exec = other.global.RegExp.prototype.exec; drive(printer)"
+            ),
+            "ABC"
+        );
+        assert_arms(&mut e, 0);
+        assert_eq!(
+            eval(
+                &mut e,
+                r#"
+            var log = "";
+            RegExp.prototype.exec = function(s) { log += s; return {}; };
+            drive(printer) + log
+        "#
+            ),
+            "!!!ABC"
+        );
+    }
+
+    #[test]
+    fn unrelated_proxies_are_safe_but_proxy_rows_run_their_traps() {
+        let mut e = Engine::new();
+        e.set_tier(Tier::Jit);
+        e.set_tier_threshold(0);
+        eval(&mut e, REDUCE);
+        eval(
+            &mut e,
+            "var unrelated = new Proxy({}, {}); drive(printItem)",
+        );
+        assert_arms(&mut e, 2);
+        assert_eq!(
+            eval(
+                &mut e,
+                r#"
+            var log = "", dest = {};
+            values[2] = new Proxy(values[2], {
+                get(target, key) { log += key + dest.position; return target[key]; }
+            });
+            collect(values, dest, printItem) + log
+        "#
+            ),
+            "-A:0;+B:1;-C:2;on2text2"
+        );
+        assert_arms(&mut e, 0);
+    }
+
+    #[test]
+    fn foreign_rows_callbacks_and_methods_leave_the_loop_to_js() {
+        let mut e = Engine::new();
+        e.set_tier(Tier::Jit);
+        e.set_tier_threshold(0);
+        eval(&mut e, REDUCE);
+        eval(&mut e, "var other=$262.createRealm(); drive(printItem)");
+        assert_arms(&mut e, 2);
+        assert_eq!(
+            eval(
+                &mut e,
+                r#"
+            var local = values[2];
+            values[2] = other.evalScript('({on:true,text:"Z"})');
+            drive(printItem)
+        "#
+            ),
+            "-A:0;+B:1;+Z:2;"
+        );
+        assert_arms(&mut e, 0);
+        assert_eq!(
+            eval(
+                &mut e,
+                "values[2]=local; drive(other.evalScript('(function(x){return x.text})'))"
+            ),
+            "ABC"
+        );
+        assert_arms(&mut e, 0);
+        eval(
+            &mut e,
+            "function join(x){return [x.text].concat([])[0]} drive(join)",
+        );
+        assert_arms(&mut e, 1);
+        assert_eq!(
+            eval(
+                &mut e,
+                "Array.prototype.concat=other.global.Array.prototype.concat; drive(join)"
+            ),
+            "ABC"
+        );
+        assert_arms(&mut e, 0);
     }
 
     #[test]
