@@ -180,8 +180,9 @@ class Server extends __builtins.get("net").Server {
       }
     }
 
+    const scope = __builtins.get("async_hooks").AsyncLocalStorage.snapshot();
     this._lumen = Lumen.serve(
-      (request, info) => this._dispatch(request, info),
+      (request, info) => this._dispatch(request, info, scope),
       { hostname: host === "localhost" ? "127.0.0.1" : host, port: Number(port) },
     );
     this.listening = true;
@@ -194,7 +195,7 @@ class Server extends __builtins.get("net").Server {
     return this._lumen ? { address: this._lumen.hostname, family: "IPv4", port: this._lumen.port } : null;
   }
 
-  async _dispatch(request, info) {
+  async _dispatch(request, info, scope) {
     const socket = {
       remoteAddress: info && info.remoteAddr ? info.remoteAddr.hostname : undefined,
       remotePort: info && info.remoteAddr ? info.remoteAddr.port : undefined,
@@ -217,7 +218,7 @@ class Server extends __builtins.get("net").Server {
       req.socket = req.connection = raw;
       req.complete = true;
       try {
-        this.emit("upgrade", req, raw, head ? Buffer.from(head) : Buffer.alloc(0));
+        scope(() => this.emit("upgrade", req, raw, head ? Buffer.from(head) : Buffer.alloc(0)));
       } catch (error) {
         raw.destroy();
         throw error;
@@ -233,10 +234,12 @@ class Server extends __builtins.get("net").Server {
       res.writeHead(404);
       res.end();
     } else {
-      this.emit("request", req, res);
-      if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
-      req.push(null);
-      req.complete = true;
+      scope(() => {
+        this.emit("request", req, res);
+        if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
+        req.push(null);
+        req.complete = true;
+      });
     }
 
     const out = res._output ?? await new Promise(resolve => { res._resolveDone = resolve; });
