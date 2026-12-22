@@ -1045,7 +1045,24 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     let named_month = month_is_named;
     let have_date = month_str.is_some() || day_str.is_some() || year_str.is_some();
 
-    if named_month {
+    // Long Gregorian dates in Chinese and Japanese use a numeric month
+    // with field suffixes, not the standalone CLDR month name.
+    if greg_cal
+        && matches!(cldr_loc.as_str(), "zh-Hans" | "zh-Hant" | "ja")
+        && get("__dtf_month").as_deref() == Some("long")
+        && (year_str.is_some() || day_str.is_some())
+    {
+        if let Some(yy) = &year_str {
+            parts.push(("year", yy.clone()));
+            lit(&mut parts, "年");
+        }
+        parts.push(("month", mo.to_string()));
+        lit(&mut parts, "月");
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, "日");
+        }
+    } else if named_month {
         if let Some(m) = &month_str {
             parts.push(("month", m.clone()));
         }
