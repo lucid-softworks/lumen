@@ -185,6 +185,11 @@ Object.assign(win32, {
     return win32.normalize(joined);
   },
   resolve(...args) {
+    // Like Node, hand a POSIX working directory back as it is.
+    if (args.length === 0 || (args.length === 1 && (args[0] === "" || args[0] === "."))) {
+      const cwd = process.cwd();
+      if (/^[\\/]/.test(cwd)) return cwd;
+    }
     let device = "";
     let tail = "";
     let absolute = false;
@@ -196,7 +201,9 @@ Object.assign(win32, {
       } else {
         // Windows keeps a working directory per drive in hidden `=C:` variables.
         p = (device && process.env[`=${device}`]) || process.cwd();
-        if (device && win32Root(p).device.toLowerCase() !== device.toLowerCase()) p = `${device}\\`;
+        const current = win32Root(p).device;
+        // Another drive's directory does not apply, but a POSIX one has no drive and is kept.
+        if (device && current && current.toLowerCase() !== device.toLowerCase()) p = `${device}\\`;
       }
       const root = win32Device(p);
       if (root.device) {
@@ -242,12 +249,15 @@ Object.assign(win32, {
     let i = 0;
     while (i < a.length && i < b.length && a[i].toLowerCase() === b[i].toLowerCase()) i++;
     // Nothing in common means another drive or server, which no relative path can reach.
-    if (i === 0 && a.length) return target;
-    return [...a.slice(i).map(() => ".."), ...b.slice(i)].join("\\");
+    if (i === 0 && a.length && b.length) return target;
+    const out = [...a.slice(i).map(() => ".."), ...b.slice(i)].join("\\");
+    // A target below `from` keeps the separator that ends its UNC root.
+    return i > 0 && i === a.length && i < b.length && target.endsWith("\\") ? `${out}\\` : out;
   },
   toNamespacedPath(p) {
     if (typeof p !== "string" || p === "") return p;
     const resolved = win32.resolve(p);
+    if (resolved.length <= 2) return p;
     if (/^\\\\[^?.]/.test(resolved)) return `\\\\?\\UNC\\${resolved.slice(2)}`;
     return /^[A-Za-z]:\\/.test(resolved) ? `\\\\?\\${resolved}` : resolved;
   },
