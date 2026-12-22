@@ -608,6 +608,7 @@ const OID = {
   x25519: "1.3.101.110",
   ecPublicKey: "1.2.840.10045.2.1",
   p256: "1.2.840.10045.3.1.7",
+  secp256k1: "1.3.132.0.10",
   sha1WithRSA: "1.2.840.113549.1.1.5",
   sha256WithRSA: "1.2.840.113549.1.1.11",
   sha384WithRSA: "1.2.840.113549.1.1.12",
@@ -795,6 +796,7 @@ function diffieHellman(options) {
   const pub = options.publicKey._asym;
   if (priv.kind === "ec" && pub.kind === "ec") {
     if (priv.d === undefined) throw new Error("diffieHellman privateKey does not contain a private key");
+    if (priv.curve !== pub.curve) throw new Error("Mismatched EC curves");
     const C = curveByName(priv.curve);
     const shared = ecToAffine(C, ecMul(C, priv.d, ecPointDecode(C, pub.point)));
     if (!shared) throw new Error("Failed to compute ECDH key");
@@ -943,8 +945,8 @@ function parseSpki(der) {
   if (oid === OID.x25519) return { kind: "x25519", pub: Uint8Array.from(pub) };
   if (oid === OID.ecPublicKey) {
     const curveOid = decodeOID(algSeq[1].content);
-    if (curveOid !== OID.p256) throw new Error(`EC curve ${CURVE_BY_OID[curveOid] || curveOid} is not supported in lumen (only prime256v1)`);
-    return { kind: "ec", curve: "prime256v1", point: Uint8Array.from(pub) };
+    if (curveOid !== OID.p256 && curveOid !== OID.secp256k1) throw new Error(`Unsupported EC curve ${curveOid}`);
+    return { kind: "ec", curve: CURVE_BY_OID[curveOid], point: Uint8Array.from(pub) };
   }
   throw new Error(`Public key algorithm ${oid} is not supported in lumen`);
 }
@@ -965,10 +967,17 @@ function parseSec1(der, curveHint) {
   let curve = curveHint;
   let point = null;
   for (let i = 2; i < s.length; i++) {
-    if (s[i].tag === 0xa0) curve = CURVE_BY_OID[decodeOID(derChildren(s[i].content)[0].content)] || curve;
+    if (s[i].tag === 0xa0) {
+      curve = CURVE_BY_OID[decodeOID(derChildren(s[i].content)[0].content)];
+      if (!curve || (curveHint && curve !== curveHint)) throw new Error("Invalid EC parameters");
+    }
     else if (s[i].tag === 0xa1) point = Uint8Array.from(derChildren(s[i].content)[0].content.subarray(1));
   }
-  if (curve && curve !== "prime256v1") throw new Error(`EC curve ${curve} is not supported in lumen (only prime256v1)`);
+  if (curve === "secp256k1") {
+    if (!point) throw new Error("secp256k1 keys require a public point");
+    return { kind: "ec", curve, d, point };
+  }
+  if (curve && curve !== "prime256v1") throw new Error(`Unsupported EC curve ${curve}`);
   if (!point) point = ecPubFromPriv(P256, d);
   return { kind: "ec", curve: "prime256v1", d, point };
 }
@@ -988,8 +997,8 @@ function parsePkcs8(der) {
   }
   if (oid === OID.ecPublicKey) {
     const curveOid = algSeq[1] && algSeq[1].tag === 0x06 ? decodeOID(algSeq[1].content) : OID.p256;
-    if (curveOid !== OID.p256) throw new Error(`EC curve ${CURVE_BY_OID[curveOid] || curveOid} is not supported in lumen (only prime256v1)`);
-    return parseSec1(pk, "prime256v1");
+    if (curveOid !== OID.p256 && curveOid !== OID.secp256k1) throw new Error(`Unsupported EC curve ${curveOid}`);
+    return parseSec1(pk, CURVE_BY_OID[curveOid]);
   }
   throw new Error(`Private key algorithm ${oid} is not supported in lumen`);
 }
@@ -1001,7 +1010,7 @@ function encodeRsaPrivatePkcs1(k) {
 }
 function encodeSec1(key, withParams) {
   const parts = [derIntFromBig(1n), derOctet(bigIntToBytesBE(key.d, 32))];
-  if (withParams) parts.push(derTLV(0xa0, derOID(OID.p256)));
+  if (withParams) parts.push(derTLV(0xa0, derOID(key.curve === "secp256k1" ? OID.secp256k1 : OID.p256)));
   parts.push(derTLV(0xa1, derBitString(key.point)));
   return derSeq(parts);
 }
@@ -1009,14 +1018,14 @@ function encodeSpki(key) {
   if (key.kind === "rsa") return derSeq([derSeq([derOID(OID.rsa), derNull()]), derBitString(encodeRsaPublicPkcs1(key))]);
   if (key.kind === "ed25519") return derSeq([derSeq([derOID(OID.ed25519)]), derBitString(key.pub)]);
   if (key.kind === "x25519") return derSeq([derSeq([derOID(OID.x25519)]), derBitString(key.pub)]);
-  if (key.kind === "ec") return derSeq([derSeq([derOID(OID.ecPublicKey), derOID(OID.p256)]), derBitString(key.point)]);
+  if (key.kind === "ec") return derSeq([derSeq([derOID(OID.ecPublicKey), derOID(key.curve === "secp256k1" ? OID.secp256k1 : OID.p256)]), derBitString(key.point)]);
   throw new Error("crypto: cannot encode SPKI for this key");
 }
 function encodePkcs8(key) {
   if (key.kind === "rsa") return derSeq([derIntFromBig(0n), derSeq([derOID(OID.rsa), derNull()]), derOctet(encodeRsaPrivatePkcs1(key))]);
   if (key.kind === "ed25519") return derSeq([derIntFromBig(0n), derSeq([derOID(OID.ed25519)]), derOctet(derOctet(key.seed))]);
   if (key.kind === "x25519") return derSeq([derIntFromBig(0n), derSeq([derOID(OID.x25519)]), derOctet(derOctet(key.priv))]);
-  if (key.kind === "ec") return derSeq([derIntFromBig(0n), derSeq([derOID(OID.ecPublicKey), derOID(OID.p256)]), derOctet(encodeSec1(key, false))]);
+  if (key.kind === "ec") return derSeq([derIntFromBig(0n), derSeq([derOID(OID.ecPublicKey), derOID(key.curve === "secp256k1" ? OID.secp256k1 : OID.p256)]), derOctet(encodeSec1(key, false))]);
   throw new Error("crypto: cannot encode PKCS#8 for this key");
 }
 
@@ -1042,7 +1051,7 @@ function jwkFromKey(key, isPrivate) {
   }
   if (key.kind === "ec") {
     const j = {
-      kty: "EC", crv: "P-256",
+      kty: "EC", crv: key.curve === "secp256k1" ? key.curve : "P-256",
       x: b64url(key.point.subarray(1, 1 + P256.size)), y: b64url(key.point.subarray(1 + P256.size)),
     };
     if (isPrivate) j.d = b64url(bigIntToBytesBE(key.d, 32));
@@ -1077,10 +1086,11 @@ function keyFromJwk(jwk, needPrivate) {
     return { kind, pub: b64urlToBytes(jwk.x) };
   }
   if (jwk.kty === "EC") {
-    if (jwk.crv !== "P-256") throw new Error(`EC curve '${jwk.crv}' is not supported in lumen (only P-256)`);
+    const curve = jwk.crv === "P-256" ? "prime256v1" : jwk.crv;
+    if (curve !== "prime256v1" && curve !== "secp256k1") throw new Error(`Unsupported EC curve ${curve}`);
     const point = concatAll([Uint8Array.of(4), b64urlToBytes(jwk.x), b64urlToBytes(jwk.y)]);
-    if (jwk.d !== undefined) return { kind: "ec", curve: "prime256v1", d: bytesToBigIntBE(b64urlToBytes(jwk.d)), point };
-    return { kind: "ec", curve: "prime256v1", point };
+    if (jwk.d !== undefined) return { kind: "ec", curve, d: bytesToBigIntBE(b64urlToBytes(jwk.d)), point };
+    return { kind: "ec", curve, point };
   }
   throw new Error(`JWK kty '${jwk.kty}' is not supported in lumen`);
 }
@@ -1171,7 +1181,7 @@ function createPublicKey(input) {
     if (label === "CERTIFICATE") struct = parseSpki(x509SpkiDer(der));
     else if (label === "RSA PUBLIC KEY" || type === "pkcs1") struct = parsePkcs1Public(der);
     else if (label === "RSA PRIVATE KEY") struct = parsePkcs1Private(der);
-    else if (label === "EC PRIVATE KEY") struct = parseSec1(der, "prime256v1");
+    else if (label === "EC PRIVATE KEY") struct = parseSec1(der);
     else if (label === "PRIVATE KEY") struct = parsePkcs8(der);
     else struct = parseSpki(der); // "PUBLIC KEY" PEM, or DER spki
   }
@@ -1192,7 +1202,7 @@ function createPrivateKey(input) {
     const { der, label } = keyDataToDer(norm);
     const type = norm.type || null;
     if (label === "RSA PRIVATE KEY" || type === "pkcs1") struct = parsePkcs1Private(der);
-    else if (label === "EC PRIVATE KEY" || type === "sec1") struct = parseSec1(der, "prime256v1");
+    else if (label === "EC PRIVATE KEY" || type === "sec1") struct = parseSec1(der);
     else struct = parsePkcs8(der); // "PRIVATE KEY" PEM, or DER pkcs8
   }
   if (!structIsPrivate(struct)) throw new Error("crypto: key data does not contain a private key");
@@ -2032,6 +2042,7 @@ function generateX25519() {
   return { kind: "x25519", priv, pub: x25519PubFromPriv(priv) };
 }
 function generateEc(options) {
+  if (options?.namedCurve === "secp256k1") return parseSec1(__crypto.generateSecp256k1(), "secp256k1");
   const C = curveByName(options && options.namedCurve);
   let d;
   do { d = bytesToBigIntBE(randomBytes(C.size)) % C.n; } while (d === 0n);
