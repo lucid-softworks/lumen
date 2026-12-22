@@ -193,7 +193,6 @@ function initBody(owner, body) {
 // to the state a read to the end leaves it in. It stays locked, so a second read still fails.
 function markStreamConsumed(stream) {
   stream._disturbed = true;
-  if (stream.locked) return;
   stream._chunks = [];
   stream._state = "closed";
   stream.getReader();
@@ -239,6 +238,7 @@ function bodyMixin(proto) {
       this[kConsumed] = true;
       return consumeBodyStream(stream);
     }
+    if (this[kBodyStream]?.locked) throw new TypeError("body is locked");
     this[kConsumed] = true;
     if (this[kBodyStream]) markStreamConsumed(this[kBodyStream]);
     return this._bodyBytes || new Uint8Array(0);

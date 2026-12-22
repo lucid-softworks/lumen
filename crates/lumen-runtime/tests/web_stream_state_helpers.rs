@@ -58,6 +58,17 @@ for (const used of [body, late.body]) {
     }
 }
 
+// A body with a reader attached cannot be used, and the failed attempt leaves the reader its data.
+const locked = new Response("hi");
+const held = locked.body.getReader();
+let refused;
+try { await locked.text(); } catch (error) { refused = error; }
+if (!(refused instanceof TypeError)) wrong.push(`locked body: ${refused}`);
+if (locked.bodyUsed) wrong.push("a refused body counts as used");
+check("locked response body", locked.body, false, false, true);
+const text = new TextDecoder().decode((await held.read()).value);
+if (text !== "hi") wrong.push(`the reader got ${text}`);
+
 export default wrong.join("; ");
 "#,
             "web-stream-state-helpers.mjs",
