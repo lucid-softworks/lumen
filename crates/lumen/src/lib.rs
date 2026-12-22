@@ -29,6 +29,7 @@ pub mod bytecode;
 mod compile_cache;
 mod coroutine;
 mod eval;
+pub mod execution;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
 /// library must not preempt an embedder's `#[global_allocator]` (the test262 runner caps
