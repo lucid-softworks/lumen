@@ -11532,6 +11532,27 @@ fn string_search_ascii_boundaries() {
 }
 
 #[test]
+fn numeric_string_indices_preserve_utf16_and_inherited_keys() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let source = r#"
+            function at(s, i) { return s[i]; }
+            String.prototype[3] = 'outside';
+            String.prototype[0.5] = 'fraction';
+            String.prototype[-1] = 'negative';
+            [at('abc', -0), at('abc', 2), at('abc', 3), at('abc', 0.5),
+             at('abc', -1), at('🍪!', 2), at('abc', NaN) === undefined].join(',');
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "a,c,outside,fraction,negative,!,true"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
 fn string_trim_feff() {
     // U+FEFF (ZWNBSP) is whitespace for trim and ToNumber.
     assert_eq!(run("'\\uFEFF abc \\uFEFF'.trim()"), "abc");
