@@ -564,6 +564,7 @@ fn run_worker(
         };
         rt.eval_worker_entry(&source, &spec.entry, spec.is_module)
     };
+    let mut check_module = !spec.is_node && spec.is_module && entry_result.is_ok();
     if let Err(e) = entry_result {
         if !interrupt.load(Ordering::SeqCst) {
             let _ = to_main_tx.send(ToMain::Error(e));
@@ -579,7 +580,42 @@ fn run_worker(
         // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
         // inbox unref'd, until nothing else is pending (a natural exit).
         arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
-        rt.run_worker_loop(&stop);
+        let mut stalled = false;
+        rt.run_worker_loop_until(&stop, |rt| {
+            if !check_module {
+                return false;
+            }
+            if !matches!(rt.engine().module_namespace(&spec.entry), Ok(None)) {
+                check_module = false;
+                return false;
+            }
+            let inbox = rt
+                .engine()
+                .ctx()
+                .op_state()
+                .get::<WorkerSelf>()
+                .and_then(|worker| worker.inbox_task);
+            if !rt.idle_with_tasks(|tasks| tasks.has_pending_other_than(inbox))
+                || rt.next_timer_deadline().is_some()
+            {
+                return false;
+            }
+
+            let ctx = rt.engine().ctx();
+            let global = ctx.global_this();
+            let can_receive = ctx
+                .get_member(&global, "__workerDispatchMessage")
+                .ok()
+                .and_then(|dispatch| ctx.invoke(dispatch, Value::Undefined, &[]).ok());
+            stalled = matches!(can_receive, Some(Value::Bool(false)));
+            stalled
+        });
+        if stalled {
+            let message = format!("module evaluation still pending: {}", spec.entry);
+            let _ = to_main_tx.send(ToMain::Error(message));
+            let _ = to_main_tx.send(ToMain::Exited(1));
+            return;
+        }
     }
 
     let code = rt
@@ -891,7 +927,20 @@ const WORKER_SCOPE_JS: &str = r#"
     target.dispatchEvent(event);
   };
 
+  const getDescriptor = Object.getOwnPropertyDescriptor;
+  const mayHandle = name => {
+    const descriptor = getDescriptor(globalThis, name);
+    return descriptor
+      ? typeof descriptor.value === "function" || typeof descriptor.get === "function"
+      : name in globalThis;
+  };
   globalThis.__workerDispatchMessage = (bytes) => {
+    // No argument is the host's liveness probe; message delivery always supplies one.
+    if (bytes === undefined) {
+      return mayHandle("onmessage") || mayHandle("onmessageerror")
+        || !!target._listeners.get("message")?.length
+        || !!target._listeners.get("messageerror")?.length;
+    }
     if (bytes === false) return; // channel-closed sentinel
     let data;
     try { data = deserialize(bytes); }

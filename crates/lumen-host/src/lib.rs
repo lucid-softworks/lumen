@@ -473,6 +473,12 @@ impl TaskRegistry {
     pub fn has_ref_pending(&self) -> bool {
         self.map.values().any(|e| !e.unref)
     }
+
+    /// Whether work besides an optional long-lived inbox is still pending.
+    pub fn has_pending_other_than(&self, ignored: Option<TaskId>) -> bool {
+        let ignored = ignored.is_some_and(|id| self.map.contains_key(&id));
+        self.map.len() > usize::from(ignored)
+    }
 }
 
 impl Drop for ThreadPool {

@@ -691,6 +691,14 @@ impl Runtime {
     /// polls `stop` on a short interval so a `terminate()` from another thread is noticed even
     /// with no message or timer due.
     pub fn run_worker_loop(&mut self, stop: &std::sync::atomic::AtomicBool) {
+        self.run_worker_loop_until(stop, |_| false);
+    }
+
+    fn run_worker_loop_until(
+        &mut self,
+        stop: &std::sync::atomic::AtomicBool,
+        mut should_stop: impl FnMut(&mut Self) -> bool,
+    ) {
         use std::sync::atomic::Ordering;
         let poll = Duration::from_millis(50);
         let mut first_turn = true;
@@ -742,7 +750,7 @@ impl Runtime {
                     break;
                 }
             }
-            if stop.load(Ordering::SeqCst) || self.idle() {
+            if stop.load(Ordering::SeqCst) || self.idle() || should_stop(self) {
                 return;
             }
             let wait = match self.next_timer_deadline() {
@@ -932,6 +940,10 @@ impl Runtime {
     }
 
     fn idle(&mut self) -> bool {
+        self.idle_with_tasks(TaskRegistry::has_ref_pending)
+    }
+
+    fn idle_with_tasks(&mut self, has_pending: impl FnOnce(&TaskRegistry) -> bool) -> bool {
         if self.engine.has_pending_jobs() {
             return false;
         }
@@ -947,7 +959,7 @@ impl Runtime {
             .is_some_and(|t| t.has_pending());
         let tasks_pending = state
             .get::<TaskRegistry>()
-            .is_some_and(|r| r.has_ref_pending());
+            .is_some_and(has_pending);
         !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
     }
 
