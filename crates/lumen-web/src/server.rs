@@ -618,6 +618,7 @@ fn read_request(
     let mut parts = request_line.trim_end().split(' ');
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
+    let version = parts.next().unwrap_or("");
     if method.is_empty() {
         return Err("malformed request line".to_string());
     }
@@ -659,7 +660,13 @@ fn read_request(
         headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
     }
 
-    let host = header(&headers, "host").unwrap_or_else(|| fallback_host.to_string());
+    let host = match header(&headers, "host") {
+        Some(host) => host,
+        None if version.eq_ignore_ascii_case("HTTP/1.1") => {
+            return Err("missing Host header".to_string());
+        }
+        None => fallback_host.to_string(),
+    };
     let url = if target.starts_with("http://") || target.starts_with("https://") {
         target // absolute-form (proxy requests)
     } else if target.starts_with('/') {
