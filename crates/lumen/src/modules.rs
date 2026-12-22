@@ -20,6 +20,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(feature = "embed")]
+struct DynamicImportHook(Value);
+
+#[cfg(feature = "embed")]
 struct ModuleSourceTransform {
     matches: fn(&str) -> bool,
     transform: Value,
@@ -1605,7 +1608,6 @@ impl Interp {
         defer: bool,
         referrer: Option<Value>,
     ) -> Value {
-        let promise = self.new_promise();
         // The referrer is the importing module's `import.meta.url`. Prefer the value captured
         // lexically at the call site (passed in) — it survives `await`, unlike `self.import_meta`,
         // which is only set during a module's synchronous body.
@@ -1617,8 +1619,57 @@ impl Interp {
             },
             None => self.import_base.clone(),
         };
+        #[cfg(feature = "embed")]
+        if !defer && attr_type.is_none() {
+            if let Some(hook) = self.host_state.get::<DynamicImportHook>() {
+                let args = [
+                    Value::from_string(specifier.to_owned()),
+                    Value::from_string(referrer),
+                ];
+                return match self.invoke(hook.0.clone(), Value::Undefined, &args) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let promise = self.new_promise();
+                        self.reject_promise(&promise, error);
+                        promise
+                    }
+                };
+            }
+        }
+        let fetched = self.fetch_module(specifier, &referrer, attr_type);
+        self.finish_import(fetched, attr_type, defer)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn set_dynamic_import_hook(&mut self, hook: Value) {
+        self.host_state.put(DynamicImportHook(hook));
+    }
+
+    /// The default step in an embedder's loader chain must bypass the hook.
+    #[cfg(feature = "embed")]
+    pub fn fetch_import_source(
+        &mut self,
+        specifier: &str,
+        parent: &str,
+    ) -> Result<(String, String), Value> {
+        self.fetch_module(specifier, parent, None)
+            .map_err(crate::interpreter::abrupt_value)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn import_source(&mut self, key: String, source: String) -> Value {
+        self.finish_import(Ok((key, source)), None, false)
+    }
+
+    fn finish_import(
+        &mut self,
+        fetched: Result<(String, String), Abrupt>,
+        attr_type: Option<&str>,
+        defer: bool,
+    ) -> Value {
+        let promise = self.new_promise();
         let result = (|| {
-            let (canon, src) = self.fetch_module(specifier, &referrer, attr_type)?;
+            let (canon, src) = fetched?;
             let canon = match attr_type {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,

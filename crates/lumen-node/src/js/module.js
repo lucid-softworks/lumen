@@ -737,9 +737,75 @@ function registerHooks(hooks) {
   };
 }
 
-// The async loader-thread hook machinery remains unavailable. For sync hooks, use registerHooks.
-function register() {
-  throw new Error("node:module register() (async ESM loader hooks) is not supported in lumen; module.registerHooks (the sync API) is");
+// Async hooks run in this realm. The engine hands dynamic imports back to
+// the chain, then links the returned source under its canonical cache key.
+const importHooks = [];
+function asyncChain(hooks, kind, fallback) {
+  let next = fallback;
+  for (const entry of hooks) {
+    if (!entry.loader[kind]) continue;
+    const previous = next;
+    next = async (input, context) => {
+      let delegated = false;
+      const result = await entry.loader[kind](input, context, (value, ctx = context) => {
+        delegated = true;
+        return previous(value, ctx);
+      });
+      if (!delegated && result?.shortCircuit !== true) {
+        const error = new Error(kind + " hook must call next or short circuit");
+        error.code = "ERR_LOADER_CHAIN_INCOMPLETE";
+        throw error;
+      }
+      return result;
+    };
+  }
+  return next;
+}
+async function runImportHooks(specifier, parentURL) {
+  const hooks = importHooks.slice();
+  for (const entry of hooks) await entry.ready;
+  const sources = new Map();
+  function fetchSource(name, parent) {
+    const [key, source] = __fetchImportSource(name, parent);
+    const url = key.startsWith("node:") ? key : pathToFileUrl(key);
+    sources.set(url, {key, source});
+    return {url, format: key.startsWith("node:") ? "builtin" : "module"};
+  }
+  const resolve = asyncChain(hooks, "resolve", async (name, ctx) => fetchSource(name, ctx.parentURL));
+  const context = {parentURL, conditions:["node", "import", "default"], importAttributes:{}};
+  const {url, format} = await resolve(specifier, context);
+  if (typeof url !== "string") throw new TypeError("resolve hook must return a URL");
+  const load = asyncChain(hooks, "load", async name => {
+    const canonical = sources.has(name) ? name : fetchSource(name, parentURL).url;
+    return {format: canonical.startsWith("node:") ? "builtin" : "module", source: sources.get(canonical).source};
+  });
+  const result = await load(url, {format, importAttributes:context.importAttributes});
+  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
+  if (result.format !== "module" && result.format !== "builtin") {
+    throw new TypeError("Unsupported loader format: " + result.format);
+  }
+  if (result.source == null) throw new TypeError("load hook must return module source");
+  const source = typeof result.source === "string" ? result.source : new TextDecoder().decode(result.source);
+  return __importSource(key, source);
+}
+function register(specifier, parentURL, options = {}) {
+  if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
+    options = parentURL;
+    parentURL = options.parentURL;
+  }
+  const base = String(parentURL || pathToFileUrl(process.cwd() + "/"));
+  const name = String(specifier);
+  const parentPath = fileUrlToPath(base);
+  const directory = base.endsWith("/") ? parentPath : path.dirname(parentPath);
+  const filename = name.startsWith("file://") ? fileUrlToPath(name) : defaultResolveFilename(name, directory);
+  const loader = __requireEsm(filename);
+  if (!loader) throw new TypeError("register requires an ES module loader");
+  for (const key of ["initialize", "resolve", "load"]) {
+    if (loader[key] !== undefined && typeof loader[key] !== "function") throw new TypeError(key + " must be a function");
+  }
+  const ready = loader.initialize?.(options.data);
+  importHooks.push({loader, ready});
+  __registerImportHook(runImportHooks);
 }
 const stripTypeScriptTypes = globalThis.__lumenStripTypeScriptTypes;
 
