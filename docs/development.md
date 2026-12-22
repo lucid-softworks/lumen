@@ -257,6 +257,64 @@ cargo build --release -p lumen-cli
 ./target/release/lumen-cli -e 'code'       # evaluate a string
 ```
 
+### Application bundles
+
+```sh
+lumen build ./a.ts ./b.jsx > app.js
+lumen build ./a.ts ./b.jsx --outfile bundle.js
+lumen compile ./cli.ts -o my-cli
+./my-cli --help
+```
+
+Use either form of `build`. By default the JavaScript goes to stdout.
+`-o` and `--outfile` create a new file and refuse to replace one. When the
+bundle runs, it starts entries in command-line order, shares a module cache,
+and evaluates shared dependencies once. Building does not run application code.
+
+Experimental `compile` takes one entry and passes the same bundle to Lumen's
+ahead-of-time compiler. It embeds the result in a copy of the running CLI.
+The default output is the entry stem in the current directory, with `.exe` on
+Windows. No external compiler, package installation or source files are
+needed to run the included code. The executable targets the builder's OS and
+CPU. For native code generation or cross-compilation, use the existing
+`build --compile` options below. To build the CLI itself with only the
+workspace crates and Rust standard library, use
+`cargo build --locked --release -p lumen-cli --no-default-features`.
+This disables the existing optional Linux allocator and fiber dependencies.
+
+- The bundler recognizes static imports and re-exports, literal dynamic
+  imports in normal module expressions, literal CommonJS requires, and JSON.
+  Relative imports can omit extensions. Use `.mjs` or `.mts` for explicit
+  ES modules and `.cjs` or `.cts` for explicit CommonJS.
+- TypeScript uses erasable syntax without type checking. For JSX and TSX,
+  supply the classic `React.createElement` factory in the module.
+- Output is an application script. Builtins use the host's `require`.
+  Named imports capture values at module initialization. For mutable bindings
+  use namespace imports. For full ESM cycle semantics use the module loader
+  or `build --compile`. Computed loads, imports inside template substitutions,
+  mixed ESM and CommonJS within one file, and files read via filesystem APIs
+  can require external files. Bundles can contain absolute build paths.
+- Neither command minifies or tree-shakes the application.
+
+#### Reproduce the benchmarks
+
+```sh
+cargo bench --locked -p lumen --features bench --bench internals
+cargo build --locked --release -p lumen-cli
+rustc --edition 2021 -O scripts/bench-build.rs -o target/bench-build
+target/bench-build target/release/lumen-cli "$(bun -p process.execPath)"
+```
+
+The parser benchmark uses the engine's existing best-of-25 harness. For a
+baseline, use the same `internals.rs` and enable `snapshot::decode` for
+`feature = "bench"` on the base commit. The command benchmark compares native
+binaries, including process startup and output writes. It checks warmup
+outputs, alternates tool order and reports median time over 11 samples. Bun
+is needed only to run the comparison. The fixtures cover a small typed CLI,
+a TSX entry importing a typed function, a graph of 100 imported TypeScript
+modules and a flat file with 4,096 typed declarations. They measure build
+time, excluding application startup.
+
 ### Standalone executables and ahead-of-time compilation
 
 ```sh

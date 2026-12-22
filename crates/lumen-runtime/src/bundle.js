@@ -1,0 +1,76 @@
+// Factories are passed in from outside this scope so runtime names cannot
+// shadow application globals. Numeric IDs are stable across diamond imports.
+(function (entries, files, hostRequire) {
+  const cache = [];
+  function namespace(value) {
+    const ns = Object.create(null);
+    ns.default = value;
+    if (value != null) {
+      for (const key of Object.keys(Object(value))) {
+        if (key !== "default")
+          Object.defineProperty(ns, key, {enumerable: true, get: () => value[key]});
+      }
+    }
+    return ns;
+  }
+
+  function load(id) {
+    if (typeof id === "string") {
+      const exports = hostRequire(id);
+      return {exports, ns: namespace(exports)};
+    }
+    if (cache[id]) return cache[id];
+    const [filename, dirname, run, imports, lazy, requires] = files[id];
+    const ns = Object.create(null);
+    const mod = cache[id] = {filename, exports: ns, ns, loaded: false};
+    if (requires) {
+      function localRequire(name) {
+        return Object.hasOwn(requires, name) ? load(requires[name]).exports : hostRequire(name);
+      }
+      localRequire.main = cache[entries[0]];
+      mod.exports = {};
+      try {
+        run.call(mod.exports, mod.exports, localRequire, mod, filename, dirname);
+        mod.ns = namespace(mod.exports);
+        mod.loaded = true;
+      } catch (error) {
+        delete cache[id];
+        throw error;
+      }
+    } else {
+      const deps = imports.map(load);
+      function bind(key, get) {
+        Object.defineProperty(ns, key, {enumerable: true, get});
+      }
+      function evaluate() {
+        return run({
+          deps: deps.map(dep => dep.ns),
+          bind,
+          get(obj, name) {
+            if (!(name in obj)) throw new SyntaxError("Missing export " + name + " imported by " + filename);
+            return obj[name];
+          },
+          star(obj) {
+            for (const key of Object.keys(obj))
+              if (key !== "default" && !(key in ns)) bind(key, () => obj[key]);
+          },
+          meta: {filename, dirname, url: "file://" + filename, main: entries.includes(id)},
+          lazy(index) {
+            return Promise.resolve().then(() => {
+              const dep = load(lazy[index]);
+              return dep.ready ? dep.ready.then(() => dep.ns) : dep.ns;
+            });
+          }
+        });
+      }
+      const pending = deps.filter(dep => dep.ready);
+      mod.ready = pending.length ? Promise.all(pending.map(dep => dep.ready)).then(evaluate) : evaluate();
+    }
+    return mod;
+  }
+  let pending;
+  for (const id of entries) {
+    pending = pending ? pending.then(() => load(id).ready) : load(id).ready;
+  }
+  if (typeof module !== "undefined") module.exports = cache[entries[0]].exports;
+})

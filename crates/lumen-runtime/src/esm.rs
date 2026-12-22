@@ -225,7 +225,7 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
 
 /// Exact paths entries are local aliases, even when their keys look like URLs.
 /// Do not apply the application's tsconfig to imports inside dependencies.
-fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
     let from = std::path::absolute(from).ok()?;
     let root = from
         .ancestors()
@@ -247,7 +247,7 @@ fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
 /// nothing matches.
-fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
     if let Some(f) = resolve_file(base) {
         return Some(f);
     }
@@ -291,7 +291,7 @@ fn resolve_directory(dir: &Path) -> Option<PathBuf> {
 
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
-fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
+pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
     let mut dir = Some(start);
     while let Some(d) = dir {
         if d.file_name().is_some_and(|n| n == "node_modules") {
@@ -881,7 +881,7 @@ fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
-fn normalize(p: &Path) -> PathBuf {
+pub(super) fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in p.components() {
         match comp {

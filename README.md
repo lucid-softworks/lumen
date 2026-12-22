@@ -47,6 +47,20 @@ Lumen hard-links content-addressed files into shared dependency trees.
 Projects with identical resolutions can reuse a tree through symlinks. See the [package manager guide](docs/package-manager.md)
 for store configuration and current limitations.
 
+## Bundle an application
+
+```sh
+lumen build ./a.ts ./b.jsx -o app.js
+lumen app.js
+lumen compile ./cli.ts
+./cli --help
+```
+
+`build` writes one JavaScript file and runs the entries in order when you launch it.
+Omit `-o` to print the bundle. Experimental `compile` embeds a single entry and
+its dependencies in a host executable. See the [bundling guide](docs/development.md#application-bundles)
+for supported syntax and limitations.
+
 ## Start a server
 
 Save this as `server.mjs`.

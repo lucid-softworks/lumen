@@ -27,6 +27,8 @@ use lumen_host::{
 #[cfg(test)]
 use lumen_host::install;
 
+mod bundle;
+pub use bundle::bundle;
 mod console;
 mod esm;
 pub use esm::file_is_esm;

@@ -1,6 +1,8 @@
 //! Recursive-descent parser with Pratt precedence for binary operators. Produces the [`crate::ast`]
 //! tree. Any failure is a [`ParseError`], which the engine reports as a SyntaxError (parse phase).
 
+#[cfg(feature = "embed")]
+mod bundle;
 use crate::ast::*;
 use crate::lexer::tokenize_for_parser;
 use crate::token::{Tok, Token, TplPart, KEYWORDS};
@@ -74,7 +76,7 @@ pub fn parse_script_eval(
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
-    let body = p.parse_stmts_until_eof(None)?;
+    let body = p.parse_stmts_until_eof(None, None)?;
     if p.has_private_names {
         // A direct eval sees the private names visible where it was called.
         let mut st = PrivateNames::default();
@@ -111,13 +113,28 @@ pub(crate) fn parse_module_with_lines(
     src: &str,
     lines: Option<&mut Vec<u32>>,
 ) -> Result<Vec<Stmt>, ParseError> {
-    #[cfg(target_pointer_width = "64")]
-    let _allocation_scope = AllocationScope::for_source(src.len());
+    let (tokens, has_private_names) = module_tokens(src)?;
+    parse_module_items(src, tokens, has_private_names, lines, None).map(|(body, _)| body)
+}
+
+fn module_tokens(src: &str) -> Result<(Vec<Token<'_>>, bool), ParseError> {
     let (tokens, has_private_names) = tokenize_for_parser(src, false).map_err(|e| ParseError {
         at_eof: e.at_eof,
         message: e.message,
         line: e.line,
     })?;
+    Ok((tokens, has_private_names))
+}
+
+fn parse_module_items<'a>(
+    src: &'a str,
+    tokens: Vec<Token<'a>>,
+    has_private_names: bool,
+    lines: Option<&mut Vec<u32>>,
+    ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+) -> Result<(Vec<Stmt>, Vec<Token<'a>>), ParseError> {
+    #[cfg(target_pointer_width = "64")]
+    let _allocation_scope = AllocationScope::for_source(src.len());
     let mut p = Parser {
         toks: tokens,
         has_private_names,
@@ -154,7 +171,7 @@ pub(crate) fn parse_module_with_lines(
         single_stmt: false,
         in_static_block: false,
     };
-    let body = p.parse_stmts_until_eof(lines)?;
+    let body = p.parse_stmts_until_eof(lines, ranges)?;
     validate_module(&body)?;
     if p.has_private_names {
         validate_private_names(&body).map_err(|message| ParseError {
@@ -163,7 +180,7 @@ pub(crate) fn parse_module_with_lines(
             line: 0,
         })?;
     }
-    Ok(body)
+    Ok((body, p.toks))
 }
 
 /// Module-level early errors: ExportedNames must be unique, top-level lexical+import bindings must be
@@ -773,6 +790,7 @@ impl<'a> Parser<'a> {
     fn parse_stmts_until_eof(
         &mut self,
         mut lines: Option<&mut Vec<u32>>,
+        mut ranges: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Vec<Stmt>, ParseError> {
         let mut out = Vec::new();
         while !self.at_eof() {
@@ -780,7 +798,11 @@ impl<'a> Parser<'a> {
             if let Some(lines) = &mut lines {
                 lines.push(self.line());
             }
+            let start = self.pos;
             out.push(self.parse_stmt()?);
+            if let Some(ranges) = &mut ranges {
+                ranges.push(start..self.pos);
+            }
             // Any duplicate-__proto__ record not forgiven by a destructuring reinterpretation
             // inside this statement is a genuine object-literal early error.
             if let Some(e) = self.proto_dups.pop() {
