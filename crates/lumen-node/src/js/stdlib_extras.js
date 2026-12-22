@@ -918,7 +918,13 @@ __builtins.set("sys", __builtins.get("util"));
     const pump = async () => {
       try {
         for (;;) {
-          const chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          stdin._readableState.reading = true;
+          let chunk;
+          try {
+            chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          } finally {
+            stdin._readableState.reading = false;
+          }
           if (chunk === null) {
             stdin.push(null);
             return;

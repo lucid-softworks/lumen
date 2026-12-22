@@ -377,6 +377,13 @@ const nodeFs = {
   readSync(fd, buffer, offset, length, position) {
     const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
     validateReadBounds(buffer, off, len);
+    // The stream pump owns the blocking stdin lock until its read completes.
+    if (fd === 0 && len > 0 && process.stdin?._readableState?.reading) {
+      const error = new Error("EAGAIN: resource temporarily unavailable, read");
+      error.code = "EAGAIN";
+      error.syscall = "read";
+      throw error;
+    }
     const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
     new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
