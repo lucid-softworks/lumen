@@ -564,17 +564,18 @@ mod tests {
                 stream.read_exact(&mut byte).expect("read head");
                 head.push(byte[0]);
             }
+            // Deliberately withhold the trailing \r\n until the client reads the event.
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\n\
                       Content-Type: text/event-stream\r\n\
                       Transfer-Encoding: chunked\r\n\r\n\
-                      c\r\ndata: live\n\n\r\n",
+                      c\r\ndata: live\n\n",
                 )
                 .expect("write first chunk");
-            // Keep the connection open until the client has read the first chunk.
-            rx.recv().expect("client read signal");
-            stream.write_all(b"0\r\n\r\n").expect("write terminator");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("client did not receive event before trailing CRLF");
+            stream.write_all(b"\r\n0\r\n\r\n").expect("write terminator");
         });
 
         let url = format!("http://127.0.0.1:{port}/events");
@@ -582,12 +583,36 @@ mod tests {
             Ok(r) => r,
             Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
         };
-        let mut buf = [0u8; 64];
-        let n = reader.read(&mut buf).expect("read first chunk");
-        assert_eq!(&buf[..n], b"data: live\n\n");
+        let mut buf = [0u8; 12];
+        reader.read_exact(&mut buf).expect("read first chunk");
+        assert_eq!(&buf, b"data: live\n\n");
         tx.send(()).expect("signal server");
         assert_eq!(reader.read(&mut buf).expect("read eof"), 0);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn open_stream_rejects_malformed_chunk_terminator() {
+        let port = spawn_raw(
+            b"HTTP/1.1 200 OK\r\n\
+              Content-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n\
+              c\r\ndata: live\n\nXX\
+              0\r\n\r\n",
+        );
+        let url = format!("http://127.0.0.1:{port}/events");
+        let mut reader = match open_stream(&url, "") {
+            Ok(r) => r,
+            Err(ConnectError::Fatal(e) | ConnectError::Retriable(e)) => panic!("{e}"),
+        };
+        let mut buf = [0u8; 12];
+        reader.read_exact(&mut buf).expect("read payload");
+        assert_eq!(&buf, b"data: live\n\n");
+        let err = reader.read(&mut buf).expect_err("expected terminator error");
+        assert!(
+            err.to_string().contains("invalid chunk terminator"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
