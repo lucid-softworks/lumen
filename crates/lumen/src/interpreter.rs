@@ -9131,6 +9131,7 @@ impl Interp {
                     }
                 }
                 Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Terminate) if self.execution_cancelled() => return Err(Value::Undefined),
                 Err(_) => return Ok(last), // stray break/continue/return at top level: stop
             }
         }
