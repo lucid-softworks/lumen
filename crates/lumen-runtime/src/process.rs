@@ -75,6 +75,12 @@ pub(crate) fn extension() -> Extension {
                         let to_err = matches!(args.first(), Some(Value::Bool(true)));
                         Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
                     },
+                    "onOutputError" (1) => |ctx, _, args| {
+                        if let Some(cb) = args.first().filter(|v| v.is_callable()) {
+                            ctx.op_state().put(crate::console::OutputErrorHandler(cb.clone()));
+                        }
+                        Ok(Value::Undefined)
+                    },
                     "writeStdout" (1) => op_write_stdout,
                     "writeStderr" (1) => op_write_stderr,
                     "readStdin" (2) => op_read_stdin,
@@ -145,10 +151,6 @@ const JS_INIT: &str = r#"(() => {
     fd,
     columns: 80,
     rows: 24,
-    // morgan/debug attach listeners; accept and ignore them (nothing emits).
-    on() { return this; },
-    once() { return this; },
-    removeListener() { return this; },
     cork() {},
     uncork() {},
   });
@@ -156,6 +158,15 @@ const JS_INIT: &str = r#"(() => {
   Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
   Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
+
+  proc.onOutputError(toErr => {
+    const stream = toErr ? process.stderr : process.stdout;
+    if (!stream.listenerCount?.("error")) return;
+    const error = new Error("write EPIPE");
+    error.code = "EPIPE";
+    error.syscall = "write";
+    stream.emit("error", error);
+  });
 
   const raw = proc.hrtime;
   const hrtime = (prev) => {
