@@ -82,7 +82,10 @@ impl RuntimeBuilder {
                 return Err(format!("unknown Node builtin: {name}"));
             }
         }
-        let loader = esm::make_loader(runtime.builtin_modules());
+        let loader = esm::make_loader_with_paths(
+            runtime.builtin_modules(),
+            runtime.module_paths.clone(),
+        );
         runtime.engine.set_module_loader_attrs(loader);
         Ok(runtime)
     }
@@ -124,6 +127,7 @@ pub struct Runtime {
     fire_error: Value,
     fire_rejection: Value,
     process: Value,
+    module_paths: esm::ModulePaths,
     // Fields drop in declaration order. Release the JS handles above before
     // Engine's final cycle collection, particularly on departing worker threads.
     engine: Engine,
@@ -405,6 +409,11 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
+        let module_paths: esm::ModulePaths = std::rc::Rc::new(std::cell::RefCell::new(
+            std::collections::HashMap::new(),
+        ));
+        let paths_lookup = module_paths.clone();
+        engine.set_module_path_resolver(move |key| paths_lookup.borrow().get(key).cloned());
         Ok(Runtime {
             rejections: Rejections::Report,
             process,
@@ -413,6 +422,7 @@ impl Runtime {
             completions: rx,
             fire_error,
             fire_rejection,
+            module_paths,
         })
     }
 
@@ -522,7 +532,7 @@ impl Runtime {
     pub(crate) fn start_main(&mut self, path: &str) -> Result<(), String> {
         // A CJS script can still dynamic-`import()`: give the engine the ESM loader and resolve
         // bare relative specifiers against the entry file.
-        let loader = esm::make_loader(self.builtin_modules());
+        let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         self.engine.set_module_loader_attrs(loader);
         if let Ok(abs) = std::fs::canonicalize(path) {
             self.engine.set_import_base(&abs.to_string_lossy());
@@ -580,7 +590,7 @@ impl Runtime {
         let key = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
         let key = key.to_str().ok_or("non-UTF-8 entry path")?;
         let source = if esm {
-            let loader = esm::make_loader(self.builtin_modules());
+            let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
             self.engine.set_module_loader_attrs(loader);
             let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
             if key.ends_with(".jsx") {
@@ -647,7 +657,7 @@ impl Runtime {
         let argv = ctx.make_array(argv);
         ctx.set_member(&process, "argv", argv)
             .map_err(|_| "cannot set process.argv")?;
-        let loader = esm::make_loader(self.builtin_modules());
+        let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         self.engine.set_module_loader_attrs(loader);
         Ok(())
     }
@@ -680,7 +690,7 @@ impl Runtime {
     /// Evaluate in-memory ESM and drain the event loop before reading exports.
     /// The key is the module cache identity and the base for relative imports.
     pub fn eval_module(&mut self, source: &str, key: &str) -> Result<Module<'_>, String> {
-        let loader = esm::make_loader(self.builtin_modules());
+        let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         let result = self.engine.eval_module_attrs(source, key, loader);
         self.run_to_completion();
         match result {
@@ -714,11 +724,11 @@ impl Runtime {
         base: &str,
         is_module: bool,
     ) -> Result<(), String> {
-        let loader = esm::make_loader(self.builtin_modules());
+        let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         self.engine.set_module_loader_attrs(loader);
         self.engine.set_import_base(base);
         let result = if is_module {
-            let loader = esm::make_loader(self.builtin_modules());
+            let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
             self.engine.eval_module_attrs(source, base, loader)
         } else {
             self.engine.eval(source, false)

@@ -746,12 +746,16 @@ impl Interp {
                 Property::data(Value::from_string(url), true, true, true),
             );
             if is_path {
-                let path = key.split_once(['?', '#']).map_or(key, |(p, _)| p);
+                let path = self
+                    .module_path_resolver
+                    .as_ref()
+                    .and_then(|f| f(key))
+                    .unwrap_or_else(|| key.to_string());
                 b.props.insert(
                     "filename",
-                    Property::data(Value::from_string(path.to_string()), true, true, true),
+                    Property::data(Value::from_string(path.clone()), true, true, true),
                 );
-                let dir = std::path::Path::new(path)
+                let dir = std::path::Path::new(&path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();

@@ -1172,6 +1172,9 @@ pub struct Interp {
     #[allow(clippy::type_complexity)]
     pub(crate) module_loader:
         Option<Rc<dyn Fn(&str, &str, Option<&str>) -> Option<(String, String)>>>,
+    /// Optional lookup mapping a module cache key back to its resolved filesystem path
+    /// (so query/fragment suffixes stay on `import.meta.url` without corrupting `filename`/`dirname`).
+    pub(crate) module_path_resolver: Option<Rc<dyn Fn(&str) -> Option<String>>>,
     /// Live module-namespace state keyed by the namespace object's pointer: for each exported name,
     /// how to read its current value (a live binding in some module scope, or a static value for a
     /// star-as namespace re-export). Namespace property reads consult this so they stay live.
@@ -1813,6 +1816,7 @@ impl Interp {
             modules: crate::modules::RealmModuleMap::new(module_realm.clone()),
             module_recs: crate::modules::RealmModuleMap::new(module_realm.clone()),
             module_loader: None,
+            module_path_resolver: None,
             module_ns: Default::default(),
             #[cfg(feature = "embed")]
             native_properties: Default::default(),

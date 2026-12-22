@@ -19,8 +19,10 @@
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
 
 use crate::jsx;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export let …`),
 /// generated from the enumerable export names captured during builtin installation.
@@ -58,13 +60,19 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
 
 const EXTENSIONS: [&str; 5] = [".mjs", ".js", ".jsx", ".json", ".cjs"];
 
+pub(crate) type ModulePaths = Rc<RefCell<HashMap<String, String>>>;
+
 /// Build the loader closure `eval_module` wants. It owns everything (`'static`); the engine
 /// caches results by the canonical key we return, so returning a stable realpath per file is
-/// what dedupes shared dependencies.
-pub fn make_loader(
+/// what dedupes shared dependencies. Suffixed keys are recorded in `paths` so referrers and
+/// `import.meta` keep real `#`/`?` filesystem paths intact.
+pub(crate) fn make_loader_with_paths(
     builtins: BuiltinModules,
+    paths: ModulePaths,
 ) -> impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> {
-    move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type)
+    move |specifier, referrer, attr_type| {
+        resolve(specifier, referrer, &builtins, attr_type, &paths)
+    }
 }
 
 pub(crate) fn require_esm(
@@ -94,6 +102,7 @@ fn resolve(
     referrer: &str,
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
+    paths: &ModulePaths,
 ) -> Option<(String, String)> {
     // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
     if let Some(src) = builtins.0.get(specifier) {
@@ -107,11 +116,11 @@ fn resolve(
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
-    // `file://` specifier) to a plain path for the filesystem resolver, keeping query/hash on the key.
-    let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
-    let referrer = referrer
-        .split_once(['?', '#'])
-        .map_or(referrer, |(p, _)| p);
+    // `file://` specifier) to a plain path for the filesystem resolver. Consult `paths` for
+    // query/fragment-suffixed keys instead of splitting real `#`/`?` filesystem names.
+    let raw_referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
+    let mapped_referrer = paths.borrow().get(raw_referrer).cloned();
+    let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
     let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
     let fragment_start = usize::from(specifier.starts_with('#'));
     let (specifier, suffix) = match specifier[fragment_start..].find(['?', '#']) {
@@ -121,7 +130,15 @@ fn resolve(
         }
         None => (specifier, ""),
     };
-    let with_suffix = |(key, src): (String, String)| (format!("{key}{suffix}"), src);
+    let with_suffix = |(path, src): (String, String)| {
+        if suffix.is_empty() {
+            (path, src)
+        } else {
+            let key = format!("{path}{suffix}");
+            paths.borrow_mut().insert(key.clone(), path);
+            (key, src)
+        }
+    };
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
