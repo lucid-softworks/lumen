@@ -183,7 +183,14 @@
       }
     }
     query(text, params, mode, simple = false) {
-      const run = async () => { await this.connect(); return this._query(text, params, mode, simple); };
+      // Retain the loop for the full query, including follow-up type lookups.
+      // An idle connection can be reused without preventing CLI exit.
+      const run = async () => {
+        await this.connect();
+        this.socket.ref?.();
+        try { return await this._query(text, params, mode, simple); }
+        finally { this.socket.unref?.(); }
+      };
       const result = this.tail ? this.tail.then(run, run) : run();
       this.tail = result.then(() => {}, () => {}); return result;
     }
@@ -252,7 +259,14 @@
       const count = Number(command.split(" ").pop()); rows.count = Number.isFinite(count) ? count : rows.length;
       return rows;
     }
-    async close() { if (this.socket) { await this._write(packet("X")); this.socket.end(); } this.connected = false; }
+    async close() {
+      if (this.socket) {
+        this.socket.ref?.();
+        try { await this._write(packet("X")); }
+        finally { this.socket.end(); }
+      }
+      this.connected = false;
+    }
   }
 
   function pgConfig(url, options = {}) {
