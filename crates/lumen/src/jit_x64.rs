@@ -1759,6 +1759,10 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    let polls = super::poll_sites(ops, ilayout.interruptible);
+    if ilayout.interruptible {
+        a.helper_spflag(super::H_POLL, 0, unwind);
+    }
     if crate::bytecode::literal_factory::candidate(ops) {
         #[cfg(not(windows))]
         a.bytes(&[0x4c, 0x89, 0xe7]);
@@ -1826,6 +1830,9 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if polls[pc] {
+            a.helper_spflag(super::H_POLL, pc as u32, unwind);
+        }
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
@@ -1838,13 +1845,13 @@ fn emit_code(
             a.jmp(pcs[end]);
             a.bind(miss);
         }
-        if pc == 0 {
+        if !ilayout.interruptible && pc == 0 {
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
-        if matches!(op, Op::GetIter) {
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
             array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
         }
-        if let Some(jump) = back_edges[pc] {
+        if let Some(jump) = back_edges[pc].filter(|_| !ilayout.interruptible) {
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
@@ -2002,7 +2009,7 @@ fn emit_code(
         // Give whole regions first refusal before fusing their condition.
         // A declined region leaves every original bytecode entry available.
         let region = match op {
-            Op::LoadLocal(_) => {
+            Op::LoadLocal(_) if !ilayout.interruptible => {
                 super::regexp_exec_loop_exit(ops, pc).map(|e| (e, super::H_REGEXP_EXEC_LOOP))
             }
             Op::MakeRegExp(..) => super::regexp_literal_exec_exit(ops, pc)
@@ -2532,6 +2539,11 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                // Fused loops repeat inside the region without visiting the header poll.
+                if ilayout.interruptible {
+                    a.jmp(pcs[*target as usize]);
+                    continue;
+                }
                 if (*target as usize) <= pc {
                     // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
                     a.bytes(&[0x49, 0x8b, 0x84, 0x24]);

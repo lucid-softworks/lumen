@@ -814,6 +814,8 @@ fn stub_slot(shape: u32, name: &str) -> usize {
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // consumed incrementally as the asm thunk lands
 pub(crate) struct InterpLayout {
+    /// Copied to background compilation jobs along with the measured offsets.
+    pub interruptible: bool,
     #[cfg(target_arch = "x86_64")]
     pub latin1_units: usize,
     #[cfg(target_arch = "x86_64")]
@@ -890,7 +892,10 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     i.frame_pool.0.clear();
     i.frame_pool.0 = saved_pool;
     let (Some(fnf), Some(fp)) = (fnf, fp) else {
-        return InterpLayout::default(); // valid: false
+        return InterpLayout {
+            interruptible: i.execution_control.is_some(),
+            ..Default::default()
+        };
     };
     // Pin the buffers in the interpreter. Native code must not embed a pointer
     // to the compiling thread's TLS, especially across coroutine handoffs.
@@ -898,6 +903,7 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     i.jit_latin1_units
         .get_or_insert_with(|| Box::new(std::array::from_fn(|n| crate::jstr::unit_lstr(n as u16))));
     InterpLayout {
+        interruptible: i.execution_control.is_some(),
         #[cfg(target_arch = "x86_64")]
         latin1_units: off(&i.jit_latin1_units as *const _ as usize),
         #[cfg(target_arch = "x86_64")]
@@ -971,6 +977,8 @@ struct AsyncFrame {
 }
 
 pub struct Interp {
+    pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
+    pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
     resumed_async: Option<Rc<AsyncFrame>>,
     parked_async: crate::fasthash::FastMap<usize, Rc<AsyncFrame>>,
@@ -1702,6 +1710,8 @@ impl Interp {
         let global = Object::new(Some(object_proto.clone()));
         let global_env = new_var_scope(None);
         let mut interp = Interp {
+            execution_control: None,
+            execution_tick: 0,
             global,
             global_env,
             object_proto,
@@ -2548,7 +2558,8 @@ impl Interp {
     pub fn is_interrupted(&self) -> bool {
         // SAFETY: `interrupt_ptr` points either to the `'static` `NO_INTERRUPT` or to the
         // `Arc<AtomicBool>` owned by `self.interrupt` for the entire lifetime of `self`.
-        deadline_elapsed()
+        self.execution_cancelled()
+            || deadline_elapsed()
             || unsafe { (*self.interrupt_ptr).load(std::sync::atomic::Ordering::Relaxed) }
     }
 
@@ -2949,6 +2960,8 @@ impl Interp {
         // names. Release all borrows before any getter or proxy can run with the receiver.
         if let Value::Obj(object) = base {
             if let Some(value) = Self::plain_data_read(object, key, 3) {
+                // Native array operations can repeat this fast path without entering JS.
+                self.poll_execution()?;
                 return Ok(value);
             }
         }
@@ -3898,6 +3911,7 @@ impl Interp {
         key: &str,
         receiver: Value,
     ) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         // An `import defer` namespace evaluates its module on string-keyed access.
         if let Value::Obj(o) = base {
             self.defer_trigger(o, Some(key))?;
@@ -4298,6 +4312,7 @@ impl Interp {
         value: Value,
         receiver: Value,
     ) -> Result<bool, Abrupt> {
+        self.poll_execution()?;
         // A mapped `arguments` index aliases its parameter binding: writes update the parameter
         // (and the own property, so unmapped reads and enumeration stay consistent).
         if !self.mapped_arguments.is_empty() {
@@ -4994,6 +5009,7 @@ impl Interp {
     /// comparison in machine code and enter this path only when collection is actually due.
     #[inline]
     pub(crate) fn gc_check_amortized(&mut self) -> Result<(), Abrupt> {
+        self.poll_execution()?;
         self.gc_tick = self.gc_tick.wrapping_add(1);
         if self.gc_tick & GC_CALL_POLL_MASK == 0 {
             self.gc_check()
@@ -5019,6 +5035,7 @@ impl Interp {
     }
 
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {
+        self.poll_execution()?;
         self.check_interrupt()?;
         // Scope churn is tracked separately: call-heavy code can retire millions of scopes while
         // allocating few objects, and each dead weak registry entry pins its allocation.
@@ -5404,6 +5421,7 @@ impl Interp {
     // ----- calling ----------------------------------------------------------------------------
 
     pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
             self.depth -= 1;
@@ -9113,6 +9131,7 @@ impl Interp {
                     }
                 }
                 Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Terminate) if self.execution_cancelled() => return Err(Value::Undefined),
                 Err(_) => return Ok(last), // stray break/continue/return at top level: stop
             }
         }

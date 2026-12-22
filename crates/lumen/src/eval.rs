@@ -26,6 +26,7 @@ macro_rules! operations {
 
         impl Interp {
             pub(crate) fn $run(&mut $this, node: &$node, $env: &Env) -> Completion {
+                $this.poll_execution()?;
                 if let Some(program) = &$this.linked_program {
                     if let Some(&code) = program.$table.get(&std::ptr::from_ref(node)) {
                         return code($this, node, $env);
@@ -2699,6 +2700,7 @@ impl Interp {
     /// trap, or forwarding to the target's own `[[HasProperty]]`), TypedArray index slots, then the
     /// ordinary own-property + prototype walk.
     pub(crate) fn js_has_property(&mut self, obj: &Value, key: &str) -> Result<bool, Abrupt> {
+        self.poll_execution()?;
         let o = match obj {
             Value::Obj(o) => o.clone(),
             _ => return Ok(false),
@@ -3773,7 +3775,7 @@ impl Interp {
 
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
-        while !self.is_interrupted() {
+        while !self.is_interrupted() && self.poll_execution().is_ok() {
             let Some(job) = self.microtasks.pop_front() else {
                 break;
             };
@@ -5841,6 +5843,7 @@ impl Interp {
         prop: &str,
         strict: bool,
     ) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         {
             {
                 if let Value::Obj(o) = base {
