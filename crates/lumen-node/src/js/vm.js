@@ -47,7 +47,8 @@
       hook = (specifier, opts) =>
         load(specifier, referrer, opts?.with ?? {}, "evaluation");
     }
-    return __node.vmRun(code, proxyFor(sandbox), sandbox, contexts.get(sandbox), hook);
+    const { scope, global, names } = contexts.get(sandbox);
+    return __node.vmRun(code, scope, sandbox, names, hook, global);
   };
 
   const contextify = (sandbox) => {
@@ -55,7 +56,18 @@
     if (typeof sandbox !== "object" || sandbox === null) {
       throw new TypeError("The \"contextObject\" argument must be an object.");
     }
-    if (!contexts.has(sandbox)) contexts.set(sandbox, Object.create(null));
+    if (!contexts.has(sandbox)) {
+      // The scope claims every assignment. The visible global must instead
+      // report actual membership and keep its identity across script runs.
+      const global = new Proxy(sandbox, {
+        has(target, key) { return key in target || key in globalThis; },
+        get(target, key) {
+          if (key === "globalThis" && !(key in target)) return global;
+          return __node.vmGet(target, key);
+        },
+      });
+      contexts.set(sandbox, { scope: proxyFor(sandbox), global, names: Object.create(null) });
+    }
     return sandbox;
   };
 
