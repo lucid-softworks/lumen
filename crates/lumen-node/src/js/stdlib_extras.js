@@ -842,11 +842,37 @@ __builtins.set("sys", __builtins.get("util"));
     },
   };
 
+  const spawnSyncBinding = {
+    spawn(options) {
+      const {file, args, envPairs, cwd, stdio} = options;
+      if (typeof file !== "string" || !Array.isArray(args)) throw new TypeError("Expected file and argv");
+      const env = envPairs && Object.create(null);
+      if (envPairs) for (const pair of envPairs) {
+        const index = pair.indexOf("=");
+        if (index > 0) env[pair.slice(0, index)] = pair.slice(index + 1);
+      }
+      const modes = stdio?.map((entry, fd) => {
+        if (entry.type === "pipe" || entry.type === "ignore") return entry.type;
+        if (entry.type === "fd" && entry.fd === fd && fd < 3) return "inherit";
+        throw new TypeError("Unsupported spawn_sync stdio descriptor");
+      });
+      // Binding argv includes argv[0]. The public API adds that itself.
+      const result = __builtins.get("child_process").spawnSync(file, args.slice(1), {
+        cwd, env, stdio: modes, input: stdio?.[0]?.input,
+      });
+      if (result.error) {
+        const code = result.error.code;
+        result.error = result.error.errno ?? (code === "ENOENT" ? -2 : -13);
+      }
+      return result;
+    },
+  };
   const uvBinding = { getErrorMap: () => __builtins.get("util").getSystemErrorMap() };
   proc._linkedBinding = function (name) {
     throw new Error("process.binding('" + name + "') is not supported in lumen");
   };
   proc.binding = function (name) {
+    if (name === "spawn_sync") return spawnSyncBinding;
     if (name === "fs") return fsBinding;
     if (name === "uv") return uvBinding;
     return proc._linkedBinding(name);
