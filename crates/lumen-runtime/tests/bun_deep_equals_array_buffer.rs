@@ -37,6 +37,18 @@ fn compares_array_buffer_bytes_not_properties() {
             const noProto = Object.setPrototypeOf(buffer(1), null);
             check(noProto, Object.setPrototypeOf(buffer(1), null), true, "same bytes without prototypes");
             check(noProto, Object.setPrototypeOf(buffer(2), null), false, "different bytes without prototypes");
+            const ordinary = Object.assign(Object.create(null), { count: 1 });
+            check(ordinary, Object.assign(Object.create(null), { count: 2 }), false, "ordinary null prototypes");
+            check(empty, ordinary, false, "buffer versus null-prototype record");
+            class BufferSubclass extends ArrayBuffer {}
+            const sub = new BufferSubclass(2);
+            new Uint8Array(sub).set([7, 8]);
+            check(sub, buffer(7, 8), true, "subclass bytes");
+            check(sub, buffer(7, 9), false, "different subclass bytes");
+            const moved = sub.transfer();
+            Object.setPrototypeOf(sub, null);
+            check(sub, empty, true, "detached null-prototype subclass");
+            check(moved, buffer(7, 8), true, "transferred bytes");
             const inherited = Object.create(ArrayBuffer.prototype);
             check(empty, inherited, false, "buffer versus unbranded object");
             check(inherited, Object.create(ArrayBuffer.prototype), true, "ordinary inherited objects");

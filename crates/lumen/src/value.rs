@@ -800,6 +800,8 @@ pub enum Exotic {
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
+    /// [[ArrayBufferData]] on an unshared buffer. Detachment drops the bytes, not this brand.
+    ArrayBuffer,
 }
 
 pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;

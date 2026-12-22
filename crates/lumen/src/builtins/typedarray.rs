@@ -264,6 +264,7 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
 
 fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
+    obj.borrow_mut().exotic = Exotic::ArrayBuffer;
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
     i.array_buffers.insert(p, vec![0u8; byte_len]);
@@ -274,17 +275,17 @@ fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
     (Value::Obj(obj), p)
 }
 
-fn array_buffer_data_addr(value: &Value) -> Option<usize> {
+fn non_shared_array_buffer_addr(value: &Value) -> Option<usize> {
     value
         .as_obj()
-        .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+        .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer))
         .map(|o| Rc::as_ptr(o) as usize)
 }
 
 impl Interp {
     /// The non-throwing equivalent of the ArrayBuffer byteLength receiver check.
     pub fn is_non_shared_array_buffer_value(&self, value: &Value) -> bool {
-        array_buffer_data_addr(value).is_some_and(|p| !self.shared_buffers.contains_key(&p))
+        non_shared_array_buffer_addr(value).is_some()
     }
 }
 
@@ -312,7 +313,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
     };
     ab_getter(it, &proto, "byteLength", |i, this, _| {
         reject_shared_buffer(i, &this)?;
-        let p = array_buffer_data_addr(&this)
+        let p = non_shared_array_buffer_addr(&this)
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         // Detached (absent from the side table) → 0.
         Ok(Value::Num(
@@ -564,6 +565,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
             return Err(i.make_error("RangeError", "ArrayBuffer allocation too large"));
         }
         let len = n as usize;
+        obj.borrow_mut().exotic = Exotic::ArrayBuffer;
         let p = Rc::as_ptr(&obj) as usize;
         i.gc_pin(&obj);
         i.array_buffers.insert(p, vec![0u8; len]);
@@ -1652,6 +1654,7 @@ fn new_view(
     i.gc_pin(&obj);
     obj.borrow().ic_plain.set(false);
     let backing = if let Some(bytes) = private_bytes {
+        buffer.borrow_mut().exotic = Exotic::ArrayBuffer;
         i.track_private_view(p);
         i.array_buffers.insert(info.buffer, bytes);
         Backing::Private(buffer)
@@ -2462,6 +2465,26 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
         ab(i.set_member(&ta, &k.to_string(), val))?;
     }
     Ok(ta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Interp, Rc, Value};
+    use crate::interpreter::buffers::Backing;
+
+    #[test]
+    fn array_buffer_brand_exists_before_view_buffer_publication() {
+        let mut i = Interp::new();
+        let proto = Value::Obj(i.object_proto.clone());
+        let view = i.make_uint8array_with_proto(&[1, 2], &proto).ok().unwrap();
+        let key = Rc::as_ptr(view.as_obj().unwrap()) as usize;
+        let Some(Backing::Private(buffer)) = i.typed_arrays.backing(&key) else {
+            panic!("fresh host view must own its backing");
+        };
+        assert!(i.is_non_shared_array_buffer_value(&Value::Obj(buffer.clone())));
+        assert!(!i.is_non_shared_array_buffer_value(&view));
+        assert!(!i.is_non_shared_array_buffer_value(&proto));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
