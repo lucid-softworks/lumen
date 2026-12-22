@@ -20,6 +20,11 @@ use lumen_host::{ops, Ctx, OpDecl, Value};
 
 /// The op table registered under the `__crypto` namespace (captured by `preamble.js`).
 pub const CRYPTO_OPS: &[OpDecl] = ops![
+    "generateSecp256k1" (0) => |ctx, _, _| {
+        let der = lumen_tls::ec::generate_secp256k1()
+            .map_err(|message| ctx.make_error("Error", &format!("secp256k1 generation unavailable: {message}")))?;
+        ctx.make_uint8array(&der)
+    },
     "hasAead" (1) => |_, _, args| Ok(Value::Bool(native_mode(args).available())),
     "nativeAead" (7) => op_native_aead,
     "aesEcb" (3) => op_aes_ecb,
