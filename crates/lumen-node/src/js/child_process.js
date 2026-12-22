@@ -321,7 +321,11 @@ function spawnSync(command, args, options) {
   try {
     res = __child.execSync(cmd, argv, input, options.cwd, stdio, env);
   } catch (error) {
-    if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
+    // An error of the operating system is part of the result; anything else is a bad argument.
+    const codes = __builtins.get("os").constants.errno;
+    const code = Object.keys(codes).find((name) => codes[name] === -error.errno) ?? error.code;
+    if (code === undefined) throw error;
+    error.code = code;
     error.path = cmd;
     error.spawnargs = argv;
     error.syscall = "spawnSync " + cmd;
