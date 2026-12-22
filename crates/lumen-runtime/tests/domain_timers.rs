@@ -39,7 +39,18 @@ fn overdue_and_queued_timer_cancellation_matches_node() {
         String::from_utf8_lossy(&reference.stderr)
     );
 
-    Runtime::new()
+    let mut runtime = Runtime::new();
+    runtime
         .eval_module(source, "timer_cancellation.mjs")
-        .unwrap();
+        .expect("timer callbacks and cancellation must match Node.js");
+
+    // Destruction can remain queued while callbacks drain without returning to the host loop.
+    runtime.run_to_completion();
+
+    runtime
+        .eval_module(
+            "globalThis.verifyTimerLifecycle();",
+            "timer_lifecycle_verification.mjs",
+        )
+        .expect("timer lifecycle events must match Node.js after a runtime checkpoint");
 }
