@@ -34,6 +34,14 @@ const STRING_OPS: &str = "(()=>{\
     return joined.split(',').filter(s=>s.length>6).length;\
 })()";
 
+// A parser-style workload: repeated suffix slices of a long string that holds non-ASCII text, plus
+// short slices deep inside it (the shape of `input.slice(pos)` in JS parsers).
+const SLICE_NON_ASCII: &str = "(()=>{\
+    let s='\\u00e9'+'x'.repeat(200000)+'\\u2014';let n=0;\
+    for(let i=0;i<200;i++){n+=s.slice(i*900).length;n+=s.slice(i*900,i*900+8).length;}\
+    return n;\
+})()";
+
 const JSON_ROUNDTRIP: &str = "(()=>{\
     let o={items:[],meta:{n:0}};\
     for(let i=0;i<1000;i++)o.items.push({id:i,name:'n'+i,ok:(i&1)===0});\
@@ -69,6 +77,7 @@ fn main() {
         ("array-ops-10k", ARRAY_OPS),
         ("object-props-10k", OBJECT_PROPS),
         ("string-ops-5k", STRING_OPS),
+        ("slice-non-ascii-200k", SLICE_NON_ASCII),
         ("json-roundtrip", JSON_ROUNDTRIP),
         ("regex-exec-2k", REGEX_OPS),
         ("sort-5k", SORT_OPS),

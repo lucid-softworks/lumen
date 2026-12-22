@@ -2,6 +2,8 @@
 
 ## Reporting a vulnerability
 
-To report a suspected security vulnerability, go to [Security Advisories](https://github.com/lucid-softworks/lumen/security/advisories) and select **Report a vulnerability**. GitHub sends the report privately to the maintainers.
+[Open a regular GitHub issue](https://github.com/lucid-softworks/lumen/issues/new) to report a suspected vulnerability in Lumen.
 
-Please do not post vulnerability details, credentials, or other sensitive information in public issues, pull requests, or discussions.
+**Issues are public.** Include the Lumen version, affected feature, and potential impact. If you can safely reproduce the problem with dummy data, include a minimal example.
+
+Remove credentials, personal data, and private logs before posting. Leave out exploit code and instructions that could put other users at risk.

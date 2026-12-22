@@ -1,19 +1,57 @@
-//! Minimal `process`: argv/env/platform snapshots, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
+//! Minimal `process`: argv, env, platform, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
 //! and `stdout`/`stderr` writable streams. Enough for scripts to orient themselves and for the
 //! Node ecosystem (morgan et al.) to log and time; the fuller `node:process` surface is layered
 //! on in lumen-node.
 
-use std::io::{Read, Write};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::time::{Duration, Instant};
 
 use lumen_host::{
-    ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
+    ops, AsyncScope, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState,
+    TaskRegistry, Value,
 };
 
-use crate::console::ConsoleOut;
+use crate::console::{write_output, OutputCounts};
 
 /// Process-start monotonic reference for `hrtime()`.
-struct ProcStart(Instant);
+struct ProcStart {
+    start: Instant,
+    origin: Duration,
+}
+
+impl ProcStart {
+    fn new() -> Self {
+        let start = Instant::now();
+        // Calibrate once so even a failed clock query leaves intervals
+        // consistent. Instant uses CLOCK_MONOTONIC on Linux.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let origin = {
+            #[repr(C)]
+            struct Timespec {
+                seconds: i64,
+                nanos: i64,
+            }
+            extern "C" {
+                fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+            }
+            const CLOCK_MONOTONIC: i32 = 1;
+            let mut time = Timespec {
+                seconds: 0,
+                nanos: 0,
+            };
+            // SAFETY: LP64 Linux timespec contains two signed longs.
+            if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } == 0 {
+                Duration::new(time.seconds as u64, time.nanos as u32)
+            } else {
+                Duration::ZERO
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let origin = Duration::ZERO;
+        Self { start, origin }
+    }
+}
 
 pub(crate) fn extension() -> Extension {
     Extension {
@@ -26,6 +64,7 @@ pub(crate) fn extension() -> Extension {
                     "cwd" (0) => op_cwd,
                     "exit" (1) => op_exit,
                     "nextTick" (1) => op_next_tick,
+                    "_watchSigint" (1) => crate::sigint::watch,
                 ],
             ),
             // Internal primitives the js_init below wraps into process.stdout/stderr/hrtime, then
@@ -33,10 +72,30 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    "isTerminal" (1) => |_, _, args| {
+                        use std::io::IsTerminal;
+                        Ok(Value::Bool(if matches!(args.first(), Some(Value::Bool(true))) {
+                            std::io::stderr().is_terminal()
+                        } else {
+                            std::io::stdout().is_terminal()
+                        }))
+                    },
+                    "bytesWritten" (1) => |ctx, _, args| {
+                        let to_err = matches!(args.first(), Some(Value::Bool(true)));
+                        Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
+                    },
+                    "onOutputError" (1) => |ctx, _, args| {
+                        if let Some(cb) = args.first().filter(|v| v.is_callable()) {
+                            ctx.op_state().put(crate::console::OutputErrorHandler(cb.clone()));
+                        }
+                        Ok(Value::Undefined)
+                    },
                     "writeStdout" (1) => op_write_stdout,
                     "writeStderr" (1) => op_write_stderr,
                     "readStdin" (2) => op_read_stdin,
                     "hrtime" (0) => op_hrtime,
+                    "envSnapshot" (0) => op_env_snapshot,
+                    "updateEnv" (2) => op_update_env,
                     "chdir" (1) => op_chdir,
                     "abort" (0) => op_abort,
                     "kill" (2) => op_kill,
@@ -55,10 +114,11 @@ pub(crate) fn extension() -> Extension {
                     "setgroups" (1) => op_setgroups,
                     "initgroups" (2) => op_initgroups,
                     "metrics" (0) => op_metrics,
+                    "rss" (0) => op_rss,
                 ],
             ),
         ],
-        state_init: Some(|state: &mut OpState| state.put(ProcStart(Instant::now()))),
+        state_init: Some(|state: &mut OpState| state.put(ProcStart::new())),
         js_init: Some(JS_INIT),
         js_init_snapshot: None,
     }
@@ -72,27 +132,53 @@ const JS_INIT: &str = r#"(() => {
   const readStdin = proc.readStdin;
   const rawExecve = proc.execve;
   const metrics = proc.metrics;
+  const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
 
+  // Wrap the populated snapshot so startup never writes inherited values back.
+  process.env = new Proxy(proc.envSnapshot(), {
+    set(target, key, value) {
+      if (typeof key === "symbol") return Reflect.set(target, key, value);
+      const text = String(value);
+      if (!Reflect.set(target, key, text)) return false;
+      proc.updateEnv(key, text);
+      return true;
+    },
+    deleteProperty(target, key) {
+      if (!Reflect.deleteProperty(target, key)) return false;
+      if (typeof key === "string") proc.updateEnv(key);
+      return true;
+    },
+  });
+
   const makeStream = (writeFn, fd) => ({
+    get bytesWritten() { return proc.bytesWritten(fd === 2); },
+    // Output descriptors have no buffered input to return.
+    read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: false,
+    isTTY: proc.isTerminal(fd === 2),
     fd,
     columns: 80,
     rows: 24,
-    // morgan/debug attach listeners; accept and ignore them (nothing emits).
-    on() { return this; },
-    once() { return this; },
-    removeListener() { return this; },
     cork() {},
     uncork() {},
   });
   Object.defineProperty(process, "stdout", { value: makeStream(proc.writeStdout, 1), enumerable: true, configurable: true });
   Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
   Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
+  Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
+
+  proc.onOutputError(toErr => {
+    const stream = toErr ? process.stderr : process.stdout;
+    if (!stream.listenerCount?.("error")) return;
+    const error = new Error("write EPIPE");
+    error.code = "EPIPE";
+    error.syscall = "write";
+    stream.emit("error", error);
+  });
 
   const raw = proc.hrtime;
   const hrtime = (prev) => {
@@ -108,7 +194,7 @@ const JS_INIT: &str = r#"(() => {
   process.hrtime = hrtime;
 
   // Seconds (fractional) since process start, from the same monotonic clock hrtime uses.
-  process.uptime = () => { const t = raw(); return t[0] + t[1] / 1e9; };
+  process.uptime = () => { const t = raw(true); return t[0] + t[1] / 1e9; };
 
   process.version = "v20.11.0";
   process.versions = { node: "20.11.0", lumen: "0.1.1", v8: "0.0.0" };
@@ -159,7 +245,7 @@ const JS_INIT: &str = r#"(() => {
   };
 })();"#;
 
-/// The data properties (`argv`, `env`, `platform`) — snapshots taken at startup, like Node's.
+/// The data properties (`argv`, `platform`) — snapshots taken at startup, like Node's.
 /// Runs after `install` because it needs the `process` object that install created.
 pub(crate) fn install_data_props(engine: &mut Engine) {
     let global = engine.global_this();
@@ -198,13 +284,6 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         .to_string();
     let _ = ctx.set_member(&process, "title", Value::from_string(title));
 
-    let env = ctx.new_object();
-    let env = Value::Obj(env);
-    for (k, v) in std::env::vars() {
-        let _ = ctx.set_member(&env, &k, Value::from_string(v));
-    }
-    let _ = ctx.set_member(&process, "env", env);
-
     let platform = match std::env::consts::OS {
         "macos" => "darwin", // Node's name for it
         other => other,
@@ -220,6 +299,32 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         other => other,
     };
     let _ = ctx.set_member(&process, "arch", Value::str(arch));
+}
+
+fn op_env_snapshot(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let env = Value::Obj(ctx.new_object());
+    for (key, value) in std::env::vars() {
+        let _ = ctx.set_member(&env, &key, Value::from_string(value));
+    }
+    Ok(env)
+}
+
+fn op_update_env(_ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(key)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let key = key.as_str();
+    // Invalid environment entries would panic in std::env. Keep them JS-only.
+    if !key.is_empty() && !key.contains(['=', '\0']) {
+        match args.get(1) {
+            Some(Value::Str(value)) if !value.as_str().contains('\0') => {
+                std::env::set_var(key, value.as_str());
+            }
+            None => std::env::remove_var(key),
+            _ => {}
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 /// `(chunk)` — write raw bytes to stdout (no trailing newline, unlike `console.log`). A typed
@@ -284,32 +389,34 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
         Some(b) => b,
         None => ctx.coerce_string(arg)?.as_bytes().to_vec(),
     };
-    let sinks = ctx
-        .host_mut::<ConsoleOut>()
-        .expect("console state installed");
-    let sink = if to_err {
-        &mut sinks.err
-    } else {
-        &mut sinks.out
-    };
-    // A broken pipe shouldn't crash the runtime (matches console's behavior).
-    let _ = sink.write_all(&bytes);
-    let _ = sink.flush();
+    write_output(ctx, &bytes, to_err);
     Ok(Value::Undefined)
 }
 
-/// `[seconds, nanoseconds]` elapsed since process start, from a monotonic clock (Node's
+/// `[seconds, nanoseconds]` from a monotonic clock (Node's
 /// `process.hrtime()` contract). The js_init wrapper handles the optional `prev` diff + `.bigint`.
-fn op_hrtime(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+fn op_hrtime(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let start = ctx
         .host_mut::<ProcStart>()
-        .expect("process start installed")
-        .0;
-    let e = start.elapsed();
+        .expect("process start installed");
+    let mut e = start.start.elapsed();
+    if !matches!(args.first(), Some(Value::Bool(true))) {
+        e += start.origin;
+    }
     Ok(ctx.make_array(vec![
         Value::Num(e.as_secs() as f64),
         Value::Num(e.subsec_nanos() as f64),
     ]))
+}
+
+// RSS-only callers do not need CPU counters or system/cgroup memory limits.
+// Leave the full metrics path responsible for platform-specific fallbacks.
+fn op_rss(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    #[cfg(unix)]
+    if let Some(bytes) = current_rss_bytes() {
+        return Ok(Value::Num(bytes as f64));
+    }
+    Ok(Value::Undefined)
 }
 
 /// Real per-process CPU, resident-memory, and kernel resource counters from `getrusage(2)`.
@@ -462,6 +569,11 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     std::process::exit(code);
 }
 
+/// CLI ticks run before the unhandled-rejection checkpoint. Other embedders
+/// retain the regular callback-queue ordering.
+#[derive(Default)]
+pub(crate) struct CliNextTicks(pub(crate) VecDeque<(Value, Vec<Value>, AsyncScope)>);
+
 /// Queued on the loop's callback queue: runs next turn, before timers. (Node runs nextTick
 /// callbacks even sooner — between microtask checkpoints — but "before any timer" is the
 /// part programs rely on; noted as a deliberate approximation.)
@@ -471,7 +583,12 @@ fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx, callback, extra);
+    let scope = AsyncScope::context_only(ctx);
+    if let Some(ticks) = ctx.host_mut::<CliNextTicks>() {
+        ticks.0.push_back((callback, extra, scope));
+    } else {
+        CallbackQueue::enqueue(ctx, callback, extra);
+    }
     Ok(Value::Undefined)
 }
 

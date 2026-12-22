@@ -9,6 +9,25 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+#[cfg(feature = "embed")]
+/// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
+#[derive(Clone)]
+pub struct WeakObject(std::rc::Weak<RefCell<Object>>);
+
+#[cfg(feature = "embed")]
+impl WeakObject {
+    pub fn new(value: &Value) -> Option<Self> {
+        match value {
+            Value::Obj(object) => Some(Self(Rc::downgrade(object))),
+            _ => None,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Value> {
+        self.0.upgrade().map(Value::Obj)
+    }
+}
+
 /// A native (Rust-implemented) function. It can only throw (via `Err`), never break/return/continue,
 /// so a plain `Result<Value, Value>` (Err = the thrown value) is the whole contract.
 pub type NativeFn = fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
@@ -786,17 +805,23 @@ pub enum Exotic {
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
-    /// An error object. Carries the captured call-stack frames as a preformatted string (the
+    /// An error object. Carries the captured call-stack frames as a list of names (the
     /// `\n    at <fn>` lines, empty when thrown at top level), snapshotted at construction; the
     /// `Error.prototype.stack` getter prepends the live `name: message` head. name/message live as
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
-    Error(Box<Rc<str>>),
+    /// `None` means capture was disabled, distinct from a captured stack with zero frames.
+    Error(Box<Option<ErrorFrames>>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
     Proxy(Box<ProxySlots>),
+    // These slots deliberately contribute no strong heap edges to cycle collection.
+    WeakRefObject(std::rc::Weak<RefCell<Object>>),
+    WeakRefSymbol(std::rc::Weak<SymbolData>),
 }
+
+pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
 
 impl Exotic {
     pub(crate) fn str_wrap(value: crate::lstr::LStr) -> Exotic {
@@ -807,7 +832,7 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Rc<str>) -> Exotic {
+    pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
         Exotic::Error(Box::new(stack))
     }
 }
@@ -940,6 +965,23 @@ impl Drop for Object {
             }
             state.dropping_promises.take();
         }
+        // A deeply nested acyclic object/array graph can own its entire chain through `props`.
+        // Drain those owners iteratively so dropping deep trees never overflows the native stack.
+        if self.props.has_drop_children() {
+            let props = std::mem::take(&mut self.props);
+            if let Some(queue) = state.dropping_props.borrow_mut().as_mut() {
+                queue.push(props);
+                return;
+            }
+            state.dropping_props.replace(Some(Vec::new()));
+            drop(props);
+            loop {
+                let next = state.dropping_props.borrow_mut().as_mut().unwrap().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            state.dropping_props.take();
+        }
     }
 }
 
@@ -955,6 +997,7 @@ struct GcRegistry {
 struct GcState {
     registry: RefCell<GcRegistry>,
     dropping_promises: RefCell<Option<Vec<Exotic>>>,
+    dropping_props: RefCell<Option<Vec<Props>>>,
     live: Cell<i64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
@@ -968,6 +1011,7 @@ thread_local! {
         }),
         live: Cell::new(0),
         dropping_promises: RefCell::new(None),
+        dropping_props: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

@@ -5282,6 +5282,7 @@ fn run_vm(
         };
     }
     loop {
+        i.poll_execution()?;
         chunk.record_inline_location(i, *pc, slots);
         let op = chunk.ops[*pc];
         *pc += 1;
@@ -5645,8 +5646,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v.clone())?;
+                set_element_key(i, &obj, &key, v.clone())?;
                 stack.push(v);
             }
             Op::SetElemDrop => {
@@ -5663,8 +5663,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::GetElemLocal(s) => {
                 let key = pop!();
@@ -5691,8 +5690,7 @@ fn run_vm(
                     }
                 }
                 let obj = slots[s as usize].clone();
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::UpdateProp(n, c, kind) => {
                 let obj = pop!();
@@ -5883,6 +5881,9 @@ fn run_vm(
                 stack.push(Value::Undefined);
             }
             Op::Jump(t) => {
+                if (t as usize) < *pc {
+                    i.check_interrupt()?;
+                }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
                     *pc = t as usize;
@@ -8984,8 +8985,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                     }
                 }
             } else {
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             if let Some(value) = retained {
                 unsafe { sp.write(value) };
@@ -9021,8 +9021,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                 }
             } else {
                 let object = local.clone();
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             Ok(())
         }
@@ -9278,6 +9277,31 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
+}
+
+/// Handle computed stores after the numeric probe. A string key needs
+/// no conversion, and an own writable data property wins OrdinarySet.
+#[inline]
+fn set_element_key(i: &mut Interp, obj: &Value, key: &Value, value: Value) -> Result<(), Abrupt> {
+    if let Value::Str(name) = key {
+        if let Value::Obj(o) = obj {
+            let mut b = o.borrow_mut();
+            if b.ic_plain.get()
+                && matches!(b.exotic, crate::value::Exotic::None)
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                if let Some(p) = b.props.get_mut(name) {
+                    if !p.accessor() && p.writable() {
+                        p.set_value(value);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        return i.set_member(obj, name, value);
+    }
+    let name = i.to_property_key(key)?;
+    i.set_member(obj, &name, value)
 }
 
 /// Computed keys have no fixed name to associate with a property IC. Borrow string
@@ -10223,8 +10247,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v.clone())?;
+            set_element_key(i, &obj, &key, v.clone())?;
             push!(v);
         }
         Op::SetElemDrop => {
@@ -10241,8 +10264,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::GetElemLocal(s) => {
             let key = pop!();
@@ -10269,8 +10291,7 @@ unsafe fn jit_exec_inner(
                 }
             }
             let obj = slots[s as usize].clone();
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::UpdateProp(n, c, kind) => {
             let obj = pop!();
@@ -10816,6 +10837,36 @@ pub(crate) unsafe extern "C" fn jit_pop_handler(
     sp
 }
 
+/// Called only at canonical bytecode boundaries. No slot expansion or stack mutation
+/// is needed: on interruption the normal throw epilogue owns all live operands.
+pub(crate) unsafe extern "C" fn jit_poll(
+    ctx: *mut crate::jit::JitCtx,
+    _pc: u32,
+    sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let ctx = &mut *ctx;
+    let i = &mut *ctx.interp;
+    #[cfg(test)]
+    if let Some(control) = &i.execution_control {
+        control.record_native_poll();
+    }
+    if let Err(error) = i.poll_execution() {
+        ctx.error = Some(error);
+        return crate::jit::SpFlag { sp, flag: 1 };
+    }
+    crate::jit::SpFlag { sp, flag: 0 }
+}
+
+/// Record an uncatchable termination abrupt completion on `ctx` (from a JIT loop safepoint).
+pub(crate) unsafe extern "C" fn jit_terminate(
+    ctx: *mut crate::jit::JitCtx,
+    _imm: u32,
+    sp: *mut Value,
+) -> *mut Value {
+    (*ctx).error = Some(Abrupt::Terminate);
+    sp
+}
+
 /// Throw routing: land on the innermost `try` handler (returning its code address and the
 /// unwound sp with the exception pushed), or (0, sp) to leave the function throwing.
 pub(crate) unsafe extern "C" fn jit_unwind(
@@ -10825,7 +10876,7 @@ pub(crate) unsafe extern "C" fn jit_unwind(
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
     // Only thrown completions are catchable; anything else propagates out.
-    if !matches!(ctx.error, Some(Abrupt::Throw(_))) {
+    if (*ctx.interp).execution_cancelled() || !matches!(ctx.error, Some(Abrupt::Throw(_))) {
         return crate::jit::SpFlag {
             sp: std::ptr::null_mut(),
             flag: sp as u64,

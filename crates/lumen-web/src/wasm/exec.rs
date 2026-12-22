@@ -149,6 +149,11 @@ pub trait Host {
         args: &[Val],
         results: &[ValType],
     ) -> Result<Vec<Val>, String>;
+
+    /// Whether the host has requested cooperative execution termination (e.g. `Worker.terminate()`).
+    fn is_interrupted(&self) -> bool {
+        false
+    }
 }
 
 // ---- label pre-scan ---------------------------------------------------------------------------
@@ -356,6 +361,9 @@ impl Store {
         if depth > 1024 {
             return Err("wasm: call stack exhausted".into());
         }
+        if host.is_interrupted() {
+            return Err("wasm: execution terminated".into());
+        }
         // Host functions run immediately; wasm functions run below, in their defining instance's
         // context. `inst`/`compiled` are cloned Rcs so the loop can borrow `self` (the store)
         // mutably for entity access without conflicting.
@@ -390,6 +398,7 @@ impl Store {
         let code = &compiled.code;
         let labels = &compiled.labels;
         let mut ip = 0;
+        let mut loop_steps: u32 = 0;
 
         loop {
             if ip >= code.len() {
@@ -440,13 +449,21 @@ impl Store {
                 }
                 0x0c => {
                     let l = read_uleb(code, &mut ip)? as usize;
-                    do_branch(&mut ctrl, &mut stack, &mut ip, l)?;
+                    if do_branch(&mut ctrl, &mut stack, &mut ip, l)? {
+                        loop_steps = loop_steps.wrapping_add(1);
+                        if loop_steps & 0x3f == 0 && host.is_interrupted() {
+                            return Err("wasm: execution terminated".into());
+                        }
+                    }
                 }
                 0x0d => {
                     let l = read_uleb(code, &mut ip)? as usize;
                     let cond = stack.pop().unwrap().i32();
-                    if cond != 0 {
-                        do_branch(&mut ctrl, &mut stack, &mut ip, l)?;
+                    if cond != 0 && do_branch(&mut ctrl, &mut stack, &mut ip, l)? {
+                        loop_steps = loop_steps.wrapping_add(1);
+                        if loop_steps & 0x3f == 0 && host.is_interrupted() {
+                            return Err("wasm: execution terminated".into());
+                        }
                     }
                 }
                 0x0e => {
@@ -462,7 +479,12 @@ impl Store {
                     } else {
                         default
                     };
-                    do_branch(&mut ctrl, &mut stack, &mut ip, l)?;
+                    if do_branch(&mut ctrl, &mut stack, &mut ip, l)? {
+                        loop_steps = loop_steps.wrapping_add(1);
+                        if loop_steps & 0x3f == 0 && host.is_interrupted() {
+                            return Err("wasm: execution terminated".into());
+                        }
+                    }
                 }
                 0x0f => {
                     // return
@@ -936,7 +958,7 @@ fn do_branch(
     stack: &mut Vec<Val>,
     ip: &mut usize,
     l: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if l >= ctrl.len() {
         return Err("wasm: branch depth out of range".into());
     }
@@ -956,7 +978,7 @@ fn do_branch(
     // Popping to (and including) the target frame; a loop keeps its own frame.
     ctrl.truncate(if is_loop { target_idx + 1 } else { target_idx });
     *ip = target_ip;
-    Ok(())
+    Ok(is_loop)
 }
 
 /// Parse a block's type immediate and return (param_count, result_count).

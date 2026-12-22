@@ -47,9 +47,41 @@ fn bun_password_sync_and_async() {
 
         const bcrypt = Bun.password.hashSync("secret", { algorithm: "bcrypt", cost: 4 });
         console.log("bcrypt", bcrypt.startsWith("$2b$04$"), Bun.password.verifySync("secret", bcrypt));
+        for (const prefix of ["$2a$", "$2x$", "$2y$"]) {
+          const alias = prefix + bcrypt.slice(4);
+          if (!Bun.password.verifySync("secret", alias, "bcrypt") ||
+              !await Bun.password.verify("secret", alias, "bcrypt")) {
+            console.log("failed bcrypt alias", prefix);
+          }
+        }
 
         const argon = await Bun.password.hash("secret", { algorithm: "argon2id", memoryCost: 32, timeCost: 1 });
         console.log("argon", argon.startsWith("$argon2id$v=19$m=32,t=1,p=1$"), await Bun.password.verify("secret", argon));
+        const algorithms = ["argon2id", "argon2i", "argon2d", "bcrypt"];
+        for (const algorithm of algorithms) {
+          const hash = algorithm === "bcrypt" ? bcrypt : Bun.password.hashSync("secret", {
+            algorithm, memoryCost: 32, timeCost: 1,
+          });
+          console.log(algorithm,
+            Bun.password.verifySync("secret", hash, algorithm),
+            await Bun.password.verify("secret", hash, algorithm),
+            Bun.password.verifySync("wrong", hash, algorithm),
+            await Bun.password.verify("wrong", hash, algorithm));
+
+          for (const other of [...algorithms, "unknown"]) {
+            if (other === algorithm) continue;
+            try {
+              Bun.password.verifySync("secret", hash, other);
+              console.log("missing throw", algorithm, other);
+            } catch (error) {
+              if (!(error instanceof TypeError)) throw error;
+            }
+            await Bun.password.verify("secret", hash, other).then(
+              () => console.log("missing rejection", algorithm, other),
+              error => { if (!(error instanceof TypeError)) throw error; },
+            );
+          }
+        }
         console.log("shape", typeof Bun.password.hash, typeof Bun.password.verifySync, typeof Bun.password.needsRehash);
       })();
     "#;
@@ -65,6 +97,10 @@ fn bun_password_sync_and_async() {
             "fixture true false",
             "bcrypt true true",
             "argon true true",
+            "argon2id true true false false",
+            "argon2i true true false false",
+            "argon2d true true false false",
+            "bcrypt true true false false",
             "shape function function undefined",
         ]
     );

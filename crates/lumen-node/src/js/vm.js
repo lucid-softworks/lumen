@@ -17,20 +17,15 @@
   const indirectEval = eval;
   const runInGlobal = (code) => (0, indirectEval)(code);
 
-  const contexts = new WeakSet();
+  const contexts = new WeakMap();
 
   // Build the `with`-scope proxy over a contextified sandbox (see file header).
   const proxyFor = (sandbox) =>
     new Proxy(sandbox, {
-      has() {
-        // Claim every name so all free identifiers resolve through this proxy.
-        return true;
-      },
-      get(target, key) {
-        if (key === Symbol.unscopables) return undefined;
-        if (key in target) return target[key];
-        return globalThis[key];
-      },
+      // Each free read invokes has twice and get for both @@unscopables
+      // and the name. Native traps avoid re-entering JS at each step.
+      has: __node.vmHas,
+      get: __node.vmGet,
       set(target, key, value) {
         target[key] = value;
         return true;
@@ -41,14 +36,18 @@
       },
     });
 
-  // `with (proxy) { return eval("<code>") }` — a *direct* eval whose argument is a baked-in string
-  // literal (the proxy's `has` claims every name, so a `code` *parameter* would itself be shadowed
-  // to undefined; a literal sidesteps that). The direct eval runs in the with-scope, so `code`'s
-  // free identifiers bind through the proxy. JSON.stringify escapes the source so it cannot break
-  // out of the literal.
-  const runWithSandbox = (code, sandbox) => {
-    const runner = new Function("_", "with (_) { return eval(" + JSON.stringify(code) + "); }");
-    return runner(proxyFor(sandbox));
+  // Keep declared names separate from ordinary sandbox properties, which
+  // subsequent scripts may shadow with lexical declarations.
+  const runWithSandbox = (code, sandbox, options) => {
+    let hook;
+    const load = options?.importModuleDynamically;
+    if (load !== undefined && load !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER) {
+      if (typeof load !== "function") throw new TypeError("Expected a dynamic import callback");
+      const referrer = options instanceof Script ? options : new Script(code, options);
+      hook = (specifier, opts) =>
+        load(specifier, referrer, opts?.with ?? {}, "evaluation");
+    }
+    return __node.vmRun(code, proxyFor(sandbox), sandbox, contexts.get(sandbox), hook);
   };
 
   const contextify = (sandbox) => {
@@ -56,12 +55,18 @@
     if (typeof sandbox !== "object" || sandbox === null) {
       throw new TypeError("The \"contextObject\" argument must be an object.");
     }
-    contexts.add(sandbox);
+    if (!contexts.has(sandbox)) contexts.set(sandbox, Object.create(null));
     return sandbox;
+  };
+
+  const execute = (options, run) => {
+    const timeout = options == null ? undefined : options.timeout;
+    return timeout === undefined ? run() : __node.vmTimeout(run, timeout);
   };
 
   class Script {
     constructor(code, options = {}) {
+      this.importModuleDynamically = options?.importModuleDynamically;
       this.code = code === undefined ? "undefined" : String(code);
       this.filename = (options && options.filename) || "evalmachine.<anonymous>";
       // Compile eagerly so a SyntaxError surfaces at construction, like Node. `new Function`
@@ -72,41 +77,53 @@
         if (e instanceof SyntaxError) throw e;
       }
     }
-    runInThisContext() {
-      return runInGlobal(this.code);
+    runInThisContext(options) {
+      return execute(options, () => runInGlobal(this.code));
     }
-    runInContext(contextifiedObject) {
+    runInContext(contextifiedObject, options) {
       if (!contexts.has(contextifiedObject)) {
         throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
       }
-      return runWithSandbox(this.code, contextifiedObject);
+      return execute(options, () => runWithSandbox(this.code, contextifiedObject, this));
     }
-    runInNewContext(sandbox) {
-      return runWithSandbox(this.code, contextify(sandbox));
+    runInNewContext(sandbox, options) {
+      return execute(options, () => runWithSandbox(this.code, contextify(sandbox), this));
     }
     createCachedData() {
       throw new Error("vm.Script.createCachedData is not supported in lumen");
     }
   }
 
-  const runInThisContext = (code) => runInGlobal(String(code));
+  const runInThisContext = (code, options) => execute(options, () => runInGlobal(String(code)));
   const createContext = (sandbox) => contextify(sandbox);
   const isContext = (sandbox) => contexts.has(sandbox);
-  const runInContext = (code, contextifiedObject) => {
+  const runInContext = (code, contextifiedObject, options) => {
     if (!contexts.has(contextifiedObject)) {
       throw new TypeError("The \"contextifiedObject\" argument must be a vm.Context.");
     }
-    return runWithSandbox(String(code), contextifiedObject);
+    return execute(options, () => runWithSandbox(String(code), contextifiedObject, options));
   };
-  const runInNewContext = (code, sandbox) => runWithSandbox(String(code), contextify(sandbox));
+  const runInNewContext = (code, sandbox, options) => execute(options, () => runWithSandbox(String(code), contextify(sandbox), options));
   const createScript = (code, options) => new Script(code, options);
 
-  // `compileFunction(code, params, options)` — a real function compiled from the body + named
-  // params via `new Function`. The `parsingContext`/`contextExtensions` options are not honored.
   const compileFunction = (code, params = [], options = {}) => {
-    const args = Array.isArray(params) ? params.slice() : [];
-    args.push(code === undefined ? "" : String(code));
-    return new Function(...args);
+    const extensions = options.contextExtensions === undefined ? [] : options.contextExtensions;
+    if (!Array.isArray(extensions)) throw new TypeError("contextExtensions must be an array");
+    let scopes = "";
+    for (let i = 0; i < extensions.length; i++) {
+      const obj = extensions[i];
+      if (obj === null || typeof obj !== "object") throw new TypeError("Expected a context extension object");
+      scopes += "with (this[" + i + "]) {";
+    }
+    const args = Array.isArray(params) ? params.map(String) : [];
+    const body = code === undefined ? "" : String(code);
+    // Validate parameters and body independently before embedding them in the factory.
+    const fn = new Function(...args, body);
+    if (!extensions.length) return fn;
+    // Keep the with scopes outside the function so strict bodies and local bindings work.
+    const factory = new Function(scopes + "return function(" + args.join(",") +
+      "\n) {\n" + body + "\n};" + "}".repeat(extensions.length));
+    return factory.call(extensions);
   };
 
   // Node returns a Promise of a memory estimate; lumen has no per-context measurement, so hand back

@@ -441,7 +441,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
 fn currency_fraction_digits(code: &str) -> u32 {
     match code {
         "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "VND" | "TWD" | "UGX" | "XOF" | "XAF" | "XPF"
-        | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" => 0,
+        | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" | "AFN" => 0,
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     }

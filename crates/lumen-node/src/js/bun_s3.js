@@ -10,15 +10,19 @@
 
   function credentials(options = {}) {
     const region = options.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "us-east-1";
-    const accessKeyId = options.accessKeyId || process.env.AWS_ACCESS_KEY_ID;
-    const secretAccessKey = options.secretAccessKey || process.env.AWS_SECRET_ACCESS_KEY;
-    const sessionToken = options.sessionToken || process.env.AWS_SESSION_TOKEN;
+    const anonymous = options.anonymous === true;
+    const accessKeyId = anonymous ? undefined : options.accessKeyId || process.env.AWS_ACCESS_KEY_ID;
+    const secretAccessKey = anonymous ? undefined : options.secretAccessKey || process.env.AWS_SECRET_ACCESS_KEY;
+    // An ambient token belongs to the environment's credential pair only.
+    const useEnvToken = !options.accessKeyId && !options.secretAccessKey && options.sessionToken === undefined;
+    const sessionToken = anonymous ? undefined : useEnvToken ? process.env.AWS_SESSION_TOKEN : options.sessionToken;
     const bucket = options.bucket || process.env.S3_BUCKET || process.env.AWS_BUCKET;
-    if (!accessKeyId || !secretAccessKey) return s3Error("ERR_S3_MISSING_CREDENTIALS", "S3 credentials are required");
+    if (!anonymous && (!accessKeyId || !secretAccessKey)) return s3Error("ERR_S3_MISSING_CREDENTIALS", "S3 credentials are required");
     if (!bucket) return s3Error("ERR_S3_INVALID_PATH", "S3 bucket is required");
     let endpoint;
     try { endpoint = new URL(options.endpoint || process.env.S3_ENDPOINT || `https://s3.${region}.amazonaws.com`); }
     catch (_) { return s3Error("ERR_S3_INVALID_ENDPOINT", "Invalid S3 endpoint"); }
+    if (anonymous) return { anonymous, region, bucket: String(bucket), endpoint };
     return { region, accessKeyId: String(accessKeyId), secretAccessKey: String(secretAccessKey), sessionToken, bucket: String(bucket), endpoint };
   }
 
@@ -43,12 +47,35 @@
     const time = timestamp(date), day = time.slice(0, 8), scope = `${day}/${config.region}/s3/aws4_request`;
     const url = objectUrl(config, key), host = url.host;
     for (const [name, value] of Object.entries(options.query || {})) if (value !== undefined) url.searchParams.set(name, String(value));
+    if (config.anonymous) {
+      if (presign || (method !== "GET" && method !== "HEAD")) {
+        throw s3Error("ERR_S3_MISSING_CREDENTIALS", "S3 credentials are required for this operation");
+      }
+      return { url: url.href.replace(/\+/g, "%20"), headers: {} };
+    }
     const headers = { host };
+    if (presign && method === "PUT") {
+      const { contentLength, ContentLength } = options;
+      const length = contentLength === undefined ? ContentLength : contentLength;
+      if (length !== undefined) {
+        if (!Number.isSafeInteger(length) || length < 0 ||
+            (ContentLength !== undefined && ContentLength !== length)) {
+          throw s3Error("ERR_S3_INVALID_SIGNATURE", "Expected a single non-negative integer content length");
+        }
+        headers["content-length"] = String(length);
+      }
+    }
     if (options.type) headers["content-type"] = String(options.type);
     if (options.acl) headers["x-amz-acl"] = String(options.acl);
     if (config.sessionToken && !presign) headers["x-amz-security-token"] = config.sessionToken;
     const payloadHash = presign ? "UNSIGNED-PAYLOAD" : hexHash(payload);
     if (!presign) { headers["x-amz-content-sha256"] = payloadHash; headers["x-amz-date"] = time; }
+    // Reuse the payload digest for the signed S3 checksum. Object Lock
+    // requires a checksum in addition to the SigV4 payload hash.
+    if (!presign && method === "PUT") {
+      headers["x-amz-checksum-sha256"] = Buffer.from(payloadHash, "hex").toString("base64");
+      headers["x-amz-sdk-checksum-algorithm"] = "SHA256";
+    }
     const headerNames = Object.keys(headers).sort();
     const signedHeaders = headerNames.join(";");
     const canonicalHeaders = headerNames.map(name => `${name}:${String(headers[name]).trim().replace(/\s+/g, " ")}\n`).join("");

@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use lumen_host::{ops, CompletionSender, Ctx, Extension, TaskId, TaskRegistry, Value};
 
@@ -59,13 +59,105 @@ enum ToMain {
 pub(crate) struct WorkerRegistry {
     next: u64,
     workers: HashMap<u64, WorkerEntry>,
+    broadcasts: BroadcastHub,
+    subscriptions: HashMap<TaskId, Arc<Subscription>>,
+    realm: u64,
+}
+
+// A runtime and its descendants share only Send handles. Weak entries let
+// dropping a worker release its subscriptions even without explicit close().
+type BroadcastHub = Arc<Mutex<Vec<Weak<Subscription>>>>;
+
+struct Subscription {
+    realm: u64,
+    name: String,
+    sender: CompletionSender,
+    task: TaskId,
+}
+
+fn subscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Str(name), callback, ..] = args else {
+        return Err(ctx.make_error("TypeError", "invalid broadcast subscription"));
+    };
+    let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| unreachable!("updates only"),
+        "MESSAGEPORT",
+    )?;
+    let tasks = ctx.host_mut::<TaskRegistry>().unwrap();
+    tasks.set_unref(task);
+    let reg = registry(ctx);
+    let sub = Arc::new(Subscription {
+        realm: reg.realm,
+        name: name.to_string(),
+        sender,
+        task,
+    });
+    let mut hub = reg.broadcasts.lock().unwrap();
+    hub.retain(|entry| entry.strong_count() > 0);
+    hub.push(Arc::downgrade(&sub));
+    reg.subscriptions.insert(task, sub);
+    Ok(Value::Num(task as f64))
+}
+
+fn unsubscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(Value::Num(id)) = args.first() {
+        let task = *id as TaskId;
+        if registry(ctx).subscriptions.remove(&task).is_some() {
+            let entry = ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+            if let Some(entry) = entry {
+                entry.scope.destroy(ctx)?;
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn broadcast(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Num(id), data, ..] = args else {
+        return Ok(Value::Undefined);
+    };
+    let reg = registry(ctx);
+    let Some(source) = reg.subscriptions.get(&(*id as TaskId)) else {
+        return Ok(Value::Undefined);
+    };
+    // The web implementation already dispatches to local peers.
+    let peers: Vec<_> = reg
+        .broadcasts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|peer| peer.realm != source.realm && peer.name == source.name)
+        .collect();
+    if peers.is_empty() {
+        return Ok(Value::Undefined);
+    }
+    let bytes = Arc::new(
+        ctx.typed_array_bytes(data)
+            .ok_or_else(|| ctx.make_error("TypeError", "invalid broadcast data"))?,
+    );
+    for peer in peers {
+        let bytes = bytes.clone();
+        peer.sender.post(peer.task, false, move |ctx, callback| {
+            let data = ctx.make_uint8array(&bytes)?;
+            ctx.invoke(callback, Value::Undefined, &[data]).map(|_| ())
+        });
+    }
+    Ok(Value::Undefined)
 }
 
 struct WorkerEntry {
     /// `None` once terminated (dropping the sender unblocks the worker's inbox receive).
     to_worker: Option<Sender<ToWorker>>,
     dispatch: Value,
+    /// Graceful loop stop (set by `self.close()`, `process.exit()`, and `terminate()`).
     stop: Arc<AtomicBool>,
+    /// Forceful engine interrupt (set by `terminate()` and `process.exit()`, NOT `self.close()`).
+    interrupt: Arc<AtomicBool>,
     /// Whether this worker's main-side inbox keeps the main loop alive (`worker.unref()` clears).
     keep_alive: bool,
     /// The currently armed inbox task, so `setRef` can re-mark it in flight.
@@ -91,12 +183,13 @@ struct MainInboxResult {
 
 /// What the spawned thread needs to build and run the worker realm.
 struct WorkerSpec {
+    broadcasts: BroadcastHub,
     /// The entry: a path, or the source itself when `is_eval`.
     entry: String,
     is_module: bool,
     is_node: bool,
     is_eval: bool,
-    /// Structured-clone bytes of `{ workerData, argv, env, envData, entry }` (node mode).
+    /// Structured-clone bytes of the web or Node worker initialization options.
     init: Option<Vec<u8>>,
     thread_id: u64,
 }
@@ -106,12 +199,19 @@ struct WorkerSpec {
 /// `("message", u8array)`, `("error", string)`, or `("exit", code)`. `opts` (node mode):
 /// `{ node: true, eval: bool, init: Uint8Array }`.
 pub(crate) fn op_worker_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
-    op_worker_spawn_with(ctx, args, |spec, to_worker_rx, to_main_tx, stop| {
-        std::thread::Builder::new()
-            .name(format!("lumen-worker-{}", spec.thread_id))
-            .spawn(move || run_worker(spec, to_worker_rx, to_main_tx, stop))
-            .map(drop)
-    })
+    op_worker_spawn_with(
+        ctx,
+        args,
+        |spec, to_worker_rx, to_main_tx, stop, interrupt| {
+            std::thread::Builder::new()
+                .name(format!("lumen-worker-{}", spec.thread_id))
+                // Nested CommonJS loads recurse through both Rust and JS. Reserve
+                // enough address space for the interpreter depth guard to run.
+                .stack_size(if cfg!(debug_assertions) { 512 } else { 64 } * 1024 * 1024)
+                .spawn(move || run_worker(spec, to_worker_rx, to_main_tx, stop, interrupt))
+                .map(drop)
+        },
+    )
 }
 
 fn op_worker_spawn_with(
@@ -121,6 +221,7 @@ fn op_worker_spawn_with(
         WorkerSpec,
         Receiver<ToWorker>,
         Sender<ToMain>,
+        Arc<AtomicBool>,
         Arc<AtomicBool>,
     ) -> std::io::Result<()>,
 ) -> Result<Value, Value> {
@@ -150,9 +251,11 @@ fn op_worker_spawn_with(
     let (to_worker_tx, to_worker_rx) = channel::<ToWorker>();
     let (to_main_tx, to_main_rx) = channel::<ToMain>();
     let stop = Arc::new(AtomicBool::new(false));
+    let interrupt = Arc::new(AtomicBool::new(false));
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
 
     let spec = WorkerSpec {
+        broadcasts: registry(ctx).broadcasts.clone(),
         entry,
         is_module,
         is_node,
@@ -161,8 +264,14 @@ fn op_worker_spawn_with(
         thread_id,
     };
     // An early worker message can wait in the channel until the inbox is armed.
-    launch(spec, to_worker_rx, to_main_tx, Arc::clone(&stop))
-        .map_err(|e| ctx.make_error("Error", format!("cannot spawn worker thread: {e}")))?;
+    launch(
+        spec,
+        to_worker_rx,
+        to_main_tx,
+        Arc::clone(&stop),
+        Arc::clone(&interrupt),
+    )
+    .map_err(|e| ctx.make_error("Error", format!("cannot spawn worker thread: {e}")))?;
 
     let id = {
         let reg = registry(ctx);
@@ -174,6 +283,7 @@ fn op_worker_spawn_with(
                 to_worker: Some(to_worker_tx),
                 dispatch,
                 stop,
+                interrupt,
                 keep_alive: true,
                 inbox_task: None,
             },
@@ -211,7 +321,7 @@ mod launch_tests {
             callback,
         ];
 
-        let error = match op_worker_spawn_with(ctx, &args, |_, _, _, _| {
+        let error = match op_worker_spawn_with(ctx, &args, |_, _, _, _, _| {
             Err(std::io::Error::other("simulated launch error"))
         }) {
             Err(error) => error,
@@ -259,6 +369,7 @@ pub(crate) fn op_worker_terminate(
     };
     if let Some(w) = registry(ctx).workers.get_mut(&id) {
         w.stop.store(true, Ordering::SeqCst);
+        w.interrupt.store(true, Ordering::SeqCst);
         w.to_worker = None; // drops the sender, unblocking the worker's inbox receive
     }
     Ok(Value::Undefined)
@@ -357,7 +468,10 @@ fn decode_main_inbox(
 /// code, and the inbox ref bookkeeping (Node's parentPort ref semantics).
 struct WorkerSelf {
     to_main: Sender<ToMain>,
+    /// Graceful loop stop (cancels queued turns after the current synchronous turn finishes).
     stop: Arc<AtomicBool>,
+    /// Forceful engine interrupt (unwinds active JS/Wasm immediately).
+    interrupt: Arc<AtomicBool>,
     exit_code: Option<i32>,
     /// Whether the armed inbox keeps the worker loop alive. Web workers: always (a worker waits
     /// for messages until closed). Node workers: only while parentPort has a 'message' listener.
@@ -372,12 +486,18 @@ fn run_worker(
     to_worker_rx: Receiver<ToWorker>,
     to_main_tx: Sender<ToMain>,
     stop: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
 ) {
     let mut rt = Runtime::new();
+    let reg = registry(rt.engine().ctx());
+    reg.broadcasts = spec.broadcasts.clone();
+    reg.realm = spec.thread_id;
+    rt.engine().set_interrupt_flag(Arc::clone(&interrupt));
     lumen_host::install(rt.engine(), &[worker_scope_extension()]);
     rt.engine().ctx().op_state().put(WorkerSelf {
         to_main: to_main_tx.clone(),
         stop: Arc::clone(&stop),
+        interrupt: Arc::clone(&interrupt),
         exit_code: None,
         keep_alive: !spec.is_node,
         inbox_task: None,
@@ -386,14 +506,16 @@ fn run_worker(
     // The per-realm bootstrap: DedicatedWorkerGlobalScope for web workers, the worker_threads
     // wiring (parentPort/workerData/threadId/process patches) for node workers. Evaluated only in
     // worker realms, so it lives here rather than in the shared glue.
-    let boot = if spec.is_node {
+    if spec.init.is_some() || spec.is_node {
         let ctx = rt.engine().ctx();
         let global = ctx.global_this();
-        let _ = ctx.set_member(
-            &global,
-            "__lumenWorkerThreadId",
-            Value::Num(spec.thread_id as f64),
-        );
+        if spec.is_node {
+            let _ = ctx.set_member(
+                &global,
+                "__lumenWorkerThreadId",
+                Value::Num(spec.thread_id as f64),
+            );
+        }
         if let Some(bytes) = &spec.init {
             match ctx.make_uint8array(bytes) {
                 Ok(arr) => {
@@ -406,12 +528,21 @@ fn run_worker(
                 }
             }
         }
+    }
+    let boot = if spec.is_node {
         NODE_WORKER_SCOPE_JS
     } else {
         WORKER_SCOPE_JS
     };
     if rt.engine().eval(boot, false).is_err() {
-        let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        if !interrupt.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error("worker scope bootstrap failed".into()));
+        }
+        let _ = to_main_tx.send(ToMain::Exited(1));
+        return;
+    }
+
+    if interrupt.load(Ordering::SeqCst) {
         let _ = to_main_tx.send(ToMain::Exited(1));
         return;
     }
@@ -442,22 +573,26 @@ fn run_worker(
         rt.eval_worker_entry(&source, &spec.entry, spec.is_module)
     };
     if let Err(e) = entry_result {
-        let _ = to_main_tx.send(ToMain::Error(e));
-        if spec.is_node {
-            // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
-            let _ = to_main_tx.send(ToMain::Exited(1));
-            return;
+        if !interrupt.load(Ordering::SeqCst) {
+            let _ = to_main_tx.send(ToMain::Error(e));
+            if spec.is_node {
+                // Node: an entry that throws kills the worker ('error', then 'exit' with code 1).
+                let _ = to_main_tx.send(ToMain::Exited(1));
+                return;
+            }
         }
     }
 
-    // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
-    // inbox unref'd, until nothing else is pending (a natural exit).
-    if let Err(error) = arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx }) {
-        rt.report_uncaught(&error);
-        let _ = to_main_tx.send(ToMain::Exited(1));
-        return;
+    if !stop.load(Ordering::SeqCst) {
+        // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
+        // inbox unref'd, until nothing else is pending (a natural exit).
+        if let Err(error) = arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx }) {
+            rt.report_uncaught(&error);
+            let _ = to_main_tx.send(ToMain::Exited(1));
+            return;
+        }
+        rt.run_worker_loop(&stop);
     }
-    rt.run_worker_loop(&stop);
 
     let code = rt
         .engine()
@@ -465,7 +600,11 @@ fn run_worker(
         .op_state()
         .get::<WorkerSelf>()
         .and_then(|w| w.exit_code)
-        .unwrap_or(if stop.load(Ordering::SeqCst) { 1 } else { 0 });
+        .unwrap_or(if interrupt.load(Ordering::SeqCst) {
+            1
+        } else {
+            0
+        });
     let _ = to_main_tx.send(ToMain::Exited(code));
 }
 
@@ -555,13 +694,14 @@ fn op_wself_close(ctx: &mut Ctx, _t: Value, _args: &[Value]) -> Result<Value, Va
     Ok(Value::Undefined)
 }
 
-/// `__wself.exit(code)` — node `process.exit(code)` inside a worker: record the code and stop the
-/// loop (cooperatively — the current synchronous JS runs to its end first; see the module docs).
+/// `__wself.exit(code)` — node `process.exit(code)` inside a worker: record the code and stop
+/// immediately via the worker's interrupt flag.
 fn op_wself_exit(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let code = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as i32;
     if let Some(w) = ctx.host_mut::<WorkerSelf>() {
         w.exit_code = Some(code);
         w.stop.store(true, Ordering::SeqCst);
+        w.interrupt.store(true, Ordering::SeqCst);
     }
     Ok(Value::Undefined)
 }
@@ -627,6 +767,9 @@ pub(crate) fn extension() -> Extension {
         namespaces: &[(
             "__worker",
             ops![
+                "subscribe" (2) => subscribe,
+                "unsubscribe" (1) => unsubscribe,
+                "broadcast" (2) => broadcast,
                 "spawn" (4) => op_worker_spawn,
                 "post" (2) => op_worker_post,
                 "terminate" (1) => op_worker_terminate,
@@ -655,6 +798,15 @@ const WORKER_JS: &str = r#"
   const serialize = globalThis.__serializeForClone;
   const deserialize = globalThis.__deserializeClone;
 
+  // The worker channel carries diagnostics as text. Rebuild standard
+  // exceptions in the parent realm without looking up arbitrary globals.
+  const errorTypes = { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError };
+  function workerError(message) {
+    const match = /^(?:Uncaught )?([A-Za-z]+Error|Error): ([\s\S]*)$/.exec(message);
+    if (!match || !Object.prototype.hasOwnProperty.call(errorTypes, match[1])) return undefined;
+    return new errorTypes[match[1]](match[2]);
+  }
+
   class Worker extends EventTarget {
     #id;
     #terminated = false;
@@ -665,7 +817,14 @@ const WORKER_JS: &str = r#"
       const isModule = options.type === "module";
       let path = String(scriptURL);
       if (path.startsWith("file://")) path = path.slice(7);
-      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args)).id;
+      const name = options.name;
+      const value = options.preload;
+      const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];
+      for (const path of preload) {
+        if (typeof path !== "string" || !path) throw new TypeError("Worker preload expects module paths");
+      }
+      const init = serialize({name: name === undefined ? "" : String(name), data: options.data, preload});
+      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args), {init}).id;
     }
     postMessage(message, _transfer) {
       if (this.#terminated) return;
@@ -693,7 +852,7 @@ const WORKER_JS: &str = r#"
         catch { this.#fire("messageerror", new MessageEvent("messageerror", {})); return; }
         this.#fire("message", new MessageEvent("message", { data }));
       } else if (kind === "error") {
-        this.#fire("error", new ErrorEvent("error", { message: args[0] }));
+        this.#fire("error", new ErrorEvent("error", { message: args[0], error: workerError(args[0]) }));
       } else if (kind === "exit") {
         this.#terminated = true;
       }
@@ -720,6 +879,11 @@ const WORKER_SCOPE_JS: &str = r#"
   delete globalThis.__wself;
   const serialize = globalThis.__serializeForClone;
   const deserialize = globalThis.__deserializeClone;
+
+  const init = deserialize(globalThis.__lumenWorkerInit);
+  delete globalThis.__lumenWorkerInit;
+  globalThis.name = init.name;
+  Object.defineProperty(Worker, "data", {value: init.data, enumerable: true});
 
   // The global scope acts as an EventTarget for message/messageerror/error.
   const target = new EventTarget();
@@ -748,6 +912,10 @@ const WORKER_SCOPE_JS: &str = r#"
 
   // A worker-side uncaught error propagates to the parent's Worker.onerror.
   globalThis.onerror = (message) => { report(String(message)); return true; };
+
+  // Load plugins in the new realm, after worker globals and before the entry.
+  // Relative preload paths use the same cwd-based require as the worker.
+  for (const path of init.preload ?? []) require(path);
 })();
 "#;
 
@@ -784,6 +952,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let spec = WorkerSpec {
+            broadcasts: BroadcastHub::default(),
             entry,
             is_module: true,
             is_node: false,
@@ -794,9 +963,18 @@ mod tests {
         let (to_worker_tx, to_worker_rx) = channel();
         let (to_main_tx, to_main_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker =
-            std::thread::spawn(move || run_worker(spec, to_worker_rx, to_main_tx, worker_stop));
+        let worker_interrupt = Arc::clone(&interrupt);
+        let worker = std::thread::spawn(move || {
+            run_worker(
+                spec,
+                to_worker_rx,
+                to_main_tx,
+                worker_stop,
+                worker_interrupt,
+            )
+        });
 
         let deadline = Duration::from_secs(5);
         let online = to_main_rx.recv_timeout(deadline);

@@ -493,7 +493,11 @@ pub struct JitCtx {
     pub stack_limit: *mut Value,
     #[cfg(lumen_jit)]
     pub(crate) arguments: Option<Box<kernels::arguments::Pending>>,
+    /// Points at `Interp::interrupt_ptr`'s target (`AtomicBool` byte): checked at loop back-edges.
+    pub interrupt_flag: *const u8,
 }
+
+pub(crate) const JIT_CTX_INTERRUPT_OFF: usize = std::mem::offset_of!(JitCtx, interrupt_flag);
 
 impl JitCtx {
     /// Enter a Rust helper that expects ordinary 16-byte `Value` slots. Packed slots expand
@@ -560,6 +564,8 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::jit_get_elem as *const () as usize,
         crate::bytecode::jit_probe_outer as *const () as usize,
         crate::bytecode::array_iterator_step::jit_step as *const () as usize,
+        crate::bytecode::jit_terminate as *const () as usize,
+        crate::bytecode::jit_poll as *const () as usize,
     ]
 }
 
@@ -734,7 +740,36 @@ pub const H_GET_ELEM: usize = 31;
 pub const H_PROBE_OUTER: usize = 32;
 #[cfg(lumen_x64)]
 pub const H_ITER_STEP: usize = 33;
-pub const N_HELPERS: usize = 34;
+pub const H_TERMINATE: usize = 34;
+pub const H_POLL: usize = 35;
+pub const N_HELPERS: usize = 36;
+
+/// Mark destinations because comparison fusions can consume a conditional jump.
+/// Entry covers direct native calls, including recursion without a backwards branch.
+fn poll_sites(ops: &[crate::bytecode::Op], interruptible: bool) -> Vec<bool> {
+    use crate::bytecode::Op;
+    let mut sites = vec![false; ops.len()];
+    if interruptible && !ops.is_empty() {
+        // Entry is emitted separately before any whole-function optimization.
+        for (pc, op) in ops.iter().enumerate() {
+            match *op {
+                Op::Jump(t)
+                | Op::JumpIfFalse(t)
+                | Op::JumpIfFalsePeek(t)
+                | Op::JumpIfTruePeek(t)
+                | Op::JumpIfNotNullishPeek(t)
+                | Op::InlineGuard(_, t)
+                | Op::PushHandler(t)
+                    if t as usize <= pc =>
+                {
+                    sites[t as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
+}
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -1655,6 +1690,13 @@ pub fn compile(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(u32::MAX);
+    // Loop-spanning regions have private backedges that bypass bytecode labels.
+    let polls = poll_sites(ops, ilayout.interruptible);
+    let template_fast = if ilayout.interruptible {
+        template_fast & !(1 << 15)
+    } else {
+        template_fast
+    };
     // Complex regions can consume inline call setup. Numeric-only regions preserve it.
     let fast = if chunk.has_inline_closures() {
         template_fast & !(1 << 15)
@@ -1711,6 +1753,7 @@ pub fn compile(
     // miss materializes its snapshot and enters ordinary bytecode here without repeating them.
     let scheduler_plain_dispatch = has_active_null_dispatch.then(|| a.new_label());
     let l_unwind = a.new_label();
+    let l_interrupt = a.new_label();
     let l_ret_ok = a.new_label();
     let l_ret_throw = a.new_label();
     // The direct-call teardown stub (one per chunk, `bl`-reached; emitted after the epilogues).
@@ -1838,6 +1881,9 @@ pub fn compile(
             a.bind(write_fallback_labels[pc]);
             continue;
         }
+        if ilayout.interruptible && (pc == 0 || polls[pc]) {
+            emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+        }
         if matches!(op, Op::LoadName(..)) && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
             if let Some(end) =
                 kernels::math_expr::emit(&mut a, &kernels::Source(chunk), pc, &pc_labels)
@@ -1882,7 +1928,7 @@ pub fn compile(
         }
         // Probe once on entry. A failed guard must resume the original loop
         // without retrying on each backedge after partial progress.
-        if let Some(jump) = latches[pc] {
+        if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
             let source = kernels::Source(chunk);
             retry_labels[pc] = a.new_label();
             if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
@@ -1920,14 +1966,14 @@ pub fn compile(
             a.bind(miss);
         }
         let source = kernels::Source(chunk);
-        if matches!(op, Op::GetIter) {
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
             kernels::pair::emit(&mut a, &source, &pc_labels, pc, &mut pair_plans);
         }
         if matches!(op, Op::LoadLocal(s) if Some(*s) == chunk.virtual_arguments()) {
             kernels::arguments::emit(&mut a, &pc_labels, pc, l_unwind);
             targeted[pc + 2] = true;
         }
-        if !chunk.has_inline_closures() {
+        if !ilayout.interruptible && !chunk.has_inline_closures() {
             mixed_loop::try_emit(
                 &mut a,
                 chunk,
@@ -1954,7 +2000,7 @@ pub fn compile(
         // A declined guard falls through to the original templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
-        if let Some(exit) = regexp_exec_loop_exit(ops, pc) {
+        if let Some(exit) = regexp_exec_loop_exit(ops, pc).filter(|_| !ilayout.interruptible) {
             if std::env::var_os("LUMEN_JIT_REGIONLOG").is_some() {
                 eprintln!("[jit-region] head {pc}: regexp exec loop -> {exit}");
             }
@@ -2331,7 +2377,9 @@ pub fn compile(
             ) = (op, ops.get(pc + 1))
             {
                 let cond_pc = *cond_pc as usize;
-                if let Some(Op::JumpIfFalse(false_pc)) = ops.get(cond_pc) {
+                if let Some(Op::JumpIfFalse(false_pc)) =
+                    ops.get(cond_pc).filter(|_| !polls[cond_pc])
+                {
                     emit_eq_inline(
                         &mut a,
                         layout,
@@ -2458,6 +2506,11 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
+                if (*t as usize) <= pc {
+                    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
+                    a.ldrb_imm(16, 16, 0);
+                    a.cbnz(16, false, l_interrupt);
+                }
                 if (*t as usize) < pc && chunk.has_affine_loop(pc) {
                     a.mov(0, 19);
                     a.movz(1, pc as u32, 0);
@@ -3867,6 +3920,15 @@ pub fn compile(
     // safe about it).
     emit_helper(&mut a, H_RETURN, 0);
     a.b(l_ret_ok);
+
+    // ---- interrupt: record uncatchable termination and exit immediately ----
+    a.bind(l_interrupt);
+    a.mov(0, 19);
+    a.movz(1, 0, 0);
+    a.mov(2, 20);
+    a.ldr_imm(16, 21, (H_TERMINATE * 8) as u32);
+    a.blr(16);
+    a.b(l_ret_throw);
 
     // ---- unwind: route a throw to the innermost try handler, or out ----
     a.bind(l_unwind);
@@ -22166,6 +22228,11 @@ fn emit_loop_chain(
         cond_virgins.clone()
     );
     emit_pass!(0..plan.cond_len, exit_b, all_virgins.clone());
+    let bail_interrupt = a.new_label();
+    // x16/x17 hold resident receiver pointers across emit_loop_chain; use x9 scratch.
+    a.ldr_imm(9, 19, JIT_CTX_INTERRUPT_OFF as u32);
+    a.ldrb_imm(9, 9, 0);
+    a.cbnz(9, false, bail_interrupt);
     a.b(body_l);
 
     // ---- exits and bails -------------------------------------------------------------------
@@ -22206,6 +22273,12 @@ fn emit_loop_chain(
         restore_ext(a);
     }
     a.b(pc_labels[plan.exit_pc]);
+    a.bind(bail_interrupt);
+    emit_flush(a, &all_virgins);
+    if plan.uses_ext {
+        restore_ext(a);
+    }
+    a.b(pc_labels[plan.jump_pc]);
     if plan.uses_ext {
         a.bind(pre_fail);
         restore_ext(a);
@@ -22515,6 +22588,7 @@ pub fn run(
         this_val,
         slots: slots.as_mut_ptr(),
         arguments,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22934,6 +23008,7 @@ unsafe fn run_moved_inner(
         slots: slots_ptr,
         #[cfg(lumen_jit)]
         arguments: None,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         #[cfg(target_arch = "x86_64")]
         stack_limit: if legacy.is_none() {
             slots_ptr.wrapping_add(FRAME_BUF)

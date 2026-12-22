@@ -30,6 +30,15 @@ fn main() {
     run_case(&mut bench, "packed/store-4096", packed, "packedStore()");
     run_case(&mut bench, "packed/length-10k", packed, "packedLength()");
 
+    // Keep allocation and fill identical so the cost of sealing stays visible.
+    let fill = concat!(
+        "function fill(seal){var sum=0;for(var i=1;i<=256;i++){",
+        "var a=new Array(i).fill(i);if(seal)Object.seal(a);sum+=a[i-1];}",
+        "if(sum!==32896)throw Error('fill checksum');return sum;}",
+    );
+    run_case(&mut bench, "packed/fill-256", fill, "fill(false)");
+    run_case(&mut bench, "packed/fill-seal-256", fill, "fill(true)");
+
     let queue = concat!(
         "function queue(){var q=[];for(var i=0;i<256;i++)q.push(i);var sum=0;",
         "for(var i=0;i<4096;i++){q.push(i);sum+=q.shift();}return sum;}",

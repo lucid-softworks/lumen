@@ -30,6 +30,22 @@ function formEncode(list) {
   return list.map(([k, v]) => `${enc(k)}=${enc(v)}`).join("&");
 }
 
+const searchParamsIteratorPrototype = Iterator.prototype;
+
+function searchParamsIterator(params, kind) {
+  let index = 0;
+  return {
+    __proto__: searchParamsIteratorPrototype,
+    next() {
+      // Mutations, including assigning URL.search, may replace the list between steps.
+      const list = params._list;
+      if (index >= list.length) return { value: undefined, done: true };
+      const [name, value] = list[index++];
+      return { value: kind === "key" ? name : kind === "value" ? value : [name, value], done: false };
+    },
+  };
+}
+
 class URLSearchParams {
   constructor(init = "") {
     this._list = [];
@@ -38,15 +54,25 @@ class URLSearchParams {
       this._list = formDecode(init);
     } else if (init instanceof URLSearchParams) {
       this._list = init._list.map((p) => [...p]);
-    } else if (Array.isArray(init)) {
-      for (const pair of init) {
-        if (!pair || pair.length !== 2) {
-          throw new TypeError("URLSearchParams: each init pair needs exactly two items");
+    } else if (init && (typeof init === "object" || typeof init === "function")) {
+      const iterator = init[Symbol.iterator];
+      if (iterator == null) {
+        for (const k of Object.keys(init)) this._list.push([k, String(init[k])]);
+      } else {
+        // Reuse the retrieved method with its original receiver.
+        const entries = { [Symbol.iterator]: () => Reflect.apply(iterator, init, []) };
+        for (const pair of entries) {
+          const tuple = [];
+          if (pair !== null && (typeof pair === "object" || typeof pair === "function")) {
+            // Convert each item before advancing the iterator, which can mutate it.
+            for (const item of pair) tuple.push(String(item));
+          }
+          if (tuple.length !== 2) {
+            throw new TypeError("URLSearchParams: each init pair needs exactly two items");
+          }
+          this._list.push(tuple);
         }
-        this._list.push([String(pair[0]), String(pair[1])]);
       }
-    } else if (init && typeof init === "object") {
-      for (const k of Object.keys(init)) this._list.push([k, String(init[k])]);
     }
   }
   _changed() {
@@ -96,16 +122,19 @@ class URLSearchParams {
     this._changed();
   }
   forEach(fn, thisArg) {
-    for (const [k, v] of [...this._list]) fn.call(thisArg, v, k, this);
+    for (let index = 0; index < this._list.length; index++) {
+      const [name, value] = this._list[index];
+      fn.call(thisArg, value, name, this);
+    }
   }
-  *entries() {
-    yield* this._list.map((p) => [...p]);
+  entries() {
+    return searchParamsIterator(this, "entry");
   }
-  *keys() {
-    for (const [k] of this._list) yield k;
+  keys() {
+    return searchParamsIterator(this, "key");
   }
-  *values() {
-    for (const [, v] of this._list) yield v;
+  values() {
+    return searchParamsIterator(this, "value");
   }
   [Symbol.iterator]() {
     return this.entries();

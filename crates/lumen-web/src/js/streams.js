@@ -320,21 +320,47 @@ class ReadableStream {
     return Promise.resolve(undefined);
   }
   async pipeTo(dest, options = {}) {
+    const signal = options.signal;
+    if (signal !== undefined && !(signal instanceof AbortSignal)) {
+      throw new TypeError("signal must be an AbortSignal");
+    }
     const reader = this.getReader();
-    const writer = dest.getWriter();
+    let writer;
+    // Let the remaining synchronous abort listeners satisfy an outstanding
+    // read. Otherwise wake just this pipe's read without consuming a chunk.
+    const interruptRead = () => queueMicrotask(() => {
+      const pending = reader._readRequests.shift();
+      if (pending) pending.resolve({ done: true });
+    });
     try {
-      for (;;) {
+      writer = dest.getWriter();
+      signal?.addEventListener("abort", interruptRead);
+      // Inspect the destination before the first read can dequeue a chunk.
+      if (dest._state === "closed" || dest._state === "errored" || dest._state === "erroring") {
+        const reason = dest._state === "closed"
+          ? new TypeError("WritableStream is already closed") : dest._storedError;
+        if (!options.preventCancel) await reader.cancel(reason);
+        throw reason;
+      }
+      while (!signal?.aborted) {
         const { value, done } = await reader.read();
         if (done) break;
         await writer.write(value);
       }
+      if (signal?.aborted) {
+        if (!options.preventCancel) await reader.cancel(signal.reason);
+        throw signal.reason;
+      }
       if (!options.preventClose) await writer.close();
     } catch (e) {
-      if (!options.preventAbort) await writer.abort(e).catch(() => {});
+      if (writer && dest._state === "writable" && !options.preventAbort) {
+        await writer.abort(e).catch(() => {});
+      }
       throw e;
     } finally {
+      signal?.removeEventListener("abort", interruptRead);
       reader.releaseLock();
-      writer.releaseLock();
+      if (writer) writer.releaseLock();
     }
   }
   pipeThrough(transform, options = {}) {

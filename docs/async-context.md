@@ -99,8 +99,9 @@ objects. An I/O operation can expose additional internal promises, and resource 
 counts can differ. Callback-style filesystem operations retain their existing `nextTick` wrappers
 rather than exposing Node's `FSREQCALLBACK` object.
 
-`nextTick` retains Lumen's existing callback-queue scheduling. Its ordering relative to promise
-checkpoints differs from Node's priority queue. Context capture is independent of that ordering.
+`nextTick` uses a separate priority queue in the CLI. Embedders using `Runtime::new` retain
+callback-queue scheduling, whose ordering relative to promise checkpoints can differ from Node.
+Both queues capture context when callbacks are registered.
 
 Accepted socket callbacks inherit Lumen's registered accept/read context. Node can initialize an
 accepted socket in a different ambient context. Bind a callback explicitly when the application

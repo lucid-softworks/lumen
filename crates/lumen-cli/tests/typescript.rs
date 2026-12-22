@@ -42,6 +42,42 @@ fn runs_commonjs_typescript_entry_and_dependency() {
 }
 
 #[test]
+fn commonjs_js_loader_strips_types_when_delegated_a_ts_file() {
+    let entry = r#"
+        const Module = require("node:module");
+        Module._extensions[".ts"] = Module._extensions[".js"];
+        console.log(JSON.stringify(require("./simple.ts")));
+    "#;
+    let files = [
+        ("typed.cjs", entry),
+        (
+            "simple.ts",
+            "const value: number = 1; module.exports = {value};",
+        ),
+    ];
+    assert_eq!(run("typed.cjs", &files), r#"{"value":1}"#);
+}
+
+#[test]
+fn custom_ts_hook_can_wrap_the_commonjs_js_loader() {
+    let entry = r#"
+        const Module = require("node:module");
+        const load = Module._extensions[".js"];
+        Module._extensions[".ts"] = (mod, filename) => {
+            load(mod, filename);
+            mod.exports += 1;
+        };
+        console.log(require("./plain.js"), require("./typed.ts"));
+    "#;
+    let files = [
+        ("main.cjs", entry),
+        ("plain.js", "module.exports = 10;"),
+        ("typed.ts", "const n: number = 41; module.exports = n;"),
+    ];
+    assert_eq!(run("main.cjs", &files), "10 42");
+}
+
+#[test]
 fn cts_arrow_keeps_its_body_after_a_grouped_return_type() {
     let entry = "const f = (x: number): (number | string) => x; console.log(f(42));";
     assert_eq!(run("main.cts", &[("main.cts", entry)]), "42");

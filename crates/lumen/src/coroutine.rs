@@ -280,11 +280,16 @@ pub const UNSUPPORTED_MSG: &str =
 /// so `Job` is `Send`; moving the captured `Rc`s to the worker is sound for the same ping-pong
 /// reason `spawn` was — the driver stops touching them the instant it sends.
 struct Job {
+    symbols: SendSymbols,
     ptr: InterpPtr,
     body: SendBody,
     resume_rx: Receiver<Resume>,
     suspend_tx: Sender<Suspend>,
 }
+
+// The symbol registry travels with the interpreter under the same strict handoff as InterpPtr.
+struct SendSymbols(crate::interpreter::CoroutineSymbols);
+unsafe impl Send for SendSymbols {}
 
 /// Idle worker threads waiting for their next coroutine. Guarded by a plain `Mutex`: under the
 /// strict ping-pong exactly one thread touches the interpreter at a time, so contention is
@@ -320,12 +325,14 @@ fn worker_loop(job_rx: Receiver<Job>, self_tx: Sender<Job>) {
 /// inherit from its previous job.
 fn run_job(job: Job) {
     let Job {
+        symbols,
         ptr,
         body,
         resume_rx,
         suspend_tx,
     } = job;
     let SendBody(body) = body;
+    let previous_symbols = symbols.0.replace();
     // A plain async body never sets ASYNC_GEN, so it must not inherit a previous async-generator
     // job's `true`.
     ASYNC_GEN.with(|c| c.set(false));
@@ -340,6 +347,8 @@ fn run_job(job: Job) {
     let outcome = match first {
         Err(_) => {
             YIELDER.with(|y| *y.borrow_mut() = None);
+            drop(body);
+            previous_symbols.replace();
             return; // dropped before first drive
         }
         Ok(Resume::Next(_)) => {
@@ -355,6 +364,8 @@ fn run_job(job: Job) {
             Suspend::Throw(e)
         }
     };
+    // Release this worker's symbol registry handle before waking the driver.
+    previous_symbols.replace();
     let _ = suspend_tx.send(outcome);
     // Clear the TLS so the next job starts clean and `in_coroutine()` reads false between jobs.
     YIELDER.with(|y| *y.borrow_mut() = None);
@@ -376,6 +387,7 @@ pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<C
         (body.0)(interp)
     }));
     let job = Job {
+        symbols: SendSymbols(crate::interpreter::CoroutineSymbols::capture()),
         ptr: InterpPtr(interp),
         body,
         resume_rx,

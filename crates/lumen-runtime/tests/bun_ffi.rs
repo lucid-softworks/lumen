@@ -270,3 +270,27 @@ fn ffi_honest_throws() {
         "got: {out}"
     );
 }
+
+#[test]
+fn ffi_loader_errors_have_codes_without_losing_context() {
+    let out = run(r#"
+        const { dlopen } = require("bun:ffi");
+        const library = process.platform === "win32" ? "kernel32.dll"
+            : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+        const missingFile = "./lumen-ffi-no-such-library";
+        const missingSymbol = "lumen_ffi_no_such_symbol";
+        function check(path, symbols, detail) {
+            try { dlopen(path, symbols); }
+            catch (e) { console.log(e.name, e.code, e.message.includes(detail)); }
+        }
+        check(missingFile, {}, missingFile);
+        check(library, { [missingSymbol]: {} }, missingSymbol);
+        "#);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "Error ERR_DLOPEN_FAILED true",
+            "Error ERR_DLOPEN_FAILED true"
+        ]
+    );
+}

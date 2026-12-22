@@ -29,6 +29,7 @@ pub mod bytecode;
 mod compile_cache;
 mod coroutine;
 mod eval;
+pub mod execution;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
 /// library must not preempt an embedder's `#[global_allocator]` (the test262 runner caps
@@ -141,6 +142,12 @@ pub struct Engine {
     interp: Box<Interp>,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.interp.dispose_for_host();
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
@@ -195,7 +202,9 @@ impl Engine {
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
         // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.run_agent_event_loop();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -251,7 +260,7 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -284,7 +293,7 @@ impl Engine {
 
     /// The default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub fn set_import_base(&mut self, base: &str) {
-        self.interp.import_base = base.to_string();
+        self.interp.set_import_base_for_host(base);
     }
 
     /// Evaluate `src` as an ES module identified by `key`. `loader(specifier, referrer)` resolves an
@@ -308,14 +317,16 @@ impl Engine {
     ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
-        self.interp.run_agent_event_loop();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),
         })
     }
 
-    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` — the default — never
+    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` never
     /// touches any codegen path; `Bytecode` compiles eligible functions after
     /// [`set_tier_threshold`](Engine::set_tier_threshold) calls.
     pub fn set_tier(&mut self, tier: bytecode::Tier) {
@@ -380,7 +391,7 @@ pub mod embed {
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
     /// [`Ctx::new_native_fn`] when the host function must capture state (N-API callbacks).
-    pub use crate::value::{NativeClosure, NativeFn, Value};
+    pub use crate::value::{NativeClosure, NativeFn, Value, WeakObject};
 }
 
 /// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
@@ -392,6 +403,16 @@ impl Engine {
     /// or the rejection reason if top-level await failed.
     pub fn module_namespace(&self, key: &str) -> Result<Option<embed::Value>, embed::Value> {
         self.interp.settled_namespace(key)
+    }
+
+    /// Attach a shared cooperative interrupt flag (e.g. from `Worker.terminate()`).
+    pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.interp.set_interrupt_flag(flag);
+    }
+
+    /// Whether the engine's interrupt flag has been triggered.
+    pub fn is_interrupted(&self) -> bool {
+        self.interp.is_interrupted()
     }
 
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via
@@ -467,6 +488,7 @@ impl Engine {
     /// Drain the microtask (promise-reaction) queue to quiescence.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.interp.kept_targets.borrow_mut().clear();
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask

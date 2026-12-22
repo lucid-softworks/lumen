@@ -7,10 +7,12 @@
 //!
 //! A loop turn, in order (see [`Runtime::run_to_completion`]):
 //! 1. drain **microtasks** (promise reactions and queued callbacks),
-//! 2. run queued **callbacks** (`process.nextTick`, `setImmediate`),
-//! 3. fire due **timers**,
-//! 4. dispatch ready **completions** from the threadpool,
-//! then block on the completion channel until the next timer deadline (or indefinitely if
+//! 2. run ordinary queued **callbacks**, such as `process.nextTick`,
+//! 3. run **immediates**,
+//! 4. fire due **timers**,
+//! 5. dispatch ready **completions** from the threadpool.
+//! When entering the loop, also run already-due timers before the first immediate phase.
+//! Then block on the completion channel until the next timer deadline (or indefinitely if
 //! only completions remain). The loop exits when nothing is pending anywhere. A readiness
 //! reactor (epoll/kqueue) would need raw syscalls and stays out unless explicitly authorized;
 //! threadpool + completions is libuv's own fs strategy and covers everything we host today.
@@ -31,6 +33,7 @@ mod esm;
 pub use esm::file_is_esm;
 mod jsx;
 mod process;
+mod sigint;
 mod standalone;
 mod worker;
 
@@ -65,7 +68,8 @@ impl RuntimeBuilder {
     }
 
     pub fn build(self) -> Result<Runtime, String> {
-        let mut runtime = Runtime::configured(None, Some(&self.names));
+        let mut runtime =
+            Runtime::configured(None, Some(&self.names)).map_err(|e| e.to_string())?;
         let available = runtime.builtin_names();
         for name in &self.names {
             if !available.split(',').any(|n| n == name) {
@@ -97,7 +101,18 @@ impl Module<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Rejections {
+    Report,
+    Throw,
+    Fatal,
+}
+
+struct MicrotaskReporter(Value);
+struct FatalCallback;
+
 pub struct Runtime {
+    rejections: Rejections,
     engine: Engine,
     pool: ThreadPool,
     completions: mpsc::Receiver<TaskCompletion>,
@@ -105,6 +120,7 @@ pub struct Runtime {
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     fire_error: Value,
     fire_rejection: Value,
+    process: Value,
 }
 
 impl Drop for Runtime {
@@ -133,12 +149,20 @@ impl Runtime {
 
     /// Apply a CLI override before running any extension initialization scripts.
     pub fn with_tier(tier: Option<lumen_host::Tier>) -> Runtime {
+        Self::try_with_tier(tier).expect("failed to start runtime worker pool")
+    }
+
+    /// Like with_tier, returning worker creation errors to the caller.
+    pub fn try_with_tier(tier: Option<lumen_host::Tier>) -> std::io::Result<Runtime> {
         Self::configured(tier, None)
     }
 
-    fn configured(tier: Option<lumen_host::Tier>, allowed: Option<&[String]>) -> Runtime {
+    fn configured(
+        tier: Option<lumen_host::Tier>,
+        allowed: Option<&[String]>,
+    ) -> std::io::Result<Runtime> {
         let (tx, rx) = mpsc::channel();
-        let pool = ThreadPool::new(POOL_SIZE, tx.clone());
+        let pool = ThreadPool::try_new(POOL_SIZE, tx.clone())?;
         let mut engine = Engine::new();
         let tier = tier.or_else(|| {
             // Engine::new already handles explicit LUMEN_TIER settings.
@@ -192,6 +216,28 @@ impl Runtime {
             ctx.compile_commonjs(filename.as_str(), source.as_str())
         });
         engine.define_global("__requireEsm", 1, esm::require_esm);
+        engine.define_global("__registerImportHook", 1, |ctx, _, args| {
+            let Some(hook) = args.first().filter(|value| value.is_callable()) else {
+                return Err(ctx.make_error("TypeError", "Expected an import hook"));
+            };
+            ctx.set_dynamic_import_hook(hook.clone());
+            Ok(lumen_host::Value::Undefined)
+        });
+        engine.define_global("__fetchImportSource", 2, |ctx, _, args| {
+            use lumen_host::Value;
+            let [Value::Str(specifier), Value::Str(parent), ..] = args else {
+                return Err(ctx.make_error("TypeError", "Expected specifier and parent URL"));
+            };
+            let (key, source) = ctx.fetch_import_source(specifier.as_str(), parent.as_str())?;
+            Ok(ctx.make_array(vec![Value::from_string(key), Value::from_string(source)]))
+        });
+        engine.define_global("__importSource", 2, |ctx, _, args| {
+            use lumen_host::Value;
+            let [Value::Str(key), Value::Str(source), ..] = args else {
+                return Err(ctx.make_error("TypeError", "Expected module key and source"));
+            };
+            Ok(ctx.import_source(key.to_string(), source.to_string()))
+        });
         process::install_data_props(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
@@ -242,24 +288,60 @@ impl Runtime {
                             return false;
                         }
                     };
-                    globalThis.__lumen_fire_rejection = function (promise, reason) {
-                        if (routeAsyncRejection(promise, reason)) return true;
-                        const h = globalThis.onunhandledrejection;
-                        if (typeof h !== 'function') return false;
-                        let prevented = false;
-                        const event = {
-                            type: 'unhandledrejection',
-                            promise,
-                            reason,
-                            cancelable: true,
-                            preventDefault() { prevented = true; },
-                            get defaultPrevented() { return prevented; },
+                    {
+                        const ErrorClass = Error;
+                        const stringify = String;
+                        const isError = ErrorClass.isError;
+                        const hasOwn = Object.hasOwn;
+                        function suppressedWebRejection(promise, reason) {
+                            const h = globalThis.onunhandledrejection;
+                            if (typeof h !== 'function') return false;
+                            let prevented = false;
+                            const event = {
+                                type: 'unhandledrejection',
+                                promise,
+                                reason,
+                                cancelable: true,
+                                preventDefault() { prevented = true; },
+                                get defaultPrevented() { return prevented; },
+                            };
+                            try {
+                                h.call(globalThis, event);
+                            } catch {}
+                            return prevented;
+                        }
+                        function emitNodeException(proc, error, origin) {
+                            proc.emit('uncaughtExceptionMonitor', error, origin);
+                            return proc.emit('uncaughtException', error, origin);
+                        }
+                        const fireWebError = globalThis.__lumen_fire_error;
+                        globalThis.__lumen_fire_error = function (error, proc) {
+                            if (fireWebError(error)) return true;
+                            return proc ? emitNodeException(proc, error, "uncaughtException") : false;
                         };
-                        try {
-                            h.call(globalThis, event);
-                        } catch {}
-                        return prevented;
-                    };
+                        globalThis.__lumen_fire_rejection = function (promise, reason, proc) {
+                            if (routeAsyncRejection(promise, reason)) return true;
+                            if (suppressedWebRejection(promise, reason)) return true;
+                            if (!proc) return false;
+                            try {
+                                if (proc.emit('unhandledRejection', reason, promise)) return true;
+                            } catch (listenerError) {
+                                if (emitNodeException(proc, listenerError, 'uncaughtException')) return true;
+                                // Rethrow so a thrown true cannot look like the handled result.
+                                throw listenerError;
+                            }
+                            let err = reason;
+                            if (!isError(reason) &&
+                                !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
+                                const detail = reason !== null && (typeof reason === 'object' || typeof reason === 'function')
+                                    ? typeof reason : stringify(reason);
+                                err = new ErrorClass('Unhandled promise rejection: ' + detail);
+                                err.name = 'UnhandledPromiseRejection';
+                                err.code = 'ERR_UNHANDLED_REJECTION';
+                            }
+                            return emitNodeException(proc, err, 'unhandledRejection') ? true : err;
+                        };
+                    }
                     {
                         const fire = globalThis.__lumen_fire_error;
                         const report = console.__reportUncaught;
@@ -287,7 +369,6 @@ impl Runtime {
         );
         // Capture the runtime's original reporter, independent of later
         // changes to the global reportError or Promise methods.
-        struct MicrotaskReporter(Value);
         let report = engine
             .ctx()
             .member_get(&global, "reportError")
@@ -315,18 +396,78 @@ impl Runtime {
                 false,
             )
             .expect("shim cleanup");
-        Runtime {
+        let process = engine
+            .ctx()
+            .member_get(&global, "process")
+            .unwrap_or_else(|_| panic!("process installed"));
+        Ok(Runtime {
+            rejections: Rejections::Report,
+            process,
             engine,
             pool,
             completions: rx,
             fire_error,
             fire_rejection,
-        }
+        })
     }
 
     /// The engine, for embedder access beyond script evaluation (defining globals, etc.).
     pub fn engine(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// Enable Node's default unhandled-rejection policy for CLI entries only.
+    /// Embedders and workers retain their web-style reporting behavior.
+    pub fn throw_unhandled_rejections(&mut self) {
+        self.rejections = Rejections::Throw;
+        // queueMicrotask uses the engine's callback reporter rather than fire().
+        // Install the same CLI policy there without changing global reportError.
+        let fire = self.fire_error.clone();
+        let process = self.process.clone();
+        let reporter = self.engine.ctx().new_native_fn(
+            "reportCallbackError",
+            1,
+            std::rc::Rc::new(move |ctx, _, args| {
+                let error = args.first().cloned().unwrap_or(Value::Undefined);
+                report_cli_exception(ctx, &fire, &process, error);
+                Ok(Value::Undefined)
+            }),
+        );
+        self.engine
+            .ctx()
+            .op_state()
+            .put(MicrotaskReporter(reporter));
+        self.engine
+            .ctx()
+            .op_state()
+            .put(process::CliNextTicks::default());
+    }
+
+    /// The CLI's final synchronous exit notification, after the entry has drained.
+    /// Exit listeners may change the status but cannot start another turn of the loop.
+    pub fn emit_process_exit(&mut self) -> Result<i32, String> {
+        fn exit_code(ctx: &mut Ctx, process: &Value) -> Result<i32, Value> {
+            match ctx.member_get(process, "exitCode")? {
+                Value::Undefined | Value::Null => Ok(0),
+                v => Ok(ctx.coerce_number(&v)? as i32),
+            }
+        }
+
+        let process = &self.process;
+        let result = (|| {
+            let ctx = self.engine.ctx();
+            ctx.member_set(process, "_exiting", Value::Bool(true))?;
+            let code = exit_code(ctx, process)?;
+            let emit = ctx.member_get(process, "emit")?;
+            self.engine.call_function(
+                &emit,
+                process.clone(),
+                &[Value::str("exit"), Value::Num(code.into())],
+            )?;
+            self.engine.run_microtasks();
+            exit_code(self.engine.ctx(), process)
+        })();
+        result.map_err(|e| describe_error(self.engine.ctx(), &e))
     }
 
     /// Run `path` as a CommonJS program entry (`require.main === module`, with `__dirname`/
@@ -535,7 +676,12 @@ impl Runtime {
             self.engine.eval(source, false)
         };
         // Drain the microtask checkpoint from top-level code, but not the macrotask loop.
-        self.engine.run_microtasks();
+        if !self.engine.is_interrupted() {
+            self.engine.run_microtasks();
+        }
+        if self.engine.is_interrupted() {
+            return Ok(());
+        }
         match result {
             Ok(Completion::Value(_)) => Ok(()),
             Ok(Completion::Throw { name, message }) => Err(if name.is_empty() {
@@ -555,23 +701,45 @@ impl Runtime {
     pub fn run_worker_loop(&mut self, stop: &std::sync::atomic::AtomicBool) {
         use std::sync::atomic::Ordering;
         let poll = Duration::from_millis(50);
+        let mut first_turn = true;
         loop {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
             loop {
                 let mut progressed = false;
                 for (cb, args, scope) in self.take_queued_callbacks() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    progressed = true;
+                    self.fire_with_rejections(&cb, &args, &scope);
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args, scope) in self.take_due_timers() {
+                        progressed = true;
+                        self.fire(&cb, &args, &scope);
+                    }
+                }
+                for (cb, args, scope) in self.take_immediates() {
                     progressed = true;
                     self.fire(&cb, &args, &scope);
                 }
                 for (cb, args, scope) in self.take_due_timers() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     progressed = true;
-                    self.fire(&cb, &args, &scope);
+                    self.fire_with_rejections(&cb, &args, &scope);
                 }
                 while let Ok(done) = self.completions.try_recv() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     progressed = true;
                     self.dispatch(done);
                 }
@@ -670,24 +838,70 @@ impl Runtime {
     /// Run the loop until nothing is pending: no microtasks, no queued callbacks, no live
     /// timers, no in-flight tasks.
     pub fn run_to_completion(&mut self) {
+        let mut first_turn = true;
         loop {
             // Run everything already runnable. Each JS entry is followed by a microtask
             // checkpoint, matching the "after every macrotask" model.
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
+            if self.rejections == Rejections::Fatal {
+                return;
+            }
             loop {
                 let mut progressed = false;
                 for (cb, args, scope) in self.take_queued_callbacks() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
-                    self.fire(&cb, &args, &scope);
+                    self.fire_with_rejections(&cb, &args, &scope);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
+                }
+                // Check liveness while the initial immediate batch is still queued.
+                if first_turn {
+                    first_turn = false;
+                    for (cb, args, scope) in self.take_due_timers() {
+                        if self.engine.is_interrupted() {
+                            return;
+                        }
+                        progressed = true;
+                        self.fire_with_rejections(&cb, &args, &scope);
+                        if self.rejections == Rejections::Fatal {
+                            return;
+                        }
+                    }
+                }
+                for (cb, args, scope) in self.take_immediates() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
+                    progressed = true;
+                    self.fire_with_rejections(&cb, &args, &scope);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 for (cb, args, scope) in self.take_due_timers() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
-                    self.fire(&cb, &args, &scope);
+                    self.fire_with_rejections(&cb, &args, &scope);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 while let Ok(done) = self.completions.try_recv() {
+                    if self.engine.is_interrupted() {
+                        return;
+                    }
                     progressed = true;
                     self.dispatch(done);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
                 }
                 if !progressed {
                     break;
@@ -705,6 +919,9 @@ impl Runtime {
                     if deadline > now {
                         if let Ok(done) = self.completions.recv_timeout(deadline - now) {
                             self.dispatch(done);
+                            if self.rejections == Rejections::Fatal {
+                                return;
+                            }
                         }
                     }
                 }
@@ -726,20 +943,39 @@ impl Runtime {
         let callbacks_queued = state
             .get::<CallbackQueue>()
             .is_some_and(|q| !q.queue.is_empty());
+        let immediates_pending = state
+            .get::<lumen_timers::Immediates>()
+            .is_some_and(|queue| queue.has_pending());
         let timers_pending = state
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
         let tasks_pending = state
             .get::<TaskRegistry>()
             .is_some_and(|r| r.has_ref_pending());
-        !callbacks_queued && !timers_pending && !tasks_pending
+        !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
+    }
+
+    fn take_immediates(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
+        self.engine
+            .ctx()
+            .host_mut::<lumen_timers::Immediates>()
+            .map(lumen_timers::Immediates::take)
+            .unwrap_or_default()
     }
 
     fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
-        match self.engine.ctx().host_mut::<CallbackQueue>() {
+        let state = self.engine.ctx().op_state();
+        let mut callbacks = match state.get_mut::<CallbackQueue>() {
             Some(q) => std::mem::take(&mut q.queue).into(),
             None => Vec::new(),
+        };
+        if let Some((cb, scope)) = state
+            .get_mut::<sigint::Watch>()
+            .and_then(sigint::Watch::pending)
+        {
+            callbacks.push((cb, Vec::new(), scope));
         }
+        callbacks
     }
 
     fn take_due_timers(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
@@ -756,10 +992,15 @@ impl Runtime {
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.engine
-            .ctx()
-            .host_mut::<lumen_timers::Timers>()?
-            .next_deadline()
+        let state = self.engine.ctx().op_state();
+        let deadline = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        // Bound signal dispatch latency during blocking waits without making
+        // a listener keep an otherwise idle runtime alive.
+        if state.has::<sigint::Watch>() {
+            let poll = Instant::now() + Duration::from_millis(10);
+            return Some(deadline.map_or(poll, |timer| timer.min(poll)));
+        }
+        deadline
     }
 
     /// Settle one completed task: decode the payload, then run the success callback — or the
@@ -790,7 +1031,7 @@ impl Runtime {
                 }
             }
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
             return;
         }
         let entry = self
@@ -818,11 +1059,13 @@ impl Runtime {
             self.report_uncaught(&error);
         }
         self.engine.run_microtasks();
-        self.report_unhandled_rejections();
+        self.rejection_checkpoint();
     }
 
-    /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
-    fn fire(&mut self, callback: &Value, args: &[Value], scope: &AsyncScope) {
+    fn fire_with_rejections(&mut self, callback: &Value, args: &[Value], scope: &AsyncScope) {
+        if self.rejections == Rejections::Report {
+            return self.fire(callback, args, scope);
+        }
         if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
             let result = ctx.invoke(callback.clone(), Value::Undefined, args);
             AsyncLifecycle::callback_result(ctx, result)
@@ -830,12 +1073,44 @@ impl Runtime {
             self.report_uncaught(&e);
         }
         self.engine.run_microtasks();
-        self.report_unhandled_rejections();
+        self.rejection_checkpoint();
     }
 
-    /// An exception escaped a loop-fired callback. Node prints and keeps the loop alive (we
-    /// don't model `process.on('uncaughtException')`/exit semantics yet).
+    /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
+    fn fire(&mut self, callback: &Value, args: &[Value], scope: &AsyncScope) {
+        if self.engine.is_interrupted() {
+            return;
+        }
+        if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
+            let result = ctx.invoke(callback.clone(), Value::Undefined, args);
+            AsyncLifecycle::callback_result(ctx, result)
+        }) {
+            if !self.engine.is_interrupted() {
+                self.report_uncaught(&e);
+            }
+        }
+        if !self.engine.is_interrupted() {
+            self.engine.run_microtasks();
+            self.report_unhandled_rejections();
+        }
+    }
+
+    /// CLI callback exceptions are fatal unless handled. Embedders and workers
+    /// retain their web-style reporting policy.
     fn report_uncaught(&mut self, error: &Value) {
+        if self.engine.is_interrupted() {
+            return;
+        }
+        if self.rejections == Rejections::Throw {
+            report_cli_exception(
+                self.engine.ctx(),
+                &self.fire_error,
+                &self.process,
+                error.clone(),
+            );
+            self.check_fatal_callback();
+            return;
+        }
         // HTML "report an exception": the global `onerror` handler runs first; returning `true`
         // suppresses the default report.
         let fire = self.fire_error.clone();
@@ -852,6 +1127,33 @@ impl Runtime {
     /// Report promises rejected without a handler (Node prints `Uncaught (in promise) …`). Called
     /// after each microtask checkpoint; a rejection handled in the same checkpoint won't appear.
     fn report_unhandled_rejections(&mut self) {
+        if self.engine.is_interrupted() {
+            return;
+        }
+        for (promise, reason) in self.engine.take_unhandled_rejections_full() {
+            // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
+            // suppresses the default report.
+            let fire = self.fire_rejection.clone();
+            if let Ok(Value::Bool(true)) =
+                self.engine
+                    .call_function(&fire, Value::Undefined, &[promise, reason.clone()])
+            {
+                continue;
+            }
+            let text = console::describe_error(self.engine.ctx(), &reason);
+            console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+        }
+    }
+
+    fn check_fatal_callback(&mut self) -> bool {
+        if self.engine.ctx().host_mut::<FatalCallback>().is_some() {
+            self.rejections = Rejections::Fatal;
+            return true;
+        }
+        false
+    }
+
+    fn rejection_checkpoint(&mut self) {
         let checkpoint = self
             .engine
             .ctx()
@@ -868,20 +1170,101 @@ impl Runtime {
             }
         }
 
-        for (promise, reason) in self.engine.take_unhandled_rejections_full() {
-            // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
-            // suppresses the default report.
-            let fire = self.fire_rejection.clone();
-            if let Ok(Value::Bool(true)) =
-                self.engine
-                    .call_function(&fire, Value::Undefined, &[promise, reason.clone()])
-            {
-                continue;
+        match self.rejections {
+            Rejections::Report => return self.report_unhandled_rejections(),
+            Rejections::Fatal => return,
+            Rejections::Throw => {}
+        }
+        let proc = self.process.clone();
+        loop {
+            if self.check_fatal_callback() {
+                return;
             }
-            let text = console::describe_error(self.engine.ctx(), &reason);
-            console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+            self.drain_cli_ticks();
+            if self.rejections == Rejections::Fatal {
+                return;
+            }
+            let pending = self.engine.take_unhandled_rejections_full();
+            if pending.is_empty() {
+                return;
+            }
+            for (promise, reason) in pending {
+                // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
+                // suppresses the default report.
+                let fire = self.fire_rejection.clone();
+                let unhandled = match self.engine.call_function(
+                    &fire,
+                    Value::Undefined,
+                    &[promise, reason.clone(), proc.clone()],
+                ) {
+                    Ok(Value::Bool(true)) => continue,
+                    Err(handler_error) => handler_error,
+                    Ok(err) => err,
+                };
+                let text = console::describe_error(self.engine.ctx(), &unhandled);
+                console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
+                self.rejections = Rejections::Fatal;
+                let _ = self
+                    .engine
+                    .ctx()
+                    .member_set(&self.process, "exitCode", Value::Num(1.0));
+                return;
+            }
+            // Rejection listeners can schedule more reactions or next ticks.
+            self.engine.run_microtasks();
         }
     }
+
+    /// A tick can still attach a catch before this turn's rejection is fatal.
+    /// Drain the queue without re-entering rejection reporting after every tick.
+    fn drain_cli_ticks(&mut self) {
+        loop {
+            let mut ran = false;
+            while let Some((cb, args, scope)) = self
+                .engine
+                .ctx()
+                .host_mut::<process::CliNextTicks>()
+                .and_then(|ticks| ticks.0.pop_front())
+            {
+                ran = true;
+                if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
+                    let result = ctx.invoke(cb.clone(), Value::Undefined, &args);
+                    AsyncLifecycle::callback_result(ctx, result)
+                }) {
+                    self.report_uncaught(&e);
+                    if self.rejections == Rejections::Fatal {
+                        return;
+                    }
+                }
+            }
+            if !ran {
+                return;
+            }
+            self.engine.run_microtasks();
+            if self.check_fatal_callback() {
+                return;
+            }
+        }
+    }
+}
+
+fn report_cli_exception(ctx: &mut Ctx, fire: &Value, process: &Value, error: Value) {
+    if ctx.host_mut::<FatalCallback>().is_some() {
+        return;
+    }
+    let unhandled = match ctx.invoke(
+        fire.clone(),
+        Value::Undefined,
+        &[error.clone(), process.clone()],
+    ) {
+        Ok(Value::Bool(true)) => return,
+        Err(handler_error) => handler_error,
+        _ => error,
+    };
+    ctx.op_state().put(FatalCallback);
+    let text = console::describe_error(ctx, &unhandled);
+    console::write_err_line(ctx, format!("Uncaught {text}"));
+    let _ = ctx.member_set(process, "exitCode", Value::Num(1.0));
 }
 
 #[cfg(test)]

@@ -543,3 +543,31 @@ fn hook_validation_and_provider_constants_match_node() {
     "#,
     );
 }
+
+#[test]
+fn cli_tick_queue_preserves_context_through_nested_callbacks() {
+    let source = r#"
+        const { AsyncLocalStorage } = require('node:async_hooks');
+        const storage = new AsyncLocalStorage();
+        const seen = [];
+        for (const name of ['first', 'second']) {
+            storage.run(name, () => process.nextTick(() => {
+                seen.push('tick:' + storage.getStore());
+                process.nextTick(() => seen.push('nested:' + storage.getStore()));
+                Promise.resolve().then(() => seen.push('promise:' + storage.getStore()));
+            }));
+        }
+        Promise.resolve().then(() => seen.push('outside:' + storage.getStore()));
+        setImmediate(() => console.log(JSON.stringify(seen.sort())));
+    "#;
+    let expected = node_output(source);
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let (mut runtime, output, errors) = test_runtime();
+        runtime.engine().set_tier(tier);
+        runtime.engine().set_tier_threshold(0);
+        runtime.throw_unhandled_rejections();
+        eval_ok(&mut runtime, source);
+        assert_eq!(output.lines().join("\n") + "\n", expected, "{tier:?}");
+        assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+    }
+}

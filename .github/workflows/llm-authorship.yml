@@ -9,6 +9,11 @@ permissions: {}
 jobs:
   authorship:
     name: Confirm LLM authorship
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - name: Check the Disclosure section

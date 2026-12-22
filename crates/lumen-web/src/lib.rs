@@ -19,9 +19,8 @@
 //!   `serve((request) => Response)` convention of Deno/Bun/Workers). v1 is single-accept,
 //!   `Connection: close`, buffered bodies, http only — see `server.rs` for what's deferred.
 //! - [~] Streams: `ReadableStream` (default reader, async iteration, `getReader`/`cancel`/
-//!   `values`) backing Request/Response `.body` over the buffered bytes; no BYOB/byte streams,
-//!   `tee()`, piping, `WritableStream`, or `TransformStream` yet. Bodies remain buffered, so a
-//!   stream used as a body must produce its data synchronously.
+//!   `values`) backing Request/Response bodies. Network response streams pull on demand.
+//!   Uploads still require a synchronously readable source.
 //! - [ ] `Blob` / `File` / `FormData`, `URLPattern`, `TextEncoderStream`/`TextDecoderStream`,
 //!   `crypto.subtle` beyond digest, `WebSocket`, compression streams
 
@@ -63,6 +62,16 @@ fn op_run_in_context(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
     outcome
 }
 
+/// Names needed to link a binary module into the host's ESM graph.
+pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
+    let module = wasm::decode(bytes)?;
+    let mut imports: Vec<_> = module.imports.iter().map(|i| i.module.clone()).collect();
+    imports.sort();
+    imports.dedup();
+    let exports = module.exports.iter().map(|e| e.name.clone()).collect();
+    Ok((imports, exports))
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "web",
@@ -81,7 +90,11 @@ pub fn extension() -> Extension {
             ),
             (
                 "__encoding",
-                ops!["encode" (1) => op_encode, "decode" (2) => op_decode],
+                ops![
+                    "encode" (1) => op_encode,
+                    "decode" (4) => op_decode,
+                    "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
+                ],
             ),
             ("__url", ops!["parse" (2) => op_url_parse]),
             ("__http", ops!["request" (6) => op_http_request]),
@@ -91,6 +104,8 @@ pub fn extension() -> Extension {
                     "listen" (3) => server::op_server_listen,
                     "respond" (7) => server::op_server_respond,
                     "close" (1) => server::op_server_close,
+                    "closeConnections" (1) => server::op_server_close_connections,
+                    "detach" (1) => server::op_server_detach,
                     "version" (0) => server::op_server_version,
                 ],
             ),
@@ -100,6 +115,7 @@ pub fn extension() -> Extension {
                     "fill" (1) => op_random_fill,
                     "uuid" (0) => op_uuid,
                     "sha256" (1) => op_sha256,
+                    "integrityDigest" (2) => op_integrity_digest,
                 ],
             ),
             (
@@ -217,26 +233,63 @@ fn op_time_origin(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value,
 
 fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
-    let bytes = s.as_bytes().to_vec();
-    ctx.make_uint8array(&bytes)
+    // Lumen stores surrogate code units in the U+10F800..U+10FFFF range.
+    // Keep the direct byte path unless the input can contain that escape.
+    if s.as_bytes().contains(&0xf4) {
+        let scalars = String::from_utf16_lossy(&lumen_host::string_utf16_units(&s));
+        return ctx.make_uint8array(scalars.as_bytes());
+    }
+    ctx.make_uint8array(s.as_bytes())
 }
 
-/// `(u8array, fatal)`; the glue has already converted ArrayBuffer inputs to views.
+/// Retain only a possible unfinished scalar. Invalid prefixes must be
+/// decoded (or rejected in fatal mode) in the chunk where they occur.
+fn incomplete_utf8(bytes: &[u8]) -> usize {
+    for len in 1..=bytes.len().min(3) {
+        let tail = &bytes[bytes.len() - len..];
+        if tail[0] >= 0xc2 {
+            if let Err(error) = std::str::from_utf8(tail) {
+                if error.valid_up_to() == 0 && error.error_len().is_none() {
+                    return len;
+                }
+            }
+            break;
+        }
+    }
+    0
+}
+
 fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().unwrap_or(&Value::Undefined);
-    let Some(bytes) = ctx.typed_array_bytes(v) else {
+    let Some(mut bytes) = ctx.typed_array_bytes(v) else {
         return Err(ctx.make_error("TypeError", "TextDecoder.decode expects a BufferSource"));
     };
+    if let Some(mut prefix) = args.get(3).and_then(|v| ctx.typed_array_bytes(v)) {
+        prefix.extend_from_slice(&bytes);
+        bytes = prefix;
+    }
     let fatal = matches!(args.get(1), Some(Value::Bool(true)));
-    if fatal {
-        match String::from_utf8(bytes) {
-            Ok(s) => Ok(Value::from_string(s)),
-            Err(_) => Err(ctx.make_error("TypeError", "TextDecoder: invalid utf-8 (fatal)")),
+    let stream = matches!(args.get(2), Some(Value::Bool(true)));
+    let mut pending = Value::Undefined;
+    if stream {
+        let len = incomplete_utf8(&bytes);
+        if len != 0 {
+            let end = bytes.len() - len;
+            pending = ctx.make_uint8array(&bytes[end..])?;
+            bytes.truncate(end);
         }
+    }
+    let text = if fatal {
+        String::from_utf8(bytes)
+            .map_err(|_| ctx.make_error("TypeError", "TextDecoder: invalid utf-8 (fatal)"))?
     } else {
-        Ok(Value::from_string(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let value = Value::from_string(text);
+    if stream {
+        Ok(ctx.make_array(vec![value, pending]))
+    } else {
+        Ok(value)
     }
 }
 
@@ -317,6 +370,20 @@ fn op_uuid(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value>
         &s[16..20],
         &s[20..32]
     )))
+}
+
+fn op_integrity_digest(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    use lumen_host::sha512::{sha512_core, sha512_variant};
+    let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) else {
+        return Err(ctx.make_error("TypeError", "digest expects a BufferSource"));
+    };
+    let variant = if matches!(args.get(1), Some(Value::Bool(true))) {
+        1
+    } else {
+        0
+    };
+    let (init, len) = sha512_variant(variant);
+    ctx.make_uint8array(&sha512_core(&bytes, init, len))
 }
 
 fn op_sha256(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -435,14 +502,68 @@ pub(crate) fn read_header_pairs(ctx: &mut Ctx, v: &Value) -> Result<Vec<(String,
     Ok(out)
 }
 
+// Each callback owns exactly one continuation. Unread bodies hold no worker
+// thread or registry task. Dropping the callback releases its connection.
+fn body_reader(ctx: &Ctx, body: http::ResponseBody) -> Value {
+    let slot = std::cell::RefCell::new(Some(body));
+    ctx.new_native_fn(
+        "readBody",
+        2,
+        std::rc::Rc::new(move |ctx, _, args| {
+            let Some(body) = slot.take() else {
+                return Err(ctx.make_error("TypeError", "body already read"));
+            };
+            let [resolve, reject, ..] = args else {
+                // Cancellation drops this reader without scheduling I/O.
+                return Ok(Value::Undefined);
+            };
+            let id = TaskRegistry::register(
+                ctx,
+                resolve.clone(),
+                Some(reject.clone()),
+                decode_chunk,
+                "HTTPCLIENTREQUEST",
+            )?;
+            ctx.op_state()
+                .get::<SpawnHandle>()
+                .unwrap()
+                .clone()
+                .spawn_blocking(id, move || Box::new(body.next_chunk()));
+            Ok(Value::Undefined)
+        }),
+    )
+}
+
+fn decode_chunk(
+    ctx: &mut Ctx,
+    payload: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    type Chunk = Result<(Vec<u8>, Option<http::ResponseBody>), String>;
+    let (bytes, rest) = (*payload.downcast::<Chunk>().expect("body chunk"))
+        .map_err(|message| ctx.make_error("TypeError", message))?;
+    let data = ctx.make_uint8array(&bytes)?;
+    let next = rest
+        .map(|body| body_reader(ctx, body))
+        .unwrap_or(Value::Null);
+    Ok(vec![ctx.make_array(vec![data, next])])
+}
+
 /// Build the raw-response object the JS glue wraps into a `Response`.
 fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     let result = *payload
-        .downcast::<Result<http::HttpResponse, String>>()
+        .downcast::<Result<http::HttpResponse, http::FetchError>>()
         .expect("http payload");
     let response = match result {
         Ok(r) => r,
-        Err(message) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::Other(message)) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::Refused(message)) => {
+            let cause = ctx.make_error("Error", message);
+            let _ = ctx.set_member(&cause, "code", Value::str("ECONNREFUSED"));
+            let _ = ctx.set_member(&cause, "syscall", Value::str("connect"));
+            let error = ctx.make_error("TypeError", "fetch failed");
+            let _ = ctx.set_member(&error, "cause", cause);
+            return Err(error);
+        }
     };
     let obj = Value::Obj(ctx.new_object());
     let _ = ctx.set_member(&obj, "status", Value::Num(response.status as f64));
@@ -455,7 +576,8 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         .collect();
     let headers = ctx.make_array(pairs);
     let _ = ctx.set_member(&obj, "headers", headers);
-    let body = ctx.make_uint8array(&response.body)?;
-    let _ = ctx.set_member(&obj, "body", body);
+    if let Some(body) = response.body {
+        ctx.member_set(&obj, "readBody", body_reader(ctx, body))?;
+    }
     Ok(vec![obj])
 }

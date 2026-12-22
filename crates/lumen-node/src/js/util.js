@@ -61,7 +61,16 @@ function formatValue(value, options, seen, depth) {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      const items = value.map((v) => formatValue(v, options, seen, depth + 1));
+      const items = Array.prototype.map.call(value, (v) => formatValue(v, options, seen, depth + 1));
+      for (const key of Object.keys(value)) {
+        if (String(key >>> 0) === key && Number(key) < value.length) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (!descriptor) continue;
+        const label = /^[A-Za-z_$][\w$]*$/.test(key) ? key : "'" + key.replace(/'/g, "\\'") + "'";
+        const text = "value" in descriptor ? formatValue(descriptor.value, options, seen, depth + 1)
+          : descriptor.get ? "[Getter]" : "[Setter]";
+        items.push(label + ": " + text);
+      }
       return `[ ${items.join(", ")} ]`.replace("[  ]", "[]");
     }
     if (value instanceof Map) {
@@ -151,9 +160,21 @@ function deprecate(fn, msg, code) {
 
 const kCustomPromisify = Symbol.for("nodejs.util.promisify.custom");
 
+function markPromisified(fn) {
+  // A second promisify() must return this promise implementation, not wait for another callback.
+  return Object.defineProperty(fn, kCustomPromisify, {
+    value: fn, enumerable: false, writable: false, configurable: true,
+  });
+}
+
 function promisify(original) {
   if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
-  if (original[kCustomPromisify]) return original[kCustomPromisify];
+  const custom = original[kCustomPromisify];
+  if (custom) {
+    if (typeof custom !== "function")
+      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "util.promisify.custom" property must be of type function');
+    return markPromisified(custom);
+  }
   function fn(...args) {
     return new Promise((resolve, reject) => {
       original.call(this, ...args, (err, ...values) => {
@@ -163,7 +184,7 @@ function promisify(original) {
     });
   }
   Object.setPrototypeOf(fn, Object.getPrototypeOf(original));
-  return fn;
+  return markPromisified(fn);
 }
 promisify.custom = kCustomPromisify;
 
@@ -414,6 +435,8 @@ const ANSI_CODES = {
   bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
 };
 
+inspect.colors = ANSI_CODES;
+
 // Matches ANSI/VT escape sequences (CSI colour/style codes and OSC strings).
 const ANSI_PATTERN = /[][[\]()#;?]*(?:(?:(?:\d{1,4}(?:;\d{0,4})*)?[0-9A-ORZcf-nqry=><~])|(?:[a-zA-Z\d]+(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?)/g;
 
@@ -425,19 +448,31 @@ function stripVTControlCharacters(str) {
 function styleText(fmt, text, options) {
   if (typeof text !== "string") throw new TypeError('The "text" argument must be of type string.');
   const opts = options || {};
-  // Honour an explicitly non-TTY stream by returning the text unstyled, like Node. With no stream
-  // hint we apply the codes (lumen has no reliable isTTY on its stdout wrapper).
-  if (opts.stream && opts.stream.isTTY === false) return text;
+  if (opts.validateStream !== undefined && typeof opts.validateStream !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.validateStream must be a boolean");
+  }
+  if (opts.validateStream !== false && opts.stream?.isTTY === false) return text;
   const formats = Array.isArray(fmt) ? fmt : [fmt];
   let open = "";
   let close = "";
+  const restore = new Map();
   for (const name of formats) {
-    const code = ANSI_CODES[name];
+    const code = Object.hasOwn(inspect.colors, name) ? inspect.colors[name] : undefined;
     if (code === undefined) {
       throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'format' must be a valid color/style. Received ${JSON.stringify(name)}`);
     }
-    open += `[${code[0]}m`;
-    close = `[${code[1]}m${close}`;
+    const start = "\x1b[" + code[0] + "m";
+    const end = "\x1b[" + code[1] + "m";
+    open += start;
+    close = end + close;
+    // Colors share a reset code. The last selected color is the active one.
+    restore.set(end, start);
+  }
+  if (text.includes("\x1b[")) {
+    text = text.replace(/\x1b\[\d+m/g, sequence => {
+      if (sequence === "\x1b[0m") return sequence + open;
+      return sequence + (restore.get(sequence) || "");
+    });
   }
   return `${open}${text}${close}`;
 }
@@ -467,10 +502,10 @@ function bytesEqual(a, b) {
   return true;
 }
 
-function deepStrictEqual(a, b, seen) {
+function deepStrictEqual(a, b, seen, skipPrototype) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (!skipPrototype && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
 
   const tag = tagOf(a);
   if (tag !== tagOf(b)) return false;
@@ -496,7 +531,7 @@ function deepStrictEqual(a, b, seen) {
   if (ArrayBuffer.isView(a) && tag !== "DataView") {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if (!deepStrictEqual(a[i], b[i], seen)) return false;
+      if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
     }
   } else if (tag === "DataView") {
     if (!bytesEqual(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) {
@@ -508,13 +543,13 @@ function deepStrictEqual(a, b, seen) {
     const bRemaining = new Set(b.keys());
     for (const [k, v] of a) {
       if (b.has(k)) {
-        if (!deepStrictEqual(v, b.get(k), seen)) return false;
+        if (!deepStrictEqual(v, b.get(k), seen, skipPrototype)) return false;
         bRemaining.delete(k);
       } else {
         // Object key: find a structurally-equal, not-yet-matched key in b.
         let matched = false;
         for (const bk of bRemaining) {
-          if (deepStrictEqual(k, bk, seen) && deepStrictEqual(v, b.get(bk), seen)) {
+          if (deepStrictEqual(k, bk, seen, skipPrototype) && deepStrictEqual(v, b.get(bk), seen, skipPrototype)) {
             bRemaining.delete(bk);
             matched = true;
             break;
@@ -533,7 +568,7 @@ function deepStrictEqual(a, b, seen) {
       } else {
         let matched = false;
         for (const bv of bRemaining) {
-          if (deepStrictEqual(v, bv, seen)) {
+          if (deepStrictEqual(v, bv, seen, skipPrototype)) {
             bRemaining.delete(bv);
             matched = true;
             break;
@@ -549,13 +584,16 @@ function deepStrictEqual(a, b, seen) {
   if (keysA.length !== keysB.length) return false;
   for (const key of keysA) {
     if (!Object.prototype.propertyIsEnumerable.call(b, key)) return false;
-    if (!deepStrictEqual(a[key], b[key], seen)) return false;
+    if (!deepStrictEqual(a[key], b[key], seen, skipPrototype)) return false;
   }
   return true;
 }
 
-function isDeepStrictEqual(a, b) {
-  return deepStrictEqual(a, b, new Map());
+function isDeepStrictEqual(a, b, skipPrototype = false) {
+  if (typeof skipPrototype !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "skipPrototype must be a boolean");
+  }
+  return deepStrictEqual(a, b, new Map(), skipPrototype);
 }
 
 // ---- AbortSignal helpers ----------------------------------------------------------------------
@@ -620,7 +658,13 @@ function parseEnv(content) {
     const quote = content[i];
     if (quote === '"' || quote === "'" || quote === "`") {
       i++;
-      while (i < n && content[i] !== quote) {
+      while (i < n) {
+        if (content[i] === quote) {
+          // An inner quote is part of the value unless it ends the assignment.
+          let end = i + 1;
+          while (content[end] === " " || content[end] === "\t") end++;
+          if (end === n || content[end] === "\r" || content[end] === "\n" || content[end] === "#") break;
+        }
         if (quote === '"' && content[i] === "\\" && i + 1 < n) {
           const next = content[i + 1];
           value += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next;
@@ -629,6 +673,7 @@ function parseEnv(content) {
         }
         value += content[i++];
       }
+      if (i === n) throw new SyntaxError("Unterminated quoted value for " + key);
       i++; // closing quote
     } else {
       while (i < n && content[i] !== "\n") value += content[i++];
@@ -661,11 +706,10 @@ function isOptionLikeValue(value) {
 function tokenizeArgs(args, options) {
   const tokens = [];
   const remaining = args.slice();
-  let groupCount = 0;
   while (remaining.length > 0) {
     const arg = remaining.shift();
     const nextArg = remaining[0];
-    let index = args.length - remaining.length - 1 - groupCount;
+    let index = args.length - remaining.length - 1;
 
     if (arg === "--") {
       tokens.push({ kind: "option-terminator", index });
@@ -676,42 +720,26 @@ function tokenizeArgs(args, options) {
     const isShort = arg.length >= 2 && arg[0] === "-" && arg[1] !== "-";
     const isLong = arg.length > 2 && arg[0] === "-" && arg[1] === "-";
 
-    if (isShort && arg.length === 2) {
-      // lone short option: -f
-      const short = arg[1];
-      const long = findLongFromShort(short, options) ?? short;
-      let value;
-      let inlineValue;
-      if (optionType(long, options) === "string" && nextArg !== undefined) {
-        value = remaining.shift();
-        inlineValue = false;
-      }
-      tokens.push({ kind: "option", name: long, rawName: arg, index, value, inlineValue });
-      continue;
-    }
-
-    if (isShort && arg.length > 2) {
-      const firstShort = arg[1];
-      const firstLong = findLongFromShort(firstShort, options);
-      if (optionType(firstLong, options) === "string") {
-        // -xVALUE : first short is a string option, remainder is its inline value
-        tokens.push({ kind: "option", name: firstLong, rawName: `-${firstShort}`, index, value: arg.slice(2), inlineValue: true });
-        continue;
-      }
-      // short option group: expand and reprocess
-      const expanded = [];
+    if (isShort) {
+      // Emit every option from this argv entry at its original index.
+      // Only a string option can consume the remainder or the next argument.
       for (let c = 1; c < arg.length; c++) {
         const short = arg[c];
-        const long = findLongFromShort(short, options);
-        if (optionType(long, options) !== "string" || c === arg.length - 1) {
-          expanded.push(`-${short}`);
-        } else {
-          expanded.push(`-${arg.slice(c)}`);
-          break;
+        const long = findLongFromShort(short, options) ?? short;
+        const takesValue = optionType(long, options) === "string";
+        let value, inlineValue;
+        if (takesValue) {
+          if (c + 1 < arg.length) {
+            value = arg.slice(c + 1);
+            inlineValue = true;
+          } else if (nextArg !== undefined) {
+            value = remaining.shift();
+            inlineValue = false;
+          }
         }
+        tokens.push({ kind: "option", name: long, rawName: "-" + short, index, value, inlineValue });
+        if (takesValue) break;
       }
-      remaining.unshift(...expanded);
-      groupCount += expanded.length - 1;
       continue;
     }
 
@@ -805,6 +833,12 @@ function parseArgs(config) {
       }
       let value = token.value;
       if (negatedName !== undefined && value === undefined) {
+        // An explicit no-* boolean can pass validation under its own name
+        // while the destination it would overwrite is a string option.
+        if (strict && Object.hasOwn(options, negatedName) && optionType(negatedName, options) !== "boolean") {
+          throw codedError(TypeError, "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+            "Cannot negate non-boolean option '--" + negatedName + "'");
+        }
         token.name = negatedName;
         value = false;
       }

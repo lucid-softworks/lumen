@@ -60,8 +60,9 @@ class ServerResponse extends Writable {
     this._chunks = [];
     this.socket = req ? req.socket : {};
     this.connection = this.socket;
-    // Resolved by the Lumen.serve bridge when end() fires.
-    this._done = new Promise((resolve) => { this._resolveDone = resolve; });
+    // Synchronous end() needs no promise or extra microtask.
+    this._output = null;
+    this._resolveDone = null;
   }
 
   setHeader(name, value) {
@@ -99,7 +100,10 @@ class ServerResponse extends Writable {
   writeHead(statusCode, statusMessage, headers) {
     this.statusCode = statusCode;
     if (typeof statusMessage === "string") this.statusMessage = statusMessage;
-    else headers = statusMessage;
+    else {
+      if (!this.statusMessage) this.statusMessage = STATUS_CODES[statusCode] || "unknown";
+      headers = statusMessage;
+    }
     if (headers) {
       if (Array.isArray(headers)) {
         for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
@@ -112,7 +116,7 @@ class ServerResponse extends Writable {
     this.headersSent = true;
     return this;
   }
-  flushHeaders() { this.headersSent = true; }
+  flushHeaders() { this._implicitHeader(); }
   writeContinue() {}
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
 
@@ -130,12 +134,13 @@ class ServerResponse extends Writable {
     for (const c of this._chunks) total += c.length;
     const body = Buffer.concat(this._chunks, total);
     // Hand the collected response to the Lumen.serve bridge.
-    this._resolveDone({
+    this._output = {
       status: this.statusCode,
-      statusText: this.statusMessage || STATUS_CODES[this.statusCode] || "",
-      headers: headerPairs(this._headers),
+      statusText: this.statusMessage,
+      headers: this._headers.size ? headerPairs(this._headers) : undefined,
       body,
-    });
+    };
+    if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
 }
@@ -150,10 +155,10 @@ function headerPairs(map) {
   return pairs;
 }
 
-class Server extends EventEmitter {
+class Server extends __builtins.get("net").Server {
   constructor(opts, handler) {
-    super();
     if (typeof opts === "function") { handler = opts; opts = {}; }
+    super(opts);
     if (handler) this.on("request", handler);
     this._lumen = null;
     this.listening = false;
@@ -222,18 +227,19 @@ class Server extends EventEmitter {
     const res = new ServerResponse(req);
 
     // Feed the (already buffered) request body into the Readable, then EOF.
-    const bodyBuf = Buffer.from(await request.arrayBuffer());
+    const bodyBuf = request.method === "GET" || request.method === "HEAD"
+      ? null : Buffer.from(await request.arrayBuffer());
     if (this.listenerCount("request") === 0) {
       res.writeHead(404);
       res.end();
     } else {
       this.emit("request", req, res);
-      if (bodyBuf.length) req.push(bodyBuf);
+      if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
       req.push(null);
       req.complete = true;
     }
 
-    const out = await res._done;
+    const out = res._output ?? await new Promise(resolve => { res._resolveDone = resolve; });
     return new Response(out.body.length ? out.body : null, {
       status: out.status,
       statusText: out.statusText,
@@ -242,12 +248,19 @@ class Server extends EventEmitter {
   }
 
   close(cb) {
-    if (this._lumen) this._lumen.shutdown();
     this.listening = false;
-    if (cb) queueMicrotask(() => cb());
-    queueMicrotask(() => this.emit("close"));
+    if (cb) this.once("close", cb);
+    if (!this._closing) {
+      this._closing = true;
+      const stopped = this._lumen ? this._lumen.shutdown() : Promise.resolve();
+      stopped.then(() => {
+        this._closing = false;
+        this.emit("close");
+      });
+    }
     return this;
   }
+  closeAllConnections() { if (this._lumen) this._lumen.closeAllConnections(); }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   address_ = null;
 }
@@ -343,6 +356,16 @@ class ClientRequest extends OutgoingMessage {
   constructor(input, options, cb) {
     super();
     const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
+    // fetch cannot delegate connection setup to an Agent. Never bypass
+    // a caller's routing policy by silently falling back to a direct socket.
+    const agent = opts.agent;
+    if (agent != null && agent !== false &&
+        (!plainAgents.has(agent) || agent.createConnection !== defaultCreateConnection ||
+         agent.addRequest !== undefined || agent.connect !== undefined || agent.options?.createConnection)) {
+      const error = new TypeError("Custom HTTP agents are not supported by this transport");
+      error.code = "ERR_HTTP_AGENT_UNSUPPORTED";
+      throw error;
+    }
     this.protocol = opts.protocol;
     this.method = String(opts.method || "GET").toUpperCase();
     this.path = opts.path || "/";
@@ -589,10 +612,12 @@ function setMaxIdleHTTPParsers(_max) { /* no-op: lumen keeps no HTTP parser free
 // Client-side Agent: accepted as connection-pool metadata but drives no real pool — the client
 // runs over fetch(), which manages its own connections. Documented as a no-op (Node users pass an
 // Agent for keep-alive/socket tuning; none of that is observable through fetch, so it's ignored).
+const plainAgents = new WeakSet();
 class Agent extends EventEmitter {
   constructor(options = {}) {
     super();
     this.options = { ...options };
+    if (new.target === Agent) plainAgents.add(this);
     this.maxSockets = options.maxSockets ?? Infinity;
     this.maxFreeSockets = options.maxFreeSockets ?? 256;
     this.keepAlive = options.keepAlive ?? false;
@@ -606,6 +631,7 @@ class Agent extends EventEmitter {
   getName() { return "localhost:"; }
   destroy() {}
 }
+const defaultCreateConnection = Agent.prototype.createConnection;
 const globalAgent = new Agent();
 
 // WebSocket family: re-export the web globals so `http.WebSocket` etc. resolve (Node re-exports the

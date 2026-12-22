@@ -1,4 +1,4 @@
-// Headers/Request/Response + fetch over the native __http.request op. Bodies are buffered; a body
+// Headers/Request/Response + fetch over the native __http.request op. Network reads are lazy. A body
 // can be consumed once, either through `text()`/`json()`/… or by reading its `.body` ReadableStream
 // (see streams.js). The two share one "consumed" flag.
 
@@ -13,15 +13,24 @@ function normalizeHeaderName(name) {
 class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
-    if (init instanceof Headers) {
-      for (const [k, v] of init) this.append(k, v);
-    } else if (Array.isArray(init)) {
-      for (const pair of init) {
-        if (!pair || pair.length !== 2) throw new TypeError("Headers: init pair needs two items");
-        this.append(pair[0], pair[1]);
-      }
-    } else if (init && typeof init === "object") {
+    if (init === undefined) return;
+    if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+      throw new TypeError("Headers: expected a record or an iterable of pairs");
+    }
+    const method = init[Symbol.iterator];
+    if (method == null) {
       for (const k of Object.keys(init)) this.append(k, init[k]);
+      return;
+    }
+    // Preserve the iterable overload without looking up a user-defined getter twice.
+    const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+    for (const pair of pairs) {
+      if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
+        throw new TypeError("Headers: init pair must be an iterable object");
+      }
+      const values = [...pair];
+      if (values.length !== 2) throw new TypeError("Headers: init pair needs two items");
+      this.append(values[0], values[1]);
     }
   }
   append(name, value) {
@@ -64,6 +73,68 @@ class Headers {
   _pairs() {
     return [...this].map(([k, v]) => [k, v]);
   }
+}
+
+const kRequestMode = Symbol("requestMode");
+const kRequestCache = Symbol("requestCache");
+const kCredentials = Symbol("requestCredentials");
+const kNetwork = Symbol("networkBody");
+const kIntegrity = Symbol("integrity");
+
+// Clones share the read promise at their current position. A branch only
+// retains chunks that it has not passed yet. No reads start until pull().
+function networkStream(owner) {
+  let pending = Promise.resolve();
+  return new ReadableStream({
+    pull(controller) {
+      owner[kConsumed] = true;
+      pending = pending.then(async () => {
+        const cursor = owner[kNetwork];
+        if (!cursor) return;
+        try {
+          if (!cursor.result) {
+            cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
+              [bytes, read ? {read, shared: cursor.shared} : null]);
+          }
+          const [bytes, next] = await cursor.result;
+          if (!owner[kNetwork]) return;
+          owner[kNetwork] = next;
+          if (bytes.length) controller.enqueue(cursor.shared ? bytes.slice() : bytes);
+          if (!next) controller.close();
+        } catch (error) {
+          owner[kNetwork] = null;
+          controller.error(error);
+        }
+      });
+      return pending;
+    },
+    cancel() {
+      owner[kConsumed] = true;
+      const cursor = owner[kNetwork];
+      owner[kNetwork] = null;
+      if (cursor && !cursor.shared && !cursor.result) cursor.read();
+    },
+  });
+}
+
+async function consumeNetwork(stream) {
+  const reader = stream.getReader();
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    size += value.length;
+    parts.push(value);
+  }
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
 }
 
 const kConsumed = Symbol("bodyConsumed");
@@ -135,6 +206,11 @@ function bodyMixin(proto) {
   };
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
+    if (this[kNetwork]) {
+      if (this.body.locked) throw new TypeError("body is locked");
+      this[kConsumed] = true;
+      return consumeNetwork(this.body);
+    }
     this[kConsumed] = true;
     this._materialize();
     return this._bodyBytes || new Uint8Array(0);
@@ -157,6 +233,10 @@ function bodyMixin(proto) {
   Object.defineProperty(proto, "body", {
     configurable: true,
     get() {
+      if (this[kNetwork] !== undefined) {
+        if (!this[kBodyStream]) this[kBodyStream] = networkStream(this);
+        return this[kBodyStream];
+      }
       if (this[kSourceStream] !== undefined) return this[kSourceStream];
       if (this._bodyBytes === undefined) return null;
       if (this[kBodyStream] === undefined) this[kBodyStream] = makeBodyStream(this);
@@ -214,6 +294,7 @@ function drainStreamSync(stream) {
 // is no body.
 function makeBodyStream(owner) {
   return new ReadableStream({
+    type: "bytes",
     pull(controller) {
       if (owner[kConsumed]) {
         controller.error(new TypeError("body already consumed"));
@@ -227,6 +308,9 @@ function makeBodyStream(owner) {
   });
 }
 
+// Only a Request delivered by serve (or a copy derived from it) can
+// carry the one-shot upgrade capability. Headers alone are insufficient.
+const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
     init = init && typeof init === "object" ? init : {};
@@ -249,6 +333,42 @@ class Request {
       initBody(this, init.body);
       this.signal = init.signal || null;
     }
+    const integrity = init.integrity;
+    this[kIntegrity] = integrity === undefined
+      ? (input instanceof Request ? input[kIntegrity] : "")
+      : String(integrity);
+    if (["CONNECT", "TRACE", "TRACK"].includes(this.method)) {
+      throw new TypeError("forbidden request method");
+    }
+    const credentials = init.credentials;
+    this[kCredentials] = credentials === undefined
+      ? (input instanceof Request ? input[kCredentials] : "same-origin")
+      : String(credentials);
+    if (!["omit", "same-origin", "include"].includes(this[kCredentials])) {
+      throw new TypeError("invalid request credentials");
+    }
+    const mode = init.mode;
+    this[kRequestMode] = mode === undefined
+      ? (input instanceof Request ? input[kRequestMode] : "cors")
+      : String(mode);
+    if (!["cors", "same-origin", "no-cors"].includes(this[kRequestMode])) {
+      throw new TypeError("invalid request mode");
+    }
+    const cache = init.cache;
+    this[kRequestCache] = cache === undefined
+      ? (input instanceof Request ? input[kRequestCache] : "default")
+      : String(cache);
+    if (!["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"].includes(this[kRequestCache])) {
+      throw new TypeError("invalid request cache mode");
+    }
+    if (this[kRequestCache] === "only-if-cached" && this[kRequestMode] !== "same-origin") {
+      throw new TypeError("'only-if-cached' can be set only with 'same-origin' mode");
+    }
+    if (this[kRequestMode] === "no-cors") {
+      if (!["GET", "HEAD", "POST"].includes(this.method) || this[kSourceStream] !== undefined) {
+        throw new TypeError("unsupported method or streaming body for no-cors mode");
+      }
+    }
     if (
       (this.method === "GET" || this.method === "HEAD") &&
       (this._bodyBytes !== undefined || this[kSourceStream] !== undefined)
@@ -256,14 +376,35 @@ class Request {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
     this[kConsumed] = false;
+    const source = input instanceof Request ? input : init instanceof Request ? init : null;
+    const conn = source && serverConnections.get(source);
+    if (conn && this.url === conn.url && this.method === conn.method &&
+        this.headers.get("sec-websocket-key") === conn.key) {
+      serverConnections.set(this, conn);
+    }
+  }
+  get integrity() { return this[kIntegrity]; }
+  get credentials() {
+    return this[kCredentials];
+  }
+  get cache() { return this[kRequestCache]; }
+  get mode() {
+    return this[kRequestMode];
   }
   clone() {
+    if (this[kConsumed] && (this._bodyBytes !== undefined || this[kSourceStream] !== undefined)) {
+      throw new TypeError("cannot clone a used Request");
+    }
     this._materialize(); // can't tee a deferred stream; buffer it, then both share the bytes
-    return new Request(this.url, {
+    return new Request(this, {
       method: this.method,
+      mode: this[kRequestMode],
+      cache: this[kRequestCache],
+      credentials: this[kCredentials],
       headers: this.headers,
       body: this._bodyBytes,
       signal: this.signal,
+      integrity: this[kIntegrity],
     });
   }
 }
@@ -279,6 +420,12 @@ class Response {
       throw new RangeError(`invalid response status ${this.status}`);
     }
     this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) {
+      throw new TypeError("invalid response statusText");
+    }
+    if (body != null && [204, 205, 304].includes(this.status)) {
+      throw new TypeError("response status cannot have a body");
+    }
     this.headers = new Headers(init.headers);
     this.url = "";
     this.redirected = false;
@@ -290,12 +437,18 @@ class Response {
   }
   clone() {
     if (this[kConsumed]) throw new TypeError("cannot clone a used Response");
+    if (this.type === "error" && this.status === 0) return Response.error();
     this._materialize();
     const r = new Response(this._bodyBytes, {
       status: this.status,
       statusText: this.statusText,
       headers: this.headers,
     });
+    if (this[kNetwork]) {
+      if (this.body.locked) throw new TypeError("body is locked");
+      this[kNetwork].shared = true;
+      r[kNetwork] = this[kNetwork];
+    }
     r.url = this.url;
     r.redirected = this.redirected;
     return r;
@@ -314,6 +467,38 @@ class Response {
 }
 bodyMixin(Response.prototype);
 
+// Compare only entries using the strongest supported algorithm. Buffer
+// before exposing a response and leave the verified bytes unread for callers.
+async function verifyIntegrity(response, metadata) {
+  let strongest = 0;
+  const expected = [];
+  for (const entry of metadata.split(/[\t\n\f\r ]+/)) {
+    const match = /^sha(256|384|512)-([A-Za-z0-9+/_-]+={0,2})(?:\?.*)?$/.exec(entry);
+    if (!match) continue;
+    const strength = Number(match[1]);
+    if (strength < strongest) continue;
+    if (strength > strongest) expected.length = 0;
+    strongest = strength;
+    expected.push(match[2].replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, ""));
+  }
+  if (!strongest) return response;
+  const network = response[kNetwork];
+  const bytes = network ? await consumeNetwork(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
+  const hash = strongest === 256 ? __crypto.sha256(bytes) : __crypto.integrityDigest(bytes, strongest === 384);
+  const actual = btoa(String.fromCharCode(...hash)).replace(/=+$/, "");
+  if (!expected.includes(actual)) {
+    const error = new TypeError("fetch failed");
+    error.cause = new Error("integrity mismatch");
+    throw error;
+  }
+  if (network) {
+    response[kNetwork] = undefined;
+    response[kConsumed] = false;
+    response._bodyBytes = bytes;
+  }
+  return response;
+}
+
 function fetch(input, init = {}) {
   return new Promise((resolve, reject) => {
     let request;
@@ -323,11 +508,15 @@ function fetch(input, init = {}) {
       reject(e);
       return;
     }
+    const dispatcher = init?.dispatcher;
     const signal = request.signal;
     if (signal && signal.aborted) {
       reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
       return;
     }
+    // Set transport defaults on fetch's private Request, not the caller's Headers.
+    if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
+    request.headers.set("sec-fetch-mode", request[kRequestMode]);
     const headerPairs = request.headers._pairs();
     let bodyBytes;
     try {
@@ -338,12 +527,94 @@ function fetch(input, init = {}) {
       return;
     }
     let settled = false;
+    let cancelDispatch;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(signal.reason || new DOMException("The operation was aborted", "AbortError"));
+      const reason = signal.reason || new DOMException("The operation was aborted", "AbortError");
+      reject(reason);
+      if (cancelDispatch) cancelDispatch(reason);
     };
     if (signal) signal.addEventListener("abort", onAbort);
+
+    function complete(response) {
+      if (!request[kIntegrity]) {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(response);
+        return;
+      }
+      verifyIntegrity(response, request[kIntegrity]).then(resolve, reject).finally(() => {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+      });
+    }
+    // A supplied dispatcher owns the entire exchange. Never retry directly
+    // on a dispatch error, since that can bypass the caller's connection policy.
+    if (dispatcher != null) {
+      const chunks = [];
+      let size = 0;
+      let response;
+      const finish = () => {
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+      const fail = cause => {
+        if (settled) return;
+        finish();
+        const error = new TypeError("fetch failed");
+        error.cause = cause;
+        reject(error);
+      };
+      const decode = value => typeof value === "string" ? value : new TextDecoder().decode(value);
+      try {
+        const url = new URL(request.url);
+        dispatcher.dispatch({
+          origin: url.origin, path: url.pathname + url.search, method: request.method,
+          headers: headerPairs.flat(), body: bodyBytes,
+        }, {
+          onConnect(abort) {
+            cancelDispatch = abort;
+            if (settled && signal?.aborted) abort(signal.reason);
+          },
+          onHeaders(status, raw, resume, statusText) {
+            if (status < 200) return true;
+            try {
+              const headers = new Headers();
+              for (let i = 0; i < raw.length; i += 2) headers.append(decode(raw[i]), decode(raw[i + 1]));
+              response = new Response(null, { status, statusText, headers });
+              response.url = request.url;
+            } catch (error) { fail(error); }
+            return true;
+          },
+          onData(chunk) {
+            if (settled) return true;
+            size += chunk.length;
+            if (size > 32 * 1024 * 1024) {
+              const error = new RangeError("response body exceeds 32 MiB");
+              fail(error);
+              if (cancelDispatch) cancelDispatch(error);
+              return false;
+            }
+            chunks.push(new Uint8Array(chunk));
+            return true;
+          },
+          onComplete() {
+            if (settled) return;
+            if (!response) return fail(new TypeError("dispatcher omitted response headers"));
+            if (request.method !== "HEAD" && ![204, 205, 304].includes(response.status)) {
+              const bytes = new Uint8Array(size);
+              let offset = 0;
+              for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+              response._bodyBytes = bytes;
+            }
+            complete(response);
+          },
+          onError: fail,
+        });
+      } catch (error) { fail(error); }
+      return;
+    }
 
     __http.request(
       request.method,
@@ -352,16 +623,15 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
-        const response = new Response(raw.body, {
+        const response = new Response(null, {
           status: raw.status,
           statusText: raw.statusText,
           headers: raw.headers,
         });
+        if (raw.readBody) response[kNetwork] = {read: raw.readBody};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
-        resolve(response);
+        complete(response);
       },
       (err) => {
         if (settled) return;

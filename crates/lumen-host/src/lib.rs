@@ -38,6 +38,8 @@ pub mod deflate;
 
 /// SHA-256 shared by Web Crypto and node:crypto.
 pub mod sha256;
+/// SHA-512 family shared by fetch integrity checks and node:crypto.
+pub mod sha512;
 
 /// Brotli (RFC 7932) codec (std-only), for node:zlib brotli* APIs.
 pub mod brotli;
@@ -257,14 +259,27 @@ impl ThreadPool {
     /// `size` worker threads sending [`TaskCompletion`]s to `completions` (the loop thread
     /// holds the receiving end).
     pub fn new(size: usize, completions: mpsc::Sender<TaskCompletion>) -> ThreadPool {
+        Self::try_new(size, completions).expect("failed to start worker pool")
+    }
+
+    /// Return the OS error after shutting down any workers already started.
+    pub fn try_new(
+        size: usize,
+        completions: mpsc::Sender<TaskCompletion>,
+    ) -> std::io::Result<ThreadPool> {
         let (work_tx, work_rx) = mpsc::channel::<Task>();
         // std's mpsc receiver is single-consumer: share it across workers behind a mutex.
         let work_rx = std::sync::Arc::new(std::sync::Mutex::new(work_rx));
-        let workers = (0..size.max(1))
-            .map(|_| {
-                let work_rx = std::sync::Arc::clone(&work_rx);
-                let completions = completions.clone();
-                std::thread::spawn(move || loop {
+        // ThreadPool::drop closes the queue and joins even a partial pool.
+        let mut pool = ThreadPool {
+            work_tx: Arc::new(Mutex::new(Some(work_tx))),
+            workers: Vec::new(),
+        };
+        for _ in 0..size.max(1) {
+            let work_rx = std::sync::Arc::clone(&work_rx);
+            let completions = completions.clone();
+            pool.workers
+                .push(std::thread::Builder::new().spawn(move || loop {
                     let task = match work_rx.lock().expect("worker queue poisoned").recv() {
                         Ok(t) => t,
                         Err(_) => return, // pool dropped: no more work
@@ -275,13 +290,9 @@ impl ThreadPool {
                         task: task.id,
                         result,
                     });
-                })
-            })
-            .collect();
-        ThreadPool {
-            work_tx: Arc::new(Mutex::new(Some(work_tx))),
-            workers,
+                })?);
         }
+        Ok(pool)
     }
 
     /// Run `work` on a pool thread; its return value comes back to the loop as a

@@ -16,7 +16,7 @@
   const TAG = {
     UNDEFINED: 0, NULL: 1, TRUE: 2, FALSE: 3, NUMBER: 4, STRING: 5, BIGINT: 6,
     ARRAY: 7, OBJECT: 8, MAP: 9, SET: 10, DATE: 11, REGEXP: 12,
-    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16,
+    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16, DOM_EXCEPTION: 17,
   };
   // Ordered so an index survives round-trips; BUFFER is handled separately (it is Uint8Array too).
   const VIEW_CTORS = [
@@ -77,6 +77,11 @@
         throw err;
       }
       if (this._ref(value)) return;
+      if (value instanceof DOMException) {
+        this._byte(TAG.DOM_EXCEPTION);
+        this._writeString(value.message);
+        return this._writeString(value.name);
+      }
       if (Array.isArray(value)) {
         this._byte(TAG.ARRAY);
         this.writeUint32(value.length);
@@ -178,6 +183,11 @@
         case TAG.STRING: return this._readString();
         case TAG.BIGINT: return BigInt(this._readString());
         case TAG.REF: return this._objs[this.readUint32()];
+        case TAG.DOM_EXCEPTION: {
+          const error = new DOMException(this._readString(), this._readString());
+          this._objs.push(error);
+          return error;
+        }
         case TAG.ARRAY: {
           const n = this.readUint32();
           const arr = [];
@@ -370,15 +380,15 @@
 }
 
 // ---- node:inspector (and node:inspector/promises) ---------------------------------------------
-// No V8 inspector is attached; the correct state is "inert", not a pretend session. Session.post
-// reports the unavailability honestly (callback error / rejected promise); the module shape
+// No V8 inspector is attached. Fail at connection time, including for promise sessions.
+// Direct post calls still report the error via callback or rejected promise. The module shape
 // otherwise mirrors Node's (open/close/url/waitForDebugger, the Network domain, `console`).
 {
   const noop = () => {};
   const unavailable = () => new Error("node:inspector is not available in lumen");
   class Session {
-    connect() {}
-    connectToMainThread() {}
+    connect() { throw unavailable(); }
+    connectToMainThread() { throw unavailable(); }
     disconnect() {}
     post(_method, _params, callback) {
       const cb = typeof _params === "function" ? _params : callback;
@@ -426,8 +436,7 @@ __builtins.set("sys", __builtins.get("util"));
   __builtins.set("stream/promises", {
     finished: (s, opts) =>
       new Promise((resolve, reject) => stream.finished(s, opts || {}, (err) => (err ? reject(err) : resolve()))),
-    pipeline: (...args) =>
-      new Promise((resolve, reject) => stream.pipeline(...args, (err) => (err ? reject(err) : resolve()))),
+    pipeline: stream.promises.pipeline,
   });
 }
 
@@ -600,11 +609,14 @@ __builtins.set("sys", __builtins.get("util"));
 
 // ---- node:process ----------------------------------------------------------------------------
 // Node's `process` is an EventEmitter (SIGINT/exit/beforeExit/…). lumen builds `process` in Rust
-// without that surface, so mix the emitter methods in here. Signals never fire (no handler
-// plumbing), but registering/removing listeners no longer throws, which is what tools rely on.
+// without that surface, so mix the emitter methods in here.
 {
   const EventEmitter = __builtins.get("events");
   const proc = globalThis.process;
+  for (const stream of [proc.stdout, proc.stderr]) {
+    Object.setPrototypeOf(stream, EventEmitter.prototype);
+    EventEmitter.init.call(stream);
+  }
   const EMITTER_METHODS = [
     "on", "off", "once", "emit", "addListener", "removeListener", "removeAllListeners",
     "prependListener", "prependOnceListener", "listeners", "rawListeners", "listenerCount",
@@ -696,21 +708,12 @@ __builtins.set("sys", __builtins.get("util"));
   };
 
   // Real: parse a .env file (default ".env") and assign into process.env. Throws if unreadable.
+  const parseEnvFile = __builtins.get("util").parseEnv;
   proc.loadEnvFile = function (path) {
     const fs = __builtins.get("fs");
     const text = fs.readFileSync(path == null ? ".env" : path, "utf8");
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line[0] === "#") continue;
-      const eq = line.indexOf("=");
-      if (eq === -1) continue;
-      const key = line.slice(0, eq).trim();
-      if (!key) continue;
-      let val = line.slice(eq + 1).trim();
-      const q = val[0];
-      if ((q === '"' || q === "'") && val[val.length - 1] === q) val = val.slice(1, -1);
-      proc.env[key] = val;
-    }
+    const parsed = parseEnvFile(text);
+    for (const key of Object.keys(parsed)) proc.env[key] = parsed[key];
   };
 
   // Real: dlopen a native addon into module.exports via the N-API loader (dylib.rs / napi.rs).
@@ -722,11 +725,14 @@ __builtins.set("sys", __builtins.get("util"));
   // Real state, no real source-map support yet: toggle the flag setSourceMapsEnabled reads back.
   proc.setSourceMapsEnabled = function (val) { proc.sourceMapsEnabled = !!val; };
 
-  // Native OS process counters. Heap-specific fields stay zero until the engine exposes allocator
-  // accounting, while RSS/CPU/resource counters are real getrusage(2) measurements.
+  // The managed heap has no byte counter yet. ArrayBuffer storage is one known
+  // part of external memory; RSS/CPU/resource counters come from native metrics.
   const metrics = () => proc._nativeMetrics();
-  const memoryUsage = () => ({ rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
-  memoryUsage.rss = () => metrics()[0];
+  const memoryUsage = () => {
+    const arrayBuffers = __node.arrayBufferStorageBytes();
+    return { rss: metrics()[0], heapTotal: 0, heapUsed: 0, external: arrayBuffers, arrayBuffers };
+  };
+  memoryUsage.rss = () => proc._nativeRss() ?? metrics()[0];
   proc.memoryUsage = memoryUsage;
   proc.availableMemory = () => metrics()[14];
   proc.constrainedMemory = () => metrics()[15];
@@ -744,7 +750,11 @@ __builtins.set("sys", __builtins.get("util"));
       signalsCount: m[11], voluntaryContextSwitches: m[12], involuntaryContextSwitches: m[13],
     };
   };
-  proc.getActiveResourcesInfo = () => [];
+  proc.getActiveResourcesInfo = () => {
+    const resources = activeTimerResources();
+    for (let i = 0; i < pendingFileReads; i++) resources.push("FSReqPromise");
+    return resources;
+  };
 
   // Honest build-feature booleans (false where lumen genuinely lacks the capability, e.g. tls).
   proc.features = {
@@ -831,11 +841,44 @@ __builtins.set("sys", __builtins.get("util"));
     },
   };
 
-  // Modern Node throws for internal bindings; lumen exposes none.
-  proc.binding = function (name) {
+  const spawnSyncBinding = {
+    spawn(options) {
+      const {file, args, envPairs, cwd, stdio} = options;
+      if (typeof file !== "string" || !Array.isArray(args)) throw new TypeError("Expected file and argv");
+      const env = envPairs && Object.create(null);
+      if (envPairs) for (const pair of envPairs) {
+        const index = pair.indexOf("=");
+        if (index > 0) env[pair.slice(0, index)] = pair.slice(index + 1);
+      }
+      const modes = stdio?.map((entry, fd) => {
+        if (entry.type === "pipe" || entry.type === "ignore") return entry.type;
+        if (entry.type === "fd" && entry.fd === fd && fd < 3) return "inherit";
+        throw new TypeError("Unsupported spawn_sync stdio descriptor");
+      });
+      // Binding argv includes argv[0]. The public API adds that itself.
+      const result = __builtins.get("child_process").spawnSync(file, args.slice(1), {
+        cwd, env, stdio: modes, input: stdio?.[0]?.input,
+      });
+      if (result.error) {
+        const code = result.error.code;
+        result.error = result.error.errno ?? (code === "ENOENT" ? -2 : -13);
+      }
+      return result;
+    },
+  };
+  const uvBinding = {
+    errname: errno => __builtins.get("util").getSystemErrorName(errno),
+    getErrorMap: () => __builtins.get("util").getSystemErrorMap(),
+  };
+  proc._linkedBinding = function (name) {
     throw new Error("process.binding('" + name + "') is not supported in lumen");
   };
-  proc._linkedBinding = proc.binding;
+  proc.binding = function (name) {
+    if (name === "spawn_sync") return spawnSyncBinding;
+    if (name === "fs") return fsBinding;
+    if (name === "uv") return uvBinding;
+    return proc._linkedBinding(name);
+  };
 
   // Not supported: replacing the process image / changing OS identity can't be done honestly
   // without the underlying syscall, and silently "succeeding" would misrepresent the result.
@@ -872,7 +915,13 @@ __builtins.set("sys", __builtins.get("util"));
     const pump = async () => {
       try {
         for (;;) {
-          const chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          stdin._readableState.reading = true;
+          let chunk;
+          try {
+            chunk = await new Promise((resolve, reject) => proc._readStdin(resolve, reject));
+          } finally {
+            stdin._readableState.reading = false;
+          }
           if (chunk === null) {
             stdin.push(null);
             return;
@@ -972,11 +1021,54 @@ __builtins.set("sys", __builtins.get("util"));
     forkConnected = false;
     queueMicrotask(() => proc.emit("disconnect"));
   };
+  // Expose pipe handle initialization separately from native IPC transport.
+  class Pipe {
+    constructor(type) { this.type = type; this._referenced = true; this._closed = false; }
+    ref() { if (!this._closed) this._referenced = true; }
+    unref() { this._referenced = false; }
+    hasRef() { return this._referenced; }
+    close(callback) {
+      if (this._closed) return;
+      this._closed = true;
+      this.unref();
+      if (typeof callback === "function") proc.nextTick(callback);
+    }
+  }
+  for (const method of ["bind", "listen", "connect", "open", "fchmod"]) {
+    Object.defineProperty(Pipe.prototype, method, {
+      configurable: true, writable: true,
+      value() { throw new Error("Pipe." + method + " requires native IPC support"); },
+    });
+  }
+  const pipeBinding = {
+    Pipe, PipeConnectWrap: class PipeConnectWrap {},
+    constants: { SOCKET: 0, SERVER: 1, IPC: 2, UV_READABLE: 1, UV_WRITABLE: 2 },
+  };
+  const fallbackBinding = proc.binding;
+  proc.binding = function (name) {
+    return name === "pipe_wrap" ? pipeBinding : fallbackBinding(name);
+  };
+
   const processOn = proc.on;
   proc.on = proc.addListener = function (event, listener) {
     if (event === "message" || event === "disconnect") startForkIpc();
     return processOn.call(this, event, listener);
   };
+
+  const watchSigint = proc._watchSigint;
+  delete proc._watchSigint;
+  const dispatchSigint = () => proc.emit("SIGINT", "SIGINT", 2);
+  for (const method of ["on", "once", "prependListener", "prependOnceListener", "removeListener", "removeAllListeners"]) {
+    const original = proc[method];
+    proc[method] = function (...args) {
+      const result = original.apply(this, args);
+      if (this === proc && (args[0] === "SIGINT" || (method === "removeAllListeners" && !args.length))) {
+        watchSigint(proc.listenerCount("SIGINT") ? dispatchSigint : null);
+      }
+      return result;
+    };
+  }
+  proc.addListener = proc.on;
 
   // Semi-internal underscore surface Node exposes as own keys. Honest no-ops / empty collectors;
   // _rawDebug writes straight to stderr (its one real behavior).
@@ -1111,27 +1203,110 @@ __builtins.set("process", globalThis.process);
 }
 
 // ---- node:test --------------------------------------------------------------------------------
-// A minimal runner: tests execute eagerly and surface failures. lumen has no test-reporter
-// integration, so this is just enough for a module that imports node:test to load and run.
+// Share setup across root tests. Defer it until synchronous registration
+// finishes and wait for all test bodies before running root cleanup.
 {
-  const test = (name, options, fn) => {
-    const body = typeof options === "function" ? options : fn;
-    try {
-      const r = body && body({ name, diagnostic() {}, mock: test.mock });
-      return r && typeof r.then === "function" ? r : Promise.resolve();
-    } catch (e) {
-      console.error(`test "${name}" failed:`, e && e.message);
-      return Promise.reject(e);
-    }
+  const before = [], after = [];
+  let setup;
+  let pending = 0;
+  const hookError = error => {
+    if (!process.exitCode) process.exitCode = 1;
+    console.error("test hook failed:", error);
   };
+  async function runHooks(hooks) {
+    for (const hook of hooks) await hook();
+  }
+  async function finish() {
+    if (--pending !== 0) return;
+    for (const hook of after.splice(0)) {
+      try { await hook(); } catch (error) { hookError(error); }
+    }
+  }
+  const test = (name, options, fn) => {
+    pending++;
+    if (!setup) {
+      setup = Promise.resolve().then(() => runHooks(before));
+      setup.catch(hookError);
+    }
+    const result = setup.then(() => {
+      const running = runTest(name, options, fn);
+      running.catch(error => console.error('test "' + name + '" failed:', error && error.message));
+      return running;
+    });
+    result.then(finish, () => {
+      if (!process.exitCode) process.exitCode = 1;
+      return finish();
+    });
+    return result;
+  };
+  async function runTest(name, options, fn) {
+    const skip = options?.skip;
+    if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
+    const body = typeof options === "function" ? options : fn;
+    const cleanup = [];
+    let failed = false, reason;
+    const record = error => {
+      if (!failed) reason = error;
+      failed = true;
+    };
+    // Each parent has its own serial queue. A child can be awaited from the
+    // body without waiting for the parent or triggering root cleanup.
+    let children = Promise.resolve();
+    const subtest = (title, opts, callback) => {
+      const result = children.then(() => runTest(title, opts, callback));
+      children = result.catch(record);
+      return result;
+    };
+    for (const flag of ["skip", "only", "todo"]) {
+      subtest[flag] = (title, opts, callback) => typeof opts === "function"
+        ? subtest(title, {[flag]: true}, opts)
+        : subtest(title, {...opts, [flag]: true}, callback);
+    }
+    const context = {
+      name, diagnostic() {}, mock: test.mock, test: subtest,
+      after(hook) {
+        if (typeof hook !== "function") throw new TypeError("Expected a cleanup function");
+        cleanup.push(hook);
+      },
+    };
+    let value;
+    try { if (body) value = await body(context); } catch (error) { record(error); }
+    await children;
+    for (const hook of cleanup) {
+      try { await hook(context); } catch (error) { record(error); }
+    }
+    if (failed && !options?.todo) throw reason;
+    return value;
+  }
   test.test = test;
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };
   test.suite = test.describe;
-  test.before = () => {};
-  test.after = () => {};
+  test.before = fn => { before.push(fn); };
+  test.after = fn => { after.push(fn); };
   test.beforeEach = () => {};
   test.afterEach = () => {};
   test.mock = { fn: (impl) => impl || (() => {}), method: () => {}, reset: () => {} };
   __builtins.set("test", test);
+
+  async function* tap(source) {
+    yield "TAP version 13\n";
+    for await (const { type, data } of source) {
+      const indent = "    ".repeat(data.nesting || 0);
+      const line = value => String(value).replace(/[\r\n]+/g, " ");
+      if (type === "test:start") yield indent + "# Subtest: " + line(data.name) + "\n";
+      else if (type === "test:pass" || type === "test:fail") {
+        let result = type === "test:pass" ? "ok " : "not ok ";
+        result += data.testNumber + " - " + line(data.name);
+        const directive = data.skip || data.todo;
+        if (directive) {
+          result += data.skip ? " # SKIP" : " # TODO";
+          if (typeof directive === "string") result += " " + line(directive);
+        }
+        yield indent + result + "\n";
+      } else if (type === "test:plan") yield indent + "1.." + data.count + "\n";
+      else if (type === "test:diagnostic") yield indent + "# " + line(data.message) + "\n";
+    }
+  }
+  __builtins.set("test/reporters", { tap });
 }

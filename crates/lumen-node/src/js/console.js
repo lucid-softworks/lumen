@@ -116,7 +116,10 @@
       this[kErr](withIndent(this, "Assertion failed" + (msg ? ": " + msg : "")));
     },
     // Behind a pipe (never a TTY) there is nothing to clear — a no-op, as in Node.
-    clear() {},
+    clear() {
+      const output = this?.[kStdout] ?? process.stdout;
+      if (output.isTTY && process.env.TERM !== "dumb") output.write("\x1b[1;1H\x1b[0J");
+    },
     count(label = "default") {
       label = String(label);
       const c = this[kCounts] || (this[kCounts] = new Map());
@@ -203,8 +206,7 @@
   // --- augment the global console into the module object ---------------------------------------
   // Node's `console` module *is* the global console (`require('console') === globalThis.console`).
   // The global's log family (`log`/`info`/`debug`/`warn`/`error`) is native and its rendering is
-  // relied on elsewhere, so those are kept as-is (only made enumerable so they show up as module
-  // keys); `this[kOut]`/`this[kErr]` therefore delegate to the native sinks. The remaining surface
+  // relied on elsewhere. Keep routing output through those native sinks. The remaining surface
   // (dir/table/group/count/time/trace/assert/…) is added in JS on top.
   const NATIVE_KEEP = new Set(["log", "info", "debug", "warn", "error"]);
   const g = globalThis.console;
@@ -215,9 +217,22 @@
   Object.defineProperty(g, kIndent, { value: "", writable: true, configurable: true });
   const define = (name, value) =>
     Object.defineProperty(g, name, { value, writable: true, enumerable: true, configurable: true });
-  // Make the native log family enumerable (keeping the native functions untouched).
+  // Empty arrays stringify to nothing, hiding enumerable metadata on
+  // rowless SQL results. Keep the native sink and ordinary coercion otherwise.
+  function consoleArgument(value) {
+    try {
+      if (Array.isArray(value) && value.length === 0 && Object.keys(value).length) {
+        return util.inspect(value);
+      }
+    } catch { /* Fall back to the native renderer for exotic objects. */ }
+    return value;
+  }
   for (const name of NATIVE_KEEP) {
-    if (typeof g[name] === "function") Object.defineProperty(g, name, { enumerable: true, configurable: true, writable: true });
+    const native = g[name];
+    if (typeof native !== "function") continue;
+    define(name, function (...args) {
+      return native(...args.map(consoleArgument));
+    });
   }
   for (const name of Object.keys(methods)) if (!NATIVE_KEEP.has(name)) define(name, methods[name]);
   define("Console", Console);

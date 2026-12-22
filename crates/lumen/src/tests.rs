@@ -7857,6 +7857,25 @@ fn arraylike_huge_length() {
     assert_eq!(run("[1,2,3].includes(3)"), "true");
 }
 #[test]
+fn subarray_forwards_only_implicit_fieldless_species() {
+    assert_eq!(
+        run(r#"
+            class Bytes extends Uint8Array {}
+            class Fields extends Uint8Array { #x = 7; get x() { return this.#x; } }
+            let calls = 0;
+            class Custom extends Uint8Array { constructor(...args) { super(...args); calls++; } }
+            const a = new Bytes([1,2,3]), b = a.subarray(1);
+            b[0] = 9;
+            const c = new Custom(3).subarray(1);
+            const d = new Fields(3).subarray(1);
+            [b instanceof Bytes, b.buffer === a.buffer, a[1], b.length,
+             c instanceof Custom, calls, d.x].join(",");
+        "#),
+        "true,true,9,2,true,2,7"
+    );
+}
+
+#[test]
 fn typed_array_intrinsic() {
     assert_eq!(
         run("var TA=Object.getPrototypeOf(Int8Array); typeof TA.prototype.at"),
@@ -9596,6 +9615,18 @@ fn async_disposable_stack() {
     );
     assert_eq!(run("var s=new AsyncDisposableStack(); s.use({[Symbol.asyncDispose](){}}); var s2=s.move(); s.disposed+','+s2.disposed"), "true,false");
 }
+#[test]
+fn byte_fill_observes_view_bounds_and_coercion() {
+    assert_eq!(
+        run("var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
+             b.fill({valueOf(){n++;return -1}},1,-1);
+             b.fill(1,4,2);
+             new Uint8ClampedArray(a.buffer,1,1).fill(2.5);
+             [n,a.join(',')].join(':')"),
+        "1:0,2,255,255,255,0,0"
+    );
+}
+
 #[test]
 fn detached_typedarray() {
     assert_eq!(
@@ -12637,6 +12668,25 @@ fn reflect_completeness() {
 }
 
 #[test]
+fn array_integrity_preserves_holes_and_accessors() {
+    assert_eq!(
+        run(r#"
+            let seen = 0;
+            const a = [1,,3], key = Symbol();
+            a[key] = 4;
+            Object.defineProperty(a, "x", {set(v) { seen = v; }, configurable: true});
+            Object.seal(a);
+            a[0] = 8;
+            Object.freeze(a);
+            a.x = 7;
+            [a[0], 1 in a, seen, Object.isFrozen(a), Reflect.set(a,key,9),
+             Reflect.set(a,0,9), Reflect.set(a,"length",0)].join(",");
+        "#),
+        "8,false,7,true,false,false,false"
+    );
+}
+
+#[test]
 fn object_freeze_seal_integrity() {
     assert_eq!(
         run("var o=Object.freeze({a:1}); [Object.isFrozen(o), Object.isExtensible(o)].join(',')"),
@@ -13333,6 +13383,71 @@ fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
 }
 
 #[test]
+fn regexp_callback_collects_before_running_user_code() {
+    assert_eq!(
+        run(r#"
+        let r = /[ab]/g, log = [];
+        r.lastIndex = 9;
+        let result = "a-b".replace(r, function(m, pos, input) {
+            log.push(m, pos, input, arguments.length, r.lastIndex, RegExp.lastMatch);
+            r.lastIndex = 7;
+            r.exec = () => { throw "late exec"; };
+            return {toString() { log.push("str"); /z/.exec("z"); return pos; }};
+        });
+        [result, ...log, r.lastIndex].join("|")
+        "#),
+        "0-2|a|0|a-b|3|0|b|str|b|2|a-b|3|7|z|str|7"
+    );
+    assert_eq!(
+        run(r#"
+        let r = /./g, seen = [];
+        try {
+            "abc".replace(r, m => {
+                seen.push(m);
+                if (m === "b") throw "stop";
+                return m;
+            });
+        } catch (e) { seen.push(e, r.lastIndex, RegExp.lastMatch); }
+        seen.join("|")
+        "#),
+        "a|b|stop|0|c"
+    );
+}
+
+#[test]
+fn regexp_callback_preserves_utf16_offsets_and_sticky_state() {
+    assert_eq!(
+        run(r#"
+        let out = [], sticky = /b/y;
+        sticky.lastIndex = 2;
+        out.push("😀b".replace(sticky, (m, p) => p + ":" + sticky.lastIndex),
+                 "😀b".replace(sticky, () => { throw "unexpected"; }), sticky.lastIndex);
+        let units = [];
+        out.push("😀".replace(/(?:)/gu, (_, pos) => pos),
+                 "😀".replace(/(?:)/g, (_, pos) => { units.push(pos); return ""; }),
+                 units.join(","));
+        out.join("|")
+        "#),
+        "😀2:3|😀b|0|0😀2|😀|0,1,2"
+    );
+}
+
+#[test]
+fn regexp_callback_respects_captures_and_custom_exec() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, calls = 0;
+        r.exec = () => { calls++; return null; };
+        let s = "a".replace(r, () => { throw "unexpected"; });
+        let t = "a1b".replace(/(?<letter>[ab])(\d)?/g,
+            (m, a, b, p, input, groups) => [groups.letter, a, b === undefined, p, input].join(":"));
+        [s, calls, t].join("|")
+        "#),
+        "a|1|a:a:false:0:a1bb:b:true:2:a1b"
+    );
+}
+
+#[test]
 fn regexp_replacement_rechecks_exec_after_coercion_and_observes_last_index() {
     assert_eq!(
         run(r#"
@@ -13709,6 +13824,26 @@ fn object_to_locale_string() {
     assert_eq!(
         run("var o={toString(){return 'X'}}; o.toLocaleString()"),
         "X"
+    );
+}
+
+#[test]
+fn computed_overwrite_checks_the_current_descriptor() {
+    assert_eq!(
+        run(r#"
+            const cache = Object.create(null);
+            let seen = 0;
+            function set(key, value) { "use strict"; return cache[key] = value; }
+            for (let i=0; i<200; i++) set("item", i);
+            const old = cache.item;
+            Object.defineProperty(cache, "item", {set(v) { seen = v; }, configurable: true});
+            const result = set("item", 42);
+            Object.defineProperty(cache, "item", {value: 5, writable: false});
+            let error;
+            try { set("item", 6); } catch (e) { error = e.name; }
+            [old, seen, result, cache.item, error].join(",");
+        "#),
+        "199,42,42,5,TypeError"
     );
 }
 
@@ -19833,4 +19968,25 @@ fn regexp_iterative_backtracking() {
     );
     assert_eq!(run(r#"/(?<=^(a|b)*?)c/.exec('abc')[1]"#), "a");
     assert_eq!(run(r#"/^(?=(a+))a*b\1$/.test('aaba')"#), "false");
+}
+
+#[test]
+fn inherited_getter_rechecks_the_live_receiver() {
+    assert_eq!(
+        run(r#"
+            let calls = 0;
+            const proto = {get host() {
+                calls++;
+                if (calls === 200) Object.defineProperty(this, "host", {value: "own"});
+                return this.parts.host;
+            }};
+            const url = Object.create(proto);
+            url.parts = {host: "first"};
+            function read() { return url.host; }
+            for (let i=0; i<199; i++) read();
+            url.parts = {host: "second"};
+            [read(), read(), calls].join(",");
+        "#),
+        "second,own,200"
+    );
 }

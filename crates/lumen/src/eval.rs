@@ -26,6 +26,7 @@ macro_rules! operations {
 
         impl Interp {
             pub(crate) fn $run(&mut $this, node: &$node, $env: &Env) -> Completion {
+                $this.poll_execution()?;
                 if let Some(program) = &$this.linked_program {
                     if let Some(&code) = program.$table.get(&std::ptr::from_ref(node)) {
                         return code($this, node, $env);
@@ -337,6 +338,16 @@ operations! {
                             return Ok(p);
                         }
                     }
+                }
+                #[cfg(feature = "embed")]
+                if let Some(hook) = self.peek_binding("%importhook%", env) {
+                    let p = self.new_promise();
+                    let args = [Value::Str(s), opts_val.unwrap_or(Value::Undefined)];
+                    match self.invoke(hook, Value::Undefined, &args) {
+                        Ok(value) => self.resolve_promise(&p, value),
+                        Err(reason) => self.reject_promise(&p, reason),
+                    }
+                    return Ok(p);
                 }
                 // Capture the importing module's `import.meta` lexically (the
                 // `%importmeta%` binding), so the referrer is correct even when this
@@ -793,6 +804,9 @@ impl Interp {
         mut frame: Vec<Disposable>,
         result: Completion,
     ) -> Completion {
+        if matches!(result, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         // A null/undefined `await using` resource left an await-only marker (no method): the
         // block's end still performs one Await even with nothing to dispose.
         let mut await_pending = false;
@@ -2098,6 +2112,9 @@ impl Interp {
             }
             other => other,
         };
+        if matches!(after_catch, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         if let Some(fin) = finalizer {
             // An abrupt completion in `finally` overrides the try/catch completion; its normal
             // value is discarded (the try/catch completion stands). A pending tail call from the
@@ -2281,6 +2298,32 @@ impl Interp {
             // `with (obj)`: resolve against the object's properties if it has the name (the proxy
             // `has` trap and @@unscopables participate here). Rare — fall to the owned path.
             if let Some(obj @ Value::Obj(_)) = &b.with_obj {
+                // The VM proxy claims all writes to keep them in the sandbox.
+                // For identifier reads distinguish absence from a present
+                // property whose value is undefined. Ordinary property reads
+                // such as this.missing still use the proxy's normal get trap.
+                #[cfg(feature = "embed")]
+                if let Some(target) = b.vars.get("%sandbox%") {
+                    let target = target.value.clone();
+                    let receiver = obj.clone();
+                    let script_vars = b.parent.clone();
+                    drop(b);
+                    if self.js_has_property(&target, name)? {
+                        return Ok((self.get_member(&target, name)?, Some(receiver)));
+                    }
+                    let global = Value::Obj(self.global.clone());
+                    if self.js_has_property(&global, name)? {
+                        return Ok((self.get_member(&global, name)?, Some(receiver)));
+                    }
+                    // Script vars (including uninitialized var declarations)
+                    // live in the immediately enclosing variable environment.
+                    if let Some(parent) = script_vars {
+                        if let Some(binding) = parent.borrow().vars.get(name) {
+                            return Ok((binding.value.clone(), None));
+                        }
+                    }
+                    return Err(self.throw("ReferenceError", format!("{name} is not defined")));
+                }
                 let obj = obj.clone();
                 drop(b);
                 if self.with_has_binding(&obj, name)? {
@@ -2683,6 +2726,7 @@ impl Interp {
     /// trap, or forwarding to the target's own `[[HasProperty]]`), TypedArray index slots, then the
     /// ordinary own-property + prototype walk.
     pub(crate) fn js_has_property(&mut self, obj: &Value, key: &str) -> Result<bool, Abrupt> {
+        self.poll_execution()?;
         let o = match obj {
             Value::Obj(o) => o.clone(),
             _ => return Ok(false),
@@ -3076,7 +3120,7 @@ impl Interp {
     /// GetTemplateObject: one frozen strings array (with a frozen `.raw`) per template *site* —
     /// re-evaluating the same site passes the identical object.
     fn template_object(&mut self, quasis: &[(Option<String>, String)]) -> Result<Value, Abrupt> {
-        let site = quasis.as_ptr() as usize;
+        let site = (Rc::as_ptr(&self.global) as usize, quasis.as_ptr() as usize);
         let strings = match self.template_cache.get(&site) {
             Some(v) => v.clone(),
             None => {
@@ -3752,6 +3796,9 @@ impl Interp {
                 }
             });
             for f in due {
+                // Each host timer starts a new turn, after the preceding microtasks.
+                self.drain_microtasks();
+                self.kept_targets.borrow_mut().clear();
                 let _ = self.call(f, Value::Undefined, &[]);
                 resolved_any = true;
             }
@@ -3769,9 +3816,17 @@ impl Interp {
         }
     }
 
+    pub(crate) fn finish_agent_turn(&mut self) {
+        self.run_agent_event_loop();
+        self.kept_targets.borrow_mut().clear();
+    }
+
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
-        while let Some(job) = self.microtasks.pop_front() {
+        while !self.is_interrupted() && self.poll_execution().is_ok() {
+            let Some(job) = self.microtasks.pop_front() else {
+                break;
+            };
             self.run_job(job, true);
         }
     }
@@ -4125,6 +4180,60 @@ impl Interp {
             None => return Ok(Value::Undefined),
         };
         self.perform_eval(&code, env, true)
+    }
+
+    /// Run a script with the sandbox proxy as its object environment. Functions
+    /// close over the script's own lexical scope and see later sandbox updates.
+    #[cfg(feature = "embed")]
+    pub fn run_sandbox_script(
+        &mut self,
+        code: &str,
+        proxy: &Value,
+        sandbox: &Value,
+        names: &Value,
+        hook: &Value,
+    ) -> Result<Value, Value> {
+        let body = crate::parser::parse_script(code, false)
+            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        let strict = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
+        let vars = new_var_scope(Some(self.global_env.clone()));
+        let object = new_with_scope(vars.clone(), proxy.clone());
+        bind(&object, "%sandbox%", sandbox.clone());
+        let lex = new_scope(Some(object));
+        self.eval_declaration_instantiation(&body, &vars, &lex, strict)
+            .map_err(abrupt_value)?;
+        for name in lex.borrow().vars.keys() {
+            if matches!(self.member_get(names, name)?, Value::Bool(true)) {
+                return Err(self.make_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+        }
+        // Publish hoisted functions before executing the first statement, so
+        // they are available both to this script and to subsequent scripts.
+        let functions: Vec<_> = vars
+            .borrow()
+            .vars
+            .iter()
+            .filter(|(_, binding)| binding.value.is_callable())
+            .map(|(name, binding)| (name.to_string(), binding.value.clone()))
+            .collect();
+        for (name, function) in functions {
+            self.set_member(proxy, &name, function)
+                .map_err(abrupt_value)?;
+            self.set_member(names, &name, Value::Bool(true))
+                .map_err(abrupt_value)?;
+        }
+        bind(&vars, "this", proxy.clone());
+        if !matches!(hook, Value::Undefined) {
+            bind(&vars, "%importhook%", hook.clone());
+        }
+        let saved = self.strict;
+        self.strict = strict;
+        let result = self.run_eval_body(&body, &lex);
+        self.strict = saved;
+        result.map_err(abrupt_value)
     }
 
     /// PerformEval: parse `code`, set up its variable + lexical environments, run
@@ -4959,6 +5068,11 @@ impl Interp {
                 fields: inst_fields,
                 field_env: inst_env,
                 derived,
+                implicit_super: derived
+                    && !class
+                        .members
+                        .iter()
+                        .any(|m| m.kind == MemberKind::Constructor),
                 instance_initializers: instance_inits,
                 private_members: priv_members,
             },
@@ -5285,9 +5399,7 @@ impl Interp {
                 // constructors that require `new`. Run it, then graft its own props onto `this`.
                 let saved = self.constructing;
                 self.constructing = true;
-                let made = self
-                    .dispatch_native(&call, this.clone(), args)
-                    .map_err(Abrupt::Throw);
+                let made = self.dispatch_native(&call, this.clone(), args);
                 self.constructing = saved;
                 let made = made?;
                 if let (Value::Obj(src), Value::Obj(dst)) = (&made, this) {
@@ -5868,6 +5980,7 @@ impl Interp {
         prop: &str,
         strict: bool,
     ) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         {
             {
                 if let Value::Obj(o) = base {

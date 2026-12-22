@@ -167,7 +167,7 @@ impl CollectionData {
                     pair: Some((key, value)),
                     next: NO_SLOT,
                 });
-                self.live_len += 1;
+                self.record_append();
             }
             return;
         }
@@ -195,7 +195,14 @@ impl CollectionData {
             pair: Some((key, value)),
             next,
         });
+        self.record_append();
+    }
+
+    fn record_append(&mut self) {
         self.live_len += 1;
+        if self.entries.len() == self.entries.capacity() && self.entries.len() >= 64 {
+            self.trim_deleted_prefix();
+        }
     }
 
     pub(crate) fn remove(&mut self, key: &Value) -> bool {
@@ -236,19 +243,41 @@ impl CollectionData {
         let removed = self.remove(key);
         if removed && self.entries.len() > self.live_len.saturating_mul(2) {
             self.entries.retain(|entry| entry.pair.is_some());
-            self.index.clear();
-            self.dense.clear();
-            for (slot, entry) in self.entries.iter_mut().enumerate() {
-                let key = &entry.pair.as_ref().unwrap().0;
-                if let Some(index) = self.dense.candidate(key, slot) {
-                    self.dense.insert(index, slot);
-                    entry.next = NO_SLOT;
-                } else {
-                    entry.next = self.index.insert(key_hash(key), slot).unwrap_or(NO_SLOT);
-                }
-            }
+            self.rebuild_index();
         }
         removed
+    }
+
+    // FIFO eviction leaves a growing prefix of tombstones. Only move entries
+    // when we can avoid a resize and reclaim at least half of the slots.
+    // Advancing base preserves logical positions even for suspended iterators.
+    #[cold]
+    fn trim_deleted_prefix(&mut self) {
+        if self.live_len > self.entries.len() / 2 {
+            return;
+        }
+        let count = self.entries.iter().take_while(|e| e.pair.is_none()).count();
+        if count >= self.entries.len() / 2 {
+            self.entries.drain(..count);
+            self.base += count;
+            self.rebuild_index();
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.dense.clear();
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let Some((key, _)) = &entry.pair else {
+                continue;
+            };
+            if let Some(index) = self.dense.candidate(key, slot) {
+                self.dense.insert(index, slot);
+                entry.next = NO_SLOT;
+            } else {
+                entry.next = self.index.insert(key_hash(key), slot).unwrap_or(NO_SLOT);
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -307,6 +336,27 @@ mod tests {
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
     use std::rc::Rc;
+
+    #[test]
+    fn fifo_eviction_preserves_cursors_and_interior_holes() {
+        let mut data = CollectionData::default();
+        for n in 0..63 {
+            data.insert(Value::Num(n as f64), Value::Null);
+        }
+        let mut cursor = 40;
+        for n in (0..32).chain([42]) {
+            assert!(data.remove(&Value::Num(n as f64)));
+        }
+        data.insert(Value::str("tail"), Value::Null);
+        assert_eq!(data.base, 32);
+        assert!(matches!(data.next(&mut 0), Some((Value::Num(32.0), _))));
+        for n in [40.0, 41.0, 43.0] {
+            assert!(matches!(data.next(&mut cursor), Some((Value::Num(k), _)) if *k == n));
+        }
+        assert!(!data.contains(&Value::Num(42.0)));
+        assert!(data.contains(&Value::Num(43.0)));
+        assert!(data.contains(&Value::str("tail")));
+    }
 
     #[test]
     fn colliding_keys_remain_distinct_through_updates_and_deletes() {

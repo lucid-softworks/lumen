@@ -1673,6 +1673,15 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             }
         }
     }
+    // Array integrity changes neither add properties nor change length.
+    // Direct arrays have no traps, so no descriptor objects are needed.
+    if let Value::Obj(o) = obj {
+        let mut object = o.borrow_mut();
+        if matches!(object.exotic, crate::value::Exotic::Array) {
+            object.props.set_array_integrity(freeze);
+            return Ok(true);
+        }
+    }
     let proxy = proxy_pair(i, obj);
     let keys: Vec<String> = if let Some((t, h)) = &proxy {
         let mut ks = Vec::new();
@@ -9813,12 +9822,20 @@ pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Value::Undefined => len,
         v => norm_index(ab(i.to_number(&v))?, len),
     };
-    let out = if start < end {
-        crate::jstr::from_units(&chars[start as usize..end as usize])
-    } else {
-        String::new()
-    };
-    Ok(Value::from_string(out))
+    if start >= end {
+        return Ok(Value::str(""));
+    }
+    // Copy the stored UTF-8 when both boundaries fall between characters; only a boundary inside a
+    // surrogate pair needs the code units. The byte scan walks from the start of the string, so a
+    // short slice deep inside a long string stays on the cached units (`byte_slice_pays`).
+    if crate::jstr::byte_slice_pays(start as usize, end as usize) {
+        if let Some((a, b)) = crate::jstr::unit_range_bytes(&s, start as usize, end as usize) {
+            return Ok(Value::str(&s[a..b]));
+        }
+    }
+    Ok(Value::from_string(crate::jstr::from_units(
+        &chars[start as usize..end as usize],
+    )))
 }
 
 /// Box a Number/String/Boolean primitive into a wrapper object (right prototype + exotic). Other

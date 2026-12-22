@@ -148,23 +148,36 @@
   }
 
   // A simple, real recordable histogram (used by monitorEventLoopDelay and createHistogram).
-  function makeHistogram() {
+  function makeHistogram(capacity = Infinity) {
     let samples = [];
+    let count = 0, min = Infinity, max = -Infinity, mean = 0, m2 = 0;
     return {
-      record(value) { samples.push(Number(value)); },
+      // Keep lifetime statistics online. For continuous monitoring only,
+      // bound the sample window used for percentile queries.
+      record(value) {
+        const n = Number(value);
+        samples[count % capacity] = n;
+        count++;
+        min = Math.min(min, n);
+        max = Math.max(max, n);
+        const delta = n - mean;
+        mean += delta / count;
+        m2 += delta * (n - mean);
+      },
       recordDelta() {},
       enable() { return true; },
       disable() { return true; },
-      reset() { samples = []; },
-      get count() { return samples.length; },
-      get min() { return samples.length ? Math.min(...samples) : 0; },
-      get max() { return samples.length ? Math.max(...samples) : 0; },
-      get mean() { return samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0; },
-      get stddev() {
-        if (samples.length < 2) return 0;
-        const m = samples.reduce((a, b) => a + b, 0) / samples.length;
-        return Math.sqrt(samples.reduce((a, b) => a + (b - m) ** 2, 0) / samples.length);
+      reset() {
+        samples = [];
+        count = mean = m2 = 0;
+        min = Infinity;
+        max = -Infinity;
       },
+      get count() { return count; },
+      get min() { return count ? min : 0; },
+      get max() { return count ? max : 0; },
+      get mean() { return mean; },
+      get stddev() { return count ? Math.sqrt(m2 / count) : 0; },
       get exceeds() { return 0; },
       percentile(p) {
         if (samples.length === 0) return 0;
@@ -203,10 +216,35 @@
     PerformanceObserverEntryList,
     constants,
     createHistogram: () => makeHistogram(),
-    monitorEventLoopDelay: () => {
-      // lumen exposes no loop-lag signal, so this histogram stays empty; enable/disable/reset are
-      // real, the recorded delay is honestly zero.
-      const h = makeHistogram();
+    monitorEventLoopDelay: ({ resolution = 10 } = {}) => {
+      if (typeof resolution !== "number") throw new TypeError("resolution must be a number");
+      if (!Number.isSafeInteger(resolution) || resolution < 1 || resolution > 2147483647) {
+        throw new RangeError("resolution must be a positive timer delay");
+      }
+      const h = makeHistogram(4096);
+      let timer = null;
+      let previous;
+      const sample = () => {
+        if (timer === null) return;
+        const current = now();
+        h.record(Math.round((current - previous) * 1e6));
+        previous = current;
+        // Schedule from the actual firing time so a stall does not produce
+        // a burst of catch-up samples. Monitoring alone must not keep JS alive.
+        timer = setTimeout(sample, resolution).unref();
+      };
+      h.enable = () => {
+        if (timer !== null) return false;
+        previous = now();
+        timer = setTimeout(sample, resolution).unref();
+        return true;
+      };
+      h.disable = () => {
+        if (timer === null) return false;
+        clearTimeout(timer);
+        timer = null;
+        return true;
+      };
       return h;
     },
   });
@@ -216,7 +254,19 @@
 // Classic (non-percent-strict) parse/stringify. `qs`/body-parser can use `querystring` for simple
 // bodies; Express's default query parser is `qs` (its own package), so this is the fallback path.
 {
-  const qsUnescape = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  function qsUnescape(s, decodeSpaces) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return unescapeBuffer(s, decodeSpaces).toString();
+    }
+  }
+  function decodeFormComponent(s, isValue = false) {
+    const text = s.replace(/\+/g, " ");
+    // Node's form parser skips '+' while detecting an encoded byte in values, but not in keys.
+    const encoded = isValue ? /%\+*[0-9a-f]\+*[0-9a-f]/i : /%[0-9a-f]{2}/i;
+    return encoded.test(s) ? qsUnescape(text) : text;
+  }
   const qsEscape = (s) => encodeURIComponent(s);
 
   function parse(str, sep = "&", eq = "=") {
@@ -226,8 +276,8 @@
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = qsUnescape(part); v = ""; }
-      else { k = qsUnescape(part.slice(0, idx)); v = qsUnescape(part.slice(idx + eq.length)); }
+      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
+      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -236,14 +286,25 @@
     return obj;
   }
 
+  const numberIsFinite = Number.isFinite;
+  function stringifyPrimitive(value) {
+    switch (typeof value) {
+      case "string": return value;
+      case "number": return numberIsFinite(value) ? "" + value : "";
+      case "boolean":
+      case "bigint": return "" + value;
+      default: return "";
+    }
+  }
+
   function stringify(obj, sep = "&", eq = "=") {
     if (obj === null || typeof obj !== "object") return "";
     const pairs = [];
     for (const k of Object.keys(obj)) {
       const ek = qsEscape(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(String(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(v == null ? "" : String(v))}`);
+      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
+      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -297,10 +358,20 @@
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
       if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
-      url.host = host;
-      const colon = host.lastIndexOf(":");
-      if (colon >= 0) { url.hostname = host.slice(0, colon); url.port = host.slice(colon + 1); }
-      else url.hostname = host;
+      // A colon in a bracketed IPv6 hostname is not a port separator.
+      const bracketed = host.startsWith("[");
+      const endBracket = bracketed ? host.indexOf("]") : -1;
+      const colon = bracketed ? endBracket + 1 : host.indexOf(":");
+      const name = colon < 0 ? host : host.slice(0, colon);
+      const suffix = colon < 0 ? "" : host.slice(colon);
+      if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
+        const error = new TypeError("Invalid port in url");
+        error.code = "ERR_INVALID_ARG_VALUE";
+        throw error;
+      }
+      url.port = suffix.length > 1 ? suffix.slice(1) : null;
+      url.hostname = bracketed ? name.slice(1, -1) : name;
+      url.host = name + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -453,7 +524,26 @@
   const notEqual = (a, b, m) => { if (a == b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
   const deepEqual = (a, b, m) => { if (!deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepEqual" }); };
   const notDeepEqual = (a, b, m) => { if (deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepEqual" }); };
-  const deepStrictEqual = (a, b, m) => { if (!deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" }); };
+  function prototypeLabel(proto) {
+    if (proto === null) return "null";
+    // Inspect data descriptors only. Formatting a failure must not run
+    // application getters on the compared objects or their constructors.
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    const name = typeof ctor === "function" && Object.getOwnPropertyDescriptor(ctor, "name")?.value;
+    return typeof name === "string" && name ? name + ".prototype" : "anonymous prototype";
+  }
+  const deepStrictEqual = (a, b, m) => {
+    if (deepEq(a, b, true)) return;
+    if (m === undefined && a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+      try {
+        const actual = Object.getPrototypeOf(a), expected = Object.getPrototypeOf(b);
+        if (actual !== expected) {
+          m = "Different prototypes (actual " + prototypeLabel(actual) + ", expected " + prototypeLabel(expected) + ")";
+        }
+      } catch { /* A proxy can refuse inspection. Keep the original assertion failure. */ }
+    }
+    throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" });
+  };
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
@@ -577,7 +667,7 @@
   function StringDecoder(encoding) {
     this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
     this._utf8 = this.encoding === "utf8";
-    if (this._utf8) this._dec = new TextDecoder("utf-8");
+    if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
   }
   StringDecoder.prototype.write = function (buffer) {
     if (this._utf8) return this._dec.decode(buffer, { stream: true });

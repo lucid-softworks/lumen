@@ -13,12 +13,13 @@ function clampSlice(value, size) {
   return value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
 }
 
-function partToBytes(part) {
+const nativeEndings = __encoding.nativeEndings();
+function partToBytes(part, endings) {
   if (part instanceof Blob) return part[kBlobBytes];
-  if (typeof part === "string") return new TextEncoder().encode(part);
   if (part instanceof ArrayBuffer) return new Uint8Array(part.slice(0));
   if (ArrayBuffer.isView(part)) return new Uint8Array(part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength));
-  return new TextEncoder().encode(String(part));
+  const text = String(part);
+  return new TextEncoder().encode(endings === "native" ? text.replace(/\r\n|[\r\n]/g, nativeEndings) : text);
 }
 
 class Blob {
@@ -26,10 +27,13 @@ class Blob {
     if (parts != null && (typeof parts === "string" || typeof parts[Symbol.iterator] !== "function")) {
       throw new TypeError("Blob parts must be an iterable (e.g. an array)");
     }
+    const option = options?.endings;
+    const endings = option === undefined ? "transparent" : String(option);
+    if (endings !== "transparent" && endings !== "native") throw new TypeError("Invalid Blob endings");
     const chunks = [];
     let size = 0;
     for (const part of parts ?? []) {
-      const bytes = partToBytes(part);
+      const bytes = partToBytes(part, endings);
       chunks.push(bytes);
       size += bytes.length;
     }
@@ -140,9 +144,11 @@ class FormData {
     this[kEntries] = [];
   }
   append(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.append requires a name and value");
     this[kEntries].push([String(name), toEntryValue(value, filename)]);
   }
   set(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.set requires a name and value");
     name = String(name);
     const v = toEntryValue(value, filename);
     const out = [];
@@ -161,19 +167,23 @@ class FormData {
     this[kEntries] = out;
   }
   get(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.get requires a name");
     name = String(name);
     const e = this[kEntries].find(([n]) => n === name);
     return e ? e[1] : null;
   }
   getAll(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.getAll requires a name");
     name = String(name);
     return this[kEntries].filter(([n]) => n === name).map(([, v]) => v);
   }
   has(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.has requires a name");
     name = String(name);
     return this[kEntries].some(([n]) => n === name);
   }
   delete(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.delete requires a name");
     name = String(name);
     this[kEntries] = this[kEntries].filter(([n]) => n !== name);
   }
@@ -269,10 +279,16 @@ function decodeMultipart(bytes, boundary) {
     let ctype = "";
     for (const line of headerText.split("\r\n")) {
       if (/^content-disposition:/i.test(line)) {
-        const nm = /name="([^"]*)"/i.exec(line);
-        if (nm) name = nm[1].replace(/%22/g, '"').replace(/%0A/g, "\n");
-        const fn = /filename="([^"]*)"/i.exec(line);
-        if (fn) filename = fn[1].replace(/%22/g, '"');
+        // Consume complete parameters so a filename or quoted semicolon
+        // cannot be mistaken for the field name.
+        const params = /;\s*([\w-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;"]+))/g;
+        let param;
+        while ((param = params.exec(line)) !== null) {
+          const key = param[1].toLowerCase();
+          const value = (param[2] ?? param[3]).replace(/\\(["\\])/g, "$1").replace(/%22/g, '"');
+          if (key === "name" && name === null) name = value.replace(/%0A/g, "\n");
+          if (key === "filename" && filename === null) filename = value;
+        }
       } else if (/^content-type:/i.test(line)) {
         ctype = line.slice(line.indexOf(":") + 1).trim();
       }

@@ -21,10 +21,6 @@
 
 const __servers = new Map(); // serverId -> { handler, onError, resolveFinished }
 
-// Connection bookkeeping for WebSocket upgrades: each Request delivered by __dispatch carries its
-// connection id under this symbol so Lumen.upgradeWebSocket(request) can hand the socket over.
-const __conn = Symbol("lumen.serve.connection");
-
 // Response.error() has status 0 and cannot be written to an HTTP connection.
 function __isHttpResponse(response) {
   return response instanceof Response && Number.isInteger(response.status)
@@ -34,15 +30,27 @@ function __isHttpResponse(response) {
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
 async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
+  if (connId === -2) return; // Socket was closed before JS dispatch.
   if (connId < 0) {
     if (entry) {
       __servers.delete(serverId);
-      entry.resolveFinished();
+      entry.stopped = true;
+      if (entry.active.size === 0) entry.resolveFinished();
     }
     return;
   }
   if (!entry) return; // server was closed but a connection slipped through — drop it
 
+  entry.active.add(connId);
+  try {
+    await __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head);
+  } finally {
+    entry.active.delete(connId);
+    if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
+  }
+}
+
+async function __handleRequest(entry, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   let response;
   let conn;
   try {
@@ -50,13 +58,15 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
     // The Request constructor rejects a body on GET/HEAD; only attach one otherwise.
     if (method !== "GET" && method !== "HEAD" && bodyBytes !== undefined) init.body = bodyBytes;
     const request = new Request(url, init);
-    conn = { connId, upgraded: false, remoteAddress: remoteHost };
-    request[__conn] = conn;
+    conn = { connId, upgraded: false, remoteAddress: remoteHost, url: request.url,
+      method: request.method, key: request.headers.get("sec-websocket-key") };
+    serverConnections.set(request, conn);
     const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
     if (request.headers.has("upgrade")) {
       info.takeUpgrade = () => {
         if (conn.upgraded) throw new Error("Connection already upgraded");
         conn.upgraded = true;
+        __http_server.detach(connId);
         return { connId, head };
       };
     }
@@ -110,14 +120,15 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
 // After a successful upgrade the serve handler's return value is ignored (the 101 already went
 // out); the request cannot be responded to or upgraded twice.
 function upgradeWebSocket(request, options = {}) {
-  const conn = request ? request[__conn] : undefined;
+  const conn = serverConnections.get(request);
   if (!conn) {
     throw new TypeError("upgradeWebSocket: the request was not delivered by Lumen.serve");
   }
   if (conn.upgraded) throw new Error("upgradeWebSocket: connection already upgraded");
   const upgrade = request.headers.get("upgrade");
   const key = request.headers.get("sec-websocket-key");
-  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key) return null;
+  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key || key !== conn.key ||
+      request.url !== conn.url || request.method !== conn.method) return null;
 
   // Extra response headers: Headers | plain object | [name, value] pairs.
   const pairs = [];
@@ -151,6 +162,7 @@ function upgradeWebSocket(request, options = {}) {
     }
   });
   conn.upgraded = true;
+  __http_server.detach(conn.connId);
   handle.send = (data) => (closed ? false : __ws.send(id, data));
   handle.close = (code, reason) => {
     __ws.close(id, code === undefined ? 1000 : code, reason === undefined ? "" : reason);
@@ -188,7 +200,8 @@ function serve(a, b) {
   const finished = new Promise((resolve) => {
     resolveFinished = resolve;
   });
-  __servers.set(serverId, { handler, onError, resolveFinished });
+  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false };
+  __servers.set(serverId, entry);
 
   const shutdown = () => {
     __http_server.close(serverId);
@@ -209,6 +222,11 @@ function serve(a, b) {
     port: boundPort,
     finished,
     shutdown,
+    closeAllConnections() {
+      __http_server.closeConnections(serverId);
+      entry.active.clear();
+      if (entry.stopped) entry.resolveFinished();
+    },
     ref() {},
     unref() {},
   };

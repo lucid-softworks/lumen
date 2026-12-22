@@ -65,7 +65,7 @@ impl Props {
                 .flatten()
         });
         let found = match index {
-            Some(index) => index.slots.get(key).copied(),
+            Some(index) => index.slots.get(key).map(|slot| slot - index.front),
             None => self.entries.iter().position(|(k, _)| &**k == key),
         };
         if let Some(s) = found {

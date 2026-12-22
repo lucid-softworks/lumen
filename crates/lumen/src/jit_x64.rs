@@ -52,7 +52,7 @@ mod typed;
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
     H_EXEC, H_GET_PROP, H_INLINE_CLOSURE, H_NEW, H_POP_HANDLER, H_PUSH_HANDLER, H_RETURN,
-    H_SET_PROP, H_UNWIND,
+    H_SET_PROP, H_TERMINATE, H_UNWIND, JIT_CTX_INTERRUPT_OFF,
 };
 use crate::bytecode::{Chunk, Op, UpdKind};
 use std::{cell::RefCell, rc::Rc};
@@ -1737,6 +1737,7 @@ fn emit_code(
     let mut a = Asm::new();
     let pcs: Vec<_> = (0..ops.len()).map(|_| a.label()).collect();
     let unwind = a.label();
+    let interrupt = a.label();
     let ret_ok = a.label();
     let ret_throw = a.label();
     let rc_ok = layout.valid && layout.rc_strong_off <= i32::MAX as usize;
@@ -1758,6 +1759,10 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    let polls = super::poll_sites(ops, ilayout.interruptible);
+    if ilayout.interruptible {
+        a.helper_spflag(super::H_POLL, 0, unwind);
+    }
     if crate::bytecode::literal_factory::candidate(ops) {
         #[cfg(not(windows))]
         a.bytes(&[0x4c, 0x89, 0xe7]);
@@ -1825,6 +1830,9 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if polls[pc] {
+            a.helper_spflag(super::H_POLL, pc as u32, unwind);
+        }
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
@@ -1837,13 +1845,13 @@ fn emit_code(
             a.jmp(pcs[end]);
             a.bind(miss);
         }
-        if pc == 0 {
+        if !ilayout.interruptible && pc == 0 {
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
-        if matches!(op, Op::GetIter) {
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
             array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
         }
-        if let Some(jump) = back_edges[pc] {
+        if let Some(jump) = back_edges[pc].filter(|_| !ilayout.interruptible) {
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
@@ -2001,7 +2009,7 @@ fn emit_code(
         // Give whole regions first refusal before fusing their condition.
         // A declined region leaves every original bytecode entry available.
         let region = match op {
-            Op::LoadLocal(_) => {
+            Op::LoadLocal(_) if !ilayout.interruptible => {
                 super::regexp_exec_loop_exit(ops, pc).map(|e| (e, super::H_REGEXP_EXEC_LOOP))
             }
             Op::MakeRegExp(..) => super::regexp_literal_exec_exit(ops, pc)
@@ -2531,6 +2539,18 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                // Fused loops repeat inside the region without visiting the header poll.
+                if ilayout.interruptible {
+                    a.jmp(pcs[*target as usize]);
+                    continue;
+                }
+                if (*target as usize) <= pc {
+                    // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
+                    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+                    a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+                    a.bytes(&[0x80, 0x38, 0x00]);
+                    a.jcc(0x85, interrupt);
+                }
                 if !numeric_loop::emit(
                     &mut a,
                     chunk,
@@ -2929,6 +2949,10 @@ fn emit_code(
     a.call_helper_ptr(H_RETURN, 0);
     a.bytes(&[0x49, 0x89, 0xc5]);
     a.jmp(ret_ok);
+
+    a.bind(interrupt);
+    a.call_helper_ptr(H_TERMINATE, 0);
+    a.jmp(ret_throw);
 
     a.bind(unwind);
     a.call_helper_pair(H_UNWIND, 0);

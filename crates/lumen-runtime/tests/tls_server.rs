@@ -151,7 +151,7 @@ fn tls_client_upgrades_a_paused_tcp_socket() {
         const raw = new net.Socket({{ _deferRead: true }});
         raw.connect({port}, "127.0.0.1", () => {{
           const secure = new tls.TLSSocket(raw, {{ servername: "localhost", rejectUnauthorized: false }});
-          secure.once("secureConnect", () => secure.write("ping"));
+          secure.write("ping");
           secure.on("data", data => {{ console.log(data.toString()); secure.end(); server.close(); }});
         }});
       }});
@@ -165,5 +165,38 @@ fn tls_client_upgrades_a_paused_tcp_socket() {
     assert_eq!(
         String::from_utf8(out.0.borrow().clone()).unwrap().trim(),
         "reply:ping"
+    );
+}
+
+#[test]
+fn tls_handshake_eof_cancels_queued_writes_once() {
+    if Command::new("openssl").arg("version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let result = runtime.eval(r#"
+        const net = require("node:net"), tls = require("node:tls");
+        const server = net.createServer(peer => {
+            peer.on("error", () => {});
+            peer.once("data", () => peer.destroy());
+        });
+        server.listen(0, "127.0.0.1", () => {
+            const client = tls.connect({host: "127.0.0.1", port: server.address().port, rejectUnauthorized: false});
+            client.on("end", () => console.log("end"));
+            client.on("error", e => console.log("error", e.code));
+            client.on("close", failed => { console.log("close", failed); server.close(); });
+            client.write("a", e => console.log("a", e.code));
+            client.write("b", e => console.log("b", e.code));
+        });
+    "#).unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(
+        String::from_utf8_lossy(&out.0.borrow()).trim(),
+        "end\nerror ECONNRESET\na ECANCELED\nb ECANCELED\nclose true"
     );
 }

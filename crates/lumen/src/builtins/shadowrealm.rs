@@ -17,7 +17,9 @@ pub(super) fn install_shadow_realm(it: &mut Interp) {
         }
         let obj = Object::new(i.extra_protos.get("ShadowRealm").cloned());
         let p = Rc::as_ptr(&obj) as usize;
-        i.shadow_realms.insert(p, Box::new(Interp::new()));
+        let mut realm = Box::new(Interp::new());
+        realm.kept_targets = i.kept_targets.clone();
+        i.shadow_realms.insert(p, realm);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(

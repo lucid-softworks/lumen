@@ -28,6 +28,8 @@ use crate::dylib::DynLib;
 
 // ---- SQLite result / type constants ----------------------------------------------------------
 
+// URI recognition for ATTACH is inherited from the original sqlite3_open_v2 call.
+const SQLITE_OPEN_URI: c_int = 0x40;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
@@ -418,7 +420,7 @@ fn op_open(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let path = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    let flags = arg_i32(args, 1);
+    let flags = arg_i32(args, 1) | SQLITE_OPEN_URI;
     ensure_api(ctx)?;
 
     let c_path = std::ffi::CString::new(path.clone())
@@ -883,7 +885,8 @@ fn op_last_insert_rowid(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Valu
     let db = db_ptr(ctx, id)?;
     let api = state(ctx).api.as_ref().unwrap();
     let n = unsafe { (api.last_insert_rowid)(db) };
-    if safe {
+    // A rounded identifier can select a different row on the next query.
+    if safe || n.unsigned_abs() > 9_007_199_254_740_991 {
         Ok(Value::bigint_from_i64(n))
     } else {
         Ok(Value::Num(n as f64))
@@ -1068,7 +1071,7 @@ fn op_deserialize(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
             (api.open_v2)(
                 path.as_ptr() as *const c_char,
                 &mut db,
-                2 | 4,
+                2 | 4 | SQLITE_OPEN_URI,
                 std::ptr::null(),
             )
         }

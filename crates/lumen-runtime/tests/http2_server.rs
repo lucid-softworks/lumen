@@ -66,7 +66,18 @@ fn server_handles_multiplexed_node_requests() {
             if (++requests === 2) server.close();
           }});
         }});
-        server.on("stream", () => {{ streams++; if (streams === 2) console.log("streams", streams); }});
+        server.on("stream", stream => {{
+          if (stream.state.localWindowSize !== 65535) throw Error("initial window");
+          let remaining = 65535;
+          stream.on("data", chunk => {{
+            remaining -= chunk.length;
+            if (stream.state.localWindowSize !== remaining) throw Error("stale window");
+          }});
+          stream.on("end", () => {{
+            if (remaining !== 65535) console.log("window", stream.state.localWindowSize);
+          }});
+          if (++streams === 2) console.log("streams", streams);
+        }});
         server.listen({port}, "127.0.0.1");
     "#
     );
@@ -95,7 +106,7 @@ fn server_handles_multiplexed_node_requests() {
     );
     assert_eq!(
         String::from_utf8(out.0.borrow().clone()).unwrap().trim(),
-        "streams 2"
+        "streams 2\nwindow 65528"
     );
 }
 

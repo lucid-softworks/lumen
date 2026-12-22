@@ -63,3 +63,391 @@ fn worker_threads_exchange_structured_messages() {
         ["message {\"answer\":42,\"worker\":true}", "exit 0"]
     );
 }
+
+fn run_script(source: &str) -> Vec<String> {
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    match runtime.eval(source).expect("source parses") {
+        Completion::Value(_) => {}
+        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+    }
+    out.lines()
+}
+
+#[test]
+fn worker_terminate_stops_busy_js_loop() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            parentPort.postMessage("ready");
+            const end = Date.now() + 5000;
+            while (Date.now() < end) {}
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1 true"]);
+}
+
+#[test]
+fn worker_terminate_stops_busy_wasm_loop() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            const bytes = new Uint8Array([
+                0,97,115,109,1,0,0,0,1,5,1,96,1,127,0,3,2,1,0,
+                7,8,1,4,115,112,105,110,0,0,10,16,1,14,0,3,64,
+                32,0,65,1,107,34,0,13,0,11,11
+            ]);
+            const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+            parentPort.postMessage("ready");
+            instance.exports.spin(1000000000);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1 true"]);
+}
+
+#[test]
+fn worker_terminate_bypasses_try_catch_finally() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            parentPort.postMessage("ready");
+            try {
+                while (true) {}
+            } catch (e) {
+                parentPort.postMessage("caught");
+            } finally {
+                parentPort.postMessage("finally");
+            }
+            parentPort.postMessage("after");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const code = await w.terminate();
+                    console.log("terminated", code);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1"]);
+}
+
+#[test]
+fn worker_terminate_stops_jit_hot_numeric_loop() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            function spin(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                return s;
+            }
+            // Warm up so JIT compiles the function with its numeric loop fast path.
+            spin(1000);
+            parentPort.postMessage("ready");
+            spin(1e12);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1 true"]);
+}
+
+#[test]
+fn worker_terminate_double_call_and_process_exit_and_uncaught_error() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        // 1. Double terminate() both resolve with exit code 1.
+        const w1 = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            parentPort.postMessage("ready");
+            while (true) {}
+        `, { eval: true });
+        w1.on("error", e => console.log("w1-error", String(e)));
+        w1.on("message", () => {
+            setTimeout(async () => {
+                const [c1, c2] = await Promise.all([w1.terminate(), w1.terminate()]);
+                console.log("double", c1, c2);
+            }, 20);
+        });
+
+        // 2. process.exit(42) stops synchronously and preserves exit code 42.
+        const w2 = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            process.exit(42);
+            parentPort.postMessage("after-exit");
+        `, { eval: true });
+        w2.on("error", e => console.log("w2-error", String(e)));
+        w2.on("message", m => console.log("w2-msg", m));
+        w2.on("exit", code => console.log("w2-exit", code));
+
+        // 3. Normal uncaught exception still emits 'error' then 'exit' 1.
+        const w3 = new Worker(`throw new Error("boom");`, { eval: true });
+        w3.on("error", e => console.log("w3-error", e.message));
+        w3.on("exit", code => console.log("w3-exit", code));
+    "#,
+    );
+    assert!(lines.contains(&"double 1 1".to_string()), "lines={lines:?}");
+    assert!(lines.contains(&"w2-exit 42".to_string()), "lines={lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("w2-msg") || l.starts_with("w2-error")),
+        "lines={lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("w3-error ") && l.contains("boom")),
+        "lines={lines:?}"
+    );
+    assert!(lines.contains(&"w3-exit 1".to_string()), "lines={lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("w1-error")),
+        "lines={lines:?}"
+    );
+}
+
+#[test]
+fn web_worker_terminate_stops_busy_js_loop() {
+    let dir = std::env::temp_dir().join(format!("lumen-web-worker-term-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("busy.js");
+    std::fs::write(
+        &script,
+        r#"
+        postMessage("ready");
+        const end = Date.now() + 5000;
+        while (Date.now() < end) {}
+        postMessage("reached-end");
+    "#,
+    )
+    .unwrap();
+
+    let source = format!(
+        r#"
+        const w = new Worker({path:?});
+        w.onerror = e => console.log("error", e.message);
+        w.onmessage = e => {{
+            if (e.data === "ready") {{
+                setTimeout(() => {{
+                    w.terminate();
+                    console.log("terminated");
+                }}, 30);
+            }} else {{
+                console.log("unexpected", e.data);
+            }}
+        }};
+    "#,
+        path = script.to_string_lossy()
+    );
+    let lines = run_script(&source);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(lines, ["terminated"]);
+}
+
+#[test]
+fn worker_terminate_stops_jit_hot_array_loop() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            function sumArray(arr, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += arr[i & 15];
+                return s;
+            }
+            const arr = Array.from({ length: 16 }, (_, i) => i + 1);
+            const warm = sumArray(arr, 1024);
+            parentPort.postMessage("ready:" + warm);
+            sumArray(arr, 1e12);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (typeof msg === "string" && msg.startsWith("ready:")) {
+                console.log(msg);
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    // 1024 / 16 = 64 repetitions of sum(1..=16) = 136 => 8704
+    assert_eq!(lines, ["ready:8704", "exit 1", "terminated 1 true"]);
+}
+
+#[test]
+#[ignore]
+fn jit_self_jumping_infinite_loop_child() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const w = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            function spin(run) {
+                if (run) for (;;);
+            }
+            // Warm past the default JIT tier-up threshold so spin() is compiled natively.
+            for (let i = 0; i < 200; i++) spin(false);
+            parentPort.postMessage("ready");
+            spin(true);
+            parentPort.postMessage("reached-end");
+        `, { eval: true });
+        w.on("error", e => console.log("error", String(e)));
+        w.on("exit", code => console.log("exit", code));
+        w.on("message", msg => {
+            if (msg === "ready") {
+                setTimeout(async () => {
+                    const start = performance.now();
+                    const code = await w.terminate();
+                    const elapsed = performance.now() - start;
+                    console.log("terminated", code, elapsed < 500);
+                }, 30);
+            } else {
+                console.log("unexpected", msg);
+            }
+        });
+    "#,
+    );
+    assert_eq!(lines, ["exit 1", "terminated 1 true"]);
+}
+
+#[test]
+fn worker_terminate_stops_jit_self_jumping_infinite_loop() {
+    // Force JIT tier in an isolated subprocess with a hard 5s kill timeout so a regression
+    // cannot hang CI.
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "jit_self_jumping_infinite_loop_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("LUMEN_TIER", "jit")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn subprocess");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("JIT self-jumping infinite loop subprocess did not terminate within 5s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let output = child.wait_with_output().expect("collect child output");
+    assert!(
+        status.success(),
+        "subprocess failed ({status}):\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn web_worker_close_finishes_current_turn_and_cancels_timers() {
+    let dir = std::env::temp_dir().join(format!("lumen-web-worker-close-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("close.js");
+    std::fs::write(
+        &script,
+        r#"
+        setTimeout(() => postMessage("timer"), 0);
+        close();
+        postMessage("finished");
+    "#,
+    )
+    .unwrap();
+
+    let source = format!(
+        r#"
+        const w = new Worker({path:?});
+        w.onerror = e => console.log("error", e.message);
+        w.onmessage = e => console.log("msg", e.data);
+    "#,
+        path = script.to_string_lossy()
+    );
+    let lines = run_script(&source);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(lines, ["msg finished"]);
+}

@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11](https://github.com/lucid-softworks/lumen/compare/v0.1.10...v0.1.11) - 2026-12-22
+
+### Added
+
+- *(lumen)* trace host resources and isolate module state by realm ([#689](https://github.com/lucid-softworks/lumen/pull/689))
+- *(lumen)* support nested execution deadlines and host cancellation ([#688](https://github.com/lucid-softworks/lumen/pull/688))
+- *(module)* register asynchronous hooks for dynamic imports ([#620](https://github.com/lucid-softworks/lumen/pull/620))
+
+### Fixed
+
+- *(vm)* distinguish missing identifiers from undefined sandbox properties ([#696](https://github.com/lucid-softworks/lumen/pull/696))
+- *(esm)* discover named exports from literal CommonJS require spreads ([#693](https://github.com/lucid-softworks/lumen/pull/693))
+- *(vm)* publish script functions and reject conflicting lexical declarations ([#682](https://github.com/lucid-softworks/lumen/pull/682))
+- *(vm)* keep dynamic import callbacks in the evaluated lexical scope ([#676](https://github.com/lucid-softworks/lumen/pull/676))
+- *(intl)* format long Chinese and Japanese Gregorian dates year first ([#666](https://github.com/lucid-softworks/lumen/pull/666))
+- *(engine)* qualify class method frames in error stacks ([#641](https://github.com/lucid-softworks/lumen/pull/641))
+- *(intl)* use zero default fraction digits for AFN ([#612](https://github.com/lucid-softworks/lumen/pull/612))
+- *(cjs)* avoid detecting the main thread as a web worker ([#611](https://github.com/lucid-softworks/lumen/pull/611))
+
+### Performance
+
+- *(engine)* streamline numeric substring calls on ASCII strings ([#652](https://github.com/lucid-softworks/lumen/pull/652))
+- *(engine)* copy large array spreads through packed storage ([#597](https://github.com/lucid-softworks/lumen/pull/597))
+- *(engine)* reclaim deleted Map prefixes during FIFO eviction ([#579](https://github.com/lucid-softworks/lumen/pull/579))
+- *(engine)* borrow computed string keys for object overwrites ([#527](https://github.com/lucid-softworks/lumen/pull/527))
+- *(engine)* reuse the prefix shape after a matching tail delete ([#535](https://github.com/lucid-softworks/lumen/pull/535))
+- *(engine)* dispatch ordinary getters after one prototype walk ([#513](https://github.com/lucid-softworks/lumen/pull/513))
+- *(engine)* forward implicit typed array species constructors directly ([#515](https://github.com/lucid-softworks/lumen/pull/515))
+- *(engine)* update array integrity flags in place ([#514](https://github.com/lucid-softworks/lumen/pull/514))
+- *(engine)* bulk fill non-shared byte views ([#512](https://github.com/lucid-softworks/lumen/pull/512))
+
+### Testing
+
+- *(engine)* track array fill and seal costs side by side ([#634](https://github.com/lucid-softworks/lumen/pull/634))
+
+## [0.1.10](https://github.com/lucid-softworks/lumen/compare/v0.1.9...v0.1.10) - 2026-12-21
+
+### Fixed
+
+- *(lumen)* preserve async caller names across await and forwarding ([#422](https://github.com/lucid-softworks/lumen/pull/422))
+
+## [0.1.9](https://github.com/lucid-softworks/lumen/compare/v0.1.8...v0.1.9) - 2026-12-21
+
+### Added
+
+- *(cli)* install npm packages from a shared content-addressed store ([#146](https://github.com/lucid-softworks/lumen/pull/146))
+
+### Changed
+
+- *(lumen)* run RegExp backtracking on a bounded heap stack ([#157](https://github.com/lucid-softworks/lumen/pull/157))
+
+### Fixed
+
+- *(node)* honor prepareStackTrace for ordinary errors ([#235](https://github.com/lucid-softworks/lumen/pull/235))
+- *(bun)* include global retaining paths in V8 heap snapshots ([#438](https://github.com/lucid-softworks/lumen/pull/438))
+- *(node)* enforce vm deadlines during loops and RegExp backtracking ([#419](https://github.com/lucid-softworks/lumen/pull/419))
+- *(lumen)* make JSON.stringify and deep object drops iterative ([#393](https://github.com/lucid-softworks/lumen/pull/393))
+- *(runtime)* interrupt busy JS and Wasm on Worker.terminate() ([#352](https://github.com/lucid-softworks/lumen/pull/352))
+- *(node)* honor constructorOpt in Error.captureStackTrace ([#300](https://github.com/lucid-softworks/lumen/pull/300))
+- *(lumen)* release WeakRef targets between turns ([#263](https://github.com/lucid-softworks/lumen/pull/263))
+- *(intl)* keep Havana on UTC-04 during winter 2026–27 ([#232](https://github.com/lucid-softworks/lumen/pull/232))
+- *(bun)* account for file payloads in memory estimates ([#240](https://github.com/lucid-softworks/lumen/pull/240))
+- *(lumen)* skip singleton sort access and recheck typed array deletions ([#159](https://github.com/lucid-softworks/lumen/pull/159))
+- *(runtime)* strip TypeScript types when loading ES modules ([#149](https://github.com/lucid-softworks/lumen/pull/149))
+- *(lumen)* propagate RegExp exhaustion across a complete search ([#156](https://github.com/lucid-softworks/lumen/pull/156))
+- *(lumen)* bound RegExp nesting and aggregate compiler work ([#155](https://github.com/lucid-softworks/lumen/pull/155))
+- *(lumen)* saturate decimal RegExp escapes before capture lookup ([#154](https://github.com/lucid-softworks/lumen/pull/154))
+- *(lumen)* parse slashes, nested function bodies and object rest in context ([#148](https://github.com/lucid-softworks/lumen/pull/148))
+- *(lumen)* restore regex captures on backtracking and validate quantifiers ([#147](https://github.com/lucid-softworks/lumen/pull/147))
+- *(lumen)* check live Set membership in isDisjointFrom ([#144](https://github.com/lucid-softworks/lumen/pull/144))
+- *(lumen)* reclaim cycles through proxy targets and handlers ([#140](https://github.com/lucid-softworks/lumen/pull/140))
+
+### Performance
+
+- *(lumen)* collect match ranges for capture-free RegExp callbacks ([#301](https://github.com/lucid-softworks/lumen/pull/301))
+- *(lumen)* avoid shifting indexed named properties on front deletion ([#420](https://github.com/lucid-softworks/lumen/pull/420))
+- *(node)* reduce vm sandbox lookup overhead with native traps ([#423](https://github.com/lucid-softworks/lumen/pull/423))
+- *(lumen)* slice non-ASCII strings by copying their UTF-8 ([#168](https://github.com/lucid-softworks/lumen/pull/168))
+- *(lumen)* run sync generators on the bytecode VM ([#163](https://github.com/lucid-softworks/lumen/pull/163))
+- *(lumen)* shift push-built arrays without the generic path ([#164](https://github.com/lucid-softworks/lumen/pull/164))
+- *(zlib)* accelerate synchronous DEFLATE codecs and validate stream checksums ([#161](https://github.com/lucid-softworks/lumen/pull/161))
+- *(lumen)* reuse merge sort scratch space and streamline typed array comparisons ([#160](https://github.com/lucid-softworks/lumen/pull/160))
+- *(lumen)* speed up object enumeration, dense iteration and record allocation ([#138](https://github.com/lucid-softworks/lumen/pull/138))
+
 ## [0.1.8](https://github.com/lucid-softworks/lumen/compare/v0.1.7...v0.1.8) - 2026-12-20
 
 ### Fixed

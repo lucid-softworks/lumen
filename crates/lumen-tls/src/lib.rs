@@ -6,6 +6,8 @@
 
 #![cfg(any(unix, windows))]
 
+pub mod aead;
+pub mod ec;
 #[cfg(unix)]
 mod ticket;
 use std::ffi::CString;

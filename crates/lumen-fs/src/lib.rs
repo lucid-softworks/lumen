@@ -116,7 +116,11 @@ fn arg_string(ctx: &mut Ctx, args: &[Value], i: usize) -> Result<String, Value> 
 }
 
 fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
-    ctx.make_error("Error", format!("{op} '{path}': {e}"))
+    let error = ctx.make_error("Error", format!("{op} '{path}': {e}"));
+    if e.kind() == std::io::ErrorKind::NotFound {
+        let _ = ctx.set_member(&error, "code", Value::str("ENOENT"));
+    }
+    error
 }
 
 // ---- sync path ops ----
@@ -186,7 +190,15 @@ fn op_readdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 type FsHandle = RefCell<File>;
 
 fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let path = arg_string(ctx, args, 0)?;
+    #[cfg(unix)]
+    let path = if let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) {
+        use std::os::unix::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    } else {
+        std::path::PathBuf::from(arg_string(ctx, args, 0)?)
+    };
+    #[cfg(not(unix))]
+    let path = std::path::PathBuf::from(arg_string(ctx, args, 0)?);
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
@@ -212,7 +224,7 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "a+" => opts.read(true).append(true).create(true).open(&path),
         other => return Err(ctx.make_error("TypeError", format!("openSync: bad mode '{other}'"))),
     }
-    .map_err(|e| io_error(ctx, "openSync", &path, e))?;
+    .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
     let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
     Ok(Value::Num(rid as f64))
 }
@@ -250,18 +262,97 @@ fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
 
 fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
-    if fd.is_finite() && fd >= 0.0 {
-        // Drop closes the file once the last Rc clone (a read/write mid-flight) is gone.
-        ctx.resource_table().close(fd as u32);
-    }
+    // Only the table owns a live file between ops: all descriptor ops are synchronous.
+    // Remove the entry before closing, even if the OS reports a write-back failure.
+    close_fd_with(ctx, fd, close_file)
+}
+
+fn close_fd_with(
+    ctx: &mut Ctx,
+    fd: f64,
+    close: impl FnOnce(File) -> std::io::Result<()>,
+) -> Result<Value, Value> {
+    let handle = if (0.0..=f64::from(u32::MAX)).contains(&fd) && fd.fract() == 0.0 {
+        ctx.resource_table().get::<FsHandle>(fd as u32)
+    } else {
+        None
+    };
+    let Some(handle) = handle else {
+        let error = ctx.make_error("Error", "EBADF: bad file descriptor, close");
+        ctx.member_set(&error, "code", Value::str("EBADF"))?;
+        ctx.member_set(&error, "syscall", Value::str("close"))?;
+        return Err(error);
+    };
+    ctx.resource_table().close(fd as u32);
+    let file = std::rc::Rc::try_unwrap(handle)
+        .map_err(|_| ctx.make_error("Error", "cannot close a borrowed file"))?
+        .into_inner();
+    close(file).map_err(|e| {
+        // Preserve common close(2)/CloseHandle failures without a new OS crate.
+        let code = match e.raw_os_error() {
+            #[cfg(unix)]
+            Some(9) => "EBADF",
+            #[cfg(unix)]
+            Some(28) => "ENOSPC",
+            #[cfg(target_os = "linux")]
+            Some(122) => "EDQUOT",
+            #[cfg(target_os = "macos")]
+            Some(69) => "EDQUOT",
+            #[cfg(windows)]
+            Some(6) => "EBADF",
+            #[cfg(windows)]
+            Some(39 | 112) => "ENOSPC",
+            _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
+            _ => "EIO",
+        };
+        let error = io_error(ctx, "close", "fd", e);
+        let _ = ctx.member_set(&error, "code", Value::str(code));
+        let _ = ctx.member_set(&error, "syscall", Value::str("close"));
+        error
+    })?;
     Ok(Value::Undefined)
+}
+
+#[cfg(unix)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    extern "C" {
+        fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: take ownership from File exactly once. Never retry a possibly released fd.
+    if unsafe { close(file.into_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: this is an owned file handle, not a borrowed or pseudo handle.
+    if unsafe { CloseHandle(file.into_raw_handle()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn close_file(file: File) -> std::io::Result<()> {
+    drop(file);
+    Ok(())
 }
 
 // ---- positional / fd-based ops (back node:fs fd surface + FileHandle) ----
 
-/// `preadSync(fd, length, position)` — read up to `length` bytes; seek to `position` first
-/// when it is a non-negative number, otherwise read from the handle's current offset. Returns
-/// a `Uint8Array` (may be shorter than `length` at EOF).
+/// `preadSync(fd, length, position)` — read up to `length` bytes. An explicit non-negative
+/// position leaves the handle's offset unchanged; otherwise read from and advance that offset.
+/// Returns a `Uint8Array` (may be shorter than `length` at EOF).
 fn op_pread_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let buf = read_bytes(ctx, args)?;
     ctx.make_uint8array(&buf)
@@ -277,23 +368,79 @@ fn op_pread_buffer_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
 fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     let length = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let position = args.get(2).and_then(|v| v.as_num_opt());
-    let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
-    if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
-        file.seek(SeekFrom::Start(pos as u64))
-            .map_err(|e| io_error(ctx, "read", "fd", e))?;
-    }
     let cap = if length.is_finite() && length > 0.0 {
         length as usize
     } else {
         0
     };
+    if matches!(args.first(), Some(Value::Num(fd)) if *fd == 0.0) {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0; cap.min(65536)];
+        let read = if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
+            // A redirected regular file can be seekable. Clone the descriptor
+            // so positional reads never take ownership of process stdin.
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                std::io::stdin()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .and_then(|fd| read_at_position(&mut File::from(fd), &mut buf, pos as u64))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pos;
+                Err(std::io::Error::from(std::io::ErrorKind::NotSeekable))
+            }
+        } else {
+            std::io::stdin().read(&mut buf)
+        };
+        let n = read.map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotSeekable => "ESPIPE",
+                std::io::ErrorKind::WouldBlock => "EAGAIN",
+                std::io::ErrorKind::Interrupted => "EINTR",
+                _ if e.raw_os_error() == Some(9) => "EBADF",
+                _ => "EIO",
+            };
+            let error = ctx.make_error("Error", format!("{code}: {e}, read"));
+            let _ = ctx.member_set(&error, "code", Value::str(code));
+            let _ = ctx.member_set(&error, "syscall", Value::str("read"));
+            error
+        })?;
+        buf.truncate(n);
+        return Ok(buf);
+    }
+    let handle = fd_handle(ctx, args)?;
+    let mut file = handle.borrow_mut();
     let mut buf = vec![0u8; cap];
-    let n = file
-        .read(&mut buf)
-        .map_err(|e| io_error(ctx, "read", "fd", e))?;
+    let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
+        Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
+        None => file.read(&mut buf),
+    }
+    .map_err(|e| io_error(ctx, "read", "fd", e))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_at_position(file: &mut File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, pos)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows FileExt::seek_read also changes the cursor. Keep the same exclusive
+        // borrow while reading and restoring, and attempt restoration even on failure.
+        let original = file.stream_position()?;
+        let read = file.seek(SeekFrom::Start(pos)).and_then(|_| file.read(buf));
+        let restore = file.seek(SeekFrom::Start(original));
+        let n = read?;
+        restore?;
+        Ok(n)
+    }
 }
 
 /// `pwriteSync(fd, data, position)` — `data` is a string or a `Uint8Array`; seek to `position`
@@ -600,5 +747,28 @@ fn decode_write(
     {
         Ok(()) => Ok(Vec::new()),
         Err(message) => Err(ctx.make_error("Error", message)),
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn failed_close_reports_eio_and_removes_the_descriptor() {
+        let mut engine = lumen_host::Engine::new();
+        let ctx = engine.ctx();
+        let path = std::env::temp_dir().join(format!("lumen-close-error-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
+        let result = close_fd_with(ctx, rid.into(), |file| {
+            drop(file);
+            Err(std::io::Error::other("simulated write-back failure"))
+        });
+        std::fs::remove_file(path).unwrap();
+        let error = result.err().expect("the close error must reach JS");
+        assert!(!ctx.resource_table().has(rid));
+        assert!(matches!(ctx.member_get(&error, "code"), Ok(Value::Str(s)) if &*s == "EIO"));
+        assert!(matches!(ctx.member_get(&error, "syscall"), Ok(Value::Str(s)) if &*s == "close"));
     }
 }
