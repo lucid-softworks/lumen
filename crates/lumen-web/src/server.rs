@@ -582,7 +582,9 @@ fn read_request(
         if header_bytes > MAX_HEADER_BYTES {
             return Err("request headers too large".to_string());
         }
-        let line = line.trim_end_matches(['\r', '\n']);
+        // Take off the line ending and nothing else: another CR belongs to the header.
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             break;
         }
@@ -596,7 +598,11 @@ fn read_request(
         {
             return Err(INVALID_HEADER_TOKEN.into());
         }
-        headers.push((name.to_string(), value.trim().to_string()));
+        // `Headers` rejects these too, but by then the request has reached the handler.
+        if value.contains(['\0', '\r']) {
+            return Err(INVALID_HEADER_TOKEN.into());
+        }
+        headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
     }
 
     let host = header(&headers, "host").unwrap_or_else(|| fallback_host.to_string());

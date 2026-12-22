@@ -42,6 +42,7 @@ fn node_http_and_servers_keep_values_on_one_line() {
         let seen;
         const server = http.createServer((request, response) => {
           seen = [
+            request.headers.x,
             code(() => response.setHeader("a", value)), code(() => response.setHeader("a\r\nb", "c")),
             code(() => response.appendHeader("a", value)), code(() => response.writeHead(200, { a: value })),
           ].join();
@@ -55,13 +56,16 @@ fn node_http_and_servers_keep_values_on_one_line() {
           const client = code(() => http.request({ port, headers: { a: value } }));
           const text = await exchange(port, "X: y");
           if (client !== "ERR_INVALID_CHAR" ||
-              seen !== "ERR_INVALID_CHAR,ERR_INVALID_HTTP_TOKEN,ERR_INVALID_CHAR,ERR_INVALID_CHAR" ||
+              seen !== "y,ERR_INVALID_CHAR,ERR_INVALID_HTTP_TOKEN,ERR_INVALID_CHAR,ERR_INVALID_CHAR" ||
               /injected/i.test(text) || !text.includes("\r\nok: 1, 2\r\n")) {
             throw Error(`${client} ${seen} ${JSON.stringify(text)}`);
           }
-          seen = undefined;
-          const bad = await exchange(port, "X: a\0b");
-          if (!bad.startsWith("HTTP/1.1 400") || seen !== undefined) throw Error(bad);
+          // One CR before the line feed ends the line. Any other is part of the header.
+          for (const header of ["X: a\0b", "X: a\0", "X: a\rb", "X: a\r", "X: a\r\r", "X:\r", "X: a\r\n\r"]) {
+            seen = undefined;
+            const bad = await exchange(port, header);
+            if (!bad.startsWith("HTTP/1.1 400") || seen !== undefined) throw Error(`${JSON.stringify(header)} ${seen} ${bad}`);
+          }
         } finally {
           server.close();
         }
