@@ -253,7 +253,7 @@ class Socket extends Duplex {
       new Promise((resolve, reject) => __net.connectPath(path, (...d) => resolve(d), reject)).then(
         (desc) => {
           if (this.destroyed) { __net.close(desc[0]); return; }
-          this._adopt(desc);
+          try { this._adopt(desc); } catch (err) { this.destroy(err); return; }
           this._resetTimeout();
           this.emit("connect");
           this.emit("ready");
@@ -272,7 +272,7 @@ class Socket extends Duplex {
     new Promise((resolve, reject) => __net.connect(host, port, (...d) => resolve(d), reject)).then(
       (desc) => {
         if (this.destroyed) { __net.close(desc[0]); return; }
-        this._adopt(desc);
+        try { this._adopt(desc); } catch (err) { this.destroy(err); return; }
         this._resetTimeout();
         this.emit("connect");
         this.emit("ready");
