@@ -265,7 +265,8 @@ function execFileSync(file, args, options) {
   }
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd);
+  const env = envPairs(options.env ?? process.env);
+  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, undefined, env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${file}`);
     e.status = res.status;
@@ -281,7 +282,8 @@ function execFileSync(file, args, options) {
 function execSync(command, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd);
+  const env = envPairs(options.env ?? process.env);
+  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd, undefined, env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${command}`);
     e.status = res.status;
