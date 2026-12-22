@@ -1832,13 +1832,14 @@ fn emit_code(
     let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
-        if !ilayout.interruptible && back_edges[pc].is_some() {
+        if back_edges[pc].is_some() {
             if let Some(end) = crate::bytecode::string_fold::candidate(ops, pc) {
                 a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
                 a.bytes(&(pc as u32).to_le_bytes());
                 a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
                 a.bytes(&(crate::bytecode::string_fold::enter as *const () as usize).to_le_bytes());
                 a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+                a.jcc(0x88, interrupt); // negative: stopped before commit
                 a.jcc(0x85, pcs[end]);
             }
         }

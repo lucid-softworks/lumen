@@ -411,19 +411,27 @@ impl Builder<'_, '_> {
         }
         Some(Text(out))
     }
-    fn native(&mut self, n: usize, this: V, args: &[V], depth: usize) -> Option<V> {
-        if n == builtins::nf_function_call as *const () as usize {
+    fn native(&mut self, id: usize, this: V, args: &[V], depth: usize) -> Option<V> {
+        let target = object(self.values, id)?;
+        let is = |key| {
+            self.frame
+                .i
+                .extra_protos
+                .get(key)
+                .is_some_and(|f| Rc::ptr_eq(target, f))
+        };
+        if is("%FunctionCall%") {
             let (receiver, rest) = args.split_first()?;
             return self.call(this, receiver.clone(), rest, depth + 1);
         }
-        if n == builtins::nf_array_is_array as *const () as usize {
+        if is("%ArrayIsArray%") {
             return Some(Bool(match args.first()? {
                 Obj(j) => matches!(self.plan.inputs[*j].expect, Expected::Array),
                 Local(j) => matches!(self.locals[*j].kind, Kind::Array),
                 _ => false,
             }));
         }
-        if n == builtins::nf_array_concat as *const () as usize {
+        if is("%ArrayConcat%") {
             let Local(j) = this else { return None };
             let l = &self.locals[j];
             if !matches!(l.kind, Kind::Array) || !l.fields.is_empty() {
@@ -456,7 +464,7 @@ impl Builder<'_, '_> {
             }
             return Some(self.local(Kind::Array, vec![], items));
         }
-        if n == builtins::regexp_test as *const () as usize {
+        if is("%RegExpTest%") {
             let Obj(j) = this else { return None };
             let re = builtins::inherited_exec_program(self.frame.i, object(self.values, j)?)?;
             if re.global || re.sticky {
@@ -498,10 +506,9 @@ impl Builder<'_, '_> {
             Obj(j) => {
                 let o = object(self.values, j)?.borrow();
                 match &o.call {
-                    Callable::Native(n) => {
-                        let n = *n as usize;
+                    Callable::Native(_) => {
                         drop(o);
-                        return self.native(n, this, args, depth);
+                        return self.native(j, this, args, depth);
                     }
                     Callable::User(u) => (
                         u.func.clone(),
@@ -584,6 +591,9 @@ impl Builder<'_, '_> {
         let mut stack: Vec<V> = vec![];
         while pc < end {
             self.steps += 1;
+            if self.steps % 64 == 0 {
+                poll(self.frame.i)?;
+            }
             if self.steps > 3000 {
                 return None;
             }

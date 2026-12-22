@@ -41,7 +41,7 @@ pub(crate) fn remember(i: &mut Interp, proto: &Gc) {
     }
 }
 
-fn own(o: &Gc, key: &str) -> Option<Gc> {
+pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
     let b = o.try_borrow().ok()?;
     let p = b.props.get(key)?;
     if p.accessor() {
