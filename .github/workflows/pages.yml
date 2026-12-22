@@ -1,10 +1,10 @@
 name: Pages
 
 # Builds the playground (the lumen engine compiled to WebAssembly + the static page in site/) and
-# deploys it to GitHub Pages on every push to main: https://lucid-softworks.github.io/lumen/
+# deploys it to GitHub Pages hourly from main: https://lucid-softworks.github.io/lumen/
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: '47 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -12,44 +12,64 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
+    permissions:
+      contents: read
+      deployments: read
+    env:
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C link-arg=-zstack-size=8388608
+    outputs:
+      deploy: ${{ steps.plan.outputs.build }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pages-build.py >> "$GITHUB_OUTPUT"
+      - name: Reuse the exact WASM bundle
+        id: bundle
+        if: steps.plan.outputs.bundle != ''
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: site/pkg
+          key: pages-wasm-${{ steps.plan.outputs.bundle }}
+      - if: &compile steps.plan.outputs.build == 'true' && steps.bundle.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+        if: *compile
+        uses: ./.github/actions/rust-cache
         with:
-          version: '2.1.1'
-          cache-key-prefix: kache-wasm
-          max-size: '2GiB'
-          pr-comment: false
-      - uses: taiki-e/install-action@v2
+          variant: wasm32-release
+      - if: *compile
+        uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
       - name: Build the wasm bundle
+        if: *compile
         # 8 MiB shadow stack: the tree-walking interpreter recurses deeply (MAX_EVAL_DEPTH frames),
         # and the wasm32 default of 1 MiB overflows on recursion-heavy scripts.
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C link-arg=-zstack-size=8388608
         run: wasm-pack build crates/lumen-wasm --target web --release --no-typescript --out-dir "$GITHUB_WORKSPACE/site/pkg"
       - name: Stamp the build
+        if: steps.plan.outputs.build == 'true'
         run: |
           printf '{"sha":"%s","date":"%s"}' "$GITHUB_SHA" "$(date -u +%Y-%m-%d)" > site/version.json
           rm -f site/pkg/.gitignore
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.plan.outputs.build == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.deploy == 'true'
     permissions:
       pages: write
       id-token: write
