@@ -16,7 +16,7 @@
   const TAG = {
     UNDEFINED: 0, NULL: 1, TRUE: 2, FALSE: 3, NUMBER: 4, STRING: 5, BIGINT: 6,
     ARRAY: 7, OBJECT: 8, MAP: 9, SET: 10, DATE: 11, REGEXP: 12,
-    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16,
+    ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16, DOM_EXCEPTION: 17,
   };
   // Ordered so an index survives round-trips; BUFFER is handled separately (it is Uint8Array too).
   const VIEW_CTORS = [
@@ -77,6 +77,11 @@
         throw err;
       }
       if (this._ref(value)) return;
+      if (value instanceof DOMException) {
+        this._byte(TAG.DOM_EXCEPTION);
+        this._writeString(value.message);
+        return this._writeString(value.name);
+      }
       if (Array.isArray(value)) {
         this._byte(TAG.ARRAY);
         this.writeUint32(value.length);
@@ -178,6 +183,11 @@
         case TAG.STRING: return this._readString();
         case TAG.BIGINT: return BigInt(this._readString());
         case TAG.REF: return this._objs[this.readUint32()];
+        case TAG.DOM_EXCEPTION: {
+          const error = new DOMException(this._readString(), this._readString());
+          this._objs.push(error);
+          return error;
+        }
         case TAG.ARRAY: {
           const n = this.readUint32();
           const arr = [];
