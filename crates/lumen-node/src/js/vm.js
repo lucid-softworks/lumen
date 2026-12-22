@@ -101,12 +101,24 @@
   const runInNewContext = (code, sandbox, options) => execute(options, () => runWithSandbox(String(code), contextify(sandbox)));
   const createScript = (code, options) => new Script(code, options);
 
-  // `compileFunction(code, params, options)` — a real function compiled from the body + named
-  // params via `new Function`. The `parsingContext`/`contextExtensions` options are not honored.
   const compileFunction = (code, params = [], options = {}) => {
-    const args = Array.isArray(params) ? params.slice() : [];
-    args.push(code === undefined ? "" : String(code));
-    return new Function(...args);
+    const extensions = options.contextExtensions === undefined ? [] : options.contextExtensions;
+    if (!Array.isArray(extensions)) throw new TypeError("contextExtensions must be an array");
+    let scopes = "";
+    for (let i = 0; i < extensions.length; i++) {
+      const obj = extensions[i];
+      if (obj === null || typeof obj !== "object") throw new TypeError("Expected a context extension object");
+      scopes += "with (this[" + i + "]) {";
+    }
+    const args = Array.isArray(params) ? params.map(String) : [];
+    const body = code === undefined ? "" : String(code);
+    // Validate parameters and body independently before embedding them in the factory.
+    const fn = new Function(...args, body);
+    if (!extensions.length) return fn;
+    // Keep the with scopes outside the function so strict bodies and local bindings work.
+    const factory = new Function(scopes + "return function(" + args.join(",") +
+      "\n) {\n" + body + "\n};" + "}".repeat(extensions.length));
+    return factory.call(extensions);
   };
 
   // Node returns a Promise of a memory estimate; lumen has no per-context measurement, so hand back
