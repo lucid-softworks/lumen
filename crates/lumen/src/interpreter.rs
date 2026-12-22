@@ -4107,11 +4107,10 @@ impl Interp {
                     return Ok(Value::Num(self.str_len(&s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
-                    let s = s.clone();
-                    return Ok(match self.unit_at(&s, i) {
-                        Some(u) => Value::Str(crate::jstr::unit_lstr(u)),
-                        None => Value::Undefined,
-                    });
+                    if let Some(u) = self.unit_at(s, i) {
+                        return Ok(Value::Str(crate::jstr::unit_lstr(u)));
+                    }
+                    // Out-of-range keys can still be inherited from String.prototype.
                 }
                 let proto = self.string_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
