@@ -9317,7 +9317,7 @@ fn set_element_key(i: &mut Interp, obj: &Value, key: &Value, value: Value) -> Re
                 && matches!(b.exotic, crate::value::Exotic::None)
                 && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
             {
-                if let Some(p) = b.props.get_mut(name) {
+                if let Some(p) = b.props.get_keyed_mut(name) {
                     if !p.accessor() && p.writable() {
                         p.set_value(value);
                         return Ok(());
