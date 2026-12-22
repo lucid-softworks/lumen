@@ -26,6 +26,30 @@ fn util_inspect_preserves_null_prototype_map_set_and_arraybuffer() {
             throw Error(`unexpected null-proto ArrayBuffer inspect: ${abOut}`);
         }
 
+        const liveZero = new ArrayBuffer(0);
+        const liveZeroOut = inspect(liveZero);
+        if (liveZeroOut.includes('detached') || !liveZeroOut.includes('<>') || !liveZeroOut.includes('byteLength: 0')) {
+            throw Error(`unexpected live zero-length ArrayBuffer inspect: ${liveZeroOut}`);
+        }
+
+        const detached = new ArrayBuffer(3);
+        detached.transfer();
+        if (!inspect(detached).includes('detached')) {
+            throw Error(`missing detached marker: ${inspect(detached)}`);
+        }
+
+        const detachedNull = new ArrayBuffer(3);
+        ArrayBuffer.prototype.transfer.call(Object.setPrototypeOf(detachedNull, null));
+        const detachedNullOut = inspect(detachedNull);
+        if (!detachedNullOut.includes('detached') || !detachedNullOut.includes('null prototype')) {
+            throw Error(`unexpected detached null-proto ArrayBuffer inspect: ${detachedNullOut}`);
+        }
+
+        const lookalike = { __abMaxByteLength: 0, value: 42 };
+        if (!inspect(lookalike).includes('value: 42')) {
+            throw Error(`ordinary property lost: ${inspect(lookalike)}`);
+        }
+
         // Normal Map and Set keep their standard formatting.
         if (inspect(new Map([[1, 2]])) !== 'Map(1) { 1 => 2 }') {
             throw Error(`normal Map inspect changed: ${inspect(new Map([[1, 2]]))}`);

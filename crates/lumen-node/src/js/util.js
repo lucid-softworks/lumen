@@ -30,6 +30,7 @@ const mapEntries = Map.prototype.entries;
 const setSizeGetter = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
 const setValues = Set.prototype.values;
 const abByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+const abDetachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
 
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
@@ -97,15 +98,23 @@ function formatValue(value, options, seen, depth) {
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
-    let byteLength;
-    try { byteLength = abByteLengthGetter.call(value); } catch {}
-    if (byteLength !== undefined) {
-      const bytes = new Uint8Array(value);
-      const hex = [...bytes.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
-      const nullProto = Object.getPrototypeOf(value) === null;
-      const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
-      const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
-      return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
+    const abSlot = Object.getOwnPropertyDescriptor(value, "__abMaxByteLength");
+    if (abSlot && abSlot.writable && !abSlot.enumerable && !abSlot.configurable) {
+      let byteLength;
+      let detached = false;
+      try {
+        byteLength = abByteLengthGetter.call(value);
+        detached = abDetachedGetter.call(value);
+      } catch {}
+      if (byteLength !== undefined) {
+        const nullProto = Object.getPrototypeOf(value) === null;
+        const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
+        if (detached) return `${header} { (detached), [byteLength]: 0 }`;
+        const bytes = new Uint8Array(value);
+        const hex = [...bytes.subarray(0, 50)].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+        const contents = bytes.length > 0 ? `<${hex}${bytes.length > 50 ? " ..." : ""}>` : "<>";
+        return `${header} { [Uint8Contents]: ${contents}, byteLength: ${byteLength} }`;
+      }
     }
     const keys = options.showHidden ? Reflect.ownKeys(value) : Object.keys(value);
     const ctor = value.constructor && value.constructor.name;
