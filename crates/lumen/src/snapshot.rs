@@ -2213,18 +2213,17 @@ mod tests {
     #[test]
     fn roundtrip_real_web_glue() {
         // The actual runtime glue — the thing the build-time snapshot will encode.
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../lumen-web/src/js/");
-        for file in [
-            "events.js",
-            "encoding.js",
-            "url.js",
-            "streams.js",
-            "fetch.js",
-            "server.js",
-            "crypto.js",
+        // Archived test binaries can run on a different worker from the build.
+        for src in [
+            include_str!("../../lumen-web/src/js/events.js"),
+            include_str!("../../lumen-web/src/js/encoding.js"),
+            include_str!("../../lumen-web/src/js/url.js"),
+            include_str!("../../lumen-web/src/js/streams.js"),
+            include_str!("../../lumen-web/src/js/fetch.js"),
+            include_str!("../../lumen-web/src/js/server.js"),
+            include_str!("../../lumen-web/src/js/crypto.js"),
         ] {
-            let src = std::fs::read_to_string(format!("{dir}{file}")).unwrap();
-            assert_roundtrips(&src);
+            assert_roundtrips(src);
         }
     }
     #[test]
