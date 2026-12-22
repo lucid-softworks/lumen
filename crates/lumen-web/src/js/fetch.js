@@ -24,7 +24,10 @@ function headerEntries(init) {
     if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
       throw new TypeError("Headers: init pair must be an iterable object");
     }
-    entries.push([...pair].map(String));
+    // Convert each item before reading the next: reading that one can change this one.
+    const entry = [];
+    for (const item of pair) entry.push(String(item));
+    entries.push(entry);
   }
   return entries;
 }

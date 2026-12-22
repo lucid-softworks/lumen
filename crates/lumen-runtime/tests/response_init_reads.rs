@@ -31,6 +31,12 @@ fn response_init_members_are_read_once_in_order() {
                     });
                     if (kept.headers.get("x") !== "before") throw Error("headers changed by status");
                 }
+
+                // Each item of a pair is converted before the next one is read.
+                let name = "before";
+                const pair = [{ toString() { return name; } }];
+                Object.defineProperty(pair, 1, { get() { name = "after"; return "v"; } });
+                if (create({ headers: [pair] }).headers.get("before") !== "v") throw Error("name changed by value");
             }
 
             const response = new Response(null, { status: undefined, statusText: undefined });
