@@ -3591,35 +3591,8 @@ fn install_object(it: &mut Interp) {
     let op = it.object_proto.clone();
     it.def_method(&op, "hasOwnProperty", 1, |i, this, args| {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
-        // A private-name slot (`#x`) is never an observable own property.
-        if Interp::is_private_key(&key) {
-            return Ok(Value::Bool(false));
-        }
         let o = to_object_arg(i, this, "Object.prototype.hasOwnProperty")?;
-        // A TypedArray index in range is an own property even though it isn't in the property map;
-        // a canonical-numeric non-index is never an own property.
-        if let Some(info) = ta_info(i, &o) {
-            match i.ta_index_kind(&info, &key) {
-                crate::value::TaIndex::Element(_) => return Ok(Value::Bool(true)),
-                crate::value::TaIndex::Exotic => return Ok(Value::Bool(false)),
-                crate::value::TaIndex::Ordinary => {}
-            }
-        }
-        // A proxy's [[GetOwnProperty]] goes through its trap (recursing for a proxy target).
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            let desc = proxy_gopd_value(i, &target, &handler, &key)?;
-            return Ok(Value::Bool(!matches!(desc, Value::Undefined)));
-        }
-        // A module namespace's [[GetOwnProperty]] reads live and throws for an uninitialized export.
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                ab(res)?;
-                return Ok(Value::Bool(true));
-            }
-        }
-        let has = o.borrow().props.contains(&key);
-        Ok(Value::Bool(has))
+        Ok(Value::Bool(has_own_property(i, &o, &key)?))
     });
     // Annex B __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__.
     fn define_accessor(
@@ -4291,13 +4264,42 @@ pub(crate) fn nf_object_has_own(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let o = match arg(args, 0) {
-        Value::Obj(o) => o,
-        _ => return Err(i.make_error("TypeError", "Object.hasOwn called on non-object")),
-    };
+    let o = to_object_arg(i, arg(args, 0), "Object.hasOwn")?;
     let key = ab(i.to_property_key(&arg(args, 1)))?;
-    let has = o.borrow().props.contains(&key);
-    Ok(Value::Bool(has))
+    Ok(Value::Bool(has_own_property(i, &o, &key)?))
+}
+
+/// HasOwnProperty, through the exotic [[GetOwnProperty]] of proxies, typed arrays, and module
+/// namespaces.
+pub(crate) fn has_own_property(i: &mut Interp, o: &Gc, key: &str) -> Result<bool, Value> {
+    // A private-name slot (`#x`) is never an observable own property.
+    if Interp::is_private_key(key) {
+        return Ok(false);
+    }
+    // A TypedArray index in range is an own property even though it isn't in the property map;
+    // a canonical-numeric non-index is never an own property.
+    if let Some(info) = ta_info(i, o) {
+        match i.ta_index_kind(&info, key) {
+            crate::value::TaIndex::Element(_) => return Ok(true),
+            crate::value::TaIndex::Exotic => return Ok(false),
+            crate::value::TaIndex::Ordinary => {}
+        }
+    }
+    // A proxy's [[GetOwnProperty]] goes through its trap (recursing for a proxy target).
+    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
+        let desc = proxy_gopd_value(i, &target, &handler, key)?;
+        return Ok(!matches!(desc, Value::Undefined));
+    }
+    // A module namespace's [[GetOwnProperty]] reads live and throws for an uninitialized export.
+    let ptr = Rc::as_ptr(o) as usize;
+    if i.is_namespace(ptr) {
+        if let Some(res) = i.namespace_own_property(ptr, key) {
+            ab(res)?;
+            return Ok(true);
+        }
+    }
+    let has = o.borrow().props.contains(key);
+    Ok(has)
 }
 
 /// TestIntegrityLevel: extensibility plus per-key configurability (and, for frozen, data-property

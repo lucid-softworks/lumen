@@ -3782,8 +3782,8 @@ pub fn compile(
                             a.cbnz(1, false, l_unwind);
                             a.b(done);
 
-                            // Object.hasOwn(obj, string): the named intrinsic's implementation
-                            // is exactly an own-map lookup for this non-coercing argument shape.
+                            // Object.hasOwn(obj, string): this argument shape needs no coercion,
+                            // so the named intrinsic goes straight to the own-property lookup.
                             a.bind(has_own);
                             a.ldurb(9, 20, -32);
                             a.cmp_imm_w(9, 8);

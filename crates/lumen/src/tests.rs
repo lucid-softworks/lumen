@@ -1339,6 +1339,62 @@ fn resizable_arraybuffer() {
 }
 
 #[test]
+fn object_has_own_uses_own_property_lookup() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+                const has = (object, key) => Object.hasOwn(object, key);
+                // The repeated call lets the call cache specialize Object.hasOwn.
+                for (let n = 0; n < 50; n++) has({ a: 1 }, 'a');
+                const log = [];
+                const trapped = new Proxy({}, {
+                    getOwnPropertyDescriptor(target, key) {
+                        log.push(key);
+                        if (key === 'boom') throw new RangeError('trap');
+                    }
+                });
+                const caught = (run) => { try { return run(); } catch (e) { return e.name; } };
+                [
+                    has(new Proxy({ a: 1 }, {}), 'a'),
+                    has(new Proxy({ a: 1 }, {}), 'b'),
+                    has(trapped, 'x'),
+                    caught(() => has(trapped, 'boom')),
+                    log.join('+'),
+                    has(new Uint8Array(1), 0),
+                    has(new Uint8Array(1), '0'),
+                    has(new Uint8Array(1), '1'),
+                    has('abc', 0),
+                    has('abc', 'length'),
+                    has(1, 'a'),
+                    caught(() => has(null, 'a')),
+                    caught(() => has(undefined, { toString() { log.push('key'); } })),
+                    log.length
+                ].join()
+                "#,
+                false,
+            )
+            .expect("parse");
+        let got = match result {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+        };
+        assert_eq!(
+            got,
+            "true,false,false,RangeError,x+boom,true,true,false,true,true,false,\
+             TypeError,TypeError,2"
+        );
+    }
+}
+
+#[test]
 fn misc_globals() {
     assert_eq!(run("Object.hasOwn({a:1},'a')"), "true");
     assert_eq!(run("Object.hasOwn({a:1},'b')"), "false");
@@ -18263,7 +18319,7 @@ fn jit_slice_and_hasown_intrinsics_preserve_slow_paths() {
              var changed = own(o, 'alpha');
              Object.hasOwn = saved;
              var thrown;
-             try { own(1, 'x'); } catch (e) { thrown = e.name; }
+             try { own(null, 'x'); } catch (e) { thrown = e.name; }
              before + ':' + deleted + ':' + restored + ':' + changed + ':' + thrown"
         ),
         "true:false:true:false:true:changed:TypeError"
