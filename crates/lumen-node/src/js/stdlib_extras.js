@@ -327,15 +327,13 @@
     throw new Error(`node:v8 ${what} is not supported in lumen`);
   };
 
-  // promiseHooks: lumen has no promise-lifecycle hook plumbing. Shaped like Node's; each registrar
-  // is a no-op that returns the standard "stop" function.
-  const noopStop = () => {};
+  // Until the engine exposes lifecycle events, registration must fail explicitly.
   const promiseHooks = {
-    createHook: () => noopStop,
-    onInit: () => noopStop,
-    onBefore: () => noopStop,
-    onAfter: () => noopStop,
-    onSettled: () => noopStop,
+    createHook: notSupported("promiseHooks.createHook"),
+    onInit: notSupported("promiseHooks.onInit"),
+    onBefore: notSupported("promiseHooks.onBefore"),
+    onAfter: notSupported("promiseHooks.onAfter"),
+    onSettled: notSupported("promiseHooks.onSettled"),
   };
 
   // startupSnapshot: we never build a V8 startup snapshot, so callbacks are inert and
