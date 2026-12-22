@@ -25,7 +25,7 @@ pub use lumen::embed::{
 };
 
 mod async_scope;
-pub use async_scope::{AsyncLifecycle, AsyncScope};
+pub use async_scope::{AsyncLifecycle, AsyncScope, MicrotaskReporter};
 
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]

@@ -9,6 +9,8 @@ const __asyncContext = (() => {
   const pendingDestroy = [];
   const trackedDestroy = new Set();
   const stack = [];
+  const promiseFrames = [];
+  let activeDepth = 0;
   let nextId = 1;
   let current = { id: 1, trigger: 0, resource: {}, job: 0 };
   let deliveringDestroy = false;
@@ -39,6 +41,7 @@ const __asyncContext = (() => {
   }
 
   function emit(name, ...args) {
+    if (hooks.size === 0) return;
     for (const hook of Array.from(hooks)) {
       const callback = hook[name];
       if (callback) {
@@ -52,6 +55,7 @@ const __asyncContext = (() => {
   }
 
   function emitPromise(name, ...args) {
+    if (promiseHooks.size === 0) return;
     // The engine collects exceptions for delivery after the microtask checkpoint. One failing
     // subscriber must not prevent the other subscribers from observing this event.
     for (const hook of Array.from(promiseHooks)) {
@@ -60,7 +64,7 @@ const __asyncContext = (() => {
         try {
           Reflect.apply(callback, undefined, args);
         } catch (error) {
-          rawQueueMicrotask(() => { throw error; });
+          ops.queueMicrotask(() => { throw error; });
         }
       }
     }
@@ -94,21 +98,29 @@ const __asyncContext = (() => {
       emitPromise("init", promise, parent);
     },
     before(promise) {
-      const info = hooks.size ? promiseInfo(promise) : undefined;
-      stack.push(current);
-      if (info) {
+      activeDepth++;
+      const observing = hooks.size !== 0;
+      const frame = { pushed: false };
+      promiseFrames.push(frame);
+      if (observing) {
+        const info = promiseInfo(promise);
+        stack.push(current);
         current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob() };
+        frame.pushed = true;
+        emit("before", current.id);
       }
-      emit("before", current.id);
       emitPromise("before", promise);
     },
     after(promise) {
+      const frame = promiseFrames[promiseFrames.length - 1];
       try {
         emitPromise("after", promise);
-        emit("after", current.id);
+        if (frame.pushed) emit("after", current.id);
       } finally {
-        current = stack.pop();
-        if (pendingHookUpdate && stack.length === 0) updatePromiseHooks();
+        const popped = promiseFrames.pop();
+        if (popped.pushed) current = stack.pop();
+        activeDepth--;
+        if (pendingHookUpdate && activeDepth === 0) updatePromiseHooks();
       }
     },
     settled(promise) {
@@ -119,7 +131,7 @@ const __asyncContext = (() => {
 
   function updatePromiseHooks() {
     // Keep the matching after hook installed until an executing resource has unwound.
-    if (stack.length !== 0) {
+    if (activeDepth !== 0) {
       pendingHookUpdate = true;
       return;
     }
@@ -143,11 +155,13 @@ const __asyncContext = (() => {
     const result = {
       enable() {
         hooks.add(hook);
+        ops.setLifecycleObserving(hooks.size !== 0);
         updatePromiseHooks();
         return result;
       },
       disable() {
         hooks.delete(hook);
+        ops.setLifecycleObserving(hooks.size !== 0);
         updatePromiseHooks();
         return result;
       },
@@ -217,7 +231,7 @@ const __asyncContext = (() => {
         }
       }
       for (const error of ops.takeErrors()) {
-        rawQueueMicrotask(() => { throw error; });
+        ops.queueMicrotask(() => { throw error; });
       }
     } finally {
       deliveringDestroy = false;
@@ -258,6 +272,7 @@ const __asyncContext = (() => {
     _before() {
       stack.push(current);
       current = { ...this.#info, job: ops.currentJob() };
+      activeDepth++;
       emit("before", current.id);
     }
 
@@ -266,7 +281,8 @@ const __asyncContext = (() => {
         emit("after", current.id);
       } finally {
         current = stack.pop();
-        if (pendingHookUpdate && stack.length === 0) updatePromiseHooks();
+        activeDepth--;
+        if (pendingHookUpdate && activeDepth === 0) updatePromiseHooks();
       }
     }
 
@@ -399,24 +415,12 @@ const __asyncContext = (() => {
   }
 
   const rawNextTick = process.nextTick;
-  const rawQueueMicrotask = globalThis.queueMicrotask;
   process.nextTick = function (callback, ...args) {
     checkFunction(callback, "callback");
     const resource = new AsyncResource("TickObject", { requireManualDestroy: true });
     rawNextTick(() => {
       try {
         invokeCallback(resource, callback, undefined, args);
-      } finally {
-        resource.emitDestroy();
-      }
-    });
-  };
-  globalThis.queueMicrotask = function (callback) {
-    checkFunction(callback, "callback");
-    const resource = new AsyncResource("Microtask", { requireManualDestroy: true });
-    rawQueueMicrotask(() => {
-      try {
-        invokeCallback(resource, callback);
       } finally {
         resource.emitDestroy();
       }

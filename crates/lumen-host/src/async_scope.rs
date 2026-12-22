@@ -1,6 +1,10 @@
 use crate::{Ctx, Value};
 use std::rc::Rc;
 
+/// The runtime's stable callback-error reporter (captured before user code can replace globals).
+/// Shared so host extensions can schedule raw microtasks through the same reporting path.
+pub struct MicrotaskReporter(pub Value);
+
 /// Optional runtime resource notifications, independent of Node.js. `init(type)` returns an
 /// opaque resource passed to before/after/destroy. The runtime calls checkpoint outside GC.
 #[derive(Clone, Default)]
@@ -12,9 +16,17 @@ pub struct AsyncLifecycle {
     pub checkpoint: Value,
     pub error: Value,
     pub rejection: Value,
+    /// Set by the embedder once async resource hooks are observing; lets native callers skip
+    /// resource allocation and hook round-trips while observation is disabled.
+    pub observing: bool,
 }
 
 impl AsyncLifecycle {
+    /// Whether native resources should be created and reported.
+    pub fn observation_enabled(&self) -> bool {
+        self.observing && self.init.is_callable()
+    }
+
     /// Offer an uncaught callback error to the runtime while its originating context is current.
     pub fn callback_result(ctx: &mut Ctx, result: Result<Value, Value>) -> Result<Value, Value> {
         match result {

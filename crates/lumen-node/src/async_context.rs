@@ -1,9 +1,10 @@
-use lumen_host::{ops, AsyncLifecycle, Ctx, OpDecl, PromiseHooks, Value};
+use lumen_host::{ops, AsyncLifecycle, Ctx, MicrotaskReporter, OpDecl, PromiseHooks, Value};
 
 pub const OPS: &[OpDecl] = ops![
     "capture" (0) => capture,
     "currentJob" (0) => current_job,
     "exchange" (1) => exchange,
+    "queueMicrotask" (1) => queue_microtask,
     "setPromiseHooks" (1) => set_promise_hooks,
     "promiseData" (1) => promise_data,
     "setPromiseData" (2) => set_promise_data,
@@ -12,6 +13,7 @@ pub const OPS: &[OpDecl] = ops![
     "takeDestroyed" (0) => take_destroyed,
     "takeErrors" (0) => take_errors,
     "setLifecycle" (1) => set_lifecycle,
+    "setLifecycleObserving" (1) => set_lifecycle_observing,
 ];
 
 fn arg(args: &[Value], index: usize) -> Value {
@@ -28,6 +30,22 @@ fn capture(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
 
 fn exchange(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(ctx.exchange_async_context(arg(args, 0)))
+}
+
+/// Schedule a raw microtask for deferred promise hook exceptions. This deliberately does not
+/// create an async resource, so reporting a hook error cannot be observed as a new resource.
+fn queue_microtask(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let callback = arg(args, 0);
+    if !callback.is_callable() {
+        return Err(ctx.make_error("TypeError", "queueMicrotask expects a function"));
+    }
+    let report = ctx
+        .op_state()
+        .get::<MicrotaskReporter>()
+        .map(|reporter| reporter.0.clone())
+        .unwrap_or(Value::Undefined);
+    ctx.enqueue_microtask_for_host(callback, report);
+    Ok(Value::Undefined)
 }
 
 fn set_promise_hooks(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
@@ -90,8 +108,17 @@ fn set_lifecycle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value
         checkpoint: ctx.member_get(&hooks, "checkpoint")?,
         error: ctx.member_get(&hooks, "error")?,
         rejection: ctx.member_get(&hooks, "rejection")?,
+        observing: false,
     };
     ctx.enable_async_job_tracking();
     ctx.op_state().put(lifecycle);
+    Ok(Value::Undefined)
+}
+
+fn set_lifecycle_observing(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let observing = matches!(args.first(), Some(Value::Bool(true)));
+    if let Some(lifecycle) = ctx.op_state().get_mut::<AsyncLifecycle>() {
+        lifecycle.observing = observing;
+    }
     Ok(Value::Undefined)
 }

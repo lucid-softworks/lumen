@@ -3994,10 +3994,15 @@ impl Interp {
             JobHandler::TrackedAwait(throwaway) => {
                 // The spec's await reaction: its capability is the throwaway promise, which
                 // settles with undefined once the async function has run to its next step.
-                self.run_promise_hook(PromiseHook::Before, &throwaway, &Value::Undefined);
+                let hooked = self.promise_hooks.is_some();
+                if hooked {
+                    self.run_promise_hook(PromiseHook::Before, &throwaway, &Value::Undefined);
+                }
                 self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
                 self.resolve_promise(&throwaway, Value::Undefined);
-                self.run_promise_hook(PromiseHook::After, &throwaway, &Value::Undefined);
+                if hooked {
+                    self.run_promise_hook(PromiseHook::After, &throwaway, &Value::Undefined);
+                }
                 return;
             }
             JobHandler::ResolveThenable(runner) => {

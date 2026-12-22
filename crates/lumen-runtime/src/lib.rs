@@ -21,8 +21,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lumen_host::{
-    AsyncLifecycle, AsyncScope, CallbackQueue, CompletionSender, Engine, TaskCompletion,
-    TaskDecoder, TaskRegistry, ThreadPool,
+    AsyncLifecycle, AsyncScope, CallbackQueue, CompletionSender, Engine, MicrotaskReporter,
+    TaskCompletion, TaskDecoder, TaskRegistry, ThreadPool,
 };
 
 #[cfg(test)]
@@ -108,7 +108,6 @@ enum Rejections {
     Fatal,
 }
 
-struct MicrotaskReporter(Value);
 struct FatalCallback;
 
 pub struct Runtime {
@@ -375,11 +374,38 @@ impl Runtime {
             .unwrap_or_else(|_| panic!("error reporter installed"));
         engine.ctx().op_state().put(MicrotaskReporter(report));
         engine.define_global("queueMicrotask", 1, |ctx, _, args| {
-            let Some(callback) = args.first().filter(|cb| cb.is_callable()) else {
+            let Some(callback) = args.first().filter(|cb| cb.is_callable()).cloned() else {
                 return Err(ctx.make_error("TypeError", "queueMicrotask expects a function"));
             };
             let report = ctx.op_state().get::<MicrotaskReporter>().unwrap().0.clone();
-            ctx.enqueue_microtask_for_host(callback.clone(), report);
+            let observed = ctx
+                .op_state()
+                .get::<AsyncLifecycle>()
+                .is_some_and(|lifecycle| lifecycle.observation_enabled());
+            if !observed {
+                // Without async_hooks observation active, a microtask is not a resource. The
+                // engine still captures and restores the async context for queued microtasks.
+                ctx.enqueue_microtask_for_host(callback, report);
+                return Ok(Value::Undefined);
+            }
+            let scope = AsyncScope::capture(ctx, "Microtask")?;
+            let runner = ctx.new_native_fn(
+                "queueMicrotask",
+                0,
+                std::rc::Rc::new(move |ctx, _, _| {
+                    let result = scope.run(ctx, |ctx| {
+                        let result = ctx.invoke(callback.clone(), Value::Undefined, &[]);
+                        AsyncLifecycle::callback_result(ctx, result)
+                    });
+                    let destroyed = scope.destroy(ctx);
+                    match (result, destroyed) {
+                        (Err(error), _) => Err(error),
+                        (Ok(_), Err(error)) => Err(error),
+                        (Ok(value), Ok(())) => Ok(value),
+                    }
+                }),
+            );
+            ctx.enqueue_microtask_for_host(runner, report);
             Ok(Value::Undefined)
         });
         let fire_error = engine
@@ -919,6 +945,9 @@ impl Runtime {
                 }
             }
 
+            if self.engine.has_pending_jobs() {
+                continue;
+            }
             if self.idle() {
                 return;
             }
