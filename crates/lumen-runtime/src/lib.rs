@@ -453,7 +453,10 @@ impl Runtime {
                         return Err(error);
                     }
                 }
-                if !self.engine.is_interrupted() {
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                    self.drain_cli_ticks();
+                }
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
                     self.engine.run_microtasks();
                     self.rejection_checkpoint();
                 }

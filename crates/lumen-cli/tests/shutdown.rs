@@ -134,7 +134,7 @@ fn before_exit_microtasks_and_next_tick_drain_without_extra_before_exit() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         output.stdout,
-        b"beforeExit 1 0\nmicrotask\nnextTick\nexit 0\n"
+        b"beforeExit 1 0\nnextTick\nmicrotask\nexit 0\n"
     );
 }
 
