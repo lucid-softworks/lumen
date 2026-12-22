@@ -189,6 +189,15 @@ function initBody(owner, body) {
   }
 }
 
+// Buffered bytes are handed out without reading the `.body` stream over them, so bring that stream
+// to the state a read to the end leaves it in. It stays locked, so a second read still fails.
+function markStreamConsumed(stream) {
+  stream._disturbed = true;
+  stream._chunks = [];
+  stream._state = "closed";
+  stream.getReader();
+}
+
 function bodyMixin(proto) {
   proto.text = async function () {
     return new TextDecoder().decode(await this._consume());
@@ -229,7 +238,9 @@ function bodyMixin(proto) {
       this[kConsumed] = true;
       return consumeBodyStream(stream);
     }
+    if (this[kBodyStream]?.locked) throw new TypeError("body is locked");
     this[kConsumed] = true;
+    if (this[kBodyStream]) markStreamConsumed(this[kBodyStream]);
     return this._bodyBytes || new Uint8Array(0);
   };
   // Buffer a deferred stream for callers that still require synchronous bytes (clone/send).
@@ -256,7 +267,10 @@ function bodyMixin(proto) {
       }
       if (this[kSourceStream] !== undefined) return this[kSourceStream];
       if (this._bodyBytes === undefined) return null;
-      if (this[kBodyStream] === undefined) this[kBodyStream] = makeBodyStream(this);
+      if (this[kBodyStream] === undefined) {
+        this[kBodyStream] = makeBodyStream(this);
+        if (this[kConsumed]) markStreamConsumed(this[kBodyStream]);
+      }
       return this[kBodyStream];
     },
   });
