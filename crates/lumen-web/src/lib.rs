@@ -82,6 +82,7 @@ pub fn extension() -> Extension {
                 "__http_server",
                 ops![
                     "listen" (3) => server::op_server_listen,
+                    "setRef" (2) => server::op_server_ref,
                     "respond" (7) => server::op_server_respond,
                     "close" (1) => server::op_server_close,
                     "closeConnections" (1) => server::op_server_close_connections,
