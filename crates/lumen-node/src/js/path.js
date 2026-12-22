@@ -98,13 +98,6 @@ function makePath(sep, isWin) {
       const i = base.lastIndexOf(".");
       return i <= 0 || base === ".." ? "" : base.slice(i);
     },
-    parse(p) {
-      const root = isAbs(p) ? sep : "";
-      const dir = splitRe.test(p.replace(/\/+$/, "")) || root ? path.dirname(p) : "";
-      const base = path.basename(p);
-      const ext = path.extname(base);
-      return { root, dir, base, ext, name: ext ? base.slice(0, -ext.length) : base };
-    },
     format(obj) {
       const dir = obj.dir || obj.root || "";
       const ext = obj.ext || "";
@@ -259,11 +252,6 @@ Object.assign(win32, {
     return win32.normalize(joined);
   },
   resolve(...args) {
-    // Like Node, hand a POSIX working directory back as it is.
-    if (args.length === 0 || (args.length === 1 && (args[0] === "" || args[0] === "."))) {
-      const cwd = process.cwd();
-      if (/^[\\/]/.test(cwd)) return cwd;
-    }
     let device = "";
     let tail = "";
     let absolute = false;
