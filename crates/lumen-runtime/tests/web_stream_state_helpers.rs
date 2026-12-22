@@ -6,7 +6,7 @@ fn node_stream_state_helpers_read_web_streams() {
     let mut module = runtime
         .eval_module(
             r#"
-import { isDisturbed, isErrored, isReadable } from "node:stream";
+import { Readable, isDisturbed, isErrored, isReadable } from "node:stream";
 
 // Every expected row is what Node prints for the same stream.
 const wrong = [];
@@ -68,6 +68,23 @@ if (locked.bodyUsed) wrong.push("a refused body counts as used");
 check("locked response body", locked.body, false, false, true);
 const text = new TextDecoder().decode((await held.read()).value);
 if (text !== "hi") wrong.push(`the reader got ${text}`);
+
+// The helpers do not depend on the current value of the global.
+const streams = { "Web stream": new ReadableStream(), "Node stream": new Readable({ read() {} }) };
+const original = globalThis.ReadableStream;
+try {
+    for (const change of ["deleted", "replaced"]) {
+        if (change === "deleted") delete globalThis.ReadableStream;
+        else globalThis.ReadableStream = class {};
+        for (const [name, stream] of Object.entries(streams)) {
+            try { check(`${name}, global ${change}`, stream, false, false, true); } catch (error) {
+                wrong.push(`${name}, global ${change}: ${error}`);
+            }
+        }
+    }
+} finally {
+    globalThis.ReadableStream = original;
+}
 
 export default wrong.join("; ");
 "#,
