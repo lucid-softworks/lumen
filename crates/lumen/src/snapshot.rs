@@ -390,7 +390,7 @@ fn decode_header(
 
 /// Decode a snapshot blob back into a script body. `Err` (skew/truncation/corruption) tells the
 /// caller to fall back to parsing the original source.
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
 pub fn decode(bytes: &[u8]) -> R<Vec<Stmt>> {
     decode_owned(bytes.to_vec())
 }

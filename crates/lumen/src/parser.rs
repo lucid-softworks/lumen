@@ -232,8 +232,14 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             line: 0,
         });
     }
+    // Avoid a full scan for every var and local export in generated modules.
+    let mut index = (lexical.len() + vars.len() > 16 && vars.len() + export_locals.len() > 1)
+        .then(|| lexical.iter().collect::<crate::fasthash::FastSet<_>>());
     for v in &vars {
-        if lexical.iter().any(|l| l == v) {
+        if index
+            .as_ref()
+            .map_or_else(|| lexical.contains(v), |set| set.contains(v))
+        {
             return Err(ParseError {
                 at_eof: false,
                 message: format!("Identifier '{v}' has already been declared"),
@@ -241,8 +247,16 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             });
         }
     }
+    if let Some(set) = &mut index {
+        if !export_locals.is_empty() {
+            set.extend(&vars);
+        }
+    }
     for local in &export_locals {
-        if !lexical.iter().any(|l| l == local) && !vars.iter().any(|v| v == local) {
+        if !index.as_ref().map_or_else(
+            || lexical.contains(local) || vars.contains(local),
+            |set| set.contains(local),
+        ) {
             return Err(ParseError {
                 at_eof: false,
                 message: format!("export '{local}' is not declared in the module"),
@@ -442,9 +456,47 @@ struct Parser<'a> {
     in_static_block: bool,
 }
 
+// Short lists are cheaper to scan. Promote once instead of comparing every
+// declaration against every earlier name in a large block or generated bundle.
+enum DeclNames {
+    Small(Vec<String>),
+    Large(Box<crate::fasthash::FastSet<String>>),
+}
+
+impl Default for DeclNames {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl DeclNames {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Small(names) => names.iter().any(|n| n == name),
+            Self::Large(names) => names.contains(name),
+        }
+    }
+
+    fn push(&mut self, name: String) {
+        match self {
+            Self::Small(names) if names.len() < 16 => names.push(name),
+            Self::Small(names) => {
+                let mut set = std::mem::take(names)
+                    .into_iter()
+                    .collect::<crate::fasthash::FastSet<_>>();
+                set.insert(name);
+                *self = Self::Large(Box::new(set));
+            }
+            Self::Large(names) => {
+                names.insert(name);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct DeclScope {
-    lexical: Vec<String>,
+    lexical: DeclNames,
     var: Vec<String>,
     /// Sloppy-mode plain function declarations in this block (Annex B): duplicates among
     /// themselves are fine, but they conflict with same-block lexicals and vars.
@@ -587,7 +639,7 @@ impl<'a> Parser<'a> {
             // name must not collide with a lexical or var declared in the same block.
             let clash = {
                 let s = self.decl_scopes.last().unwrap();
-                s.lexical.iter().any(|n| n == name) || s.var.iter().any(|n| n == name)
+                s.lexical.contains(name) || s.var.iter().any(|n| n == name)
             };
             if clash {
                 return self.err_semantic(format!("Identifier '{name}' has already been declared"));
@@ -651,7 +703,7 @@ impl<'a> Parser<'a> {
     fn declare_lexical(&mut self, name: &str) -> Result<(), ParseError> {
         let conflict = {
             let s = self.decl_scopes.last().unwrap();
-            s.lexical.iter().any(|n| n == name)
+            s.lexical.contains(name)
                 || s.var.iter().any(|n| n == name)
                 || s.fn_lexical.iter().any(|n| n == name)
         };
@@ -671,8 +723,7 @@ impl<'a> Parser<'a> {
     /// false`) only conflicts in its own scope (Annex B.3.3 lets it shadow an enclosing lexical).
     fn declare_var(&mut self, name: &str, hoist_through: bool) -> Result<(), ParseError> {
         for scope in self.decl_scopes.iter().rev() {
-            if scope.lexical.iter().any(|n| n == name) || scope.fn_lexical.iter().any(|n| n == name)
-            {
+            if scope.lexical.contains(name) || scope.fn_lexical.iter().any(|n| n == name) {
                 return self.err_semantic(format!("Identifier '{name}' has already been declared"));
             }
             if scope.fn_boundary || !hoist_through {
@@ -5154,6 +5205,20 @@ mod parameter_body_validation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn large_scopes_keep_hoisting_and_module_errors() {
+        let bindings = (0..64).map(|i| format!("let v{i};")).collect::<String>();
+        for suffix in ["let v0;", "{var v17;}", "class v63 {}", "function v33() {}"] {
+            let source = format!("{bindings}{suffix}");
+            assert!(parse_script(&source, false).is_err());
+            assert!(parse_module(&source).is_err());
+        }
+        let source = format!("{bindings} var x; var x; export {{x,v1,v63}};");
+        assert!(parse_module(&source).is_ok());
+        assert!(parse_module(&format!("{source} export {{missing}};")).is_err());
+        assert!(parse_script(&format!("{bindings} {{let v63;}}"), false).is_ok());
     }
 
     #[test]
