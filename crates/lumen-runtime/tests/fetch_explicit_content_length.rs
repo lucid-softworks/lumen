@@ -73,7 +73,7 @@ fn content_length_headers(head: &str) -> Vec<&str> {
 
 #[test]
 fn fetch_emits_authoritative_content_length() {
-    let (port, captured) = spawn_capture_server(7);
+    let (port, captured) = spawn_capture_server(8);
     let mut runtime = Runtime::new();
     let script = format!(
         r#"
@@ -104,13 +104,17 @@ fn fetch_emits_authoritative_content_length() {
         const r5 = await fetch("http://127.0.0.1:{port}/get", {{
           headers: {{ "Content-Length": "5" }},
         }});
-        const r6 = await fetch("http://127.0.0.1:{port}/redir", {{
+        const r6 = await fetch("http://127.0.0.1:{port}/post-no-body", {{
+          method: "POST",
+          headers: {{ "Content-Length": "0" }},
+        }});
+        const r7 = await fetch("http://127.0.0.1:{port}/redir", {{
           method: "POST",
           body: new Uint8Array([1, 2, 3]),
           headers: {{ "Content-Length": "3" }},
         }});
-        export default [r1, r2, r3, r4, r5, r6].map((r) => r.status).join(",") + "|" +
-          (await Promise.all([r1, r2, r3, r4, r5, r6].map((r) => r.text()))).join(",");
+        export default [r1, r2, r3, r4, r5, r6, r7].map((r) => r.status).join(",") + "|" +
+          (await Promise.all([r1, r2, r3, r4, r5, r6, r7].map((r) => r.text()))).join(",");
         "#
     );
     let mut module = runtime
@@ -119,16 +123,17 @@ fn fetch_emits_authoritative_content_length() {
     let Value::Str(res) = module.get("default").unwrap() else {
         panic!("expected string result");
     };
-    assert_eq!(&*res, "200,200,200,200,200,200|ok,ok,ok,ok,ok,ok");
+    assert_eq!(&*res, "200,200,200,200,200,200,200|ok,ok,ok,ok,ok,ok,ok");
 
     let heads = captured.lock().unwrap();
-    assert_eq!(heads.len(), 7);
+    assert_eq!(heads.len(), 8);
     assert_eq!(content_length_headers(&heads[0]), vec!["3"]); // stream
     assert_eq!(content_length_headers(&heads[1]), vec!["3"]); // bytes
     assert_eq!(content_length_headers(&heads[2]), vec!["3"]); // wrong override
     assert_eq!(content_length_headers(&heads[3]), vec!["0"]); // empty body
     assert!(content_length_headers(&heads[4]).is_empty()); // bodiless GET
-    assert_eq!(content_length_headers(&heads[5]), vec!["3"]); // POST /redir
-    assert!(heads[6].starts_with("GET /final "));
-    assert!(content_length_headers(&heads[6]).is_empty()); // redirected GET
+    assert_eq!(content_length_headers(&heads[5]), vec!["0"]); // bodiless POST with Content-Length: 0
+    assert_eq!(content_length_headers(&heads[6]), vec!["3"]); // POST /redir
+    assert!(heads[7].starts_with("GET /final "));
+    assert!(content_length_headers(&heads[7]).is_empty()); // redirected GET
 }

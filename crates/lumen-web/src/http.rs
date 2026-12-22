@@ -239,6 +239,11 @@ fn exchange(
     }
     if let Some(b) = body {
         req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    } else if method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+    {
+        req.push_str("Content-Length: 0\r\n");
     }
     req.push_str("\r\n");
 
