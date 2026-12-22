@@ -2,6 +2,7 @@
 "use strict";
 // The timer wrappers bootstrap before node:async_hooks.
 let notifyTimerInit;
+const activeTimerResources = globalThis.__timers.activeResources;
 const __node = globalThis.__node;
 const __os = globalThis.__os;
 const __zlib = globalThis.__zlib;
