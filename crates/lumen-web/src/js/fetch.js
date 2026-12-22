@@ -10,6 +10,14 @@ function normalizeHeaderName(name) {
   return name.toLowerCase();
 }
 
+// A line break inside a value would start another header on the wire. The value stays out of the
+// message because it may be a credential.
+function normalizeHeaderValue(value) {
+  value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+  if (/[\0\n\r]/.test(value)) throw new TypeError("invalid header value");
+  return value;
+}
+
 class Headers {
   constructor(init) {
     this._map = new Map(); // lower-name -> { name, value }
@@ -35,7 +43,7 @@ class Headers {
   }
   append(name, value) {
     const key = normalizeHeaderName(name);
-    value = String(value).trim();
+    value = normalizeHeaderValue(value);
     const existing = this._map.get(key);
     this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
   }
@@ -51,7 +59,7 @@ class Headers {
   }
   set(name, value) {
     const key = normalizeHeaderName(name);
-    this._map.set(key, { name: key, value: String(value).trim() });
+    this._map.set(key, { name: key, value: normalizeHeaderValue(value) });
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
