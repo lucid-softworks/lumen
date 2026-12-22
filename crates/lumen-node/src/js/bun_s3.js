@@ -13,7 +13,9 @@
     const anonymous = options.anonymous === true;
     const accessKeyId = anonymous ? undefined : options.accessKeyId || process.env.AWS_ACCESS_KEY_ID;
     const secretAccessKey = anonymous ? undefined : options.secretAccessKey || process.env.AWS_SECRET_ACCESS_KEY;
-    const sessionToken = anonymous ? undefined : options.sessionToken || process.env.AWS_SESSION_TOKEN;
+    // An ambient token belongs to the environment's credential pair only.
+    const useEnvToken = !options.accessKeyId && !options.secretAccessKey && options.sessionToken === undefined;
+    const sessionToken = anonymous ? undefined : useEnvToken ? process.env.AWS_SESSION_TOKEN : options.sessionToken;
     const bucket = options.bucket || process.env.S3_BUCKET || process.env.AWS_BUCKET;
     if (!anonymous && (!accessKeyId || !secretAccessKey)) return s3Error("ERR_S3_MISSING_CREDENTIALS", "S3 credentials are required");
     if (!bucket) return s3Error("ERR_S3_INVALID_PATH", "S3 bucket is required");
