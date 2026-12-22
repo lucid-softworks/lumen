@@ -97,11 +97,16 @@
         const v = envSrc[k];
         if (v !== undefined) env[k] = String(v);
       }
+      if (options.execArgv !== undefined && (!Array.isArray(options.execArgv) ||
+          options.execArgv.some(arg => typeof arg !== "string"))) {
+        throw new TypeError("execArgv must be an array of strings");
+      }
       const argv = Array.isArray(options.argv) ? options.argv.map(String) : [];
       // One structured-clone payload carries everything the worker realm needs at boot; a
       // DataCloneError from workerData surfaces to the caller, like Node.
       const init = ser({
         workerData: options.workerData,
+        execArgv: options.execArgv === undefined ? process.execArgv : options.execArgv,
         argv,
         env,
         envData: environmentData,
@@ -235,6 +240,8 @@
         for (const [k, v] of init.envData) environmentData.set(k, v);
       }
       if (init.env && typeof init.env === "object") process.env = init.env;
+      process.execArgv = init.execArgv;
+      setWorkerConditions(process.execArgv);
       process.argv = [
         process.execPath,
         init.entry ?? "[worker]",
