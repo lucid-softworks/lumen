@@ -2068,14 +2068,19 @@ impl Interp {
         let result = self.exec_block(block, env);
         self.tco_ok = saved_tco;
         let after_catch = match result {
-            Err(Abrupt::Throw(ex)) => {
+            Err(Abrupt::Throw(ex)) => 'catch: {
                 if let Some((param, body)) = handler.as_deref() {
                     // The catch parameter lives in its own environment (flagged so a sloppy `eval`'s
                     // var-hoisting walk skips it); the body's lexicals + statements run in a child
                     // block environment.
                     let body_env = if let Some(pat) = param {
                         let catch_env = new_catch_scope(env.clone());
-                        self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false))?;
+                        // The finalizer still runs when destructuring the parameter throws.
+                        let bound =
+                            self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false));
+                        if let Err(e) = bound {
+                            break 'catch Err(e);
+                        }
                         new_scope(Some(catch_env))
                     } else {
                         new_scope(Some(env.clone()))
