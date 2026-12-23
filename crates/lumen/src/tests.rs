@@ -15311,6 +15311,37 @@ fn object_literal_proto_setter() {
 }
 
 #[test]
+fn iterator_take_drop_limit_boundaries() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const src = {
+                get next() { log.push('next'); throw Error(); },
+                return() { log.push('close'); throw Error(); }
+            };
+            for (const method of ['take', 'drop']) {
+                const limit = { valueOf() { log.push(method); return 2 ** 53; } };
+                try { Iterator.prototype[method].call(src, limit); }
+                catch (e) { log.push(e.name); }
+            }
+            log.join(',')
+        "#),
+        "take,close,RangeError,drop,close,RangeError"
+    );
+    assert_eq!(
+        run(r#"
+            const results = [];
+            for (const limit of [Number.MAX_SAFE_INTEGER, Infinity, -0.5]) {
+                results.push([1].values().take(limit).next().done);
+                results.push([1].values().drop(limit).next().done);
+            }
+            results.join(',')
+        "#),
+        "false,true,false,true,true,false"
+    );
+}
+
+#[test]
 fn iterator_take_closes_on_bad_limit() {
     // A bad take/drop limit closes the underlying iterator (its return() is called).
     assert_eq!(run("var c=0;var o={__proto__:Iterator.prototype,get next(){throw 1},return(){c++;return{}}};try{o.take(NaN)}catch(e){}String(c)"), "1");

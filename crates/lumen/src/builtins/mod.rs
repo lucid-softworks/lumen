@@ -7642,8 +7642,8 @@ fn make_iter_helper(
     } else {
         false
     };
-    // take/drop validate the limit (ToNumber → NaN or negative is a RangeError) before reading the
-    // source's `next`; any validation failure closes the underlying iterator (calls its `return`).
+    // Validate take/drop before reading next. Positive infinity is allowed, and
+    // negative fractions between -1 and 0 truncate to a valid zero limit.
     let limit = if matches!(kind, "take" | "drop") {
         let raw = match i.to_number(&f) {
             Ok(n) => n,
@@ -7652,9 +7652,9 @@ fn make_iter_helper(
                 return Err(crate::interpreter::abrupt_value(e));
             }
         };
-        if raw.is_nan() || raw.trunc() < 0.0 {
+        if raw.is_nan() || raw.trunc() < 0.0 || (raw.is_finite() && raw > 9_007_199_254_740_991.0) {
             i.iterator_close(&source);
-            return Err(i.make_error("RangeError", "limit must be a non-negative number"));
+            return Err(i.make_error("RangeError", "iterator limit is out of range"));
         }
         Some(raw.trunc())
     } else {
