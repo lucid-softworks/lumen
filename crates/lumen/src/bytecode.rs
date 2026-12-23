@@ -6608,6 +6608,7 @@ impl Chunk {
     /// shape (for example, one arm of a virtual task dispatch). Returning `None` for duplicate
     /// ways is defensive: a stable cache should contain a receiver shape at most once, and a
     /// contradictory snapshot is not worth specializing.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cache_for_shape(&self, idx: u32, recv_shape: u32) -> Option<IcState> {
         let mut found = None;
         for way in 0..PROP_IC_WAYS {
@@ -6653,6 +6654,7 @@ impl Chunk {
     /// only at compile time to discover a structurally recognized child transaction (for
     /// example one arm of a four-way task dispatcher); generated code must still guard the
     /// selected callee identity before consuming any child-chunk cache pointer.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_call_targets(&self, idx: u32) -> Vec<(CallIc, crate::value::Gc)> {
         let Some(site) = self.call_caches.get(idx as usize) else {
             return Vec::new();
@@ -6677,12 +6679,14 @@ impl Chunk {
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Stable address of the captured-binding cache for interned name `idx`.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cap_cache_ptr(&self, idx: u32) -> usize {
         self.cap_caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Numeric value observed at this name site before second-stage compilation. Generated code
     /// compares the live binding/property bits before taking the specialized decode path.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_name_number(&self, idx: u32) -> Option<u64> {
         matches!(self.name_feedback[idx as usize].get(), NameFeedback::Number)
             .then(|| self.name_num_bits[idx as usize].get())
@@ -7183,6 +7187,7 @@ impl Chunk {
     }
     /// Byte offset of `inline_attempted` within `Chunk` (self-probed; every Chunk shares the
     /// monomorphized layout, so the caller's offset is the callee's too).
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_inline_attempted_off(&self) -> usize {
         &self.inline_attempted as *const _ as usize - self as *const Chunk as usize
     }

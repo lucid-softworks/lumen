@@ -389,9 +389,11 @@ pub struct JitLayout {
     pub obj_props: usize,
     pub obj_exotic: usize,
     pub obj_is_constructor: usize,
+    #[cfg(lumen_arm64)]
     pub obj_extensible: usize,
     pub props_shape: usize,
     pub props_len_slot: usize,
+    #[cfg(lumen_arm64)]
     pub props_proto_flag: usize,
     /// Named entry storage (inline or heap on x64, a Vec elsewhere).
     pub props_entries: usize,
@@ -400,6 +402,7 @@ pub struct JitLayout {
     /// The length word within a `Vec` (probed like `vec_ptr_off`).
     pub vec_len_off: usize,
     /// The capacity word within a `Vec` (probed alongside pointer and length).
+    #[cfg(lumen_arm64)]
     pub vec_cap_off: usize,
     /// The nullable pointer to the shared boxed dense-buffer headers within `Props`.
     pub props_elems: usize,
@@ -428,6 +431,7 @@ pub struct JitLayout {
     pub property_value: usize,
     pub property_meta: usize,
     /// The `Option<Box<Vec<Property>>>` niche and Vec header words matched the live probes.
+    #[cfg(lumen_arm64)]
     pub packed_elems_valid: bool,
     /// `Exotic::None`'s discriminant byte (the inline path requires an ordinary object).
     pub exotic_none_tag: u8,
@@ -541,32 +545,34 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let dense_base = thin_expected.wrapping_sub(thin_word);
     let thin_vec_ok = dense_base == gc_data_off && thin_none_word == 0;
 
-    // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
-    // header words independently. The JIT follows the Box pointer, then uses the same located
-    // Vec word offsets as the classic entry/element vectors.
-    let mut pv = Vec::with_capacity(3);
-    pv.push(Property::plain(Value::Num(1.0)));
-    let pv_ptr = pv.as_ptr() as usize;
-    let pv_words = unsafe {
-        std::slice::from_raw_parts(
-            &pv as *const Vec<Property> as *const usize,
-            std::mem::size_of::<Vec<Property>>() / 8,
-        )
+    #[cfg(lumen_arm64)]
+    let packed_elems_valid = {
+        // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
+        // header words independently. The JIT follows the Box pointer, then uses the same located
+        // Vec word offsets as the classic entry/element vectors.
+        let mut pv = Vec::with_capacity(3);
+        pv.push(Property::plain(Value::Num(1.0)));
+        let pv_ptr = pv.as_ptr() as usize;
+        let pv_words = unsafe {
+            std::slice::from_raw_parts(
+                &pv as *const Vec<Property> as *const usize,
+                std::mem::size_of::<Vec<Property>>() / 8,
+            )
+        };
+        let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
+            && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
+            && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
+        let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
+        let packed_word =
+            unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
+        let packed_expected = packed_some
+            .as_deref()
+            .map_or(0, |v| v as *const Vec<Property> as usize);
+        let packed_none: Option<Box<Vec<Property>>> = None;
+        let packed_none_word =
+            unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
+        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0
     };
-    let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
-        && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
-        && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
-    let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
-    let packed_word =
-        unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_expected = packed_some
-        .as_deref()
-        .map_or(0, |v| v as *const Vec<Property> as usize);
-    let packed_none: Option<Box<Vec<Property>>> = None;
-    let packed_none_word =
-        unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_elems_valid =
-        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0;
 
     // Exotic::None / Exotic::Array discriminants (Exotic is repr(Rust); probe to be certain).
     let none = Exotic::None;
@@ -615,13 +621,16 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         obj_props: offset_of!(Object, props),
         obj_exotic: offset_of!(Object, exotic),
         obj_is_constructor: offset_of!(Object, is_constructor),
+        #[cfg(lumen_arm64)]
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
         props_len_slot: offset_of!(Props, len_slot),
+        #[cfg(lumen_arm64)]
         props_proto_flag: offset_of!(Props, proto_flag),
         props_entries: offset_of!(Props, entries),
         vec_ptr_off: vec_ptr_off.unwrap_or(0),
         vec_len_off: vec_len_off.unwrap_or(0),
+        #[cfg(lumen_arm64)]
         vec_cap_off: vec_cap_off.unwrap_or(0),
         props_elems: offset_of!(Props, elems),
         dense_elems: dense_base + offset_of!(DenseBuffers, elems),
@@ -642,6 +651,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         property_size: std::mem::size_of::<Property>(),
         property_value: offset_of!(Property, packed),
         property_meta: offset_of!(Property, meta),
+        #[cfg(lumen_arm64)]
         packed_elems_valid,
         exotic_none_tag,
         exotic_array_tag,
@@ -913,6 +923,7 @@ impl Object {
 
     /// Keep empty inline property storage out of the host call's arguments.
     #[inline]
+    #[cfg(feature = "embed")]
     pub(crate) fn host_handle(proto: Option<Gc>, kind: u8, id: u64) -> Gc {
         Self::allocate(proto, Props::new(), Exotic::HostHandle { kind, id })
     }
