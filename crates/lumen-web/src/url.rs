@@ -72,9 +72,15 @@ impl Url {
     }
 }
 
+// The URL parser trims leading and trailing C0 control or space, not Unicode whitespace.
+fn trim_url_input(input: &str) -> &str {
+    input.trim_matches(|c| c <= ' ')
+}
+
 /// `input` parsed on its own, or resolved against `base` when relative.
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
-    let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+    let input = trim_url_input(input);
+    let base = base.map(trim_url_input);
     // Tabs and newlines are dropped anywhere in a URL, before `.` and `..` are recognised.
     let strip = |s: &str| s.replace(['\t', '\n', '\r'], "");
     let mut url = parse_trimmed(&strip(input), base.map(strip).as_deref())?;
@@ -97,10 +103,7 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
         }
         return Ok(url);
     }
-    // An opaque path (`mailto:a@b`) has its own rules.
-    if url.path.starts_with('/') {
-        url.path = encode_path(&url.path);
-    }
+    url.path = encode_path(url.path, url.opaque_path);
     url.query = encode_suffix(&url.query, true, is_special(&url.scheme));
     url.fragment = encode_suffix(&url.fragment, false, false);
     Ok(url)
@@ -143,7 +146,7 @@ fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
         if let Some((_, rest)) = explicit {
             if !rest.starts_with("//") {
                 if let Some(base) = base {
-                    if let Some(parsed) = try_parse_absolute(base.trim())? {
+                    if let Some(parsed) = try_parse_absolute(base)? {
                         if parsed.scheme == scheme {
                             return resolve(rest, parsed);
                         }
@@ -164,8 +167,7 @@ fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
             "invalid URL '{input}' (relative, and no base given)"
         ));
     };
-    let base =
-        try_parse_absolute(base.trim())?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
+    let base = try_parse_absolute(base)?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
     resolve(input, base)
 }
 
@@ -333,28 +335,26 @@ fn normalize_path(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-/// Escape the characters of the path percent-encode set. Existing escapes are kept.
-fn encode_path(path: &str) -> String {
+/// Opaque paths escape only C0 controls and bytes above ASCII '~'.
+/// Hierarchical paths additionally escape punctuation from the path percent-encode set.
+fn encode_path(path: String, opaque: bool) -> String {
+    let needs_escape = |byte: u8| {
+        !(0x20..=0x7e).contains(&byte)
+            || (!opaque
+                && matches!(
+                    byte,
+                    b' ' | b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
+                ))
+    };
+    if !path.bytes().any(needs_escape) {
+        return path;
+    }
     let mut out = String::with_capacity(path.len());
-    for c in path.chars() {
-        match c {
-            ' '
-            | '"'
-            | '#'
-            | '<'
-            | '>'
-            | '?'
-            | '^'
-            | '`'
-            | '{'
-            | '}'
-            | '\0'..='\x1f'
-            | '\x7f'.. => {
-                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
-                    out.push_str(&format!("%{byte:02X}"));
-                }
-            }
-            _ => out.push(c),
+    for byte in path.bytes() {
+        if needs_escape(byte) {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
         }
     }
     out
