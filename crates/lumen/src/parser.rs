@@ -817,10 +817,18 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::FuncDecl(Rc::new(f)))
             }
             Tok::Keyword("class") | Tok::Punct("@") => {
+                let line = self.line();
                 let c = self.parse_class()?;
-                if let Some(n) = &c.name {
-                    self.declare_lexical(n)?;
-                }
+                // Only `export default` allows an anonymous class declaration (it has its own
+                // path in `parse_export`); in statement position the name is required.
+                let Some(n) = &c.name else {
+                    return Err(ParseError {
+                        at_eof: false,
+                        message: "class declaration requires a name".into(),
+                        line,
+                    });
+                };
+                self.declare_lexical(n)?;
                 Ok(Stmt::ClassDecl(Rc::new(c)))
             }
             Tok::Keyword("if") => self.parse_if(),
