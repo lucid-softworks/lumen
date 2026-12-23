@@ -3761,23 +3761,40 @@ impl Interp {
         }
     }
 
+    /// Resolve every `Atomics.waitAsync` that was notified or ran out of time. `false` if none was.
+    pub(crate) fn settle_async_waits(&mut self) -> bool {
+        if self.pending_async_waits.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut done = Vec::new();
+        self.pending_async_waits.retain(|wait| {
+            let outcome = wait.outcome(now);
+            let waiting = outcome.is_none();
+            done.extend(outcome.map(|outcome| (outcome, wait.promise.clone())));
+            waiting
+        });
+        done.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let settled = !done.is_empty();
+        for (outcome, promise) in done {
+            let result = match outcome {
+                AsyncWaitOutcome::Notified(_) => "ok",
+                AsyncWaitOutcome::TimedOut(_) => "timed-out",
+            };
+            self.resolve_promise(&promise, Value::str(result));
+        }
+        settled
+    }
+
     /// Drive microtasks plus any pending `Atomics.waitAsync` operations to completion: resolve each
-    /// async wait as its waiter thread reports, running the scheduled reactions in between.
+    /// async wait as it completes, running the scheduled reactions in between.
     pub(crate) fn run_agent_event_loop(&mut self) {
         self.drain_microtasks();
         let mut spins = 0u32;
-        while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {
-            let mut resolved_any = false;
-            let mut i = 0;
-            while i < self.pending_async_waits.len() {
-                if let Ok(res) = self.pending_async_waits[i].1.try_recv() {
-                    let (promise, _) = self.pending_async_waits.remove(i);
-                    self.resolve_promise(&promise, Value::str(res));
-                    resolved_any = true;
-                } else {
-                    i += 1;
-                }
-            }
+        while (!self.host_settles_async_waits && !self.pending_async_waits.is_empty())
+            || !self.pending_timers.is_empty()
+        {
+            let mut resolved_any = self.settle_async_waits();
             // Fire due host timers ($262.agent.setTimeout), earliest first.
             let now = std::time::Instant::now();
             let mut due: Vec<Value> = Vec::new();
