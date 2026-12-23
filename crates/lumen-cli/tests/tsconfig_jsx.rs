@@ -88,3 +88,40 @@ fn jsx_rejects_invalid_factory_names_in_entries_and_imports() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn bun_build_resolves_factories_for_each_entry() {
+    let root = std::env::temp_dir().join(format!("lumen-build-jsx-{}", std::process::id()));
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(
+        root.join("nested/tsconfig.json"),
+        r#"{"compilerOptions":{"jsx":"react","jsxFactory":"R.c","jsxFragmentFactory":"R.f"}}"#,
+    )
+    .unwrap();
+    for name in ["nested/lib.jsx", "nested/lib.tsx", "plain.jsx"] {
+        fs::write(
+            root.join(name),
+            "globalThis.out = R => <><div>Hello</div></>;",
+        )
+        .unwrap();
+    }
+    fs::write(root.join("repro.mjs"), r#"
+       import assert from 'node:assert';
+       const r = await Bun.build({entrypoints:['./nested/lib.jsx','./nested/lib.tsx','./plain.jsx']});
+       assert(r.success);
+       for (const output of r.outputs.slice(0,2)) {
+         const text = await output.text();
+         assert(text.includes('R.c(R.f, null, R.c("div", null, "Hello"))'), text);
+       }
+       assert((await r.outputs[2].text()).includes("React.createElement(React.Fragment"));
+       console.log('ok');
+    "#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .current_dir(&root)
+        .arg("repro.mjs")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ok\n");
+}
