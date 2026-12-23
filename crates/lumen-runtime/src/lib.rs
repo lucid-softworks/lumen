@@ -915,7 +915,12 @@ impl Runtime {
         let tasks_pending = state
             .get::<TaskRegistry>()
             .is_some_and(|r| r.has_ref_pending());
-        !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
+        let ports_pending = state.get::<lumen_node::PortRef>().is_some_and(|r| r.0);
+        !callbacks_queued
+            && !immediates_pending
+            && !timers_pending
+            && !tasks_pending
+            && !ports_pending
     }
 
     fn immediates(&mut self) -> &mut lumen_timers::Immediates {
