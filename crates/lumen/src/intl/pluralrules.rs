@@ -1,5 +1,8 @@
-//! `Intl.PluralRules` (a subset: default digit options, cardinal + a coarse ordinal).
+//! `Intl.PluralRules` (CLDR cardinal and ordinal rules for a subset of languages; the digit
+//! options, roundingMode, roundingPriority and trailingZeroDisplay round the number first,
+//! roundingIncrement is read but not applied).
 
+use super::numberformat::{round_fraction_dec, round_priority, round_significant_dec};
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
     resolve_locale,
@@ -8,7 +11,7 @@ use super::{
     ab, arg, canonicalize_locale_list, data, get_options_object as coerce_options, make_service,
 };
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Value};
+use crate::value::{set_builtin, set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
     let (ctor, proto) = make_service(it, ns, "PluralRules", 0, construct);
@@ -67,12 +70,6 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     )?;
     let mnsd = read_digits_opt(i, &options, "minimumSignificantDigits", 1, 21)?;
     let mxsd = read_digits_opt(i, &options, "maximumSignificantDigits", 1, 21)?;
-    // When either significant-digit bound is present, both are resolved (min->1, max->21).
-    let (min_sig, max_sig) = if mnsd.is_some() || mxsd.is_some() {
-        (Some(mnsd.unwrap_or(1)), Some(mxsd.unwrap_or(21)))
-    } else {
-        (None, None)
-    };
     let _rinc = {
         let v = ab(i.get_member(&options, "roundingIncrement"))?;
         if matches!(v, Value::Undefined) {
@@ -99,20 +96,29 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         Some("halfExpand"),
     )?
     .unwrap();
-    let _rprio = get_option(
+    let rounding_priority = get_option(
         i,
         &options,
         "roundingPriority",
         &["auto", "morePrecision", "lessPrecision"],
         Some("auto"),
-    )?;
-    let _tzd = get_option(
+    )?
+    .unwrap();
+    let trailing_zero = get_option(
         i,
         &options,
         "trailingZeroDisplay",
         &["auto", "stripIfInteger"],
         Some("auto"),
-    )?;
+    )?
+    .unwrap();
+    // Significant digits are in effect when either bound is present or when roundingPriority
+    // compares them with the fraction digits; both are resolved (min->1, max->21).
+    let (min_sig, max_sig) = if mnsd.is_some() || mxsd.is_some() || rounding_priority != "auto" {
+        (Some(mnsd.unwrap_or(1)), Some(mxsd.unwrap_or(21)))
+    } else {
+        (None, None)
+    };
     let resolved = resolve_locale(i, &requested, &[]);
 
     let obj = i.new_object();
@@ -132,6 +138,12 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         Value::from_string(compact_display),
     );
     set_builtin(&obj, "__pr_roundingmode", Value::from_string(rounding_mode));
+    set_builtin(
+        &obj,
+        "__pr_roundingpriority",
+        Value::from_string(rounding_priority),
+    );
+    set_builtin(&obj, "__pr_trailingzero", Value::from_string(trailing_zero));
     if let (Some(mn), Some(mx)) = (min_sig, max_sig) {
         set_builtin(&obj, "__pr_minsig", Value::Num(mn as f64));
         set_builtin(&obj, "__pr_maxsig", Value::Num(mx as f64));
@@ -178,42 +190,74 @@ fn read_digits_opt(
 
 fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
-    let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
-        Some(Value::Str(s)) => s.to_string(),
-        _ => "en".to_string(),
-    };
     let x = ab(i.to_number(n))?;
-    let compact = matches!(
-        o.borrow().props.get("__pr_notation").map(|p| p.value()),
-        Some(Value::Str(s)) if &*s == "compact"
-    );
-    let lang = locale.split('-').next().unwrap_or("en");
-    let cat = if x.is_nan() || x.is_infinite() {
-        "other"
-    } else {
-        let ax = x.abs();
-        let int = ax.trunc() as u64;
-        let has_fraction = ax.fract() != 0.0;
-        // The compact exponent operand `e`: the largest 10^(3k) tier not exceeding the magnitude.
-        let e = if compact {
-            let mut v = ax;
-            let mut ex = 0i32;
-            while v >= 1000.0 {
-                v /= 1000.0;
-                ex += 3;
-            }
-            ex
-        } else {
-            0
-        };
-        data::plural_cardinal(lang, int, has_fraction, e)
+    Ok(Value::str(resolve_plural(&o, x)))
+}
+
+/// ResolvePlural: the category of `x` once it is rounded with the rules' digit options, so the
+/// visible fraction digits count (`minimumFractionDigits: 1` makes ru 5 "5.0", which is other).
+/// roundingPriority picks between the significant-digit and fraction-digit roundings as
+/// NumberFormat does, and trailingZeroDisplay "stripIfInteger" drops the fraction digits of a
+/// rounded whole number. The rules' `type` picks the cardinal or ordinal rules.
+fn resolve_plural(o: &Gc, x: f64) -> &'static str {
+    if !x.is_finite() {
+        return "other";
+    }
+    let get = |k: &str| o.borrow().props.get(k).map(|p| p.value());
+    let num = |k: &str| match get(k) {
+        Some(Value::Num(n)) => Some(n as u32),
+        _ => None,
     };
-    Ok(Value::str(cat))
+    let text = |k: &str| match get(k) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let mode = match text("__pr_roundingmode") {
+        m if m.is_empty() => "halfExpand".to_string(),
+        m => m,
+    };
+    let min_frac = num("__pr_minfrac").unwrap_or(0);
+    let max_frac = num("__pr_maxfrac").unwrap_or(3);
+    let priority = text("__pr_roundingpriority");
+    let mut digits = match (num("__pr_minsig"), num("__pr_maxsig")) {
+        (Some(min_sig), Some(max_sig))
+            if priority == "morePrecision" || priority == "lessPrecision" =>
+        {
+            let more = priority == "morePrecision";
+            round_priority(x, min_sig, max_sig, min_frac, max_frac, 1, &mode, more)
+        }
+        (Some(min_sig), Some(max_sig)) => round_significant_dec(x, max_sig, min_sig, &mode),
+        _ => round_fraction_dec(x, min_frac, max_frac, 1, &mode),
+    };
+    if text("__pr_trailingzero") == "stripIfInteger" {
+        if let Some((int, frac)) = digits.split_once('.') {
+            if frac.bytes().all(|c| c == b'0') {
+                digits.truncate(int.len());
+            }
+        }
+    }
+    let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
+    let mut operands = data::PluralOperands::from_digits(int, frac, 0);
+    // The compact exponent operand `e`: the largest 10^(3k) tier not exceeding the magnitude.
+    if text("__pr_notation") == "compact" {
+        let mut v = x.abs();
+        while v >= 1000.0 {
+            v /= 1000.0;
+            operands.e += 3;
+        }
+    }
+    let locale = text("__pr_locale");
+    let lang = data::plural_language(if locale.is_empty() { "en" } else { &locale });
+    if text("__pr_type") == "ordinal" {
+        data::plural_ordinal(lang, &operands)
+    } else {
+        data::plural_cardinal(lang, &operands)
+    }
 }
 
 /// PluralRules.prototype.selectRange: both endpoints are required and must be numbers (NaN throws
-/// RangeError). We resolve the category of the end value (CLDR range rules collapse to the end
-/// category for the locales we ship).
+/// RangeError). The categories of the two ends combine through the CLDR plural-range data, as in
+/// ICU, for ordinal rules too (en ordinal 1 to 2 is "other", ru 1 to 2 is "few").
 fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
     if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
@@ -224,18 +268,16 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     if x.is_nan() || y.is_nan() {
         return Err(i.make_error("RangeError", "selectRange arguments must not be NaN"));
     }
+    let (start, end) = (resolve_plural(&o, x), resolve_plural(&o, y));
     let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => "en".to_string(),
     };
-    let lang = locale.split('-').next().unwrap_or("en");
-    let cat = if y.is_infinite() {
-        "other"
-    } else {
-        let ay = y.abs();
-        data::plural_cardinal(lang, ay.trunc() as u64, ay.fract() != 0.0, 0)
-    };
-    Ok(Value::str(cat))
+    Ok(Value::str(data::plural_range(
+        data::plural_language(&locale),
+        start,
+        end,
+    )))
 }
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
@@ -267,11 +309,13 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         Value::Str(s) => s.to_string(),
         _ => "en".to_string(),
     };
-    let lang = locale.split('-').next().unwrap_or("en").to_string();
-    let cats: Vec<Value> = data::plural_categories(&lang)
-        .iter()
-        .map(|s| Value::str(*s))
-        .collect();
+    let lang = data::plural_language(&locale);
+    let cats = if matches!(get("__pr_type"), Value::Str(s) if &*s == "ordinal") {
+        data::plural_ordinal_categories(lang)
+    } else {
+        data::plural_categories(lang)
+    };
+    let cats: Vec<Value> = cats.iter().map(|s| Value::str(*s)).collect();
     // pluralCategories precedes roundingMode in the resolvedOptions key order.
     set_data(&res, "pluralCategories", i.make_array(cats));
     set_data(&res, "roundingMode", get("__pr_roundingmode"));

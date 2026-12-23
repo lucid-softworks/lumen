@@ -2,8 +2,9 @@
 """Generate crates/lumen/src/cldr_units.rs from CLDR unit display patterns.
 
 Source: unicode-org/cldr-json, package `cldr-units-full` (CLDR 48.2.0).
-For each locale we read `<loc>/units.json` and emit the `unitPattern-count-{one,other}`
-strings for the ECMA-402 sanctioned single units, across the long/short/narrow styles.
+For each locale we read `<loc>/units.json` and emit the `unitPattern-count-<category>`
+strings (every plural category the locale provides) for the ECMA-402 sanctioned single
+units, across the long/short/narrow styles.
 
 The CLDR key for a sanctioned unit is category-prefixed (e.g. `duration-second`,
 `length-centimeter`). The sanctioned id is the key with its leading category segment
@@ -23,7 +24,8 @@ import urllib.request
 
 CLDR_PACKAGE_VERSION = "48.2.0"
 BASE_URL = (
-    "https://raw.githubusercontent.com/unicode-org/cldr-json/main/"
+    "https://raw.githubusercontent.com/unicode-org/cldr-json/"
+    f"{CLDR_PACKAGE_VERSION}/"
     "cldr-json/cldr-units-full/main"
 )
 
@@ -34,7 +36,7 @@ LOCALES = [
 ]
 
 STYLES = ["long", "short", "narrow"]
-COUNTS = ["one", "other"]
+COUNTS = ["zero", "one", "two", "few", "many", "other"]
 
 # ECMA-402 sanctioned single units, in table order (simple units alphabetical, the two
 # compound speed units appended last).
