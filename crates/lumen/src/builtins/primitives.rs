@@ -585,6 +585,11 @@ pub(crate) fn nf_number(i: &mut Interp, _: Value, args: &[Value]) -> Result<Valu
         None => 0.0,
         // Number(bigint) explicitly converts (only *implicit* ToNumber of a BigInt throws).
         Some(Value::BigInt(n)) => n.to_f64(),
+        // The same applies to an object that converts to a BigInt.
+        Some(v @ Value::Obj(_)) => match ab(i.to_primitive(v, crate::eval::Hint::Number))? {
+            Value::BigInt(n) => n.to_f64(),
+            prim => ab(i.to_number(&prim))?,
+        },
         Some(v) => ab(i.to_number(v))?,
     };
     maybe_box(i, Value::Num(n))

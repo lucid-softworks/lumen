@@ -1,51 +1,50 @@
-//! Collation option values are ASCII-case-insensitive before locale negotiation.
 #![cfg(feature = "intl")]
 
 use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]
-fn collation_options_are_canonicalized_before_matching() {
-    let source = r#"
-        function same(actual, expected) {
-            if (actual !== expected) throw Error('expected ' + expected + ', got ' + actual);
+fn collation_option_case_does_not_change_locale_negotiation() {
+    let script = r#"
+        function expect(actual, expected) {
+            if (actual !== expected) throw new Error(actual + " !== " + expected);
         }
-
-        // Compare both the resolved option and actual phonebook sort order.
-        for (const collation of ['phonebk', 'PHONEBK', 'PhOnEbK']) {
-            const collator = new Intl.Collator('de', {collation});
-            same(collator.resolvedOptions().collation, 'phonebk');
-            same(['Af', 'Ä', 'Ab'].sort(collator.compare).join(','), 'Ab,Ä,Af');
+        for (const [locale, value, expected] of [
+            ["de", "phonebk", "phonebk"],
+            ["de", "PHONEBK", "phonebk"],
+            ["de", "PhOnEbK", "phonebk"],
+            ["de-u-co-emoji", "PHONEBK", "phonebk"],
+            ["zh", "StRoKe", "stroke"],
+            ["en", "PHONEBK", "default"],
+            ["de", "UNKNOWN", "default"],
+            ["de", "STANDARD", "default"]
+        ]) {
+            const c = new Intl.Collator(locale, { collation: value, sensitivity: "base" });
+            expect(c.resolvedOptions().collation, expected);
+            if (expected === "phonebk") expect(c.compare("ä", "ae"), 0);
         }
+        expect(new Intl.Collator("de", { usage: "search", collation: "PHONEBK" })
+            .resolvedOptions().collation, "default");
+        expect(new Intl.Collator("de-u-co-phonebk", { collation: "PHONEBK" })
+            .resolvedOptions().locale, "de-u-co-phonebk");
 
-        // A supported explicit option overrides a different extension even in uppercase.
-        const overridden = new Intl.Collator('de-u-co-emoji', {collation: 'PHONEBK'});
-        same(overridden.resolvedOptions().collation, 'phonebk');
-        same(['Af', 'Ä', 'Ab'].sort(overridden.compare).join(','), 'Ab,Ä,Af');
-
-        // The same normalized value does not remove an equivalent Unicode extension.
-        const equal = new Intl.Collator('de-u-co-phonebk', {collation: 'PHONEBK'});
-        same(equal.resolvedOptions().locale, 'de-u-co-phonebk');
-
-        // Other supported values are normalized as well; this is not a German-only rule.
-        same(new Intl.Collator('zh', {collation: 'STROKE'}).resolvedOptions().collation, 'stroke');
-
-        // Preserve fallback for unsupported values and restrictions for search usage.
-        same(new Intl.Collator('en', {collation: 'PHONEBK'}).resolvedOptions().collation, 'default');
-        same(new Intl.Collator('de', {collation: 'NOTREAL'}).resolvedOptions().collation, 'default');
-        same(new Intl.Collator('de', {usage: 'search', collation: 'PHONEBK'}).resolvedOptions().collation, 'default');
-
-        let conversions = 0;
-        const coercible = {toString() { conversions++; return 'PHONEBK'; }};
-        same(new Intl.Collator('de', {collation: coercible}).resolvedOptions().collation, 'phonebk');
-        same(conversions, 1);
-        'passed'
+        let calls = "";
+        const options = {
+            get collation() {
+                calls += "get ";
+                return { toString() { calls += "string "; return "PhOnEbK"; } };
+            },
+            get numeric() { calls += "numeric"; return true; }
+        };
+        expect(new Intl.Collator("de", options).resolvedOptions().collation, "phonebk");
+        expect(calls, "get string numeric");
+        "passed"
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut engine = Engine::new();
         engine.set_tier(tier);
         engine.set_tier_threshold(0);
-        match engine.eval(source, false).unwrap() {
-            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+        match engine.eval(script, false).unwrap() {
+            Completion::Value(result) => assert_eq!(result, "passed", "{tier:?}"),
             Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }

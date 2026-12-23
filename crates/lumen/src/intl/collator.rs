@@ -40,9 +40,13 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let options = coerce_options(i, &arg(a, 1))?;
     let usage = get_option(i, &options, "usage", &["sort", "search"], Some("sort"))?.unwrap();
     read_locale_matcher(i, &options)?;
-    // ResolveLocale canonicalizes Unicode extension option values before matching supported types.
-    let collation_opt =
-        get_option(i, &options, "collation", &[], None)?.map(|c| c.to_ascii_lowercase());
+    let mut collation_opt = get_option(i, &options, "collation", &[], None)?;
+    if let Some(c) = &mut collation_opt {
+        if !super::locale::valid_type(c) {
+            return Err(i.make_error("RangeError", format!("invalid collation: {c}")));
+        }
+        c.make_ascii_lowercase();
+    }
     let numeric = {
         let v = ab(i.get_member(&options, "numeric"))?;
         if matches!(v, Value::Undefined) {

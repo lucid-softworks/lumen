@@ -2149,7 +2149,6 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                     let span = caps.get(g).copied().flatten();
                     idx_items.push(pair(i, span));
                 }
-                let arr = i.make_array(idx_items);
                 let igroups = if re.names.is_empty() {
                     Value::Undefined
                 } else {
@@ -2161,16 +2160,20 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                             continue;
                         }
                         seen.push(name.clone());
-                        let span = re
+                        // A name aliases the participating numbered pair, even across alternatives.
+                        let v = re
                             .names
                             .iter()
                             .filter(|(n, _)| n == name)
-                            .find_map(|(_, idx)| caps.get(*idx).copied().flatten());
-                        let v = pair(i, span);
+                            .filter_map(|(_, idx)| idx_items.get(*idx))
+                            .find(|pair| !matches!(pair, Value::Undefined))
+                            .cloned()
+                            .unwrap_or(Value::Undefined);
                         set_data(&g, name, v);
                     }
                     Value::Obj(g)
                 };
+                let arr = i.make_array(idx_items);
                 if let Value::Obj(o) = &arr {
                     set_data(o, "groups", igroups);
                 }
@@ -9083,9 +9086,9 @@ fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value>
     }
 }
 
-/// JS WhiteSpace + LineTerminator (includes U+FEFF, which Rust's char::is_whitespace omits).
+/// ECMAScript WhiteSpace + LineTerminator excludes NEL (U+0085) and includes BOM (U+FEFF).
 fn is_js_ws(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+    (c != '\u{0085}' && c.is_whitespace()) || c == '\u{FEFF}'
 }
 
 /// IsRegExp(arg): true if it has a truthy `@@match`, or (fallback) is a compiled RegExp object.
