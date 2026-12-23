@@ -6995,9 +6995,16 @@ impl Interp {
             Value::Obj(x) if !matches!(x.borrow().call, Callable::None) => x.clone(),
             _ => return Ok(false),
         };
-        if let Callable::Bound(bound) = &co.borrow().call {
-            let target = Value::Obj(bound.target.clone());
-            return self.ordinary_has_instance(&target, o);
+        let bound_target = match &co.borrow().call {
+            Callable::Bound(bound) => Some(bound.target.clone()),
+            _ => None,
+        };
+        if let Some(target) = bound_target {
+            // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
+            // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
+            let target = Value::Obj(target);
+            let result = self.instanceof(o, &target)?;
+            return Ok(self.to_boolean(&result));
         }
         let o_obj = match o {
             Value::Obj(x) => x.clone(),
