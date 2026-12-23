@@ -963,6 +963,20 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     let ja_locale = cldr_loc == "ja";
     let weekday_name = get("__dtf_weekday").map(|w| {
         let names = match (cldr_loc.as_str(), w.as_str()) {
+            ("de", "long") => [
+                "Sonntag",
+                "Montag",
+                "Dienstag",
+                "Mittwoch",
+                "Donnerstag",
+                "Freitag",
+                "Samstag",
+            ],
+            ("de", "short") if get("__dtf_day").is_some() => {
+                ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."]
+            }
+            ("de", "short") => ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            ("de", "narrow") => ["S", "M", "D", "M", "D", "F", "S"],
             ("ku", "long") => [
                 "yekşem",
                 "duşem",
@@ -1227,6 +1241,18 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         if let Some(dd) = &day_str {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
+        }
+    } else if greg_cal && cldr_loc == "de" && named_month {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, ". ");
+        }
+        if let Some(m) = &month_str {
+            parts.push(("month", m.clone()));
+        }
+        if let Some(yy) = &year_str {
+            lit(&mut parts, " ");
+            parts.push(("year", yy.clone()));
         }
     } else if named_month {
         if let Some(m) = &month_str {
