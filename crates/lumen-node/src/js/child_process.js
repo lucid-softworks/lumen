@@ -78,28 +78,28 @@ function makeReadable(childId, which, onIpcMessage) {
   return pipeHandle(stream, childId, which);
 }
 
-function makeWritable(childId) {
+function makeWritable(childId, ipc = false) {
   // Child stdin is a socket with the readable side disabled. Keep the
   // readable encoding independent from the encoding used by write().
   const { Duplex, Writable } = __builtins.get("stream");
   const stream = new Duplex({
     write(chunk, enc, cb) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8");
-      __child.write(childId, bytes, () => cb(), (e) => cb(e));
+      __child.write(childId, bytes, () => cb(), (e) => cb(e), ipc);
     },
     final(cb) {
-      __child.closeStdin(childId);
+      __child.closeStdin(childId, ipc);
       cb();
     },
   });
   stream.readable = false;
   stream._readableState.ended = true;
   stream.destroy = Writable.prototype.destroy;
-  return pipeHandle(stream, childId, 0);
+  return pipeHandle(stream, childId, ipc ? 4 : 0);
 }
 
 class ChildProcess extends EventEmitter {
-  constructor(childId, pid, stdio, onIpcMessage) {
+  constructor(childId, pid, stdio, onIpcMessage, ipcFd, advanced) {
     super();
     this._id = childId;
     this.pid = pid;
@@ -113,10 +113,17 @@ class ChildProcess extends EventEmitter {
     this.stdout = stdio[1] === "pipe" ? makeReadable(childId, 1, onIpcMessage) : null;
     this.stderr = stdio[2] === "pipe" ? makeReadable(childId, 2) : null;
     this.stdio = [this.stdin, this.stdout, this.stderr];
-    this.connected = typeof onIpcMessage === "function";
-    const disconnected = this.connected
-      ? this.stdout._ipcDone.then(() => this.disconnect())
-      : null;
+    this._advanced = advanced;
+    this.connected = !!onIpcMessage || ipcFd >= 0;
+    this._channel = ipcFd >= 0 ? makeWritable(childId, true) : this.stdin;
+    let disconnected;
+    if (ipcFd >= 0) {
+      while (this.stdio.length <= ipcFd) this.stdio.push(null);
+      disconnected = readChannel(this, childId).catch(err => this.emit("error", err))
+        .then(() => this.disconnect());
+    } else if (onIpcMessage) {
+      disconnected = this.stdout._ipcDone.then(() => this.disconnect());
+    }
     queueMicrotask(() => this.emit("spawn"));
     new Promise((resolve, reject) => __child.wait(childId, resolve, reject)).then(
       (code) => {
@@ -152,7 +159,7 @@ class ChildProcess extends EventEmitter {
       else throw error;
       return false;
     }
-    if (!this.connected || !this.stdin) {
+    if (!this.connected || !this._channel) {
       const error = new Error("IPC channel is closed");
       error.code = "ERR_IPC_CHANNEL_CLOSED";
       if (callback) queueMicrotask(() => callback(error));
@@ -161,20 +168,37 @@ class ChildProcess extends EventEmitter {
     }
     let frame;
     try {
-      frame = encodeForkFrame(message, this._advanced);
+      if (this._channel === this.stdin) frame = encodeForkFrame(message, this._advanced);
+      else if (this._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
+      else frame = JSON.stringify(message) + "\n";
     } catch (error) {
       if (callback) queueMicrotask(() => callback(error));
       else throw error;
       return false;
     }
-    this.stdin.write(frame, callback);
+    this._channel.write(frame, callback);
     return true;
   }
   disconnect() {
     if (!this.connected) return;
     this.connected = false;
-    if (this.stdin) this.stdin.end();
+    if (this._channel) this._channel.end();
     queueMicrotask(() => this.emit("disconnect"));
+  }
+}
+
+async function readChannel(child, id) {
+  let pending = Buffer.alloc(0);
+  while (child.connected) {
+    const chunk = await new Promise((resolve, reject) => __child.read(id, 4, resolve, reject));
+    if (!chunk || !child.connected) break;
+    if (child._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
+    pending = Buffer.concat([pending, Buffer.from(chunk)]);
+    let end;
+    while ((end = pending.indexOf(10)) >= 0) {
+      child.emit("message", JSON.parse(pending.subarray(0, end).toString()), null);
+      pending = pending.subarray(end + 1);
+    }
   }
 }
 
@@ -192,13 +216,20 @@ function spawn(command, args, options) {
     cmd = shell;
   }
   const stdio = normalizeStdio(options.stdio);
-  const info = __child.spawn(cmd, argv, options.cwd, envPairs(options.env), stdio);
+  const ipcFd = Array.isArray(options.stdio) ? options.stdio.indexOf("ipc") : -1;
+  if (ipcFd >= 0 && options.stdio.lastIndexOf("ipc") !== ipcFd) {
+    const error = new Error("Only one IPC pipe is allowed");
+    error.code = "ERR_IPC_ONE_PIPE";
+    throw error;
+  }
+  const advanced = options.serialization === "advanced";
+  const info = __child.spawn(cmd, argv, options.cwd, envPairs(options.env), stdio,
+    ipcFd, advanced ? "advanced" : "json");
   let child;
   const onIpcMessage = options._ipc
     ? (line) => child.emit("message", decodeForkFrame(line, child._advanced), null)
     : undefined;
-  child = new ChildProcess(info.childId, info.pid, stdio, onIpcMessage);
-  child._advanced = options.serialization === "advanced";
+  child = new ChildProcess(info.childId, info.pid, stdio, onIpcMessage, ipcFd, advanced);
   return child;
 }
 

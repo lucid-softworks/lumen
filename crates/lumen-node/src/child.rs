@@ -9,21 +9,27 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use lumen_host::{ops, CompletionSender, Ctx, OpDecl, TaskId, TaskRegistry, Value};
 
-/// A readable child stream (stdout or stderr), boxed to a common type.
-type ReadStream = Arc<Mutex<Option<Box<dyn Read + Send>>>>;
+/// Child streams share the same read and write ops for pipes and Unix sockets.
+type ReadStream = Arc<Mutex<Option<Reader>>>;
+
+type Reader = Box<dyn Read + Send>;
+type Writer = Box<dyn Write + Send>;
+type WriteStream = Arc<Mutex<Option<Writer>>>;
 
 struct ChildProc {
     child: Arc<Mutex<Child>>,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stdin: WriteStream,
+    ipc_read: ReadStream,
+    ipc_write: WriteStream,
     stdout: ReadStream,
     stderr: ReadStream,
-    // stdin, stdout, stderr and the child process have independent event-loop references.
-    refs: [ChildRef; 4],
+    // stdin, stdout, stderr IPC and the child process have independent event-loop references.
+    refs: [ChildRef; 5],
 }
 
 const PROCESS: usize = 3;
@@ -42,13 +48,13 @@ pub struct ChildRegistry {
 }
 
 pub const CHILD_OPS: &[OpDecl] = ops![
-    "spawn" (5) => op_spawn,
+    "spawn" (7) => op_spawn,
     "read" (4) => op_read,
-    "write" (4) => op_write,
+    "write" (5) => op_write,
     "wait" (3) => op_wait,
     "setRef" (3) => op_set_ref,
     "kill" (2) => op_kill,
-    "closeStdin" (1) => op_close_stdin,
+    "closeStdin" (2) => op_close_stdin,
     "execSync" (6) => op_exec_sync,
 ];
 
@@ -134,7 +140,7 @@ fn build_command(
 
 // ---- ops --------------------------------------------------------------------------------------
 
-/// `(cmd, argsArray, cwd, envPairsOrNull, stdioArray) -> { childId, pid }`.
+/// `(cmd, argsArray, cwd, envPairsOrNull, stdioArray, ipcFd, serialization) -> { childId, pid }`.
 fn op_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let cmd = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
@@ -145,18 +151,50 @@ fn op_spawn(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         .stdout(stdio_for(&stdio[1]))
         .stderr(stdio_for(&stdio[2]));
 
+    let fd = args.get(5).and_then(Value::as_num_opt).unwrap_or(-1.0);
+    let (ipc_read, ipc_write): (Option<Reader>, Option<Writer>) = if fd >= 0.0 {
+        #[cfg(not(unix))]
+        return Err(ctx.make_error("Error", "spawn IPC requires Unix"));
+        #[cfg(unix)]
+        {
+            if !(3.0..=1023.0).contains(&fd) {
+                return Err(ctx.make_error("RangeError", "invalid IPC descriptor"));
+            }
+            let mode = opt_string(ctx, args.get(6)).unwrap_or_else(|| "json".into());
+            command
+                .env("NODE_CHANNEL_FD", (fd as usize).to_string())
+                .env("NODE_CHANNEL_SERIALIZATION_MODE", mode);
+            let mut modes = vec![String::new(); fd as usize - 2];
+            *modes.last_mut().unwrap() = "pipe".into();
+            let mut pipes = unix_pipes::prepare(&mut command, &modes, true)
+                .map_err(|e| ctx.make_error("Error", e.to_string()))?;
+            let socket = pipes.pop().flatten().expect("requested IPC pipe");
+            let reader = socket
+                .try_clone()
+                .map_err(|e| ctx.make_error("Error", e.to_string()))?;
+            (
+                Some(Box::new(reader)),
+                Some(Box::new(unix_pipes::Channel(socket))),
+            )
+        }
+    } else {
+        (None, None)
+    };
     let mut child = command
         .spawn()
         .map_err(|e| ctx.make_error("Error", format!("spawn {cmd}: {e}")))?;
+    drop(command);
     let pid = child.id();
-    let stdout: Option<Box<dyn Read + Send>> = child.stdout.take().map(|s| Box::new(s) as _);
-    let stderr: Option<Box<dyn Read + Send>> = child.stderr.take().map(|s| Box::new(s) as _);
+    let stdout: Option<Reader> = child.stdout.take().map(|s| Box::new(s) as _);
+    let stderr: Option<Reader> = child.stderr.take().map(|s| Box::new(s) as _);
     let proc = ChildProc {
-        stdin: Arc::new(Mutex::new(child.stdin.take())),
+        stdin: Arc::new(Mutex::new(child.stdin.take().map(|s| Box::new(s) as _))),
+        ipc_read: Arc::new(Mutex::new(ipc_read)),
+        ipc_write: Arc::new(Mutex::new(ipc_write)),
         stdout: Arc::new(Mutex::new(stdout)),
         stderr: Arc::new(Mutex::new(stderr)),
         child: Arc::new(Mutex::new(child)),
-        refs: [ChildRef::default(); 4],
+        refs: [ChildRef::default(); 5],
     };
     let reg = ctx
         .host_mut::<ChildRegistry>()
@@ -203,7 +241,9 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
         .map(|p| {
-            if which == 2 {
+            if which == 4 {
+                p.ipc_read.clone()
+            } else if which == 2 {
                 p.stderr.clone()
             } else {
                 p.stdout.clone()
@@ -213,14 +253,26 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
 
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     let id = reg.register(resolve, Some(reject), decode_read);
-    track_child_task(ctx, child_id, if which == 2 { 2 } else { 1 }, id);
+    track_child_task(
+        ctx,
+        child_id,
+        match which {
+            4 => 4,
+            2 => 2,
+            _ => 1,
+        },
+        id,
+    );
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stream lock");
         let result: Result<Vec<u8>, String> = match guard.as_mut() {
             Some(stream) => {
                 let mut buf = vec![0u8; 65536];
                 match stream.read(&mut buf) {
-                    Ok(0) => Ok(Vec::new()),
+                    Ok(0) => {
+                        guard.take();
+                        Ok(Vec::new())
+                    }
                     Ok(n) => {
                         buf.truncate(n);
                         Ok(buf)
@@ -257,7 +309,13 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
-        .map(|p| p.stdin.clone())
+        .map(|p| {
+            if matches!(args.get(4), Some(Value::Bool(true))) {
+                p.ipc_write.clone()
+            } else {
+                p.stdin.clone()
+            }
+        })
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
     let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
@@ -395,7 +453,12 @@ fn op_close_stdin(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
     {
-        p.stdin.lock().expect("stdin lock").take(); // drop → EOF to the child
+        let writer = if matches!(args.get(1), Some(Value::Bool(true))) {
+            &p.ipc_write
+        } else {
+            &p.stdin
+        };
+        writer.lock().expect("writer lock").take(); // drop → EOF to the child
     }
     Ok(Value::Undefined)
 }
@@ -425,7 +488,7 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
 
     let extra_modes = stdio.get(3..).unwrap_or_default();
     #[cfg(unix)]
-    let readers = sync_pipes::prepare(&mut command, extra_modes)
+    let readers = unix_pipes::prepare(&mut command, extra_modes, false)
         .map_err(|e| ctx.make_error("Error", format!("spawn {cmd}: {e}")))?;
     #[cfg(not(unix))]
     let readers: Vec<Option<std::fs::File>> = {
@@ -534,7 +597,7 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
 // std::process exposes only stdin/stdout/stderr. Give Unix children the same numbered
 // descriptors that the caller listed, without patching the parent's descriptor table.
 #[cfg(unix)]
-mod sync_pipes {
+mod unix_pipes {
     use std::io;
     use std::net::Shutdown;
     use std::os::fd::AsRawFd;
@@ -546,9 +609,28 @@ mod sync_pipes {
         fn dup2(old: i32, new: i32) -> i32;
     }
 
+    pub(super) struct Channel(pub UnixStream);
+
+    impl io::Write for Channel {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Drop for Channel {
+        fn drop(&mut self) {
+            // Wake any outstanding read on the cloned descriptor.
+            let _ = self.0.shutdown(Shutdown::Both);
+        }
+    }
+
     pub(super) fn prepare(
         command: &mut Command,
         modes: &[String],
+        duplex: bool,
     ) -> io::Result<Vec<Option<UnixStream>>> {
         let mut readers = Vec::with_capacity(modes.len());
         let mut writers = Vec::new();
@@ -562,7 +644,9 @@ mod sync_pipes {
             }
             let (reader, mut writer) = UnixStream::pair()?;
             // spawnSync provides no input bytes for extra pipes.
-            reader.shutdown(Shutdown::Write)?;
+            if !duplex {
+                reader.shutdown(Shutdown::Write)?;
+            }
             while writer.as_raw_fd() <= last {
                 let higher = writer.try_clone()?;
                 reserved.push(writer);
