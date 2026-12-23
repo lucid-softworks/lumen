@@ -149,10 +149,13 @@ fn main() -> ExitCode {
     let mut eval_source = None;
     let mut file = None;
     let mut force_repl = false;
+    let mut deno = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if let Some(t) = a.strip_prefix("--tier=") {
+        if a == "--deno" && eval_source.is_none() {
+            deno = true;
+        } else if let Some(t) = a.strip_prefix("--tier=") {
             tier = Some(match t {
                 "bytecode" => lumen_host::Tier::Bytecode,
                 "jit" => lumen_host::Tier::Jit,
@@ -168,7 +171,12 @@ fn main() -> ExitCode {
             continue;
         } else if a == "-e" || a == "--eval" {
             match args.next() {
-                Some(code) => eval_source = Some(code),
+                Some(code) => {
+                    eval_source = Some(code);
+                    if deno {
+                        break;
+                    }
+                }
                 None => die(2, "-e expects code"),
             }
         } else if matches!(a.as_str(), "install" | "i" | "add" | "remove" | "rm")
@@ -187,7 +195,7 @@ fn main() -> ExitCode {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
+                "usage: lumen-cli [--deno] [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
             return ExitCode::SUCCESS;
         } else if a == "-v" || a == "--version" {
@@ -200,6 +208,15 @@ fn main() -> ExitCode {
         }
     }
 
+    if deno {
+        let mut options = lumen_runtime::DenoOptions { args: args.collect() };
+        if eval_source.is_some() {
+            if let Some(index) = options.args.iter().position(|a| a == "--") {
+                options.args.remove(index);
+            }
+        }
+        lumen_runtime::enable_deno(options);
+    }
     let mut runtime = start_runtime(tier);
     if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
         runtime.throw_unhandled_rejections();

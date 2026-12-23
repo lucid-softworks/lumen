@@ -289,7 +289,7 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
                 update_snapshots = true;
                 return true;
             }
-            arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
+            arg == "--deno" || arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
         }))
         .map(Value::from_string)
         .collect();

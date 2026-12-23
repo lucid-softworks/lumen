@@ -1,17 +1,22 @@
 # Deno namespace compatibility
 
 The [inventory](deno-inventory.md) tracks the [Deno API reference](https://docs.deno.com/api/deno/)
-against Deno 2.5.6 on Linux x86-64. Lumen 0.1.11 exposes no Deno namespace
+against Deno 2.5.6 on Linux x86-64. By default Lumen exposes no Deno namespace
 in CommonJS, ES modules, CLI evaluation or module workers. Both
 `typeof Deno === "undefined"` and `!("Deno" in globalThis)` hold in all four.
-Libraries can therefore take a different path if a future release adds even
-an empty namespace. Lumen exposes `fetch` and `Lumen.serve` in each context.
+Use `lumen-cli --deno app.mjs arg` or `lumen-cli --deno -e 'console.log(Deno.args)' arg`
+to opt in. Include [the declarations](../types/deno.d.ts) only for these programs.
+Workers inherit the entry arguments and receive their own arrays. In eval mode
+the first `--` separates positional arguments from flag-like arguments.
+`Deno.version.deno` identifies the compatibility target. `Deno.version.lumen`
+reports the actual runtime. Lumen does not embed V8 or the TypeScript compiler,
+so those fields are absent. Build fields come from the Lumen compilation target.
 
 | Status | Coverage |
 | --- | --- |
-| Supported | None under `Deno.*` |
-| Partial | None under `Deno.*` |
-| Missing | Every name in the inventory, including namespace types. There are no tracked TypeScript declaration files in this revision. |
+| Supported | `Deno.args`, `Deno.build` with `--deno` |
+| Partial | `Deno.version` with `--deno` |
+| Missing | Other inventory entries and types. |
 | Deliberately unsupported | No exclusions have been decided. |
 
 The inventory groups public exports from `deno types` and own property names
