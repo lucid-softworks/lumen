@@ -7,12 +7,16 @@
 const EventEmitter = __builtins.get("events");
 
 // Normalize the stdio option to a 3-tuple of "pipe" | "inherit" | "ignore".
-function normalizeStdio(stdio) {
+function normalizeStdio(stdio, sync = false) {
   if (stdio === "inherit") return ["inherit", "inherit", "inherit"];
   if (stdio === "ignore") return ["ignore", "ignore", "ignore"];
   if (Array.isArray(stdio)) {
     return [0, 1, 2].map((i) => {
       const v = stdio[i];
+      if (sync && typeof v === "number" && v !== -1) {
+        if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) throw new RangeError("Invalid stdio descriptor");
+        return "fd:" + v;
+      }
       return v === "inherit" || v === "ignore" ? v : "pipe";
     });
   }
@@ -328,7 +332,7 @@ function execFileSync(file, args, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
   const env = envPairs(options.env ?? process.env);
-  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, undefined, env);
+  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, normalizeStdio(options.stdio, true), env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${file}`);
     e.status = res.status;
@@ -345,7 +349,7 @@ function execSync(command, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
   const env = envPairs(options.env ?? process.env);
-  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd, undefined, env);
+  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd, normalizeStdio(options.stdio, true), env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${command}`);
     e.status = res.status;
@@ -371,7 +375,7 @@ function spawnSync(command, args, options) {
     cmd = shell;
   }
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const stdio = normalizeStdio(options.stdio);
+  const stdio = normalizeStdio(options.stdio, true);
   if (Array.isArray(options.stdio)) {
     for (let fd = 3; fd < options.stdio.length; fd++) {
       const mode = options.stdio[fd];

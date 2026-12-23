@@ -492,6 +492,35 @@ fn op_close_stdin(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Undefined)
 }
 
+fn sync_stdio(ctx: &mut Ctx, name: &str, index: u32) -> Result<Stdio, Value> {
+    let Some(raw) = name.strip_prefix("fd:") else {
+        return Ok(stdio_for(name));
+    };
+    let fd = raw
+        .parse::<u32>()
+        .map_err(|_| ctx.make_error("TypeError", "invalid stdio fd"))?;
+    if fd == index {
+        return Ok(Stdio::inherit());
+    }
+    if fd < 3 {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            let copy = match fd {
+                0 => std::io::stdin().as_fd().try_clone_to_owned(),
+                1 => std::io::stdout().as_fd().try_clone_to_owned(),
+                _ => std::io::stderr().as_fd().try_clone_to_owned(),
+            };
+            return copy
+                .map(Stdio::from)
+                .map_err(|e| ctx.make_error("Error", e.to_string()));
+        }
+        #[cfg(not(unix))]
+        return Err(ctx.make_error("Error", "redirecting standard descriptors requires Unix"));
+    }
+    lumen_fs::clone_for_stdio(ctx, fd, index != 0).map(Stdio::from)
+}
+
 /// `(cmd, argsArray, inputBytesOrNull, cwd, stdio, envPairs) -> { stdout, stderr, status }`. Synchronous: spawns,
 /// writes optional stdin, waits, and captures output — for `execFileSync`/`spawnSync`/`execSync`.
 fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
@@ -508,9 +537,9 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     apply_environment(ctx, &mut command, args.get(5).unwrap_or(&Value::Undefined))?;
     command
         .args(&arg_list)
-        .stdin(stdio_for(mode(0)))
-        .stdout(stdio_for(mode(1)))
-        .stderr(stdio_for(mode(2)));
+        .stdin(sync_stdio(ctx, mode(0), 0)?)
+        .stdout(sync_stdio(ctx, mode(1), 1)?)
+        .stderr(sync_stdio(ctx, mode(2), 2)?);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

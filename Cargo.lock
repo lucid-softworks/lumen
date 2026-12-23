@@ -145,6 +145,7 @@ name = "lumen-node"
 version = "0.1.11"
 dependencies = [
  "lumen",
+ "lumen-fs",
  "lumen-host",
  "lumen-tls",
 ]
