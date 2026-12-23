@@ -68,15 +68,16 @@ pub fn monotonic_now_ms() -> f64 {
 
 /// A futex-like wait table for `Atomics.wait`/`notify`, keyed by `(shared-memory id, byte index)`.
 /// Each blocked waiter registers an individual wake handle so `notify` can wake an exact count.
-pub type Waiter = Arc<(Mutex<bool>, Condvar)>;
+/// The handle holds its place in the order of all wakes once it is woken.
+pub type Waiter = Arc<(Mutex<Option<u64>>, Condvar)>;
 fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
     static T: OnceLock<Mutex<HashMap<(u64, usize), Vec<Waiter>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(Default::default()))
 }
 /// Add a waiter to the list for `(id, index)` without blocking. `Atomics.waitAsync` registers
-/// synchronously (so a notify later in the same job sees it) and blocks on a helper thread.
+/// synchronously, so a notify later in the same job sees it.
 pub fn futex_register(id: u64, index: usize) -> Waiter {
-    let waiter: Waiter = Arc::new((Mutex::new(false), Condvar::new()));
+    let waiter: Waiter = Arc::new((Mutex::new(None), Condvar::new()));
     wait_table()
         .lock()
         .unwrap()
@@ -84,6 +85,49 @@ pub fn futex_register(id: u64, index: usize) -> Waiter {
         .or_default()
         .push(waiter.clone());
     waiter
+}
+/// Take a waiter back off the list. `false` when a notify already took it.
+fn futex_unregister(waiter: &Waiter, id: u64, index: usize) -> bool {
+    let mut table = wait_table().lock().unwrap();
+    let Some(list) = table.get_mut(&(id, index)) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|w| !Arc::ptr_eq(w, waiter));
+    list.len() < before
+}
+/// A pending `Atomics.waitAsync`. Dropping it leaves the wait list, so a later notify does not
+/// count a waiter whose agent is gone.
+pub(crate) struct AsyncWait {
+    pub(crate) promise: Value,
+    pub(crate) waiter: Waiter,
+    pub(crate) id: u64,
+    pub(crate) index: usize,
+    pub(crate) deadline: Option<std::time::Instant>,
+}
+/// How an `Atomics.waitAsync` ended. The order is the one the promises resolve in: notified waits
+/// as they were notified, then the others as they ran out of time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AsyncWaitOutcome {
+    Notified(u64),
+    TimedOut(std::time::Instant),
+}
+impl AsyncWait {
+    /// How the wait ended, or `None` while still waiting.
+    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<AsyncWaitOutcome> {
+        if let Some(order) = *self.waiter.0.lock().unwrap() {
+            return Some(AsyncWaitOutcome::Notified(order));
+        }
+        let deadline = self.deadline.filter(|deadline| *deadline <= now)?;
+        // Off the list already: another thread's notify is about to set the order.
+        futex_unregister(&self.waiter, self.id, self.index)
+            .then_some(AsyncWaitOutcome::TimedOut(deadline))
+    }
+}
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        futex_unregister(&self.waiter, self.id, self.index);
+    }
 }
 /// Block on `(id, index)` until notified or `timeout` elapses. Returns `true` if notified (woken),
 /// `false` if it timed out.
@@ -104,7 +148,7 @@ pub fn futex_block(
         Some(dur) => {
             let deadline = std::time::Instant::now() + dur;
             loop {
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 let now = std::time::Instant::now();
@@ -113,7 +157,7 @@ pub fn futex_block(
                 }
                 let (g, res) = cvar.wait_timeout(woken, deadline - now).unwrap();
                 woken = g;
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 if res.timed_out() {
@@ -122,7 +166,7 @@ pub fn futex_block(
             }
         }
         None => loop {
-            if *woken {
+            if woken.is_some() {
                 break true;
             }
             woken = cvar.wait(woken).unwrap();
@@ -130,14 +174,13 @@ pub fn futex_block(
     };
     // On timeout, remove ourselves from the table (a notify may have already pulled us out).
     if !result {
-        if let Some(v) = wait_table().lock().unwrap().get_mut(&(id, index)) {
-            v.retain(|w| !Arc::ptr_eq(w, waiter));
-        }
+        futex_unregister(waiter, id, index);
     }
     result
 }
 /// Wake up to `max` (`<0` ⇒ all) waiters on `(id, index)`, returning how many were woken.
 pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let to_wake: Vec<Waiter> = {
         let mut t = wait_table().lock().unwrap();
         if let Some(v) = t.get_mut(&(id, index)) {
@@ -154,7 +197,7 @@ pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
     let count = to_wake.len() as u64;
     for w in to_wake {
         let (lock, cvar) = &*w;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap() = Some(ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         cvar.notify_all();
     }
     count
@@ -1197,9 +1240,10 @@ pub struct Interp {
     /// Whether this agent may block in `Atomics.wait` (false for the main agent, true for the
     /// worker agents spawned by `$262.agent.start`).
     pub(crate) can_block: bool,
-    /// Pending `Atomics.waitAsync` operations: each carries the result promise and a channel that a
-    /// waiter thread sends "ok"/"timed-out" on. The event loop resolves them as they complete.
-    pub(crate) pending_async_waits: Vec<(Value, std::sync::mpsc::Receiver<&'static str>)>,
+    /// Pending `Atomics.waitAsync` operations. The event loop resolves them as they complete.
+    pub(crate) pending_async_waits: Vec<AsyncWait>,
+    /// The host's event loop settles `pending_async_waits`, so the engine must not block on them.
+    pub(crate) host_settles_async_waits: bool,
     /// Host timers from `$262.agent.setTimeout`: (callback, deadline).
     pub(crate) pending_timers: Vec<(Value, std::time::Instant)>,
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
@@ -1313,6 +1357,8 @@ pub struct Interp {
     /// JIT calls compare live objects with `gc_next` exactly and use this only for sparse scope-
     /// registry maintenance.
     pub(crate) gc_tick: u32,
+    /// Addresses of the arrays being joined, outermost first. Each caller keeps its array alive.
+    pub(crate) joining: Vec<usize>,
     /// Prune the scope registry once its entry count passes this floating threshold.
     pub(crate) scope_gc_next: usize,
     /// True while a native constructor is being invoked via `new` (lets e.g. `Number`/`String`
@@ -2023,6 +2069,7 @@ impl Interp {
             immutable_buffers: std::collections::HashSet::new(),
             can_block: true,
             pending_async_waits: Vec::new(),
+            host_settles_async_waits: false,
             pending_timers: Vec::new(),
             agent: None,
             typed_arrays: Default::default(),
@@ -2068,6 +2115,7 @@ impl Interp {
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
             gc_tick: 0,
+            joining: Vec::new(),
             scope_gc_next: SCOPE_GC_TRIGGER,
             constructing: false,
             super_call_ok: false,
@@ -9101,10 +9149,18 @@ impl Interp {
                 } else {
                     Value::Undefined
                 };
-                let coro = crate::coroutine::Coroutine::Vm(
+                // The call has already built the arguments object in its scope.
+                let arguments = match chunk.jit_arguments_slot() {
+                    Some(slot) => Some((slot, self.get_var("arguments", scope)?)),
+                    None => None,
+                };
+                let mut coro =
                     crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
-                        .with_strict(func.is_strict),
-                );
+                        .with_strict(func.is_strict);
+                if let Some((slot, value)) = arguments {
+                    coro.set_slot(slot, value);
+                }
+                let coro = crate::coroutine::Coroutine::Vm(coro);
                 let obj = self.make_generator(false, gen_proto);
                 return self.finish_generator(obj, coro);
             }
