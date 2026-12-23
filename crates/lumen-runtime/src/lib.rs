@@ -835,6 +835,10 @@ impl Runtime {
             // Swap empty buffers back into the queues. JS can enqueue the next
             // batch while this one runs, without extending the current turn.
             self.take_queued_callbacks(&mut callbacks);
+            if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                metrics.turns += 1;
+                metrics.waiting += callbacks.len() as u64;
+            }
             let mut progressed = !callbacks.is_empty();
             while let Some((cb, args)) = callbacks.pop_front() {
                 if self.stopped(stop) {
@@ -869,6 +873,9 @@ impl Runtime {
                     break;
                 };
                 progressed = true;
+                if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                    metrics.waiting += 1;
+                }
                 self.dispatch(done);
             }
             // A web-style rejection listener may have queued more jobs.
@@ -1012,6 +1019,7 @@ impl Runtime {
             if update.finished {
                 tasks.take(done.task);
             }
+            self.record_event();
             if let Err(error) = (update.run)(self.engine.ctx(), callback) {
                 self.report_uncaught(&error);
             }
@@ -1042,7 +1050,14 @@ impl Runtime {
         self.fire_callback(callback, Value::Undefined, args);
     }
 
+    fn record_event(&mut self) {
+        if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+            metrics.events += 1;
+        }
+    }
+
     fn fire_callback(&mut self, callback: &Value, receiver: Value, args: &[Value]) {
+        self.record_event();
         if self.rejections == Rejections::Report {
             return self.fire(callback, receiver, args);
         }

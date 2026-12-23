@@ -9,6 +9,14 @@
 // fires, which is the honest behavior for a runtime that emits no such entries.
 {
   const perf = globalThis.performance;
+  const readMetrics = process[Symbol.for("lumen.loopMetrics")];
+  delete process[Symbol.for("lumen.loopMetrics")];
+  Object.defineProperty(perf, "nodeTiming", { value: {
+    get uvMetricsInfo() {
+      const [loopCount, events, eventsWaiting] = readMetrics();
+      return { loopCount, events, eventsWaiting };
+    },
+  }});
   const now = () => perf.now();
 
   const buffer = []; // all recorded PerformanceEntry objects
