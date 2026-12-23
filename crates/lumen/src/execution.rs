@@ -40,7 +40,7 @@ impl ExecutionControl {
             id,
         }
     }
-    fn expired(&self) -> bool {
+    pub(crate) fn expired(&self) -> bool {
         if self.is_cancelled() {
             return true;
         }
@@ -91,6 +91,13 @@ impl crate::interpreter::Interp {
     }
     #[inline]
     pub(crate) fn poll_execution(&mut self) -> Result<(), crate::interpreter::Abrupt> {
+        #[cfg(feature = "embed")]
+        if let Some(sample) = &self.sample_hook {
+            self.sample_tick = self.sample_tick.wrapping_add(1);
+            if self.sample_tick & 63 == 0 {
+                sample(self);
+            }
+        }
         if let Some(control) = &self.execution_control {
             self.execution_tick = self.execution_tick.wrapping_add(1);
             if control.is_cancelled() || (self.execution_tick & 1023 == 0 && control.expired()) {
@@ -141,45 +148,57 @@ mod tests {
 
     #[test]
     fn native_interrupt_deadline_and_external_cancel() {
-        for external in [false, true] {
-            let control = ExecutionControl::default();
-            let worker = control.clone();
-            let (send, receive) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .stack_size(16 << 20)
-                .spawn(move || {
-                    let mut engine = Engine::new();
-                    engine.interp.set_execution_control(worker.clone());
-                    engine.set_tier_threshold(0);
-                    let _guard =
-                        worker.enter(Duration::from_millis(if external { 5000 } else { 100 }));
-                    // With no calls in the body, only a native backedge can poll repeatedly.
-                    let result = engine
-                        .eval(
-                            "function spin(n) { try { for (var i=0; i<n; i++) {} }
-                                catch(e) { return 1; } }
-                             spin(Infinity)",
-                            false,
-                        )
-                        .unwrap();
-                    send.send(matches!(result, Completion::Throw { .. }))
-                        .unwrap();
-                })
-                .unwrap();
-            if external {
-                let start = Instant::now();
-                while control.0.native_polls.load(Ordering::Relaxed) < 100 {
-                    assert!(
-                        start.elapsed() < Duration::from_secs(2),
-                        "no native loop polls"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
+        for source in [
+            "function spin(n) { try { for (var i=0; i<n; i++) {} }
+              catch(e) { return 1; } } spin(Infinity)",
+            "function search(a,x) {
+               try {
+                 for (;;) {
+                   for (let i=0; i<a.length; ++i) if(a[i]===x) return i;
+                 }
+               } catch(e) { return 1; }
+             } search(new Array(8192).fill(0), 1)",
+        ] {
+            for external in [false, true] {
+                let control = ExecutionControl::default();
+                let worker = control.clone();
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn(move || {
+                        let mut engine = Engine::new();
+                        engine.interp.set_execution_control(worker.clone());
+                        engine.set_tier_threshold(0);
+                        let _guard =
+                            worker.enter(Duration::from_millis(if external { 5000 } else { 100 }));
+                        // With no calls in the body, only a native backedge can poll repeatedly.
+                        let result = engine.eval(source, false).unwrap();
+                        send.send(matches!(result, Completion::Throw { .. }))
+                            .unwrap();
+                    })
+                    .unwrap();
+                let mut started = Instant::now();
+                if external {
+                    let start = Instant::now();
+                    while control.0.native_polls.load(Ordering::Relaxed) < 100 {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(2),
+                            "no native loop polls"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    started = Instant::now();
+                    control.cancel();
                 }
-                control.cancel();
+                assert!(receive.recv_timeout(Duration::from_secs(3)).unwrap());
+                eprintln!(
+                    "{} external={external} elapsed {:?}",
+                    std::env::consts::ARCH,
+                    started.elapsed()
+                );
+                assert!(control.is_cancelled());
+                assert!(control.0.native_polls.load(Ordering::Relaxed) >= 100);
             }
-            assert!(receive.recv_timeout(Duration::from_secs(3)).unwrap());
-            assert!(control.is_cancelled());
-            assert!(control.0.native_polls.load(Ordering::Relaxed) >= 100);
         }
     }
 }

@@ -5,6 +5,7 @@
 // by the Request/Response body interop in fetch.js).
 
 const kStream = Symbol("stream");
+const kWatchClosed = Symbol("watchClosed");
 
 class ReadableStreamDefaultController {
   constructor(stream) {
@@ -51,6 +52,9 @@ class ReadableByteStreamController {
     if (s._state !== "readable") throw new TypeError("stream is not in a readable state");
     if (!ArrayBuffer.isView(chunk)) throw new TypeError("byte stream enqueue expects an ArrayBufferView");
     s._chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice());
+    // The read this request was for gets the chunk, so the source must lose access to its view.
+    if (this._byobRequest) this._byobRequest.view = null;
+    this._byobRequest = null;
     s._fulfillReads();
   }
   close() {
@@ -103,8 +107,16 @@ class ReadableStreamBYOBRequest {
   }
 }
 
-// Copy queued bytes into `view`, splitting a partial chunk back onto the queue. Returns a view over
-// the same buffer covering the filled region.
+// Transfer ownership before resolving a BYOB read. Clearing request.view alone
+// cannot revoke views that the underlying source saved during pull().
+function transferByobView(view, byteLength) {
+  const offset = view.byteOffset;
+  const length = byteLength / (view.BYTES_PER_ELEMENT || 1);
+  const buffer = transferBuffer.call(view.buffer);
+  return new view.constructor(buffer, offset, length);
+}
+
+// Copy queued bytes into the target, splitting a partial chunk back onto the queue.
 function fillFromQueue(stream, view) {
   const target = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   let filled = 0;
@@ -116,7 +128,7 @@ function fillFromQueue(stream, view) {
     if (take === head.length) stream._chunks.shift();
     else stream._chunks[0] = head.subarray(take);
   }
-  return new view.constructor(view.buffer, view.byteOffset, filled / view.BYTES_PER_ELEMENT);
+  return transferByobView(view, filled);
 }
 
 class ReadableStreamBYOBReader {
@@ -137,22 +149,26 @@ class ReadableStreamBYOBReader {
     const s = this[kStream];
     if (!s) return Promise.reject(new TypeError("reader has been released"));
     if (!ArrayBuffer.isView(view)) return Promise.reject(new TypeError("BYOB read expects an ArrayBufferView"));
+    // A detached buffer also has length 0; ask it first, a DataView over one throws.
+    if (view.buffer.byteLength === 0 || view.byteLength === 0) {
+      return Promise.reject(new TypeError("BYOB read expects a view that is not empty"));
+    }
+    s._disturbed = true;
     if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") {
-      return Promise.resolve({ value: new view.constructor(view.buffer, view.byteOffset, 0), done: true });
+      return Promise.resolve({ value: transferByobView(view, 0), done: true });
     }
-    // Auto-allocating source: hand it a byobRequest over the caller's view, then pull.
-    if (typeof s._source.pull === "function") {
-      s._controller._byobRequest = new ReadableStreamBYOBRequest(s._controller, view);
-      s._maybePull();
-      s._controller._byobRequest = null;
-      if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
-      if (s._state === "closed") {
-        return Promise.resolve({ value: new view.constructor(view.buffer, view.byteOffset, 0), done: true });
-      }
+    // Take ownership immediately so the caller cannot reuse or detach a
+    // pending request's buffer before the source responds.
+    try {
+      view = transferByobView(view, view.byteLength);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return new Promise((resolve, reject) => this._readRequests.push({ view, resolve, reject }));
+    const result = new Promise((resolve, reject) => this._readRequests.push({ view, resolve, reject }));
+    s._maybePull();
+    return result;
   }
   releaseLock() {
     const s = this[kStream];
@@ -196,24 +212,25 @@ class ReadableStreamDefaultReader {
   read() {
     const s = this[kStream];
     if (!s) return Promise.reject(new TypeError("reader has been released"));
+    s._disturbed = true;
     if (s._chunks.length) return Promise.resolve({ value: s._chunks.shift(), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") return Promise.resolve({ value: undefined, done: true });
+    // Queue the request first: a chunk that `pull` enqueues belongs to it even if `pull` then fails.
+    const result = new Promise((resolve, reject) => this._readRequests.push({ resolve, reject }));
     s._maybePull();
-    if (s._chunks.length) return Promise.resolve({ value: s._chunks.shift(), done: false });
-    if (s._state === "errored") return Promise.reject(s._storedError);
-    if (s._state === "closed") return Promise.resolve({ value: undefined, done: true });
-    return new Promise((resolve, reject) => this._readRequests.push({ resolve, reject }));
+    return result;
   }
   // Non-standard internal: get one chunk without awaiting, for synchronous body draining. Returns
   // `{ pending: true }` when the source can't produce synchronously.
   _readSync() {
     const s = this[kStream];
     if (!s) throw new TypeError("reader has been released");
+    s._disturbed = true;
     if (s._chunks.length) return { value: s._chunks.shift(), done: false };
     if (s._state === "errored") throw s._storedError;
     if (s._state === "closed") return { value: undefined, done: true };
-    s._maybePull();
+    s._maybePull(true);
     if (s._chunks.length) return { value: s._chunks.shift(), done: false };
     if (s._state === "errored") throw s._storedError;
     if (s._state === "closed") return { value: undefined, done: true };
@@ -244,6 +261,7 @@ class ReadableStreamDefaultReader {
       const s = this[kStream];
       if (!s || s._state === "closed") this._closedResolve(undefined);
       else if (s._state === "errored") this._closedReject(s._storedError);
+      else s._source[kWatchClosed]?.(s._controller);
     }
     return this._closedPromise;
   }
@@ -255,9 +273,11 @@ class ReadableStream {
     this._chunks = [];
     this._state = "readable"; // 'readable' | 'closed' | 'errored'
     this._storedError = undefined;
+    this._disturbed = false; // read from or canceled
     this._reader = null;
     this._source = underlyingSource;
-    this._pulling = false;
+    this._pulling = false; // a `pull` call has not settled yet
+    this._pullAgain = false; // more demand arrived meanwhile
     this._isBytes = underlyingSource.type === "bytes";
     this._controller = this._isBytes
       ? new ReadableByteStreamController(this)
@@ -265,16 +285,38 @@ class ReadableStream {
     const start = underlyingSource.start;
     if (typeof start === "function") start.call(underlyingSource, this._controller); // sync start only
   }
-  _maybePull() {
-    if (this._state !== "readable" || this._pulling) return;
+  // Per spec, `pull` is not called again until the previous call settles, and a failing one errors
+  // the stream a microtask later. `sync` (body draining) waits for neither.
+  _maybePull(sync = false) {
+    if (this._state !== "readable") return;
+    if (this._pulling) {
+      this._pullAgain = true;
+      return;
+    }
     const pull = this._source.pull;
     if (typeof pull !== "function") return;
     this._pulling = true;
+    this._pullAgain = false;
+    // Hand a byte source a byobRequest over the view of the read it is serving.
+    const view = this._reader?._readRequests[0]?.view;
+    if (view) this._controller._byobRequest = new ReadableStreamBYOBRequest(this._controller, view);
+    let pulled;
     try {
-      pull.call(this._source, this._controller);
-    } finally {
-      this._pulling = false;
+      pulled = pull.call(this._source, this._controller);
+    } catch (e) {
+      if (sync) this._controller.error(e);
+      else pulled = Promise.reject(e);
     }
+    if (sync) this._pulling = false;
+    Promise.resolve(pulled).then(
+      () => {
+        if (sync) return;
+        this._pulling = false;
+        if (view) this._controller._byobRequest = null;
+        if (this._pullAgain && this._reader?._readRequests.length) this._maybePull();
+      },
+      (e) => this._controller.error(e),
+    );
   }
   _fulfillReads() {
     const reader = this._reader;
@@ -287,10 +329,11 @@ class ReadableStream {
         req.resolve(req.view ? { value: fillFromQueue(this, req.view), done: false } : { value: this._chunks.shift(), done: false });
       } else if (this._state === "closed") {
         reader._readRequests.shift();
-        req.resolve(req.view ? { value: new req.view.constructor(req.view.buffer, req.view.byteOffset, 0), done: true } : { value: undefined, done: true });
+        req.resolve(req.view ? { value: transferByobView(req.view, 0), done: true } : { value: undefined, done: true });
       } else if (this._state === "errored") {
         reader._readRequests.shift().reject(this._storedError);
       } else {
+        this._maybePull();
         break;
       }
     }
@@ -309,11 +352,18 @@ class ReadableStream {
   }
   cancel(reason) {
     if (this.locked) return Promise.reject(new TypeError("cannot cancel a locked stream"));
+    this._disturbed = true;
+    // A closed controller can still have buffered chunks. Cancellation
+    // discards them even when there is no live source left to notify.
     this._chunks = [];
-    if (this._state === "readable") this._state = "closed";
+    if (this._state === "closed") return Promise.resolve();
+    if (this._state === "errored") return Promise.reject(this._storedError);
+    this._state = "closed";
     const cancel = this._source.cancel;
     try {
-      if (typeof cancel === "function") cancel.call(this._source, reason);
+      if (typeof cancel === "function") {
+        return Promise.resolve(cancel.call(this._source, reason)).then(() => undefined);
+      }
     } catch (e) {
       return Promise.reject(e);
     }
@@ -334,6 +384,7 @@ class ReadableStream {
     });
     try {
       writer = dest.getWriter();
+      this._disturbed = true; // Even when nothing is read below.
       signal?.addEventListener("abort", interruptRead);
       // Inspect the destination before the first read can dequeue a chunk.
       if (dest._state === "closed" || dest._state === "errored" || dest._state === "erroring") {
@@ -371,36 +422,44 @@ class ReadableStream {
     this.pipeTo(transform.writable, options).catch(() => {});
     return transform.readable;
   }
-  // Split into two independent streams. Both share one underlying reader; a chunk read for one
-  // branch is buffered for the other (default streams share chunk references, per spec).
+  // Split into two independent streams. Both share one underlying reader, which reads one chunk at
+  // a time and gives it to both branches (default streams share chunk references, per spec).
   tee() {
     const reader = this.getReader();
-    const pending = [[], []];
-    let ended = false;
-    const readOne = async (branch) => {
-      if (pending[branch].length) return { value: pending[branch].shift(), done: false };
-      if (ended) return { value: undefined, done: true };
-      const r = await reader.read();
-      if (r.done) {
-        ended = true;
-        return { value: undefined, done: true };
-      }
-      pending[1 - branch].push(r.value);
-      return { value: r.value, done: false };
-    };
-    const branch = (i) =>
-      new ReadableStream({
-        async pull(controller) {
-          try {
-            const r = await readOne(i);
-            if (r.done) controller.close();
-            else controller.enqueue(r.value);
-          } catch (e) {
-            controller.error(e);
+    let reading = false;
+    const pull = () => {
+      if (reading) return;
+      reading = true;
+      reader.read().then(
+        ({ value, done }) => {
+          reading = false;
+          for (const { _state, _controller } of branches) {
+            if (_state !== "readable") continue; // canceled
+            if (done) _controller.close();
+            else _controller.enqueue(value);
           }
+          if (branches.some((b) => b._reader?._readRequests.length)) pull();
         },
-      });
-    return [branch(0), branch(1)];
+        () => {}, // reported through `closed` below
+      );
+    };
+    // The first cancellation waits for the sibling or for the source to finish.
+    let settle;
+    const canceled = new Promise((resolve) => { settle = resolve; });
+    const reasons = [];
+    const branches = [0, 1].map((index) => new ReadableStream({
+      pull,
+      cancel(reason) {
+        reasons[index] = reason;
+        if (Object.hasOwn(reasons, 1 - index)) settle(reader.cancel(reasons));
+        return canceled;
+      },
+    }));
+    reader.closed.then(() => settle(), (e) => {
+      branches.forEach((b) => b._controller.error(e));
+      settle();
+    });
+    return branches;
   }
   values(options = {}) {
     const reader = this.getReader();

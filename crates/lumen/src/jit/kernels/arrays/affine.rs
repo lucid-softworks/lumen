@@ -114,11 +114,11 @@ struct Plan {
 
 impl Plan {
     fn build(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
-        Self::plan(source, head, jump, false)
+        Self::build_with_stride(source, head, jump, false)
     }
 
     // Outer loop transforms currently require unit-stride streams.
-    fn plan(source: &Source<'_>, head: usize, jump: usize, strided: bool) -> Option<Self> {
+    fn build_with_stride(source: &Source<'_>, head: usize, jump: usize, strided: bool) -> Option<Self> {
         let ops = source.jit_ops();
         let [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] = ops.get(head..jump)? else {
             return None;

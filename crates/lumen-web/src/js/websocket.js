@@ -66,7 +66,8 @@ class WebSocket extends EventTarget {
         "SyntaxError",
       );
     }
-    if (parsed.hash !== "") {
+    // The parsed record retains an explicit empty fragment; the public hash getter does not.
+    if (parsed._c.fragment !== "") {
       throw new (globalThis.DOMException ?? SyntaxError)(
         "WebSocket URL must not contain a fragment",
         "SyntaxError",

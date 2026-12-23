@@ -116,6 +116,13 @@ pub struct Regex {
     pub names: Vec<(String, usize)>,
 }
 
+#[derive(Clone, Copy)]
+enum BufferBoundary {
+    Start,
+    End,
+    EndOrFinalTerminator,
+}
+
 #[derive(Clone)]
 enum Inst {
     Char(u32),
@@ -127,6 +134,7 @@ enum Inst {
     Match,
     AssertStart,
     AssertEnd,
+    BufferBoundary(BufferBoundary),
     WordBoundary(bool),
     Backref(usize),
     /// `\k<name>` where the name is shared by several groups: matches via whichever captured.
@@ -202,6 +210,7 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
             | Inst::ClearCaps(..)
             | Inst::SetMark(_)
             | Inst::WordBoundary(_)
+            | Inst::BufferBoundary(BufferBoundary::End | BufferBoundary::EndOrFinalTerminator)
             | Inst::Look { .. }
             | Inst::LookBehind { .. }
             | Inst::AssertEnd => stack.push(pc + 1),
@@ -219,7 +228,7 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
                     stack.push(pc + 1); // may consume nothing — the next inst also "begins" a path
                 }
             }
-            Inst::AssertStart => asserts += 1,
+            Inst::AssertStart | Inst::BufferBoundary(BufferBoundary::Start) => asserts += 1,
             _ => return FirstFilter::None,
         }
     }
@@ -506,6 +515,7 @@ enum Node {
     Repeat(Box<Node>, usize, Option<usize>, bool),
     Start,
     End,
+    BufferBoundary(BufferBoundary),
     WordB(bool),
     Backref(usize),
     /// `\k<name>` — resolved to a group index after the whole pattern is parsed.
@@ -1062,6 +1072,11 @@ impl Regex {
         Ok(re)
     }
 
+    #[cfg(lumen_x64)]
+    pub(crate) fn ascii_start_table(&self) -> Option<&[bool; 256]> {
+        self.first_lut.as_deref()
+    }
+
     /// Whether a match could begin with element `c` — the [`FirstFilter::Atoms`] predicate.
     /// Only a rejection skips work. Every candidate still runs the full matcher.
     fn first_matches(&self, atoms: &[Rep], c: u32) -> bool {
@@ -1455,7 +1470,11 @@ impl Parser {
         // Annex B allows only lookaheads to be quantified, and only outside Unicode mode.
         if matches!(
             atom,
-            Node::Start | Node::End | Node::WordB(_) | Node::LookBehind(..)
+            Node::Start
+                | Node::End
+                | Node::BufferBoundary(_)
+                | Node::WordB(_)
+                | Node::LookBehind(..)
         ) || (self.unicode && matches!(atom, Node::Look(..)))
         {
             return Err("quantifier on an assertion".into());
@@ -2062,6 +2081,11 @@ impl Parser {
             }
             Some('b') => Ok(Node::WordB(true)),
             Some('B') => Ok(Node::WordB(false)),
+            Some('A') if self.unicode => Ok(Node::BufferBoundary(BufferBoundary::Start)),
+            Some('z') if self.unicode => Ok(Node::BufferBoundary(BufferBoundary::End)),
+            Some('Z') if self.unicode => {
+                Ok(Node::BufferBoundary(BufferBoundary::EndOrFinalTerminator))
+            }
             Some('k') if self.named_mode => {
                 // `\k<name>` — a named back-reference (resolved after the full parse).
                 if self.peek() != Some('<') {
@@ -2465,6 +2489,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, lowering: &mut Lowering) -> Result
         Node::Class(cc) => prog.push(Inst::Class(Rc::new(compile_class(cc)))),
         Node::Start => prog.push(Inst::AssertStart),
         Node::End => prog.push(Inst::AssertEnd),
+        Node::BufferBoundary(boundary) => prog.push(Inst::BufferBoundary(*boundary)),
         Node::WordB(b) => prog.push(Inst::WordBoundary(*b)),
         Node::Backref(n) => prog.push(Inst::Backref(*n)),
         Node::BackrefAlt(v) => prog.push(Inst::BackrefAlt(Rc::new(v.clone()))),
@@ -2911,10 +2936,10 @@ impl ReInput for &[u8] {
             // SSE2 is baseline on x86-64. Every unaligned load is wholly
             // contained in its chunk, including the last full vector.
             use std::arch::x86_64::*;
-            let mut blocks = bytes.chunks_exact(16);
+            let (blocks, tail) = bytes.as_chunks::<16>();
             unsafe {
                 let needle = _mm_set1_epi8(byte as i8);
-                for (index, block) in blocks.by_ref().enumerate() {
+                for (index, block) in blocks.iter().enumerate() {
                     let input = _mm_loadu_si128(block.as_ptr().cast());
                     let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(input, needle));
                     if mask != 0 {
@@ -2922,15 +2947,14 @@ impl ReInput for &[u8] {
                     }
                 }
             }
-            let tail = blocks.remainder();
             (from + bytes.len() - tail.len(), tail)
         };
         let repeated = u64::from_ne_bytes([byte; 8]);
         let low_bits = 0x0101_0101_0101_0101u64;
         let high_bits = 0x8080_8080_8080_8080u64;
-        let mut chunks = bytes.chunks_exact(8);
-        for (chunk_index, chunk) in chunks.by_ref().enumerate() {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let word = u64::from_ne_bytes(*chunk);
             let different = word ^ repeated;
             if different.wrapping_sub(low_bits) & !different & high_bits != 0 {
                 if let Some(offset) = chunk.iter().position(|candidate| *candidate == byte) {
@@ -2938,10 +2962,8 @@ impl ReInput for &[u8] {
                 }
             }
         }
-        let tail_start = from + bytes.len() - chunks.remainder().len();
-        chunks
-            .remainder()
-            .iter()
+        let tail_start = from + bytes.len() - tail.len();
+        tail.iter()
             .position(|candidate| *candidate == byte)
             .map(|offset| tail_start + offset)
     }
@@ -2975,6 +2997,21 @@ struct Matcher<I: ReInput> {
 }
 
 impl<I: ReInput> Matcher<I> {
+    // Buffer assertions ignore multiline mode, including inside scoped modifiers.
+    fn at_buffer_boundary(&self, boundary: BufferBoundary, pos: usize) -> bool {
+        let len = self.input.len();
+        match boundary {
+            BufferBoundary::Start => pos == 0,
+            BufferBoundary::End => pos == len,
+            BufferBoundary::EndOrFinalTerminator => match len - pos {
+                0 => true,
+                1 => is_line_terminator_u32(self.input.at(pos)),
+                2 => self.input.at(pos) == b'\r' as u32 && self.input.at(pos + 1) == b'\n' as u32,
+                _ => false,
+            },
+        }
+    }
+
     #[inline(always)]
     fn icase(&self) -> bool {
         self.flags.last().unwrap().0
@@ -3133,6 +3170,12 @@ impl<I: ReInput> Matcher<I> {
                     if pos != self.input.len()
                         && !(self.multiline() && is_line_terminator_u32(self.input.at(pos)))
                     {
+                        return Some(false);
+                    }
+                    pc += 1;
+                }
+                Inst::BufferBoundary(boundary) => {
+                    if !self.at_buffer_boundary(*boundary, pos) {
                         return Some(false);
                     }
                     pc += 1;
@@ -3656,6 +3699,44 @@ mod internal_engine_diagnostics {
         let caps = re.exec_text_shared(&text, 5).unwrap().unwrap();
         assert_eq!(caps[0], Some((5, 6)));
         assert_eq!(caps[1], Some((5, 7)));
+    }
+
+    #[test]
+    fn regexp_buffer_boundaries() {
+        for flags in ["u", "v", "um", "vm"] {
+            for (pattern, input, expected) in [
+                (r"\Aabc\z", "abc", true),
+                (r"\Aabc", "\nabc", false),
+                (r"abc\z", "abc\n", false),
+                (r"\A\Z", "", true),
+                (r"x+\Z", "xx\r\n", true),
+                (r"x\r\Z\n", "x\r\n", true),
+                (r"x\Z", "x\n\n", false),
+                (r"x\Z", "x\u{2028}", true),
+                (r"x(?=\Z)", "x\u{2029}", true),
+                (r"(?<=x\Z)\r", "x\r\n", true),
+            ] {
+                let re = super::Regex::new(pattern, flags).unwrap();
+                let text = super::ReText::new_rc(true, &input.into());
+                assert_eq!(
+                    re.exec_text_shared(&text, 0).unwrap().is_some(),
+                    expected,
+                    "/{pattern}/{flags} on {input:?}"
+                );
+            }
+            for pattern in [r"\A+", r"\z?", r"\Z{2}", r"[\A]", r"[\z]", r"[\Z]"] {
+                assert!(
+                    super::Regex::new(pattern, flags).is_err(),
+                    "/{pattern}/{flags}"
+                );
+            }
+        }
+        let legacy = super::Regex::new(r"\A\z\Z", "").unwrap();
+        let text = super::ReText::new_rc(false, &"AzZ".into());
+        assert_eq!(
+            legacy.exec_text_shared(&text, 0).unwrap().unwrap()[0],
+            Some((0, 3))
+        );
     }
 
     #[test]

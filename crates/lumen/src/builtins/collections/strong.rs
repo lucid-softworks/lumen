@@ -4,7 +4,7 @@ use super::iteration::{collection_for_each, collection_iter_kind};
 use super::{canonicalize_map_key, coll_live_len};
 use crate::builtins::collection_data::CollectionData;
 use crate::builtins::{
-    ab, arg, coll_ptr_kind, install_species, same_value_zero, set_to_string_tag,
+    ab, arg, coll_ptr_kind, group_by, install_species, same_value_zero, set_to_string_tag,
 };
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, NativeFn, Object, Property, Value};
@@ -198,23 +198,14 @@ pub(super) fn install_map_like(
     if !is_set {
         // Map.groupBy(items, cb) -> a Map of key -> [items...].
         it.def_method(&ctor, "groupBy", 2, |i, _t, a| {
-            let cb = arg(a, 1);
-            if !cb.is_callable() {
-                return Err(i.make_error("TypeError", "Map.groupBy callback is not callable"));
-            }
-            let elems = ab(i.iterate(&arg(a, 0)))?;
             let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
-            for (idx, el) in elems.into_iter().enumerate() {
-                let key = ab(i.call(
-                    cb.clone(),
-                    Value::Undefined,
-                    &[el.clone(), Value::Num(idx as f64)],
-                ))?;
+            group_by(i, a, "Map.groupBy", |_, key, el| {
                 match groups.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
                     Some(g) => g.1.push(el),
                     None => groups.push((key, vec![el])),
                 }
-            }
+                Ok(())
+            })?;
             let m = Object::new(i.extra_protos.get("Map").cloned());
             let ptr = Rc::as_ptr(&m) as usize;
             let entries: CollectionData = groups

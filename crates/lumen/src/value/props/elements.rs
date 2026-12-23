@@ -94,7 +94,7 @@ impl Props {
         input
             .iter()
             .all(|p| !p.accessor() && matches!(p.value(), Value::Num(_)))
-            .then(|| input.as_ptr())
+            .then_some(input.as_ptr())
     }
 
     /// Reserve initialized data properties for a proven full overwrite.
@@ -294,6 +294,7 @@ impl Props {
     /// entry/dense vectors. Keep this deliberately tiny: an untouched `new Array(n)` must not
     /// turn a length word into an unbounded allocation, and eight slots cap the speculative
     /// footprint at 128 bytes while becoming smaller than the classic representation once filled.
+    #[cfg(lumen_arm64)]
     pub(crate) fn reserve_small_holes(&mut self, len: usize) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var_os("LUMEN_JIT_NO_PACKED_HOLES").is_none())
@@ -314,6 +315,7 @@ impl Props {
     /// Validate the storage contract used by the numeric CFG region and return the stable boxed
     /// Vec header. The caller separately proves ordinary Array prototype semantics and keeps the
     /// owning object rooted; no helper or vector resize may run while the returned pointer lives.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_packed_numeric_slots(&mut self, len: usize) -> Option<*mut Vec<Property>> {
         if len == 0 || self.proto_flag.get() || self.has_far.get() {
             return None;
@@ -387,27 +389,6 @@ impl Props {
                 }
             })
         })
-    }
-
-    /// Mutable [`get_index`].
-    #[inline]
-    pub(crate) fn get_index_mut(&mut self, n: u32) -> Option<&mut Property> {
-        // A raw &mut escape can rewrite the value behind the mirror's back.
-        self.mirror_invalidate();
-        if self.elems.packed_is_some() {
-            return self
-                .elems
-                .packed_mut()
-                .expect("packed storage checked")
-                .get_mut(n as usize)
-                .filter(|p| !p.is_hole());
-        }
-        let dense = self.elems.buffers_mut();
-        let slot = *dense.elems.get(n as usize)?;
-        if slot == NO_SLOT {
-            return None;
-        }
-        Some(&mut self.entries[slot as usize].1)
     }
 
     /// Dense tail append: insert element `n` when `n` is exactly the dense frontier and no

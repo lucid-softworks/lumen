@@ -1096,7 +1096,7 @@ impl<'a> Lexer<'a> {
             }
             let text = &self.src[start..self.pos];
             if text.chars().all(|c| ('0'..='7').contains(&c)) {
-                let n = i64::from_str_radix(&text, 8).unwrap_or(0);
+                let n = i64::from_str_radix(text, 8).unwrap_or(0);
                 self.push(Tok::Num(n as f64));
                 self.mark_legacy_octal();
                 return Ok(());
@@ -1254,6 +1254,20 @@ fn prop_has(name: &str, c: char) -> bool {
         })
         .unwrap_or(false)
 }
+/// An unescaped identifier reference in module code, optionally followed by
+/// dot-separated property names. Only the first segment excludes reserved words.
+pub fn is_qualified_name(name: &str) -> bool {
+    name.split('.').enumerate().all(|(index, part)| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(is_ident_start)
+            && chars.all(is_ident_part)
+            && (index != 0
+                || (keyword(part).is_none()
+                    && !crate::parser::is_strict_reserved_word(part)
+                    && part != "await"))
+    })
+}
+
 fn is_ident_start(c: char) -> bool {
     // IdentifierStart = ID_Start ∪ {$, _} (plus `\u` escapes, handled by the caller).
     if c.is_ascii() {
@@ -1276,14 +1290,11 @@ mod byte_offset_tests {
         for padding in [0, 70000] {
             let prefix = format!("tag`{}\\uD800\\u{{\n}}`;\n", "a".repeat(padding));
             let lex_source = format!("{prefix}~\0");
-            let error = super::tokenize(&lex_source)
-                .err()
-                .expect("invalid character accepted");
+            let error = super::tokenize(&lex_source).expect_err("invalid character accepted");
             assert_eq!(error.line, 3);
             let parse_source = format!("{prefix}const =;");
             let error = crate::parser::parse_script(&parse_source, false)
-                .err()
-                .expect("invalid declaration accepted");
+                .expect_err("invalid declaration accepted");
             assert_eq!(error.line, 3);
         }
     }

@@ -40,17 +40,12 @@ fn c_compiler() -> Option<String> {
         Some("cc".into()),
         Some("clang".into()),
     ];
-    for c in candidates.into_iter().flatten() {
-        if Command::new(&c)
+    candidates.into_iter().flatten().find(|c| {
+        Command::new(c)
             .arg("--version")
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return Some(c);
-        }
-    }
-    None
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 /// Compile the shared C fixture into the test's `OUT`/temp dir; returns its path.
@@ -150,8 +145,8 @@ fn ffi_libc_calls_and_marshalling() {
         "#
     ));
     let lines: Vec<&str> = out.lines().collect();
-    assert!(lines.contains(&"strlen 5 bigint"), "got: {out}");
-    assert!(lines.contains(&"strlenTA 5"), "got: {out}");
+    assert!(lines.contains(&"strlen 5n bigint"), "got: {out}");
+    assert!(lines.contains(&"strlenTA 5n"), "got: {out}");
     assert!(lines.contains(&"atoi 42"), "got: {out}");
     assert!(
         lines.contains(&"cstring hi there 8 undefined true"),
@@ -211,11 +206,11 @@ fn ffi_fixture_abi_shapes_and_callback() {
     assert!(lines.contains(&"mix_ffii 11"), "got: {out}");
     assert!(lines.contains(&"mix_difd 11.5"), "got: {out}");
     assert!(lines.contains(&"ret_f32 10"), "got: {out}");
-    assert!(lines.contains(&"sum8i 36 bigint"), "got: {out}");
+    assert!(lines.contains(&"sum8i 36n bigint"), "got: {out}");
     assert!(lines.contains(&"sum8mix 36"), "got: {out}");
     assert!(lines.contains(&"add_via_ptr 123"), "got: {out}");
     assert!(
-        lines.contains(&"ret_u8 250 ret_i8 -7 ret_u64 18446744073709551615"),
+        lines.contains(&"ret_u8 250 ret_i8 -7 ret_u64 18446744073709551615n"),
         "got: {out}"
     );
     assert!(lines.contains(&"apply_sum 30"), "got: {out}");

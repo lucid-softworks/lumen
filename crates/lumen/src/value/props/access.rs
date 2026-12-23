@@ -118,7 +118,7 @@ impl Props {
         self.contains(key)
     }
 
-    /// Computed non-index reads can reuse a recent enumeration position.
+    /// Computed non-index reads and writes can share the last lookup or enumeration position.
     /// Never cache a value or trust the position after mutation or reentry.
     #[inline]
     pub(crate) fn get_keyed(&self, key: &str) -> Option<&Property> {
@@ -128,8 +128,24 @@ impl Props {
                     return Some(p);
                 }
             }
+            let slot = index.slots.get(key)? - index.front;
+            index.hint.set(slot);
+            return Some(&self.entries[slot].1);
         }
         self.get(key)
+    }
+
+    /// A read followed by an overwrite need only hash the key once. The RHS
+    /// may have shifted or removed entries, so verify the live name again.
+    #[inline]
+    pub(crate) fn get_keyed_mut(&mut self, key: &str) -> Option<&mut Property> {
+        if let Some(index) = self.elems.index.get() {
+            let slot = index.hint.get();
+            if self.entry_at(slot).is_some_and(|(name, _)| &**name == key) {
+                return Some(&mut self.entries[slot].1);
+            }
+        }
+        self.get_mut(key)
     }
 
     /// The memoized own `prototype` slot, for guarded constructor fast paths.

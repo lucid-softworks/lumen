@@ -476,6 +476,25 @@ fn template_with_comments_in_substitution() {
 }
 
 #[test]
+fn array_keys_skip_element_reads_and_observe_length_changes() {
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            const source = { length: 1, get 0() { reads++; return 42; } };
+            const keys = Array.prototype.keys.call(source);
+            if (keys.next().value !== 0 || reads !== 0) throw new Error("read element");
+            source.length = 2;
+            if (keys.next().value !== 1 || !keys.next().done) throw new Error("length");
+            if (Array.prototype.values.call(source).next().value !== 42 ||
+                Array.prototype.entries.call(source).next().value[1] !== 42 ||
+                reads !== 2) throw new Error("values and entries");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn array_methods() {
     assert_eq!(run("[1,2,3,4].find(x=>x>2)"), "3");
     assert_eq!(run("[1,2,3,4].findIndex(x=>x>2)"), "2");
@@ -1114,6 +1133,27 @@ fn temporal_basics() {
 
 #[cfg(feature = "temporal")]
 #[test]
+fn temporal_plain_date_to_midnight_limits() {
+    assert_eq!(
+        throws("Temporal.PlainDateTime.from(new Temporal.PlainDate(-271821, 4, 19))"),
+        "RangeError"
+    );
+    assert_eq!(
+        run("Temporal.PlainDateTime.from(new Temporal.PlainDate(-271821, 4, 20)).toString()"),
+        "-271821-04-20T00:00:00"
+    );
+    assert_eq!(
+        run("Temporal.PlainDateTime.from(new Temporal.PlainDate(275760, 9, 13)).toString()"),
+        "+275760-09-13T00:00:00"
+    );
+    assert_eq!(
+        run("new Temporal.PlainDate(-271821, 4, 19).toPlainDateTime('00:00:00.000000001').nanosecond"),
+        "1"
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
 fn temporal_until_since() {
     assert_eq!(
         run("Temporal.PlainDate.from('2021-01-01').until('2021-02-10').days"),
@@ -1239,6 +1279,33 @@ fn temporal_duration_round_relative() {
 
 #[cfg(feature = "temporal")]
 #[test]
+fn temporal_zoned_to_string_rounds_the_instant() {
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(-8639999999999999999999n, '-23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'floor'})"
+        ),
+        "-271821-04-19T00:01-23:59[-23:59]"
+    );
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(8639999999999999999999n, '+23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "+275760-09-13T23:59+23:59[+23:59]"
+    );
+    // At the fall transition the next minute repeats 01:00 with the new offset.
+    assert_eq!(
+        run(
+            "Temporal.ZonedDateTime.from('2021-11-07T01:59:59-04:00[America/New_York]')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "2021-11-07T01:00-05:00[America/New_York]"
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
 fn temporal_named_timezones() {
     // Fixed-offset named zones.
     assert_eq!(
@@ -1336,6 +1403,75 @@ fn resizable_arraybuffer() {
         run("var b=new ArrayBuffer(4); var c=b.transfer(); b.detached+','+c.byteLength"),
         "true,4"
     );
+}
+
+#[test]
+fn object_has_own_uses_own_property_lookup() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+                const has = (object, key) => Object.hasOwn(object, key);
+                // The repeated call lets the call cache specialize Object.hasOwn.
+                for (let n = 0; n < 50; n++) has({ a: 1 }, 'a');
+                const log = [];
+                const trapped = new Proxy({}, {
+                    getOwnPropertyDescriptor(target, key) {
+                        log.push(key);
+                        if (key === 'boom') throw new RangeError('trap');
+                    }
+                });
+                const caught = (run) => { try { return run(); } catch (e) { return e.name; } };
+                const elements = new Proxy(new Uint8Array(1), {});
+                const hiding = { getOwnPropertyDescriptor() {} };
+                const throwing = { getOwnPropertyDescriptor() { throw new RangeError('trap'); } };
+                [
+                    has(new Proxy({ a: 1 }, {}), 'a'),
+                    has(new Proxy({ a: 1 }, {}), 'b'),
+                    has(trapped, 'x'),
+                    caught(() => has(trapped, 'boom')),
+                    log.join('+'),
+                    has(new Uint8Array(1), 0),
+                    has(new Uint8Array(1), '0'),
+                    has(new Uint8Array(1), '1'),
+                    has(elements, 0),
+                    has(elements, '0'),
+                    has(elements, '1'),
+                    has(new Proxy(elements, {}), '0'),
+                    has(new Proxy(elements, {}), '1'),
+                    Object.prototype.hasOwnProperty.call(elements, '0'),
+                    Object.prototype.hasOwnProperty.call(elements, '1'),
+                    has(new Proxy(new Uint8Array(1), hiding), '0'),
+                    caught(() => has(new Proxy(new Uint8Array(1), throwing), '0')),
+                    has('abc', 0),
+                    has('abc', 'length'),
+                    has(1, 'a'),
+                    caught(() => has(null, 'a')),
+                    caught(() => has(undefined, { toString() { log.push('key'); } })),
+                    log.length
+                ].join()
+                "#,
+                false,
+            )
+            .expect("parse");
+        let got = match result {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+        };
+        assert_eq!(
+            got,
+            "true,false,false,RangeError,x+boom,true,true,false,\
+             true,true,false,true,false,true,false,false,RangeError,\
+             true,true,false,TypeError,TypeError,2"
+        );
+    }
 }
 
 #[test]
@@ -7970,6 +8106,173 @@ fn string_iterator() {
     assert_eq!(run("var r=''; for(var c of 'xyz') r+=c; r"), "xyz");
 }
 #[test]
+fn iterator_chunks() {
+    assert_eq!(
+        run("JSON.stringify([1,2,3].values().chunks(2).toArray())"),
+        "[[1,2],[3]]"
+    );
+    assert_eq!(
+        run(r#"
+            let calls = 0, closed = 0;
+            const src = {
+                next() { return { value: ++calls, done: calls > 2 }; },
+                return() { closed++; return {}; }
+            };
+            const it = Iterator.prototype.chunks.call(src, 2 ** 32 - 1);
+            [calls, it.next().value.join(','), it.next().done, it.return().done, calls, closed].join('/')
+        "#),
+        "0/1,2/true/true/3/0"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; throw Error('close'); }
+            };
+            const errors = ['2', 1.5, Infinity, 0, 2 ** 32].map(size => {
+                try { Iterator.prototype.chunks.call(src, size); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
+fn iterator_windows() {
+    assert_eq!(
+        run(r#"
+            const src = [1,2,3,4].values();
+            const it = src.windows(2, 'allow-partial');
+            const first = it.next().value;
+            first[1] = 99;
+            JSON.stringify([first, ...it])
+        "#),
+        "[[1,99],[2,3],[3,4]]"
+    );
+    assert_eq!(
+        run(r#"
+            JSON.stringify([
+                [1,2].values().windows(3).toArray(),
+                [1,2].values().windows(2 ** 32 - 1, 'allow-partial').toArray(),
+                [].values().windows(1, 'allow-partial').toArray(),
+                [1,2].values().windows(1, 'only-full').toArray()
+            ])
+        "#),
+        "[[],[[1,2]],[],[[1],[2]]]"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; return {}; }
+            };
+            const errors = [0, 1].map(size => {
+                try { Iterator.prototype.windows.call(src, size, null); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "RangeError,TypeError/2"
+    );
+}
+
+#[test]
+fn iterator_includes() {
+    assert_eq!(
+        run(r#"
+            const obj = {};
+            [
+                [NaN].values().includes(NaN),
+                [-0].values().includes(0),
+                [obj].values().includes({}),
+                [obj].values().includes(obj, 1),
+                [1, obj].values().includes(obj, 1)
+            ].join(',')
+        "#),
+        "true,true,false,false,true"
+    );
+    assert_eq!(
+        run(r#"
+            let steps = 0, reads = 0, closes = 0;
+            const src = {
+                next() {
+                    return {done: ++steps > 3, get value() { return ++reads; }};
+                },
+                return() { closes++; return {}; }
+            };
+            const includes = Iterator.prototype.includes;
+            [includes.call(src, 2, 1), reads, closes,
+             includes.call(src, 3, Infinity), reads, closes].join(',')
+        "#),
+        "true,2,1,false,3,1"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closes++; throw Error('close'); }
+            };
+            const errors = ['1', NaN, 0.5, -Infinity, 2 ** 53].map(skip => {
+                try { Iterator.prototype.includes.call(src, 1, skip); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closes
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
+fn iterator_join() {
+    assert_eq!(run("[].values().join('-')"), "");
+    assert_eq!(run("[null,1,undefined,''].values().join()"), ",1,,");
+    assert_eq!(
+        run(r"['\uD83D','\uDE00'].values().join('') === '😀'"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+            let log = [], calls = 0;
+            const src = {
+                get next() {
+                    log.push('next');
+                    return () => ({done: ++calls > 2, value: calls});
+                },
+                return() { log.push('close'); return {}; }
+            };
+            const sep = {toString() { log.push('sep'); return '-'; }};
+            log.push(Iterator.prototype.join.call(src, sep));
+            log.join(',')
+        "#),
+        "sep,next,1-2"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const bad = {toString() { throw 'conversion'; }};
+            const src = {
+                next() { return {value: bad}; },
+                return() { closes++; throw 'close'; }
+            };
+            function join(sep) {
+                try { return Iterator.prototype.join.call(src, sep); }
+                catch (e) { return e; }
+            }
+            const errors = [join(bad), join()];
+            src.next = () => { throw 'step'; };
+            errors.push(join(), closes);
+            errors.join(',')
+        "#),
+        "conversion,conversion,step,2"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
@@ -8276,6 +8579,52 @@ fn bytecode_property_inline_cache() {
         Completion::Throw { name, message } => panic!("threw {name}: {message}"),
     };
     assert_eq!(got, "0,0;1,2;2,4;3,6;4,8;200,100;1,42;|OWN,PX|11,21,12");
+}
+
+#[test]
+fn compiled_strict_arguments_with_formals() {
+    let src = r#"
+        function read(a, b) {
+            "use strict";
+            var original = arguments[0];
+            a = 8;
+            arguments[1] = 9;
+            return [original, arguments[0], a, b, arguments[1], arguments.length, arguments[2]].join();
+        }
+        function mapped(a) { arguments[0] = 7; return a; }
+        function wrapper(x) {
+            "use strict";
+            return arguments.length < 2 ? x : arguments[1](x);
+        }
+        function drive() {
+            var out;
+            for (var i = 0; i < 100; ++i) {
+                out = read(1, 2, 3) + "|" + read(4) + "|" + wrapper(5) + "|" +
+                    wrapper(5, function(n) { return n + 1; });
+            }
+            return out + "|" + mapped(0);
+        }
+        drive();
+    "#;
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        e.interp.tier_threshold = 0;
+        let Completion::Value(result) = e.eval(src, false).expect("parse") else {
+            panic!("arguments test threw");
+        };
+        assert_eq!(result, "1,1,8,2,9,3,3|4,4,8,,9,1,|5|6|7");
+        let env = e.interp.global_env.clone();
+        for name in ["read", "wrapper"] {
+            let Ok(crate::value::Value::Obj(obj)) = e.interp.get_var(name, &env) else {
+                panic!("expected {name}");
+            };
+            let crate::value::Callable::User(user) = &obj.borrow().call else {
+                panic!("expected user function");
+            };
+            assert!(matches!(user.func.code.get(), Some(Some(_))), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -9490,6 +9839,45 @@ fn map_getorinsert() {
     assert_eq!(run("var m=new Map(); m.getOrInsert('x',7); m.size"), "1");
 }
 #[test]
+fn promise_try_identity_and_constructor_order() {
+    assert_eq!(
+        run(r#"
+            let builds = 0;
+            class Sub extends Promise {
+                constructor(executor) { super(executor); builds++; }
+                static resolve() { throw Error('unexpected resolve lookup'); }
+            }
+            const p = Promise.resolve(1);
+            const sub = new Sub(resolve => resolve(2));
+            [Promise.try(() => p) === p, Sub.try(() => sub) === sub, builds,
+             Sub.try(() => p) instanceof Sub, builds].join(',')
+        "#),
+        "true,true,1,true,2"
+    );
+    assert_eq!(
+        run(r#"
+            const log = [];
+            function C(executor) {
+                log.push('construct');
+                executor(v => log.push('resolve ' + v), e => log.push('reject ' + e));
+            }
+            Promise.try.call(C, () => { log.push('first'); return 1; });
+            Promise.try.call(C, () => { log.push('second'); throw 2; });
+            log.join(',')
+        "#),
+        "first,construct,resolve 1,second,construct,reject 2"
+    );
+    assert_eq!(
+        throws(
+            "const p = Promise.resolve();
+                Object.defineProperty(p, 'constructor', {get() { throw new RangeError(); }});
+                Promise.try(() => p)"
+        ),
+        "RangeError"
+    );
+}
+
+#[test]
 fn promise_try_regexp_escape() {
     assert_eq!(run("typeof Promise.try"), "function");
     let mut e = Engine::new();
@@ -9615,11 +10003,13 @@ fn async_disposable_stack() {
 #[test]
 fn byte_fill_observes_view_bounds_and_coercion() {
     assert_eq!(
-        run("var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
+        run(
+            "var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
              b.fill({valueOf(){n++;return -1}},1,-1);
              b.fill(1,4,2);
              new Uint8ClampedArray(a.buffer,1,1).fill(2.5);
-             [n,a.join(',')].join(':')"),
+             [n,a.join(',')].join(':')"
+        ),
         "1:0,2,255,255,255,0,0"
     );
 }
@@ -10962,6 +11352,46 @@ fn array_methods_coerce_primitive() {
     );
 }
 #[test]
+fn string_match_rechecks_flags_exec_and_symbol_overrides() {
+    assert_eq!(
+        run(r#"
+            var re = /(b)/y, log = "";
+            re.lastIndex = 1;
+            var m = "abc".match(re);
+            log += m[1] + m.index + re.lastIndex + RegExp.$1;
+            Object.defineProperty(re, "flags", {get() { log += "f"; return ""; }});
+            re.exec = function(s) { log += s; return null; };
+            "abc".match(re);
+            re[Symbol.match] = function(s) { return s + "!"; };
+            log + "z".match(re)
+        "#),
+        "b12bfabcz!"
+    );
+}
+
+#[test]
+fn dense_concat_preserves_identity_and_observable_fallback_order() {
+    assert_eq!(
+        run(r#"
+            var obj = {}, a = [obj], b = [2, 3], c = a.concat([], b);
+            b[0] = 4;
+            var log = "";
+            Object.defineProperty(a, "constructor", { get() {
+                log += "C";
+                return { get [Symbol.species]() { log += "S"; return Array; } };
+            }});
+            Object.defineProperty(b, Symbol.isConcatSpreadable, { get() {
+                log += "B"; a[0] = null; return true;
+            }});
+            Object.defineProperty(b, 1, { get() { log += "I"; return 5; } });
+            var d = a.concat(b);
+            [c[0] === obj, c[1], c.length, d[0] === obj, d[1], d[2], log].join();
+        "#),
+        "true,2,3,true,4,5,CSBI"
+    );
+}
+
+#[test]
 fn array_concat_slice_holes() {
     assert_eq!(run("[1,,3].concat([4]).hasOwnProperty(1)"), "false");
     assert_eq!(run("[1,,3].slice().hasOwnProperty(1)"), "false");
@@ -11170,6 +11600,27 @@ fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll('a','b')"), "bbb"); // string path still works
     assert_eq!(run("'a1a2'.replaceAll(/a(\\d)/g,'[$1]')"), "[1][2]");
 }
+#[test]
+fn suppressed_error_ignores_extra_options() {
+    assert_eq!(
+        run(r#"
+            const error = {}, suppressed = {};
+            const extra = new Proxy({ cause: 1 }, {
+                has() { throw new Error("unexpected has"); },
+                get() { throw new Error("unexpected get"); }
+            });
+            for (const e of [SuppressedError(error, suppressed, true, extra),
+                             new SuppressedError(error, suppressed, true, extra)]) {
+                if (e.error !== error || e.suppressed !== suppressed ||
+                    e.message !== "true" || Object.hasOwn(e, "cause")) throw new Error("fields");
+            }
+            if (new AggregateError([], "message", {cause: 42}).cause !== 42) throw new Error("cause");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
 #[test]
 fn error_cause() {
     assert_eq!(run("new Error('m',{cause:42}).cause"), "42");
@@ -11446,6 +11897,27 @@ fn string_search_ascii_boundaries() {
 }
 
 #[test]
+fn numeric_string_indices_preserve_utf16_and_inherited_keys() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let source = r#"
+            function at(s, i) { return s[i]; }
+            String.prototype[3] = 'outside';
+            String.prototype[0.5] = 'fraction';
+            String.prototype[-1] = 'negative';
+            [at('abc', -0), at('abc', 2), at('abc', 3), at('abc', 0.5),
+             at('abc', -1), at('🍪!', 2), at('abc', NaN) === undefined].join(',');
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "a,c,outside,fraction,negative,!,true"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
 fn string_trim_feff() {
     // U+FEFF (ZWNBSP) is whitespace for trim and ToNumber.
     assert_eq!(run("'\\uFEFF abc \\uFEFF'.trim()"), "abc");
@@ -11642,6 +12114,32 @@ fn iterator_helpers_close_and_from() {
 }
 
 #[test]
+fn iterator_drop_checks_done_without_reading_discarded_values() {
+    assert_eq!(
+        run(r#"
+            let steps = 0, log = [];
+            const src = {
+                next() {
+                    const n = ++steps;
+                    return {
+                        get done() { log.push('done' + n); return n > 3; },
+                        get value() {
+                            if (n !== 3) throw Error('unexpected value read');
+                            log.push('value' + n);
+                            return n;
+                        }
+                    };
+                }
+            };
+            const it = Iterator.prototype.drop.call(src, 2);
+            log.push(it.next().value, it.next().done);
+            log.join(',')
+        "#),
+        "done1,done2,done3,value3,done4,3,true"
+    );
+}
+
+#[test]
 fn iterator_take_drop() {
     assert_eq!(
         run("[1,2,3,4,5].values().take(2).toArray().join(',')"),
@@ -11780,6 +12278,38 @@ fn boxed_bigint_wrapper() {
     assert_eq!(
         run("BigInt.prototype.valueOf.call(Object(42n)) === 42n"),
         "true"
+    );
+}
+
+#[test]
+fn iterator_concat_inherits_helper_methods() {
+    assert_eq!(
+        run(r#"
+            const proto = Object.getPrototypeOf([].values().map(x => x));
+            const it = Iterator.concat([], [1], [2, 3]);
+            [
+                Object.getPrototypeOf(Iterator.concat()) === proto,
+                Object.getPrototypeOf(it) === proto,
+                it.next === proto.next,
+                it.return === proto.return,
+                it[Symbol.iterator] === proto[Symbol.iterator],
+                proto.next.call(it).value,
+                it.next().value,
+                proto.return.call(it).done,
+                it.next().done
+            ].join(',')
+        "#),
+        "true,true,true,true,true,1,2,true,true"
+    );
+    assert_eq!(
+        run(r#"
+            let opened = false;
+            const it = Iterator.concat({
+                [Symbol.iterator]() { opened = true; return [].values(); }
+            });
+            [it.return().done, it.next().done, opened].join(',')
+        "#),
+        "true,true,false"
     );
 }
 
@@ -12538,6 +13068,43 @@ fn shared_array_buffer_getters() {
 }
 
 #[test]
+fn atomics_revalidate_after_resize() {
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b);
+             Atomics.load(a, {valueOf() { b.resize(7); return 1; }})"
+        ),
+        "RangeError"
+    );
+    // A tracking view at the new end is valid but empty.
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b, 4);
+             Atomics.add(a, 0, {valueOf() { b.resize(4); return 1; }})"
+        ),
+        "RangeError"
+    );
+    // A fixed view becomes invalid even when the requested element still fits.
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b, 0, 2);
+             Atomics.store(a, 0, {valueOf() { b.resize(7); return 1; }})"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        run("const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b);
+             a[0] = 42;
+             Atomics.load(a, {valueOf() { b.resize(7); return 0; }})"),
+        "42"
+    );
+}
+
+#[test]
 fn atomics_index_and_ops() {
     assert_eq!(
         run("var ta=new Int32Array(new SharedArrayBuffer(8)); Atomics.store(ta,0,42); Atomics.load(ta,0)"),
@@ -12840,6 +13407,48 @@ fn atomics_wait_async() {
             r.async
         "#),
         "true"
+    );
+}
+
+#[test]
+fn dataview_metadata_after_resize_and_detach() {
+    assert_eq!(
+        run(r#"
+            const b = new ArrayBuffer(8, {maxByteLength: 8});
+            const fixed = new DataView(b, 4, 2);
+            const tracking = new DataView(b, 4);
+            function metadata() {
+                return [fixed.byteLength, fixed.byteOffset,
+                        tracking.byteLength, tracking.byteOffset].join(',');
+            }
+            b.resize(2);
+            const outside = metadata();
+            b.resize(4);
+            const boundary = metadata();
+            b.resize(8);
+            const restored = metadata();
+            b.transfer();
+            [outside, boundary, restored, metadata()].join('/')
+        "#),
+        "0,0,0,0/0,0,0,4/2,4,4,4/0,0,0,0"
+    );
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+                const v = new DataView(b, 4);
+                b.resize(2);
+                v.setUint8(0, 1)"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8);
+                const v = new DataView(b, 4);
+                b.transfer();
+                v.getUint8(0)"
+        ),
+        "TypeError"
     );
 }
 
@@ -13486,6 +14095,23 @@ fn regexp_replace_dollar_substitutions() {
     assert_eq!(run("'abc'.replace(/b/, \"[$`|$&|$']\")"), "a[a|b|c]c");
     // Named-group substitution.
     assert_eq!(run("'2020'.replace(/(?<y>\\d{4})/, '$<y>!')"), "2020!");
+}
+
+#[test]
+fn regexp_named_indices_share_numbered_pairs() {
+    assert_eq!(
+        run(r#"
+            const indices = /(?<a>x)(?<b>y)?/d.exec("x").indices;
+            if (indices.groups.a !== indices[1] || indices.groups.b !== undefined ||
+                !Object.hasOwn(indices.groups, "b")) throw new Error("named indices");
+            indices.groups.a[0] = 7;
+            if (indices[1][0] !== 7) throw new Error("mutation");
+            const other = /(?<part>x)|(?<part>y)/d.exec("y").indices;
+            if (other.groups.part !== other[2] || other[1] !== undefined) throw new Error("alternative");
+            "passed"
+        "#),
+        "passed"
+    );
 }
 
 #[test]
@@ -14825,6 +15451,37 @@ fn object_literal_proto_setter() {
     assert_eq!(
         run("var x;({__proto__:x}={['__proto__']:7});String(x)"),
         "7"
+    );
+}
+
+#[test]
+fn iterator_take_drop_limit_boundaries() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const src = {
+                get next() { log.push('next'); throw Error(); },
+                return() { log.push('close'); throw Error(); }
+            };
+            for (const method of ['take', 'drop']) {
+                const limit = { valueOf() { log.push(method); return 2 ** 53; } };
+                try { Iterator.prototype[method].call(src, limit); }
+                catch (e) { log.push(e.name); }
+            }
+            log.join(',')
+        "#),
+        "take,close,RangeError,drop,close,RangeError"
+    );
+    assert_eq!(
+        run(r#"
+            const results = [];
+            for (const limit of [Number.MAX_SAFE_INTEGER, Infinity, -0.5]) {
+                results.push([1].values().take(limit).next().done);
+                results.push([1].values().drop(limit).next().done);
+            }
+            results.join(',')
+        "#),
+        "false,true,false,true,true,false"
     );
 }
 
@@ -17212,6 +17869,27 @@ fn bigint_relational_compare_is_exact() {
 
 #[cfg(feature = "intl")]
 #[test]
+fn collator_validates_collation_before_numeric() {
+    assert_eq!(
+        run(r#"
+            for (const collation of ["", "x", "ab", "abcdefghi", "abc-", "abc--xyz", "a_b", "äbc"]) {
+                try {
+                    Intl.Collator("en", { collation, get numeric() { throw new Error("read numeric"); } });
+                    throw new Error("accepted " + collation);
+                } catch (e) {
+                    if (!(e instanceof RangeError)) throw e;
+                }
+            }
+            new Intl.Collator("en", { collation: "abc-12345678" });
+            new Intl.Collator("de", { collation: "phonebk" });
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
 fn collator_three_level_compare() {
     // Case is a tertiary difference: lowercase sorts first in en.
     assert_eq!(run("String('a'.localeCompare('A'))"), "-1");
@@ -17688,6 +18366,48 @@ fn dynamic_import_does_not_preempt_dfs_order() {
         ),
         "A,B,dyn"
     );
+}
+
+#[test]
+fn dynamic_import_of_member_of_errored_cycle_rejects() {
+    // Evaluate() redirects an already evaluated module to its [[CycleRoot]]. Here b, c and a
+    // form a top-level-await cycle: a and c fulfill their own bodies before b throws, so a
+    // later import of c must still reject with the error recorded on the cycle root b.
+    let files: Vec<(String, String)> = [
+        ("main", r#"import "b"; import "x";"#),
+        (
+            "b",
+            r#"import "c"; await Promise.resolve(); throw new Error("async error in B");"#,
+        ),
+        ("c", r#"import "a"; await Promise.resolve();"#),
+        ("a", r#"import "b"; await Promise.resolve();"#),
+        ("x", r#"import "a"; await Promise.resolve();"#),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let table = files.clone();
+    let loader = move |spec: &str, _referrer: &str| table.iter().find(|(k, _)| k == spec).cloned();
+    let mut engine = Engine::new();
+    match engine
+        .eval_module(&files[0].1, &files[0].0, loader)
+        .expect("parse")
+    {
+        Completion::Throw { message, .. } => assert_eq!(message, "async error in B"),
+        Completion::Value(v) => panic!("entry should reject, got {v}"),
+    }
+    engine
+        .eval(
+            r#"import("c").then(
+                 () => { globalThis.outcome = "fulfilled"; },
+                 (e) => { globalThis.outcome = e.message; });"#,
+            false,
+        )
+        .expect("parse");
+    match engine.eval("globalThis.outcome", false).expect("read") {
+        Completion::Value(v) => assert_eq!(v, "async error in B"),
+        Completion::Throw { name, message } => panic!("read threw {name}: {message}"),
+    }
 }
 
 // ---- import attributes: `with { type: "text" }` (TC39 proposal-import-text, stage 3) ----
@@ -18263,7 +18983,7 @@ fn jit_slice_and_hasown_intrinsics_preserve_slow_paths() {
              var changed = own(o, 'alpha');
              Object.hasOwn = saved;
              var thrown;
-             try { own(1, 'x'); } catch (e) { thrown = e.name; }
+             try { own(null, 'x'); } catch (e) { thrown = e.name; }
              before + ':' + deleted + ':' + restored + ':' + changed + ':' + thrown"
         ),
         "true:false:true:false:true:changed:TypeError"
@@ -19083,6 +19803,45 @@ fn jit_closure_names_and_constructor_fields_are_instance_local() {
         ),
         "changed/Item/false/false/true/true/499/498/true/true"
     );
+}
+
+#[test]
+fn closure_fields_survive_collection_and_prototype_materialization() {
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+            function factory(i) {
+                var C = function(x) { this.x = x + i; };
+                C.id = i;
+                C.label = "item" + i;
+                C.active = true;
+                return C;
+            }
+            var last, previous;
+            for (var i = 0; i < 100; i++) { previous = last; last = factory(i); }
+            "#,
+            false,
+        )
+        .unwrap();
+    engine.interp.gc_collect();
+    let result = engine
+        .eval(
+            r#"
+        var keys = Object.getOwnPropertyNames(last);
+        var p = last.prototype;
+        last.ref = previous;
+        delete last.active;
+        [keys.join(), last.label, last.id, last.ref.id, last.active,
+         p.constructor === last, p !== previous.prototype, (new last(7)).x].join("/");
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if
+        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]
@@ -19985,5 +20744,151 @@ fn inherited_getter_rechecks_the_live_receiver() {
             [read(), read(), calls].join(",");
         "#),
         "second,own,200"
+    );
+}
+
+#[test]
+fn json_utf8_spans_and_escapes() {
+    assert_eq!(
+        run(r#"
+            let sources = [];
+            const obj = JSON.parse('{"雪":"🍎","a\\u0062":"a\\t雪\\uD83C\\uDF4E!","x":1,"x":1.20e+2}',
+                (key, value, context) => {
+                    if (key) sources.push(context.source);
+                    return value;
+                });
+            [obj['雪'], obj.ab, obj.x, sources.join('|')].join('/')
+        "#),
+        "🍎/a\t雪🍎!/120/\"🍎\"|\"a\\t雪\\uD83C\\uDF4E!\"|1.20e+2"
+    );
+    assert_eq!(
+        run(r#"JSON.stringify(JSON.parse('["\\ud800x","\\udfff","é\\n漢"]'))"#),
+        r#"["\ud800x","\udfff","é\n漢"]"#
+    );
+    for bad in [
+        r#""\u+123""#,
+        r#""\u12""#,
+        r#""雪\ua雪中""#,
+        "1e+",
+        "01",
+        "-.1",
+    ] {
+        let quoted = bad.replace('\\', "\\\\");
+        assert_eq!(throws(&format!("JSON.parse('{quoted}')")), "SyntaxError");
+    }
+}
+
+#[test]
+fn json_compact_numbers_and_prototype_checks() {
+    assert_eq!(
+        run("JSON.stringify([-0,1e-7,1e-6,1.25,1.2e19,1e21,NaN,Infinity,-Infinity])"),
+        "[0,1e-7,0.000001,1.25,12000000000000000000,1e+21,null,null,null]"
+    );
+    assert_eq!(
+        run(r#"
+            let calls = 0;
+            const item = {x: 1}, list = [item];
+            Object.defineProperty(item, 'toJSON', {get() { calls++; return () => 3; }});
+            const first = JSON.stringify(list);
+            Object.defineProperty(list, 'toJSON', {value() { calls++; return 4; }});
+            [first, JSON.stringify(list), calls].join('|')
+        "#),
+        "[3]|4|2"
+    );
+    assert_eq!(
+        run(r#"
+            const proto = {}, a = Object.create(proto), b = Object.create(proto);
+            a.x = 1; b.x = 2;
+            const first = JSON.stringify([a, b]);
+            let n = 0;
+            Object.defineProperty(proto, 'toJSON', {get() { n++; return () => this.x; }});
+            first + JSON.stringify([a,b]) + n
+        "#),
+        r#"[{"x":1},{"x":2}][1,2]2"#
+    );
+}
+
+#[test]
+fn jit_live_property_reads_and_numeric_assignment() {
+    let source = r#"
+        function assert(ok) { if (!ok) throw Error('property check'); }
+        function add(o, rhs) { o.x += rhs(o); }
+        function load(o) { return o.x + o.read(); }
+        function size(s) { return s.length; }
+        function nested(o) { return o.text.length; }
+        function selfSize() { 'use strict'; return this.length; }
+        const one = () => 1, proto = { read() { return this.x; } };
+        const obj = Object.create(proto);
+        obj.x = 0;
+        for (let k=0; k<800; k++) {
+            if (k === 400) obj.extra = true;
+            add(obj, one);
+            assert(load(obj) === 2*(k+1));
+            assert(size('abc') === 3 && nested({text:'abc'}) === 3);
+            assert(selfSize.call('abc') === 3);
+        }
+        assert(size('🍎') === 2 && size('é') === 1 && size('') === 0);
+        assert(selfSize.call('🍎') === 2 && nested({text:'🍎'}) === 2);
+        assert(size({get length() { return 11; }}) === 11);
+        add(obj, o => {o.x = -100; return 2;});
+        assert(obj.x === 802);
+        add(obj, o => {o.x = {}; return 3;});
+        assert(obj.x === 805);
+        let written;
+        add(obj, o => { Object.defineProperty(o, 'x', {
+            get() { return 4; }, set(v) { written = v; }, configurable: true
+        }); return 1; });
+        assert(written === 806 && load(obj) === 8);
+        Object.setPrototypeOf(obj, {read() {return 33;}});
+        assert(load(obj) === 37);
+        const shifted = Object.create(proto);
+        shifted.before = 13;
+        shifted.x = 5;
+        for (let k = 0; k < 100; ++k) {
+            add(shifted, one);
+            assert(load(shifted) === 2*(k+6) && shifted.before === 13);
+        }
+        add(shifted, o => { Object.freeze(o); return 42; });
+        assert(shifted.x === 105);
+        const other = {x: 1, read() {return 2;}};
+        add(other, () => 'x');
+        assert(other.x === '1x');
+        other.x = Infinity;
+        add(other, () => -Infinity);
+        assert(Number.isNaN(other.x));
+        'passed'
+    "#;
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn shortest_decimal_ties_use_even_last_digit() {
+    assert_eq!(
+        run(r#"
+        const x = 1791523484652491.25;
+        [String(x), JSON.stringify(-x), JSON.stringify({x}, null, 0),
+         JSON.stringify(x, (key, value) => value)].join('|')
+        "#),
+        "1791523484652491.2|-1791523484652491.2|{\"x\":1791523484652491.2}|1791523484652491.2"
+    );
+    assert_eq!(
+        run("JSON.stringify([5e-324,1e-6,1e-7,-0,1e21,1.7976931348623157e308])"),
+        "[5e-324,0.000001,1e-7,0,1e+21,1.7976931348623157e+308]"
+    );
+    assert_eq!(
+        run("Object.is(JSON.parse('-0'), -0) && JSON.parse('999999999999999') === 999999999999999 && JSON.parse('10000000000000001') === 10000000000000000"),
+        "true"
     );
 }

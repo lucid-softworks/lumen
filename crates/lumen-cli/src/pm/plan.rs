@@ -93,6 +93,7 @@ fn records<'a>(
 ) -> Result<Records> {
     let mut blocks = Records::default();
     let root = tree.join(base);
+    let mut full = root.clone();
     let mut block = Vec::new();
     for (i, entry) in entries.enumerate() {
         if i % 128 == 0 {
@@ -103,7 +104,9 @@ fn records<'a>(
         }
         let entry = entry?;
         put(&mut block, entry.to_str().ok_or("invalid path")?)?;
-        metadata(&root.join(entry), &mut block)?;
+        full.push(entry);
+        metadata(&full, &mut block)?;
+        full.clone_from(&root);
     }
     if !block.is_empty() {
         blocks.push(block);
@@ -130,9 +133,18 @@ pub(super) fn write(
         put(&mut header, pin)?;
     }
     let mut payload = Vec::new();
-    for id in graph.packages.keys() {
+    for (id, pkg) in &graph.packages {
         let files = packages.get(id).ok_or("missing package file records")?;
-        for (hash, block) in links[id.as_str()].0.iter().chain(&files.0) {
+        let edges = if pkg.deps.is_empty() {
+            &[][..]
+        } else {
+            links
+                .get(id)
+                .ok_or("missing package link records")?
+                .0
+                .as_slice()
+        };
+        for (hash, block) in edges.iter().chain(&files.0) {
             header.extend(u32::try_from(block.len())?.to_le_bytes());
             header.extend(hash.as_bytes());
             payload.push(block);
@@ -255,6 +267,12 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
                         (&root, relative.len())
                     }
                 };
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+                let (root, mut full) = {
+                    let root = tree.join(base);
+                    let full = root.clone();
+                    (root, full)
+                };
                 while !block.is_empty() {
                     let entry = path(&mut block)?;
                     buf.clear();
@@ -275,7 +293,11 @@ pub(super) fn load(tree: &Path, key: &str, workers: usize) -> Result<(usize, Dep
                         target_arch = "x86_64",
                         target_env = "gnu"
                     )))]
-                    metadata(&tree.join(base).join(entry), &mut buf)?;
+                    {
+                        full.push(entry);
+                        metadata(&full, &mut buf)?;
+                        full.clone_from(&root);
+                    }
                     if buf.as_slice() != take(&mut block, buf.len())? {
                         return Err("changed virtual store".into());
                     }

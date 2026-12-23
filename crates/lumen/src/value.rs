@@ -9,6 +9,29 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+/// A strong, pointer-sized reference to a branded host object. A pending
+/// native callback can retain its receiver without a full JS value slot.
+#[cfg(feature = "embed")]
+pub struct HostHandle(Gc);
+
+#[cfg(feature = "embed")]
+impl HostHandle {
+    #[inline]
+    pub fn new(proto: &Value, kind: u8, id: u64) -> Self {
+        Self(Object::host_handle(proto.as_obj().cloned(), kind, id))
+    }
+
+    #[inline]
+    pub fn value(&self) -> Value {
+        Value::Obj(self.0.clone())
+    }
+
+    #[inline]
+    pub fn into_value(self) -> Value {
+        Value::Obj(self.0)
+    }
+}
+
 #[cfg(feature = "embed")]
 /// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
 #[derive(Clone)]
@@ -366,9 +389,11 @@ pub struct JitLayout {
     pub obj_props: usize,
     pub obj_exotic: usize,
     pub obj_is_constructor: usize,
+    #[cfg(lumen_arm64)]
     pub obj_extensible: usize,
     pub props_shape: usize,
     pub props_len_slot: usize,
+    #[cfg(lumen_arm64)]
     pub props_proto_flag: usize,
     /// Named entry storage (inline or heap on x64, a Vec elsewhere).
     pub props_entries: usize,
@@ -377,6 +402,7 @@ pub struct JitLayout {
     /// The length word within a `Vec` (probed like `vec_ptr_off`).
     pub vec_len_off: usize,
     /// The capacity word within a `Vec` (probed alongside pointer and length).
+    #[cfg(lumen_arm64)]
     pub vec_cap_off: usize,
     /// The nullable pointer to the shared boxed dense-buffer headers within `Props`.
     pub props_elems: usize,
@@ -405,6 +431,7 @@ pub struct JitLayout {
     pub property_value: usize,
     pub property_meta: usize,
     /// The `Option<Box<Vec<Property>>>` niche and Vec header words matched the live probes.
+    #[cfg(lumen_arm64)]
     pub packed_elems_valid: bool,
     /// `Exotic::None`'s discriminant byte (the inline path requires an ordinary object).
     pub exotic_none_tag: u8,
@@ -518,32 +545,34 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let dense_base = thin_expected.wrapping_sub(thin_word);
     let thin_vec_ok = dense_base == gc_data_off && thin_none_word == 0;
 
-    // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
-    // header words independently. The JIT follows the Box pointer, then uses the same located
-    // Vec word offsets as the classic entry/element vectors.
-    let mut pv = Vec::with_capacity(3);
-    pv.push(Property::plain(Value::Num(1.0)));
-    let pv_ptr = pv.as_ptr() as usize;
-    let pv_words = unsafe {
-        std::slice::from_raw_parts(
-            &pv as *const Vec<Property> as *const usize,
-            std::mem::size_of::<Vec<Property>>() / 8,
-        )
+    #[cfg(lumen_arm64)]
+    let packed_elems_valid = {
+        // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
+        // header words independently. The JIT follows the Box pointer, then uses the same located
+        // Vec word offsets as the classic entry/element vectors.
+        let mut pv = Vec::with_capacity(3);
+        pv.push(Property::plain(Value::Num(1.0)));
+        let pv_ptr = pv.as_ptr() as usize;
+        let pv_words = unsafe {
+            std::slice::from_raw_parts(
+                &pv as *const Vec<Property> as *const usize,
+                std::mem::size_of::<Vec<Property>>() / 8,
+            )
+        };
+        let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
+            && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
+            && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
+        let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
+        let packed_word =
+            unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
+        let packed_expected = packed_some
+            .as_deref()
+            .map_or(0, |v| v as *const Vec<Property> as usize);
+        let packed_none: Option<Box<Vec<Property>>> = None;
+        let packed_none_word =
+            unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
+        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0
     };
-    let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
-        && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
-        && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
-    let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
-    let packed_word =
-        unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_expected = packed_some
-        .as_deref()
-        .map_or(0, |v| v as *const Vec<Property> as usize);
-    let packed_none: Option<Box<Vec<Property>>> = None;
-    let packed_none_word =
-        unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_elems_valid =
-        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0;
 
     // Exotic::None / Exotic::Array discriminants (Exotic is repr(Rust); probe to be certain).
     let none = Exotic::None;
@@ -592,13 +621,16 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         obj_props: offset_of!(Object, props),
         obj_exotic: offset_of!(Object, exotic),
         obj_is_constructor: offset_of!(Object, is_constructor),
+        #[cfg(lumen_arm64)]
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
         props_len_slot: offset_of!(Props, len_slot),
+        #[cfg(lumen_arm64)]
         props_proto_flag: offset_of!(Props, proto_flag),
         props_entries: offset_of!(Props, entries),
         vec_ptr_off: vec_ptr_off.unwrap_or(0),
         vec_len_off: vec_len_off.unwrap_or(0),
+        #[cfg(lumen_arm64)]
         vec_cap_off: vec_cap_off.unwrap_or(0),
         props_elems: offset_of!(Props, elems),
         dense_elems: dense_base + offset_of!(DenseBuffers, elems),
@@ -619,6 +651,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         property_size: std::mem::size_of::<Property>(),
         property_value: offset_of!(Property, packed),
         property_meta: offset_of!(Property, meta),
+        #[cfg(lumen_arm64)]
         packed_elems_valid,
         exotic_none_tag,
         exotic_array_tag,
@@ -798,6 +831,11 @@ pub struct ProxySlots {
 #[allow(dead_code)]
 pub enum Exotic {
     None,
+    /// Opaque embedder token. Contains no JS references or addresses.
+    HostHandle {
+        kind: u8,
+        id: u64,
+    },
     Promise(Box<crate::interpreter::PromiseState>),
     Array,
     BoolWrap(bool),
@@ -883,6 +921,13 @@ impl Object {
         Self::new_with_capacity(proto, 0)
     }
 
+    /// Keep empty inline property storage out of the host call's arguments.
+    #[inline]
+    #[cfg(feature = "embed")]
+    pub(crate) fn host_handle(proto: Option<Gc>, kind: u8, id: u64) -> Gc {
+        Self::allocate(proto, Props::new(), Exotic::HostHandle { kind, id })
+    }
+
     /// Allocate an ordinary object's named-property vector at its known final size. Constructor
     /// chunks derive a conservative straight-line field count, replacing the usual 1 → 2 → 4
     /// growth sequence with one exact allocation. The hint lives on shared code, not instances.
@@ -908,6 +953,13 @@ impl Object {
     #[inline(always)]
     fn allocate_in(state: &Rc<GcState>, proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
         state.live.set(state.live.get() + 1);
+        #[cfg(feature = "embed")]
+        state.allocated.set(
+            state
+                .allocated
+                .get()
+                .wrapping_add(std::mem::size_of::<Object>() as u64),
+        );
         let mut reg = state.registry.borrow_mut();
         let slot = match reg.free.pop() {
             Some(slot) => slot,
@@ -1000,6 +1052,8 @@ struct GcState {
     dropping_promises: RefCell<Option<Vec<Exotic>>>,
     dropping_props: RefCell<Option<Vec<Props>>>,
     live: Cell<i64>,
+    #[cfg(feature = "embed")]
+    allocated: Cell<u64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
 }
@@ -1011,6 +1065,8 @@ thread_local! {
             free: Vec::new(),
         }),
         live: Cell::new(0),
+        #[cfg(feature = "embed")]
+        allocated: Cell::new(0),
         dropping_promises: RefCell::new(None),
         dropping_props: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
@@ -1051,6 +1107,12 @@ pub(crate) fn with_scope_registry<R>(
     f: impl FnOnce(&RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>) -> R,
 ) -> R {
     GC_STATE.with(|current| f(&current.borrow().scopes))
+}
+
+/// Cumulative shallow object bytes, excluding external storage and backing arrays.
+#[cfg(feature = "embed")]
+pub(crate) fn allocated_object_bytes() -> u64 {
+    GC_STATE.with(|state| state.borrow().allocated.get())
 }
 
 /// Number of live heap objects right now.
@@ -1403,9 +1465,9 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Property {
-        let meta = (writable as usize) * PROP_WRITABLE
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+        let meta = ((writable as usize) * PROP_WRITABLE)
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         Property {
             packed: PackedValue::pack(value),
             meta,
@@ -1419,8 +1481,8 @@ impl Property {
         configurable: bool,
     ) -> Property {
         let flags = PROP_ACCESSOR
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         let ptr = Box::into_raw(Box::new(Accessors { get, set })) as usize;
         debug_assert_eq!(ptr & PROP_FLAG_MASK, 0);
         Property {

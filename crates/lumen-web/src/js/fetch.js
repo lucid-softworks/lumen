@@ -10,6 +10,28 @@ function normalizeHeaderName(name) {
   return name.toLowerCase();
 }
 
+// Convert a headers init to a list of string entries, reading each member of it once.
+function headerEntries(init) {
+  if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+    throw new TypeError("Headers: expected a record or an iterable of pairs");
+  }
+  const method = init[Symbol.iterator];
+  if (method == null) return Object.keys(init).map((k) => [k, String(init[k])]);
+  // Preserve the iterable overload without looking up a user-defined getter twice.
+  const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+  const entries = [];
+  for (const pair of pairs) {
+    if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
+      throw new TypeError("Headers: init pair must be an iterable object");
+    }
+    // Convert each item before reading the next: reading that one can change this one.
+    const entry = [];
+    for (const item of pair) entry.push(String(item));
+    entries.push(entry);
+  }
+  return entries;
+}
+
 // A line break inside a value would start another header on the wire. The value stays out of the
 // message because it may be a credential.
 function normalizeHeaderValue(value) {
@@ -20,25 +42,12 @@ function normalizeHeaderValue(value) {
 
 class Headers {
   constructor(init) {
+    uncloneableObjects.add(this);
     this._map = new Map(); // lower-name -> { name, value }
     if (init === undefined) return;
-    if (init === null || (typeof init !== "object" && typeof init !== "function")) {
-      throw new TypeError("Headers: expected a record or an iterable of pairs");
-    }
-    const method = init[Symbol.iterator];
-    if (method == null) {
-      for (const k of Object.keys(init)) this.append(k, init[k]);
-      return;
-    }
-    // Preserve the iterable overload without looking up a user-defined getter twice.
-    const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
-    for (const pair of pairs) {
-      if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
-        throw new TypeError("Headers: init pair must be an iterable object");
-      }
-      const values = [...pair];
-      if (values.length !== 2) throw new TypeError("Headers: init pair needs two items");
-      this.append(values[0], values[1]);
+    for (const entry of headerEntries(init)) {
+      if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
+      this.append(entry[0], entry[1]);
     }
   }
   append(name, value) {
@@ -90,26 +99,85 @@ const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
 
 // Clones share the read promise at their current position. A branch only
-// retains chunks that it has not passed yet. No reads start until pull().
+// retains chunks that it has not passed yet. Observing closed can also start a read.
 function networkStream(owner) {
   let pending = Promise.resolve();
+  const signal = owner[kNetwork].signal;
+  let onAbort;
+  function detach() {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    onAbort = undefined;
+  }
+  function release() {
+    detach();
+    const cursor = owner[kNetwork];
+    owner[kNetwork] = null;
+    if (cursor && !cursor.shared && !cursor.result) cursor.read();
+  }
+  function readCursor(cursor) {
+    if (!cursor.result) {
+      cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
+        [bytes, read ? {read, signal, shared: cursor.shared} : null]);
+    }
+    return cursor.result;
+  }
   return new ReadableStream({
+    // Observe transport errors without disturbing the body or stealing a
+    // chunk from read(). Bound speculative reads when nobody consumes it.
+    async [kWatchClosed](controller) {
+      let cursor = owner[kNetwork];
+      let budget = 64 * 1024;
+      try {
+        while (cursor && budget > 0) {
+          const [bytes, next] = await readCursor(cursor);
+          if (!owner[kNetwork]) {
+            if (next && !next.shared && !next.result) next.read();
+            return;
+          }
+          if (!next && !bytes.length && owner[kNetwork] === cursor) {
+            detach();
+            controller.close();
+          }
+          budget -= bytes.length;
+          cursor = next;
+        }
+      } catch (error) {
+        if (!owner[kNetwork]) return;
+        detach();
+        owner[kNetwork] = null;
+        controller.error(error);
+      }
+    },
+    start(controller) {
+      if (!signal) return;
+      onAbort = () => {
+        release();
+        controller.error(signal.reason);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort);
+    },
     pull(controller) {
       owner[kConsumed] = true;
       pending = pending.then(async () => {
         const cursor = owner[kNetwork];
         if (!cursor) return;
         try {
-          if (!cursor.result) {
-            cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
-              [bytes, read ? {read, shared: cursor.shared} : null]);
+          const [bytes, next] = await readCursor(cursor);
+          if (!owner[kNetwork]) {
+            // Cancellation may race with the native read returning a continuation.
+            if (next && !next.shared) next.read();
+            return;
           }
-          const [bytes, next] = await cursor.result;
-          if (!owner[kNetwork]) return;
           owner[kNetwork] = next;
           if (bytes.length) controller.enqueue(cursor.shared ? bytes.slice() : bytes);
-          if (!next) controller.close();
+          if (!next) {
+            detach();
+            controller.close();
+          }
         } catch (error) {
+          if (!owner[kNetwork]) return;
+          detach();
           owner[kNetwork] = null;
           controller.error(error);
         }
@@ -118,22 +186,21 @@ function networkStream(owner) {
     },
     cancel() {
       owner[kConsumed] = true;
-      const cursor = owner[kNetwork];
-      owner[kNetwork] = null;
-      if (cursor && !cursor.shared && !cursor.result) cursor.read();
+      release();
     },
   });
 }
 
-async function consumeNetwork(stream) {
+async function consumeBodyStream(stream) {
   const reader = stream.getReader();
   const parts = [];
   let size = 0;
   for (;;) {
     const {value, done} = await reader.read();
     if (done) break;
-    size += value.length;
-    parts.push(value);
+    const chunk = chunkBytes(value);
+    size += chunk.length;
+    parts.push(chunk);
   }
   if (parts.length === 1) return parts[0];
   const out = new Uint8Array(size);
@@ -180,6 +247,15 @@ function initBody(owner, body) {
   }
 }
 
+// Buffered bytes are handed out without reading the `.body` stream over them, so bring that stream
+// to the state a read to the end leaves it in. It stays locked, so a second read still fails.
+function markStreamConsumed(stream) {
+  stream._disturbed = true;
+  stream._chunks = [];
+  stream._state = "closed";
+  stream.getReader();
+}
+
 function bodyMixin(proto) {
   proto.text = async function () {
     return new TextDecoder().decode(await this._consume());
@@ -214,16 +290,18 @@ function bodyMixin(proto) {
   };
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
-    if (this[kNetwork]) {
-      if (this.body.locked) throw new TypeError("body is locked");
+    if (this[kNetwork] !== undefined || this[kSourceStream] !== undefined) {
+      const stream = this[kSourceStream] ?? this.body;
+      if (stream.locked) throw new TypeError("body is locked");
       this[kConsumed] = true;
-      return consumeNetwork(this.body);
+      return consumeBodyStream(stream);
     }
+    if (this[kBodyStream]?.locked) throw new TypeError("body is locked");
     this[kConsumed] = true;
-    this._materialize();
+    if (this[kBodyStream]) markStreamConsumed(this[kBodyStream]);
     return this._bodyBytes || new Uint8Array(0);
   };
-  // Drain a deferred ReadableStream body into bytes, on first consume/send.
+  // Buffer a deferred stream for callers that still require synchronous bytes (clone/send).
   proto._materialize = function () {
     if (this[kSourceStream] !== undefined) {
       this._bodyBytes = drainStreamSync(this[kSourceStream]);
@@ -247,7 +325,10 @@ function bodyMixin(proto) {
       }
       if (this[kSourceStream] !== undefined) return this[kSourceStream];
       if (this._bodyBytes === undefined) return null;
-      if (this[kBodyStream] === undefined) this[kBodyStream] = makeBodyStream(this);
+      if (this[kBodyStream] === undefined) {
+        this[kBodyStream] = makeBodyStream(this);
+        if (this[kConsumed]) markStreamConsumed(this[kBodyStream]);
+      }
       return this[kBodyStream];
     },
   });
@@ -283,9 +364,7 @@ function chunkBytes(chunk) {
   );
 }
 
-// Read a whole ReadableStream into one Uint8Array *synchronously*. Bodies are buffered, so a stream
-// used as a request/response body must produce its data without awaiting (our own body streams do;
-// so does any source whose `start`/`pull` enqueues synchronously).
+// Synchronous clone/send paths can only materialize chunks that are already available.
 function drainStreamSync(stream) {
   if (stream.locked) throw new TypeError("cannot construct a body from a locked ReadableStream");
   const reader = stream.getReader();
@@ -336,6 +415,7 @@ function makeBodyStream(owner) {
 const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
+    uncloneableObjects.add(this);
     init = init && typeof init === "object" ? init : {};
     const { signal } = init;
     let sourceSignal = signal;
@@ -445,21 +525,28 @@ bodyMixin(Request.prototype);
 
 class Response {
   constructor(body = null, init = {}) {
+    uncloneableObjects.add(this);
     init = init && typeof init === "object" ? init : {};
+    // Read and convert each member once, in WebIDL dictionary order: they can be getters, which can
+    // also change the headers record.
+    const { headers } = init;
+    const entries = headers === undefined ? undefined : headerEntries(headers);
     // A dictionary member set to `undefined` counts as absent (WebIDL), so `{ status: undefined }`
     // takes the default 200 rather than coercing to `Number(undefined)` → NaN.
-    this.status = init.status !== undefined ? Number(init.status) : 200;
+    const { status } = init;
+    this.status = status !== undefined ? Number(status) : 200;
+    const { statusText } = init;
+    this.statusText = statusText !== undefined ? String(statusText) : "";
     if (this.status < 200 || this.status > 599) {
       throw new RangeError(`invalid response status ${this.status}`);
     }
-    this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
     if (/[^\t\x20-\x7e\x80-\xff]/.test(this.statusText)) {
       throw new TypeError("invalid response statusText");
     }
     if (body != null && [204, 205, 304].includes(this.status)) {
       throw new TypeError("response status cannot have a body");
     }
-    this.headers = new Headers(init.headers);
+    this.headers = new Headers(entries);
     this.url = "";
     this.redirected = false;
     initBody(this, body);
@@ -516,7 +603,7 @@ async function verifyIntegrity(response, metadata) {
   }
   if (!strongest) return response;
   const network = response[kNetwork];
-  const bytes = network ? await consumeNetwork(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
+  const bytes = network ? await consumeBodyStream(networkStream(response)) : response._bodyBytes || new Uint8Array(0);
   const hash = strongest === 256 ? __crypto.sha256(bytes) : __crypto.integrityDigest(bytes, strongest === 384);
   const actual = btoa(String.fromCharCode(...hash)).replace(/=+$/, "");
   if (!expected.includes(actual)) {
@@ -550,7 +637,23 @@ function fetch(input, init = {}) {
     // Set transport defaults on fetch's private Request, not the caller's Headers.
     if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
     request.headers.set("sec-fetch-mode", request[kRequestMode]);
-    const headerPairs = request.headers._pairs();
+    let headerPairs = request.headers._pairs();
+    const names = init?.[Symbol.for("lumen.http.headerNames")];
+    if (names) {
+      // Node preserves insertion order and spelling. Keep values from the
+      // validated Request and leave the public Headers iterator sorted.
+      const remaining = new Map(headerPairs);
+      headerPairs = [];
+      for (const original of names) {
+        const name = String(original);
+        const key = normalizeHeaderName(name);
+        if (remaining.has(key)) {
+          headerPairs.push([name, remaining.get(key)]);
+          remaining.delete(key);
+        }
+      }
+      headerPairs.push(...remaining);
+    }
     let bodyBytes;
     try {
       request._materialize(); // drain a deferred stream body now that we're actually sending
@@ -601,9 +704,10 @@ function fetch(input, init = {}) {
       };
       const decode = value => typeof value === "string" ? value : new TextDecoder().decode(value);
       try {
-        const url = new URL(request.url);
+        // A dispatcher receives the request target on the wire, including any empty query.
+        const { origin, path, query } = __url.parse(request.url, undefined);
         dispatcher.dispatch({
-          origin: url.origin, path: url.pathname + url.search, method: request.method,
+          origin, path: path + query, method: request.method,
           headers: headerPairs.flat(), body: bodyBytes,
         }, {
           onConnect(abort) {
@@ -649,6 +753,20 @@ function fetch(input, init = {}) {
       return;
     }
 
+    if (request.url.startsWith("blob:")) {
+      const blob = resolveBlobURL(request.url);
+      if (!blob || request.method !== "GET") {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(new TypeError("Invalid Blob URL or request method"));
+        return;
+      }
+      const response = new Response(blob, {headers: {"content-length": String(blob.size)}});
+      response.url = request.url;
+      complete(response);
+      return;
+    }
+    const env = globalThis.process?.env;
+    const proxy = env?.NODE_USE_ENV_PROXY === "1" && (env.http_proxy || env.HTTP_PROXY);
     __http.request(
       request.method,
       request.url,
@@ -661,7 +779,7 @@ function fetch(input, init = {}) {
           statusText: raw.statusText,
           headers: raw.headers,
         });
-        if (raw.readBody) response[kNetwork] = {read: raw.readBody};
+        if (raw.readBody) response[kNetwork] = {read: raw.readBody, signal};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
         complete(response);
@@ -672,7 +790,9 @@ function fetch(input, init = {}) {
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
       },
-      init?.[Symbol.for("lumen.http.connectAddress")]
+      init?.[Symbol.for("lumen.http.connectAddress")],
+      proxy,
+      proxy && (env.no_proxy ?? env.NO_PROXY ?? "")
     );
   });
 }

@@ -66,19 +66,30 @@ typed host-state slot, and event-loop hooks — for a runtime layer to be assemb
 independent op crates, without leaking the interpreter's internals into the published API.
 On top of that:
 
-- **Event loop** (`lumen-runtime`) — a single loop thread owns the (`!Send`) engine; blocking
-  work runs on a std thread pool and completes back over `mpsc`. No epoll/kqueue reactor
-  (that would need raw syscalls); the thread-pool-plus-completion model is libuv's own fs
-  strategy. Each turn drains microtasks, queued callbacks, due timers, and I/O completions,
-  then blocks until the next event.
-- **Timers** (`lumen-timers`) — `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/
-  `setImmediate`, plus `queueMicrotask`.
+- **Event loop** (`lumen-runtime`) — the main realm and each worker run the same scheduler
+  on the thread that owns their engine. Blocking work runs on a std thread pool and returns
+  over `mpsc`. Each turn runs queued callbacks, one batch of immediates, due timers and up
+  to 64 completions. A continuously busy channel therefore yields to timers and callbacks.
+  The loop also checks due timers before the first immediate batch and runs a microtask
+  checkpoint after each callback. When no work is ready, it waits on the channel until
+  the next deadline, with shorter waits for signal listeners and worker termination.
+- **Timers** (`lumen-timers`) — the loop compares the front of a zero-delay FIFO with the
+  earliest heap deadline, breaking ties by timer ID. A stalled interval fires once
+  instead of replaying every missed tick. Immediates scheduled during a batch run on the next
+  turn. Both queues claim callbacks just before dispatch so an earlier callback can still
+  cancel a later one. Unreferenced handles can fire while other work keeps the loop alive.
+  Immediate handles query both native queues for `hasRef()`. Clearing or claiming the callback
+  removes its reference. Node invokes the callback with the original handle as `this`, so
+  `this.hasRef()` is already false inside a regular function.
+  Run the standard-library driver in `scripts/bench-event-loop.rs` to
+  compare release builds. Set `LUMEN_TIER=interp` for a separate interpreter-only run.
 - **`console` and `process`** — streaming `console.*`; `process.argv`/`env`/`platform`/
   `cwd()`/`exit()`/`nextTick()`.
 - **Filesystem** (`lumen-fs`) — synchronous ops (`readFileSync`, `writeFileSync`,
   `existsSync`, `mkdirSync`, `readdirSync`, …), file handles via a resource table
   (`openSync`/`readSync`/`writeSync`/`closeSync`), and async `fs.promises.readFile`/
-  `writeFile` on the thread pool.
+  `writeFile` on the thread pool. Plain `fs.readFile(path, callback)` binary reads also run
+  on the pool. The owning realm constructs the Buffer and invokes the callback.
 - **Web platform** (`lumen-web`) — a growing slice of the WinterTC Minimum Common API:
   `Event`/`EventTarget`/`CustomEvent`/`AbortController`/`AbortSignal`/`DOMException`,
   `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`, `URL`/`URLSearchParams`,
@@ -171,14 +182,16 @@ includes the schema and control queries. To isolate SQLite's own work, read
 `SQLITE_STMTSTATUS_REPREPARE` with `sqlite3_stmt_status` after repeatedly
 resetting, binding and stepping the same prepared statement.
 
-Windows x86_64 builds publish the standalone engine only, as
-`lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
-[release assets](https://github.com/lucid-softworks/lumen/releases) and run it with
-`.\lumen-x86_64-pc-windows-msvc.exe file.js` in PowerShell. The engine has no runtime/host
-APIs. For embedding, build `lumen-runtime` from source with the Windows x64 MSVC toolchain.
+Windows x64 [releases](https://github.com/lucid-softworks/lumen/releases) include
+`lumen-cli-x86_64-pc-windows-msvc.zip`. Extract the whole archive and run
+`.\lumen-cli-x86_64-pc-windows-msvc.exe file.js` in PowerShell. Keep the bundled
+DLLs and `openssl` directory beside the CLI. The standalone engine
+(`lumen-x86_64-pc-windows-msvc.exe`) omits runtime APIs.
 
-Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. Install it under
-`C:\Program Files\OpenSSL-Win64` or set `OPENSSL_DIR` to the absolute installation
+Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. The loader checks
+`OPENSSL_DIR` first, then the executable’s adjacent `openssl` directory, then
+`C:\Program Files\OpenSSL-Win64`. For source builds or the unbundled CLI, set
+`OPENSSL_DIR` to the absolute installation
 directory containing `bin\libssl-3-x64.dll` and `bin\libcrypto-3-x64.dll`. The DLLs
 are loaded on demand. Verified clients use OpenSSL's [Windows ROOT store loader](https://docs.openssl.org/3.4/man7/OSSL_STORE-winstore/).
 The PowerShell build and test commands are

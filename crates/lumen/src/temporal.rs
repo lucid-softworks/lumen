@@ -5160,6 +5160,10 @@ fn to_datetime_cal(i: &mut Interp, v: &Value, opts: &Value) -> Result<DtParts, V
         }
         Some(Temporal::Date(d)) => {
             to_overflow(i, opts)?;
+            // The minimum PlainDate is valid at noon but not at midnight.
+            if !iso_datetime_within_limits(d, midnight) {
+                return Err(i.make_error("RangeError", "date-time outside representable range"));
+            }
             return Ok((d, midnight, cal_of(i, v)));
         }
         _ => {}
@@ -9997,30 +10001,15 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
                 Some(n) => (Some(n as i64), "nanosecond", 10i128.pow(9 - n as u32)),
             }
         };
-        // Round the wall-clock time, carry into the next day, and re-resolve the instant
-        // preferring the current offset.
-        let (e, o) = if unit != "nanosecond" || incr != 1 {
-            let (d, tm) = zoned_local(e, o);
-            let day_time = time_to_ns(tm) as i128;
-            let rounded = round_ns(day_time, unit_ns(unit).unwrap_or(1) * incr, &mode);
-            let day_delta = rounded.div_euclid(NS_PER_DAY);
-            let new_time = ns_to_time(rounded.rem_euclid(NS_PER_DAY));
-            let new_date = civil_of(epoch_days(d) + day_delta as i64);
-            let local = dt_ns(new_date, new_time);
-            let epoch = zdt_interpret(
-                i,
-                &tz,
-                new_date,
-                local,
-                OffBehaviour::Option(o, true),
-                "prefer",
-                "compatible",
-            )?;
-            (epoch, zone_offset(&tz, epoch))
+        // Round the instant first. A valid endpoint can fall on a local date
+        // outside the UTC day range, and rounding can cross an offset transition.
+        let rounded = round_ns_as_positive(e, unit_ns(unit).unwrap_or(1) * incr, &mode);
+        let o = if rounded == e {
+            o
         } else {
-            (e, o)
+            zone_offset(&tz, rounded)
         };
-        let (d, tm) = zoned_local(e, o);
+        let (d, tm) = zoned_local(rounded, o);
         let time_str = fmt_time_prec(tm, prec);
         let mut out = format!("{}T{}", fmt_date(d), time_str);
         if show_offset != "never" {

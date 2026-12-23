@@ -817,10 +817,18 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::FuncDecl(Rc::new(f)))
             }
             Tok::Keyword("class") | Tok::Punct("@") => {
+                let line = self.line();
                 let c = self.parse_class()?;
-                if let Some(n) = &c.name {
-                    self.declare_lexical(n)?;
-                }
+                // Only `export default` allows an anonymous class declaration (it has its own
+                // path in `parse_export`); in statement position the name is required.
+                let Some(n) = &c.name else {
+                    return Err(ParseError {
+                        at_eof: false,
+                        message: "class declaration requires a name".into(),
+                        line,
+                    });
+                };
+                self.declare_lexical(n)?;
                 Ok(Stmt::ClassDecl(Rc::new(c)))
             }
             Tok::Keyword("if") => self.parse_if(),
@@ -1126,7 +1134,7 @@ impl<'a> Parser<'a> {
                     return self.err("private names cannot be used as binding identifiers");
                 }
                 // In strict mode `eval`/`arguments` and the strict-reserved words can't be bound.
-                if self.strict && is_strict_reserved_binding(&name) {
+                if self.strict && is_strict_reserved_binding(name) {
                     return self.err(format!(
                         "'{name}' cannot be used as a binding in strict mode"
                     ));
@@ -4801,7 +4809,7 @@ fn duplicate_name(names: &[String]) -> Option<String> {
 
 /// Future-reserved words that may not appear as an identifier *reference* in strict mode (unlike
 /// eval/arguments, which are only restricted as assignment/binding targets).
-fn is_strict_reserved_word(name: &str) -> bool {
+pub(crate) fn is_strict_reserved_word(name: &str) -> bool {
     matches!(
         name,
         "implements"

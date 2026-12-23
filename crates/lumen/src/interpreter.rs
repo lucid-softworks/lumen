@@ -68,15 +68,16 @@ pub fn monotonic_now_ms() -> f64 {
 
 /// A futex-like wait table for `Atomics.wait`/`notify`, keyed by `(shared-memory id, byte index)`.
 /// Each blocked waiter registers an individual wake handle so `notify` can wake an exact count.
-pub type Waiter = Arc<(Mutex<bool>, Condvar)>;
+/// The handle holds its place in the order of all wakes once it is woken.
+pub type Waiter = Arc<(Mutex<Option<u64>>, Condvar)>;
 fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
     static T: OnceLock<Mutex<HashMap<(u64, usize), Vec<Waiter>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(Default::default()))
 }
 /// Add a waiter to the list for `(id, index)` without blocking. `Atomics.waitAsync` registers
-/// synchronously (so a notify later in the same job sees it) and blocks on a helper thread.
+/// synchronously, so a notify later in the same job sees it.
 pub fn futex_register(id: u64, index: usize) -> Waiter {
-    let waiter: Waiter = Arc::new((Mutex::new(false), Condvar::new()));
+    let waiter: Waiter = Arc::new((Mutex::new(None), Condvar::new()));
     wait_table()
         .lock()
         .unwrap()
@@ -84,6 +85,49 @@ pub fn futex_register(id: u64, index: usize) -> Waiter {
         .or_default()
         .push(waiter.clone());
     waiter
+}
+/// Take a waiter back off the list. `false` when a notify already took it.
+fn futex_unregister(waiter: &Waiter, id: u64, index: usize) -> bool {
+    let mut table = wait_table().lock().unwrap();
+    let Some(list) = table.get_mut(&(id, index)) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|w| !Arc::ptr_eq(w, waiter));
+    list.len() < before
+}
+/// A pending `Atomics.waitAsync`. Dropping it leaves the wait list, so a later notify does not
+/// count a waiter whose agent is gone.
+pub(crate) struct AsyncWait {
+    pub(crate) promise: Value,
+    pub(crate) waiter: Waiter,
+    pub(crate) id: u64,
+    pub(crate) index: usize,
+    pub(crate) deadline: Option<std::time::Instant>,
+}
+/// How an `Atomics.waitAsync` ended. The order is the one the promises resolve in: notified waits
+/// as they were notified, then the others as they ran out of time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AsyncWaitOutcome {
+    Notified(u64),
+    TimedOut(std::time::Instant),
+}
+impl AsyncWait {
+    /// How the wait ended, or `None` while still waiting.
+    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<AsyncWaitOutcome> {
+        if let Some(order) = *self.waiter.0.lock().unwrap() {
+            return Some(AsyncWaitOutcome::Notified(order));
+        }
+        let deadline = self.deadline.filter(|deadline| *deadline <= now)?;
+        // Off the list already: another thread's notify is about to set the order.
+        futex_unregister(&self.waiter, self.id, self.index)
+            .then_some(AsyncWaitOutcome::TimedOut(deadline))
+    }
+}
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        futex_unregister(&self.waiter, self.id, self.index);
+    }
 }
 /// Block on `(id, index)` until notified or `timeout` elapses. Returns `true` if notified (woken),
 /// `false` if it timed out.
@@ -104,7 +148,7 @@ pub fn futex_block(
         Some(dur) => {
             let deadline = std::time::Instant::now() + dur;
             loop {
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 let now = std::time::Instant::now();
@@ -113,7 +157,7 @@ pub fn futex_block(
                 }
                 let (g, res) = cvar.wait_timeout(woken, deadline - now).unwrap();
                 woken = g;
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 if res.timed_out() {
@@ -122,7 +166,7 @@ pub fn futex_block(
             }
         }
         None => loop {
-            if *woken {
+            if woken.is_some() {
                 break true;
             }
             woken = cvar.wait(woken).unwrap();
@@ -130,14 +174,13 @@ pub fn futex_block(
     };
     // On timeout, remove ourselves from the table (a notify may have already pulled us out).
     if !result {
-        if let Some(v) = wait_table().lock().unwrap().get_mut(&(id, index)) {
-            v.retain(|w| !Arc::ptr_eq(w, waiter));
-        }
+        futex_unregister(waiter, id, index);
     }
     result
 }
 /// Wake up to `max` (`<0` ⇒ all) waiters on `(id, index)`, returning how many were woken.
 pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let to_wake: Vec<Waiter> = {
         let mut t = wait_table().lock().unwrap();
         if let Some(v) = t.get_mut(&(id, index)) {
@@ -154,7 +197,7 @@ pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
     let count = to_wake.len() as u64;
     for w in to_wake {
         let (lock, cvar) = &*w;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap() = Some(ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         cvar.notify_all();
     }
     count
@@ -185,7 +228,7 @@ impl Drop for FramePool {
     fn drop(&mut self) {
         for p in self.0.drain(..) {
             unsafe {
-                drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                     p.as_ptr() as *mut std::mem::MaybeUninit<Value>,
                     crate::jit::FRAME_BUF,
                 )));
@@ -320,6 +363,10 @@ pub struct Scope {
 /// Keep the common empty case to one nullable pointer and materialize the Vec on first use.
 #[derive(Default)]
 #[repr(transparent)]
+#[allow(
+    clippy::box_collection,
+    reason = "Keep empty scope names pointer-sized"
+)]
 pub struct ScopeNames(Option<Box<Vec<String>>>);
 
 impl ScopeNames {
@@ -1001,7 +1048,14 @@ struct AsyncFrame {
     parent: std::rc::Weak<AsyncFrame>,
 }
 
+#[cfg(feature = "embed")]
+type SampleHook = Box<dyn Fn(&Interp) + Send + Sync>;
+
 pub struct Interp {
+    #[cfg(feature = "embed")]
+    pub(crate) sample_hook: Option<SampleHook>,
+    #[cfg(feature = "embed")]
+    pub(crate) sample_tick: u8,
     pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
     pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
@@ -1190,9 +1244,10 @@ pub struct Interp {
     /// Whether this agent may block in `Atomics.wait` (false for the main agent, true for the
     /// worker agents spawned by `$262.agent.start`).
     pub(crate) can_block: bool,
-    /// Pending `Atomics.waitAsync` operations: each carries the result promise and a channel that a
-    /// waiter thread sends "ok"/"timed-out" on. The event loop resolves them as they complete.
-    pub(crate) pending_async_waits: Vec<(Value, std::sync::mpsc::Receiver<&'static str>)>,
+    /// Pending `Atomics.waitAsync` operations. The event loop resolves them as they complete.
+    pub(crate) pending_async_waits: Vec<AsyncWait>,
+    /// The host's event loop settles `pending_async_waits`, so the engine must not block on them.
+    pub(crate) host_settles_async_waits: bool,
     /// Host timers from `$262.agent.setTimeout`: (callback, deadline).
     pub(crate) pending_timers: Vec<(Value, std::time::Instant)>,
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
@@ -1255,10 +1310,10 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::fasthash::FastMap<&'static str, Value>>,
     pub(crate) realm_host_resources: crate::fasthash::FastMap<
         usize,
-        std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+        crate::fasthash::FastMap<std::any::TypeId, Rc<dyn std::any::Any>>,
     >,
-    /// Original Promise constructor and resolve method for direct-await guards.
-    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
+    /// Original Promise constructor, resolve, prototype, then and species getter.
+    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 5],
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
     /// handler is later attached; whatever remains after a microtask checkpoint is a genuine
     /// unhandled rejection the embedder can report (see [`Engine::take_unhandled_rejections`]).
@@ -1293,6 +1348,8 @@ pub struct Interp {
     /// JIT calls compare live objects with `gc_next` exactly and use this only for sparse scope-
     /// registry maintenance.
     pub(crate) gc_tick: u32,
+    /// Addresses of the arrays being joined, outermost first. Each caller keeps its array alive.
+    pub(crate) joining: Vec<usize>,
     /// Prune the scope registry once its entry count passes this floating threshold.
     pub(crate) scope_gc_next: usize,
     /// True while a native constructor is being invoked via `new` (lets e.g. `Number`/`String`
@@ -1497,6 +1554,7 @@ pub const GC_TRIGGER: i64 = 100_000;
 pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
+#[cfg(any(test, lumen_arm64))]
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
 /// Prune expired weak references in batches small enough for the allocator to
 /// reuse their scope headers. The threshold still grows with the live set.
@@ -1772,6 +1830,10 @@ impl Interp {
         Interp {
             execution_control: None,
             execution_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_hook: None,
             global,
             global_env,
             object_proto,
@@ -1847,6 +1909,7 @@ impl Interp {
             immutable_buffers: std::collections::HashSet::new(),
             can_block: true,
             pending_async_waits: Vec::new(),
+            host_settles_async_waits: false,
             pending_timers: Vec::new(),
             agent: None,
             typed_arrays: Default::default(),
@@ -1883,6 +1946,7 @@ impl Interp {
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
             gc_tick: 0,
+            joining: Vec::new(),
             scope_gc_next: SCOPE_GC_TRIGGER,
             constructing: false,
             super_call_ok: false,
@@ -2395,6 +2459,18 @@ impl Interp {
             .map_err(abrupt_value)
     }
 
+    /// The target of a proxy, or `null` once it has been revoked. `None` for any other value.
+    /// Hosts need this to describe a proxy without running its traps, as Node's inspect does.
+    pub fn proxy_target_value(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        let (target, handler) = self.proxy_at(object)?;
+        Some(if matches!(handler, Value::Null) {
+            Value::Null
+        } else {
+            target
+        })
+    }
+
     /// Whether `v` has Proxy exotic behavior. Hosts need this for Node's
     /// `util.types.isProxy()`; exposing the predicate avoids leaking proxy targets or handlers.
     pub fn is_proxy_value(&self, v: &Value) -> bool {
@@ -2435,6 +2511,9 @@ impl Interp {
         }
     }
 
+    // Both keys are engine-controlled. Use the same fast hashing as the other
+    // realm registries and keep a single owner for replacement and retirement.
+    #[inline]
     pub fn realm_resource_for_host<T: 'static>(&self, global: &Value) -> Option<Rc<T>> {
         self.realm_host_resources
             .get(&self.object_addr(global)?)?
@@ -2595,6 +2674,15 @@ impl Interp {
         Value::Obj(Object::new(proto.as_obj().cloned()))
     }
 
+    /// Check the internal brand without consulting user-controlled properties.
+    #[inline]
+    pub fn host_handle_id(&self, handle: &Value, kind: u8) -> Option<u64> {
+        match handle.as_obj()?.borrow().exotic {
+            Exotic::HostHandle { kind: actual, id } if actual == kind => Some(id),
+            _ => None,
+        }
+    }
+
     /// Mark a native function as a constructor and wire up its `prototype`/`constructor` link, so
     /// `new ctor()` is legal and instances inherit from `proto`. Both links are non-enumerable,
     /// as for a JS `class`.
@@ -2678,6 +2766,37 @@ impl Interp {
         }
         .or_else(|| Some(self.object_proto.clone()));
         Value::Obj(Object::new(proto))
+    }
+
+    /// Observe cooperative interpreter safepoints without sharing engine values across threads.
+    #[cfg(feature = "embed")]
+    pub fn set_sample_hook(&mut self, hook: impl Fn(&Self) + Send + Sync + 'static) {
+        self.sample_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn allocated_object_bytes(&self) -> u64 {
+        crate::value::allocated_object_bytes()
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn sample_stack(&self, depth: usize) -> Vec<String> {
+        self.reflected_frames()
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee
+                    .try_borrow()
+                    .ok()
+                    .and_then(|b| b.props.get("name").map(|p| p.value()));
+                match name {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            })
+            .collect()
     }
 
     /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
@@ -3251,7 +3370,7 @@ impl Interp {
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
-        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw get_index_mut).
+        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw mutable borrow).
         match b.props.set_index_value(n, v) {
             Ok(()) => return Ok(()),
             Err(back) => v = back,
@@ -3280,10 +3399,7 @@ impl Interp {
         // Sequential growth is the common case and `try_append_element` only needs to
         // validate the dense frontier. Keep the more general hole/padding machinery as
         // the fallback for out-of-order writes.
-        let prop = match b.props.try_append_element(n, Property::plain(v)) {
-            Ok(()) => None,
-            Err(prop) => Some(prop),
-        };
+        let prop = b.props.try_append_element(n, Property::plain(v)).err();
         let result = match prop {
             None => Ok(()),
             Some(prop) => b.props.try_define_dense_element(n, prop),
@@ -3571,10 +3687,7 @@ impl Interp {
                         {
                             return None;
                         }
-                        match mb.proto.as_ref() {
-                            Some(p) => hp = Rc::as_ptr(p),
-                            None => return None,
-                        }
+                        hp = Rc::as_ptr(mb.proto.as_ref()?);
                     }
                     let hb = (*hp).borrow();
                     let holder_exotic_ok = matches!(hb.exotic, Exotic::None | Exotic::StrWrap(_))
@@ -4086,11 +4199,10 @@ impl Interp {
                     return Ok(Value::Num(self.str_len(&s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
-                    let s = s.clone();
-                    return Ok(match self.unit_at(&s, i) {
-                        Some(u) => Value::Str(crate::jstr::unit_lstr(u)),
-                        None => Value::Undefined,
-                    });
+                    if let Some(u) = self.unit_at(s, i) {
+                        return Ok(Value::Str(crate::jstr::unit_lstr(u)));
+                    }
+                    // Out-of-range keys can still be inherited from String.prototype.
                 }
                 let proto = self.string_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
@@ -5851,7 +5963,70 @@ impl Interp {
 
     // ----- calling ----------------------------------------------------------------------------
 
-    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    /// Repeated host and promise callbacks with compiled synchronous bodies
+    /// can borrow the live closure and code directly. The ordinary entry
+    /// still handles tiering, proxies, bound functions and realm transitions.
+    pub(crate) fn call_callback(
+        &mut self,
+        callee: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Completion {
+        if self.tier == crate::bytecode::Tier::Jit
+            && !self.multi_realm()
+            && !self.constructing
+            && matches!(self.new_target, Value::Undefined)
+        {
+            if let Some(result) = self.try_compiled_callback(callee, &this, args) {
+                return result;
+            }
+        }
+        self.call(callee.clone(), this, args)
+    }
+
+    fn try_compiled_callback(
+        &mut self,
+        callee: &Value,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Completion> {
+        let obj = callee.as_obj()?;
+        let user = match &obj.borrow().call {
+            Callable::User(user) => user.clone(),
+            _ => return None,
+        };
+        let func = &user.func;
+        let chunk = func.code2.get().or_else(|| func.code.get())?.as_ref()?;
+        if func.is_generator
+            || func.is_async
+            || func.body.native.is_some()
+            || user.env.borrow().under_with
+            || self.class_info.contains_key(&(Rc::as_ptr(obj) as usize))
+        {
+            return None;
+        }
+        if let Err(e) = self.enter_call() {
+            return Some(Err(e));
+        }
+        self.fn_frames.push(FnFrame {
+            inline: std::ptr::null(),
+            fn_ptr: Rc::as_ptr(obj) as usize,
+            coro: self.cur_coro,
+            strict: func.is_strict,
+            extra: None,
+        });
+        let this = if chunk.uses_this() {
+            self.bind_compiled_this(func, chunk, this.clone(), false)
+        } else {
+            Value::Undefined
+        };
+        let result = self.run_compiled_chunk(func, chunk, &user.env, this, args, false);
+        self.fn_frames.pop();
+        Some(self.finish_call(result))
+    }
+
+    #[inline]
+    fn enter_call(&mut self) -> Result<(), Abrupt> {
         self.poll_execution()?;
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -5862,7 +6037,17 @@ impl Interp {
             self.depth -= 1;
             return Err(e);
         }
-        let mut r = self.call_inner(callee, this, args);
+        Ok(())
+    }
+
+    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        self.enter_call()?;
+        let result = self.call_inner(callee, this, args);
+        self.finish_call(result)
+    }
+
+    #[inline]
+    fn finish_call(&mut self, mut r: Completion) -> Completion {
         // Trampoline: a proper tail call unwound out of the callee re-dispatches here, in the
         // same stack frame, so mutual tail recursion runs in constant stack space.
         while r.is_ok() {
@@ -6494,7 +6679,7 @@ impl Interp {
         ao
     }
 
-    /// Materialize the dedicated arguments slot of a compiled parameterless function. The active
+    /// Materialize the dedicated arguments slot of a compiled function. The active
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
     pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
@@ -6557,6 +6742,9 @@ impl Interp {
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
         if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_resolved_then(self, closure, args) {
+                return Ok(result);
+            }
             if let Some(result) = chunk.try_text(self, closure, args) {
                 return Ok(result);
             }
@@ -6583,11 +6771,15 @@ impl Interp {
                 }
                 #[cfg(lumen_x64)]
                 chunk.seed_entry_fields(&this_val, args);
+                // Large loop bodies can cost more to lower than to execute
+                // once. Let the worker compile them during the bytecode run.
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
                     &layout,
                     &self.interp_layout.get(),
-                    self.tier_threshold != 0 && func.calls.get() > self.tier_threshold,
+                    self.tier_threshold != 0
+                        && (func.calls.get() > self.tier_threshold
+                            || (128..=8192).contains(&chunk.jit_ops().len())),
                 ) {
                     let _ = chunk.jit.set(code.map(Rc::new));
                 }
@@ -8601,10 +8793,18 @@ impl Interp {
                 } else {
                     Value::Undefined
                 };
-                let coro = crate::coroutine::Coroutine::Vm(
+                // The call has already built the arguments object in its scope.
+                let arguments = match chunk.jit_arguments_slot() {
+                    Some(slot) => Some((slot, self.get_var("arguments", scope)?)),
+                    None => None,
+                };
+                let mut coro =
                     crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
-                        .with_strict(func.is_strict),
-                );
+                        .with_strict(func.is_strict);
+                if let Some((slot, value)) = arguments {
+                    coro.set_slot(slot, value);
+                }
+                let coro = crate::coroutine::Coroutine::Vm(coro);
                 let obj = self.make_generator(false, gen_proto);
                 return self.finish_generator(obj, coro);
             }
@@ -9481,7 +9681,7 @@ impl Interp {
                 .global
                 .borrow()
                 .props
-                .get(&**name)
+                .get(name)
                 .map(|p| (p.configurable(), p.accessor(), p.writable(), p.enumerable()));
             if !matches!(binding.value, Value::Undefined) {
                 // CanDeclareGlobalFunction.
@@ -9981,6 +10181,61 @@ mod gc_tests {
     use super::*;
 
     #[test]
+    fn host_resources_follow_explicit_globals_types_and_replacement() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let main = i.global_this();
+        let child = i.create_realm();
+        let original = Rc::new(1u32);
+        let weak = Rc::downgrade(&original);
+        i.set_realm_resource_for_host(&main, original);
+        assert_eq!(i.realm_resource_for_host::<u32>(&main).as_deref(), Some(&1));
+        assert!(i.realm_resource_for_host::<u32>(&child).is_none());
+        assert!(i.realm_resource_for_host::<i32>(&main).is_none());
+        assert!(i.realm_resource_for_host::<u32>(&Value::Null).is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(2u32));
+        assert!(weak.upgrade().is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(3i32));
+        i.set_realm_resource_for_host(&child, Rc::new(4u32));
+
+        fn reader(i: &Interp) -> Value {
+            i.new_native_fn(
+                "read",
+                0,
+                Rc::new(|i, _, args| {
+                    let active = i.global_this();
+                    let global = args.first().unwrap_or(&active);
+                    let value = i.realm_resource_for_host::<u32>(global).unwrap();
+                    Ok(Value::Num(*value as f64))
+                }),
+            )
+        }
+        let parent = i.snapshot_realm();
+        let parent_reader = reader(i);
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        assert!(i.member_set(&child, "read", reader(i)).is_ok());
+        assert!(i.member_set(&child, "parentRead", parent_reader).is_ok());
+        assert!(i.member_set(&child, "parentGlobal", main.clone()).is_ok());
+        i.restore_realm(&parent);
+        let result = i.eval_in_realm(
+            &child,
+            "1000*read() + 100*parentRead() + 10*read(parentGlobal) + read()",
+        );
+        assert!(matches!(result, Ok(Value::Num(4224.0))));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&i.global_this())
+                .as_deref(),
+            Some(&2)
+        );
+        assert_eq!(i.realm_resource_for_host::<i32>(&main).as_deref(), Some(&3));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&child).as_deref(),
+            Some(&4)
+        );
+    }
+
+    #[test]
     fn escaped_function_retains_retired_realm_until_release() {
         let mut engine = crate::Engine::new();
         let i = &mut engine.interp;
@@ -9993,6 +10248,10 @@ mod gc_tests {
             .ok()
             .unwrap();
         i.retire_realm_for_host(&child);
+        assert_eq!(
+            i.realm_resource_for_host::<i32>(&child).as_deref(),
+            Some(&42)
+        );
         drop(child);
         i.gc_collect();
         assert!(weak.upgrade().is_some());
