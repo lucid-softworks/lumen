@@ -13462,6 +13462,40 @@ fn dataview_length_tracking_and_toprimitive() {
 }
 
 #[test]
+fn immutable_typed_array_index_descriptors() {
+    assert_eq!(
+        run(r#"
+            const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+            const d = Object.getOwnPropertyDescriptor(a, '0');
+            const r = Reflect.getOwnPropertyDescriptor(a, '0');
+            [d.value, d.writable, d.enumerable, d.configurable,
+             r.value, r.writable, r.enumerable, r.configurable,
+             Object.defineProperty(a, '0', d) === a,
+             a.propertyIsEnumerable(0), a.propertyIsEnumerable(1)].join(',')
+        "#),
+        "0,false,true,false,0,false,true,false,true,true,false"
+    );
+    assert_eq!(
+        run(r#"
+            const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+            const poison = { valueOf() { throw Error('unexpected coercion'); } };
+            const changes = [{}, {value: 0}, {value: -0}, {value: '0'}, {value: poison},
+                             {writable: true}, {configurable: true}, {enumerable: false},
+                             {get: undefined}];
+            changes.map(d => Reflect.defineProperty(a, '0', d)).join(',')
+        "#),
+        "true,true,false,false,false,false,false,false,false"
+    );
+    assert_eq!(
+        throws(
+            "const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+                Object.defineProperty(a, '0', {value: 1})"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
 fn immutable_array_buffer() {
     // transferToImmutable produces an immutable buffer and detaches the source.
     assert_eq!(
