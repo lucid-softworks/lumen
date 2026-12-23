@@ -1182,6 +1182,32 @@ fn node_url_file_path_round_trips_special_characters() {
     );
 }
 
+/// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
+/// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
+#[test]
+fn node_url_file_path_imports_escaped_module_names() {
+    let dir = TempDir::new("escaped-import");
+    std::fs::write(dir.path("a b.mjs"), "export default 'space';").unwrap();
+    std::fs::write(dir.path("a%20b.mjs"), "export default 'literal';").unwrap();
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+            const {{ pathToFileURL }} = require("node:url");
+            (async () => {{
+                const space = (await import(pathToFileURL({space:?}).href)).default;
+                const literal = (await import(pathToFileURL({literal:?}).href)).default;
+                console.log(space, literal);
+            }})();
+            "#,
+            space = dir.path("a b.mjs"),
+            literal = dir.path("a%20b.mjs"),
+        ),
+    );
+    assert_eq!(out.lines(), ["space literal"]);
+}
+
 #[test]
 fn bun_sqlite_file_control_reaches_native_sqlite() {
     let dir = TempDir::new("sqlite-file-control");

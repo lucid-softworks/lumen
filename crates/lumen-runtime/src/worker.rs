@@ -820,7 +820,7 @@ const WORKER_JS: &str = r#"
       options = options && typeof options === "object" ? options : {};
       const isModule = options.type === "module";
       let path = String(scriptURL);
-      if (path.startsWith("file://")) path = path.slice(7);
+      if (path.startsWith("file://")) path = decodeURIComponent(path.slice(7));
       const name = options.name;
       const value = options.preload;
       const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];

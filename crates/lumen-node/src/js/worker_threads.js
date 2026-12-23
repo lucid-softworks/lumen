@@ -149,7 +149,7 @@
         let p = filename;
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
-        if (p.startsWith("file://")) p = p.slice(7);
+        if (p.startsWith("file://")) p = decodeURIComponent(p.slice(7));
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
         if (!relative && !pathMod.isAbsolute(p)) {

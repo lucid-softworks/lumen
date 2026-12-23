@@ -89,6 +89,30 @@ pub(crate) fn require_esm(
     ctx.require_module(&key, src)
 }
 
+/// Turns a `file://` URL into a filesystem path, percent-decoding it once (as `pathToFileURL`
+/// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
+fn file_url_to_path(s: &str) -> String {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return s.to_string();
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
@@ -108,8 +132,9 @@ fn resolve(
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
     // `file://` specifier) to a plain path for the filesystem resolver.
-    let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
-    let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
+    let referrer_path = file_url_to_path(referrer);
+    let specifier_path = file_url_to_path(specifier);
+    let (referrer, specifier) = (referrer_path.as_str(), specifier_path.as_str());
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
