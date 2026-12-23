@@ -1,3 +1,5 @@
+#![cfg(feature = "intl")]
+
 use lumen::{bytecode::Tier, Completion, Engine};
 
 fn check(source: &str, expected: &str) {
