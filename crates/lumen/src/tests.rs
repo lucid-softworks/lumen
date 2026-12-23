@@ -8039,6 +8039,41 @@ fn string_iterator() {
     assert_eq!(run("var r=''; for(var c of 'xyz') r+=c; r"), "xyz");
 }
 #[test]
+fn iterator_chunks() {
+    assert_eq!(
+        run("JSON.stringify([1,2,3].values().chunks(2).toArray())"),
+        "[[1,2],[3]]"
+    );
+    assert_eq!(
+        run(r#"
+            let calls = 0, closed = 0;
+            const src = {
+                next() { return { value: ++calls, done: calls > 2 }; },
+                return() { closed++; return {}; }
+            };
+            const it = Iterator.prototype.chunks.call(src, 2 ** 32 - 1);
+            [calls, it.next().value.join(','), it.next().done, it.return().done, calls, closed].join('/')
+        "#),
+        "0/1,2/true/true/3/0"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; throw Error('close'); }
+            };
+            const errors = ['2', 1.5, Infinity, 0, 2 ** 32].map(size => {
+                try { Iterator.prototype.chunks.call(src, size); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
