@@ -244,7 +244,7 @@ class AbortSignal extends EventTarget {
     for (const signal of toNotify) signal.#dispatchAbort();
   }
   #dispatchAbort() {
-    this.dispatchEvent(new Event("abort"));
+    super.dispatchEvent(new Event("abort"));
   }
   static abort(reason) {
     const signal = new AbortSignal(kSignalCreate);

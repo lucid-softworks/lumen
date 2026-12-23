@@ -192,3 +192,31 @@ fn onabort_is_a_target_listener_not_a_cancellation_request() {
         )
         .unwrap();
 }
+
+#[test]
+fn internal_abort_dispatch_ignores_instance_dispatch_event() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            for (const shadowSource of [false, true]) {
+                const c = new AbortController();
+                const follow = () => new Request("http://localhost/", { signal: c.signal }).signal;
+                const first = follow(), sibling = follow(), seen = [];
+                Object.defineProperty(shadowSource ? c.signal : first, "dispatchEvent", {
+                    get() { throw Error("internal abort read public dispatchEvent"); }
+                });
+                for (const signal of [c.signal, first, sibling]) {
+                    signal.addEventListener("abort", event => seen.push(event.target));
+                }
+                c.abort(42);
+                c.abort(84);
+                if (seen.length !== 3 || seen[0] !== c.signal || seen[1] !== first ||
+                    seen[2] !== sibling || sibling.reason !== 42) {
+                    throw Error("incorrect abort delivery");
+                }
+            }
+            "#,
+            "request_signal_internal_dispatch.mjs",
+        )
+        .unwrap();
+}
