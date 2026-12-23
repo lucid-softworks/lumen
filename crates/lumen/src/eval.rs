@@ -2084,27 +2084,11 @@ impl Interp {
                     } else {
                         new_scope(Some(env.clone()))
                     };
-                    let mut v = Value::Empty;
-                    let mut last = Ok(Value::Empty);
-                    self.declare_block_lexicals(body, &body_env, true);
                     let catch_tco = self.tco_ok && finalizer.is_none();
                     let saved_tco = std::mem::replace(&mut self.tco_ok, catch_tco);
-                    for s in body {
-                        match self.exec_stmt(s, &body_env) {
-                            Ok(sv) => {
-                                if !matches!(sv, Value::Empty) {
-                                    v = sv;
-                                }
-                                last = Ok(v.clone());
-                            }
-                            Err(e) => {
-                                last = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
-                                break;
-                            }
-                        }
-                    }
+                    let result = self.exec_lexical_block(body, &body_env);
                     self.tco_ok = saved_tco;
-                    last
+                    result
                 } else {
                     Err(Abrupt::Throw(ex))
                 }

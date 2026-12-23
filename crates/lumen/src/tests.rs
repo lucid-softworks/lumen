@@ -17138,6 +17138,135 @@ fn disposable_stack_semantics() {
         "b,d,s"
     );
 }
+
+#[test]
+fn using_in_catch_block_is_disposed_on_every_tier() {
+    use crate::bytecode::Tier;
+    // `res(n)` logs its disposal; each snippet leaves the observed order in `log`.
+    const PRELUDE: &str = "var log = [];
+        function res(n) { return { [Symbol.dispose]() { log.push('d' + n); } }; }";
+    for (body, expected) in [
+        (
+            "try { throw 1; } catch { using a = res('a'); log.push('body'); }",
+            "body,da",
+        ),
+        (
+            "try { throw 1; } catch (e) { using a = res('a'); log.push(e); }",
+            "1,da",
+        ),
+        (
+            "try { throw {x: 2}; } catch ({x}) { using a = res('a'); log.push(x); }",
+            "2,da",
+        ),
+        (
+            "function f() { try { throw 1; } catch { using a = res('a'); return 'r'; } }
+             log.push(f());",
+            "da,r",
+        ),
+        (
+            "try { try { throw 1; } catch { using a = res('a'); throw 't'; } }
+             catch (e) { log.push(e); }",
+            "da,t",
+        ),
+        (
+            "for (var i = 0; i < 2; i++) {
+                 try { throw 1; } catch { using a = res(i); continue; }
+             }
+             for (;;) { try { throw 1; } catch { using b = res('b'); break; } }
+             log.push('end');",
+            "d0,d1,db,end",
+        ),
+        (
+            "try { throw 1; } catch { using a = res(1), b = res(2); using c = res(3); }",
+            "d3,d2,d1",
+        ),
+        (
+            "try { throw 1; }
+             catch { using a = res('a'); log.push('body'); }
+             finally { log.push('finally'); }",
+            "body,da,finally",
+        ),
+        (
+            "try {
+                 try { throw 1; }
+                 catch { using a = res('a'); throw 't'; }
+                 finally { log.push('finally'); }
+             } catch (e) { log.push(e); }",
+            "da,finally,t",
+        ),
+        (
+            "try { throw 1; }
+             catch { using a = res('a'); { using b = res('b'); } log.push('mid'); }",
+            "db,mid,da",
+        ),
+        (
+            "{
+                 using outer = res('o');
+                 try { throw 1; } catch { using a = res('a'); }
+                 log.push('after');
+             }",
+            "da,after,do",
+        ),
+        (
+            "try {
+                 try { throw 1; }
+                 catch {
+                     using a = { [Symbol.dispose]() { throw 'dispose'; } };
+                     throw 'body';
+                 }
+             } catch (e) { log.push(e.name, e.error, e.suppressed); }",
+            "SuppressedError,dispose,body",
+        ),
+        // The neighbouring clause bodies that may hold a `using`: `finally`, and a block in `case`.
+        (
+            "try {} finally { using a = res('a'); log.push('body'); }",
+            "body,da",
+        ),
+        (
+            "switch (1) { case 1: { using a = res('a'); log.push('body'); } }",
+            "body,da",
+        ),
+    ] {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let src = format!("{PRELUDE} (function () {{ {body} }})(); log.join()");
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            match engine.eval(&src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, expected, "{tier:?}: {body}"),
+                Completion::Throw { name, message } => {
+                    panic!("{tier:?}: {body}: {name}: {message}")
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn await_using_in_catch_block_is_disposed_on_every_tier() {
+    use crate::bytecode::Tier;
+    let setup = "var log = [];
+        function res(n) {
+            return { async [Symbol.asyncDispose]() { await 0; log.push('d' + n); } };
+        }
+        (async function () {
+            try { throw 1; }
+            catch { await using a = res(1), b = res(2); log.push('body'); }
+            finally { log.push('finally'); }
+        })();";
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        // The jobs drain after the first eval; the second reads the finished log.
+        engine.eval(setup, false).expect("parse");
+        match engine.eval("log.join()", false).expect("parse") {
+            Completion::Value(v) => assert_eq!(v, "body,d2,d1,finally", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
 #[test]
 fn proxy_forwarding_and_newtarget() {
     // for-of over a proxy of an array
