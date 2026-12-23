@@ -8146,7 +8146,9 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     let Value::Str(key) = &*base.add(3) else {
                         unreachable!("hasOwn intrinsic key guard")
                     };
-                    Ok(Value::Bool(o.borrow().props.contains(key.as_str())))
+                    crate::builtins::has_own_property(i, o, key.as_str())
+                        .map(Value::Bool)
+                        .map_err(Abrupt::Throw)
                 }
                 INTRINSIC_FUNCTION_CALL => {
                     // `target.call(thisArg, arg)`: transfer thisArg + the single forwarded argument
