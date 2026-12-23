@@ -205,13 +205,37 @@
 
   // --- augment the global console into the module object ---------------------------------------
   // Node's `console` module *is* the global console (`require('console') === globalThis.console`).
+  // Keep the realm's process even if a script replaces the global. Resolve
+  // write at emission time so stream interceptors still see each line.
+  const proc = process;
   const g = globalThis.console;
-  Object.defineProperty(g, kOut, { value: (s) => process.stdout.write(s + "\n"), configurable: true });
-  Object.defineProperty(g, kErr, { value: (s) => process.stderr.write(s + "\n"), configurable: true });
+  Object.defineProperty(g, kOut, { value: (s) => proc.stdout.write(s + "\n"), configurable: true });
+  Object.defineProperty(g, kErr, { value: (s) => proc.stderr.write(s + "\n"), configurable: true });
   Object.defineProperty(g, kIndent, { value: "", writable: true, configurable: true });
   const define = (name, value) =>
     Object.defineProperty(g, name, { value, writable: true, enumerable: true, configurable: true });
-  for (const name of Object.keys(methods)) define(name, methods[name].bind(g));
+  // Plain arguments need no inspection. Capture the intrinsic for logging
+  // during shutdown or rejection handling after globals have been replaced.
+  const stringify = String;
+  const isPlain = (value) => {
+    const type = typeof value;
+    return type === "string" || type === "boolean" || value == null || (type === "number" && !Object.is(value, -0));
+  };
+  for (const name of Object.keys(methods)) {
+    if (!["log", "info", "debug", "warn", "error"].includes(name)) {
+      define(name, methods[name].bind(g));
+      continue;
+    }
+    const sink = name === "warn" || name === "error" ? kErr : kOut;
+    define(name, function (...args) {
+      const hasFormat = args.length > 1 && typeof args[0] === "string" && args[0].includes("%");
+      if (!hasFormat && !g[kIndent] && args.every(isPlain)) {
+        g[sink](args.map(stringify).join(" "));
+      } else {
+        g[sink](withIndent(g, fmt(args)));
+      }
+    });
+  }
   define("Console", Console);
   // `console.context([label])` returns a fresh Console over this process's stdout/stderr.
   define("context", (_label) => new Console(process.stdout, process.stderr));

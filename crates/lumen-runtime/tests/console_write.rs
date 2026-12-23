@@ -22,3 +22,21 @@ fn global_console_uses_current_stream_methods() {
         if (JSON.stringify(lines) !== JSON.stringify(expected)) throw Error(JSON.stringify(lines));
     "#, "console_write.mjs").unwrap();
 }
+
+#[test]
+fn replaced_globals_do_not_bypass_an_installed_writer() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const out = process.stdout;
+            let line;
+            out.write = chunk => { line = chunk; return true; };
+            globalThis.process = {};
+            globalThis.String = () => { throw Error("replaced String"); };
+            console.log("exit", 1, true, null, undefined);
+            if (line !== "exit 1 true null undefined\n") throw Error("missing output");
+            "#,
+            "console_replaced_globals.mjs",
+        )
+        .unwrap();
+}
