@@ -1255,7 +1255,7 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::fasthash::FastMap<&'static str, Value>>,
     pub(crate) realm_host_resources: crate::fasthash::FastMap<
         usize,
-        std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+        crate::fasthash::FastMap<std::any::TypeId, Rc<dyn std::any::Any>>,
     >,
     /// Original Promise constructor, resolve, prototype, then and species getter.
     pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 5],
@@ -2447,6 +2447,9 @@ impl Interp {
         }
     }
 
+    // Both keys are engine-controlled. Use the same fast hashing as the other
+    // realm registries and keep a single owner for replacement and retirement.
+    #[inline]
     pub fn realm_resource_for_host<T: 'static>(&self, global: &Value) -> Option<Rc<T>> {
         self.realm_host_resources
             .get(&self.object_addr(global)?)?
@@ -10081,6 +10084,61 @@ mod gc_tests {
     use super::*;
 
     #[test]
+    fn host_resources_follow_explicit_globals_types_and_replacement() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let main = i.global_this();
+        let child = i.create_realm();
+        let original = Rc::new(1u32);
+        let weak = Rc::downgrade(&original);
+        i.set_realm_resource_for_host(&main, original);
+        assert_eq!(i.realm_resource_for_host::<u32>(&main).as_deref(), Some(&1));
+        assert!(i.realm_resource_for_host::<u32>(&child).is_none());
+        assert!(i.realm_resource_for_host::<i32>(&main).is_none());
+        assert!(i.realm_resource_for_host::<u32>(&Value::Null).is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(2u32));
+        assert!(weak.upgrade().is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(3i32));
+        i.set_realm_resource_for_host(&child, Rc::new(4u32));
+
+        fn reader(i: &Interp) -> Value {
+            i.new_native_fn(
+                "read",
+                0,
+                Rc::new(|i, _, args| {
+                    let active = i.global_this();
+                    let global = args.first().unwrap_or(&active);
+                    let value = i.realm_resource_for_host::<u32>(global).unwrap();
+                    Ok(Value::Num(*value as f64))
+                }),
+            )
+        }
+        let parent = i.snapshot_realm();
+        let parent_reader = reader(i);
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        assert!(i.member_set(&child, "read", reader(i)).is_ok());
+        assert!(i.member_set(&child, "parentRead", parent_reader).is_ok());
+        assert!(i.member_set(&child, "parentGlobal", main.clone()).is_ok());
+        i.restore_realm(&parent);
+        let result = i.eval_in_realm(
+            &child,
+            "1000*read() + 100*parentRead() + 10*read(parentGlobal) + read()",
+        );
+        assert!(matches!(result, Ok(Value::Num(4224.0))));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&i.global_this())
+                .as_deref(),
+            Some(&2)
+        );
+        assert_eq!(i.realm_resource_for_host::<i32>(&main).as_deref(), Some(&3));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&child).as_deref(),
+            Some(&4)
+        );
+    }
+
+    #[test]
     fn escaped_function_retains_retired_realm_until_release() {
         let mut engine = crate::Engine::new();
         let i = &mut engine.interp;
@@ -10093,6 +10151,10 @@ mod gc_tests {
             .ok()
             .unwrap();
         i.retire_realm_for_host(&child);
+        assert_eq!(
+            i.realm_resource_for_host::<i32>(&child).as_deref(),
+            Some(&42)
+        );
         drop(child);
         i.gc_collect();
         assert!(weak.upgrade().is_some());
