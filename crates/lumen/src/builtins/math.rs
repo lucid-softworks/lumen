@@ -295,18 +295,14 @@ pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Valu
 }
 
 pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
-    let mut nums = Vec::with_capacity(a.len());
-    for v in a {
-        nums.push(ab(i.to_number(v))?);
-    }
     let mut m = f64::NEG_INFINITY;
-    for &n in &nums {
-        if n.is_nan() {
-            return Ok(Value::Num(f64::NAN));
-        }
+    for v in a {
+        // Keep coercing left to right after NaN: a later conversion can throw.
+        let n = ab(i.to_number(v))?;
         if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
             m = n;
+        } else if n.is_nan() {
+            m = f64::NAN;
         }
     }
     Ok(Value::Num(m))
