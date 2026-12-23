@@ -9,11 +9,15 @@ fn request_byob() {
               const reader = request.body.getReader({mode:"byob"});
               const buf = new Uint8Array(5);
               const first = await reader.read(buf.subarray(1,3));
-              const second = await reader.read(buf.subarray(3));
+              if (buf.byteLength !== 0 || first.done || first.value.length !== 2) throw Error("first read");
+              // Each read transfers the entire buffer, including bytes outside the requested view.
+              const second = await reader.read(new Uint8Array(first.value.buffer, 3));
+              if (first.value.byteLength !== 0 || second.done || second.value.length !== 1) throw Error("second read");
+              const bytes = new Uint8Array(second.value.buffer);
               const end = await reader.read(new Uint8Array(1));
-              if (!request.bodyUsed || first.done || first.value.length !== 2 || second.value.length !== 1 ||
-                  !end.done || end.value.length !== 0 || buf.join() !== "0,97,98,99,0") throw Error("BYOB");
-              return new TextDecoder().decode(buf.subarray(1,4));
+              if (!request.bodyUsed || !end.done || end.value.length !== 0 ||
+                  bytes.join() !== "0,97,98,99,0") throw Error("BYOB");
+              return new TextDecoder().decode(bytes.subarray(1,4));
             }
             const request = new Request("http://localhost/", {method:"POST", body:"abc"});
             const clone = request.clone();

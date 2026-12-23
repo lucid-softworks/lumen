@@ -61,11 +61,11 @@ impl Sha512 {
             compress_sha512(&mut self.state, &self.tail);
             data = &data[take..];
         }
-        let mut chunks = data.chunks_exact(128);
-        for chunk in &mut chunks {
+        let (chunks, remainder) = data.as_chunks::<128>();
+        for chunk in chunks {
             compress_sha512(&mut self.state, chunk);
         }
-        self.tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        self.tail[..remainder.len()].copy_from_slice(remainder);
     }
 
     pub fn finish_base64(self) -> String {
@@ -83,7 +83,7 @@ impl Sha512 {
         self.tail[112..].copy_from_slice(&(self.len * 8).to_be_bytes());
         compress_sha512(&mut self.state, &self.tail);
         let mut out = [0; 64];
-        for (o, v) in out.chunks_exact_mut(8).zip(self.state) {
+        for (o, v) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.state) {
             o.copy_from_slice(&v.to_be_bytes());
         }
         out
@@ -92,8 +92,8 @@ impl Sha512 {
 
 fn compress_sha512(h: &mut [u64; 8], block: &[u8]) {
     let mut w = [0u64; 80];
-    for (i, c) in block.chunks_exact(8).enumerate() {
-        w[i] = u64::from_be_bytes(c.try_into().unwrap());
+    for (i, c) in block.as_chunks::<8>().0.iter().enumerate() {
+        w[i] = u64::from_be_bytes(*c);
     }
     for i in 16..80 {
         let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
@@ -206,8 +206,8 @@ impl Blake2b {
 
     fn compress(&mut self, block: &[u8; 128], last: bool) {
         let mut m = [0u64; 16];
-        for (i, c) in block.chunks_exact(8).enumerate() {
-            m[i] = u64::from_le_bytes(c.try_into().unwrap());
+        for (i, c) in block.as_chunks::<8>().0.iter().enumerate() {
+            m[i] = u64::from_le_bytes(*c);
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(&self.h);
@@ -308,14 +308,14 @@ impl Block {
     fn from_bytes(bytes: &[u8]) -> Block {
         debug_assert_eq!(bytes.len(), 1024);
         let mut b = Block::ZERO;
-        for (w, c) in b.0.iter_mut().zip(bytes.chunks_exact(8)) {
-            *w = u64::from_le_bytes(c.try_into().unwrap());
+        for (w, c) in b.0.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *w = u64::from_le_bytes(*c);
         }
         b
     }
     fn to_bytes(self) -> [u8; 1024] {
         let mut out = [0u8; 1024];
-        for (c, w) in out.chunks_exact_mut(8).zip(self.0) {
+        for (c, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
             c.copy_from_slice(&w.to_le_bytes());
         }
         out
@@ -444,7 +444,7 @@ impl Argon2Instance<'_> {
         }
         for i in start..self.seg_len {
             let curr = lane * self.lane_len + slice * self.seg_len + i;
-            let prev = if curr % self.lane_len == 0 {
+            let prev = if curr.is_multiple_of(self.lane_len) {
                 curr + self.lane_len - 1
             } else {
                 curr - 1
@@ -683,7 +683,7 @@ pub fn bcrypt_raw(password: &[u8], salt: &[u8; 16], cost: u32) -> [u8; 23] {
         }
     }
     let mut full = [0u8; 24];
-    for (chunk, w) in full.chunks_exact_mut(4).zip(cdata) {
+    for (chunk, w) in full.as_chunks_mut::<4>().0.iter_mut().zip(cdata) {
         chunk.copy_from_slice(&w.to_be_bytes());
     }
     let mut out = [0u8; 23];
@@ -1320,7 +1320,7 @@ mod tests {
             associated_data: vec![4; 12],
         };
         assert_eq!(
-            hex(&argon2_hash(&vec![1; 32], &vec![2; 16], &params)),
+            hex(&argon2_hash(&[1; 32], &[2; 16], &params)),
             "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
         );
     }

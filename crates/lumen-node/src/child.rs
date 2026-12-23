@@ -118,6 +118,21 @@ fn apply_environment(ctx: &mut Ctx, command: &mut Command, env_pairs: &Value) ->
     Ok(())
 }
 
+fn command_args(command: &mut Command, args: &[String], verbatim: Option<&Value>) {
+    // cmd /s /c consumes the outer quotes itself. CRT escaping changes their meaning.
+    #[cfg(windows)]
+    if matches!(verbatim, Some(Value::Bool(true))) {
+        use std::os::windows::process::CommandExt;
+        for arg in args {
+            command.raw_arg(arg);
+        }
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = verbatim;
+    command.args(args);
+}
+
 fn build_command(
     ctx: &mut Ctx,
     cmd: &str,
@@ -129,7 +144,7 @@ fn build_command(
     let stdio = read_string_array(ctx, args.get(4).unwrap_or(&Value::Undefined))?;
 
     let mut command = Command::new(cmd);
-    command.args(&arg_list);
+    command_args(&mut command, &arg_list, args.get(7));
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -492,6 +507,35 @@ fn op_close_stdin(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Undefined)
 }
 
+fn sync_stdio(ctx: &mut Ctx, name: &str, index: u32) -> Result<Stdio, Value> {
+    let Some(raw) = name.strip_prefix("fd:") else {
+        return Ok(stdio_for(name));
+    };
+    let fd = raw
+        .parse::<u32>()
+        .map_err(|_| ctx.make_error("TypeError", "invalid stdio fd"))?;
+    if fd == index {
+        return Ok(Stdio::inherit());
+    }
+    if fd < 3 {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            let copy = match fd {
+                0 => std::io::stdin().as_fd().try_clone_to_owned(),
+                1 => std::io::stdout().as_fd().try_clone_to_owned(),
+                _ => std::io::stderr().as_fd().try_clone_to_owned(),
+            };
+            return copy
+                .map(Stdio::from)
+                .map_err(|e| ctx.make_error("Error", e.to_string()));
+        }
+        #[cfg(not(unix))]
+        return Err(ctx.make_error("Error", "redirecting standard descriptors requires Unix"));
+    }
+    lumen_fs::clone_for_stdio(ctx, fd, index != 0).map(Stdio::from)
+}
+
 /// `(cmd, argsArray, inputBytesOrNull, cwd, stdio, envPairs) -> { stdout, stderr, status }`. Synchronous: spawns,
 /// writes optional stdin, waits, and captures output — for `execFileSync`/`spawnSync`/`execSync`.
 fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
@@ -506,11 +550,11 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     let mode = |index: usize| stdio.get(index).map_or("pipe", String::as_str);
     let mut command = Command::new(&cmd);
     apply_environment(ctx, &mut command, args.get(5).unwrap_or(&Value::Undefined))?;
+    command_args(&mut command, &arg_list, args.get(6));
     command
-        .args(&arg_list)
-        .stdin(stdio_for(mode(0)))
-        .stdout(stdio_for(mode(1)))
-        .stderr(stdio_for(mode(2)));
+        .stdin(sync_stdio(ctx, mode(0), 0)?)
+        .stdout(sync_stdio(ctx, mode(1), 1)?)
+        .stderr(sync_stdio(ctx, mode(2), 2)?);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

@@ -99,7 +99,7 @@ const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
 
 // Clones share the read promise at their current position. A branch only
-// retains chunks that it has not passed yet. No reads start until pull().
+// retains chunks that it has not passed yet. Observing closed can also start a read.
 function networkStream(owner) {
   let pending = Promise.resolve();
   const signal = owner[kNetwork].signal;
@@ -114,7 +114,40 @@ function networkStream(owner) {
     owner[kNetwork] = null;
     if (cursor && !cursor.shared && !cursor.result) cursor.read();
   }
+  function readCursor(cursor) {
+    if (!cursor.result) {
+      cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
+        [bytes, read ? {read, signal, shared: cursor.shared} : null]);
+    }
+    return cursor.result;
+  }
   return new ReadableStream({
+    // Observe transport errors without disturbing the body or stealing a
+    // chunk from read(). Bound speculative reads when nobody consumes it.
+    async [kWatchClosed](controller) {
+      let cursor = owner[kNetwork];
+      let budget = 64 * 1024;
+      try {
+        while (cursor && budget > 0) {
+          const [bytes, next] = await readCursor(cursor);
+          if (!owner[kNetwork]) {
+            if (next && !next.shared && !next.result) next.read();
+            return;
+          }
+          if (!next && !bytes.length && owner[kNetwork] === cursor) {
+            detach();
+            controller.close();
+          }
+          budget -= bytes.length;
+          cursor = next;
+        }
+      } catch (error) {
+        if (!owner[kNetwork]) return;
+        detach();
+        owner[kNetwork] = null;
+        controller.error(error);
+      }
+    },
     start(controller) {
       if (!signal) return;
       onAbort = () => {
@@ -130,11 +163,7 @@ function networkStream(owner) {
         const cursor = owner[kNetwork];
         if (!cursor) return;
         try {
-          if (!cursor.result) {
-            cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
-              [bytes, read ? {read, signal, shared: cursor.shared} : null]);
-          }
-          const [bytes, next] = await cursor.result;
+          const [bytes, next] = await readCursor(cursor);
           if (!owner[kNetwork]) {
             // Cancellation may race with the native read returning a continuation.
             if (next && !next.shared) next.read();
@@ -607,7 +636,23 @@ function fetch(input, init = {}) {
     // Set transport defaults on fetch's private Request, not the caller's Headers.
     if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
     request.headers.set("sec-fetch-mode", request[kRequestMode]);
-    const headerPairs = request.headers._pairs();
+    let headerPairs = request.headers._pairs();
+    const names = init?.[Symbol.for("lumen.http.headerNames")];
+    if (names) {
+      // Node preserves insertion order and spelling. Keep values from the
+      // validated Request and leave the public Headers iterator sorted.
+      const remaining = new Map(headerPairs);
+      headerPairs = [];
+      for (const original of names) {
+        const name = String(original);
+        const key = normalizeHeaderName(name);
+        if (remaining.has(key)) {
+          headerPairs.push([name, remaining.get(key)]);
+          remaining.delete(key);
+        }
+      }
+      headerPairs.push(...remaining);
+    }
     let bodyBytes;
     try {
       request._materialize(); // drain a deferred stream body now that we're actually sending
@@ -658,9 +703,10 @@ function fetch(input, init = {}) {
       };
       const decode = value => typeof value === "string" ? value : new TextDecoder().decode(value);
       try {
-        const url = new URL(request.url);
+        // A dispatcher receives the request target on the wire, including any empty query.
+        const { origin, path, query } = __url.parse(request.url, undefined);
         dispatcher.dispatch({
-          origin: url.origin, path: url.pathname + url.search, method: request.method,
+          origin, path: path + query, method: request.method,
           headers: headerPairs.flat(), body: bodyBytes,
         }, {
           onConnect(abort) {
@@ -706,6 +752,20 @@ function fetch(input, init = {}) {
       return;
     }
 
+    if (request.url.startsWith("blob:")) {
+      const blob = resolveBlobURL(request.url);
+      if (!blob || request.method !== "GET") {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(new TypeError("Invalid Blob URL or request method"));
+        return;
+      }
+      const response = new Response(blob, {headers: {"content-length": String(blob.size)}});
+      response.url = request.url;
+      complete(response);
+      return;
+    }
+    const env = globalThis.process?.env;
+    const proxy = env?.NODE_USE_ENV_PROXY === "1" && (env.http_proxy || env.HTTP_PROXY);
     __http.request(
       request.method,
       request.url,
@@ -729,7 +789,9 @@ function fetch(input, init = {}) {
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
       },
-      init?.[Symbol.for("lumen.http.connectAddress")]
+      init?.[Symbol.for("lumen.http.connectAddress")],
+      proxy,
+      proxy && (env.no_proxy ?? env.NO_PROXY ?? "")
     );
   });
 }

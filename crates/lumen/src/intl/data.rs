@@ -6,9 +6,14 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     // (decimal, group, (primary_group, secondary_group))
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
-        ("de", _) | ("es", "ES") | ("it", _) | ("nl", _) | ("da", _) | ("id", _) | ("tr", _) => {
-            (",", ".", (3, 3))
-        }
+        ("ku", _)
+        | ("de", _)
+        | ("es", "ES")
+        | ("it", _)
+        | ("nl", _)
+        | ("da", _)
+        | ("id", _)
+        | ("tr", _) => (",", ".", (3, 3)),
         // European Portuguese groups with a no-break space; Brazilian uses ".".
         ("pt", "PT") => (",", "\u{00a0}", (3, 3)),
         // Polish groups with a plain no-break space (U+00A0) and applies minimumGroupingDigits=2.
@@ -36,10 +41,11 @@ pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
 pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     const COMMA: [&str; 4] = ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"];
     const SPACE: [&str; 4] = ["{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"];
-    // The `unit` type: narrow is space-joined everywhere; short/long is comma-joined, except a few
-    // languages (Spanish) whose `unit-long` uses the conjunction form.
+    // Most unit lists here use a space for narrow and a comma for short/long.
     if kind == "unit" {
         return match (lang, style) {
+            ("ja", "narrow") => ["{0}{1}"; 4],
+            ("ja", "short" | "long") => SPACE,
             (_, "narrow") => SPACE,
             // Spanish unit lists: the 2-item form uses "y", but 3+ item lists are comma-joined in
             // short (only `long` keeps "y" before the final item).

@@ -41,6 +41,24 @@ fn proxy_without_own_keys_trap_lists_typed_array_indices() {
             const copy = { ...q };
             assert(copy[0] === 7 && copy[2] === 9 && copy.extra === 1 && copy[sym] === 2, "copy");
 
+            const b = new Uint8Array(1);
+            b["01"] = 2;
+            b["+1"] = 3;
+            const rb = new Proxy(b, {});
+            assert(
+                JSON.stringify(Reflect.ownKeys(rb)) === '["0","01","+1"]',
+                "non-canonical numeric keys stay ordinary expandos"
+            );
+            assert(
+                JSON.stringify(Object.keys(rb)) === '["0","01","+1"]',
+                "enumeration keeps non-canonical expandos"
+            );
+            const spreadB = { ...rb };
+            assert(
+                spreadB[0] === 0 && spreadB["01"] === 2 && spreadB["+1"] === 3,
+                "spread retains non-canonical expandos"
+            );
+
             let ownKeysCalls = 0;
             const trapped = new Proxy(new Uint8Array([5]), {
                 ownKeys(target) {

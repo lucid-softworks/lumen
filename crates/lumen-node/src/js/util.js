@@ -18,11 +18,27 @@ function inspect(value, opts) {
   return formatValue(value, options, new Set(), 0);
 }
 inspect.custom = Symbol.for("nodejs.util.inspect.custom");
-inspect.defaultOptions = { depth: 2, maxArrayLength: 100 };
+inspect.defaultOptions = { depth: 2, maxArrayLength: 100, breakLength: 80 };
 
 function normalizeInspectOptions(opts) {
-  if (typeof opts === "boolean") return { depth: 2, showHidden: opts, colors: false, maxArrayLength: 100 };
-  return { depth: 2, showHidden: false, colors: false, maxArrayLength: 100, ...(opts || {}) };
+  return { ...inspect.defaultOptions, showHidden: false, colors: false,
+    ...(typeof opts === "boolean" ? {showHidden: opts} : opts || {}) };
+}
+
+function formatContainer(open, items, close, options, depth) {
+  if (!items.length) return open + close;
+  const line = open + " " + items.join(", ") + " " + close;
+  if (options.compact !== false && !line.includes("\n") && line.length + depth * 2 <= options.breakLength)
+    return line;
+  const indent = "  ".repeat(depth);
+  const next = "\n" + indent + "  ";
+  return open + next + items.join("," + next) + "\n" + indent + close;
+}
+
+function propertyLabel(object, key, options) {
+  if (typeof key === "symbol") return `[${key.toString()}]`;
+  if (options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key)) return `[${key}]`;
+  return /^[A-Za-z_$][\w$]*$/.test(key) ? key : quoteString(key);
 }
 
 const stringEscapes = { "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r", "\\": "\\\\", "'": "\\'" };
@@ -206,16 +222,11 @@ function formatValue(value, options, seen, depth) {
     if (typedArray || Array.isArray(value)) {
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
       const items = formatEntries(value, limit, options, seen, depth + 1);
-      for (const key of Object.keys(value)) {
-        if (isArrayIndex(key) && Number(key) < value.length) continue;
-        const descriptor = Object.getOwnPropertyDescriptor(value, key);
-        if (!descriptor) continue;
-        const label = /^[A-Za-z_$][\w$]*$/.test(key) ? key : "'" + key.replace(/'/g, "\\'") + "'";
-        const text = "value" in descriptor ? formatValue(descriptor.value, options, seen, depth + 1)
-          : descriptor.get ? "[Getter]" : "[Setter]";
-        items.push(label + ": " + text);
+      for (const key of options.showHidden ? Reflect.ownKeys(value) : Object.keys(value)) {
+        if (typeof key === "string" && isArrayIndex(key) && Number(key) < value.length) continue;
+        items.push(propertyLabel(value, key, options) + ": " + formatProperty(value, key, options, seen, depth + 1));
       }
-      const list = items.length === 0 ? "[]" : `[ ${items.join(", ")} ]`;
+      const list = formatContainer("[", items, "]", options, depth);
       return typedArray ? `${constructorName(value)}(${value.length}) ${list}` : list;
     }
     let mapSize;
@@ -256,10 +267,10 @@ function formatValue(value, options, seen, depth) {
     const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
     if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
     const items = keys.map((k) => {
-      const label = typeof k === "symbol" ? `[${k.toString()}]` : /^[A-Za-z_$][\w$]*$/.test(k) ? k : quoteString(k);
+      const label = propertyLabel(value, k, options);
       return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
     });
-    return `${prefix}{ ${items.join(", ")} }`;
+    return formatContainer(prefix + "{", items, "}", options, depth);
   } finally {
     seen.delete(value);
   }
@@ -806,11 +817,38 @@ function transferableAbortSignal(signal) {
 }
 
 // ---- getCallSites -----------------------------------------------------------------------------
-// lumen carries no per-frame source information (see preamble.js), so there are no observable call
-// sites to report; return an empty list rather than fabricated frames.
-
-function getCallSites() {
-  return [];
+function getCallSites(count = 10, options = {}) {
+  if (count !== null && typeof count === "object") {
+    options = count;
+    count = 10;
+  }
+  if (typeof count !== "number") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "frameCount must be a number");
+  if (!Number.isInteger(count) || count < 1 || count > 200) {
+    throw codedError(RangeError, "ERR_OUT_OF_RANGE", "frameCount must be an integer between 1 and 200");
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+  }
+  const sourceMap = options.sourceMap;
+  if (sourceMap !== undefined && typeof sourceMap !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.sourceMap must be a boolean");
+  }
+  // Keep capture independent of Error.prepareStackTrace and Error.stackTraceLimit.
+  // Reflection exposes function names but no source offsets or script IDs.
+  const names = __node.stackFrameNames(getCallSites, count);
+  // A top-level eval or module has no enclosing function activation.
+  if (!names.length) names.push(null);
+  return names.map(name => {
+    const site = makeCallSite(name);
+    return Object.assign(Object.create(null), {
+      functionName: name ?? "",
+      scriptId: "0",
+      scriptName: site.getFileName(),
+      lineNumber: site.getLineNumber(),
+      columnNumber: site.getColumnNumber(),
+      column: site.getColumnNumber(),
+    });
+  });
 }
 const getCallSite = getCallSites;
 

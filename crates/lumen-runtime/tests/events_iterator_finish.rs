@@ -31,8 +31,6 @@ fn events_on_settles_all_pending_next_calls_after_error() {
             "events-iterator-finish.mjs",
         )
         .unwrap();
-    assert!(
-        matches!(module.get("default").unwrap(), Value::Str(s)
-            if &*s == "rejected,done,done|done|0|0")
-    );
+    assert!(matches!(module.get("default").unwrap(), Value::Str(s)
+            if &*s == "rejected,done,done|done|0|0"));
 }

@@ -1,4 +1,3 @@
-#![cfg(feature = "embed")]
 use lumen::{bytecode::Tier, Completion, Engine};
 
 fn eval(engine: &mut Engine, source: &str) -> String {

@@ -23,7 +23,7 @@ function escapeRegexLiteral(ch) {
 // groups (`/` for pathname → `[^/]+?`, none elsewhere → `[^...]` becomes `.+?` style via `.`).
 function compileComponent(pattern, segmentSep) {
   if (pattern === undefined || pattern === "*") {
-    return { regex: /^.*$/su, names: pattern === "*" ? ["0"] : [] };
+    return { regex: /^(.*)$/su, names: ["0"] };
   }
   const names = [];
   let out = "^";
@@ -48,6 +48,7 @@ function compileComponent(pattern, segmentSep) {
   };
   while (i < pattern.length) {
     const c = pattern[i];
+    const start = out.length;
     if (c === ":") {
       let j = i + 1;
       let name = "";
@@ -94,6 +95,12 @@ function compileComponent(pattern, segmentSep) {
       out += escapeRegexLiteral(c);
       i++;
     }
+    if ((c === ":" || c === "(" || c === "*") && pattern[i] === "?") {
+      // The preceding slash belongs to the optional pathname segment.
+      const prefix = segmentSep === "/" && out[start - 1] === "/" ? start - 1 : start;
+      out = out.slice(0, prefix) + "(?:" + out.slice(prefix) + ")?";
+      i++;
+    }
   }
   out += "$";
   return { regex: new RegExp(out, "su"), names };
@@ -115,12 +122,23 @@ function componentsFromInput(input, baseURL) {
     out.hash = str.slice(hashIdx + 1);
     str = str.slice(0, hashIdx);
   }
-  const searchIdx = str.indexOf("?");
+  // A question mark after a group modifies that group. Ignore delimiters
+  // inside custom expressions and escaped characters.
+  let searchIdx = -1, depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === "\\") { i++; continue; }
+    if (str[i] === "(") depth++;
+    else if (str[i] === ")") depth--;
+    else if (!depth && str[i] === "?" && !/([)}*]|:[A-Za-z_][A-Za-z0-9_]*)$/.test(str.slice(0, i))) {
+      searchIdx = i;
+      break;
+    }
+  }
   if (searchIdx >= 0) {
     out.search = str.slice(searchIdx + 1);
     str = str.slice(0, searchIdx);
   }
-  const protoMatch = /^([^:/?#]+):\/\//.exec(str);
+  const protoMatch = /^(:?[^:/?#]+):\/\//.exec(str);
   if (protoMatch) {
     out.protocol = protoMatch[1];
     str = str.slice(protoMatch[0].length);
@@ -136,8 +154,10 @@ function componentsFromInput(input, baseURL) {
       if (colon >= 0) out.password = cred.slice(colon + 1);
       hostport = authority.slice(at + 1);
     }
-    const pColon = hostport.lastIndexOf(":");
-    if (pColon >= 0 && !hostport.slice(pColon + 1).includes("(")) {
+    // In "::port" the second colon introduces the capture name.
+    const portMatch = /:(:[A-Za-z_][A-Za-z0-9_]*(?:\(.*\))?\??|[0-9]+|\*)$/.exec(hostport);
+    const pColon = portMatch ? portMatch.index : -1;
+    if (pColon > 0) {
       out.hostname = hostport.slice(0, pColon);
       out.port = hostport.slice(pColon + 1);
     } else {
@@ -217,7 +237,7 @@ class URLPattern {
 
 function collectGroups(names, match, groups, _component) {
   for (let g = 0; g < names.length; g++) {
-    groups[names[g]] = match[g + 1] !== undefined ? match[g + 1] : "";
+    groups[names[g]] = match[g + 1];
   }
 }
 

@@ -86,6 +86,8 @@ export async function handleClaims({ repository, issue, comment, pull_request: p
   if (user && user.type !== 'User') return;
   const repo = { owner: repository.owner.login, repo: repository.name };
   const api = github.rest.issues;
+  // Replaying a successful POST after a lost response can duplicate a reservation.
+  const postComment = params => api.createComment({ ...params, request: { retries: 0 } });
   const targets = pr ? closingIssues(github, repo, pr.number) : [issue.number];
   let count;
   for await (const number of targets) {
@@ -115,13 +117,13 @@ export async function handleClaims({ repository, issue, comment, pull_request: p
 
     if (assigned || (mine && pr)) continue;
     if (taken || (held && !mine)) {
-      if (!pr) await api.createComment({ ...target, body: 'This issue is already claimed.' });
+      if (!pr) await postComment({ ...target, body: 'This issue is already claimed.' });
       continue;
     }
     if (!mine) {
       count ??= await openClaims(github, repo, user);
       if (count >= limit) {
-        await api.createComment({
+        await postComment({
           ...repo, issue_number: pr?.number ?? number,
           body: `@${user.login}, you've reached the limit of ${limit} open issues. Use \`/unclaim\` on one before claiming more.`,
         });
@@ -139,7 +141,7 @@ export async function handleClaims({ repository, issue, comment, pull_request: p
     if (updated?.assignees.some(person => person.id === user.id)) {
       if (mine) await clear();
     } else if (!mine) {
-      await api.createComment({
+      await postComment({
         ...target,
         body: `<!-- lumen-claim:${user.id} -->\nClaimed by @${user.login}. Comment \`/claim\` here to retry assignment or \`/unclaim\` to release the issue.`,
       });

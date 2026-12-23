@@ -68,7 +68,7 @@ fn values_are_joined_and_inspected() {
         assert.strictEqual(logged(["a\nb", -0]), "[ 'a\\nb', -0 ]");
         assert.strictEqual(logged(new Uint8Array([1, 2])), "Uint8Array(2) [ 1, 2 ]");
         assert.strictEqual(logged({ [Symbol("k")]: 1 }), "{ [Symbol(k)]: 1 }");
-        assert.ok(logged(Array(120).fill(0)).endsWith("0, ... 20 more items ]"));
+        assert.ok(logged(Array(120).fill(0)).endsWith("0,\n  ... 20 more items\n]"));
         assert.strictEqual(logged([1, , 3, , ,]), "[ 1, <1 empty item>, 3, <2 empty items> ]");
         assert.strictEqual(logged(Object.assign([, 2], { 1.5: "x" })), "[ <1 empty item>, 2, '1.5': 'x' ]");
     "#);
@@ -92,7 +92,7 @@ fn printing_an_object_does_not_run_its_getters() {
         assert.strictEqual(logged(withGetter(new Uint8Array(1), "constructor", { enumerable: false })), "Uint8Array(1) [ 0 ]");
         assert.strictEqual(logged(withGetter([], 0)), "[ [Getter] ]");
         assert.strictEqual(logged(withGetter([1, 2], 1, { set() {} })), "[ 1, [Getter/Setter] ]");
-        assert.ok(logged(withGetter(Array(150).fill(0), 1)).startsWith("[ 0, [Getter], 0, "));
+        assert.ok(logged(withGetter(Array(150).fill(0), 1)).startsWith("[\n  0,\n  [Getter],\n  0,"));
         assert.ok(logged(withGetter(new Error("message"), "stack")).includes("Error: message"));
 
         class Loud extends Date { getTime() { return ran(); } toISOString() { return ran(); } }
@@ -162,7 +162,7 @@ fn custom_inspect_methods_are_called_like_in_node() {
         assert.strictEqual(logged(returning({ id: 1, name: "x" })), "{ id: 1, name: 'x' }");
         assert.strictEqual(logged({ k: returning("x") }), "{ k: x }");
         assert.strictEqual(logged(returning(undefined), returning(null), returning(-0)), "undefined null -0");
-        assert.ok(logged({ a: 1, [custom]() { return this; } }).startsWith("{ a: 1, "));
+        assert.ok(logged({ a: 1, [custom]() { return this; } }).startsWith("{\n  a: 1,\n  "));
         assert.strictEqual(logged(class { static [custom]() { return "static"; } }), "static");
 
         // The method still sees the proxy it was called on.

@@ -16,7 +16,7 @@ const FAIL: Pair = Pair {
 // Tagged offsets refer only to previously initialized allocations below
 // the cursor. String headers store byte counts, and their bytes never
 // change. Returned slices must not escape the current helper invocation.
-unsafe fn bytes<'a>(base: *const u8, x: i64, buf: &'a mut [u8; 24]) -> Option<&'a [u8]> {
+unsafe fn bytes(base: *const u8, x: i64, buf: &mut [u8; 24]) -> Option<&[u8]> {
     if x >> 32 == STRING >> 32 {
         let p = base.add(x as u32 as usize);
         return Some(std::slice::from_raw_parts(

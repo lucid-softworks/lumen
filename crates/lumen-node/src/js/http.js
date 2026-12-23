@@ -222,7 +222,8 @@ class Server extends __builtins.get("net").Server {
     const req = new IncomingMessage(socket);
     req.method = request.method;
     const u = new URL(request.url);
-    req.url = u.pathname + u.search; // origin-form, as a real server sees it
+    // IncomingMessage exposes the request target, not the public URL.search getter.
+    req.url = u.pathname + u._c.query;
     // The bridge owns this fresh Request. Copy its normalized headers in
     // Headers.entries() order without a generator and pair array per header.
     const headers = request.headers._map;
@@ -576,6 +577,7 @@ class ClientRequest extends OutgoingMessage {
         signal: this._controller.signal,
         redirect: "manual",
         [Symbol.for("lumen.http.connectAddress")]: address,
+        [Symbol.for("lumen.http.headerNames")]: Array.from(this._headers.values(), h => h.name),
       });
     } catch (err) {
       this._clearTimer();

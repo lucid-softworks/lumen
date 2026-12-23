@@ -2,7 +2,8 @@ use lumen_runtime::{Runtime, Value};
 
 #[test]
 fn read_file_consumes_remaining_descriptor_bytes_without_closing_it() {
-    let path = std::env::temp_dir().join(format!("lumen-readfile-cursor-{}.txt", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("lumen-readfile-cursor-{}.txt", std::process::id()));
     let source = r#"
 import fs from "node:fs";
 const path = FIXTURE_PATH;

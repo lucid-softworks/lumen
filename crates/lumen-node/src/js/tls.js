@@ -188,6 +188,10 @@
     getCertificate() { return {}; }
     getFinished() { return undefined; }
     getPeerFinished() { return undefined; }
+    getTLSTicket() {
+      const ticket = this._id === null ? undefined : __tls.ticket(this._id);
+      return ticket && Buffer.from(ticket);
+    }
     getSession() { return undefined; }
     isSessionReused() { return false; }
     renegotiate(_options, callback) { const error = new Error("TLS renegotiation is not supported"); if (callback) queueMicrotask(() => callback(error)); return false; }
@@ -223,10 +227,24 @@
   function createSecureContext(options) { return new SecureContext(options); }
 
   class Server extends EventEmitter {
+    #ticketKeys;
+    #customKeys = false;
+    getTicketKeys() {
+      this.#ticketKeys ??= __builtins.get("crypto").randomBytes(48);
+      return Buffer.from(this.#ticketKeys);
+    }
+    setTicketKeys(keys) {
+      if (!Buffer.isBuffer(keys)) throw Object.assign(new TypeError("Ticket keys must be a Buffer"), { code: "ERR_INVALID_ARG_TYPE" });
+      if (keys.length !== 48) throw new RangeError("Ticket keys must be 48 bytes");
+      if (this.listening) throw new Error("Live TLS ticket key rotation is unsupported");
+      this.#ticketKeys = Buffer.from(keys);
+      this.#customKeys = true;
+    }
     constructor(options, listener) {
       super();
       if (typeof options === "function") { listener = options; options = {}; }
       this.options = options || {};
+      if (this.options.ticketKeys != null) this.setTicketKeys(this.options.ticketKeys);
       this._id = null;
       this._address = null;
       this.listening = false;
@@ -234,6 +252,8 @@
       if (listener) this.on("secureConnection", listener);
     }
     listen(...args) {
+      // Native accepts currently create independent SSL contexts.
+      if (this.#customKeys) throw new Error("Custom TLS ticket keys are unsupported by the native listener");
       let port = 0, host = "0.0.0.0", callback;
       if (args[0] && typeof args[0] === "object") {
         port = Number(args[0].port || 0);

@@ -149,10 +149,26 @@ fn main() -> ExitCode {
     let mut eval_source = None;
     let mut file = None;
     let mut force_repl = false;
+    let mut options = lumen_runtime::DenoOptions::default();
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if let Some(t) = a.strip_prefix("--tier=") {
+        if eval_source.is_none() && a.starts_with("--allow-env=") {
+            for key in a["--allow-env=".len()..].split(',') {
+                if key.is_empty() || key.contains('=') {
+                    die(2, "expected a nonempty environment variable name");
+                }
+                options.env.push(key.to_owned());
+            }
+        } else if eval_source.is_none() && a.starts_with("--allow-read=") {
+            for path in a["--allow-read=".len()..].split(',') {
+                options.read.push(
+                    std::fs::canonicalize(path).unwrap_or_else(|e| {
+                        die(2, &format!("invalid --allow-read path {path}: {e}"))
+                    }),
+                );
+            }
+        } else if let Some(t) = a.strip_prefix("--tier=") {
             tier = Some(match t {
                 "bytecode" => lumen_host::Tier::Bytecode,
                 "jit" => lumen_host::Tier::Jit,
@@ -161,8 +177,16 @@ fn main() -> ExitCode {
             });
         } else if let Some(n) = a.strip_prefix("--tier-threshold=") {
             threshold = Some(n.parse::<u32>().unwrap_or_else(|_| {
-                die(2, &format!("invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"))
+                die(
+                    2,
+                    &format!(
+                        "invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"
+                    ),
+                )
             }));
+        } else if a == "--test-update-snapshots" && eval_source.is_none() {
+            // process::install_data_props exposes this flag to node:test through execArgv.
+            continue;
         } else if a == "-e" || a == "--eval" {
             match args.next() {
                 Some(code) => eval_source = Some(code),
@@ -184,7 +208,7 @@ fn main() -> ExitCode {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}\n       {}", standalone::USAGE, pm::USAGE
+                "usage: lumen-cli [--allow-env=KEY,...] [--allow-read=PATH,...] [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
             return ExitCode::SUCCESS;
         } else if a == "-v" || a == "--version" {
@@ -197,6 +221,17 @@ fn main() -> ExitCode {
         }
     }
 
+    if eval_source.is_some() {
+        // For eval the first positional argument belongs to the program.
+        options.args.extend(file.take());
+    }
+    options.args.extend(args);
+    if eval_source.is_some() {
+        if let Some(index) = options.args.iter().position(|a| a == "--") {
+            options.args.remove(index);
+        }
+    }
+    lumen_runtime::configure_deno(options);
     let mut runtime = start_runtime(tier);
     if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
         runtime.throw_unhandled_rejections();

@@ -74,6 +74,9 @@ class URLSearchParams {
           this._list.push(tuple);
         }
       }
+    } else {
+      // The USVString branch uses ToString, which throws for Symbols.
+      this._list = formDecode(`${init}`);
     }
   }
   _changed() {
@@ -151,7 +154,26 @@ class URLSearchParams {
 // The schemes whose paths treat a backslash as a slash.
 const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
 
+// Object URLs are scoped to the creating realm. Revoking a URL only
+// removes the lookup, leaving responses already created from it intact.
+const objectURLs = new Map();
+function resolveBlobURL(id) {
+  return objectURLs.get(String(id).split("#", 1)[0]);
+}
+
 class URL {
+  static createObjectURL(blob) {
+    if (!(blob instanceof Blob) || !blob[kBlobBytes]) throw new TypeError("Expected a Blob");
+    const id = "blob:nodedata:" + __crypto.uuid();
+    objectURLs.set(id, blob);
+    return id;
+  }
+  static revokeObjectURL(id) {
+    objectURLs.delete(String(id));
+  }
+  static [Symbol.for("lumen.resolveObjectURL")](id) {
+    return resolveBlobURL(id);
+  }
   constructor(input, base) {
     uncloneableObjects.add(this);
     this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
@@ -224,14 +246,14 @@ class URL {
     this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
-    return this._c.query;
+    return this._c.query.length > 1 ? this._c.query : "";
   }
   set search(v) {
     v = String(v);
     this._recompose({ query: v === "" || v.startsWith("?") ? v : `?${v}` });
   }
   get hash() {
-    return this._c.fragment;
+    return this._c.fragment.length > 1 ? this._c.fragment : "";
   }
   set hash(v) {
     v = String(v);

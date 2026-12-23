@@ -7,12 +7,16 @@
 const EventEmitter = __builtins.get("events");
 
 // Normalize the stdio option to a 3-tuple of "pipe" | "inherit" | "ignore".
-function normalizeStdio(stdio) {
+function normalizeStdio(stdio, sync = false) {
   if (stdio === "inherit") return ["inherit", "inherit", "inherit"];
   if (stdio === "ignore") return ["ignore", "ignore", "ignore"];
   if (Array.isArray(stdio)) {
     return [0, 1, 2].map((i) => {
       const v = stdio[i];
+      if (sync && typeof v === "number" && v !== -1) {
+        if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) throw new RangeError("Invalid stdio descriptor");
+        return "fd:" + v;
+      }
       return v === "inherit" || v === "ignore" ? v : "pipe";
     });
   }
@@ -183,7 +187,7 @@ class ChildProcess extends EventEmitter {
     let frame;
     try {
       if (this._channel === this.stdin) frame = encodeForkFrame(message, this._advanced);
-      else if (this._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
+      else if (this._advanced) frame = encodeAdvanced(message);
       else frame = JSON.stringify(message) + "\n";
     } catch (error) {
       if (callback) queueMicrotask(() => callback(error));
@@ -206,14 +210,38 @@ async function readChannel(child, id) {
   while (child.connected) {
     const chunk = await new Promise((resolve, reject) => __child.read(id, 4, resolve, reject));
     if (!chunk || !child.connected) break;
-    if (child._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
     pending = Buffer.concat([pending, Buffer.from(chunk)]);
+    if (child._advanced) {
+      while (child.connected && pending.length >= 4) {
+        const size = pending.readUInt32BE(0);
+        if (size < 3 || size > ipcLimit) throw new Error("Invalid advanced IPC length");
+        if (pending.length < size + 4) break;
+        child.emit("message", decodeAdvanced(pending.subarray(4, size + 4)), null);
+        pending = pending.subarray(size + 4);
+      }
+      continue;
+    }
     let end;
     while ((end = pending.indexOf(10)) >= 0) {
       child.emit("message", JSON.parse(pending.subarray(0, end).toString()), null);
       pending = pending.subarray(end + 1);
     }
   }
+  if (child.connected && child._advanced && pending.length) throw new Error("Truncated advanced IPC message");
+}
+
+function shellCommand(command, args, shell) {
+  const cmd = String(command);
+  const argv = args.map(String);
+  if (!shell) return [cmd, argv, false];
+  const windows = process.platform === "win32";
+  const file = typeof shell === "string" ? shell :
+    windows ? process.env.ComSpec || process.env.COMSPEC || "cmd.exe" : "/bin/sh";
+  const line = [cmd, ...argv].join(" ");
+  if (windows && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(file)) {
+    return [file, ["/d", "/s", "/c", '"' + line + '"'], true];
+  }
+  return [file, ["-c", line], false];
 }
 
 function spawn(command, args, options) {
@@ -222,13 +250,7 @@ function spawn(command, args, options) {
     args = [];
   }
   options = options || {};
-  let cmd = String(command);
-  let argv = (args || []).map(String);
-  if (options.shell) {
-    const shell = typeof options.shell === "string" ? options.shell : "/bin/sh";
-    argv = ["-c", [cmd, ...argv].join(" ")];
-    cmd = shell;
-  }
+  const [cmd, argv, verbatim] = shellCommand(command, args, options.shell);
   const stdio = normalizeStdio(options.stdio);
   const ipcFd = Array.isArray(options.stdio) ? options.stdio.indexOf("ipc") : -1;
   if (ipcFd >= 0 && options.stdio.lastIndexOf("ipc") !== ipcFd) {
@@ -238,7 +260,7 @@ function spawn(command, args, options) {
   }
   const advanced = options.serialization === "advanced";
   const info = __child.spawn(cmd, argv, options.cwd, envPairs(options.env), stdio,
-    ipcFd, advanced ? "advanced" : "json");
+    ipcFd, advanced ? "advanced" : "json", verbatim);
   let child;
   const onIpcMessage = options._ipc
     ? (line) => child.emit("message", decodeForkFrame(line, child._advanced), null)
@@ -282,7 +304,7 @@ function exec(command, options, callback) {
     options = {};
   }
   options = options || {};
-  const child = spawn(command, { ...options, shell: options.shell || "/bin/sh" });
+  const child = spawn(command, { ...options, shell: options.shell || true });
   if (callback) collect(child, options.encoding ?? "utf8", callback);
   return child;
 }
@@ -328,7 +350,7 @@ function execFileSync(file, args, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
   const env = envPairs(options.env ?? process.env);
-  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, undefined, env);
+  const res = __child.execSync(String(file), (args || []).map(String), input, options.cwd, normalizeStdio(options.stdio, true), env);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${file}`);
     e.status = res.status;
@@ -345,7 +367,8 @@ function execSync(command, options) {
   options = options || {};
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
   const env = envPairs(options.env ?? process.env);
-  const res = __child.execSync("/bin/sh", ["-c", String(command)], input, options.cwd, undefined, env);
+  const [cmd, argv, verbatim] = shellCommand(command, [], options.shell || true);
+  const res = __child.execSync(cmd, argv, input, options.cwd, normalizeStdio(options.stdio, true), env, verbatim);
   if (res.status !== 0 && res.status !== null) {
     const e = new Error(`Command failed: ${command}`);
     e.status = res.status;
@@ -363,15 +386,9 @@ function spawnSync(command, args, options) {
     args = [];
   }
   options = options || {};
-  let cmd = String(command);
-  let argv = (args || []).map(String);
-  if (options.shell) {
-    const shell = typeof options.shell === "string" ? options.shell : "/bin/sh";
-    argv = ["-c", [cmd, ...argv].join(" ")];
-    cmd = shell;
-  }
+  const [cmd, argv, verbatim] = shellCommand(command, args, options.shell);
   const input = options.input ? (Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input)) : null;
-  const stdio = normalizeStdio(options.stdio);
+  const stdio = normalizeStdio(options.stdio, true);
   if (Array.isArray(options.stdio)) {
     for (let fd = 3; fd < options.stdio.length; fd++) {
       const mode = options.stdio[fd];
@@ -385,7 +402,7 @@ function spawnSync(command, args, options) {
   const { cwd } = options;
   let res;
   try {
-    res = __child.execSync(cmd, argv, input, cwd, stdio, env);
+    res = __child.execSync(cmd, argv, input, cwd, stdio, env, verbatim);
   } catch (error) {
     // An error of the operating system is part of the result; anything else is a bad argument.
     const codes = __builtins.get("os").constants.errno;

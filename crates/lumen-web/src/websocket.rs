@@ -780,6 +780,21 @@ pub(crate) fn op_ws_send(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<
     Ok(Value::Bool(writer.enqueue(frame)))
 }
 
+/// Interrupt the blocked reader without sending a close frame. Its normal
+/// I/O completion releases the registry entry and reports abnormal closure.
+pub(crate) fn op_ws_terminate(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Num(id)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "terminate: bad socket id"));
+    };
+    if let Some(entry) = ws_registry(ctx).socks.get(&(*id as u64)) {
+        entry.close_sent.store(true, Ordering::SeqCst);
+        if let Some(writer) = &entry.writer {
+            let _ = writer.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
 /// `__ws.close(id, code, reason)` — sends the close frame (once); the read loop then surfaces
 /// the peer's echo as the close event.
 pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

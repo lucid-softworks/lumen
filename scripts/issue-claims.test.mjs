@@ -119,6 +119,7 @@ test('fallback reserves the fifth slot and can be upgraded or released', async (
   await command('/unclaim', other);
   assert.deepEqual(issues[1].labels, [{ name: label }]);
   assert.match(comments[0].body, /Claimed by @Alice/);
+  assert.equal(comments[0].request.retries, 0);
   api.addAssignees = assign;
   await command('/claim');
   assert.deepEqual(issues[1].labels, [{ name: label }]);

@@ -44,7 +44,7 @@ pub struct Props {
     /// whose value is `Num(mirror[n])`. Element reads become one indexed load (no entry chase,
     /// no tag check), and `MIRROR_ALL_I32` lets the JIT's int loops skip the exactness guard
     /// entirely. Entries stay authoritative: fast writers dual-store through
-    /// [`Props::set_index_value`]; any foreign `&mut` escape (`get_index_mut`, `get_mut` /
+    /// [`Props::set_index_value`]; any foreign `&mut` escape (`get_mut` /
     /// `entry_at_mut` on an index key) invalidates the mirror instead of tracking it.
     /// [`MIRROR_OK`] | [`MIRROR_ALL_I32`] | [`MIRROR_NO_HOLES`].
     pub(in crate::value) mirror_flags: u8,

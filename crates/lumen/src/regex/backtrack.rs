@@ -263,6 +263,13 @@ impl<I: ReInput> Matcher<I> {
                         pc += 1;
                         continue 'execute;
                     }
+                    Inst::BufferBoundary(boundary) => {
+                        if !self.at_buffer_boundary(*boundary, pos) {
+                            break 'try_path;
+                        }
+                        pc += 1;
+                        continue 'execute;
+                    }
                     Inst::WordBoundary(want) => {
                         let (icase, unicode) = (self.icase(), self.unicode);
                         let before = pos > 0 && is_word_ic(self.input.at(pos - 1), icase, unicode);

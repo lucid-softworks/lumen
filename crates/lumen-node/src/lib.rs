@@ -107,11 +107,11 @@ pub fn extension() -> Extension {
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,
-                    "transformJsx" (1) => op_transform_jsx,
+                    "transformJsx" (2) => op_transform_jsx,
                     "stat" (3) => op_stat,
                     "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
-                    "mkdir" (2) => op_mkdir,
+                    "mkdir" (3) => op_mkdir,
                     "rename" (2) => op_rename,
                     "copyFile" (3) => op_copy_file,
                     "readdirTypes" (1) => op_readdir_types,
@@ -198,7 +198,8 @@ pub fn extension() -> Extension {
                 "__dns",
                 ops![
                     "lookup" (4) => dns::op_lookup,
-                    "resolve" (4) => dns::op_resolve,
+                    "resolve" (6) => dns::op_resolve,
+                    "validServer" (1) => dns::op_valid_server,
                     "getServers" (0) => dns::op_get_servers,
                 ],
             ),
@@ -335,11 +336,20 @@ fn op_drain_microtasks(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<V
     Ok(Value::Undefined)
 }
 
+/// File-aware JSX lowering supplied by the module loader.
+pub struct JsxFileTransform(pub fn(&Path, &str) -> Result<String, String>);
+
 fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let source = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT)
+    let result = match (args.get(1), ctx.op_state().get::<JsxFileTransform>()) {
+        (Some(Value::Str(file)), Some(transform)) => {
+            (transform.0)(Path::new(file.as_str()), &source)
+        }
+        _ => jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT),
+    };
+    result
         .map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
@@ -685,15 +695,22 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     }
 }
 
-/// `mkdir(path, recursive)` — returns the first created directory (Node's recursive contract).
+/// `mkdir(path, recursive, mode)` — returns the first created directory (Node's recursive contract).
 fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    if let Some(bits) = args.get(2).and_then(Value::as_num_opt) {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(bits as u32);
+    }
     let result = if recursive {
-        // `create_dir_all` fails on a trailing `.`, which `components` drops.
-        std::fs::create_dir_all(Path::new(&p).components().collect::<std::path::PathBuf>())
+        // A recursive create fails on a trailing `.`, which `components` drops.
+        builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
     } else {
-        std::fs::create_dir(&p)
+        builder.create(&p)
     };
     match result {
         Ok(()) => Ok(Value::from_string(p)),
@@ -959,6 +976,9 @@ fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
     let mut random = lumen_host::OsRandom::default();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1425,15 +1445,25 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "inflateRaw" => inflate_into,
         _ => return Err(ctx.make_error("TypeError", "unknown codec")),
     };
-    let proto = proto.clone();
-    let convert = convert.clone();
-    let dictionary_bytes = dictionary_bytes.clone();
+    // Native closure captures are opaque to the cycle collector. Anchor these
+    // shared JS helpers in the realm and only capture non-owning handles.
+    let global = ctx.global_this();
+    let mut bind = |key, value: &Value| {
+        ctx.set_realm_value_for_host(&global, key, value.clone());
+        std::rc::Rc::downgrade(value.as_obj().expect("zlib binding object"))
+    };
+    let proto = bind("zlib.bufferPrototype", proto);
+    let convert = bind("zlib.convert", convert);
+    let dictionary_bytes = bind("zlib.dictionaryBytes", dictionary_bytes);
     let raw = matches!(name.as_ref(), "deflateRaw" | "inflateRaw");
     let compress = name.as_ref() == "deflateRaw";
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let unavailable = || ctx.make_error("Error", "zlib realm unavailable");
+            let proto = Value::Obj(proto.upgrade().ok_or_else(unavailable)?);
             let dictionary = if raw && args.len() > 1 {
-                let view = ctx.invoke(dictionary_bytes.clone(), Value::Undefined, &args[1..2])?;
+                let dictionary_bytes = Value::Obj(dictionary_bytes.upgrade().ok_or_else(unavailable)?);
+                let view = ctx.invoke(dictionary_bytes, Value::Undefined, &args[1..2])?;
                 ctx.uint8array_bytes(&view).map(|bytes| {
                     // Snapshot at most one DEFLATE window before input conversion can run JS.
                     bytes[bytes.len().saturating_sub(32 * 1024)..].to_vec()
@@ -1446,7 +1476,8 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
                 bytes
             } else {
-                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                let convert = Value::Obj(convert.upgrade().ok_or_else(|| ctx.make_error("Error", "zlib realm unavailable"))?);
+                converted = ctx.invoke(convert, Value::Undefined, std::slice::from_ref(input))?;
                 let Some(bytes) = ctx.uint8array_bytes(&converted) else {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
                 };
