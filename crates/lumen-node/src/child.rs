@@ -118,6 +118,21 @@ fn apply_environment(ctx: &mut Ctx, command: &mut Command, env_pairs: &Value) ->
     Ok(())
 }
 
+fn command_args(command: &mut Command, args: &[String], verbatim: Option<&Value>) {
+    // cmd /s /c consumes the outer quotes itself. CRT escaping changes their meaning.
+    #[cfg(windows)]
+    if matches!(verbatim, Some(Value::Bool(true))) {
+        use std::os::windows::process::CommandExt;
+        for arg in args {
+            command.raw_arg(arg);
+        }
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = verbatim;
+    command.args(args);
+}
+
 fn build_command(
     ctx: &mut Ctx,
     cmd: &str,
@@ -129,7 +144,7 @@ fn build_command(
     let stdio = read_string_array(ctx, args.get(4).unwrap_or(&Value::Undefined))?;
 
     let mut command = Command::new(cmd);
-    command.args(&arg_list);
+    command_args(&mut command, &arg_list, args.get(7));
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -535,8 +550,8 @@ fn op_exec_sync(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value
     let mode = |index: usize| stdio.get(index).map_or("pipe", String::as_str);
     let mut command = Command::new(&cmd);
     apply_environment(ctx, &mut command, args.get(5).unwrap_or(&Value::Undefined))?;
+    command_args(&mut command, &arg_list, args.get(6));
     command
-        .args(&arg_list)
         .stdin(sync_stdio(ctx, mode(0), 0)?)
         .stdout(sync_stdio(ctx, mode(1), 1)?)
         .stderr(sync_stdio(ctx, mode(2), 2)?);
