@@ -4370,6 +4370,17 @@ impl Interp {
                 self.proxy_get_invariant(&target, key, &res)?;
                 return Ok(res);
             }
+            // A TypedArray on the prototype chain intercepts canonical numeric keys so
+            // invalid/out-of-bounds indices yield undefined instead of reaching its prototype.
+            if !self.typed_arrays.is_empty() {
+                if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(&obj) as usize)).copied() {
+                    match self.ta_index_kind(&info, key) {
+                        TaIndex::Element(idx) => return Ok(self.ta_read(&info, idx)),
+                        TaIndex::Exotic => return Ok(Value::Undefined),
+                        TaIndex::Ordinary => {}
+                    }
+                }
+            }
             // Clone only the fields the branches read (value / accessor-get), not the whole
             // Property — data reads are the hot path and were paying for three Rc bumps.
             let prop = {
