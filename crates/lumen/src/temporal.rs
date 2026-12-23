@@ -5160,6 +5160,10 @@ fn to_datetime_cal(i: &mut Interp, v: &Value, opts: &Value) -> Result<DtParts, V
         }
         Some(Temporal::Date(d)) => {
             to_overflow(i, opts)?;
+            // The minimum PlainDate is valid at noon but not at midnight.
+            if !iso_datetime_within_limits(d, midnight) {
+                return Err(i.make_error("RangeError", "date-time outside representable range"));
+            }
             return Ok((d, midnight, cal_of(i, v)));
         }
         _ => {}

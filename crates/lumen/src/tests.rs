@@ -1114,6 +1114,27 @@ fn temporal_basics() {
 
 #[cfg(feature = "temporal")]
 #[test]
+fn temporal_plain_date_to_midnight_limits() {
+    assert_eq!(
+        throws("Temporal.PlainDateTime.from(new Temporal.PlainDate(-271821, 4, 19))"),
+        "RangeError"
+    );
+    assert_eq!(
+        run("Temporal.PlainDateTime.from(new Temporal.PlainDate(-271821, 4, 20)).toString()"),
+        "-271821-04-20T00:00:00"
+    );
+    assert_eq!(
+        run("Temporal.PlainDateTime.from(new Temporal.PlainDate(275760, 9, 13)).toString()"),
+        "+275760-09-13T00:00:00"
+    );
+    assert_eq!(
+        run("new Temporal.PlainDate(-271821, 4, 19).toPlainDateTime('00:00:00.000000001').nanosecond"),
+        "1"
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
 fn temporal_until_since() {
     assert_eq!(
         run("Temporal.PlainDate.from('2021-01-01').until('2021-02-10').days"),
