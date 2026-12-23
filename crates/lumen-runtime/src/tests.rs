@@ -1169,6 +1169,12 @@ fn node_url_file_path_round_trips_special_characters() {
             try { fileURLToPath(bad); console.log("no throw"); }
             catch (e) { console.log(e.code); }
         }
+        console.log(fileURLToPath("file://localhost/tmp/a"));
+        console.log(fileURLToPath(new URL("file://localhost/tmp/a")));
+        for (const bad of ["file://server/tmp/a", new URL("file://server/tmp/a")]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
         "#,
     );
     assert_eq!(
@@ -1178,6 +1184,8 @@ fn node_url_file_path_round_trips_special_characters() {
             "file:///tmp/a%23b", "file:///tmp/a%20",
             "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
             "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
+            "/tmp/a", "/tmp/a",
+            "ERR_INVALID_FILE_URL_HOST", "ERR_INVALID_FILE_URL_HOST",
         ]
     );
 }

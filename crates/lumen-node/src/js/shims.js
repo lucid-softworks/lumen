@@ -475,6 +475,12 @@
         e.code = "ERR_INVALID_URL_SCHEME";
         throw e;
       }
+      if (url.hostname !== "") {
+        // The WHATWG parser already maps file://localhost/ to an empty host, so any host left here is nonlocal.
+        const e = new TypeError('File URL host must be "localhost" or empty on linux');
+        e.code = "ERR_INVALID_FILE_URL_HOST";
+        throw e;
+      }
       if (/%2f/i.test(url.pathname)) {
         const e = new TypeError("File URL path must not include encoded / characters");
         e.code = "ERR_INVALID_FILE_URL_PATH";
