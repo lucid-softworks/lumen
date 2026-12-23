@@ -15,12 +15,36 @@ enum Storage {
         len: u8,
     },
     Heap(Box<str>),
+    // A continuation line needs an offset. Use the spare space in the heap
+    // representation without growing ordinary identifiers.
+    Located {
+        text: Box<str>,
+        offset: u32,
+    },
 }
 
 #[derive(Clone)]
 pub struct IdentName(Storage);
 
 impl IdentName {
+    pub(crate) fn at(self, offset: u32) -> Self {
+        if offset == 0 {
+            return self;
+        }
+        let text = match self.0 {
+            Storage::Heap(text) | Storage::Located { text, .. } => text,
+            Storage::Inline { .. } => self.as_str().into(),
+        };
+        Self(Storage::Located { text, offset })
+    }
+
+    pub(crate) fn offset(&self) -> u32 {
+        match self.0 {
+            Storage::Located { offset, .. } => offset,
+            _ => 0,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         match &self.0 {
             Storage::Inline { bytes, len } => {
@@ -28,7 +52,7 @@ impl IdentName {
                 // No API exposes mutable bytes, and clones preserve both bytes and length.
                 unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) }
             }
-            Storage::Heap(text) => text,
+            Storage::Heap(text) | Storage::Located { text, .. } => text,
         }
     }
 }

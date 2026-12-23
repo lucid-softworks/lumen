@@ -259,6 +259,7 @@ fn main() -> ExitCode {
         }
         // ESM vs CommonJS like Node: .mjs -> module, .cjs -> commonjs, .js -> the nearest
         // package.json "type". A module runs through the import graph; CJS as `require.main`.
+        runtime.engine().enable_file_diagnostics();
         let result = if is_esm_entry(&path) {
             runtime.run_module(&path)
         } else {

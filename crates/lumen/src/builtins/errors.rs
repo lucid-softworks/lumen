@@ -48,7 +48,7 @@ pub(super) fn install_errors(it: &mut Interp) {
     let get_stack = it.make_native("get stack", 0, |i, this, _| {
         let frames = match &this {
             Value::Obj(o) => match &o.borrow().exotic {
-                Exotic::Error(frames) => match frames.as_ref() {
+                Exotic::Error(data) => match &data.frames {
                     Some(lines) => lines.clone(),
                     None => return Ok(Value::Undefined),
                 },

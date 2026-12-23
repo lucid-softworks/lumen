@@ -178,10 +178,10 @@ impl Generator {
     pub(crate) fn expr(&mut self, x: &Expr) {
         let id = self.expressions.len();
         let code=match x {
-            Expr::Member{obj,prop,optional:false} if !matches!(&**obj,Expr::Super) && !prop.starts_with('#')=>{
+            Expr::Member{obj,prop,optional:false,..} if !matches!(&**obj,Expr::Super) && !prop.starts_with('#')=>{
                 format!("let Expr::Member{{obj,..}}=x else{{unreachable!()}};let base={}(c,obj,s)?;linked_get(c,base,{prop:?})",self.expression(obj))
             }
-            Expr::Call{callee,optional:false,..} if matches!(&**callee,Expr::Member{obj,prop,optional:false} if !matches!(&**obj,Expr::Super) && !prop.starts_with('#'))=>{
+            Expr::Call{callee,optional:false,..} if matches!(&**callee,Expr::Member{obj,prop,optional:false,..} if !matches!(&**obj,Expr::Super) && !prop.starts_with('#'))=>{
                 let Expr::Member{obj,prop,..}=&**callee else{unreachable!()};
                 format!("let Expr::Call{{callee,..}}=x else{{unreachable!()}};let Expr::Member{{obj,..}}=&**callee else{{unreachable!()}};let base={}(c,obj,s)?;linked_method(c,x,s,base,{prop:?},inline_method)",self.expression(obj))
             }
@@ -349,6 +349,7 @@ fn field_loop(t: &Stmt) -> Option<String> {
         obj,
         prop,
         optional: false,
+        ..
     } = &**callee
     else {
         return None;

@@ -26,6 +26,51 @@ pub type P<T> = AstBox<T>;
 #[cfg(not(target_pointer_width = "64"))]
 pub type P<T> = Box<T>;
 
+/// Locations are optional so snapshots and in-memory eval need no source table.
+#[derive(Clone)]
+pub struct Block {
+    pub(crate) statements: Vec<Stmt>,
+    pub(crate) locations: Option<Rc<crate::diagnostics::Locations>>,
+}
+
+impl From<Vec<Stmt>> for Block {
+    fn from(statements: Vec<Stmt>) -> Self {
+        Self {
+            statements,
+            locations: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Block {
+    type Target = Vec<Stmt>;
+    fn deref(&self) -> &Self::Target {
+        &self.statements
+    }
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.statements.fmt(f)
+    }
+}
+
+impl<'a> IntoIterator for &'a Block {
+    type Item = &'a Stmt;
+    type IntoIter = std::slice::Iter<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Block {
+    type Item = &'a mut Stmt;
+    type IntoIter = std::slice::IterMut<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.statements.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Expr(Expr),
@@ -41,7 +86,7 @@ pub enum Stmt {
         cons: P<Stmt>,
         alt: Option<P<Stmt>>,
     },
-    Block(Vec<Stmt>),
+    Block(Block),
     While {
         test: Expr,
         body: P<Stmt>,
@@ -70,9 +115,9 @@ pub enum Stmt {
     Continue(Option<String>),
     Throw(Expr),
     Try {
-        block: Vec<Stmt>,
-        handler: Option<P<(Option<Pattern>, Vec<Stmt>)>>,
-        finalizer: Option<Vec<Stmt>>,
+        block: Block,
+        handler: Option<P<(Option<Pattern>, Block)>>,
+        finalizer: Option<Block>,
     },
     Switch {
         disc: Expr,
@@ -320,11 +365,13 @@ pub enum Expr {
         args: Box<[ArrayElem]>,
     },
     Member {
+        offset: u32,
         obj: P<Expr>,
         prop: Box<str>,
         optional: bool,
     },
     Index {
+        offset: u32,
         obj: P<Expr>,
         index: P<Expr>,
         optional: bool,
@@ -748,16 +795,8 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
                 }
             }
         }
-        Expr::Member {
-            obj,
-            prop: _,
-            optional: _,
-        } => scan_expr(obj, flags),
-        Expr::Index {
-            obj,
-            index,
-            optional: _,
-        } => {
+        Expr::Member { obj, .. } => scan_expr(obj, flags),
+        Expr::Index { obj, index, .. } => {
             scan_expr(obj, flags);
             scan_expr(index, flags);
         }
