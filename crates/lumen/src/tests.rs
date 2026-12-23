@@ -11415,6 +11415,23 @@ fn array_concat_slice_holes() {
     assert_eq!(run("[1,2,3].slice(1).join(',')"), "2,3");
 }
 #[test]
+fn array_slice_keeps_boxed_receiver_for_indexed_reads() {
+    assert_eq!(
+        run(r#"
+            let box;
+            Object.defineProperty(Number.prototype, 'length', { get() {
+                'use strict';
+                box = this;
+                return { valueOf() { box[0] = box; return 3; } };
+            }});
+            Object.defineProperty(Number.prototype, '1', { get() { 'use strict'; return this; } });
+            const copy = Array.prototype.slice.call(7);
+            copy.length === 3 && copy[0] === box && copy[1] === box && !(2 in copy)
+            "#,),
+        "true"
+    );
+}
+#[test]
 fn date_parse_rfc() {
     assert_eq!(run("Date.parse('Thu, 01 Jan 1970 00:00:00 GMT')"), "0");
     assert_eq!(run("Date.parse('Thu Jan 01 1970 00:00:00 GMT+0000')"), "0");
