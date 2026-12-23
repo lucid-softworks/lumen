@@ -706,6 +706,18 @@ function fetch(input, init = {}) {
       return;
     }
 
+    if (request.url.startsWith("blob:")) {
+      const blob = resolveBlobURL(request.url);
+      if (!blob || request.method !== "GET") {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        reject(new TypeError("Invalid Blob URL or request method"));
+        return;
+      }
+      const response = new Response(blob, {headers: {"content-length": String(blob.size)}});
+      response.url = request.url;
+      complete(response);
+      return;
+    }
     const env = globalThis.process?.env;
     const proxy = env?.NODE_USE_ENV_PROXY === "1" && (env.http_proxy || env.HTTP_PROXY);
     __http.request(
