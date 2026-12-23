@@ -8161,6 +8161,51 @@ fn iterator_includes() {
 }
 
 #[test]
+fn iterator_join() {
+    assert_eq!(run("[].values().join('-')"), "");
+    assert_eq!(run("[null,1,undefined,''].values().join()"), ",1,,");
+    assert_eq!(
+        run(r"['\uD83D','\uDE00'].values().join('') === '😀'"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+            let log = [], calls = 0;
+            const src = {
+                get next() {
+                    log.push('next');
+                    return () => ({done: ++calls > 2, value: calls});
+                },
+                return() { log.push('close'); return {}; }
+            };
+            const sep = {toString() { log.push('sep'); return '-'; }};
+            log.push(Iterator.prototype.join.call(src, sep));
+            log.join(',')
+        "#),
+        "sep,next,1-2"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const bad = {toString() { throw 'conversion'; }};
+            const src = {
+                next() { return {value: bad}; },
+                return() { closes++; throw 'close'; }
+            };
+            function join(sep) {
+                try { return Iterator.prototype.join.call(src, sep); }
+                catch (e) { return e; }
+            }
+            const errors = [join(bad), join()];
+            src.next = () => { throw 'step'; };
+            errors.push(join(), closes);
+            errors.join(',')
+        "#),
+        "conversion,conversion,step,2"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
