@@ -689,14 +689,6 @@ fn ta_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value,
     ))
 }
 
-const TA_META_KEYS: [&str; 5] = [
-    "length",
-    "byteLength",
-    "byteOffset",
-    "buffer",
-    "BYTES_PER_ELEMENT",
-];
-
 /// `[[GetPrototypeOf]]`, proxy-aware.
 pub(crate) fn js_get_prototype_of(i: &mut Interp, obj: &Value) -> Result<Value, Value> {
     if let Some((target, handler)) = proxy_pair(i, obj) {
@@ -950,6 +942,14 @@ fn proxy_key_enumerable(
         // Absent gOPD trap over a proxy target: forward to the target's [[GetOwnProperty]].
         proxy_key_enumerable(i, &t2, &h2, key)
     } else if let Value::Obj(t) = target {
+        if let Some(info) = ta_info(i, t) {
+            if i.canonical_numeric_index(key).is_some() {
+                return Ok(matches!(
+                    i.ta_index_kind(&info, key),
+                    TaIndex::Element(_)
+                ));
+            }
+        }
         Ok(t.borrow()
             .props
             .get(key)
@@ -1237,9 +1237,7 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
                     .ordered_keys()
                     .into_iter()
                     .filter(|k| {
-                        !Interp::is_sym_key(k)
-                            && k.parse::<usize>().is_err()
-                            && !TA_META_KEYS.contains(&&**k)
+                        !Interp::is_sym_key(k) && k.parse::<usize>().is_err()
                     })
                     .collect()
             })
@@ -3946,7 +3944,7 @@ fn install_object(it: &mut Interp) {
             let n = i.ta_len(&info).unwrap_or(0);
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in ordered_enum_keys(&o) {
-                if k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&*k) {
+                if k.parse::<usize>().is_err() {
                     keys.push(Value::Str(k));
                 }
             }
@@ -3983,10 +3981,7 @@ fn install_object(it: &mut Interp) {
             let n = i.ta_len(&info).unwrap_or(0);
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in o.borrow().props.keys() {
-                if !Interp::is_sym_key(&k)
-                    && k.parse::<usize>().is_err()
-                    && !TA_META_KEYS.contains(&&*k)
-                {
+                if !Interp::is_sym_key(&k) && k.parse::<usize>().is_err() {
                     keys.push(Value::Str(k.into()));
                 }
             }
@@ -8011,7 +8006,27 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
 
 /// OrdinaryOwnPropertyKeys as internal key strings: array indices ascending, then other string
 /// keys in insertion order, then symbol keys in insertion order.
-fn ordinary_own_keys_ordered(_i: &Interp, o: &Gc) -> Vec<String> {
+fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
+    if let Some(info) = ta_info(i, o) {
+        // A TypedArray's own keys are its in-bounds integer indices followed by any string and
+        // symbol expandos; the metadata names are inherited accessors, not own properties.
+        let mut out: Vec<String> = (0..i.ta_len(&info).unwrap_or(0))
+            .map(|k| k.to_string())
+            .collect();
+        let all = o.borrow().props.ordered_keys();
+        let mut strings: Vec<String> = Vec::new();
+        let mut symbols: Vec<String> = Vec::new();
+        for k in all {
+            if Interp::is_sym_key(&k) {
+                symbols.push(k.to_string());
+            } else if i.canonical_numeric_index(k.as_ref()).is_none() {
+                strings.push(k.to_string());
+            }
+        }
+        out.extend(strings);
+        out.extend(symbols);
+        return out;
+    }
     let all = o.borrow().props.ordered_keys();
     let mut indices: Vec<u32> = Vec::new();
     let mut strings: Vec<String> = Vec::new();
