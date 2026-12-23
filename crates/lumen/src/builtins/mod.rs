@@ -743,6 +743,19 @@ pub(crate) fn proxy_gopd_value(
             return proxy_gopd_value(i, &t2, &h2, key);
         }
         if let Value::Obj(t) = target {
+            // A TypedArray's in-bounds elements are own data properties read from the backing
+            // store, not entries in the property map.
+            if let Some(info) = ta_info(i, t) {
+                if i.canonical_numeric_index(key).is_some() {
+                    return Ok(match i.ta_index_kind(&info, key) {
+                        TaIndex::Element(idx) => {
+                            let val = i.ta_read(&info, idx);
+                            descriptor_from_prop(i, Property::data(val, true, true, true))
+                        }
+                        _ => Value::Undefined,
+                    });
+                }
+            }
             let prop = t.borrow().props.get(key).cloned();
             return Ok(prop
                 .map(|p| descriptor_from_prop(i, p))
@@ -910,6 +923,14 @@ fn proxy_key_enumerable(
         // Absent gOPD trap over a proxy target: forward to the target's [[GetOwnProperty]].
         proxy_key_enumerable(i, &t2, &h2, key)
     } else if let Value::Obj(t) = target {
+        if let Some(info) = ta_info(i, t) {
+            if i.canonical_numeric_index(key).is_some() {
+                return Ok(matches!(
+                    i.ta_index_kind(&info, key),
+                    TaIndex::Element(_)
+                ));
+            }
+        }
         Ok(t.borrow()
             .props
             .get(key)
@@ -7925,7 +7946,27 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
 
 /// OrdinaryOwnPropertyKeys as internal key strings: array indices ascending, then other string
 /// keys in insertion order, then symbol keys in insertion order.
-fn ordinary_own_keys_ordered(_i: &Interp, o: &Gc) -> Vec<String> {
+fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
+    if let Some(info) = ta_info(i, o) {
+        // A TypedArray's own keys are its in-bounds integer indices followed by any string and
+        // symbol expandos; the metadata names are inherited accessors, not own properties.
+        let mut out: Vec<String> = (0..i.ta_len(&info).unwrap_or(0))
+            .map(|k| k.to_string())
+            .collect();
+        let all = o.borrow().props.ordered_keys();
+        let mut strings: Vec<String> = Vec::new();
+        let mut symbols: Vec<String> = Vec::new();
+        for k in all {
+            if Interp::is_sym_key(&k) {
+                symbols.push(k.to_string());
+            } else if k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&*k) {
+                strings.push(k.to_string());
+            }
+        }
+        out.extend(strings);
+        out.extend(symbols);
+        return out;
+    }
     let all = o.borrow().props.ordered_keys();
     let mut indices: Vec<u32> = Vec::new();
     let mut strings: Vec<String> = Vec::new();
