@@ -59,6 +59,23 @@ fn proxy_without_own_keys_trap_lists_typed_array_indices() {
                 "spread retains non-canonical expandos"
             );
 
+            const shadow = new Uint8Array(1);
+            Object.defineProperty(shadow, "length", { value: 5, enumerable: true });
+            const ps = new Proxy(shadow, {});
+            assert(
+                JSON.stringify(Reflect.ownKeys(ps)) === '["0","length"]',
+                "own length property survives ownKeys with internal element count"
+            );
+            assert(
+                JSON.stringify(Object.keys(ps)) === '["0","length"]',
+                "own length property is enumerable"
+            );
+            const spreadShadow = { ...ps };
+            assert(
+                spreadShadow[0] === 0 && spreadShadow.length === 5,
+                "spread retains shadowed length property"
+            );
+
             let ownKeysCalls = 0;
             const trapped = new Proxy(new Uint8Array([5]), {
                 ownKeys(target) {
