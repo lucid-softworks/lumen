@@ -84,16 +84,26 @@ pub(crate) fn request(
             }
             _ => None,
         };
-        let conn = connect(forward.as_ref().unwrap_or(&u), None, address)?;
-        let response = exchange(
-            &method,
-            &u,
-            headers,
-            body.as_deref(),
-            conn,
-            None,
-            forward.is_some(),
-        )?;
+        // Each exchange owns its connection. Release a misdirected response
+        // before opening a fresh connection to the same destination.
+        let send = || {
+            let conn = connect(forward.as_ref().unwrap_or(&u), None, address)?;
+            exchange(
+                &method,
+                &u,
+                headers,
+                body.as_deref(),
+                conn,
+                None,
+                forward.is_some(),
+            )
+            .map_err(FetchError::from)
+        };
+        let mut response = send()?;
+        if response.status == 421 && method == "GET" && body.is_none() && address.is_none() {
+            drop(response);
+            response = send()?;
+        }
         // A pinned Node request must return redirects to the caller. Never
         // reuse a checked address for another origin or resolve a new one.
         if address.is_some() {
