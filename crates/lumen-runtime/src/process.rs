@@ -257,16 +257,25 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     let argv0_str = std::env::args()
         .next()
         .unwrap_or_else(|| "lumen".to_string());
-    // Tier flags before the entry point belong to the host. Keep script arguments intact.
+    // Only interpret flags before the entry point. Keep script arguments intact.
+    let mut update_snapshots = false;
     let mut args = std::env::args();
     let argv =
         args.next()
             .into_iter()
             .chain(args.skip_while(|arg| {
+                if arg == "--test-update-snapshots" {
+                    update_snapshots = true;
+                    return true;
+                }
                 arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
             }))
             .map(Value::from_string)
             .collect();
+    if update_snapshots {
+        let flags = ctx.make_array(vec![Value::str("--test-update-snapshots")]);
+        let _ = ctx.set_member(&process, "execArgv", flags);
+    }
     let argv = ctx.make_array(argv);
     let _ = ctx.set_member(&process, "argv", argv);
 
