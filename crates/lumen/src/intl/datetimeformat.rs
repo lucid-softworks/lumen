@@ -520,7 +520,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         format!("{base}-u{ext}")
     };
     set_builtin(&obj, "__dtf_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__dtf_ca", Value::from_string(eff_cal));
+    set_builtin(&obj, "__dtf_ca", Value::from_string(eff_cal.clone()));
     set_builtin(&obj, "__dtf_nu", Value::from_string(nu_final));
     set_builtin(&obj, "__dtf_tz", Value::from_string(time_zone));
     let put = |obj: &Gc, k: &str, v: &Option<String>| {
@@ -553,6 +553,9 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         };
         if let Some(w) = wd {
             set_builtin(&obj, "__dtfx_weekday", Value::str(w));
+        }
+        if eff_cal == "japanese" && ds == "full" {
+            set_builtin(&obj, "__dtfx_era", Value::str("long"));
         }
         set_builtin(&obj, "__dtfx_month", Value::str(mo));
         set_builtin(&obj, "__dtfx_day", Value::str(dy));
@@ -957,7 +960,8 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             _ => l.to_string(),
         }
     };
-    if let Some(w) = get("__dtf_weekday") {
+    let ja_locale = cldr_loc == "ja";
+    let weekday_name = get("__dtf_weekday").map(|w| {
         let names = match (cldr_loc.as_str(), w.as_str()) {
             ("ku", "long") => [
                 "yekşem",
@@ -980,15 +984,30 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
                 "ھەینی",
                 "شەممە",
             ],
+            ("ja", "long") => [
+                "日曜日",
+                "月曜日",
+                "火曜日",
+                "水曜日",
+                "木曜日",
+                "金曜日",
+                "土曜日",
+            ],
+            ("ja", _) => ["日", "月", "火", "水", "木", "金", "土"],
             (_, "long") => WD_LONG,
             _ => WD_SHORT,
         };
-        parts.push(("weekday", names[wd as usize].to_string()));
-        if ["__dtf_day", "__dtf_month", "__dtf_year"]
-            .iter()
-            .any(|field| get(field).is_some())
-        {
-            lit(&mut parts, ", ");
+        names[wd as usize]
+    });
+    if !ja_locale {
+        if let Some(name) = weekday_name {
+            parts.push(("weekday", name.to_string()));
+            if ["__dtf_day", "__dtf_month", "__dtf_year"]
+                .iter()
+                .any(|field| get(field).is_some())
+            {
+                lit(&mut parts, ", ");
+            }
         }
     }
     let cal_key = if greg_cal { "gregory" } else { dcal.as_str() };
@@ -1113,6 +1132,57 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         };
     let named_month = month_is_named;
     let have_date = month_str.is_some() || day_str.is_some() || year_str.is_some();
+    // Resolve the displayed era once; Japanese dates place it before the year.
+    let era_display: Option<String> = if have_date {
+        get("__dtf_era").and_then(|width| {
+            let era_cal = if greg_cal { "gregory" } else { dcal.as_str() };
+            let code = crate::temporal::cal_era(era_cal, iso_date).0?;
+            let jp_name = if dcal == "japanese" {
+                match code {
+                    "reiwa" => Some("Reiwa"),
+                    "heisei" => Some("Heisei"),
+                    "showa" => Some("Shōwa"),
+                    "taisho" => Some("Taishō"),
+                    "meiji" => Some("Meiji"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let jp_idx = if dcal == "japanese" {
+                match code {
+                    "meiji" => Some("232"),
+                    "taisho" => Some("233"),
+                    "showa" => Some("234"),
+                    "heisei" => Some("235"),
+                    "reiwa" => Some("236"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let idx = era_cldr_index(era_cal, code);
+            let ekey = if cal_key == "japanese" {
+                "gregory"
+            } else {
+                cal_key
+            };
+            Some(
+                jp_idx
+                    .and_then(|i| crate::cldr::era_name(&cldr_loc, "japanese", &width, i))
+                    .map(|s| s.to_string())
+                    .or_else(|| jp_name.map(|s| s.to_string()))
+                    .or_else(|| {
+                        crate::cldr::era_name(&cldr_loc, ekey, &width, idx).map(|s| s.to_string())
+                    })
+                    .unwrap_or_else(|| code.to_uppercase()),
+            )
+        })
+    } else {
+        None
+    };
+    let mut ja_long_date = false;
+    let mut era_emitted = false;
 
     // Long Gregorian dates in Chinese and Japanese use a numeric month
     // with field suffixes, not the standalone CLDR month name.
@@ -1131,6 +1201,34 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
         }
+        if ja_locale {
+            ja_long_date = true;
+        }
+    } else if dcal == "japanese"
+        && ja_locale
+        && get("__dtf_month").as_deref() == Some("long")
+        && have_date
+    {
+        if let Some(name) = &era_display {
+            parts.push(("era", name.clone()));
+            era_emitted = true;
+        }
+        if let Some(yy) = &year_str {
+            let yy = if y == 1 && era_emitted {
+                "元".to_string()
+            } else {
+                yy.clone()
+            };
+            parts.push(("year", yy));
+            lit(&mut parts, "年");
+        }
+        parts.push(("month", mo.to_string()));
+        lit(&mut parts, "月");
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, "日");
+        }
+        ja_long_date = true;
     } else if named_month {
         if let Some(m) = &month_str {
             parts.push(("month", m.clone()));
@@ -1211,38 +1309,26 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             }
         }
     }
-    // The era follows the date (CLDR name for the calendar/locale; the code is the fallback).
-    if let (true, Some(width)) = (have_date, get("__dtf_era")) {
-        let (code, _) =
-            crate::temporal::cal_era(if greg_cal { "gregory" } else { &dcal }, iso_date);
-        if let Some(code) = code {
-            // Japanese named eras resolve by code; its ce/bce fallback uses the Gregorian names.
-            let jp_name = if dcal == "japanese" {
-                match code {
-                    "reiwa" => Some("Reiwa"),
-                    "heisei" => Some("Heisei"),
-                    "showa" => Some("Shōwa"),
-                    "taisho" => Some("Taishō"),
-                    "meiji" => Some("Meiji"),
-                    _ => None,
+    if ja_locale {
+        if let Some(name) = weekday_name {
+            if have_date {
+                if ja_long_date {
+                    parts.push(("weekday", name.to_string()));
+                } else {
+                    lit(&mut parts, "(");
+                    parts.push(("weekday", name.to_string()));
+                    lit(&mut parts, ")");
                 }
             } else {
-                None
-            };
-            let idx = era_cldr_index(if greg_cal { "gregory" } else { &dcal }, code);
-            let ekey = if cal_key == "japanese" {
-                "gregory"
-            } else {
-                cal_key
-            };
-            let name = jp_name
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    crate::cldr::era_name(&cldr_loc, ekey, &width, idx).map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| code.to_uppercase());
+                parts.push(("weekday", name.to_string()));
+            }
+        }
+    }
+    // The era follows the date (CLDR name for the calendar/locale; the code is the fallback).
+    if !era_emitted {
+        if let Some(name) = &era_display {
             lit(&mut parts, " ");
-            parts.push(("era", name));
+            parts.push(("era", name.clone()));
         }
     }
 
