@@ -1279,6 +1279,33 @@ fn temporal_duration_round_relative() {
 
 #[cfg(feature = "temporal")]
 #[test]
+fn temporal_zoned_to_string_rounds_the_instant() {
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(-8639999999999999999999n, '-23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'floor'})"
+        ),
+        "-271821-04-19T00:01-23:59[-23:59]"
+    );
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(8639999999999999999999n, '+23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "+275760-09-13T23:59+23:59[+23:59]"
+    );
+    // At the fall transition the next minute repeats 01:00 with the new offset.
+    assert_eq!(
+        run(
+            "Temporal.ZonedDateTime.from('2021-11-07T01:59:59-04:00[America/New_York]')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "2021-11-07T01:00-05:00[America/New_York]"
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
 fn temporal_named_timezones() {
     // Fixed-offset named zones.
     assert_eq!(
