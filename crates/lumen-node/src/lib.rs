@@ -107,7 +107,7 @@ pub fn extension() -> Extension {
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,
-                    "transformJsx" (1) => op_transform_jsx,
+                    "transformJsx" (2) => op_transform_jsx,
                     "stat" (3) => op_stat,
                     "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
@@ -336,12 +336,18 @@ fn op_drain_microtasks(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<V
     Ok(Value::Undefined)
 }
 
+/// File-aware JSX lowering supplied by the module loader.
+pub struct JsxFileTransform(pub fn(&Path, &str) -> Result<String, String>);
+
 fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let source = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT)
-        .map(Value::from_string)
+    let result = match (args.get(1), ctx.op_state().get::<JsxFileTransform>()) {
+        (Some(Value::Str(file)), Some(transform)) => (transform.0)(Path::new(file.as_str()), &source),
+        _ => jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT),
+    };
+    result.map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
 

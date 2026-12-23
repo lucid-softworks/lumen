@@ -1784,7 +1784,7 @@ class Transpiler {
     const loader = sourceLoader(context.loader, this.loader);
     source = replaceDefines(source, { ...(this.options.define || {}), ...(context.define || {}) });
     if (loader === "ts" || loader === "tsx") source = globalThis.__lumenStripTypeScriptTypes(source);
-    if (loader === "jsx" || loader === "tsx") source = __node.transformJsx(source);
+    if (loader === "jsx" || loader === "tsx") source = __node.transformJsx(source, context.sourceFile);
     if (loader === "json") source = `export default ${source.trim()};`;
     if (loader === "text") source = `export default ${JSON.stringify(source)};`;
     return source;
@@ -1822,7 +1822,7 @@ async function build(options) {
       const extension = nodePath.extname(entry).slice(1).toLowerCase();
       const loader = sourceLoader(options.loader && options.loader[`.${extension}`], extension || "js");
       const transpiler = new Transpiler({ ...options, loader });
-      let contents = transpiler.transformSync(nodeFs.readFileSync(entry, "utf8"));
+      let contents = transpiler.transformSync(nodeFs.readFileSync(entry, "utf8"), {sourceFile: entry});
       if (options.banner) contents = `${options.banner}\n${contents}`;
       if (options.footer) contents = `${contents}\n${options.footer}`;
       let outputPath = entry;
