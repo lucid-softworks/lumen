@@ -4,10 +4,10 @@ name: Release
 # lumen in release mode for each supported platform and publishes a GitHub release with the binaries
 # attached, named by target triple: lumen-<target-triple> (the bare engine shell) and
 # lumen-cli-<target-triple> (the Node/Deno-style runtime users run programs with).
-# Windows release assets contain only the standalone engine.
 #
 # Also dispatchable at a tag ref: tags created with the default GITHUB_TOKEN (release-plz's) do not
 # fire `push` events, so release-plz.yml dispatches this workflow explicitly after tagging.
+# The Windows runtime ZIP includes the OpenSSL DLLs needed for TLS.
 on:
   push:
     tags: ['v*']
@@ -62,21 +62,30 @@ jobs:
           rustup component add llvm-tools-preview
           bash scripts/build-profiled-cli.sh --portable
           cp target/profiled-cli/lumen-cli target/release/lumen-cli
-      - if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-gnu'
+      - if: matrix.target != 'x86_64-unknown-linux-gnu'
         run: cargo build --locked --release -p lumen-cli --bin lumen-cli
       - run: cp target/release/lumen${{ matrix.ext }} lumen-${{ matrix.target }}${{ matrix.ext }}
-      - if: runner.os != 'Windows'
-        run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+      - run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+      - name: Package and smoke-test the Windows runtime ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/package-windows-cli.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: lumen-${{ matrix.target }}
           path: lumen-${{ matrix.target }}${{ matrix.ext }}
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: runner.os != 'Windows'
         with:
           name: lumen-cli-${{ matrix.target }}
           path: lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: lumen-cli-${{ matrix.target }}-bundle
+          path: lumen-cli-${{ matrix.target }}.zip
           if-no-files-found: error
 
   publish:

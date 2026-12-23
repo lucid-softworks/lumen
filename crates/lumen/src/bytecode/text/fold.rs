@@ -17,11 +17,11 @@ impl Fold {
         let [a, b, c] = self.terms;
         let mut result = slots[self.acc as usize].int()?;
         // Evaluate independent residues in parallel and combine them in order.
-        let mut chunks = text[s.range()].get(start..)?.chunks_exact(8);
+        let (chunks, tail) = text[s.range()].get(start..)?.as_chunks::<8>();
         let stride = a.wrapping_pow(8);
         let mut lanes = [0i32; 8];
         lanes[7] = result;
-        for group in chunks.by_ref() {
+        for group in chunks {
             for k in 0..8 {
                 lanes[k] = lanes[k]
                     .wrapping_mul(stride)
@@ -32,7 +32,7 @@ impl Fold {
         result = lanes
             .iter()
             .fold(0i32, |x, y| x.wrapping_mul(a).wrapping_add(*y));
-        for &unit in chunks.remainder() {
+        for &unit in tail {
             result = result
                 .wrapping_mul(a)
                 .wrapping_add((unit as i32).wrapping_mul(b))

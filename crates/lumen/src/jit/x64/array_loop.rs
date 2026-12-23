@@ -33,6 +33,10 @@ use std::{mem::ManuallyDrop, rc::Rc};
 #[allow(clippy::vec_box)]
 pub(in crate::jit) type Pins = Vec<Box<Guards>>;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Guards are already boxed in Pins to keep their addresses stable"
+)]
 pub(in crate::jit) enum Guards {
     Affine(Affine),
     Indexed(indexed::Data),
@@ -219,7 +223,8 @@ pub(super) fn emit(
     if dense::emit(a, source, pcs, head, jump, pins) {
         return true;
     }
-    let Some(Plan { guards, code, peak }) = Plan::plan(source, head, jump, true) else {
+    let Some(Plan { guards, code, peak }) = Plan::build_with_stride(source, head, jump, true)
+    else {
         if fill::emit(a, source, pcs, head, jump, pins) {
             return true;
         }

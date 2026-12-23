@@ -3005,7 +3005,7 @@ impl Compiler {
             .and_then(|(sites, cursor)| {
                 let site = sites.get(*cursor);
                 *cursor += 1;
-                site.filter(|(hot_name, _)| &**hot_name == &*self.names[name as usize])
+                site.filter(|(hot_name, _)| **hot_name == *self.names[name as usize])
                     .map(|(_, states)| *states)
             });
         for way in 0..PROP_IC_WAYS {
@@ -3046,7 +3046,7 @@ impl Compiler {
         let seed = self.name_seed_stack.last_mut().and_then(|(sites, cursor)| {
             let site = sites.get(*cursor);
             *cursor += 1;
-            site.filter(|(hot_name, ..)| &**hot_name == &*self.names[name as usize])
+            site.filter(|(hot_name, ..)| **hot_name == *self.names[name as usize])
                 .cloned()
         });
         let (ic, pin, feedback, bits) = match seed {
@@ -5469,7 +5469,7 @@ fn run_vm(
                 let name = &chunk.names[n as usize];
                 let old = {
                     let b = env.borrow();
-                    let bd = b.vars.get(&**name).expect("captured binding missing");
+                    let bd = b.vars.get(name).expect("captured binding missing");
                     if !bd.initialized {
                         let msg = format!("cannot access '{name}' before initialization");
                         drop(b);
@@ -6796,7 +6796,7 @@ impl Chunk {
             if b.with_obj.is_some() {
                 return None;
             }
-            if let Some(bd) = b.vars.get(&*self.names[n as usize]) {
+            if let Some(bd) = b.vars.get(&self.names[n as usize]) {
                 if !bd.initialized || bd.import_ref.is_some() {
                     return None;
                 }
@@ -6820,7 +6820,7 @@ impl Chunk {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj.is_none() {
-                        if let Some(bd) = pb.vars.get(&*self.names[n as usize]) {
+                        if let Some(bd) = pb.vars.get(&self.names[n as usize]) {
                             if bd.initialized && bd.import_ref.is_none() {
                                 let v = bd.value.clone();
                                 self.record_name(i, c as usize, &v);
@@ -8768,7 +8768,7 @@ pub(crate) unsafe fn finish_frame(
         if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
             i.frame_pool.0.push(buf);
         } else {
-            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 ctx.slots as *mut std::mem::MaybeUninit<Value>,
                 crate::jit::FRAME_BUF,
             )));
@@ -8785,21 +8785,16 @@ pub(crate) unsafe fn finish_frame(
     }
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
-        loop {
-            match i.pending_tail.take() {
-                Some(bx) => {
-                    let (f, t, a) = *bx;
-                    let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
-                    match r {
-                        Ok(v) => ctx.ret = v,
-                        Err(e) => {
-                            ctx.error = Some(e);
-                            threw = true;
-                            break;
-                        }
-                    }
+        while let Some(bx) = i.pending_tail.take() {
+            let (f, t, a) = *bx;
+            let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
+            match r {
+                Ok(v) => ctx.ret = v,
+                Err(e) => {
+                    ctx.error = Some(e);
+                    threw = true;
+                    break;
                 }
-                None => break,
             }
         }
     }
@@ -9703,7 +9698,7 @@ unsafe fn jit_callstat(
     impl Drop for NativeDump {
         fn drop(&mut self) {
             let mut v: Vec<_> = self.0.values().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             for (name, n) in v {
                 eprintln!("[jit-nativestat] {n:>12}  {name}");
             }
@@ -9937,7 +9932,7 @@ unsafe fn jit_exec_inner(
             let name = &chunk.names[n as usize];
             let old = {
                 let b = env.borrow();
-                let bd = b.vars.get(&**name).expect("captured binding missing");
+                let bd = b.vars.get(name).expect("captured binding missing");
                 if !bd.initialized {
                     let msg = format!("cannot access '{name}' before initialization");
                     drop(b);

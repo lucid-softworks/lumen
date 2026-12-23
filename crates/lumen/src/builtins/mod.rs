@@ -1793,13 +1793,9 @@ fn uri_encode(s: &str, keep: &str) -> Option<String> {
     while let Some(mut c) = chars.next() {
         if crate::jstr::smuggled(c).is_some() {
             // A smuggled pair encodes a real smuggle-range character; a lone one is malformed.
-            match chars.peek().and_then(|&n| crate::jstr::paired_char(c, n)) {
-                Some(real) => {
-                    chars.next();
-                    c = real;
-                }
-                None => return None,
-            }
+            let real = chars.peek().and_then(|&n| crate::jstr::paired_char(c, n))?;
+            chars.next();
+            c = real;
         }
         if c.is_ascii()
             && (c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c) || keep.contains(c))
@@ -5394,7 +5390,7 @@ pub(crate) fn nf_array_is_array(
 }
 
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
-    it.def_method(&ap, "shift", 0, |i, this, _args| {
+    it.def_method(ap, "shift", 0, |i, this, _args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
@@ -5423,7 +5419,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         set_throw(i, &ov, "length", Value::Num((len - 1) as f64))?;
         Ok(first)
     });
-    it.def_method(&ap, "unshift", 1, |i, this, args| {
+    it.def_method(ap, "unshift", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.to_length(&o))? as u64;
@@ -5454,7 +5450,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         set_throw(i, &ov, "length", Value::Num((len + n) as f64))?;
         Ok(Value::Num((len + n) as f64))
     });
-    it.def_method(&ap, "slice", 2, |i, this, args| {
+    it.def_method(ap, "slice", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         // The total length may be near 2^53 for an array-like; only the copied span (end-start) is
         // bounded by the engine's materialization cap.
@@ -5492,7 +5488,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         set_length_throw(i, &result, to as f64)?;
         Ok(result)
     });
-    it.def_method(&ap, "indexOf", 1, |i, this, args| {
+    it.def_method(ap, "indexOf", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         if len == 0 {
@@ -5527,7 +5523,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Num(-1.0))
     });
-    it.def_method(&ap, "includes", 1, |i, this, args| {
+    it.def_method(ap, "includes", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))? as i64;
         if len == 0 {
@@ -5565,9 +5561,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Bool(false))
     });
-    it.def_method(&ap, "join", 1, nf_array_join);
-    it.def_method(&ap, "concat", 1, nf_array_concat);
-    it.def_method(&ap, "forEach", 1, |i, this, args| {
+    it.def_method(ap, "join", 1, nf_array_join);
+    it.def_method(ap, "concat", 1, nf_array_concat);
+    it.def_method(ap, "forEach", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -5592,7 +5588,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Undefined)
     });
-    it.def_method(&ap, "map", 1, |i, this, args| {
+    it.def_method(ap, "map", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -5664,7 +5660,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(result)
     });
-    it.def_method(&ap, "filter", 1, |i, this, args| {
+    it.def_method(ap, "filter", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -5695,7 +5691,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(result)
     });
-    it.def_method(&ap, "reduce", 1, |i, this, args| {
+    it.def_method(ap, "reduce", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -5743,7 +5739,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(acc)
     });
-    it.def_method(&ap, "reverse", 0, |i, this, _args| {
+    it.def_method(ap, "reverse", 0, |i, this, _args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.to_length(&o))?;
@@ -5780,7 +5776,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(ov)
     });
-    it.def_method(&ap, "toString", 0, |i, this, _args| {
+    it.def_method(ap, "toString", 0, |i, this, _args| {
         let ov = Value::Obj(arr_to_object(i, &this)?);
         let join = ab(i.get_member(&ov, "join"))?;
         if join.is_callable() {
@@ -5804,7 +5800,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             Ok(Value::str(format!("[object {tag}]")))
         }
     });
-    it.def_method(&ap, "toLocaleString", 0, |i, this, args| {
+    it.def_method(ap, "toLocaleString", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
@@ -5828,7 +5824,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             Ok(Value::from_string(out))
         })
     });
-    it.def_method(&ap, "at", 1, |i, this, args| {
+    it.def_method(ap, "at", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.checked_array_len(&o))? as i64;
         let mut idx = ab(i.to_number(&arg(args, 0)))? as i64;
@@ -5840,25 +5836,25 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         ab(i.get_member(&Value::Obj(o.clone()), &idx.to_string()))
     });
-    it.def_method(&ap, "find", 1, |i, this, args| {
+    it.def_method(ap, "find", 1, |i, this, args| {
         array_find(i, this, args, true, false)
     });
-    it.def_method(&ap, "findIndex", 1, |i, this, args| {
+    it.def_method(ap, "findIndex", 1, |i, this, args| {
         array_find(i, this, args, false, false)
     });
-    it.def_method(&ap, "findLast", 1, |i, this, args| {
+    it.def_method(ap, "findLast", 1, |i, this, args| {
         array_find(i, this, args, true, true)
     });
-    it.def_method(&ap, "findLastIndex", 1, |i, this, args| {
+    it.def_method(ap, "findLastIndex", 1, |i, this, args| {
         array_find(i, this, args, false, true)
     });
-    it.def_method(&ap, "some", 1, |i, this, args| {
+    it.def_method(ap, "some", 1, |i, this, args| {
         array_some_every(i, this, args, false)
     });
-    it.def_method(&ap, "every", 1, |i, this, args| {
+    it.def_method(ap, "every", 1, |i, this, args| {
         array_some_every(i, this, args, true)
     });
-    it.def_method(&ap, "fill", 1, |i, this, args| {
+    it.def_method(ap, "fill", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))? as i64;
         let v = arg(args, 0);
@@ -5881,7 +5877,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(ov)
     });
-    it.def_method(&ap, "lastIndexOf", 1, |i, this, args| {
+    it.def_method(ap, "lastIndexOf", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))? as i64;
         if len == 0 {
@@ -5915,7 +5911,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Num(-1.0))
     });
-    it.def_method(&ap, "flat", 0, |i, this, args| {
+    it.def_method(ap, "flat", 0, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let source_len = ab(i.to_length(&o))?;
         // ToIntegerOrInfinity(depth); undefined defaults to 1.
@@ -5937,7 +5933,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         flatten_into(i, &a, &ov, source_len, 0, depth, None, &Value::Undefined)?;
         Ok(a)
     });
-    it.def_method(&ap, "flatMap", 1, |i, this, args| {
+    it.def_method(ap, "flatMap", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -5953,8 +5949,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         flatten_into(i, &a, &ov, len, 0, 1, Some(&cb), &cb_this)?;
         Ok(a)
     });
-    it.def_method(&ap, "splice", 2, array_splice);
-    it.def_method(&ap, "sort", 1, |i, this, args| {
+    it.def_method(ap, "splice", 2, array_splice);
+    it.def_method(ap, "sort", 1, |i, this, args| {
         let cmp = arg(args, 0);
         if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
             return Err(i.make_error(
@@ -5995,7 +5991,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         Ok(ov)
     });
     // ----- change-array-by-copy (return a new Array, leave the receiver untouched) -----
-    it.def_method(&ap, "toReversed", 0, |i, this, _| {
+    it.def_method(ap, "toReversed", 0, |i, this, _| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
@@ -6006,7 +6002,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "toSorted", 1, |i, this, args| {
+    it.def_method(ap, "toSorted", 1, |i, this, args| {
         // The comparator is validated before the receiver is read.
         let cmp = arg(args, 0);
         if !matches!(cmp, Value::Undefined) && !cmp.is_callable() {
@@ -6022,7 +6018,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         merge_sort(i, &mut items, &cmp)?;
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "with", 2, |i, this, args| {
+    it.def_method(ap, "with", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))? as i64;
@@ -6048,7 +6044,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "toSpliced", 2, |i, this, args| {
+    it.def_method(ap, "toSpliced", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.to_length(&o))? as u64;
@@ -6082,7 +6078,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(i.make_array(items))
     });
-    it.def_method(&ap, "reduceRight", 1, |i, this, args| {
+    it.def_method(ap, "reduceRight", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
         let cb = arg(args, 0);
@@ -6126,7 +6122,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(acc)
     });
-    it.def_method(&ap, "copyWithin", 2, |i, this, args| {
+    it.def_method(ap, "copyWithin", 2, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.to_length(&o))? as i64;
@@ -6159,15 +6155,15 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(ov)
     });
-    it.def_method(&ap, "values", 0, |i, this, _| {
+    it.def_method(ap, "values", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 0))
     });
-    it.def_method(&ap, "keys", 0, |i, this, _| {
+    it.def_method(ap, "keys", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 1))
     });
-    it.def_method(&ap, "entries", 0, |i, this, _| {
+    it.def_method(ap, "entries", 0, |i, this, _| {
         arr_require_coercible(i, &this)?;
         Ok(make_array_iterator(i, this, 2))
     });
@@ -6721,20 +6717,24 @@ fn install_iterator(it: &mut Interp) {
             .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(f)));
     }
     // Iterator-helper methods on %IteratorPrototype%.
-    it.def_method(&proto, "map", 1, |i, t, a| {
-        make_iter_helper(i, t, "map", arg(a, 0))
-    });
+    it.def_method(&proto, "map", 1, |i, t, a| make_iter_helper(i, t, "map", a));
     it.def_method(&proto, "filter", 1, |i, t, a| {
-        make_iter_helper(i, t, "filter", arg(a, 0))
+        make_iter_helper(i, t, "filter", a)
     });
     it.def_method(&proto, "take", 1, |i, t, a| {
-        make_iter_helper(i, t, "take", arg(a, 0))
+        make_iter_helper(i, t, "take", a)
     });
     it.def_method(&proto, "drop", 1, |i, t, a| {
-        make_iter_helper(i, t, "drop", arg(a, 0))
+        make_iter_helper(i, t, "drop", a)
+    });
+    it.def_method(&proto, "chunks", 1, |i, t, a| {
+        make_iter_helper(i, t, "chunks", a)
+    });
+    it.def_method(&proto, "windows", 1, |i, t, a| {
+        make_iter_helper(i, t, "windows", a)
     });
     it.def_method(&proto, "flatMap", 1, |i, t, a| {
-        make_iter_helper(i, t, "flatMap", arg(a, 0))
+        make_iter_helper(i, t, "flatMap", a)
     });
     it.def_method(&proto, "toArray", 0, |i, this, _| {
         require_iterator_object(i, &this)?;
@@ -6744,6 +6744,36 @@ fn install_iterator(it: &mut Interp) {
             out.push(v);
         }
         Ok(i.make_array(out))
+    });
+    it.def_method(&proto, "join", 1, |i, this, a| {
+        require_iterator_object(i, &this)?;
+        // Only coercion failures close the source, not errors from the iterator protocol.
+        let stringify =
+            |i: &mut Interp, v: &Value| ab(i.to_string(v)).inspect_err(|_| i.iterator_close(&this));
+        let sep = match arg(a, 0) {
+            Value::Undefined => ",".into(),
+            v => stringify(i, &v)?,
+        };
+        let next = ab(i.get_member(&this, "next"))?;
+        let mut out = String::new();
+        let mut first = true;
+        while let Some(v) = step_iter_with(i, &this, &next)? {
+            let part = match v {
+                Value::Null | Value::Undefined => "".into(),
+                _ => stringify(i, &v)?,
+            };
+            let prefix = if first { "" } else { sep.as_str() };
+            if out.len() + prefix.len() + part.len() > MAX_STR_LEN {
+                i.iterator_close(&this);
+                return Err(i.make_error("RangeError", "Invalid string length"));
+            }
+            out.push_str(prefix);
+            out.push_str(&part);
+            first = false;
+        }
+        Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ))
     });
     it.def_method(&proto, "forEach", 1, |i, this, a| {
         require_iterator_object(i, &this)?;
@@ -6807,6 +6837,34 @@ fn install_iterator(it: &mut Interp) {
     it.def_method(&proto, "some", 1, |i, t, a| iter_some_every(i, t, a, true));
     it.def_method(&proto, "every", 1, |i, t, a| {
         iter_some_every(i, t, a, false)
+    });
+    it.def_method(&proto, "includes", 1, |i, this, a| {
+        require_iterator_object(i, &this)?;
+        let target = arg(a, 0);
+        // Validate without coercion before GetIteratorDirect reads next.
+        let mut remaining = match arg(a, 1) {
+            Value::Undefined => 0.0,
+            Value::Num(n) if n.is_infinite() || n.fract() == 0.0 => n,
+            _ => {
+                i.iterator_close(&this);
+                return Err(i.make_error("TypeError", "invalid skippedElements argument"));
+            }
+        };
+        if remaining < 0.0 || (remaining.is_finite() && remaining > 9_007_199_254_740_991.0) {
+            i.iterator_close(&this);
+            return Err(i.make_error("RangeError", "skippedElements is out of range"));
+        }
+        let next = ab(i.get_member(&this, "next"))?;
+        // IteratorStepValue reads even skipped values. Infinity skips until exhaustion.
+        while let Some(value) = step_iter_with(i, &this, &next)? {
+            if remaining > 0.0 {
+                remaining -= 1.0;
+            } else if same_value_zero(&value, &target) {
+                ab(i.iterator_close_normal(&this))?;
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
     });
     it.def_method(&proto, "find", 1, |i, this, a| {
         require_iterator_object(i, &this)?;
@@ -6881,7 +6939,7 @@ fn install_iterator(it: &mut Interp) {
             .insert("%WrapForValidIteratorPrototype%", wrap_proto);
     }
 
-    // %IteratorHelperPrototype%: the shared prototype of every map/filter/take/drop/flatMap
+    // %IteratorHelperPrototype%: the shared prototype of every lazy iterator
     // helper (so cross-realm helpers interoperate — the methods live here, not per-object).
     {
         let helper_proto = Object::new(Some(proto.clone()));
@@ -7578,8 +7636,14 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
     }
 }
 
-/// Build a lazy iterator-helper (map/filter/take/drop/flatMap) wrapping `source`.
-fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Result<Value, Value> {
+/// Build a lazy iterator helper wrapping `source`.
+fn make_iter_helper(
+    i: &mut Interp,
+    source: Value,
+    kind: &str,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let f = arg(args, 0);
     // GetIteratorDirect requires an Object receiver (checked before the callable/limit checks).
     if !matches!(source, Value::Obj(_)) {
         return Err(i.make_error("TypeError", "Iterator helper called on a non-object"));
@@ -7589,6 +7653,33 @@ fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Resu
         i.iterator_close(&source);
         return Err(i.make_error("TypeError", "Iterator helper argument is not callable"));
     }
+    // Validate without coercion before reading next. An invalid size closes the source.
+    if matches!(kind, "chunks" | "windows") {
+        let size = match f {
+            Value::Num(n) if n.fract() == 0.0 => n,
+            _ => {
+                i.iterator_close(&source);
+                return Err(i.make_error("TypeError", "size must be an integral number"));
+            }
+        };
+        if !(1.0..=u32::MAX as f64).contains(&size) {
+            i.iterator_close(&source);
+            return Err(i.make_error("RangeError", "size is out of range"));
+        }
+    }
+    let allow_partial = if kind == "windows" {
+        match arg(args, 1) {
+            Value::Undefined => false,
+            Value::Str(s) if s.as_str() == "only-full" => false,
+            Value::Str(s) if s.as_str() == "allow-partial" => true,
+            _ => {
+                i.iterator_close(&source);
+                return Err(i.make_error("TypeError", "invalid undersized window mode"));
+            }
+        }
+    } else {
+        false
+    };
     // take/drop validate the limit (ToNumber → NaN or negative is a RangeError) before reading the
     // source's `next`; any validation failure closes the underlying iterator (calls its `return`).
     let limit = if matches!(kind, "take" | "drop") {
@@ -7619,6 +7710,10 @@ fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Resu
     set_builtin(&obj, "__ih_src", source);
     set_builtin(&obj, "__ih_kind", Value::str(kind));
     set_builtin(&obj, "__ih_fn", f.clone());
+    if kind == "windows" {
+        set_internal(&obj, "__ih_partial", Value::Bool(allow_partial));
+        set_internal(&obj, "__ih_tail", Value::Undefined);
+    }
     if let Some(n) = limit {
         set_builtin(&obj, "__ih_n", Value::Num(n));
         set_builtin(&obj, "__ih_started", Value::Bool(false));
@@ -8361,6 +8456,40 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 None => Ok(iter_result(i, Value::Undefined, true)),
                 Some(v) => Ok(iter_result(i, v, false)),
             }
+        }
+        "chunks" | "windows" => {
+            let size = ab(i.to_number(&f))? as usize;
+            let windows = &*kind == "windows";
+            let obj = this.as_obj().unwrap();
+            // Keep the overlap separate from the array exposed to the caller.
+            let mut group = Vec::new();
+            let mut partial = !windows;
+            if windows {
+                let tail = ab(i.get_member(&this, "__ih_tail"))?;
+                if let Value::Obj(_) = tail {
+                    set_internal(obj, "__ih_tail", Value::Undefined);
+                    group = create_list_from_array_like(i, &tail)?;
+                } else {
+                    // Only a source shorter than the first window can yield a partial.
+                    partial = matches!(ab(i.get_member(&this, "__ih_partial"))?, Value::Bool(true));
+                }
+            }
+            // Grow as values arrive, even for sizes up to 2^32 - 1.
+            while group.len() < size {
+                let Some(value) = step_iter_with(i, &src, &inext)? else {
+                    set_internal(obj, "__ih_done", Value::Bool(true));
+                    if !partial || group.is_empty() {
+                        return Ok(iter_result(i, Value::Undefined, true));
+                    }
+                    break;
+                };
+                group.push(value);
+            }
+            if windows && group.len() == size && size > 1 {
+                set_internal(obj, "__ih_tail", i.make_array(group[1..].to_vec()));
+            }
+            let array = i.make_array(group);
+            Ok(iter_result(i, array, false))
         }
         "drop" => {
             let started_v = ab(i.get_member(&this, "__ih_started"))?;
@@ -9417,9 +9546,7 @@ fn install_string(it: &mut Interp) {
                     Some(limit.min(chars.len()))
                 } else {
                     let end = limit.saturating_add(units.len()).min(chars.len());
-                    chars[..end]
-                        .windows(units.len())
-                        .rposition(|w| w == &*units)
+                    chars[..end].windows(units.len()).rposition(|w| w == *units)
                 }
             }
         };

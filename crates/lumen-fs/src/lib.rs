@@ -264,7 +264,8 @@ pub fn clone_for_stdio(ctx: &mut Ctx, fd: u32, output: bool) -> Result<File, Val
         handle.check_write(ctx)?;
     }
     let file = handle.file.borrow();
-    file.try_clone().map_err(|e| ctx.make_error("Error", e.to_string()))
+    file.try_clone()
+        .map_err(|e| ctx.make_error("Error", e.to_string()))
 }
 
 fn fd_handle(ctx: &mut Ctx, args: &[Value]) -> Result<std::rc::Rc<FsHandle>, Value> {

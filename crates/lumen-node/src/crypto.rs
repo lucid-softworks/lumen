@@ -23,7 +23,7 @@ use lumen_host::{ops, Ctx, OpDecl, Value};
 pub const CRYPTO_OPS: &[OpDecl] = ops![
     "generateSecp256k1" (0) => |ctx, _, _| {
         let der = lumen_tls::ec::generate_secp256k1()
-            .map_err(|message| ctx.make_error("Error", &format!("secp256k1 generation unavailable: {message}")))?;
+            .map_err(|message| ctx.make_error("Error", format!("secp256k1 generation unavailable: {message}")))?;
         ctx.make_uint8array(&der)
     },
     "hasAead" (1) => |_, _, args| Ok(Value::Bool(native_mode(args).available())),
@@ -249,7 +249,7 @@ fn inv_mix_columns(b: &mut [u8; 16]) {
 
 fn ecb(aes: &Aes, data: &[u8], encrypt: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.as_chunks::<16>().0 {
         let mut block = [0u8; 16];
         block.copy_from_slice(chunk);
         if encrypt {
@@ -265,7 +265,7 @@ fn ecb(aes: &Aes, data: &[u8], encrypt: bool) -> Vec<u8> {
 fn cbc(aes: &Aes, iv: &[u8; 16], data: &[u8], encrypt: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut prev = *iv;
-    for chunk in data.chunks_exact(16) {
+    for chunk in data.as_chunks::<16>().0 {
         let mut block = [0u8; 16];
         block.copy_from_slice(chunk);
         if encrypt {

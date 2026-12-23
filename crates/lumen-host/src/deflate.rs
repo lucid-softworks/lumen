@@ -35,12 +35,12 @@ fn adler_scalar(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     // At most 5552 bytes can accumulate before b risks overflowing u32.
     for chunk in data.chunks(5552) {
-        let mut blocks = chunk.chunks_exact(16);
+        let (blocks, remainder) = chunk.as_chunks::<16>();
         // Accumulate independent columns so the inner loop can vectorize.
         let mut sums = [0u32; 16];
         let mut prior = [0u32; 16];
         b += a * (blocks.len() * 16) as u32;
-        for block in &mut blocks {
+        for block in blocks {
             for i in 0..16 {
                 prior[i] += sums[i];
                 sums[i] += block[i] as u32;
@@ -50,7 +50,7 @@ fn adler_scalar(data: &[u8]) -> u32 {
             a += sums[i];
             b += prior[i] * 16 + sums[i] * (16 - i as u32);
         }
-        for &byte in blocks.remainder() {
+        for &byte in remainder {
             a += byte as u32;
             b += a;
         }
@@ -174,8 +174,8 @@ fn crc_scalar(seed: u32, data: &[u8]) -> u32 {
         t
     };
     let mut crc = !seed;
-    let mut blocks = data.chunks_exact(16);
-    for block in &mut blocks {
+    let (blocks, remainder) = data.as_chunks::<16>();
+    for block in blocks {
         let first = u32::from_le_bytes(block[..4].try_into().unwrap()) ^ crc;
         crc = 0;
         for (i, byte) in first.to_le_bytes().iter().enumerate() {
@@ -185,7 +185,7 @@ fn crc_scalar(seed: u32, data: &[u8]) -> u32 {
             crc ^= TABLES[15 - i][block[i] as usize];
         }
     }
-    for &byte in blocks.remainder() {
+    for &byte in remainder {
         crc = TABLES[0][(crc as u8 ^ byte) as usize] ^ (crc >> 8);
     }
     crc ^ 0xffff_ffff
@@ -1411,7 +1411,7 @@ pub fn zlib_decompress_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String
     if data[0] & 0x0f != 8 {
         return Err("zlib: unsupported compression method".into());
     }
-    if data[0] >> 4 > 7 || u16::from_be_bytes([data[0], data[1]]) % 31 != 0 {
+    if data[0] >> 4 > 7 || !u16::from_be_bytes([data[0], data[1]]).is_multiple_of(31) {
         return Err("zlib: invalid header".into());
     }
     if data[1] & 0x20 != 0 {

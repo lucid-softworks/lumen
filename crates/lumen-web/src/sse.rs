@@ -411,13 +411,11 @@ pub mod testing {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            let mut n = 0usize;
-            for _ in 0..conns {
+            for n in 0..conns {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
                 serve_one(stream, mode, n);
-                n += 1;
             }
         });
         port
@@ -566,7 +564,9 @@ mod tests {
                 .expect("write first chunk");
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("client did not receive event before trailing CRLF");
-            stream.write_all(b"\r\n0\r\n\r\n").expect("write terminator");
+            stream
+                .write_all(b"\r\n0\r\n\r\n")
+                .expect("write terminator");
         });
 
         let url = format!("http://127.0.0.1:{port}/events");
@@ -599,7 +599,9 @@ mod tests {
         let mut buf = [0u8; 12];
         reader.read_exact(&mut buf).expect("read payload");
         assert_eq!(&buf, b"data: live\n\n");
-        let err = reader.read(&mut buf).expect_err("expected terminator error");
+        let err = reader
+            .read(&mut buf)
+            .expect_err("expected terminator error");
         assert!(
             err.to_string().contains("invalid chunk terminator"),
             "unexpected error: {err}"

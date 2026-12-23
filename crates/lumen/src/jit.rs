@@ -22942,7 +22942,7 @@ pub(crate) unsafe fn run_moved_shared(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));
@@ -23116,7 +23116,7 @@ unsafe fn run_moved_inner(
         global_body: jit_global_body(i, code),
         genv: Rc::as_ptr(&i.global_env) as usize,
         env_parent_raw,
-        captured_base: chunk.jit_capture_base(&env),
+        captured_base: chunk.jit_capture_base(env),
         opstat_enabled: crate::bytecode::jit_opstat_enabled(),
         callstat_enabled: crate::bytecode::jit_callstat_enabled(),
         inline_recompile_at: crate::bytecode::inline_recompile_at(),
@@ -23192,7 +23192,7 @@ unsafe fn run_moved_inner(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));

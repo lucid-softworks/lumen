@@ -591,7 +591,7 @@ impl Builder<'_, '_> {
         let mut stack: Vec<V> = vec![];
         while pc < end {
             self.steps += 1;
-            if self.steps % 64 == 0 {
+            if self.steps.is_multiple_of(64) {
                 poll(self.frame.i)?;
             }
             if self.steps > 3000 {

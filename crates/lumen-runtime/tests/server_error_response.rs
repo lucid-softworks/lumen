@@ -31,8 +31,6 @@ fn serve_sends_a_generic_500_when_error_handler_cannot_respond() {
             "serve-error-response.mjs",
         )
         .unwrap();
-    assert!(
-        matches!(module.get("default").unwrap(), Value::Str(s)
-            if &*s == "500:Internal Server Error|500:Internal Server Error|500:Internal Server Error|503:recovered")
-    );
+    assert!(matches!(module.get("default").unwrap(), Value::Str(s)
+            if &*s == "500:Internal Server Error|500:Internal Server Error|500:Internal Server Error|503:recovered"));
 }

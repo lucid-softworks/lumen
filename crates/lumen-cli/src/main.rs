@@ -162,9 +162,11 @@ fn main() -> ExitCode {
             }
         } else if eval_source.is_none() && a.starts_with("--allow-read=") {
             for path in a["--allow-read=".len()..].split(',') {
-                options.read.push(std::fs::canonicalize(path).unwrap_or_else(|e| {
-                    die(2, &format!("invalid --allow-read path {path}: {e}"))
-                }));
+                options.read.push(
+                    std::fs::canonicalize(path).unwrap_or_else(|e| {
+                        die(2, &format!("invalid --allow-read path {path}: {e}"))
+                    }),
+                );
             }
         } else if let Some(t) = a.strip_prefix("--tier=") {
             tier = Some(match t {
@@ -175,7 +177,12 @@ fn main() -> ExitCode {
             });
         } else if let Some(n) = a.strip_prefix("--tier-threshold=") {
             threshold = Some(n.parse::<u32>().unwrap_or_else(|_| {
-                die(2, &format!("invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"))
+                die(
+                    2,
+                    &format!(
+                        "invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"
+                    ),
+                )
             }));
         } else if a == "--test-update-snapshots" && eval_source.is_none() {
             // process::install_data_props exposes this flag to node:test through execArgv.

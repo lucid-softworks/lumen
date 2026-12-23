@@ -1,13 +1,13 @@
 name: Nightly
 
 # Builds lumen in release mode for each supported platform and publishes the binaries to a rolling
-# `nightly` prerelease (the tag follows the published build). Windows ships the engine only;
-# Unix platforms ship both binaries:
+# `nightly` prerelease (the tag follows the published build). Each platform ships both binaries:
 #   lumen-<target-triple>      — the bare engine shell (realm intrinsics only; the test262.fyi
 #                                harness downloads this and reads the commit from target_commitish)
 #   lumen-cli-<target-triple>  — the Node/Deno-style runtime (event loop, fetch, node: compat, …)
 #                                that users grab to actually run programs
 # from https://github.com/lucid-softworks/lumen/releases/download/nightly/<asset>.
+# The Windows runtime ZIP includes the OpenSSL DLLs needed for TLS.
 on:
   schedule:
     - cron: '17 * * * *'
@@ -74,7 +74,6 @@ jobs:
       - name: Set the nightly version suffix
         run: echo "LUMEN_VERSION_SUFFIX=-nightly (${GITHUB_SHA:0:7})" >> "$GITHUB_ENV"
       - run: cargo build --locked --release -p lumen --bin lumen
-      # The runtime's TLS backend is Unix-only.
       - if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: actions/setup-node@v5
         with:
@@ -86,21 +85,30 @@ jobs:
           rustup component add llvm-tools-preview
           bash scripts/build-profiled-cli.sh --portable
           cp target/profiled-cli/lumen-cli target/release/lumen-cli
-      - if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-gnu'
+      - if: matrix.target != 'x86_64-unknown-linux-gnu'
         run: cargo build --locked --release -p lumen-cli --bin lumen-cli
       - run: cp target/release/lumen${{ matrix.ext }} lumen-${{ matrix.target }}${{ matrix.ext }}
-      - if: runner.os != 'Windows'
-        run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+      - run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+      - name: Package and smoke-test the Windows runtime ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/package-windows-cli.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: lumen-${{ matrix.target }}
           path: lumen-${{ matrix.target }}${{ matrix.ext }}
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: runner.os != 'Windows'
         with:
           name: lumen-cli-${{ matrix.target }}
           path: lumen-cli-${{ matrix.target }}${{ matrix.ext }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: lumen-cli-${{ matrix.target }}-bundle
+          path: lumen-cli-${{ matrix.target }}.zip
           if-no-files-found: error
 
   publish:

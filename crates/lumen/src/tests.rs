@@ -8042,6 +8042,173 @@ fn string_iterator() {
     assert_eq!(run("var r=''; for(var c of 'xyz') r+=c; r"), "xyz");
 }
 #[test]
+fn iterator_chunks() {
+    assert_eq!(
+        run("JSON.stringify([1,2,3].values().chunks(2).toArray())"),
+        "[[1,2],[3]]"
+    );
+    assert_eq!(
+        run(r#"
+            let calls = 0, closed = 0;
+            const src = {
+                next() { return { value: ++calls, done: calls > 2 }; },
+                return() { closed++; return {}; }
+            };
+            const it = Iterator.prototype.chunks.call(src, 2 ** 32 - 1);
+            [calls, it.next().value.join(','), it.next().done, it.return().done, calls, closed].join('/')
+        "#),
+        "0/1,2/true/true/3/0"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; throw Error('close'); }
+            };
+            const errors = ['2', 1.5, Infinity, 0, 2 ** 32].map(size => {
+                try { Iterator.prototype.chunks.call(src, size); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
+fn iterator_windows() {
+    assert_eq!(
+        run(r#"
+            const src = [1,2,3,4].values();
+            const it = src.windows(2, 'allow-partial');
+            const first = it.next().value;
+            first[1] = 99;
+            JSON.stringify([first, ...it])
+        "#),
+        "[[1,99],[2,3],[3,4]]"
+    );
+    assert_eq!(
+        run(r#"
+            JSON.stringify([
+                [1,2].values().windows(3).toArray(),
+                [1,2].values().windows(2 ** 32 - 1, 'allow-partial').toArray(),
+                [].values().windows(1, 'allow-partial').toArray(),
+                [1,2].values().windows(1, 'only-full').toArray()
+            ])
+        "#),
+        "[[],[[1,2]],[],[[1],[2]]]"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; return {}; }
+            };
+            const errors = [0, 1].map(size => {
+                try { Iterator.prototype.windows.call(src, size, null); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "RangeError,TypeError/2"
+    );
+}
+
+#[test]
+fn iterator_includes() {
+    assert_eq!(
+        run(r#"
+            const obj = {};
+            [
+                [NaN].values().includes(NaN),
+                [-0].values().includes(0),
+                [obj].values().includes({}),
+                [obj].values().includes(obj, 1),
+                [1, obj].values().includes(obj, 1)
+            ].join(',')
+        "#),
+        "true,true,false,false,true"
+    );
+    assert_eq!(
+        run(r#"
+            let steps = 0, reads = 0, closes = 0;
+            const src = {
+                next() {
+                    return {done: ++steps > 3, get value() { return ++reads; }};
+                },
+                return() { closes++; return {}; }
+            };
+            const includes = Iterator.prototype.includes;
+            [includes.call(src, 2, 1), reads, closes,
+             includes.call(src, 3, Infinity), reads, closes].join(',')
+        "#),
+        "true,2,1,false,3,1"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closes++; throw Error('close'); }
+            };
+            const errors = ['1', NaN, 0.5, -Infinity, 2 ** 53].map(skip => {
+                try { Iterator.prototype.includes.call(src, 1, skip); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closes
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
+fn iterator_join() {
+    assert_eq!(run("[].values().join('-')"), "");
+    assert_eq!(run("[null,1,undefined,''].values().join()"), ",1,,");
+    assert_eq!(
+        run(r"['\uD83D','\uDE00'].values().join('') === '😀'"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+            let log = [], calls = 0;
+            const src = {
+                get next() {
+                    log.push('next');
+                    return () => ({done: ++calls > 2, value: calls});
+                },
+                return() { log.push('close'); return {}; }
+            };
+            const sep = {toString() { log.push('sep'); return '-'; }};
+            log.push(Iterator.prototype.join.call(src, sep));
+            log.join(',')
+        "#),
+        "sep,next,1-2"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const bad = {toString() { throw 'conversion'; }};
+            const src = {
+                next() { return {value: bad}; },
+                return() { closes++; throw 'close'; }
+            };
+            function join(sep) {
+                try { return Iterator.prototype.join.call(src, sep); }
+                catch (e) { return e; }
+            }
+            const errors = [join(bad), join()];
+            src.next = () => { throw 'step'; };
+            errors.push(join(), closes);
+            errors.join(',')
+        "#),
+        "conversion,conversion,step,2"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
@@ -9733,11 +9900,13 @@ fn async_disposable_stack() {
 #[test]
 fn byte_fill_observes_view_bounds_and_coercion() {
     assert_eq!(
-        run("var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
+        run(
+            "var a=new Uint8Array(7), n=0, b=new Int8Array(a.buffer,1,5);
              b.fill({valueOf(){n++;return -1}},1,-1);
              b.fill(1,4,2);
              new Uint8ClampedArray(a.buffer,1,1).fill(2.5);
-             [n,a.join(',')].join(':')"),
+             [n,a.join(',')].join(':')"
+        ),
         "1:0,2,255,255,255,0,0"
     );
 }
