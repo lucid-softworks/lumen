@@ -9772,6 +9772,45 @@ fn map_getorinsert() {
     assert_eq!(run("var m=new Map(); m.getOrInsert('x',7); m.size"), "1");
 }
 #[test]
+fn promise_try_identity_and_constructor_order() {
+    assert_eq!(
+        run(r#"
+            let builds = 0;
+            class Sub extends Promise {
+                constructor(executor) { super(executor); builds++; }
+                static resolve() { throw Error('unexpected resolve lookup'); }
+            }
+            const p = Promise.resolve(1);
+            const sub = new Sub(resolve => resolve(2));
+            [Promise.try(() => p) === p, Sub.try(() => sub) === sub, builds,
+             Sub.try(() => p) instanceof Sub, builds].join(',')
+        "#),
+        "true,true,1,true,2"
+    );
+    assert_eq!(
+        run(r#"
+            const log = [];
+            function C(executor) {
+                log.push('construct');
+                executor(v => log.push('resolve ' + v), e => log.push('reject ' + e));
+            }
+            Promise.try.call(C, () => { log.push('first'); return 1; });
+            Promise.try.call(C, () => { log.push('second'); throw 2; });
+            log.join(',')
+        "#),
+        "first,construct,resolve 1,second,construct,reject 2"
+    );
+    assert_eq!(
+        throws(
+            "const p = Promise.resolve();
+                Object.defineProperty(p, 'constructor', {get() { throw new RangeError(); }});
+                Promise.try(() => p)"
+        ),
+        "RangeError"
+    );
+}
+
+#[test]
 fn promise_try_regexp_escape() {
     assert_eq!(run("typeof Promise.try"), "function");
     let mut e = Engine::new();
