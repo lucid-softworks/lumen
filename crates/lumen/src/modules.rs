@@ -2377,7 +2377,7 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
 
 /// Build the `file://` URL for an absolute module path, escaping the characters that
 /// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
-fn file_url_from_path(path: &str) -> String {
+pub(crate) fn file_url_from_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 7);
     out.push_str("file://");
     for ch in path.chars() {

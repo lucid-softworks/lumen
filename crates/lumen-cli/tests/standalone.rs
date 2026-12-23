@@ -412,6 +412,25 @@ fn literal_imports_stay_lazy_and_share_the_module_cache() {
 }
 
 #[test]
+fn literal_imports_in_a_spaced_entry_name_stay_embedded() {
+    Fixture::new().run_without_sources(
+        "my app.mjs",
+        &[
+            ("my app.mjs",r#"
+                console.log("start");
+                const a = await import("./late.mjs");
+                const b = await import("./late.mjs");
+                console.log(a === b, await a.load());
+                try { await import("./optional.mjs"); } catch { console.log("caught"); }
+            "#),
+            ("late.mjs",r#"console.log("late"); export const load = async () => (await import("./leaf.mjs")).default;"#),
+            ("leaf.mjs","export default 42;"),
+        ],
+        "start\nlate\ntrue 42\ncaught",
+    );
+}
+
+#[test]
 fn linked_function_uses_its_compiled_entry_and_rejects_missing_code() {
     use lumen_runtime::{native::linked::*, Ctx, Runtime, Value};
     fn replacement(_: &mut Ctx, _: &Env, _: &[Stmt]) -> Flow {
