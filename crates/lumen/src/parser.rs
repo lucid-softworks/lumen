@@ -3602,7 +3602,7 @@ impl<'a> Parser<'a> {
         // `accessor x = init;` (auto-accessor): desugar to a private backing field plus a getter and
         // setter that read/write it, reusing the ordinary class-element machinery.
         if self.is_ident_word("accessor") && !self.next_is_member_terminator(1) && !self.nl_at(1) {
-            self.advance(); // `accessor`
+            self.expect_keyword_word("accessor")?;
             let key = self.parse_prop_key()?;
             let init = if self.eat_punct("=") {
                 Some(self.parse_assign()?)

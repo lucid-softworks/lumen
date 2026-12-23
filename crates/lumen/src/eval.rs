@@ -860,8 +860,7 @@ impl Interp {
                             Err(Abrupt::Throw(self.make_suppressed(new_err, prev)))
                         }
                         // Disposal throwing over a normal / return / break completion: the throw wins.
-                        Ok(_) => Err(Abrupt::Throw(new_err)),
-                        Err(other) => Err(other),
+                        _ => Err(Abrupt::Throw(new_err)),
                     };
                 }
                 Err(other) => return Err(other),
@@ -2068,14 +2067,19 @@ impl Interp {
         let result = self.exec_block(block, env);
         self.tco_ok = saved_tco;
         let after_catch = match result {
-            Err(Abrupt::Throw(ex)) => {
+            Err(Abrupt::Throw(ex)) => 'catch: {
                 if let Some((param, body)) = handler.as_deref() {
                     // The catch parameter lives in its own environment (flagged so a sloppy `eval`'s
                     // var-hoisting walk skips it); the body's lexicals + statements run in a child
                     // block environment.
                     let body_env = if let Some(pat) = param {
                         let catch_env = new_catch_scope(env.clone());
-                        self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false))?;
+                        // The finalizer still runs when destructuring the parameter throws.
+                        let bound =
+                            self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false));
+                        if let Err(e) = bound {
+                            break 'catch Err(e);
+                        }
                         new_scope(Some(catch_env))
                     } else {
                         new_scope(Some(env.clone()))
@@ -4231,7 +4235,7 @@ impl Interp {
         if in_field_init && stmts_have_arguments_ref(&body) {
             return Err(self.throw(
                 "SyntaxError",
-                "'arguments' is not allowed in class field initializer code",
+                "'arguments' is not allowed in class field initializers or static blocks",
             ));
         }
         let directive_strict = matches!(
@@ -4903,9 +4907,8 @@ impl Interp {
         for (block, key, init, transforms) in static_els {
             let scope = new_scope(Some(static_env.clone()));
             bind(&scope, "this", ctor_val.clone());
-            if block.is_none() {
-                bind(&scope, "%fieldinit%", Value::Bool(true));
-            }
+            // Initializers and static blocks alike: a direct eval may not reference `arguments`.
+            bind(&scope, "%fieldinit%", Value::Bool(true));
             if let Some(func) = block {
                 // A static block instantiates its declarations like a function body,
                 // including a `using` disposal frame.
@@ -6447,9 +6450,10 @@ impl Interp {
                             }
                         }
                         PropDef::Spread(t) => {
-                            // CopyDataProperties(rest, ToObject(value), excludedNames = taken).
+                            // Resolve the rest target before a source getter can change its base.
+                            let mut lref = self.resolve_reference(t, env)?;
                             let rest = self.copy_data_properties(&value, &taken)?;
-                            self.assign_to_target(t, Value::Obj(rest), env)?;
+                            self.put_reference(&mut lref, Value::Obj(rest))?;
                         }
                         _ => return Err(self.throw("SyntaxError", "invalid destructuring target")),
                     }
@@ -7873,6 +7877,34 @@ pub(crate) fn to_int32(n: f64) -> i32 {
     }
 }
 
+/// The Number closest to an integer written in radix 2, 4, 8, 16 or 32, with ties to even. The
+/// digits must be valid. Folding them into an f64 one at a time would round more than once.
+pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
+    let bits = radix.trailing_zeros();
+    let mut head = 0u64;
+    let mut dropped = 0u32;
+    let mut sticky = false;
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        for shift in (0..bits).rev() {
+            let bit = (digit >> shift) & 1;
+            if head >> 63 == 0 {
+                head = head << 1 | bit as u64;
+            } else {
+                dropped = dropped.saturating_add(1);
+                sticky |= bit == 1;
+            }
+        }
+    }
+    // A full head has more bits than the significand, so its lowest bit only affects ties.
+    let head = (head | sticky as u64) as f64;
+    // The largest finite Number has 1024 bits.
+    if dropped > 960 {
+        f64::INFINITY
+    } else {
+        head * 2f64.powi(dropped as i32)
+    }
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
@@ -7886,7 +7918,7 @@ fn parse_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Radix literals take no sign and may exceed i64, so fold digit-by-digit into an f64.
+    // Radix literals take no sign.
     let radix = |digits: &str, r: u32| -> f64 {
         if digits.is_empty() {
             return f64::NAN;
@@ -7897,6 +7929,10 @@ fn parse_number(s: &str) -> f64 {
                 Some(d) => acc = acc * r as f64 + d as f64,
                 None => return f64::NAN,
             }
+        }
+        // Up to 13 hex digits fit the significand, so only a longer string can have rounded.
+        if digits.len() > 13 {
+            return parse_power_of_two_radix(digits, r);
         }
         acc
     };

@@ -4937,6 +4937,19 @@ impl Interp {
 
     fn array_set(&mut self, obj: &Gc, key: &str, value: Value) -> Result<bool, Abrupt> {
         if key == "length" {
+            if obj
+                .borrow()
+                .props
+                .get("length")
+                .is_some_and(|p| !p.writable())
+            {
+                if self.strict {
+                    return Err(
+                        self.throw("TypeError", "cannot assign to read-only property 'length'")
+                    );
+                }
+                return Ok(false);
+            }
             // ArraySetLength coerces twice (ToUint32 then ToNumber, both observable) and
             // RangeErrors on a mismatch before any writability check.
             let n1 = self.to_number(&value)?;
@@ -4954,15 +4967,20 @@ impl Interp {
             if !same {
                 return Err(self.throw("RangeError", "Invalid array length"));
             }
-            // A non-writable `length` (frozen/sealed array) rejects the change — re-read after
-            // the coercions, which may have frozen it.
+            // The initial OrdinarySet writability check already succeeded. Conversion may
+            // freeze length; defining the same length then succeeds without making it writable.
             let len_writable = obj
                 .borrow()
                 .props
                 .get("length")
                 .map(|p| p.writable())
                 .unwrap_or(true);
+            let new_len = n as usize;
+            let old_len = self.array_length(obj);
             if !len_writable {
+                if new_len == old_len {
+                    return Ok(true);
+                }
                 if self.strict {
                     return Err(
                         self.throw("TypeError", "cannot assign to read-only property 'length'")
@@ -4970,8 +4988,6 @@ impl Interp {
                 }
                 return Ok(false);
             }
-            let new_len = n as usize;
-            let old_len = self.array_length(obj);
             if new_len < old_len {
                 // ArraySetLength deletes out-of-range indices from the top down, stopping at a
                 // non-configurable one. Equivalent bulk form: everything above the *highest*
@@ -6654,7 +6670,6 @@ impl Interp {
             let mut names: Vec<Option<String>> = func
                 .params
                 .iter()
-                .take(args.len())
                 .map(|p| match &p.pattern {
                     Pattern::Ident(n) => Some(n.clone()),
                     _ => None,
@@ -6670,6 +6685,7 @@ impl Interp {
                     }
                 }
             }
+            names.truncate(args.len());
             if names.iter().any(Option::is_some) {
                 self.gc_pin(&ao);
                 self.mapped_arguments

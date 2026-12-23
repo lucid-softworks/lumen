@@ -363,22 +363,27 @@ pub(crate) fn proxy_own_keys(
         }
         // Invariants relative to the target's own keys / extensibility.
         if let Value::Obj(t) = target {
-            let extensible = t.borrow().extensible;
-            let target_keys: Vec<(String, bool)> = t
-                .borrow()
-                .props
-                .keys()
-                .into_iter()
-                .map(|k| {
-                    let conf = t
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.configurable())
-                        .unwrap_or(true);
-                    (k.to_string(), conf)
-                })
-                .collect();
+            let extensible = js_is_extensible(i, target)?;
+            let keys = if let Some((t2, h2)) = proxy_pair(i, target) {
+                proxy_own_keys(i, &t2, &h2)?
+            } else {
+                ordinary_own_keys_ordered(i, t)
+                    .into_iter()
+                    .map(|k| i.sym_from_key(&k).unwrap_or_else(|| Value::from_string(k)))
+                    .collect()
+            };
+            let mut target_keys = Vec::with_capacity(keys.len());
+            for key in keys {
+                let k = ab(i.to_property_key(&key))?;
+                let desc = own_property_descriptor(i, t, &k)?;
+                let configurable = if matches!(desc, Value::Undefined) {
+                    true
+                } else {
+                    let flag = ab(i.get_member(&desc, "configurable"))?;
+                    i.to_boolean(&flag)
+                };
+                target_keys.push((k, configurable));
+            }
             for (tk, conf) in &target_keys {
                 if !conf && !result_set.contains(tk.as_str()) {
                     return Err(i.make_error(
@@ -4201,15 +4206,12 @@ fn install_object(it: &mut Interp) {
                 continue;
             }
             let o = from.as_obj().unwrap();
-            let keys: Vec<Rc<str>> = {
-                let b = o.borrow();
-                b.props
-                    .ordered_keys()
-                    .into_iter()
-                    .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
-                    .collect()
-            };
+            // Snapshot keys, not attributes: a getter or target setter can change a later key.
+            let keys = o.borrow().props.ordered_keys();
             for k in keys {
+                if !o.borrow().props.get(&k).is_some_and(|p| p.enumerable()) {
+                    continue;
+                }
                 let v = ab(i.get_member(&from, &k))?;
                 assign_set(i, &to_val, &k, v)?;
             }
@@ -6214,19 +6216,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             i.make_array(Vec::new())
         };
         for (k, v) in args.iter().enumerate() {
-            // CreateDataPropertyOrThrow(A, k, v).
-            if let Value::Obj(o) = &arr {
-                let desc = i.new_object();
-                set_data(&desc, "value", v.clone());
-                set_data(&desc, "writable", Value::Bool(true));
-                set_data(&desc, "enumerable", Value::Bool(true));
-                set_data(&desc, "configurable", Value::Bool(true));
-                if !ab(define_own_property(i, o, &k.to_string(), &Value::Obj(desc)))? {
-                    return Err(i.make_error("TypeError", "Array.of: cannot define property"));
-                }
-            }
+            cdp_or_throw(i, &arr, &k.to_string(), v.clone())?;
         }
-        ab(i.set_member(&arr, "length", Value::Num(len as f64)))?;
+        set_length_throw(i, &arr, len as f64)?;
         Ok(arr)
     });
     it.def_method(&ctor, "from", 1, |i, this, args| {

@@ -10660,6 +10660,12 @@ fn regex_property_escapes() {
     assert_eq!(run(r"/\p{Script=Greek}/u.test('a')"), "false");
     assert_eq!(run(r"/\p{sc=Grek}/u.test('α')"), "true");
     assert_eq!(run(r"/\p{White_Space}/u.test(' ')"), "true");
+    // `WSpace` is the UCD alias for `White_Space` (issue #990).
+    assert_eq!(run(r"/\p{WSpace}/u.test(' ')"), "true");
+    assert_eq!(run(r"/\p{WSpace}/u.test('a')"), "false");
+    assert_eq!(run(r"/\P{WSpace}/u.test('a')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/u.test('\t')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/v.test(' ')"), "true");
     assert_eq!(run(r"/[\p{L}\p{N}]/u.test('5')"), "true");
     assert_eq!(run(r"/[^\p{L}]/u.test('A')"), "false");
     assert_eq!(run(r"/\p{Alphabetic}/u.test('A')"), "true");
@@ -15404,6 +15410,32 @@ fn object_rest_destructuring_assignment() {
 }
 
 #[test]
+fn object_rest_assignment_resolves_target_before_copy() {
+    assert_eq!(
+        run(r#"
+            let destination = {}, original = destination, trace = '';
+            function target() { trace += 't'; return destination; }
+            const source = { skip: 1, get kept() { trace += 'g'; destination = {}; return 2; } };
+            let skip;
+            ({skip, ...target().rest} = source);
+            [trace, skip, original.rest?.kept, 'skip' in (original.rest || {}), 'rest' in destination].join(',')
+        "#),
+        "tg,1,2,false,false"
+    );
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            function fail() { throw 'target'; }
+            const source = { get value() { reads++; } };
+            let caught;
+            try { ({...fail().rest} = source); } catch (error) { caught = error; }
+            caught + ':' + reads
+        "#),
+        "target:0"
+    );
+}
+
+#[test]
 fn simple_assignment_reference_before_rhs() {
     // `base[prop()] = rhs()`: the LHS reference (base + key expression) is evaluated before the RHS.
     assert_eq!(
@@ -15564,6 +15596,21 @@ fn static_block_forbids_arguments() {
     assert!(Engine::new()
         .eval("class C{static{arguments}}", false)
         .is_err());
+    // Also through a direct eval, including one in an arrow created in the block.
+    assert_eq!(throws("class C{static{eval('arguments')}}"), "SyntaxError");
+    assert_eq!(
+        throws("class C{static{(()=>eval('arguments'))()}}"),
+        "SyntaxError"
+    );
+    // An ordinary function has its own `arguments`, and an indirect eval is global code.
+    assert_eq!(
+        run("var r;class C{static{(function(){r=eval('arguments.length')})(1,2)}}String(r)"),
+        "2"
+    );
+    assert_eq!(
+        run("var arguments=1,r;class C{static{r=(0,eval)('arguments')}}String(r)"),
+        "1"
+    );
     // super.prop and new.target are still allowed in a static block.
     assert_eq!(run("class B{static m(){return 5}}class C extends B{static y;static{C.y=super.m()}}String(C.y)"), "5");
     assert_eq!(
