@@ -5089,6 +5089,23 @@ fn join_dense_strings(i: &Interp, o: &Gc, len: usize, sep: &str) -> Option<Strin
     Some(out)
 }
 
+/// Run `join` on `o`, or return an empty string when `o` is already being joined, so that an
+/// array that contains itself can be converted to a string.
+fn join_acyclic(
+    i: &mut Interp,
+    o: &Gc,
+    join: impl FnOnce(&mut Interp) -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    let ptr = Rc::as_ptr(o) as usize;
+    if i.joining.contains(&ptr) {
+        return Ok(Value::str(""));
+    }
+    i.joining.push(ptr);
+    let result = join(i);
+    i.joining.pop();
+    result
+}
+
 pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     let ov = Value::Obj(o.clone());
@@ -5102,18 +5119,20 @@ pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Resu
             crate::jstr::canonicalize(&out).unwrap_or(out),
         ));
     }
-    let mut parts = Vec::with_capacity(len);
-    for k in 0..len {
-        let v = ab(i.get_member(&ov, &k.to_string()))?;
-        parts.push(match v {
-            Value::Undefined | Value::Null => String::new(),
-            other => ab(i.to_string(&other))?.to_string(),
-        });
-    }
-    let out = parts.join(&sep);
-    Ok(Value::from_string(
-        crate::jstr::canonicalize(&out).unwrap_or(out),
-    ))
+    join_acyclic(i, &o, |i| {
+        let mut parts = Vec::with_capacity(len);
+        for k in 0..len {
+            let v = ab(i.get_member(&ov, &k.to_string()))?;
+            parts.push(match v {
+                Value::Undefined | Value::Null => String::new(),
+                other => ab(i.to_string(&other))?.to_string(),
+            });
+        }
+        let out = parts.join(&sep);
+        Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ))
+    })
 }
 
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -5797,23 +5816,25 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         let o = arr_to_object(i, &this)?;
         let ov = Value::Obj(o.clone());
         let len = ab(i.checked_array_len(&o))?;
-        let mut out = String::new();
-        for k in 0..len {
-            if k > 0 {
-                out.push(',');
-            }
-            let el = ab(i.get_member(&ov, &k.to_string()))?;
-            if !matches!(el, Value::Undefined | Value::Null) {
-                // ToString(? Invoke(element, "toLocaleString", « locales, options »)).
-                let tls = ab(i.get_member(&el, "toLocaleString"))?;
-                if !tls.is_callable() {
-                    return Err(i.make_error("TypeError", "toLocaleString is not a function"));
+        join_acyclic(i, &o, |i| {
+            let mut out = String::new();
+            for k in 0..len {
+                if k > 0 {
+                    out.push(',');
                 }
-                let s = ab(i.call(tls, el, &[arg(args, 0), arg(args, 1)]))?;
-                out.push_str(&ab(i.to_string(&s))?);
+                let el = ab(i.get_member(&ov, &k.to_string()))?;
+                if !matches!(el, Value::Undefined | Value::Null) {
+                    // ToString(? Invoke(element, "toLocaleString", « locales, options »)).
+                    let tls = ab(i.get_member(&el, "toLocaleString"))?;
+                    if !tls.is_callable() {
+                        return Err(i.make_error("TypeError", "toLocaleString is not a function"));
+                    }
+                    let s = ab(i.call(tls, el, &[arg(args, 0), arg(args, 1)]))?;
+                    out.push_str(&ab(i.to_string(&s))?);
+                }
             }
-        }
-        Ok(Value::from_string(out))
+            Ok(Value::from_string(out))
+        })
     });
     it.def_method(&ap, "at", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
