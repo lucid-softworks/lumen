@@ -6721,23 +6721,24 @@ fn install_iterator(it: &mut Interp) {
             .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(f)));
     }
     // Iterator-helper methods on %IteratorPrototype%.
-    it.def_method(&proto, "map", 1, |i, t, a| {
-        make_iter_helper(i, t, "map", arg(a, 0))
-    });
+    it.def_method(&proto, "map", 1, |i, t, a| make_iter_helper(i, t, "map", a));
     it.def_method(&proto, "filter", 1, |i, t, a| {
-        make_iter_helper(i, t, "filter", arg(a, 0))
+        make_iter_helper(i, t, "filter", a)
     });
     it.def_method(&proto, "take", 1, |i, t, a| {
-        make_iter_helper(i, t, "take", arg(a, 0))
+        make_iter_helper(i, t, "take", a)
     });
     it.def_method(&proto, "drop", 1, |i, t, a| {
-        make_iter_helper(i, t, "drop", arg(a, 0))
+        make_iter_helper(i, t, "drop", a)
     });
     it.def_method(&proto, "chunks", 1, |i, t, a| {
-        make_iter_helper(i, t, "chunks", arg(a, 0))
+        make_iter_helper(i, t, "chunks", a)
+    });
+    it.def_method(&proto, "windows", 1, |i, t, a| {
+        make_iter_helper(i, t, "windows", a)
     });
     it.def_method(&proto, "flatMap", 1, |i, t, a| {
-        make_iter_helper(i, t, "flatMap", arg(a, 0))
+        make_iter_helper(i, t, "flatMap", a)
     });
     it.def_method(&proto, "toArray", 0, |i, this, _| {
         require_iterator_object(i, &this)?;
@@ -7582,7 +7583,13 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
 }
 
 /// Build a lazy iterator helper wrapping `source`.
-fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Result<Value, Value> {
+fn make_iter_helper(
+    i: &mut Interp,
+    source: Value,
+    kind: &str,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let f = arg(args, 0);
     // GetIteratorDirect requires an Object receiver (checked before the callable/limit checks).
     if !matches!(source, Value::Obj(_)) {
         return Err(i.make_error("TypeError", "Iterator helper called on a non-object"));
@@ -7593,19 +7600,32 @@ fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Resu
         return Err(i.make_error("TypeError", "Iterator helper argument is not callable"));
     }
     // Validate without coercion before reading next. An invalid size closes the source.
-    if kind == "chunks" {
+    if matches!(kind, "chunks" | "windows") {
         let size = match f {
             Value::Num(n) if n.fract() == 0.0 => n,
             _ => {
                 i.iterator_close(&source);
-                return Err(i.make_error("TypeError", "chunk size must be an integral number"));
+                return Err(i.make_error("TypeError", "size must be an integral number"));
             }
         };
         if !(1.0..=u32::MAX as f64).contains(&size) {
             i.iterator_close(&source);
-            return Err(i.make_error("RangeError", "chunk size is out of range"));
+            return Err(i.make_error("RangeError", "size is out of range"));
         }
     }
+    let allow_partial = if kind == "windows" {
+        match arg(args, 1) {
+            Value::Undefined => false,
+            Value::Str(s) if s.as_str() == "only-full" => false,
+            Value::Str(s) if s.as_str() == "allow-partial" => true,
+            _ => {
+                i.iterator_close(&source);
+                return Err(i.make_error("TypeError", "invalid undersized window mode"));
+            }
+        }
+    } else {
+        false
+    };
     // take/drop validate the limit (ToNumber → NaN or negative is a RangeError) before reading the
     // source's `next`; any validation failure closes the underlying iterator (calls its `return`).
     let limit = if matches!(kind, "take" | "drop") {
@@ -7636,6 +7656,10 @@ fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Resu
     set_builtin(&obj, "__ih_src", source);
     set_builtin(&obj, "__ih_kind", Value::str(kind));
     set_builtin(&obj, "__ih_fn", f.clone());
+    if kind == "windows" {
+        set_internal(&obj, "__ih_partial", Value::Bool(allow_partial));
+        set_internal(&obj, "__ih_tail", Value::Undefined);
+    }
     if let Some(n) = limit {
         set_builtin(&obj, "__ih_n", Value::Num(n));
         set_builtin(&obj, "__ih_started", Value::Bool(false));
@@ -8379,22 +8403,38 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 Some(v) => Ok(iter_result(i, v, false)),
             }
         }
-        "chunks" => {
-            let size = ab(i.to_number(&f))? as u32;
-            // A short source can have a very large chunk size. Grow only as values arrive.
-            let mut chunk = Vec::new();
-            for _ in 0..size {
+        "chunks" | "windows" => {
+            let size = ab(i.to_number(&f))? as usize;
+            let windows = &*kind == "windows";
+            let obj = this.as_obj().unwrap();
+            // Keep the overlap separate from the array exposed to the caller.
+            let mut group = Vec::new();
+            let mut partial = !windows;
+            if windows {
+                let tail = ab(i.get_member(&this, "__ih_tail"))?;
+                if let Value::Obj(_) = tail {
+                    set_internal(obj, "__ih_tail", Value::Undefined);
+                    group = create_list_from_array_like(i, &tail)?;
+                } else {
+                    // Only a source shorter than the first window can yield a partial.
+                    partial = matches!(ab(i.get_member(&this, "__ih_partial"))?, Value::Bool(true));
+                }
+            }
+            // Grow as values arrive, even for sizes up to 2^32 - 1.
+            while group.len() < size {
                 let Some(value) = step_iter_with(i, &src, &inext)? else {
-                    // A partial final chunk still yields once, but the source is exhausted.
-                    set_internal(this.as_obj().unwrap(), "__ih_done", Value::Bool(true));
+                    set_internal(obj, "__ih_done", Value::Bool(true));
+                    if !partial || group.is_empty() {
+                        return Ok(iter_result(i, Value::Undefined, true));
+                    }
                     break;
                 };
-                chunk.push(value);
+                group.push(value);
             }
-            if chunk.is_empty() {
-                return Ok(iter_result(i, Value::Undefined, true));
+            if windows && group.len() == size && size > 1 {
+                set_internal(obj, "__ih_tail", i.make_array(group[1..].to_vec()));
             }
-            let array = i.make_array(chunk);
+            let array = i.make_array(group);
             Ok(iter_result(i, array, false))
         }
         "drop" => {
