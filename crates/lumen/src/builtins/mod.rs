@@ -4189,15 +4189,14 @@ fn install_object(it: &mut Interp) {
                 continue;
             }
             let o = from.as_obj().unwrap();
-            let keys: Vec<Rc<str>> = {
-                let b = o.borrow();
-                b.props
-                    .ordered_keys()
-                    .into_iter()
-                    .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
-                    .collect()
-            };
+            // Take the key list once, but read each descriptor just before its Get: a getter or a
+            // target setter may delete, hide or reveal a later key.
+            let keys = o.borrow().props.ordered_keys();
             for k in keys {
+                let enumerable = o.borrow().props.get(&k).map(|p| p.enumerable());
+                if enumerable != Some(true) {
+                    continue;
+                }
                 let v = ab(i.get_member(&from, &k))?;
                 assign_set(i, &to_val, &k, v)?;
             }
