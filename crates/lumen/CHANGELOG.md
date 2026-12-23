@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/lucid-softworks/lumen/compare/v0.1.12...v0.1.13) - 2026-12-23
+
+### Added
+
+- *(engine)* support RegExp buffer boundaries in Unicode modes ([#1031](https://github.com/lucid-softworks/lumen/pull/1031))
+- *(engine)* implement Iterator.prototype.join ([#1022](https://github.com/lucid-softworks/lumen/pull/1022))
+- *(engine)* implement Iterator.prototype.includes ([#1018](https://github.com/lucid-softworks/lumen/pull/1018))
+- *(engine)* implement Iterator.prototype.windows ([#1017](https://github.com/lucid-softworks/lumen/pull/1017))
+- *(engine)* implement Iterator.prototype.chunks ([#1012](https://github.com/lucid-softworks/lumen/pull/1012))
+
+### Fixed
+
+- *(parser)* reject escaped resource declaration keywords ([#1093](https://github.com/lucid-softworks/lumen/pull/1093))
+- *(parser)* reject a var that redeclares a destructured catch binding ([#1090](https://github.com/lucid-softworks/lumen/pull/1090))
+- *(engine)* read newTarget.prototype before validating Array length ([#1087](https://github.com/lucid-softworks/lumen/pull/1087))
+- *(engine)* infer anonymous class names from computed property keys ([#1086](https://github.com/lucid-softworks/lumen/pull/1086))
+- *(engine)* stop TypedArray prototype lookup on canonical numeric keys ([#1085](https://github.com/lucid-softworks/lumen/pull/1085))
+- *(engine)* respect target Symbol.hasInstance on bound functions ([#1084](https://github.com/lucid-softworks/lumen/pull/1084))
+- *(engine)* dispose using declarations in catch blocks ([#1083](https://github.com/lucid-softworks/lumen/pull/1083))
+- *(engine)* reject invalid ownKeys entries as they are read ([#1082](https://github.com/lucid-softworks/lumen/pull/1082))
+- *(engine)* keep boxed receiver when copying Array.slice elements ([#1064](https://github.com/lucid-softworks/lumen/pull/1064))
+- *(engine)* reject writes to own string character properties ([#1063](https://github.com/lucid-softworks/lumen/pull/1063))
+- *(engine)* preserve receiver for tagged template references ([#1054](https://github.com/lucid-softworks/lumen/pull/1054))
+- *(engine)* list typed array indices through proxies without ownKeys trap ([#857](https://github.com/lucid-softworks/lumen/pull/857))
+- *(engine)* reject arguments in direct eval inside class static blocks ([#1078](https://github.com/lucid-softworks/lumen/pull/1078))
+- *(engine)* preserve unmapped arguments for missing duplicate parameters ([#1060](https://github.com/lucid-softworks/lumen/pull/1060))
+- *(engine)* round long hex, octal and binary strings once ([#1070](https://github.com/lucid-softworks/lumen/pull/1070))
+- *(engine)* resolve object-rest assignment target before copying ([#1065](https://github.com/lucid-softworks/lumen/pull/1065))
+- *(engine)* let a disposal error replace break, continue and return ([#1062](https://github.com/lucid-softworks/lumen/pull/1062))
+- *(engine)* run finally when the catch parameter throws ([#1061](https://github.com/lucid-softworks/lumen/pull/1061))
+- *(engine)* enforce Array.of element and length writes ([#1059](https://github.com/lucid-softworks/lumen/pull/1059))
+- *(parser)* reject escaped auto-accessor keywords ([#1058](https://github.com/lucid-softworks/lumen/pull/1058))
+- *(intl)* preserve explicitly empty locale preferences ([#1053](https://github.com/lucid-softworks/lumen/pull/1053))
+- *(engine)* check nested proxy own keys without skipping traps ([#1052](https://github.com/lucid-softworks/lumen/pull/1052))
+- *(engine)* preserve array length frozen during coercion ([#1051](https://github.com/lucid-softworks/lumen/pull/1051))
+- *(engine)* accept the WSpace alias in Unicode property escapes ([#1050](https://github.com/lucid-softworks/lumen/pull/1050))
+- *(date)* snapshot setYear receiver before coercion ([#1047](https://github.com/lucid-softworks/lumen/pull/1047))
+- *(intl)* canonicalize collation option case ([#1045](https://github.com/lucid-softworks/lumen/pull/1045))
+- *(intl)* reject always display for fractional duration units ([#1043](https://github.com/lucid-softworks/lumen/pull/1043))
+- *(engine)* recheck descriptors while assigning properties ([#1044](https://github.com/lucid-softworks/lumen/pull/1044))
+- *(temporal)* preserve calendar annotations in JSON ([#1042](https://github.com/lucid-softworks/lumen/pull/1042))
+- *(engine)* honor immutable typed array index descriptors ([#1056](https://github.com/lucid-softworks/lumen/pull/1056))
+- *(engine)* convert String wrapper receivers with ToString ([#1046](https://github.com/lucid-softworks/lumen/pull/1046))
+- *(engine)* ignore extra arguments to SuppressedError ([#1034](https://github.com/lucid-softworks/lumen/pull/1034))
+- *(engine)* round ZonedDateTime instants before formatting local time ([#1040](https://github.com/lucid-softworks/lumen/pull/1040))
+- *(engine)* skip element reads in array key iterators ([#1037](https://github.com/lucid-softworks/lumen/pull/1037))
+- *(engine)* share RegExp indices between named and numbered captures ([#1036](https://github.com/lucid-softworks/lumen/pull/1036))
+- *(intl)* validate Collator collation before reading numeric ([#1035](https://github.com/lucid-softworks/lumen/pull/1035))
+- *(engine)* preserve U+0085 in JavaScript string trimming ([#1033](https://github.com/lucid-softworks/lumen/pull/1033))
+- *(intl)* render the first Reiwa year in Japanese full dates ([#1030](https://github.com/lucid-softworks/lumen/pull/1030))
+- *(engine)* accept objects that convert to a BigInt in Number() ([#1026](https://github.com/lucid-softworks/lumen/pull/1026))
+- *(engine)* validate midnight when converting Temporal.PlainDate to PlainDateTime ([#1038](https://github.com/lucid-softworks/lumen/pull/1038))
+- *(engine)* preserve matching promise identity in Promise.try ([#1029](https://github.com/lucid-softworks/lumen/pull/1029))
+- *(engine)* reject unsafe finite limits in Iterator take and drop ([#1028](https://github.com/lucid-softworks/lumen/pull/1028))
+- *(engine)* skip value getters for results discarded by Iterator.prototype.drop ([#1027](https://github.com/lucid-softworks/lumen/pull/1027))
+- *(engine)* use the shared iterator helper prototype for Iterator.concat ([#1025](https://github.com/lucid-softworks/lumen/pull/1025))
+- *(engine)* return zero for detached or out-of-bounds DataView metadata ([#1024](https://github.com/lucid-softworks/lumen/pull/1024))
+- *(engine)* report RangeError for Atomics indices lost during resize ([#1023](https://github.com/lucid-softworks/lumen/pull/1023))
+- *(engine)* propagate errors from resolved bindings in typeof ([#1021](https://github.com/lucid-softworks/lumen/pull/1021))
+- *(engine)* throw before converting the key in delete null[key] ([#1020](https://github.com/lucid-softworks/lumen/pull/1020))
+- *(parser)* reject anonymous class declarations ([#1019](https://github.com/lucid-softworks/lumen/pull/1019))
+- *(workspace)* restore formatting and strict Clippy checks on Rust 1.99.1 ([#1013](https://github.com/lucid-softworks/lumen/pull/1013))
+- *(engine)* reject dynamic imports of members of errored cycles ([#1008](https://github.com/lucid-softworks/lumen/pull/1008))
+- *(intl)* drop Greek accents and breathings in el uppercasing ([#1009](https://github.com/lucid-softworks/lumen/pull/1009))
+- *(intl)* use Japanese unit list patterns ([#1006](https://github.com/lucid-softworks/lumen/pull/1006))
+- *(engine)* call the groupBy callback while iterating ([#1005](https://github.com/lucid-softworks/lumen/pull/1005))
+- *(engine)* use the iterator of an array when spreading arguments ([#1004](https://github.com/lucid-softworks/lumen/pull/1004))
+- *(engine)* keep the arguments object in compiled generators ([#1003](https://github.com/lucid-softworks/lumen/pull/1003))
+- *(engine)* run the deleteProperty trap for delete inside with ([#1002](https://github.com/lucid-softworks/lumen/pull/1002))
+- *(engine)* convert arrays that contain themselves to strings ([#1001](https://github.com/lucid-softworks/lumen/pull/1001))
+- *(runtime)* settle Atomics.waitAsync from the event loop ([#773](https://github.com/lucid-softworks/lumen/pull/773))
+
+### Performance
+
+- *(engine)* avoid allocating in Math.max ([#898](https://github.com/lucid-softworks/lumen/pull/898))
+
 ## [0.1.12](https://github.com/lucid-softworks/lumen/compare/v0.1.11...v0.1.12) - 2026-12-23
 
 ### Added
