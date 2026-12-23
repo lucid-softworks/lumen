@@ -967,14 +967,15 @@ __builtins.set("sys", __builtins.get("util"));
   // child_process.fork IPC. Lumen has no extra inherited fd, so fork reserves stdin and frames
   // messages with a control-prefixed line; ordinary stdout lines remain ordinary stdout.
   let forkIpcStarted = false;
-  let forkConnected = false;
+  // A fork channel is writable immediately. Only a receive listener
+  // should start the blocking stdin pump and keep the child alive.
+  let forkConnected = true;
   let forkPending = "";
   const advancedFork = () => proc.env?.LUMEN_FORK_IPC === "advanced";
   const isForkChild = () => proc.env?.LUMEN_FORK_IPC === "1" || advancedFork();
   const startForkIpc = () => {
-    if (forkIpcStarted || !isForkChild()) return;
+    if (forkIpcStarted || !forkConnected || !isForkChild()) return;
     forkIpcStarted = true;
-    forkConnected = true;
     stdin.on("data", (chunk) => {
       forkPending += Buffer.from(chunk).toString("utf8");
       for (;;) {
@@ -1004,8 +1005,7 @@ __builtins.set("sys", __builtins.get("util"));
       if (callback) queueMicrotask(() => callback(error)); else throw error;
       return false;
     }
-    startForkIpc();
-    if (!forkConnected) return false;
+    if (!isForkChild() || !forkConnected) return false;
     try {
       proc.stdout.write(encodeForkFrame(message, advancedFork()));
       if (callback) queueMicrotask(() => callback(null));
@@ -1020,7 +1020,6 @@ __builtins.set("sys", __builtins.get("util"));
     configurable: true,
     get() {
       if (!isForkChild()) return undefined;
-      startForkIpc();
       return forkSend;
     },
   });
