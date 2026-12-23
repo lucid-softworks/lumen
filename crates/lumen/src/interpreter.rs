@@ -1344,6 +1344,8 @@ pub struct Interp {
     /// JIT calls compare live objects with `gc_next` exactly and use this only for sparse scope-
     /// registry maintenance.
     pub(crate) gc_tick: u32,
+    /// Addresses of the arrays being joined, outermost first. Each caller keeps its array alive.
+    pub(crate) joining: Vec<usize>,
     /// Prune the scope registry once its entry count passes this floating threshold.
     pub(crate) scope_gc_next: usize,
     /// True while a native constructor is being invoked via `new` (lets e.g. `Number`/`String`
@@ -1940,6 +1942,7 @@ impl Interp {
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
             gc_tick: 0,
+            joining: Vec::new(),
             scope_gc_next: SCOPE_GC_TRIGGER,
             constructing: false,
             super_call_ok: false,
