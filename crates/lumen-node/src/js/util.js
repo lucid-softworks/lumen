@@ -806,11 +806,38 @@ function transferableAbortSignal(signal) {
 }
 
 // ---- getCallSites -----------------------------------------------------------------------------
-// lumen carries no per-frame source information (see preamble.js), so there are no observable call
-// sites to report; return an empty list rather than fabricated frames.
-
-function getCallSites() {
-  return [];
+function getCallSites(count = 10, options = {}) {
+  if (count !== null && typeof count === "object") {
+    options = count;
+    count = 10;
+  }
+  if (typeof count !== "number") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "frameCount must be a number");
+  if (!Number.isInteger(count) || count < 1 || count > 200) {
+    throw codedError(RangeError, "ERR_OUT_OF_RANGE", "frameCount must be an integer between 1 and 200");
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+  }
+  const sourceMap = options.sourceMap;
+  if (sourceMap !== undefined && typeof sourceMap !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.sourceMap must be a boolean");
+  }
+  // Keep capture independent of Error.prepareStackTrace and Error.stackTraceLimit.
+  // Reflection exposes function names but no source offsets or script IDs.
+  const names = __node.stackFrameNames(getCallSites, count);
+  // A top-level eval or module has no enclosing function activation.
+  if (!names.length) names.push(null);
+  return names.map(name => {
+    const site = makeCallSite(name);
+    return Object.assign(Object.create(null), {
+      functionName: name ?? "",
+      scriptId: "0",
+      scriptName: site.getFileName(),
+      lineNumber: site.getLineNumber(),
+      columnNumber: site.getColumnNumber(),
+      column: site.getColumnNumber(),
+    });
+  });
 }
 const getCallSite = getCallSites;
 
