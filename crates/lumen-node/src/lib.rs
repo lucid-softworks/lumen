@@ -1426,15 +1426,25 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "inflateRaw" => inflate_into,
         _ => return Err(ctx.make_error("TypeError", "unknown codec")),
     };
-    let proto = proto.clone();
-    let convert = convert.clone();
-    let dictionary_bytes = dictionary_bytes.clone();
+    // Native closure captures are opaque to the cycle collector. Anchor these
+    // shared JS helpers in the realm and only capture non-owning handles.
+    let global = ctx.global_this();
+    let mut bind = |key, value: &Value| {
+        ctx.set_realm_value_for_host(&global, key, value.clone());
+        std::rc::Rc::downgrade(value.as_obj().expect("zlib binding object"))
+    };
+    let proto = bind("zlib.bufferPrototype", proto);
+    let convert = bind("zlib.convert", convert);
+    let dictionary_bytes = bind("zlib.dictionaryBytes", dictionary_bytes);
     let raw = matches!(name.as_ref(), "deflateRaw" | "inflateRaw");
     let compress = name.as_ref() == "deflateRaw";
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let unavailable = || ctx.make_error("Error", "zlib realm unavailable");
+            let proto = Value::Obj(proto.upgrade().ok_or_else(unavailable)?);
             let dictionary = if raw && args.len() > 1 {
-                let view = ctx.invoke(dictionary_bytes.clone(), Value::Undefined, &args[1..2])?;
+                let dictionary_bytes = Value::Obj(dictionary_bytes.upgrade().ok_or_else(unavailable)?);
+                let view = ctx.invoke(dictionary_bytes, Value::Undefined, &args[1..2])?;
                 ctx.uint8array_bytes(&view).map(|bytes| {
                     // Snapshot at most one DEFLATE window before input conversion can run JS.
                     bytes[bytes.len().saturating_sub(32 * 1024)..].to_vec()
@@ -1447,7 +1457,8 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
                 bytes
             } else {
-                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                let convert = Value::Obj(convert.upgrade().ok_or_else(|| ctx.make_error("Error", "zlib realm unavailable"))?);
+                converted = ctx.invoke(convert, Value::Undefined, std::slice::from_ref(input))?;
                 let Some(bytes) = ctx.uint8array_bytes(&converted) else {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
                 };

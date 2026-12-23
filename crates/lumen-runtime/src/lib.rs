@@ -117,14 +117,16 @@ struct FatalCallback;
 
 pub struct Runtime {
     rejections: Rejections,
-    engine: Engine,
-    pool: ThreadPool,
-    completions: mpsc::Receiver<TaskCompletion>,
     /// The error-reporting shims (see `Runtime::new`): `(error) -> suppressed` for the global
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     fire_error: Value,
     fire_rejection: Value,
     process: Value,
+    // Fields drop in declaration order. Release the JS handles above before
+    // Engine's final cycle collection, particularly on departing worker threads.
+    engine: Engine,
+    pool: ThreadPool,
+    completions: mpsc::Receiver<TaskCompletion>,
 }
 
 impl Drop for Runtime {
