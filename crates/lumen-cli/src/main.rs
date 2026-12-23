@@ -163,6 +163,9 @@ fn main() -> ExitCode {
             threshold = Some(n.parse::<u32>().unwrap_or_else(|_| {
                 die(2, &format!("invalid --tier-threshold '{n}' (expected an unsigned 32-bit integer)"))
             }));
+        } else if a == "--test-update-snapshots" && eval_source.is_none() {
+            // process::install_data_props exposes this flag to node:test through execArgv.
+            continue;
         } else if a == "-e" || a == "--eval" {
             match args.next() {
                 Some(code) => eval_source = Some(code),
@@ -184,7 +187,7 @@ fn main() -> ExitCode {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit]\n       {}\n       {}", standalone::USAGE, pm::USAGE
+                "usage: lumen-cli [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
             return ExitCode::SUCCESS;
         } else if a == "-v" || a == "--version" {

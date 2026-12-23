@@ -1218,6 +1218,36 @@ __builtins.set("process", globalThis.process);
 // Share setup across root tests. Defer it until synchronous registration
 // finishes and wait for all test bodies before running root cleanup.
 {
+  const snapshotCounts = new Map();
+  const snapshots = new Map();
+  function snapshotText(text) {
+    return text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+  }
+  function snapshot(fullName, value, options = {}) {
+    const fs = __builtins.get("fs");
+    const entry = process.argv[1];
+    if (!entry || entry.startsWith("-")) throw new Error("Snapshot assertions require a test file");
+    const file = entry + ".snapshot";
+    const index = (snapshotCounts.get(fullName) || 0) + 1;
+    snapshotCounts.set(fullName, index);
+    const key = fullName + " " + index;
+    const serializers = options.serializers ?? [v => JSON.stringify(v, null, 2)];
+    for (const serialize of serializers) value = serialize(value);
+    if (typeof value !== "string") throw new TypeError("Snapshot serializers must produce a string");
+    const record = "exports[`" + snapshotText(key) + "`] = `\n" + snapshotText(value) + "\n`;";
+    // Treat snapshot files as data. Never execute their JavaScript.
+    if (process.execArgv.includes("--test-update-snapshots")) {
+      if (!snapshots.has(file)) snapshots.set(file, []);
+      snapshots.get(file).push(record);
+      return;
+    }
+    const actual = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") : "";
+    if (!("\n" + actual + "\n").includes("\n" + record + "\n")) {
+      const error = new Error("Missing or mismatched snapshot " + key + " in " + file);
+      error.code = "ERR_ASSERTION";
+      throw error;
+    }
+  }
   const before = [], after = [], beforeEach = [], afterEach = [];
   let setup;
   let pending = 0;
@@ -1231,6 +1261,10 @@ __builtins.set("process", globalThis.process);
   }
   async function finish() {
     if (--pending !== 0) return;
+    for (const [file, records] of snapshots) {
+      try { __builtins.get("fs").writeFileSync(file, records.join("\n\n") + "\n"); }
+      catch (error) { hookError(error); }
+    }
     for (const hook of after.splice(0)) {
       try { await hook(); } catch (error) { hookError(error); }
     }
@@ -1253,7 +1287,7 @@ __builtins.set("process", globalThis.process);
     });
     return result;
   };
-  async function runTest(name, options, fn) {
+  async function runTest(name, options, fn, fullName = name) {
     const skip = options?.skip;
     if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
     const body = typeof options === "function" ? options : fn;
@@ -1267,7 +1301,7 @@ __builtins.set("process", globalThis.process);
     // body without waiting for the parent or triggering root cleanup.
     let children = Promise.resolve();
     const subtest = (title, opts, callback) => {
-      const result = children.then(() => runTest(title, opts, callback));
+      const result = children.then(() => runTest(title, opts, callback, fullName + " > " + title));
       children = result.catch(record);
       return result;
     };
@@ -1278,6 +1312,7 @@ __builtins.set("process", globalThis.process);
     }
     const context = {
       name, diagnostic() {}, mock: test.mock, test: subtest,
+      assert: {snapshot: (value, options) => snapshot(fullName, value, options)},
       after(hook) {
         if (typeof hook !== "function") throw new TypeError("Expected a cleanup function");
         cleanup.push(hook);
