@@ -51,6 +51,9 @@ class ReadableByteStreamController {
     if (s._state !== "readable") throw new TypeError("stream is not in a readable state");
     if (!ArrayBuffer.isView(chunk)) throw new TypeError("byte stream enqueue expects an ArrayBufferView");
     s._chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice());
+    // The read this request was for gets the chunk, so the source must lose access to its view.
+    if (this._byobRequest) this._byobRequest.view = null;
+    this._byobRequest = null;
     s._fulfillReads();
   }
   close() {

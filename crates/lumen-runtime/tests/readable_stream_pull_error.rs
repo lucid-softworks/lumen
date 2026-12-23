@@ -147,3 +147,27 @@ fn queued_reads_are_pulled_one_call_at_a_time() {
         assert.strictEqual(await first, "late");
     "#);
 }
+
+#[test]
+fn enqueue_invalidates_the_byob_request_it_fulfills() {
+    run(r#"
+        let calls = 0, active = 0, most = 0;
+        const reader = new ReadableStream({
+            type: "bytes",
+            async pull(c) {
+                most = Math.max(most, ++active);
+                const request = c.byobRequest;
+                c.enqueue(Uint8Array.of(7 + calls++));
+                assert.strictEqual(request.view, null);
+                await null;
+                if (c.byobRequest) c.byobRequest.view[0] = 9;
+                active--;
+            },
+        }, { highWaterMark: 0 }).getReader({ mode: "byob" });
+        const reads = [reader.read(new Uint8Array(1)), reader.read(new Uint8Array(1))];
+        const values = (await Promise.all(reads)).map(({ value }) => value);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.deepStrictEqual(values.map((value) => value[0]), [7, 8]);
+        assert.deepStrictEqual([calls, most], [2, 1]);
+    "#);
+}
