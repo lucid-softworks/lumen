@@ -13257,6 +13257,57 @@ fn array_integrity_preserves_holes_and_accessors() {
 }
 
 #[test]
+fn integrity_levels_ignore_fields_inherited_from_object_prototype() {
+    for target in [
+        "{get x(){throw 1}}",
+        "new Proxy({get x(){throw 1}},{})",
+        "{x:1}",
+        "new Proxy({x:1},{})",
+    ] {
+        for field in ["writable", "get", "value", "enumerable"] {
+            assert_eq!(
+                run(&format!(
+                    "Object.defineProperty(Object.prototype,'{field}',{{configurable:true,get(){{throw 2}}}});
+                     var o=Object.freeze({target}),s=Object.seal({target});
+                     delete Object.prototype.{field};
+                     [Object.isFrozen(o),Object.isSealed(s)].join()"
+                )),
+                "true,true",
+                "{target} with an inherited {field}"
+            );
+        }
+    }
+}
+#[test]
+fn integrity_levels_read_proxy_descriptors_only_to_freeze() {
+    let log = |call: &str| {
+        run(&format!(
+            "var log=[],t={{a:1,b:2}},p=new Proxy(t,{{
+                 getOwnPropertyDescriptor(t,k){{log.push('get '+k);return Reflect.getOwnPropertyDescriptor(t,k)}},
+                 defineProperty(t,k,d){{log.push('define '+k+' '+Object.keys(d).join('+'));return Reflect.defineProperty(t,k,d)}}
+             }});
+             {call}; log.join()"
+        ))
+    };
+    assert_eq!(
+        log("Object.freeze(p)"),
+        "get a,define a writable+configurable,get b,define b writable+configurable"
+    );
+    assert_eq!(
+        log("Object.seal(p)"),
+        "define a configurable,define b configurable"
+    );
+    // A property that is gone by the time it is read is left alone.
+    assert_eq!(
+        run("var log=[],t={a:1,b:2},p=new Proxy(t,{
+                 getOwnPropertyDescriptor(t,k){log.push('get '+k);if(k==='a')delete t.b;return Reflect.getOwnPropertyDescriptor(t,k)},
+                 defineProperty(t,k,d){log.push('define '+k);return Reflect.defineProperty(t,k,d)}
+             });
+             Object.freeze(p); log.join()"),
+        "get a,define a,get b"
+    );
+}
+#[test]
 fn object_freeze_seal_integrity() {
     assert_eq!(
         run("var o=Object.freeze({a:1}); [Object.isFrozen(o), Object.isExtensible(o)].join(',')"),

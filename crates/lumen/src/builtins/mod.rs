@@ -1742,31 +1742,40 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             .collect()
     };
     for key in keys {
-        let is_accessor = if let Some((t, h)) = &proxy {
-            let d = proxy_gopd_value(i, t, h, &key)?;
-            matches!(&d, Value::Obj(o) if o.borrow().props.contains("get") || o.borrow().props.contains("set"))
-        } else {
-            obj.as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.accessor())
-                .unwrap_or(false)
-        };
-        let desc = i.new_object();
-        set_data(&desc, "configurable", Value::Bool(false));
-        if freeze && !is_accessor {
-            set_data(&desc, "writable", Value::Bool(false));
+        // Only freezing reads the current descriptor, and a key a trap reports as absent is skipped.
+        let mut writable = None;
+        if freeze {
+            let is_accessor = if let Some((t, h)) = &proxy {
+                match proxy_gopd_value(i, t, h, &key)? {
+                    Value::Obj(d) => d.borrow().props.contains("get"),
+                    _ => continue,
+                }
+            } else {
+                obj.as_obj()
+                    .unwrap()
+                    .borrow()
+                    .props
+                    .get(&key)
+                    .is_some_and(|p| p.accessor())
+            };
+            writable = (!is_accessor).then_some(false);
         }
+        // An internal record: a descriptor object would also pick up fields inherited from
+        // Object.prototype.
+        let desc = PartialDesc {
+            writable,
+            configurable: Some(false),
+            ..PartialDesc::default()
+        };
+        let input = DescriptorInput::Internal(&desc);
         let ok = if let Some((t, h)) = &proxy {
-            ab(proxy_define_property(i, t, h, &key, &Value::Obj(desc)))?
+            ab(proxy_define_property_input(i, t, h, &key, input))?
         } else {
-            ab(define_own_property(
+            ab(define_own_property_input(
                 i,
                 obj.as_obj().unwrap(),
                 &key,
-                &Value::Obj(desc),
+                input,
             ))?
         };
         if !ok {
