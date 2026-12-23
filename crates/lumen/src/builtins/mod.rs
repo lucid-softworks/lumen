@@ -6808,6 +6808,34 @@ fn install_iterator(it: &mut Interp) {
     it.def_method(&proto, "every", 1, |i, t, a| {
         iter_some_every(i, t, a, false)
     });
+    it.def_method(&proto, "includes", 1, |i, this, a| {
+        require_iterator_object(i, &this)?;
+        let target = arg(a, 0);
+        // Validate without coercion before GetIteratorDirect reads next.
+        let mut remaining = match arg(a, 1) {
+            Value::Undefined => 0.0,
+            Value::Num(n) if n.is_infinite() || n.fract() == 0.0 => n,
+            _ => {
+                i.iterator_close(&this);
+                return Err(i.make_error("TypeError", "invalid skippedElements argument"));
+            }
+        };
+        if remaining < 0.0 || (remaining.is_finite() && remaining > 9_007_199_254_740_991.0) {
+            i.iterator_close(&this);
+            return Err(i.make_error("RangeError", "skippedElements is out of range"));
+        }
+        let next = ab(i.get_member(&this, "next"))?;
+        // IteratorStepValue reads even skipped values. Infinity skips until exhaustion.
+        while let Some(value) = step_iter_with(i, &this, &next)? {
+            if remaining > 0.0 {
+                remaining -= 1.0;
+            } else if same_value_zero(&value, &target) {
+                ab(i.iterator_close_normal(&this))?;
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
+    });
     it.def_method(&proto, "find", 1, |i, this, a| {
         require_iterator_object(i, &this)?;
         let f = arg(a, 0);
