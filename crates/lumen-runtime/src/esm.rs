@@ -126,8 +126,11 @@ fn resolve(
         is_file_url_referrer.then(|| decode_percent(raw_referrer))
     });
     let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
-    let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
-    let fragment_start = usize::from(specifier.starts_with('#'));
+    let (is_file_url_specifier, specifier) = match specifier.strip_prefix("file://") {
+        Some(rest) => (true, rest),
+        None => (false, specifier),
+    };
+    let fragment_start = usize::from(!is_file_url_specifier && specifier.starts_with('#'));
     let (specifier, suffix) = match specifier[fragment_start..].find(['?', '#']) {
         Some(i) => {
             let cut = fragment_start + i;
@@ -135,6 +138,8 @@ fn resolve(
         }
         None => (specifier, ""),
     };
+    let decoded_specifier = is_file_url_specifier.then(|| decode_percent(specifier));
+    let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
     let with_suffix = |(path, src): (String, String)| {
         if suffix.is_empty() {
             (path, src)
