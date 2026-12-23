@@ -28,8 +28,10 @@ fn grown_shared_array_buffer_exposes_new_bytes() {
         same(limited.byteLength, 2, "failed grow preserves length");
         const locked = new SharedArrayBuffer(2);
         Object.defineProperty(locked, "growable", { value: true });
-        try { locked.grow(2); } catch (e) { error = e.name; }
+        Object.defineProperty(locked, "maxByteLength", { value: 8 });
+        try { locked.grow(6); } catch (e) { error = e.name; }
         same(error, "TypeError", "shadowed growable");
+        same(locked.byteLength, 2, "fixed length unchanged");
 
         // Indexed reads and writes reach the grown bytes.
         const s = new SharedArrayBuffer(4, { maxByteLength: 16 });
