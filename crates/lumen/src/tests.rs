@@ -11601,6 +11601,27 @@ fn string_replace_all_regex() {
     assert_eq!(run("'a1a2'.replaceAll(/a(\\d)/g,'[$1]')"), "[1][2]");
 }
 #[test]
+fn suppressed_error_ignores_extra_options() {
+    assert_eq!(
+        run(r#"
+            const error = {}, suppressed = {};
+            const extra = new Proxy({ cause: 1 }, {
+                has() { throw new Error("unexpected has"); },
+                get() { throw new Error("unexpected get"); }
+            });
+            for (const e of [SuppressedError(error, suppressed, true, extra),
+                             new SuppressedError(error, suppressed, true, extra)]) {
+                if (e.error !== error || e.suppressed !== suppressed ||
+                    e.message !== "true" || Object.hasOwn(e, "cause")) throw new Error("fields");
+            }
+            if (new AggregateError([], "message", {cause: 42}).cause !== 42) throw new Error("cause");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn error_cause() {
     assert_eq!(run("new Error('m',{cause:42}).cause"), "42");
     assert_eq!(run("'cause' in new Error('m')"), "false");
