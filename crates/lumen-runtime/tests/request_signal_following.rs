@@ -113,6 +113,10 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
                 removed.addEventListener("abort", callback);
                 removed.removeEventListener("abort", callback);
                 refs.push(new WeakRef(removed));
+                const cleared = new Request(url, { signal: c.signal }).signal;
+                cleared.onabort = callback;
+                cleared.onabort = null;
+                refs.push(new WeakRef(cleared));
                 const observed = new Request(url, { signal: c.signal }).signal;
                 observed.onabort = callback;
             })();
@@ -131,6 +135,60 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
             });
             "#,
             "request_signal_observer_lifetime.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn shadowing_onabort_does_not_interrupt_dependent_callbacks() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const controller = new AbortController();
+            const follow = () => new Request("http://localhost/", {signal: controller.signal}).signal;
+            const first = follow(), sibling = follow(), seen = [];
+            first.onabort = function(event) {
+                seen.push(this === first && event.target === first ? "handler" : "wrong target");
+            };
+            Object.defineProperty(first, "onabort", {get() { throw Error("public getter"); }});
+            first.addEventListener("abort", () => seen.push("first"));
+            sibling.addEventListener("abort", () => seen.push("sibling"));
+            controller.signal.addEventListener("abort", () => seen.push("source"));
+            controller.abort(42);
+            controller.abort(84);
+            if (seen.sort().join() !== "first,handler,sibling,source" || sibling.reason !== 42) {
+                throw Error("incomplete abort: " + seen);
+            }
+            "#,
+            "request_signal_shadowed_handler.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn onabort_is_a_target_listener_not_a_cancellation_request() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const controller = new AbortController();
+            const signal = new Request("http://localhost/", {signal: controller.signal}).signal;
+            const seen = [];
+            signal.addEventListener("abort", () => seen.push("before"));
+            signal.onabort = () => seen.push("old");
+            signal.addEventListener("abort", () => seen.push("after"));
+            signal.onabort = function(event) {
+                seen.push(this === signal && event.target === signal ? "replacement" : "wrong target");
+            };
+            signal.dispatchEvent(new Event("abort"));
+            if (seen.join() !== "before,replacement,after" || controller.signal.aborted || signal.aborted) {
+                throw Error("unexpected synthetic dispatch: " + seen);
+            }
+            seen.length = 0;
+            signal.onabort = null;
+            controller.abort();
+            if (seen.join() !== "before,after") throw Error("handler not cleared: " + seen);
+            "#,
+            "request_signal_handler_dispatch.mjs",
         )
         .unwrap();
 }

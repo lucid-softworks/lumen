@@ -173,7 +173,7 @@ function updateAbortSignalRetention(signal) {
   const retained = abortSignalDependents.get(root)?.retained;
   if (!retained) return;
   // Keep observable abort callbacks alive; an unobserved dependent can be collected.
-  if (typeof signal.onabort === "function" || signal._listeners.get("abort")?.length) {
+  if (signal._listeners.get("abort")?.length) {
     retained.add(signal);
   } else {
     retained.delete(signal);
@@ -191,8 +191,17 @@ class AbortSignal extends EventTarget {
   #onabort = null;
   get onabort() { return this.#onabort; }
   set onabort(callback) {
+    // The handler has one listener slot; replacing it preserves registration order.
+    if (typeof callback === "function" && typeof this.#onabort !== "function") {
+      super.addEventListener("abort", this.#callOnAbort);
+    } else if (typeof callback !== "function" && typeof this.#onabort === "function") {
+      super.removeEventListener("abort", this.#callOnAbort);
+    }
     this.#onabort = callback;
     updateAbortSignalRetention(this);
+  }
+  #callOnAbort(event) {
+    this.#onabort.call(this, event);
   }
   addEventListener(type, callback, options) {
     super.addEventListener(type, callback, options);
@@ -235,15 +244,7 @@ class AbortSignal extends EventTarget {
     for (const signal of toNotify) signal.#dispatchAbort();
   }
   #dispatchAbort() {
-    const event = new Event("abort");
-    if (typeof this.onabort === "function") {
-      try {
-        this.onabort.call(this, event);
-      } catch (e) {
-        console.error("Uncaught (in onabort)", e instanceof Error ? `${e.name}: ${e.message}` : String(e));
-      }
-    }
-    this.dispatchEvent(event);
+    this.dispatchEvent(new Event("abort"));
   }
   static abort(reason) {
     const signal = new AbortSignal(kSignalCreate);
