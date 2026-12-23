@@ -177,7 +177,7 @@ fn info_list(
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
     let kw = match o.borrow().props.get(slot_name).map(|p| p.value()) {
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
+        Some(Value::Str(s)) => Some(s.to_string()),
         _ => None,
     };
     let items: Vec<Value> = match kw {
