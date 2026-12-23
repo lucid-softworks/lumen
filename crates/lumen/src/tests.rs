@@ -15507,6 +15507,21 @@ fn static_block_forbids_arguments() {
     assert!(Engine::new()
         .eval("class C{static{arguments}}", false)
         .is_err());
+    // Also through a direct eval, including one in an arrow created in the block.
+    assert_eq!(throws("class C{static{eval('arguments')}}"), "SyntaxError");
+    assert_eq!(
+        throws("class C{static{(()=>eval('arguments'))()}}"),
+        "SyntaxError"
+    );
+    // An ordinary function has its own `arguments`, and an indirect eval is global code.
+    assert_eq!(
+        run("var r;class C{static{(function(){r=eval('arguments.length')})(1,2)}}String(r)"),
+        "2"
+    );
+    assert_eq!(
+        run("var arguments=1,r;class C{static{r=(0,eval)('arguments')}}String(r)"),
+        "1"
+    );
     // super.prop and new.target are still allowed in a static block.
     assert_eq!(run("class B{static m(){return 5}}class C extends B{static y;static{C.y=super.m()}}String(C.y)"), "5");
     assert_eq!(
