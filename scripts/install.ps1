@@ -1,8 +1,14 @@
 # Install the Windows x64 lumen runtime. Run with:
 #   irm https://lumenjs.org/install.ps1 | iex
+#   iex "& {$(irm https://lumenjs.org/install.ps1)} -Version 1.2.3"
 #
 # LUMEN_INSTALL sets the install prefix (default: $HOME\.lumen).
-# LUMEN_RELEASE sets the release tag (default: nightly).
+# -Version takes precedence over LUMEN_RELEASE (default: nightly).
+[CmdletBinding()]
+param(
+    [Alias('Version')]
+    [string]$LumenVersion
+)
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -31,6 +37,15 @@
     }
 
     $release = if ($env:LUMEN_RELEASE) { $env:LUMEN_RELEASE } else { 'nightly' }
+    if ($LumenVersion) {
+        if ($LumenVersion -eq 'nightly') {
+            $release = 'nightly'
+        } elseif ($LumenVersion -match '^v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$') {
+            $release = 'v' + $Matches[1]
+        } else {
+            throw 'Use -Version with a release such as 1.2.3, v1.2.3, or nightly.'
+        }
+    }
     $prefix = if ($env:LUMEN_INSTALL) { $env:LUMEN_INSTALL } else { Join-Path $HOME '.lumen' }
     $binDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
         (Join-Path $prefix 'bin')
@@ -57,6 +72,8 @@
                 [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12
             }
             Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+        } catch {
+            throw "Could not download $release. Check that this release includes the Windows x64 runtime ZIP. $($_.Exception.Message)"
         } finally {
             if ($PSVersionTable.PSVersion.Major -eq 5) {
                 [Net.ServicePointManager]::SecurityProtocol = $tls
@@ -76,6 +93,9 @@
         $version = & $staged --version
         if ($LASTEXITCODE -ne 0 -or $version -notmatch '^lumen [0-9]') {
             throw 'The downloaded runtime failed its version check.'
+        }
+        if ($release -match '^v[0-9]+\.' -and $version -cne "lumen $($release.Substring(1))") {
+            throw "Requested $release but the downloaded runtime reported '$version'."
         }
 
         # Replace only bundle files. Roll back if a running process locks a DLL or the CLI.
@@ -143,5 +163,5 @@ public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UInt
             Write-Warning 'Sign out and back in if new terminals do not see the updated PATH.'
         }
     }
-    Write-Host "Installed lumen -> $destination"
+    Write-Host "Installed $version -> $destination"
 }

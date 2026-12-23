@@ -45,11 +45,35 @@ try {
     $badDownload = $false
     $expectedTag = 'nightly'
     $installer | Invoke-Expression
-    $expectedTag = 'v1.0.0'
+    $bin = Join-Path $root 'bin'
+    $runtimeVersion = (& "$bin\lumen.exe" --version) -replace '^lumen ', ''
+    $expectedTag = "v$runtimeVersion"
     $env:LUMEN_RELEASE = $expectedTag
     $installer | Invoke-Expression
+    Invoke-Expression "& {$installer} -Version $runtimeVersion"
+    Invoke-Expression "& {$installer} -Version $expectedTag"
+    $expectedTag = 'nightly'
+    Invoke-Expression "& {$installer} -Version nightly"
+    if ($env:LUMEN_RELEASE -ne "v$runtimeVersion") { throw 'Changed the caller release override' }
 
-    $bin = Join-Path $root 'bin'
+    $beforeInstall = [IO.File]::GetLastWriteTimeUtc("$bin\lumen.exe")
+    $expectedTag = 'v99.0.0'
+    try {
+        Invoke-Expression "& {$installer} -Version 99.0.0"
+        throw 'Accepted the wrong runtime version'
+    } catch {
+        if ($_.Exception.Message -notlike '*Requested v99.0.0*') { throw }
+    }
+    try {
+        Invoke-Expression "& {$installer} -Version invalid"
+        throw 'Accepted an invalid version'
+    } catch {
+        if ($_.Exception.Message -notlike '*Use -Version*') { throw }
+    }
+    if ([IO.File]::GetLastWriteTimeUtc("$bin\lumen.exe") -ne $beforeInstall) {
+        throw 'Failed version selection replaced the installation'
+    }
+    $expectedTag = $env:LUMEN_RELEASE
     if (@($env:Path -split ';' | Where-Object { $_ -eq $bin }).Count -ne 1) { throw 'Invalid process PATH' }
     $stored = $registry.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
     if ($stored -ne "%USERPROFILE%\tools;$bin") { throw "Invalid user PATH $stored" }

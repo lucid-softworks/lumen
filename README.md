@@ -34,6 +34,20 @@ Both installers put `lumen` in `~/.lumen/bin` by default. Restart your terminal 
 `lumen --version` to check the install or `lumen` to start the interactive shell.
 The Windows installer includes OpenSSL for HTTPS and other TLS features.
 
+To install a specific version or roll back, choose a [release](https://github.com/lucid-softworks/lumen/releases)
+with a runtime for your platform. Replace the example version below with that release.
+
+```powershell
+iex "& {$(irm https://lumenjs.org/install.ps1)} -Version 1.2.3"
+```
+
+```sh
+curl -fsSL https://lumenjs.org/install.sh | LUMEN_RELEASE=v1.2.3 bash
+```
+
+Use `-Version nightly` or `LUMEN_RELEASE=nightly` to switch back. Older releases
+without a Windows runtime ZIP can't be installed through PowerShell.
+
 ## Manage npm and JSR packages
 
 Run these commands in your project directory. Lumen can create `package.json`
