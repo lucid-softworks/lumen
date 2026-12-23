@@ -942,6 +942,13 @@ impl Object {
     #[inline(always)]
     fn allocate_in(state: &Rc<GcState>, proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
         state.live.set(state.live.get() + 1);
+        #[cfg(feature = "embed")]
+        state.allocated.set(
+            state
+                .allocated
+                .get()
+                .wrapping_add(std::mem::size_of::<Object>() as u64),
+        );
         let mut reg = state.registry.borrow_mut();
         let slot = match reg.free.pop() {
             Some(slot) => slot,
@@ -1034,6 +1041,8 @@ struct GcState {
     dropping_promises: RefCell<Option<Vec<Exotic>>>,
     dropping_props: RefCell<Option<Vec<Props>>>,
     live: Cell<i64>,
+    #[cfg(feature = "embed")]
+    allocated: Cell<u64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
 }
@@ -1045,6 +1054,8 @@ thread_local! {
             free: Vec::new(),
         }),
         live: Cell::new(0),
+        #[cfg(feature = "embed")]
+        allocated: Cell::new(0),
         dropping_promises: RefCell::new(None),
         dropping_props: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
@@ -1085,6 +1096,12 @@ pub(crate) fn with_scope_registry<R>(
     f: impl FnOnce(&RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>) -> R,
 ) -> R {
     GC_STATE.with(|current| f(&current.borrow().scopes))
+}
+
+/// Cumulative shallow object bytes, excluding external storage and backing arrays.
+#[cfg(feature = "embed")]
+pub(crate) fn allocated_object_bytes() -> u64 {
+    GC_STATE.with(|state| state.borrow().allocated.get())
 }
 
 /// Number of live heap objects right now.

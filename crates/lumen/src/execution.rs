@@ -91,6 +91,13 @@ impl crate::interpreter::Interp {
     }
     #[inline]
     pub(crate) fn poll_execution(&mut self) -> Result<(), crate::interpreter::Abrupt> {
+        #[cfg(feature = "embed")]
+        if let Some(sample) = &self.sample_hook {
+            self.sample_tick = self.sample_tick.wrapping_add(1);
+            if self.sample_tick & 63 == 0 {
+                sample(self);
+            }
+        }
         if let Some(control) = &self.execution_control {
             self.execution_tick = self.execution_tick.wrapping_add(1);
             if control.is_cancelled() || (self.execution_tick & 1023 == 0 && control.expired()) {
