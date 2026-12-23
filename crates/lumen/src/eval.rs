@@ -2691,9 +2691,13 @@ impl Interp {
         self.set_member(&g, name, value)
     }
 
-    /// CreateListFromArrayLike: read `obj.length` then elements `0..length` into a Vec (used by the
-    /// Proxy `ownKeys` trap, which returns an array-like, not an iterable).
-    pub(crate) fn create_list_from_arraylike(&mut self, obj: &Value) -> Result<Vec<Value>, Abrupt> {
+    /// CreateListFromArrayLike with property-key elements: read `obj.length` then elements
+    /// `0..length` into a Vec, rejecting an element that is not a string or symbol before the next
+    /// read (used by the Proxy `ownKeys` trap, which returns an array-like, not an iterable).
+    pub(crate) fn create_key_list_from_arraylike(
+        &mut self,
+        obj: &Value,
+    ) -> Result<Vec<Value>, Abrupt> {
         let len_v = self.get_member(obj, "length")?;
         let len = self.to_number(&len_v)?;
         let len = if len.is_nan() || len < 0.0 {
@@ -2703,7 +2707,14 @@ impl Interp {
         };
         let mut out = Vec::with_capacity(len.min(1024));
         for k in 0..len {
-            out.push(self.get_member(obj, &k.to_string())?);
+            let key = self.get_member(obj, &k.to_string())?;
+            if !matches!(key, Value::Str(_) | Value::Sym(_)) {
+                return Err(self.throw(
+                    "TypeError",
+                    "ownKeys trap result must contain only strings and symbols",
+                ));
+            }
+            out.push(key);
         }
         Ok(out)
     }
