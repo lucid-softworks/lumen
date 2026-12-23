@@ -749,7 +749,7 @@ fn console_renders_empty_array_metadata() {
         [
             "result [ command: 'INSERT', count: 1 ]",
             "[ command: 'INSERT', count: 1, extra: [Getter] ]",
-            "ordinary 1,2"
+            "ordinary [ 1, 2 ]"
         ]
     );
 }
@@ -767,9 +767,56 @@ fn console_streams_and_renders_common_values() {
     );
     assert_eq!(
         out.lines(),
-        ["s 1.5 true null undefined Symbol(sym) 1,2 [object Object]"]
+        ["s 1.5 true null undefined Symbol(sym) [ 1, 2 ] { a: 1 }"]
     );
     assert_eq!(err.lines(), ["careful", "bad"]);
+}
+
+#[test]
+fn global_console_formats_its_arguments() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log({ PROBE: "hello" });
+        console.log("value=%s count=%d", "ok", 3);
+        console.info("%cred %cgreen", "color:red", "color:green");
+        console.log("100%", -0, 1n);
+        console.group("outer");
+        console.log("in\nside", { a: 1 });
+        console.warn("%s!", "careful");
+        console.groupEnd();
+        const { log } = console;
+        log("out", [1]);
+        console.log([], ["[  ]"]);
+        console.log({ get constructor() { throw Error("ran"); } });
+        const array = [];
+        Object.defineProperty(array, 0, { enumerable: true, get() { throw Error("ran"); } });
+        console.log(array);
+        console.log(new Proxy({ a: 1 }, { get() { throw Error("ran"); } }));
+        const { inspect } = require("node:util");
+        console.log({ [inspect.custom](depth, options, inspect) { return `<${options.stylize(inspect([depth]))}>`; } });
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "{ PROBE: 'hello' }",
+            "value=ok count=3",
+            "red green",
+            "100% -0 1n",
+            "outer",
+            "  in",
+            "  side { a: 1 }",
+            "out [ 1 ]",
+            "[] [ '[  ]' ]",
+            "{ constructor: [Getter] }",
+            "[ [Getter] ]",
+            "{ a: 1 }",
+            "<[ 2 ]>",
+        ]
+    );
+    assert_eq!(err.lines(), ["  careful!"]);
 }
 
 #[test]
@@ -2290,6 +2337,25 @@ fn ws_drive(mode: WsMode, script: &str) -> Vec<String> {
     rt.eval(&src)
         .expect("ws script parses and runs to quiescence");
     out.lines()
+}
+
+#[test]
+fn websocket_backpressure_does_not_block_send_or_close() {
+    let lines = ws_drive(
+        WsMode::PauseReads,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => {
+            const data = new Uint8Array(8 * 1024 * 1024);
+            setTimeout(() => console.log("timer"), 50);
+            ws.send(data);
+            ws.close();
+            console.log("queued");
+        };
+        ws.onclose = () => console.log("closed");
+        "#,
+    );
+    assert_eq!(lines, ["queued", "timer", "closed"]);
 }
 
 #[test]
@@ -3904,4 +3970,14 @@ fn immediate_receiver_is_the_dispatched_handle_across_tiers() {
         assert_eq!(out.lines(), ["true false", "80"]);
         assert!(err.lines().is_empty());
     }
+}
+
+#[test]
+fn runtime_drop_releases_the_realm_and_codec_helpers() {
+    let global = {
+        let mut runtime = Runtime::new();
+        let value = runtime.engine().ctx().global_this();
+        Rc::downgrade(value.as_obj().unwrap())
+    };
+    assert!(global.upgrade().is_none(), "runtime kept its global alive");
 }

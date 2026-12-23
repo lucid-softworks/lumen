@@ -1339,6 +1339,75 @@ fn resizable_arraybuffer() {
 }
 
 #[test]
+fn object_has_own_uses_own_property_lookup() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+                const has = (object, key) => Object.hasOwn(object, key);
+                // The repeated call lets the call cache specialize Object.hasOwn.
+                for (let n = 0; n < 50; n++) has({ a: 1 }, 'a');
+                const log = [];
+                const trapped = new Proxy({}, {
+                    getOwnPropertyDescriptor(target, key) {
+                        log.push(key);
+                        if (key === 'boom') throw new RangeError('trap');
+                    }
+                });
+                const caught = (run) => { try { return run(); } catch (e) { return e.name; } };
+                const elements = new Proxy(new Uint8Array(1), {});
+                const hiding = { getOwnPropertyDescriptor() {} };
+                const throwing = { getOwnPropertyDescriptor() { throw new RangeError('trap'); } };
+                [
+                    has(new Proxy({ a: 1 }, {}), 'a'),
+                    has(new Proxy({ a: 1 }, {}), 'b'),
+                    has(trapped, 'x'),
+                    caught(() => has(trapped, 'boom')),
+                    log.join('+'),
+                    has(new Uint8Array(1), 0),
+                    has(new Uint8Array(1), '0'),
+                    has(new Uint8Array(1), '1'),
+                    has(elements, 0),
+                    has(elements, '0'),
+                    has(elements, '1'),
+                    has(new Proxy(elements, {}), '0'),
+                    has(new Proxy(elements, {}), '1'),
+                    Object.prototype.hasOwnProperty.call(elements, '0'),
+                    Object.prototype.hasOwnProperty.call(elements, '1'),
+                    has(new Proxy(new Uint8Array(1), hiding), '0'),
+                    caught(() => has(new Proxy(new Uint8Array(1), throwing), '0')),
+                    has('abc', 0),
+                    has('abc', 'length'),
+                    has(1, 'a'),
+                    caught(() => has(null, 'a')),
+                    caught(() => has(undefined, { toString() { log.push('key'); } })),
+                    log.length
+                ].join()
+                "#,
+                false,
+            )
+            .expect("parse");
+        let got = match result {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+        };
+        assert_eq!(
+            got,
+            "true,false,false,RangeError,x+boom,true,true,false,\
+             true,true,false,true,false,true,false,false,RangeError,\
+             true,true,false,TypeError,TypeError,2"
+        );
+    }
+}
+
+#[test]
 fn misc_globals() {
     assert_eq!(run("Object.hasOwn({a:1},'a')"), "true");
     assert_eq!(run("Object.hasOwn({a:1},'b')"), "false");
@@ -11532,6 +11601,27 @@ fn string_search_ascii_boundaries() {
 }
 
 #[test]
+fn numeric_string_indices_preserve_utf16_and_inherited_keys() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let source = r#"
+            function at(s, i) { return s[i]; }
+            String.prototype[3] = 'outside';
+            String.prototype[0.5] = 'fraction';
+            String.prototype[-1] = 'negative';
+            [at('abc', -0), at('abc', 2), at('abc', 3), at('abc', 0.5),
+             at('abc', -1), at('🍪!', 2), at('abc', NaN) === undefined].join(',');
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "a,c,outside,fraction,negative,!,true"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
 fn string_trim_feff() {
     // U+FEFF (ZWNBSP) is whitespace for trim and ToNumber.
     assert_eq!(run("'\\uFEFF abc \\uFEFF'.trim()"), "abc");
@@ -18349,7 +18439,7 @@ fn jit_slice_and_hasown_intrinsics_preserve_slow_paths() {
              var changed = own(o, 'alpha');
              Object.hasOwn = saved;
              var thrown;
-             try { own(1, 'x'); } catch (e) { thrown = e.name; }
+             try { own(null, 'x'); } catch (e) { thrown = e.name; }
              before + ':' + deleted + ':' + restored + ':' + changed + ':' + thrown"
         ),
         "true:false:true:false:true:changed:TypeError"

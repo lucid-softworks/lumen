@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/lucid-softworks/lumen/compare/v0.1.11...v0.1.12) - 2026-12-23
+
+### Added
+
+- *(intl)* support Kurdish date and number formats and ku collation ([#874](https://github.com/lucid-softworks/lumen/pull/874))
+- *(node)* sample CPU stacks and heap allocations in live workers ([#856](https://github.com/lucid-softworks/lumen/pull/856))
+
+### Fixed
+
+- *(engine)* scope ARM64 JIT helpers and preserve Rust 1.88 epoch updates ([#887](https://github.com/lucid-softworks/lumen/pull/887))
+- *(engine)* make Object.hasOwn use the full own-property lookup ([#808](https://github.com/lucid-softworks/lumen/pull/808))
+- *(node)* run synchronous loader hooks for dynamic imports ([#834](https://github.com/lucid-softworks/lumen/pull/834))
+- *(runtime)* lower JSX with the tsconfig's jsxFactory ([#740](https://github.com/lucid-softworks/lumen/pull/740))
+- *(console)* format global console arguments like util.format ([#723](https://github.com/lucid-softworks/lumen/pull/723))
+- *(jit)* do not drop a thrown value twice when a for-of body with a pattern throws ([#781](https://github.com/lucid-softworks/lumen/pull/781))
+- *(runtime)* resolve bun and bun:sqlite ES module imports ([#749](https://github.com/lucid-softworks/lumen/pull/749))
+- *(node)* inspect null-prototype Map, Set and ArrayBuffer via internal slots ([#699](https://github.com/lucid-softworks/lumen/pull/699))
+- *(esm)* identify dot directory imports from file URLs ([#725](https://github.com/lucid-softworks/lumen/pull/725))
+- *(vm)* expose a stable context global with accurate property membership ([#715](https://github.com/lucid-softworks/lumen/pull/715))
+- *(esm)* include failing statements and importing modules in error stacks ([#711](https://github.com/lucid-softworks/lumen/pull/711))
+
+### Performance
+
+- *(jit)* bound numeric array search fusion between cancellation polls ([#883](https://github.com/lucid-softworks/lumen/pull/883))
+- *(embed)* cache same-realm native callbacks and speed up typed resource lookups ([#817](https://github.com/lucid-softworks/lumen/pull/817))
+- *(engine)* read numeric ASCII string indices without key conversion ([#821](https://github.com/lucid-softworks/lumen/pull/821))
+- *(engine)* build dense numeric arrays and JIT mirrors in bulk ([#823](https://github.com/lucid-softworks/lumen/pull/823))
+- *(engine)* batch array spread ticks between GC polls ([#819](https://github.com/lucid-softworks/lumen/pull/819))
+- *(engine)* reuse validated dictionary slots for computed overwrites ([#818](https://github.com/lucid-softworks/lumen/pull/818))
+- *(engine)* enable guarded string reductions in controlled and multi-realm execution ([#806](https://github.com/lucid-softworks/lumen/pull/806))
+- *(engine)* optimize guarded string reductions over dense arrays ([#804](https://github.com/lucid-softworks/lumen/pull/804))
+- *(engine)* specialize ARM64 property access and streamline JSON ([#803](https://github.com/lucid-softworks/lumen/pull/803))
+- *(runtime)* share the event loop and batch cancellable immediates ([#786](https://github.com/lucid-softworks/lumen/pull/786))
+
+### Testing
+
+- *(host)* run embed-only GC regressions in workspace CI ([#884](https://github.com/lucid-softworks/lumen/pull/884))
+
 ## [0.1.11](https://github.com/lucid-softworks/lumen/compare/v0.1.10...v0.1.11) - 2026-12-22
 
 ### Added

@@ -327,10 +327,10 @@ operations! {
             ImportPhase::Evaluation | ImportPhase::Defer => {
                 // `{ with: { type: ... } }` selects a JSON/text/bytes module. An abrupt
                 // attributes validation rejects the promise like the specifier coercion.
-                let mut attr_type = None;
+                let mut attributes = Vec::new();
                 if let Some(o) = &opts_val {
                     match self.import_attributes(o) {
-                        Ok(t) => attr_type = t,
+                        Ok(t) => attributes = t,
                         Err(e) => {
                             let p = self.new_promise();
                             let reason = crate::interpreter::abrupt_value(e);
@@ -355,7 +355,7 @@ operations! {
                 let referrer = self.peek_binding("%importmeta%", env);
                 Ok(self.dynamic_import(
                     &s,
-                    attr_type.as_deref(),
+                    attributes,
                     matches!(phase, ImportPhase::Defer),
                     referrer,
                 ))
@@ -2444,19 +2444,19 @@ impl Interp {
         name.to_string()
     }
 
-    /// Validate a dynamic import's already-evaluated options value, returning the `with.type`
-    /// attribute. Non-object options/attributes and non-string attribute values are TypeErrors
+    /// Validate a dynamic import's already-evaluated options value, snapshotting each value
+    /// once for loader hooks. Non-object options/attributes and non-string attribute values are TypeErrors
     /// (which the caller turns into a rejected promise).
-    fn import_attributes(&mut self, o: &Value) -> Result<Option<String>, Abrupt> {
+    fn import_attributes(&mut self, o: &Value) -> Result<Vec<(String, crate::lstr::LStr)>, Abrupt> {
         if matches!(o, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(o, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import options must be an object"));
         }
         let with = self.get_member(o, "with")?;
         if matches!(with, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(with, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import attributes must be an object"));
@@ -2464,7 +2464,7 @@ impl Interp {
         // EnumerableOwnProperties(with, key+value): own string keys in order (through a proxy's
         // ownKeys/getOwnPropertyDescriptor traps), re-checking each descriptor before its Get;
         // every attribute value must be a string.
-        let mut ty = None;
+        let mut attributes = Vec::new();
         if let Some((t, h)) = crate::builtins::proxy_pair(self, &with) {
             let keys = crate::builtins::proxy_own_keys(self, &t, &h).map_err(Abrupt::Throw)?;
             for k in keys {
@@ -2485,11 +2485,9 @@ impl Interp {
                 let Value::Str(sv) = v else {
                     return Err(self.throw("TypeError", "import attribute values must be strings"));
                 };
-                if pk == "type" {
-                    ty = Some(sv.to_string());
-                }
+                attributes.push((pk, sv));
             }
-            return Ok(ty);
+            return Ok(attributes);
         }
         let keys: Vec<std::rc::Rc<str>> = with
             .as_obj()
@@ -2513,11 +2511,9 @@ impl Interp {
             let Value::Str(sv) = v else {
                 return Err(self.throw("TypeError", "import attribute values must be strings"));
             };
-            if &*k == "type" {
-                ty = Some(sv.to_string());
-            }
+            attributes.push((k.to_string(), sv));
         }
-        Ok(ty)
+        Ok(attributes)
     }
 
     /// Annex B.3.3 sync step: copy the block-scope binding of `name` (or a freshly-made function

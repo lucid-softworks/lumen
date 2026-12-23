@@ -52,6 +52,10 @@ fn spawn_handle(ctx: &mut Ctx) -> SpawnHandle {
         .clone()
 }
 
+/// Whether this realm has any referenced same-thread Node message ports.
+#[derive(Default)]
+pub struct PortRef(pub bool);
+
 pub fn extension() -> Extension {
     Extension {
         name: "node",
@@ -61,6 +65,11 @@ pub fn extension() -> Extension {
                 "__node",
                 ops![
                     "vmTimeout" (2) => op_vm_timeout,
+                    "cookieFields" (1) => op_cookie_fields,
+                    "setPortRef" (1) => |ctx, _, args| {
+                        ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
+                        Ok(Value::Undefined)
+                    },
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
@@ -70,6 +79,7 @@ pub fn extension() -> Extension {
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
+                    "proxyTarget" (1) => op_proxy_target,
                     "isProxy" (1) => op_is_proxy,
                     "isArrayBuffer" (1) => op_is_array_buffer,
                     "vmRun" (6) => |ctx, _, args| {
@@ -97,7 +107,7 @@ pub fn extension() -> Extension {
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,
-                    "transformJsx" (1) => op_transform_jsx,
+                    "transformJsx" (2) => op_transform_jsx,
                     "stat" (3) => op_stat,
                     "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
@@ -137,7 +147,7 @@ pub fn extension() -> Extension {
             (
                 "__zlib",
                 ops![
-                    "bindSync" (3) => op_zlib_bind,
+                    "bindSync" (4) => op_zlib_bind,
                     "brotliCompress" (1) => op_zlib_brotli_compress,
                     "brotliDecompress" (1) => op_zlib_brotli_decompress,
                     "zstdCompress" (1) => op_zlib_zstd_compress,
@@ -188,7 +198,8 @@ pub fn extension() -> Extension {
                 "__dns",
                 ops![
                     "lookup" (4) => dns::op_lookup,
-                    "resolve" (4) => dns::op_resolve,
+                    "resolve" (6) => dns::op_resolve,
+                    "validServer" (1) => dns::op_valid_server,
                     "getServers" (0) => dns::op_get_servers,
                 ],
             ),
@@ -221,6 +232,23 @@ fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
         .to_string())
 }
 
+// Return alternating names and values to avoid allocating a JS array per field.
+// Keep decoding in JS so malformed escapes retain their original spelling.
+fn op_cookie_fields(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(header)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Expected a cookie header"));
+    };
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let mut fields = Vec::new();
+    for field in header.split(';') {
+        if let Some((name, value)) = field.split_once('=') {
+            fields.push(Value::str(name.trim_matches(whitespace)));
+            fields.push(Value::str(value.trim_matches(whitespace)));
+        }
+    }
+    Ok(ctx.make_array(fields))
+}
+
 fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     Ok(Value::Bool(Path::new(&p).is_file()))
@@ -251,6 +279,13 @@ fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
         _ => Vec::new(),
     };
     Ok(ctx.make_array(names))
+}
+
+fn op_proxy_target(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.proxy_target_value(value))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -301,12 +336,18 @@ fn op_drain_microtasks(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<V
     Ok(Value::Undefined)
 }
 
+/// File-aware JSX lowering supplied by the module loader.
+pub struct JsxFileTransform(pub fn(&Path, &str) -> Result<String, String>);
+
 fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let source = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    jsx::transform(&source)
-        .map(Value::from_string)
+    let result = match (args.get(1), ctx.op_state().get::<JsxFileTransform>()) {
+        (Some(Value::Str(file)), Some(transform)) => (transform.0)(Path::new(file.as_str()), &source),
+        _ => jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT),
+    };
+    result.map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
 
@@ -932,6 +973,9 @@ fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
     let mut random = lumen_host::OsRandom::default();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1377,7 +1421,7 @@ fn zlib_decompress_op(
 // be reused after copying into the fresh Buffer returned to the caller.
 fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     use lumen_host::deflate::*;
-    let [Value::Str(name), proto, convert] = args else {
+    let [Value::Str(name), proto, convert, dictionary_bytes] = args else {
         return Err(ctx.make_error("TypeError", "invalid codec binding"));
     };
     let codec: fn(&[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
@@ -1398,16 +1442,39 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "inflateRaw" => inflate_into,
         _ => return Err(ctx.make_error("TypeError", "unknown codec")),
     };
-    let proto = proto.clone();
-    let convert = convert.clone();
+    // Native closure captures are opaque to the cycle collector. Anchor these
+    // shared JS helpers in the realm and only capture non-owning handles.
+    let global = ctx.global_this();
+    let mut bind = |key, value: &Value| {
+        ctx.set_realm_value_for_host(&global, key, value.clone());
+        std::rc::Rc::downgrade(value.as_obj().expect("zlib binding object"))
+    };
+    let proto = bind("zlib.bufferPrototype", proto);
+    let convert = bind("zlib.convert", convert);
+    let dictionary_bytes = bind("zlib.dictionaryBytes", dictionary_bytes);
+    let raw = matches!(name.as_ref(), "deflateRaw" | "inflateRaw");
+    let compress = name.as_ref() == "deflateRaw";
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let unavailable = || ctx.make_error("Error", "zlib realm unavailable");
+            let proto = Value::Obj(proto.upgrade().ok_or_else(unavailable)?);
+            let dictionary = if raw && args.len() > 1 {
+                let dictionary_bytes = Value::Obj(dictionary_bytes.upgrade().ok_or_else(unavailable)?);
+                let view = ctx.invoke(dictionary_bytes, Value::Undefined, &args[1..2])?;
+                ctx.uint8array_bytes(&view).map(|bytes| {
+                    // Snapshot at most one DEFLATE window before input conversion can run JS.
+                    bytes[bytes.len().saturating_sub(32 * 1024)..].to_vec()
+                })
+            } else {
+                None
+            };
             let input = args.first().unwrap_or(&Value::Undefined);
             let converted;
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
                 bytes
             } else {
-                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                let convert = Value::Obj(convert.upgrade().ok_or_else(|| ctx.make_error("Error", "zlib realm unavailable"))?);
+                converted = ctx.invoke(convert, Value::Undefined, std::slice::from_ref(input))?;
                 let Some(bytes) = ctx.uint8array_bytes(&converted) else {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
                 };
@@ -1417,7 +1484,15 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
                 static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
             }
             let mut out = OUTPUT.take();
-            if let Err(e) = codec(&bytes, &mut out) {
+            let result = match dictionary.as_deref() {
+                Some(dict) if !dict.is_empty() && compress => {
+                    deflate_with_dictionary(&bytes, dict, &mut out);
+                    Ok(())
+                }
+                Some(dict) if !dict.is_empty() => inflate_with_dictionary(&bytes, dict, &mut out),
+                _ => codec(&bytes, &mut out),
+            };
+            if let Err(e) = result {
                 return Err(ctx.make_error("Error", e));
             }
             // Transfer large allocations into the Buffer. Only small

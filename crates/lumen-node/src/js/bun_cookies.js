@@ -92,20 +92,10 @@
       this._outgoing = null;
       if (input == null) return;
       if (typeof input === "string") {
-        // Scan each delimiter once, including headers with malformed fields.
-        let start = 0;
-        while (start < input.length) {
-          const equal = input.indexOf("=", start);
-          if (equal < 0) break;
-          let end = input.indexOf(";", start);
-          while (end >= 0 && end < equal) {
-            start = end + 1;
-            end = input.indexOf(";", start);
-          }
-          if (end < 0) end = input.length;
-          const value = input.slice(equal + 1, end).trim();
-          this._values.set(input.slice(start, equal).trim(), value.includes("%") ? decode(value) : value);
-          start = end + 1;
+        const fields = __node.cookieFields(input);
+        for (let i = 0; i < fields.length; i += 2) {
+          const value = fields[i + 1];
+          this._values.set(fields[i], value.includes("%") ? decode(value) : value);
         }
       } else if (typeof input[Symbol.iterator] === "function") {
         for (const [name, value] of input) this._values.set(String(name), String(value));

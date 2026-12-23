@@ -955,15 +955,15 @@ pub fn inflate_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
 // Append one independent stream and report its exact byte length, excluding
 // any bytes prefetched from a wrapper trailer by the Huffman decoder.
 fn inflate_stream(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
-    inflate_checked::<false>(data, out).map(|(size, _)| size)
+    inflate_checked::<false>(data, out, out.len()).map(|(size, _)| size)
 }
 fn inflate_checked<const GZIP: bool>(
     data: &[u8],
     out: &mut Vec<u8>,
+    stream_start: usize,
 ) -> Result<(usize, u32), String> {
     let mut checked = out.len();
     let mut crc = 0;
-    let stream_start = out.len();
     let mut reader = BitReader::new(data);
     loop {
         let final_block = reader.bit()?;
@@ -1265,14 +1265,37 @@ fn append_deflate(data: &[u8], out: &mut Vec<u8>) {
         return encode::encode(data, out);
     }
     let start = out.len();
-    MATCHES.with_borrow_mut(|matches| encode_block(data, out, matches));
+    MATCHES.with_borrow_mut(|matches| encode_block(data, 0, out, matches));
     if out.len() - start > data.len() + 5 {
         out.truncate(start);
         encode::stored(&mut BitWriter::new(out), data, true);
     }
 }
 
-fn encode_block(data: &[u8], out: &mut Vec<u8>, matches: &mut MatchFinder) {
+/// Raw streams have no dictionary header. Seed only the addressable history,
+/// then emit the payload starting at the first byte after that history.
+pub fn deflate_with_dictionary(data: &[u8], dictionary: &[u8], out: &mut Vec<u8>) {
+    let history = &dictionary[dictionary.len().saturating_sub(WINDOW)..];
+    let input = [history, data].concat();
+    out.clear();
+    MATCHES.with_borrow_mut(|matches| encode_block(&input, history.len(), out, matches));
+}
+
+/// Supply history for distance references without returning it to the caller.
+pub fn inflate_with_dictionary(
+    data: &[u8],
+    dictionary: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let history = &dictionary[dictionary.len().saturating_sub(WINDOW)..];
+    out.clear();
+    out.extend_from_slice(history);
+    inflate_checked::<false>(data, out, 0)?;
+    out.drain(..history.len());
+    Ok(())
+}
+
+fn encode_block(data: &[u8], start: usize, out: &mut Vec<u8>, matches: &mut MatchFinder) {
     let mut w = BitWriter::new(out);
     w.write(1, 1); // BFINAL = 1 (single block)
     w.write(1, 2); // BTYPE = 01 (fixed Huffman)
@@ -1284,7 +1307,10 @@ fn encode_block(data: &[u8], out: &mut Vec<u8>, matches: &mut MatchFinder) {
 
     let n = data.len();
     let base = matches.begin(n);
-    let mut i = 0;
+    for pos in 0..start.min(n.saturating_sub(MIN_MATCH - 1)) {
+        matches.insert(hash3(data, pos), base + pos);
+    }
+    let mut i = start;
     while i < n {
         let mut best_len = 0;
         let mut best_dist = 0;
@@ -1477,7 +1503,7 @@ fn gzip_member(data: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
         return Err("gzip: truncated".into());
     }
     let start = out.len();
-    let (used, crc) = inflate_checked::<true>(&data[pos..], out)?;
+    let (used, crc) = inflate_checked::<true>(&data[pos..], out, start)?;
     pos += used;
     let trailer = data.get(pos..pos + 8).ok_or("gzip: truncated trailer")?;
     let member = &out[start..];

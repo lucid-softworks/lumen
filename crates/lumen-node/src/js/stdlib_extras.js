@@ -965,16 +965,17 @@ __builtins.set("sys", __builtins.get("util"));
   proc.openStdin = function () { if (stdin.resume) stdin.resume(); return stdin; };
 
   // child_process.fork IPC. Lumen has no extra inherited fd, so fork reserves stdin and frames
-  // messages with a control-prefixed JSON line; ordinary stdout lines remain ordinary stdout.
-  const IPC_PREFIX = "\x1eLUMEN_IPC ";
+  // messages with a control-prefixed line; ordinary stdout lines remain ordinary stdout.
   let forkIpcStarted = false;
-  let forkConnected = false;
+  // A fork channel is writable immediately. Only a receive listener
+  // should start the blocking stdin pump and keep the child alive.
+  let forkConnected = true;
   let forkPending = "";
-  const isForkChild = () => proc.env && proc.env.LUMEN_FORK_IPC === "1";
+  const advancedFork = () => proc.env?.LUMEN_FORK_IPC === "advanced";
+  const isForkChild = () => proc.env?.LUMEN_FORK_IPC === "1" || advancedFork();
   const startForkIpc = () => {
-    if (forkIpcStarted || !isForkChild()) return;
+    if (forkIpcStarted || !forkConnected || !isForkChild()) return;
     forkIpcStarted = true;
-    forkConnected = true;
     stdin.on("data", (chunk) => {
       forkPending += Buffer.from(chunk).toString("utf8");
       for (;;) {
@@ -984,7 +985,7 @@ __builtins.set("sys", __builtins.get("util"));
         forkPending = forkPending.slice(newline + 1);
         if (!line.startsWith(IPC_PREFIX)) continue;
         try {
-          proc.emit("message", JSON.parse(line.slice(IPC_PREFIX.length)), null);
+          proc.emit("message", decodeForkFrame(line, advancedFork()), null);
         } catch (error) {
           proc.emit("error", error);
         }
@@ -1004,10 +1005,9 @@ __builtins.set("sys", __builtins.get("util"));
       if (callback) queueMicrotask(() => callback(error)); else throw error;
       return false;
     }
-    startForkIpc();
-    if (!forkConnected) return false;
+    if (!isForkChild() || !forkConnected) return false;
     try {
-      proc.stdout.write(IPC_PREFIX + JSON.stringify(message === undefined ? null : message) + "\n");
+      proc.stdout.write(encodeForkFrame(message, advancedFork()));
       if (callback) queueMicrotask(() => callback(null));
       return true;
     } catch (error) {
@@ -1020,7 +1020,6 @@ __builtins.set("sys", __builtins.get("util"));
     configurable: true,
     get() {
       if (!isForkChild()) return undefined;
-      startForkIpc();
       return forkSend;
     },
   });
@@ -1219,6 +1218,36 @@ __builtins.set("process", globalThis.process);
 // Share setup across root tests. Defer it until synchronous registration
 // finishes and wait for all test bodies before running root cleanup.
 {
+  const snapshotCounts = new Map();
+  const snapshots = new Map();
+  function snapshotText(text) {
+    return text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+  }
+  function snapshot(fullName, value, options = {}) {
+    const fs = __builtins.get("fs");
+    const entry = process.argv[1];
+    if (!entry || entry.startsWith("-")) throw new Error("Snapshot assertions require a test file");
+    const file = entry + ".snapshot";
+    const index = (snapshotCounts.get(fullName) || 0) + 1;
+    snapshotCounts.set(fullName, index);
+    const key = fullName + " " + index;
+    const serializers = options.serializers ?? [v => JSON.stringify(v, null, 2)];
+    for (const serialize of serializers) value = serialize(value);
+    if (typeof value !== "string") throw new TypeError("Snapshot serializers must produce a string");
+    const record = "exports[`" + snapshotText(key) + "`] = `\n" + snapshotText(value) + "\n`;";
+    // Treat snapshot files as data. Never execute their JavaScript.
+    if (process.execArgv.includes("--test-update-snapshots")) {
+      if (!snapshots.has(file)) snapshots.set(file, []);
+      snapshots.get(file).push(record);
+      return;
+    }
+    const actual = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") : "";
+    if (!("\n" + actual + "\n").includes("\n" + record + "\n")) {
+      const error = new Error("Missing or mismatched snapshot " + key + " in " + file);
+      error.code = "ERR_ASSERTION";
+      throw error;
+    }
+  }
   const before = [], after = [], beforeEach = [], afterEach = [];
   let setup;
   let pending = 0;
@@ -1232,6 +1261,10 @@ __builtins.set("process", globalThis.process);
   }
   async function finish() {
     if (--pending !== 0) return;
+    for (const [file, records] of snapshots) {
+      try { __builtins.get("fs").writeFileSync(file, records.join("\n\n") + "\n"); }
+      catch (error) { hookError(error); }
+    }
     for (const hook of after.splice(0)) {
       try { await hook(); } catch (error) { hookError(error); }
     }
@@ -1254,7 +1287,7 @@ __builtins.set("process", globalThis.process);
     });
     return result;
   };
-  async function runTest(name, options, fn) {
+  async function runTest(name, options, fn, fullName = name) {
     const skip = options?.skip;
     if (skip === true || (typeof skip === "string" && skip.length > 0)) return;
     const body = typeof options === "function" ? options : fn;
@@ -1268,7 +1301,7 @@ __builtins.set("process", globalThis.process);
     // body without waiting for the parent or triggering root cleanup.
     let children = Promise.resolve();
     const subtest = (title, opts, callback) => {
-      const result = children.then(() => runTest(title, opts, callback));
+      const result = children.then(() => runTest(title, opts, callback, fullName + " > " + title));
       children = result.catch(record);
       return result;
     };
@@ -1279,6 +1312,7 @@ __builtins.set("process", globalThis.process);
     }
     const context = {
       name, diagnostic() {}, mock: test.mock, test: subtest,
+      assert: {snapshot: (value, options) => snapshot(fullName, value, options)},
       after(hook) {
         if (typeof hook !== "function") throw new TypeError("Expected a cleanup function");
         cleanup.push(hook);
@@ -1299,6 +1333,66 @@ __builtins.set("process", globalThis.process);
     if (failed && !options?.todo) throw reason;
     return value;
   }
+  // Each file has a separate hook queue, module cache and exit status.
+  test.run = function run(options = {}) {
+    const { Readable } = __builtins.get("stream");
+    const { execFile } = __builtins.get("child_process");
+    const path = __builtins.get("path");
+    const fs = __builtins.get("fs");
+    const cwd = path.resolve(options.cwd ?? process.cwd());
+    // Resolve a relative CLI path before switching to the test directory.
+    const executable = process.execPath.includes(path.sep) ? path.resolve(process.execPath) : process.execPath;
+    if (options.files !== undefined && (!Array.isArray(options.files) ||
+        options.files.some(file => typeof file !== "string"))) {
+      throw new TypeError("files must be an array of paths");
+    }
+    const stream = new Readable({ objectMode: true, read() {} });
+    const report = (type, data) => {
+      stream.emit(type, data);
+      stream.push({ type, data });
+    };
+    function discover(directory, inTestDir, files) {
+      for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "node_modules" && entry.name !== ".git")
+            discover(file, inTestDir || entry.name === "test", files);
+        } else if (entry.isFile() && /\.[cm]?js$/.test(entry.name) &&
+                   (inTestDir || /^(test(-.*)?|.*[.\-_]test)\.[cm]?js$/.test(entry.name))) {
+          files.push(file);
+        }
+      }
+    }
+    queueMicrotask(async () => {
+      try {
+        const files = (options.files ?? []).map(file => path.resolve(cwd, file));
+        if (options.files === undefined && process.env.NODE_TEST_CONTEXT !== "child-v8") {
+          discover(cwd, false, files);
+          files.sort();
+        }
+        let count = 0, failed = 0;
+        for (const file of files) {
+          if (stream.destroyed) return;
+          const data = {file, name: file, nesting: 0, testNumber: ++count};
+          report("test:start", data);
+          const start = performance.now();
+          const result = await new Promise(resolve => {
+            execFile(executable, [file], { cwd, env: {...process.env, NODE_TEST_CONTEXT: "child-v8"} },
+              (error, stdout, stderr) => resolve({error, stdout, stderr}));
+          });
+          if (result.stdout) report("test:stdout", {file, message: result.stdout});
+          if (result.stderr) report("test:stderr", {file, message: result.stderr});
+          const details = {duration_ms: performance.now() - start};
+          if (result.error) { failed++; details.error = result.error; }
+          report(result.error ? "test:fail" : "test:pass", {...data, details});
+        }
+        report("test:plan", { nesting: 0, count });
+        report("test:summary", { success: failed === 0, counts: { tests: count, passed: count - failed, failed } });
+        stream.push(null);
+      } catch (error) { stream.destroy(error); }
+    });
+    return stream;
+  };
   test.test = test;
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };

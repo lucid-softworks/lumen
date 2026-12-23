@@ -1815,7 +1815,7 @@ impl Interp {
     pub(crate) fn dynamic_import(
         &mut self,
         specifier: &str,
-        attr_type: Option<&str>,
+        attributes: Vec<(String, crate::lstr::LStr)>,
         defer: bool,
         referrer: Option<Value>,
     ) -> Value {
@@ -1831,11 +1831,19 @@ impl Interp {
             None => self.import_base.clone(),
         };
         #[cfg(feature = "embed")]
-        if !defer && attr_type.is_none() {
+        if !defer {
             if let Some(hook) = self.host_state.get::<DynamicImportHook>() {
+                let attrs = Object::new(None);
+                for (key, value) in attributes {
+                    attrs
+                        .borrow_mut()
+                        .props
+                        .insert_data(&key, Value::Str(value));
+                }
                 let args = [
                     Value::from_string(specifier.to_owned()),
                     Value::from_string(referrer),
+                    Value::Obj(attrs),
                 ];
                 return match self.invoke(hook.0.clone(), Value::Undefined, &args) {
                     Ok(result) => result,
@@ -1847,13 +1855,21 @@ impl Interp {
                 };
             }
         }
+        let attr_type = attributes
+            .iter()
+            .find(|(key, _)| key == "type")
+            .map(|(_, value)| value.as_str());
         let fetched = self.fetch_module(specifier, &referrer, attr_type);
         self.finish_import(fetched, attr_type, defer)
     }
 
     #[cfg(feature = "embed")]
     pub fn set_dynamic_import_hook(&mut self, hook: Value) {
-        self.host_state.put(DynamicImportHook(hook));
+        if matches!(hook, Value::Null) {
+            self.host_state.take::<DynamicImportHook>();
+        } else {
+            self.host_state.put(DynamicImportHook(hook));
+        }
     }
 
     /// The default step in an embedder's loader chain must bypass the hook.
@@ -1863,13 +1879,33 @@ impl Interp {
         specifier: &str,
         parent: &str,
     ) -> Result<(String, String), Value> {
-        self.fetch_module(specifier, parent, None)
+        self.fetch_typed_import_source(specifier, parent, None)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn fetch_typed_import_source(
+        &mut self,
+        specifier: &str,
+        parent: &str,
+        kind: Option<&str>,
+    ) -> Result<(String, String), Value> {
+        self.fetch_module(specifier, parent, kind)
             .map_err(crate::interpreter::abrupt_value)
     }
 
     #[cfg(feature = "embed")]
     pub fn import_source(&mut self, key: String, source: String) -> Value {
-        self.finish_import(Ok((key, source)), None, false)
+        self.import_typed_source(key, source, None)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn import_typed_source(
+        &mut self,
+        key: String,
+        source: String,
+        kind: Option<&str>,
+    ) -> Value {
+        self.finish_import(Ok((key, source)), kind, false)
     }
 
     fn finish_import(

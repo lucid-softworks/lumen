@@ -11,14 +11,14 @@ use std::{
     },
 };
 
-fn intact(path: &Path, executable: bool) -> bool {
+fn intact(path: &Path, _executable: bool) -> bool {
     let Ok(meta) = path.symlink_metadata() else {
         return false;
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o7777 != if executable { 0o555 } else { 0o444 } {
+        if meta.permissions().mode() & 0o7777 != if _executable { 0o555 } else { 0o444 } {
             return false;
         }
     }
@@ -100,8 +100,13 @@ fn publish(path: &Path, data: &[u8], kind: Publication) -> Result<()> {
 pub(super) fn root() -> Result<PathBuf> {
     let store = match env::var_os("LUMEN_STORE_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env::var_os("HOME").ok_or("set HOME or LUMEN_STORE_DIR")?)
-            .join(".lumen/store/v1"),
+        None => {
+            let home = env::var_os("HOME");
+            #[cfg(windows)]
+            let home = home.or_else(|| env::var_os("USERPROFILE"));
+            PathBuf::from(home.ok_or("set LUMEN_STORE_DIR or configure your home directory")?)
+                .join(".lumen/store/v1")
+        }
     };
     if !store.is_dir() {
         fs::create_dir_all(&store)?;

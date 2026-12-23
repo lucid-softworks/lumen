@@ -257,6 +257,16 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::Num(rid as f64))
 }
 
+/// Duplicate an open file for child stdio without transferring the parent's handle.
+pub fn clone_for_stdio(ctx: &mut Ctx, fd: u32, output: bool) -> Result<File, Value> {
+    let handle = fd_handle(ctx, &[Value::Num(fd as f64)])?;
+    if output {
+        handle.check_write(ctx)?;
+    }
+    let file = handle.file.borrow();
+    file.try_clone().map_err(|e| ctx.make_error("Error", e.to_string()))
+}
+
 fn fd_handle(ctx: &mut Ctx, args: &[Value]) -> Result<std::rc::Rc<FsHandle>, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
     let handle = (fd.is_finite() && fd >= 0.0)

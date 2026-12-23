@@ -67,3 +67,15 @@ required-features = ["bench"]
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 corosensei = { version = "0.3", optional = true }
 mimalloc = { version = "=0.1.52", default-features = false, optional = true }
+
+[[test]]
+name = "coroutine_heap"
+required-features = ["embed"]
+
+[[test]]
+name = "host_gc_graph"
+required-features = ["embed"]
+
+[[test]]
+name = "weak_collection_gc"
+required-features = ["embed"]

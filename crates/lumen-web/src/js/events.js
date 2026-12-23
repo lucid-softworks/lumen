@@ -7,8 +7,13 @@ class DOMException extends Error {
   }
 }
 
+// Brand platform objects at construction so cloning never enumerates their
+// implementation fields, even if the caller changes the prototype.
+const uncloneableObjects = new WeakSet();
+
 class Event {
   constructor(type, init = {}) {
+    uncloneableObjects.add(this);
     if (arguments.length === 0) {
       throw new TypeError("Event constructor requires a type");
     }
@@ -70,6 +75,7 @@ const dispatchingEvents = new WeakSet();
 
 class EventTarget {
   constructor() {
+    uncloneableObjects.add(this);
     this._listeners = new Map();
   }
   addEventListener(type, callback, options = {}) {
