@@ -175,6 +175,7 @@ function upgradeWebSocket(request, options = {}) {
   conn.upgraded = true;
   __http_server.detach(conn.connId);
   handle.send = (data) => (closed ? false : __ws.send(id, data));
+  handle.terminate = () => { if (!closed) __ws.terminate(id); };
   handle.close = (code, reason) => {
     __ws.close(id, code === undefined ? 1000 : code, reason === undefined ? "" : reason);
   };
