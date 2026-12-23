@@ -2881,7 +2881,9 @@ fn install_plain_date(it: &mut Interp, ns: &Gc) {
         )))
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
-        Ok(Value::str(fmt_date(as_date(i, &t)?)))
+        let d = as_date(i, &t)?;
+        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
+        Ok(Value::str(format!("{}{}", fmt_date(d), suffix)))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -4748,7 +4750,8 @@ fn install_plain_datetime(it: &mut Interp, ns: &Gc) {
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (d, tm) = as_datetime(i, &t)?;
-        Ok(Value::str(format!("{}T{}", fmt_date(d), fmt_time(tm))))
+        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
+        Ok(Value::str(format!("{}T{}{}", fmt_date(d), fmt_time(tm), suffix)))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -9936,12 +9939,14 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (e, o, tz) = as_zoned(i, &t)?;
         let (d, tm) = zoned_local(e, o);
+        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
         Ok(Value::str(format!(
-            "{}T{}{}[{}]",
+            "{}T{}{}[{}]{}",
             fmt_date(d),
             fmt_time(tm),
             offset_string(o),
-            tz
+            tz,
+            suffix
         )))
     });
     it.def_method(&proto, "toString", 0, |i, t, a| {
