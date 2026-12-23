@@ -5,6 +5,7 @@
 // by the Request/Response body interop in fetch.js).
 
 const kStream = Symbol("stream");
+const kWatchClosed = Symbol("watchClosed");
 
 class ReadableStreamDefaultController {
   constructor(stream) {
@@ -245,6 +246,7 @@ class ReadableStreamDefaultReader {
       const s = this[kStream];
       if (!s || s._state === "closed") this._closedResolve(undefined);
       else if (s._state === "errored") this._closedReject(s._storedError);
+      else s._source[kWatchClosed]?.(s._controller);
     }
     return this._closedPromise;
   }

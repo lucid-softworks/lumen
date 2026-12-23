@@ -99,7 +99,7 @@ const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
 
 // Clones share the read promise at their current position. A branch only
-// retains chunks that it has not passed yet. No reads start until pull().
+// retains chunks that it has not passed yet. Observing closed can also start a read.
 function networkStream(owner) {
   let pending = Promise.resolve();
   const signal = owner[kNetwork].signal;
@@ -114,7 +114,40 @@ function networkStream(owner) {
     owner[kNetwork] = null;
     if (cursor && !cursor.shared && !cursor.result) cursor.read();
   }
+  function readCursor(cursor) {
+    if (!cursor.result) {
+      cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
+        [bytes, read ? {read, signal, shared: cursor.shared} : null]);
+    }
+    return cursor.result;
+  }
   return new ReadableStream({
+    // Observe transport errors without disturbing the body or stealing a
+    // chunk from read(). Bound speculative reads when nobody consumes it.
+    async [kWatchClosed](controller) {
+      let cursor = owner[kNetwork];
+      let budget = 64 * 1024;
+      try {
+        while (cursor && budget > 0) {
+          const [bytes, next] = await readCursor(cursor);
+          if (!owner[kNetwork]) {
+            if (next && !next.shared && !next.result) next.read();
+            return;
+          }
+          if (!next && !bytes.length && owner[kNetwork] === cursor) {
+            detach();
+            controller.close();
+          }
+          budget -= bytes.length;
+          cursor = next;
+        }
+      } catch (error) {
+        if (!owner[kNetwork]) return;
+        detach();
+        owner[kNetwork] = null;
+        controller.error(error);
+      }
+    },
     start(controller) {
       if (!signal) return;
       onAbort = () => {
@@ -130,11 +163,7 @@ function networkStream(owner) {
         const cursor = owner[kNetwork];
         if (!cursor) return;
         try {
-          if (!cursor.result) {
-            cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
-              [bytes, read ? {read, signal, shared: cursor.shared} : null]);
-          }
-          const [bytes, next] = await cursor.result;
+          const [bytes, next] = await readCursor(cursor);
           if (!owner[kNetwork]) {
             // Cancellation may race with the native read returning a continuation.
             if (next && !next.shared) next.read();
