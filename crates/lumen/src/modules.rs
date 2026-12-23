@@ -1964,6 +1964,18 @@ impl Interp {
     /// (which may use top-level await) completes. Dependencies evaluate synchronously first; the
     /// module's own body runs in a coroutine so a top-level await parks it.
     fn evaluate_module_dynamic(&mut self, key: &str) -> Value {
+        // Evaluate() step 1: an already evaluated (or async-evaluating) module redirects to its
+        // [[CycleRoot]] before anything else. A member that finished its own body can still
+        // belong to a cycle whose evaluation failed, and only the root records that error.
+        let root = {
+            let rec = &self.module_recs[key];
+            if rec.evaluated || rec.async_order.is_some() {
+                rec.cycle_root.clone()
+            } else {
+                None
+            }
+        };
+        let key = root.as_deref().unwrap_or(key);
         let (top, err, settled) = {
             let rec = &self.module_recs[key];
             (
