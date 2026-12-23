@@ -4580,7 +4580,12 @@ fn to_precision(n: f64, p: usize) -> String {
     }
     let neg = n < 0.0;
     // `p` significant digits via scientific notation (`d.ddde±E`, the mantissa has exactly `p` digits).
-    let sci = format!("{:.*e}", p - 1, n.abs());
+    // `format!` rounds an exact tie to even instead of up. A tie has a 5 as its one further digit.
+    let sci = if format!("{:.*e}", p, n.abs()).contains("5e") {
+        to_exponential(n.abs(), p - 1, false)
+    } else {
+        format!("{:.*e}", p - 1, n.abs())
+    };
     let (mantissa, exp_str) = sci.split_once('e').unwrap();
     let e: i32 = exp_str.parse().unwrap();
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
