@@ -187,7 +187,7 @@ class ChildProcess extends EventEmitter {
     let frame;
     try {
       if (this._channel === this.stdin) frame = encodeForkFrame(message, this._advanced);
-      else if (this._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
+      else if (this._advanced) frame = encodeAdvanced(message);
       else frame = JSON.stringify(message) + "\n";
     } catch (error) {
       if (callback) queueMicrotask(() => callback(error));
@@ -210,14 +210,24 @@ async function readChannel(child, id) {
   while (child.connected) {
     const chunk = await new Promise((resolve, reject) => __child.read(id, 4, resolve, reject));
     if (!chunk || !child.connected) break;
-    if (child._advanced) throw new Error("spawn IPC does not support V8 advanced messages");
     pending = Buffer.concat([pending, Buffer.from(chunk)]);
+    if (child._advanced) {
+      while (child.connected && pending.length >= 4) {
+        const size = pending.readUInt32BE(0);
+        if (size < 3 || size > ipcLimit) throw new Error("Invalid advanced IPC length");
+        if (pending.length < size + 4) break;
+        child.emit("message", decodeAdvanced(pending.subarray(4, size + 4)), null);
+        pending = pending.subarray(size + 4);
+      }
+      continue;
+    }
     let end;
     while ((end = pending.indexOf(10)) >= 0) {
       child.emit("message", JSON.parse(pending.subarray(0, end).toString()), null);
       pending = pending.subarray(end + 1);
     }
   }
+  if (child.connected && child._advanced && pending.length) throw new Error("Truncated advanced IPC message");
 }
 
 function shellCommand(command, args, shell) {
