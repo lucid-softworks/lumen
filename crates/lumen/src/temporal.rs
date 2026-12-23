@@ -1876,27 +1876,32 @@ fn time_display_opts(i: &mut Interp, opts: &Value) -> Result<(Option<i64>, i128,
         }
     })
 }
-/// The `[u-ca=iso8601]` calendar annotation per the `calendarName` option.
+/// Append FormatCalendarAnnotation's result; the calendar is the internal identifier,
+/// not a possibly shadowed `calendarId` property on the JavaScript object.
+fn append_cal_suffix(out: &mut String, cal: &str, show: &str) {
+    if show == "never" || (show == "auto" && cal == "iso8601") {
+        return;
+    }
+    out.push_str(if show == "critical" {
+        "[!u-ca="
+    } else {
+        "[u-ca="
+    });
+    out.push_str(cal);
+    out.push(']');
+}
+
 fn cal_suffix(i: &mut Interp, opts: &Value, cal: &str) -> Result<String, Value> {
-    match opt_enum(
+    let show = opt_enum(
         i,
         opts,
         "calendarName",
         &["auto", "always", "never", "critical"],
         "auto",
-    )?
-    .as_str()
-    {
-        "never" => Ok(String::new()),
-        "always" => Ok(format!("[u-ca={cal}]")),
-        "critical" => Ok(format!("[!u-ca={cal}]")),
-        // "auto": show the annotation only for a non-ISO calendar.
-        _ => Ok(if cal == "iso8601" {
-            String::new()
-        } else {
-            format!("[u-ca={cal}]")
-        }),
-    }
+    )?;
+    let mut suffix = String::new();
+    append_cal_suffix(&mut suffix, cal, &show);
+    Ok(suffix)
 }
 
 /// TemporalDurationToString. `prec` is None for `auto` (trim trailing zeros) or a fixed count of
@@ -2881,9 +2886,9 @@ fn install_plain_date(it: &mut Interp, ns: &Gc) {
         )))
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
-        let d = as_date(i, &t)?;
-        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
-        Ok(Value::str(format!("{}{}", fmt_date(d), suffix)))
+        let mut out = fmt_date(as_date(i, &t)?);
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -4750,8 +4755,9 @@ fn install_plain_datetime(it: &mut Interp, ns: &Gc) {
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (d, tm) = as_datetime(i, &t)?;
-        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
-        Ok(Value::str(format!("{}T{}{}", fmt_date(d), fmt_time(tm), suffix)))
+        let mut out = format!("{}T{}", fmt_date(d), fmt_time(tm));
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -9939,15 +9945,9 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (e, o, tz) = as_zoned(i, &t)?;
         let (d, tm) = zoned_local(e, o);
-        let suffix = cal_suffix(i, &Value::Undefined, &cal_of(i, &t))?;
-        Ok(Value::str(format!(
-            "{}T{}{}[{}]{}",
-            fmt_date(d),
-            fmt_time(tm),
-            offset_string(o),
-            tz,
-            suffix
-        )))
+        let mut out = format!("{}T{}{}[{tz}]", fmt_date(d), fmt_time(tm), offset_string(o));
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "toString", 0, |i, t, a| {
         let (e, o, tz) = as_zoned(i, &t)?;
@@ -10043,16 +10043,7 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
             "critical" => out.push_str(&format!("[!{tz}]")),
             _ => out.push_str(&format!("[{tz}]")),
         }
-        match cal_name.as_str() {
-            "never" => {}
-            "always" => out.push_str(&format!("[u-ca={cal}]")),
-            "critical" => out.push_str(&format!("[!u-ca={cal}]")),
-            _ => {
-                if &*cal != "iso8601" {
-                    out.push_str(&format!("[u-ca={cal}]"));
-                }
-            }
-        }
+        append_cal_suffix(&mut out, &cal, &cal_name);
         Ok(Value::str(out))
     });
     it.def_method(&proto, "add", 1, |i, t, a| {

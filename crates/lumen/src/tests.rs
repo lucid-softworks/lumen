@@ -476,6 +476,25 @@ fn template_with_comments_in_substitution() {
 }
 
 #[test]
+fn array_keys_skip_element_reads_and_observe_length_changes() {
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            const source = { length: 1, get 0() { reads++; return 42; } };
+            const keys = Array.prototype.keys.call(source);
+            if (keys.next().value !== 0 || reads !== 0) throw new Error("read element");
+            source.length = 2;
+            if (keys.next().value !== 1 || !keys.next().done) throw new Error("length");
+            if (Array.prototype.values.call(source).next().value !== 42 ||
+                Array.prototype.entries.call(source).next().value[1] !== 42 ||
+                reads !== 2) throw new Error("values and entries");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn array_methods() {
     assert_eq!(run("[1,2,3,4].find(x=>x>2)"), "3");
     assert_eq!(run("[1,2,3,4].findIndex(x=>x>2)"), "2");
@@ -14031,6 +14050,23 @@ fn regexp_replace_dollar_substitutions() {
 }
 
 #[test]
+fn regexp_named_indices_share_numbered_pairs() {
+    assert_eq!(
+        run(r#"
+            const indices = /(?<a>x)(?<b>y)?/d.exec("x").indices;
+            if (indices.groups.a !== indices[1] || indices.groups.b !== undefined ||
+                !Object.hasOwn(indices.groups, "b")) throw new Error("named indices");
+            indices.groups.a[0] = 7;
+            if (indices[1][0] !== 7) throw new Error("mutation");
+            const other = /(?<part>x)|(?<part>y)/d.exec("y").indices;
+            if (other.groups.part !== other[2] || other[1] !== undefined) throw new Error("alternative");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn regexp_d_flag_indices() {
     assert_eq!(run("/b/d.exec('abc').indices[0].join(',')"), "1,2");
     assert_eq!(run("'has indices: '+/x/d.hasIndices"), "has indices: true");
@@ -17780,6 +17816,27 @@ fn bigint_relational_compare_is_exact() {
     assert_eq!(
         run("String('9007199254740992001' < 9007199254740992002n)"),
         "true"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn collator_validates_collation_before_numeric() {
+    assert_eq!(
+        run(r#"
+            for (const collation of ["", "x", "ab", "abcdefghi", "abc-", "abc--xyz", "a_b", "äbc"]) {
+                try {
+                    Intl.Collator("en", { collation, get numeric() { throw new Error("read numeric"); } });
+                    throw new Error("accepted " + collation);
+                } catch (e) {
+                    if (!(e instanceof RangeError)) throw e;
+                }
+            }
+            new Intl.Collator("en", { collation: "abc-12345678" });
+            new Intl.Collator("de", { collation: "phonebk" });
+            "passed"
+        "#),
+        "passed"
     );
 }
 
