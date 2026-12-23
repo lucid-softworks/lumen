@@ -8114,6 +8114,53 @@ fn iterator_windows() {
 }
 
 #[test]
+fn iterator_includes() {
+    assert_eq!(
+        run(r#"
+            const obj = {};
+            [
+                [NaN].values().includes(NaN),
+                [-0].values().includes(0),
+                [obj].values().includes({}),
+                [obj].values().includes(obj, 1),
+                [1, obj].values().includes(obj, 1)
+            ].join(',')
+        "#),
+        "true,true,false,false,true"
+    );
+    assert_eq!(
+        run(r#"
+            let steps = 0, reads = 0, closes = 0;
+            const src = {
+                next() {
+                    return {done: ++steps > 3, get value() { return ++reads; }};
+                },
+                return() { closes++; return {}; }
+            };
+            const includes = Iterator.prototype.includes;
+            [includes.call(src, 2, 1), reads, closes,
+             includes.call(src, 3, Infinity), reads, closes].join(',')
+        "#),
+        "true,2,1,false,3,1"
+    );
+    assert_eq!(
+        run(r#"
+            let closes = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closes++; throw Error('close'); }
+            };
+            const errors = ['1', NaN, 0.5, -Infinity, 2 ** 53].map(skip => {
+                try { Iterator.prototype.includes.call(src, 1, skip); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closes
+        "#),
+        "TypeError,TypeError,TypeError,RangeError,RangeError/5"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
