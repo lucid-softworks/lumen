@@ -819,13 +819,20 @@ fn op_listen(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let mut host = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    if host.is_empty() {
-        host = "0.0.0.0".to_string();
+    let unspecified = host.is_empty();
+    if unspecified {
+        host = "::".to_string();
     }
     let port = arg_u64(args, 1) as u16;
 
     let listener = match TcpListener::bind((host.as_str(), port)) {
         Ok(l) => l,
+        // Only an omitted host allows a second bind on the IPv4 wildcard.
+        // Never turn an explicit IPv6 request into a different listener.
+        Err(_) if unspecified => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| {
+            let err = net_err("listen", &e, Some(("0.0.0.0".into(), port)));
+            net_error_value(ctx, &err)
+        })?,
         Err(e) => {
             let err = net_err("listen", &e, Some((host, port)));
             return Err(net_error_value(ctx, &err));
