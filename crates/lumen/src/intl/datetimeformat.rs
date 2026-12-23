@@ -554,7 +554,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         if let Some(w) = wd {
             set_builtin(&obj, "__dtfx_weekday", Value::str(w));
         }
-        if eff_cal == "japanese" && ds == "full" {
+        if eff_cal == "japanese" && matches!(ds.as_str(), "full" | "long" | "medium") {
             set_builtin(&obj, "__dtfx_era", Value::str("long"));
         }
         set_builtin(&obj, "__dtfx_month", Value::str(mo));
@@ -1206,15 +1206,19 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         }
     } else if dcal == "japanese"
         && ja_locale
-        && get("__dtf_month").as_deref() == Some("long")
+        && matches!(get("__dtf_month").as_deref(), Some("long" | "short"))
         && have_date
     {
+        let named_jp_era = matches!(
+            crate::temporal::cal_era("japanese", iso_date).0,
+            Some("meiji" | "taisho" | "showa" | "heisei" | "reiwa")
+        );
         if let Some(name) = &era_display {
             parts.push(("era", name.clone()));
             era_emitted = true;
         }
         if let Some(yy) = &year_str {
-            let yy = if y == 1 && era_emitted {
+            let yy = if y == 1 && era_emitted && named_jp_era {
                 "元".to_string()
             } else {
                 yy.clone()
@@ -1312,7 +1316,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     if ja_locale {
         if let Some(name) = weekday_name {
             if have_date {
-                if ja_long_date {
+                if ja_long_date || get("__dtf_weekday").as_deref() == Some("long") {
                     parts.push(("weekday", name.to_string()));
                 } else {
                     lit(&mut parts, "(");
