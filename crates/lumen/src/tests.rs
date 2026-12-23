@@ -8074,6 +8074,46 @@ fn iterator_chunks() {
 }
 
 #[test]
+fn iterator_windows() {
+    assert_eq!(
+        run(r#"
+            const src = [1,2,3,4].values();
+            const it = src.windows(2, 'allow-partial');
+            const first = it.next().value;
+            first[1] = 99;
+            JSON.stringify([first, ...it])
+        "#),
+        "[[1,99],[2,3],[3,4]]"
+    );
+    assert_eq!(
+        run(r#"
+            JSON.stringify([
+                [1,2].values().windows(3).toArray(),
+                [1,2].values().windows(2 ** 32 - 1, 'allow-partial').toArray(),
+                [].values().windows(1, 'allow-partial').toArray(),
+                [1,2].values().windows(1, 'only-full').toArray()
+            ])
+        "#),
+        "[[],[[1,2]],[],[[1],[2]]]"
+    );
+    assert_eq!(
+        run(r#"
+            let closed = 0;
+            const src = {
+                get next() { throw Error('unexpected next'); },
+                return() { closed++; return {}; }
+            };
+            const errors = [0, 1].map(size => {
+                try { Iterator.prototype.windows.call(src, size, null); }
+                catch (e) { return e.name; }
+            });
+            errors.join(',') + '/' + closed
+        "#),
+        "RangeError,TypeError/2"
+    );
+}
+
+#[test]
 fn iterator_helpers() {
     assert_eq!(run("[...[1,2,3].values().map(x=>x*2)].join(',')"), "2,4,6");
     assert_eq!(
