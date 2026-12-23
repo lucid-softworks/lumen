@@ -363,22 +363,27 @@ pub(crate) fn proxy_own_keys(
         }
         // Invariants relative to the target's own keys / extensibility.
         if let Value::Obj(t) = target {
-            let extensible = t.borrow().extensible;
-            let target_keys: Vec<(String, bool)> = t
-                .borrow()
-                .props
-                .keys()
-                .into_iter()
-                .map(|k| {
-                    let conf = t
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.configurable())
-                        .unwrap_or(true);
-                    (k.to_string(), conf)
-                })
-                .collect();
+            let extensible = js_is_extensible(i, target)?;
+            let keys = if let Some((t2, h2)) = proxy_pair(i, target) {
+                proxy_own_keys(i, &t2, &h2)?
+            } else {
+                ordinary_own_keys_ordered(i, t)
+                    .into_iter()
+                    .map(|k| i.sym_from_key(&k).unwrap_or_else(|| Value::from_string(k)))
+                    .collect()
+            };
+            let mut target_keys = Vec::with_capacity(keys.len());
+            for key in keys {
+                let k = ab(i.to_property_key(&key))?;
+                let desc = own_property_descriptor(i, t, &k)?;
+                let configurable = if matches!(desc, Value::Undefined) {
+                    true
+                } else {
+                    let flag = ab(i.get_member(&desc, "configurable"))?;
+                    i.to_boolean(&flag)
+                };
+                target_keys.push((k, configurable));
+            }
             for (tk, conf) in &target_keys {
                 if !conf && !result_set.contains(tk.as_str()) {
                     return Err(i.make_error(
@@ -746,7 +751,8 @@ fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, V
             return Ok(match i.ta_index_kind(&info, key) {
                 TaIndex::Element(idx) => {
                     let val = i.ta_read(&info, idx);
-                    descriptor_from_prop(i, Property::data(val, true, true, true))
+                    let mutable = !i.immutable_buffers.contains(&info.buffer);
+                    descriptor_from_prop(i, Property::data(val, mutable, true, mutable))
                 }
                 _ => Value::Undefined,
             });
@@ -3773,6 +3779,14 @@ fn install_object(it: &mut Interp) {
     it.def_method(&op, "propertyIsEnumerable", 1, |i, this, args| {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
         let o = to_object_arg(i, this, "Object.prototype.propertyIsEnumerable")?;
+        // Typed array elements are enumerable even when the buffer is immutable.
+        if let Some(info) = ta_info(i, &o) {
+            match i.ta_index_kind(&info, &key) {
+                TaIndex::Element(_) => return Ok(Value::Bool(true)),
+                TaIndex::Exotic => return Ok(Value::Bool(false)),
+                TaIndex::Ordinary => {}
+            }
+        }
         let ptr = Rc::as_ptr(&o) as usize;
         if i.is_namespace(ptr) {
             if let Some(res) = i.namespace_own_property(ptr, &key) {
@@ -4192,15 +4206,12 @@ fn install_object(it: &mut Interp) {
                 continue;
             }
             let o = from.as_obj().unwrap();
-            let keys: Vec<Rc<str>> = {
-                let b = o.borrow();
-                b.props
-                    .ordered_keys()
-                    .into_iter()
-                    .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
-                    .collect()
-            };
+            // Snapshot keys, not attributes: a getter or target setter can change a later key.
+            let keys = o.borrow().props.ordered_keys();
             for k in keys {
+                if !o.borrow().props.get(&k).is_some_and(|p| p.enumerable()) {
+                    continue;
+                }
                 let v = ab(i.get_member(&from, &k))?;
                 assign_set(i, &to_val, &k, v)?;
             }
@@ -4692,12 +4703,20 @@ fn define_own_property_ordinary(
             None => Ok(false),
         };
     }
-    // TypedArray integer-index [[DefineOwnProperty]]: a valid in-range index accepts only a
-    // configurable+enumerable+writable data descriptor and writes the value; a canonical-numeric
-    // non-index can't be defined; both never touch the property map.
+    // TypedArray indices are backed by the buffer, never the ordinary property map.
     if let Some(info) = ta_info(i, o) {
         match i.ta_index_kind(&info, key) {
             crate::value::TaIndex::Element(idx) => {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    // Only a compatible no-op is allowed. Compare before any element coercion.
+                    return Ok(!d.is_accessor()
+                        && d.configurable != Some(true)
+                        && d.enumerable != Some(false)
+                        && d.writable != Some(true)
+                        && d.value
+                            .as_ref()
+                            .is_none_or(|v| same_value(v, &i.ta_read(&info, idx))));
+                }
                 if d.is_accessor()
                     || d.configurable == Some(false)
                     || d.enumerable == Some(false)
@@ -6197,19 +6216,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             i.make_array(Vec::new())
         };
         for (k, v) in args.iter().enumerate() {
-            // CreateDataPropertyOrThrow(A, k, v).
-            if let Value::Obj(o) = &arr {
-                let desc = i.new_object();
-                set_data(&desc, "value", v.clone());
-                set_data(&desc, "writable", Value::Bool(true));
-                set_data(&desc, "enumerable", Value::Bool(true));
-                set_data(&desc, "configurable", Value::Bool(true));
-                if !ab(define_own_property(i, o, &k.to_string(), &Value::Obj(desc)))? {
-                    return Err(i.make_error("TypeError", "Array.of: cannot define property"));
-                }
-            }
+            cdp_or_throw(i, &arr, &k.to_string(), v.clone())?;
         }
-        ab(i.set_member(&arr, "length", Value::Num(len as f64)))?;
+        set_length_throw(i, &arr, len as f64)?;
         Ok(arr)
     });
     it.def_method(&ctor, "from", 1, |i, this, args| {

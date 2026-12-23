@@ -103,8 +103,9 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
             const url = "http://localhost/";
             const c = new AbortController();
             const refs = [];
-            let calls = 0;
+            let calls = 0, baseCalls = 0;
             const callback = () => calls++;
+            const baseCallback = () => baseCalls++;
             (() => {
                 for (let i = 0; i < 96; i++) {
                     refs.push(new WeakRef(new Request(url, { signal: c.signal }).signal));
@@ -123,6 +124,8 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
                 refs.push(new WeakRef(spent));
                 const observed = new Request(url, { signal: c.signal }).signal;
                 observed.onabort = callback;
+                const other = new Request(url, { signal: c.signal }).signal;
+                EventTarget.prototype.addEventListener.call(other, "abort", baseCallback);
             })();
             await new Promise((resolve, reject) => {
                 setTimeout(() => {
@@ -133,8 +136,9 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
                         return;
                     }
                     c.abort();
-                    if (calls !== 1) reject(Error("observed dependent was collected"));
-                    else resolve();
+                    if (calls !== 1 || baseCalls !== 1) {
+                        reject(Error("expected one call per observer, got " + calls + "/" + baseCalls));
+                    } else resolve();
                 }, 0);
             });
             "#,

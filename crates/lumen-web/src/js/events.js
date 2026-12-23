@@ -103,6 +103,7 @@ class EventTarget {
       });
     }
     list.push({ callback, capture, once: !!options.once, removed: false });
+    if (key === "abort") updateAbortSignalRetention(this);
   }
   removeEventListener(type, callback, options = {}) {
     if (typeof options === "boolean") options = { capture: options };
@@ -221,14 +222,9 @@ class AbortSignal extends EventTarget {
       super.removeEventListener("abort", this.#callOnAbort);
     }
     this.#onabort = callback;
-    updateAbortSignalRetention(this);
   }
   #callOnAbort(event) {
     this.#onabort.call(this, event);
-  }
-  addEventListener(type, callback, options) {
-    super.addEventListener(type, callback, options);
-    updateAbortSignalRetention(this);
   }
   throwIfAborted() {
     const state = abortSignals.get(this);

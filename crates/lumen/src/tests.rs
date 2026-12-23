@@ -10660,6 +10660,12 @@ fn regex_property_escapes() {
     assert_eq!(run(r"/\p{Script=Greek}/u.test('a')"), "false");
     assert_eq!(run(r"/\p{sc=Grek}/u.test('α')"), "true");
     assert_eq!(run(r"/\p{White_Space}/u.test(' ')"), "true");
+    // `WSpace` is the UCD alias for `White_Space` (issue #990).
+    assert_eq!(run(r"/\p{WSpace}/u.test(' ')"), "true");
+    assert_eq!(run(r"/\p{WSpace}/u.test('a')"), "false");
+    assert_eq!(run(r"/\P{WSpace}/u.test('a')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/u.test('\t')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/v.test(' ')"), "true");
     assert_eq!(run(r"/[\p{L}\p{N}]/u.test('5')"), "true");
     assert_eq!(run(r"/[^\p{L}]/u.test('A')"), "false");
     assert_eq!(run(r"/\p{Alphabetic}/u.test('A')"), "true");
@@ -13483,6 +13489,40 @@ fn dataview_length_tracking_and_toprimitive() {
 }
 
 #[test]
+fn immutable_typed_array_index_descriptors() {
+    assert_eq!(
+        run(r#"
+            const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+            const d = Object.getOwnPropertyDescriptor(a, '0');
+            const r = Reflect.getOwnPropertyDescriptor(a, '0');
+            [d.value, d.writable, d.enumerable, d.configurable,
+             r.value, r.writable, r.enumerable, r.configurable,
+             Object.defineProperty(a, '0', d) === a,
+             a.propertyIsEnumerable(0), a.propertyIsEnumerable(1)].join(',')
+        "#),
+        "0,false,true,false,0,false,true,false,true,true,false"
+    );
+    assert_eq!(
+        run(r#"
+            const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+            const poison = { valueOf() { throw Error('unexpected coercion'); } };
+            const changes = [{}, {value: 0}, {value: -0}, {value: '0'}, {value: poison},
+                             {writable: true}, {configurable: true}, {enumerable: false},
+                             {get: undefined}];
+            changes.map(d => Reflect.defineProperty(a, '0', d)).join(',')
+        "#),
+        "true,true,false,false,false,false,false,false,false"
+    );
+    assert_eq!(
+        throws(
+            "const a = new Uint8Array(new ArrayBuffer(1).transferToImmutable());
+                Object.defineProperty(a, '0', {value: 1})"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
 fn immutable_array_buffer() {
     // transferToImmutable produces an immutable buffer and detaches the source.
     assert_eq!(
@@ -15347,6 +15387,32 @@ fn object_rest_destructuring_assignment() {
 }
 
 #[test]
+fn object_rest_assignment_resolves_target_before_copy() {
+    assert_eq!(
+        run(r#"
+            let destination = {}, original = destination, trace = '';
+            function target() { trace += 't'; return destination; }
+            const source = { skip: 1, get kept() { trace += 'g'; destination = {}; return 2; } };
+            let skip;
+            ({skip, ...target().rest} = source);
+            [trace, skip, original.rest?.kept, 'skip' in (original.rest || {}), 'rest' in destination].join(',')
+        "#),
+        "tg,1,2,false,false"
+    );
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            function fail() { throw 'target'; }
+            const source = { get value() { reads++; } };
+            let caught;
+            try { ({...fail().rest} = source); } catch (error) { caught = error; }
+            caught + ':' + reads
+        "#),
+        "target:0"
+    );
+}
+
+#[test]
 fn simple_assignment_reference_before_rhs() {
     // `base[prop()] = rhs()`: the LHS reference (base + key expression) is evaluated before the RHS.
     assert_eq!(
@@ -15507,6 +15573,21 @@ fn static_block_forbids_arguments() {
     assert!(Engine::new()
         .eval("class C{static{arguments}}", false)
         .is_err());
+    // Also through a direct eval, including one in an arrow created in the block.
+    assert_eq!(throws("class C{static{eval('arguments')}}"), "SyntaxError");
+    assert_eq!(
+        throws("class C{static{(()=>eval('arguments'))()}}"),
+        "SyntaxError"
+    );
+    // An ordinary function has its own `arguments`, and an indirect eval is global code.
+    assert_eq!(
+        run("var r;class C{static{(function(){r=eval('arguments.length')})(1,2)}}String(r)"),
+        "2"
+    );
+    assert_eq!(
+        run("var arguments=1,r;class C{static{r=(0,eval)('arguments')}}String(r)"),
+        "1"
+    );
     // super.prop and new.target are still allowed in a static block.
     assert_eq!(run("class B{static m(){return 5}}class C extends B{static y;static{C.y=super.m()}}String(C.y)"), "5");
     assert_eq!(
