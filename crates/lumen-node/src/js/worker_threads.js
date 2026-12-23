@@ -180,7 +180,14 @@
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
   const nodeListeners = new WeakMap();
+  // The worker channel has a native transport and EventEmitter listeners.
+  // Brand the actual endpoint independently of the mutable module exports.
+  let workerEndpoint = null;
   class MessagePort extends (globalThis.MessagePort ?? Object) {
+    static [Symbol.hasInstance](value) {
+      if (this === MessagePort && workerEndpoint !== null && value === workerEndpoint) return true;
+      return Function.prototype[Symbol.hasInstance].call(this, value);
+    }
     ref() {
       if (!this._closed && !referencedPorts.has(this)) {
         referencedPorts.add(this);
@@ -385,6 +392,7 @@
         }
       }
       const parentPort = new ParentPort();
+      workerEndpoint = parentPort;
       wt.parentPort = parentPort;
 
       // Node kills a worker on an uncaught exception or unhandled rejection: the parent Worker
