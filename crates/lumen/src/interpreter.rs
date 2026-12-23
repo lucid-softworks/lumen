@@ -6670,7 +6670,6 @@ impl Interp {
             let mut names: Vec<Option<String>> = func
                 .params
                 .iter()
-                .take(args.len())
                 .map(|p| match &p.pattern {
                     Pattern::Ident(n) => Some(n.clone()),
                     _ => None,
@@ -6686,6 +6685,7 @@ impl Interp {
                     }
                 }
             }
+            names.truncate(args.len());
             if names.iter().any(Option::is_some) {
                 self.gc_pin(&ao);
                 self.mapped_arguments
