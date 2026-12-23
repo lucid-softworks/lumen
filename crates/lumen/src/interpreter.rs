@@ -1504,6 +1504,7 @@ pub const GC_TRIGGER: i64 = 100_000;
 pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
+#[cfg(any(test, lumen_arm64))]
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
 /// Prune expired weak references in batches small enough for the allocator to
 /// reuse their scope headers. The threshold still grows with the live set.
@@ -3317,7 +3318,7 @@ impl Interp {
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
-        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw get_index_mut).
+        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw mutable borrow).
         match b.props.set_index_value(n, v) {
             Ok(()) => return Ok(()),
             Err(back) => v = back,
