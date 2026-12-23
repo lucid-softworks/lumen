@@ -41,12 +41,14 @@
 
     $target = 'x86_64-pc-windows-msvc'
     $tag = [Uri]::EscapeDataString($release)
-    $url = "https://github.com/lucid-softworks/lumen/releases/download/$tag/lumen-cli-$target.exe"
+    $url = "https://github.com/lucid-softworks/lumen/releases/download/$tag/lumen-cli-$target.zip"
     $destination = Join-Path $binDirectory 'lumen.exe'
-    $staged = Join-Path $binDirectory ('.lumen-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $work = Join-Path $binDirectory ('.lumen-' + [Guid]::NewGuid().ToString('N'))
+    $archive = Join-Path $work 'runtime.zip'
+    $bundle = Join-Path $work 'bundle'
 
     Write-Host "Installing lumen ($target, $release release)"
-    $null = [IO.Directory]::CreateDirectory($binDirectory)
+    $null = [IO.Directory]::CreateDirectory($work)
     try {
         Write-Host "Downloading $url ..."
         $tls = [Net.ServicePointManager]::SecurityProtocol
@@ -54,34 +56,61 @@
             if ($PSVersionTable.PSVersion.Major -eq 5) {
                 [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12
             }
-            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $staged
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
         } finally {
             if ($PSVersionTable.PSVersion.Major -eq 5) {
                 [Net.ServicePointManager]::SecurityProtocol = $tls
             }
         }
 
-        # Exercise the staged runtime before replacing a working installation.
-        $stream = [IO.File]::OpenRead($staged)
-        try {
-            if ($stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) {
-                throw 'Expected a Windows executable.'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($archive, $bundle)
+        $staged = Join-Path $bundle "lumen-cli-$target.exe"
+        $files = @('vcruntime140.dll', 'openssl\bin\libcrypto-3-x64.dll',
+                   'openssl\bin\libssl-3-x64.dll', 'openssl\bin\vcruntime140.dll')
+        foreach ($name in $files) {
+            if (![IO.File]::Exists((Join-Path $bundle $name))) {
+                throw "Missing runtime library: $name"
             }
-        } finally {
-            $stream.Dispose()
         }
         $version = & $staged --version
         if ($LASTEXITCODE -ne 0 -or $version -notmatch '^lumen [0-9]') {
             throw 'The downloaded runtime failed its version check.'
         }
 
-        if ([IO.File]::Exists($destination)) {
-            [IO.File]::Replace($staged, $destination, [NullString]::Value)
-        } else {
-            [IO.File]::Move($staged, $destination)
+        # Replace only bundle files. Roll back if a running process locks a DLL or the CLI.
+        [IO.File]::Move($staged, (Join-Path $bundle 'lumen.exe'))
+        $licenses = Get-ChildItem -LiteralPath "$bundle\openssl\licenses" -File -Recurse
+        $files += @($licenses | ForEach-Object { $_.FullName.Substring($bundle.Length + 1) })
+        $installed = @()
+        try {
+            foreach ($name in ($files + 'lumen.exe')) {
+                $source = Join-Path $bundle $name
+                $path = Join-Path $binDirectory $name
+                $backup = Join-Path $work $name
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+                if ([IO.File]::Exists($path)) {
+                    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($backup))
+                    [IO.File]::Replace($source, $path, $backup)
+                } else {
+                    [IO.File]::Move($source, $path)
+                }
+                $installed = @($name) + $installed
+            }
+        } catch {
+            foreach ($name in $installed) {
+                $path = Join-Path $binDirectory $name
+                $backup = Join-Path $work $name
+                if ([IO.File]::Exists($backup)) {
+                    [IO.File]::Replace($backup, $path, [NullString]::Value)
+                } else {
+                    [IO.File]::Delete($path)
+                }
+            }
+            throw
         }
     } finally {
-        [IO.File]::Delete($staged)
+        Remove-Item -LiteralPath $work -Force -Recurse
     }
 
     $userEnvironment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
@@ -98,5 +127,21 @@
     }
 
     $env:Path = Add-BinToPath $env:Path $binDirectory
+    # Tell Explorer to refresh the environment inherited by new terminals.
+    if ($updatedPath -ne $userPath) {
+        try {
+            if (!('Lumen.EnvironmentChange' -as [type])) {
+                Add-Type -Namespace Lumen -Name EnvironmentChange -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr param,
+    string value, uint flags, uint timeout, IntPtr result);
+'@
+            }
+            $null = [Lumen.EnvironmentChange]::SendMessageTimeout(
+                [IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 1000, [IntPtr]::Zero)
+        } catch {
+            Write-Warning 'Sign out and back in if new terminals do not see the updated PATH.'
+        }
+    }
     Write-Host "Installed lumen -> $destination"
 }

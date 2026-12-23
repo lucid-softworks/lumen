@@ -32,7 +32,7 @@ curl -fsSL https://lumenjs.org/install.sh | bash
 
 Both installers put `lumen` in `~/.lumen/bin` by default. Restart your terminal and run
 `lumen --version` to check the install or `lumen` to start the interactive shell.
-On Windows, see [OpenSSL setup](docs/development.md) for HTTPS and other TLS features.
+The Windows installer includes OpenSSL for HTTPS and other TLS features.
 
 ## Manage npm and JSR packages
 
