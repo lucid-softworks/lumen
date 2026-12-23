@@ -107,8 +107,16 @@ class ReadableStreamBYOBRequest {
   }
 }
 
-// Copy queued bytes into `view`, splitting a partial chunk back onto the queue. Returns a view over
-// the same buffer covering the filled region.
+// Transfer ownership before resolving a BYOB read. Clearing request.view alone
+// cannot revoke views that the underlying source saved during pull().
+function transferByobView(view, byteLength) {
+  const offset = view.byteOffset;
+  const length = byteLength / (view.BYTES_PER_ELEMENT || 1);
+  const buffer = transferBuffer.call(view.buffer);
+  return new view.constructor(buffer, offset, length);
+}
+
+// Copy queued bytes into the target, splitting a partial chunk back onto the queue.
 function fillFromQueue(stream, view) {
   const target = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   let filled = 0;
@@ -120,7 +128,7 @@ function fillFromQueue(stream, view) {
     if (take === head.length) stream._chunks.shift();
     else stream._chunks[0] = head.subarray(take);
   }
-  return new view.constructor(view.buffer, view.byteOffset, filled / view.BYTES_PER_ELEMENT);
+  return transferByobView(view, filled);
 }
 
 class ReadableStreamBYOBReader {
@@ -149,7 +157,14 @@ class ReadableStreamBYOBReader {
     if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") {
-      return Promise.resolve({ value: new view.constructor(view.buffer, view.byteOffset, 0), done: true });
+      return Promise.resolve({ value: transferByobView(view, 0), done: true });
+    }
+    // Take ownership immediately so the caller cannot reuse or detach a
+    // pending request's buffer before the source responds.
+    try {
+      view = transferByobView(view, view.byteLength);
+    } catch (error) {
+      return Promise.reject(error);
     }
     const result = new Promise((resolve, reject) => this._readRequests.push({ view, resolve, reject }));
     s._maybePull();
@@ -314,7 +329,7 @@ class ReadableStream {
         req.resolve(req.view ? { value: fillFromQueue(this, req.view), done: false } : { value: this._chunks.shift(), done: false });
       } else if (this._state === "closed") {
         reader._readRequests.shift();
-        req.resolve(req.view ? { value: new req.view.constructor(req.view.buffer, req.view.byteOffset, 0), done: true } : { value: undefined, done: true });
+        req.resolve(req.view ? { value: transferByobView(req.view, 0), done: true } : { value: undefined, done: true });
       } else if (this._state === "errored") {
         reader._readRequests.shift().reject(this._storedError);
       } else {
