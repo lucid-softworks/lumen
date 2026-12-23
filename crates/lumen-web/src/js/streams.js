@@ -338,9 +338,11 @@ class ReadableStream {
   cancel(reason) {
     if (this.locked) return Promise.reject(new TypeError("cannot cancel a locked stream"));
     this._disturbed = true;
+    // A closed controller can still have buffered chunks. Cancellation
+    // discards them even when there is no live source left to notify.
+    this._chunks = [];
     if (this._state === "closed") return Promise.resolve();
     if (this._state === "errored") return Promise.reject(this._storedError);
-    this._chunks = [];
     this._state = "closed";
     const cancel = this._source.cancel;
     try {
