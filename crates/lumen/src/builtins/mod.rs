@@ -9237,7 +9237,7 @@ pub(crate) fn nf_string_replace(
     let pat = ab(i.to_string(&arg(args, 0)))?;
     let repl = prep_repl(i, &arg(args, 1))?;
     if crate::jstr::search_can_split_pair(&s, &pat) {
-        return replace_units(i, &repl, &pat, &s, false);
+        return replace_units(i, &repl, &pat, &s, false, MAX_STR_LEN);
     }
     match s.find(pat.as_ref()) {
         None => Ok(Value::Str(s)),
@@ -9934,7 +9934,7 @@ fn install_string(it: &mut Interp) {
         // ToString(replaceValue) happens exactly once, before any matching.
         let repl = prep_repl(i, &arg(args, 1))?;
         if crate::jstr::search_can_split_pair(&s, &pat) {
-            return replace_units(i, &repl, &pat, &s, true);
+            return replace_units(i, &repl, &pat, &s, true, MAX_STR_LEN);
         }
         if pat.is_empty() {
             // An empty search matches at every position: insert the replacement between each char.
@@ -10194,25 +10194,36 @@ enum MatchAt<'a> {
     Unit(&'a [u16], usize),
 }
 
-/// String.prototype.replace/replaceAll over code units, for searches that can split a pair.
+/// String.prototype.replace/replaceAll over code units, for searches that can split a pair. A
+/// result over `max_len` stored bytes is a RangeError, raised before the buffer grows past it.
 fn replace_units(
     i: &mut Interp,
     repl: &Repl,
     search: &str,
     whole: &crate::lstr::LStr,
     all: bool,
+    max_len: usize,
 ) -> Result<Value, Value> {
     let (text, needle) = (crate::jstr::units(whole), crate::jstr::units(search));
-    let mut out = Vec::with_capacity(text.len());
+    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let mut stored = 0usize;
+    let mut push = |i: &mut Interp, piece: &[u16]| {
+        stored += crate::jstr::stored_len_after(out.last().copied(), piece);
+        if stored > max_len {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        out.extend_from_slice(piece);
+        Ok(())
+    };
     let mut last = 0;
     let count = if all { usize::MAX } else { 1 };
     for at in crate::jstr::unit_matches(&text, &needle).take(count) {
-        out.extend_from_slice(&text[last..at]);
+        push(i, &text[last..at])?;
         let rep = string_replacement(i, repl, search, whole, MatchAt::Unit(&text, at))?;
-        out.extend(crate::jstr::UnitIter::new(&rep));
+        push(i, &crate::jstr::units(&rep))?;
         last = at + needle.len();
     }
-    out.extend_from_slice(&text[last..]);
+    push(i, &text[last..])?;
     Ok(Value::from_string(crate::jstr::from_units(&out)))
 }
 
@@ -10416,4 +10427,34 @@ fn array_copy_observes_species_holes_and_accessors() {
         keys["4294967294"]=4;
         if(keys.length!==4294967295)throw 8;
     "#,false).unwrap();
+}
+
+#[cfg(test)]
+mod replace_units_tests {
+    use super::{replace_units, Repl, Value};
+    use crate::interpreter::Interp;
+
+    #[test]
+    fn combined_replacements_stop_at_the_string_limit() {
+        let mut i = Interp::new();
+        let realm = Value::Obj(i.global.clone());
+        let Ok(callback) = i.eval_in_realm(&realm, "(() => 'abc')") else {
+            panic!("callback did not evaluate");
+        };
+        let whole = crate::lstr::LStr::from("😀😀😀");
+        // Each low half becomes "abc": three stored high halves (4 bytes) and three "abc".
+        for repl in [Repl::Text("abc".into()), Repl::Fn(callback)] {
+            let mut run = |max| replace_units(&mut i, &repl, "\u{10fe00}", &whole, true, max);
+            match run(21) {
+                Ok(Value::Str(s)) => assert_eq!(s.len(), 21),
+                _ => panic!("a result at the limit must fit"),
+            }
+            assert!(run(20).is_err());
+        }
+        // Halves that join take one character's four bytes, not eight.
+        let joined = Repl::Text("\u{10fe01}".into());
+        let mut run = |max| replace_units(&mut i, &joined, "\u{10fe00}", &whole, true, max);
+        assert!(matches!(run(12), Ok(Value::Str(s)) if s.as_str() == "😁😁😁"));
+        assert!(run(11).is_err());
+    }
 }

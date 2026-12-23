@@ -300,6 +300,24 @@ pub fn has_lone_surrogate(s: &str) -> bool {
     false
 }
 
+/// The bytes `units` add when appended after the unit `prev` and stored by [`from_units`].
+pub fn stored_len_after(mut prev: Option<u16>, units: &[u16]) -> usize {
+    let mut len = 0;
+    for &unit in units {
+        len += match unit {
+            0..0x80 => 1,
+            0x80..0x800 => 2,
+            // A high half is stored in four bytes, and so is the character a low half completes.
+            // Characters in the smuggle range (high halves from 0xDBFE) keep both halves.
+            0xDC00..0xE000 if matches!(prev, Some(0xD800..0xDBFE)) => 0,
+            0xD800..0xE000 => 4,
+            _ => 3,
+        };
+        prev = Some(unit);
+    }
+    len
+}
+
 /// Whether a literal search for `needle` can match only one half of a surrogate pair in `s`. A
 /// byte search misses those matches, because a paired character is stored as one scalar. An empty
 /// needle also matches between the two halves.
