@@ -965,12 +965,12 @@ __builtins.set("sys", __builtins.get("util"));
   proc.openStdin = function () { if (stdin.resume) stdin.resume(); return stdin; };
 
   // child_process.fork IPC. Lumen has no extra inherited fd, so fork reserves stdin and frames
-  // messages with a control-prefixed JSON line; ordinary stdout lines remain ordinary stdout.
-  const IPC_PREFIX = "\x1eLUMEN_IPC ";
+  // messages with a control-prefixed line; ordinary stdout lines remain ordinary stdout.
   let forkIpcStarted = false;
   let forkConnected = false;
   let forkPending = "";
-  const isForkChild = () => proc.env && proc.env.LUMEN_FORK_IPC === "1";
+  const advancedFork = () => proc.env?.LUMEN_FORK_IPC === "advanced";
+  const isForkChild = () => proc.env?.LUMEN_FORK_IPC === "1" || advancedFork();
   const startForkIpc = () => {
     if (forkIpcStarted || !isForkChild()) return;
     forkIpcStarted = true;
@@ -984,7 +984,7 @@ __builtins.set("sys", __builtins.get("util"));
         forkPending = forkPending.slice(newline + 1);
         if (!line.startsWith(IPC_PREFIX)) continue;
         try {
-          proc.emit("message", JSON.parse(line.slice(IPC_PREFIX.length)), null);
+          proc.emit("message", decodeForkFrame(line, advancedFork()), null);
         } catch (error) {
           proc.emit("error", error);
         }
@@ -1007,7 +1007,7 @@ __builtins.set("sys", __builtins.get("util"));
     startForkIpc();
     if (!forkConnected) return false;
     try {
-      proc.stdout.write(IPC_PREFIX + JSON.stringify(message === undefined ? null : message) + "\n");
+      proc.stdout.write(encodeForkFrame(message, advancedFork()));
       if (callback) queueMicrotask(() => callback(null));
       return true;
     } catch (error) {

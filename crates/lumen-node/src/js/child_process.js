@@ -2,10 +2,9 @@
 // ChildProcess (EventEmitter) whose stdout/stderr are Readable node streams pumped by one-shot
 // reads and whose stdin is a Writable; exec*/spawnSync build on that or the synchronous execSync
 // op. `kill()` sends SIGKILL (std can't send arbitrary signals). `fork` re-execs the current Lumen
-// binary and carries JSON-framed IPC over its piped stdin/stdout.
+// binary and carries line-framed IPC over its piped stdin/stdout.
 
 const EventEmitter = __builtins.get("events");
-const IPC_PREFIX = "\x1eLUMEN_IPC ";
 
 // Normalize the stdio option to a 3-tuple of "pipe" | "inherit" | "ignore".
 function normalizeStdio(stdio) {
@@ -62,7 +61,7 @@ function makeReadable(childId, which, onIpcMessage) {
         pending = pending.slice(newline + 1);
         if (line.startsWith(IPC_PREFIX)) {
           try {
-            onIpcMessage(JSON.parse(line.slice(IPC_PREFIX.length)));
+            onIpcMessage(line);
           } catch (error) {
             stream.destroy(error);
             return;
@@ -154,7 +153,7 @@ class ChildProcess extends EventEmitter {
     }
     let frame;
     try {
-      frame = IPC_PREFIX + JSON.stringify(message === undefined ? null : message) + "\n";
+      frame = encodeForkFrame(message, this._advanced);
     } catch (error) {
       if (callback) queueMicrotask(() => callback(error));
       else throw error;
@@ -188,9 +187,10 @@ function spawn(command, args, options) {
   const info = __child.spawn(cmd, argv, options.cwd, envPairs(options.env), stdio);
   let child;
   const onIpcMessage = options._ipc
-    ? (message) => child.emit("message", message, null)
+    ? (line) => child.emit("message", decodeForkFrame(line, child._advanced), null)
     : undefined;
   child = new ChildProcess(info.childId, info.pid, stdio, onIpcMessage);
+  child._advanced = options.serialization === "advanced";
   return child;
 }
 
@@ -349,7 +349,11 @@ function fork(modulePath, args, options) {
     args = [];
   }
   options = options || {};
-  const env = { ...process.env, ...(options.env || {}), LUMEN_FORK_IPC: "1" };
+  const mode = options.serialization ?? "json";
+  if (mode !== "json" && mode !== "advanced") {
+    throw new TypeError("serialization must be 'json' or 'advanced'");
+  }
+  const env = { ...process.env, ...(options.env || {}), LUMEN_FORK_IPC: mode === "advanced" ? "advanced" : "1" };
   return spawn(process.execPath, [String(modulePath), ...(args || []).map(String)], {
     ...options,
     env,

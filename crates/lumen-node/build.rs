@@ -105,6 +105,10 @@ const JS_FILES: &[GlueFile] = &[
         wrap: true,
     },
     GlueFile {
+        name: "fork_ipc.js",
+        wrap: false,
+    },
+    GlueFile {
         name: "child_process.js",
         wrap: true,
     },
