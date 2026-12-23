@@ -3971,3 +3971,13 @@ fn immediate_receiver_is_the_dispatched_handle_across_tiers() {
         assert!(err.lines().is_empty());
     }
 }
+
+#[test]
+fn runtime_drop_releases_the_realm_and_codec_helpers() {
+    let global = {
+        let mut runtime = Runtime::new();
+        let value = runtime.engine().ctx().global_this();
+        Rc::downgrade(value.as_obj().unwrap())
+    };
+    assert!(global.upgrade().is_none(), "runtime kept its global alive");
+}
