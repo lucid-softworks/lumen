@@ -24,6 +24,7 @@ mod disposable;
 mod errors;
 mod function_proto;
 mod globals;
+mod greek_upper;
 mod host;
 mod json;
 mod math;
@@ -8841,9 +8842,11 @@ fn locale_lower(s: &str, lang: Option<&str>) -> String {
     }
 }
 
-/// Language-sensitive uppercasing (Turkish/Azeri dotted-I, Lithuanian dot-above removal).
+/// Language-sensitive uppercasing (Turkish/Azeri dotted-I, Lithuanian dot-above removal, Greek
+/// accent removal).
 fn locale_upper(s: &str, lang: Option<&str>) -> String {
     match lang {
+        Some("el") => greek_upper::to_upper(s),
         Some("tr") | Some("az") => {
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
