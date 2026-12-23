@@ -44,7 +44,7 @@ fn valid_variants(s: &str) -> bool {
     !s.is_empty() && s.split('-').all(valid_variant_subtag)
 }
 /// A Unicode keyword type: one or more "-"-joined 3..8 alnum subtags (used by ca/co/nu).
-fn valid_type(s: &str) -> bool {
+pub(super) fn valid_type(s: &str) -> bool {
     !s.is_empty()
         && s.split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && is_alnum(p))
