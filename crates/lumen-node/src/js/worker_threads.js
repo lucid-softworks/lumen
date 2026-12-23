@@ -126,6 +126,7 @@
   class Worker extends EventEmitter {
     #id;
     #exited = false;
+    #referenced = true;
     #exitCode = null;
     #exitResolvers = [];
     constructor(filename, options = {}) {
@@ -188,6 +189,14 @@
         init,
       });
       this.#id = res.id;
+      // An unreferenced worker can acquire a separate message-port reference.
+      // A once listener removes itself just before delivering the last message.
+      this.on("newListener", event => {
+        if (event === "message" && !this.#referenced && !this.#exited) ops.setRef(this.#id, true);
+      });
+      this.on("removeListener", event => {
+        if (event === "message" && !this.#referenced && this.listenerCount(event) === 0) ops.setRef(this.#id, false);
+      });
       this.threadId = res.threadId;
       this.resourceLimits = {};
       this.performance = { eventLoopUtilization: () => ({ idle: 0, active: 0, utilization: 0 }) };
@@ -231,10 +240,12 @@
       return new Promise((resolve) => this.#exitResolvers.push(resolve));
     }
     ref() {
+      this.#referenced = true;
       getWorkerOps().setRef(this.#id, true);
       return this;
     }
     unref() {
+      this.#referenced = false;
       getWorkerOps().setRef(this.#id, false);
       return this;
     }
