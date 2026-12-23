@@ -64,3 +64,11 @@ fn send_reaches_a_client_that_sent_nothing() {
         ],
     );
 }
+
+#[test]
+fn forced_stop_terminates_idle_upgraded_connections() {
+    run(
+        "server.stop(true); console.log('returned', ws.readyState);",
+        &["client closed 1006", "returned 3", "server closed 1006"],
+    );
+}
