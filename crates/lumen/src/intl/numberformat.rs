@@ -1177,27 +1177,29 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
         exponent = Some(e);
     }
-    // compact notation: divide into a K/M/B/T tier and append the compact suffix (English data).
-    let mut compact_suffix = String::new();
-    let mut compact = false;
-    if notation == "compact" && value.is_finite() {
-        let long = get_str(o, "__nf_compactdisplay") == "long";
-        let loc = get_str(o, "__nf_locale");
-        let mut lp = loc.split('-');
-        let clang = lp.next().unwrap_or("en").to_string();
-        let cregion = lp
-            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-            .unwrap_or("")
-            .to_string();
-        // Pick the largest compact tier whose divisor does not exceed the value; below the smallest
-        // tier the number is formatted normally (locales differ: de starts at 1e6, CJK at 1e4, ko 1e3).
-        if let Some(&(div, suffix)) = compact_tiers(&clang, &cregion, long)
-            .iter()
-            .find(|(t, _)| value.abs() >= *t)
-        {
-            value /= div;
-            compact_suffix = suffix.to_string();
-            compact = true;
+    // compact notation: scale by the CLDR compact pattern for the value's magnitude; the pattern
+    // itself (prefix and/or suffix, or a word with no digits) is chosen once the number is rounded.
+    let unscaled = value;
+    // CLDR has no long compact currency patterns, so a currency symbol or code uses the short ones
+    // (as ICU does: de long 1e6 USD is "1 Mio. $"); a currency name keeps the decimal patterns.
+    let short_currency = style == "currency" && get_str(o, "__nf_currencydisplay") != "name";
+    let compact_style = if get_str(o, "__nf_compactdisplay") == "long" && !short_currency {
+        "long"
+    } else {
+        "short"
+    };
+    let compacting = notation == "compact" && value.is_finite() && value != 0.0;
+    let compact_loc = &if compacting {
+        compact_locale(&get_str(o, "__nf_locale"))
+    } else {
+        String::new()
+    };
+    let mut compact = None;
+    if compacting {
+        compact = compact_scale(compact_loc, compact_style, magnitude(value.abs()));
+        if let Some((_, e)) = compact {
+            value = unscaled / 10f64.powi(e);
+            exact = None;
         }
     }
     let (int_part, frac_part) = if value.is_nan() {
@@ -1214,32 +1216,48 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     } else if value.is_infinite() {
         ("\u{221e}".to_string(), None)
     } else {
-        // Compact notation rounds with the default "morePrecision" of 2 significant / 0 fraction
-        // digits: keep max(0, 2 - integerDigits) fraction digits (unless digit options were given).
-        let has_sig = o.borrow().props.contains("__nf_minsig");
-        let mag = if notation == "compact" && !has_sig {
-            // roundingPriority "morePrecision" over (max 0 fraction) and (max 2 significant): pick
-            // whichever shows more fraction digits (ties keep the integer/fraction result).
-            let s_frac = round_fraction_dec(value.abs(), 0, 0, 1, "halfExpand");
-            let s_sig = round_significant_dec(value.abs(), 2, 1, "halfExpand");
-            let fd = |s: &str| s.split('.').nth(1).map(|f| f.len()).unwrap_or(0);
-            if fd(&s_sig) > fd(&s_frac) {
-                s_sig
-            } else {
-                s_frac
+        let mut mag = round_for_notation(o, &notation, value, exact.as_ref());
+        // A rounding carry into the next power of ten picks the compact pattern again (ECMA-402
+        // ComputeExponent), so 999999 is "1M" rather than "1000K".
+        if compacting {
+            let scale = compact.map_or(0, |(_, e)| e);
+            let int_digits = mag.split('.').next().unwrap_or("").trim_start_matches('0');
+            let shown = scale + int_digits.len() as i32 - 1;
+            if shown > magnitude(unscaled.abs()) {
+                let next = compact_scale(compact_loc, compact_style, shown);
+                if next.map_or(0, |(_, e)| e) != scale {
+                    compact = next;
+                    value = unscaled / 10f64.powi(compact.map_or(0, |(_, e)| e));
+                    mag = round_for_notation(o, &notation, value, None);
+                }
             }
-        } else if let Some(mag) = exact.as_ref().and_then(|ed| exact_magnitude(ed, o)) {
-            mag
-        } else {
-            // Pass the signed value so the sign-sensitive rounding modes (ceil/floor and their
-            // half-variants) see the true sign; the returned magnitude is unsigned.
-            format_magnitude(value, o)
-        };
+        }
         match mag.split_once('.') {
             Some((a, b)) => (a.to_string(), Some(b.to_string())),
             None => (mag.clone(), None),
         }
     };
+    // The compact pattern follows the plural category of the rounded, scaled number; CLDR's
+    // explicit "1" pattern (fr "mille") applies when that number is exactly one.
+    let compact_pattern = compact.and_then(|(typ, _)| {
+        let one = !negative
+            && int_part == "1"
+            && frac_part
+                .as_deref()
+                .unwrap_or("")
+                .bytes()
+                .all(|b| b == b'0');
+        let count = crate::intl::data::plural_cardinal(
+            o_lang(o),
+            int_part.parse().unwrap_or(u64::MAX),
+            frac_part.is_some(),
+            0,
+        );
+        one.then(|| crate::cldr::compact_pattern(compact_loc, compact_style, typ, "1"))
+            .flatten()
+            .or_else(|| crate::cldr::compact_pattern(compact_loc, compact_style, typ, count))
+            .or_else(|| crate::cldr::compact_pattern(compact_loc, compact_style, typ, "other"))
+    });
     // A value that rounds to zero (e.g. -0.0001 with the default 3 fraction digits) is "zero" for
     // the purpose of the `exceptZero`/`negative` sign rules, even though its sign bit is negative.
     let rounded_zero = value.is_finite()
@@ -1273,10 +1291,6 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         // CLDR: "E" then the exponent with its sign ("E-6", "E6").
         num = format!("{num}E{e}");
     }
-    if compact {
-        num.push_str(&compact_suffix);
-    }
-
     // Sign display. `auto`/`always` key off the sign bit (so -0 and values rounding to zero still
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
     let sign_display = get_str(o, "__nf_signdisplay");
@@ -1314,6 +1328,14 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
             }
         }
     };
+    if let Some(pattern) = compact_pattern {
+        let positive = pattern.split(';').next().unwrap_or(pattern);
+        num = match (positive.find('0'), positive.rfind('0')) {
+            (Some(a), Some(b)) => format!("{}{num}{}", &positive[..a], &positive[b + 1..]),
+            // A pattern without digits (it "mille") replaces the number.
+            _ => positive.to_string(),
+        };
+    }
 
     // Style wrapping.
     match style.as_str() {
@@ -1452,50 +1474,98 @@ fn unit_short_name(u: &str) -> Option<&'static str> {
     })
 }
 
-/// The compact-notation tiers (threshold divisor, suffix) for a locale, largest first. The suffix
-/// includes any leading spacing. Below the smallest tier the number is not compacted.
-fn compact_tiers(lang: &str, region: &str, long: bool) -> &'static [(f64, &'static str)] {
-    match lang {
-        "ja" => &[(1e12, "兆"), (1e8, "億"), (1e4, "万")],
-        "zh" => {
-            if matches!(region, "TW" | "HK" | "MO") {
-                &[(1e12, "兆"), (1e8, "億"), (1e4, "萬")]
-            } else {
-                &[(1e12, "兆"), (1e8, "亿"), (1e4, "万")]
-            }
-        }
-        "ko" => &[(1e12, "조"), (1e8, "억"), (1e4, "만"), (1e3, "천")],
-        "de" => {
-            if long {
-                &[
-                    (1e12, " Billionen"),
-                    (1e9, " Milliarden"),
-                    (1e6, " Millionen"),
-                    (1e3, " Tausend"),
-                ]
-            } else {
-                &[
-                    (1e12, "\u{a0}Bio."),
-                    (1e9, "\u{a0}Mrd."),
-                    (1e6, "\u{a0}Mio."),
-                ]
-            }
-        }
-        // Indian English uses the lakh/crore system in short notation.
-        "en" if region == "IN" && !long => &[(1e7, "Cr"), (1e5, "L"), (1e3, "K")],
-        _ => {
-            if long {
-                &[
-                    (1e12, " trillion"),
-                    (1e9, " billion"),
-                    (1e6, " million"),
-                    (1e3, " thousand"),
-                ]
-            } else {
-                &[(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")]
-            }
+/// The CLDR locale whose compact patterns a formatter locale uses (zh by script, or by region when
+/// no script is given; en-IN by region; English when the language has no compact data).
+fn compact_locale(locale: &str) -> String {
+    // Language, script and region subtags come before any extension ("-u-nu-latn").
+    let mut parts = locale.split('-').take_while(|p| p.len() != 1);
+    let lang = parts.next().unwrap_or("en");
+    let (mut script, mut region) = ("", "");
+    for p in parts {
+        if p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()) {
+            script = p;
+        } else if p.len() == 2 {
+            region = p;
         }
     }
+    let key = match (lang, script, region) {
+        ("zh", "Hant", _) | ("zh", "", "TW" | "HK" | "MO") => "zh-Hant",
+        ("en", _, "IN") => "en-IN",
+        _ => lang,
+    };
+    if crate::cldr::compact_pattern(key, "short", "1000", "other").is_some() {
+        key.to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+/// Round a finite value for display: compact notation's default (2 significant digits or a whole
+/// number, whichever shows more fraction digits) unless significant digits were requested, else
+/// the exact digits of a BigInt or decimal-string input, else the formatter's rounding options.
+fn round_for_notation(o: &Gc, notation: &str, value: f64, exact: Option<&ExactDec>) -> String {
+    let has_sig = o.borrow().props.contains("__nf_minsig");
+    if notation == "compact" && !has_sig {
+        // roundingPriority "morePrecision" over (max 0 fraction) and (max 2 significant): pick
+        // whichever shows more fraction digits (ties keep the integer/fraction result).
+        let s_frac = round_fraction_dec(value.abs(), 0, 0, 1, "halfExpand");
+        let s_sig = round_significant_dec(value.abs(), 2, 1, "halfExpand");
+        let fd = |s: &str| s.split('.').nth(1).map(|f| f.len()).unwrap_or(0);
+        if fd(&s_sig) > fd(&s_frac) {
+            s_sig
+        } else {
+            s_frac
+        }
+    } else if let Some(mag) = exact.and_then(|ed| exact_magnitude(ed, o)) {
+        mag
+    } else {
+        // Pass the signed value so the sign-sensitive rounding modes (ceil/floor and their
+        // half-variants) see the true sign; the returned magnitude is unsigned.
+        format_magnitude(value, o)
+    }
+}
+
+/// The power-of-ten pattern key ("1000" .. "100000000000000") and the exponent a number of
+/// magnitude `mag` is scaled by in compact notation, or `None` when the locale leaves it whole
+/// (below 1000, or a "0" pattern such as ja 1000).
+fn compact_scale(loc: &str, style: &str, mag: i32) -> Option<(&'static str, i32)> {
+    const TYPES: [&str; 12] = [
+        "1000",
+        "10000",
+        "100000",
+        "1000000",
+        "10000000",
+        "100000000",
+        "1000000000",
+        "10000000000",
+        "100000000000",
+        "1000000000000",
+        "10000000000000",
+        "100000000000000",
+    ];
+    if mag < 3 {
+        return None;
+    }
+    let typ = TYPES[(mag.min(14) - 3) as usize];
+    let other = crate::cldr::compact_pattern(loc, style, typ, "other")?;
+    let positive = other.split(';').next().unwrap_or(other);
+    if positive == "0" {
+        return None;
+    }
+    // The pattern's zeros are the digits kept before scaling: "00K" shows 10^4 as "10K".
+    let zeros = positive.bytes().filter(|&b| b == b'0').count().max(1) as i32;
+    Some((typ, mag.min(14) - (zeros - 1)))
+}
+
+/// The decimal magnitude of a positive finite `x`: the `e` with 10^e <= x < 10^(e+1).
+fn magnitude(x: f64) -> i32 {
+    let mut e = x.log10().floor() as i32;
+    if 10f64.powi(e) > x {
+        e -= 1;
+    } else if 10f64.powi(e + 1) <= x {
+        e += 1;
+    }
+    e
 }
 
 fn unit_wrap(num: &str, unit: &str, display: &str, plural: bool) -> String {
@@ -1593,7 +1663,13 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
                 .and_then(|s| s.strip_suffix(post))
                 .unwrap_or(&whole);
             let mut p = unit_affix_parts(pre, true);
-            p.extend(decompose_parts(num_only, "literal", dec, grp, loc_nan(&o)));
+            // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
+            let affix = if get_str(&o, "__nf_notation") == "compact" {
+                "compact"
+            } else {
+                "literal"
+            };
+            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
             p.extend(unit_affix_parts(post, false));
             p
         } else {
@@ -1746,6 +1822,11 @@ fn loc_nan(o: &Gc) -> &'static str {
     crate::intl::data::nan_symbol(lang, region)
 }
 
+/// A space that separates a number from its affix (regular, no-break or narrow no-break).
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{a0}' | '\u{202f}')
+}
+
 fn decompose_parts(
     s: &str,
     suffix_type: &str,
@@ -1793,7 +1874,17 @@ fn decompose_parts(
         prefix.push(bytes[idx]);
         idx += 1;
     }
-    if !prefix.is_empty() {
+    if !prefix.is_empty() && suffix_type == "compact" {
+        // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
+        // before the number is its own literal.
+        let word = prefix.trim_end_matches(is_space);
+        if !word.is_empty() {
+            parts.push(("compact", word.to_string()));
+        }
+        if word.len() < prefix.len() {
+            parts.push(("literal", prefix[word.len()..].to_string()));
+        }
+    } else if !prefix.is_empty() {
         // A leading currency symbol vs. a stray literal — classify a $ / letters as currency.
         let t = if prefix.chars().all(|c| c == ' ' || c == '\u{00a0}') {
             "literal"
@@ -1810,9 +1901,13 @@ fn decompose_parts(
         parts.push(("nan", nan_sym.to_string()));
         idx += nan_chars.len();
     }
-    // Integer digits (with grouping commas).
+    // Integer digits (with grouping separators between digits; a no-break space that follows the
+    // digits, as in pl "1 tys.", is not a group separator).
     let int_start = idx;
-    while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == grp) {
+    while idx < bytes.len()
+        && (bytes[idx].is_ascii_digit()
+            || (bytes[idx] == grp && bytes.get(idx + 1).is_some_and(char::is_ascii_digit)))
+    {
         idx += 1;
     }
     let int_str: String = bytes[int_start..idx].iter().collect();
@@ -1840,7 +1935,7 @@ fn decompose_parts(
             } else {
                 "currency"
             };
-            let trimmed = suffix.trim_start_matches([' ', '\u{a0}']);
+            let trimmed = suffix.trim_start_matches(is_space);
             let lead = &suffix[..suffix.len() - trimmed.len()];
             if !lead.is_empty() {
                 parts.push(("literal", lead.to_string()));
@@ -1856,9 +1951,9 @@ fn decompose_parts(
         } else if suffix.contains('%') {
             parts.push(("percentSign", suffix));
         } else if suffix_type == "compact" {
-            // A leading space (regular or NBSP, as in de "988 Mio.") separates the number from the
-            // compact word and is its own literal.
-            let trimmed = suffix.trim_start_matches([' ', '\u{a0}']);
+            // A leading space (regular, NBSP as in de "988 Mio.", or narrow NBSP as in en-IN
+            // "10 lakh") separates the number from the compact word and is its own literal.
+            let trimmed = suffix.trim_start_matches(is_space);
             let lead = &suffix[..suffix.len() - trimmed.len()];
             if !lead.is_empty() {
                 parts.push(("literal", lead.to_string()));
