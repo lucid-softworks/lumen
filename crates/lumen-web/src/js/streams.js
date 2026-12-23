@@ -338,11 +338,17 @@ class ReadableStream {
   cancel(reason) {
     if (this.locked) return Promise.reject(new TypeError("cannot cancel a locked stream"));
     this._disturbed = true;
+    // A closed controller can still have buffered chunks. Cancellation
+    // discards them even when there is no live source left to notify.
     this._chunks = [];
-    if (this._state === "readable") this._state = "closed";
+    if (this._state === "closed") return Promise.resolve();
+    if (this._state === "errored") return Promise.reject(this._storedError);
+    this._state = "closed";
     const cancel = this._source.cancel;
     try {
-      if (typeof cancel === "function") cancel.call(this._source, reason);
+      if (typeof cancel === "function") {
+        return Promise.resolve(cancel.call(this._source, reason)).then(() => undefined);
+      }
     } catch (e) {
       return Promise.reject(e);
     }
@@ -422,8 +428,22 @@ class ReadableStream {
         () => {}, // reported through `closed` below
       );
     };
-    const branches = [new ReadableStream({ pull }), new ReadableStream({ pull })];
-    reader.closed.catch((e) => branches.forEach((b) => b._controller.error(e)));
+    // The first cancellation waits for the sibling or for the source to finish.
+    let settle;
+    const canceled = new Promise((resolve) => { settle = resolve; });
+    const reasons = [];
+    const branches = [0, 1].map((index) => new ReadableStream({
+      pull,
+      cancel(reason) {
+        reasons[index] = reason;
+        if (Object.hasOwn(reasons, 1 - index)) settle(reader.cancel(reasons));
+        return canceled;
+      },
+    }));
+    reader.closed.then(() => settle(), (e) => {
+      branches.forEach((b) => b._controller.error(e));
+      settle();
+    });
     return branches;
   }
   values(options = {}) {

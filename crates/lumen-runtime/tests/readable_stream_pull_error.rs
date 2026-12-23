@@ -77,9 +77,10 @@ fn tee_gives_every_chunk_to_both_branches() {
 
         // Canceling one branch leaves the other readable.
         const [canceled, kept] = count().tee();
-        await canceled.cancel();
+        const pending = canceled.cancel();
         const reader = kept.getReader();
         assert.strictEqual(await settle(reader.read(), reader.read(), reader.read(), reader.read()), "1,2,3,done");
+        await pending;
     "#);
 }
 
