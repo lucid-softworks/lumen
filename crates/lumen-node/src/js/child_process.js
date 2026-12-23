@@ -42,7 +42,7 @@ function makeReadable(childId, which, onIpcMessage) {
   const { Readable } = __builtins.get("stream");
   const stream = new Readable({ read() {} });
   let pending = "";
-  (async () => {
+  const pump = (async () => {
     for (;;) {
       const chunk = await new Promise((resolve, reject) => __child.read(childId, which, resolve, reject));
       if (chunk === null) {
@@ -73,6 +73,9 @@ function makeReadable(childId, which, onIpcMessage) {
       }
     }
   })().catch((e) => stream.destroy(e));
+  // A fork may have no stdout consumer. Wait for the pipe pump itself,
+  // since Readable's end event can depend on draining ordinary output.
+  if (onIpcMessage) stream._ipcDone = pump;
   return pipeHandle(stream, childId, which);
 }
 
@@ -112,6 +115,9 @@ class ChildProcess extends EventEmitter {
     this.stderr = stdio[2] === "pipe" ? makeReadable(childId, 2) : null;
     this.stdio = [this.stdin, this.stdout, this.stderr];
     this.connected = typeof onIpcMessage === "function";
+    const disconnected = this.connected
+      ? this.stdout._ipcDone.then(() => this.disconnect())
+      : null;
     queueMicrotask(() => this.emit("spawn"));
     new Promise((resolve, reject) => __child.wait(childId, resolve, reject)).then(
       (code) => {
@@ -119,8 +125,10 @@ class ChildProcess extends EventEmitter {
         this.emit("exit", code, null);
         // Writable.destroy queues close once, ahead of the child's close.
         if (this.stdin) this.stdin.destroy();
-        // 'close' should follow once stdio has flushed; a microtask is close enough here.
-        queueMicrotask(() => this.emit("close", code, null));
+        // The exit notification may win the race with the final IPC read.
+        const close = () => this.emit("close", code, null);
+        if (disconnected) disconnected.then(close);
+        else queueMicrotask(close);
       },
       (err) => this.emit("error", err),
     );
