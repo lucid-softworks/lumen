@@ -4235,7 +4235,7 @@ impl Interp {
         if in_field_init && stmts_have_arguments_ref(&body) {
             return Err(self.throw(
                 "SyntaxError",
-                "'arguments' is not allowed in class field initializer code",
+                "'arguments' is not allowed in class field initializers or static blocks",
             ));
         }
         let directive_strict = matches!(
@@ -4907,9 +4907,8 @@ impl Interp {
         for (block, key, init, transforms) in static_els {
             let scope = new_scope(Some(static_env.clone()));
             bind(&scope, "this", ctor_val.clone());
-            if block.is_none() {
-                bind(&scope, "%fieldinit%", Value::Bool(true));
-            }
+            // Initializers and static blocks alike: a direct eval may not reference `arguments`.
+            bind(&scope, "%fieldinit%", Value::Bool(true));
             if let Some(func) = block {
                 // A static block instantiates its declarations like a function body,
                 // including a `using` disposal frame.
