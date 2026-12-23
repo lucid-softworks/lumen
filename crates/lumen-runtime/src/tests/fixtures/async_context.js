@@ -30,6 +30,17 @@ storage.run("outer", () => {
 });
 assert.equal(storage.getStore(), undefined);
 
+storage.run("outer", () => {
+  storage.exit(() => {
+    storage.exit(() => storage.enterWith("changed"));
+    assert.equal(storage.getStore(), "changed");
+    console.log(storage.getStore());
+  });
+  assert.equal(storage.getStore(), "outer");
+  console.log(storage.getStore());
+});
+assert.equal(storage.getStore(), undefined);
+
 function checkDefaultValueExit(expectedStore) {
   const failure = new Error("exit callback");
   const result = other.exit(value => {

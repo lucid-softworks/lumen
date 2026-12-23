@@ -409,16 +409,7 @@ const __asyncContext = (() => {
     }
 
     exit(callback, ...args) {
-      checkFunction(callback, "callback");
-      const previous = ops.capture();
-      const context = new Map(currentStores());
-      context.set(this, undefined);
-      ops.exchange(context);
-      try {
-        return Reflect.apply(callback, null, args);
-      } finally {
-        ops.exchange(previous);
-      }
+      return this.run(undefined, callback, ...args);
     }
 
     disable() {
