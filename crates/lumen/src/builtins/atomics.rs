@@ -44,15 +44,15 @@ pub(super) fn install_atomics(it: &mut Interp) {
         Ok((info, idx as usize))
     }
 
-    /// RevalidateAtomicAccess after a value coercion (which may detach or shrink the buffer).
+    /// A resize during argument coercion can invalidate the view or just the index.
     fn revalidate(i: &mut Interp, info: &TaInfo, idx: usize) -> Result<(), Value> {
-        if i.ta_len(info).map(|l| idx < l) != Some(true) {
-            return Err(i.make_error(
-                "TypeError",
-                "Atomics: buffer was detached or shrunk during value coercion",
-            ));
+        match i.ta_len(info) {
+            None => Err(i.make_error("TypeError", "Atomics: detached or out-of-bounds TypedArray")),
+            Some(len) if idx >= len => {
+                Err(i.make_error("RangeError", "Atomics: index out of range"))
+            }
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
     fn operand(i: &mut Interp, info: &TaInfo, v: &Value) -> Result<i128, Value> {
         if info.kind.is_bigint() {
