@@ -16231,6 +16231,29 @@ fn annexb_function_in_block_hoisting() {
 }
 
 #[test]
+fn destructured_catch_parameter_rejects_var_redeclaration() {
+    let check = |src: &str| {
+        run(&format!(
+            "try {{ (0, eval)({src:?}); 'ok' }} catch (e) {{ e.name }}"
+        ))
+    };
+    for src in [
+        "try {} catch ([x]) { var x; }",
+        "try {} catch ([x]) { { var x; } }",
+        "try {} catch ({ a: x }) { if (0) { for (var x;;) {} } }",
+    ] {
+        assert_eq!(check(src), "SyntaxError", "{src}");
+    }
+    for src in [
+        "try {} catch (x) { { var x; } }",
+        "try {} catch ([x]) { (function () { var x; }); { let x; } }",
+        "try {} catch ([x]) { var y; } var x;",
+    ] {
+        assert_eq!(check(src), "ok", "{src}");
+    }
+}
+
+#[test]
 fn annexb_html_comments() {
     assert_eq!(
         run("var x = 1; <!-- this is a comment
