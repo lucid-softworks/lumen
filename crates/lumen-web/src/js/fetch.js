@@ -101,7 +101,28 @@ const kIntegrity = Symbol("integrity");
 // retains chunks that it has not passed yet. No reads start until pull().
 function networkStream(owner) {
   let pending = Promise.resolve();
+  const signal = owner[kNetwork].signal;
+  let onAbort;
+  function detach() {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    onAbort = undefined;
+  }
+  function release() {
+    detach();
+    const cursor = owner[kNetwork];
+    owner[kNetwork] = null;
+    if (cursor && !cursor.shared && !cursor.result) cursor.read();
+  }
   return new ReadableStream({
+    start(controller) {
+      if (!signal) return;
+      onAbort = () => {
+        release();
+        controller.error(signal.reason);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort);
+    },
     pull(controller) {
       owner[kConsumed] = true;
       pending = pending.then(async () => {
@@ -110,14 +131,23 @@ function networkStream(owner) {
         try {
           if (!cursor.result) {
             cursor.result = new Promise(cursor.read).then(([bytes, read]) =>
-              [bytes, read ? {read, shared: cursor.shared} : null]);
+              [bytes, read ? {read, signal, shared: cursor.shared} : null]);
           }
           const [bytes, next] = await cursor.result;
-          if (!owner[kNetwork]) return;
+          if (!owner[kNetwork]) {
+            // Cancellation may race with the native read returning a continuation.
+            if (next && !next.shared) next.read();
+            return;
+          }
           owner[kNetwork] = next;
           if (bytes.length) controller.enqueue(cursor.shared ? bytes.slice() : bytes);
-          if (!next) controller.close();
+          if (!next) {
+            detach();
+            controller.close();
+          }
         } catch (error) {
+          if (!owner[kNetwork]) return;
+          detach();
           owner[kNetwork] = null;
           controller.error(error);
         }
@@ -126,9 +156,7 @@ function networkStream(owner) {
     },
     cancel() {
       owner[kConsumed] = true;
-      const cursor = owner[kNetwork];
-      owner[kNetwork] = null;
-      if (cursor && !cursor.shared && !cursor.result) cursor.read();
+      release();
     },
   });
 }
@@ -232,7 +260,7 @@ function bodyMixin(proto) {
   };
   proto._consume = async function () {
     if (this[kConsumed]) throw new TypeError("body already consumed");
-    if (this[kNetwork] || this[kSourceStream] !== undefined) {
+    if (this[kNetwork] !== undefined || this[kSourceStream] !== undefined) {
       const stream = this[kSourceStream] ?? this.body;
       if (stream.locked) throw new TypeError("body is locked");
       this[kConsumed] = true;
@@ -687,7 +715,7 @@ function fetch(input, init = {}) {
           statusText: raw.statusText,
           headers: raw.headers,
         });
-        if (raw.readBody) response[kNetwork] = {read: raw.readBody};
+        if (raw.readBody) response[kNetwork] = {read: raw.readBody, signal};
         response.url = raw.url;
         response.redirected = raw.url !== request.url;
         complete(response);
