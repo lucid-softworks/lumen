@@ -3072,31 +3072,89 @@ impl Interp {
         subs: &[Expr],
         env: &Env,
     ) -> Result<Value, Abrupt> {
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(quasis)?;
-        // Evaluate the tag callee, capturing `this` for method tags (`obj.tag\`...\``).
-        let (func, this) = match tag {
-            Expr::Member { obj, prop, .. } => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            Expr::Index { obj, index, .. } => {
-                let base = self.eval(obj, env)?;
-                let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
-                let f = self.get_member(&base, &key)?;
-                (f, base)
-            }
-            _ => (self.eval(tag, env)?, Value::Undefined),
-        };
-        if !func.is_callable() {
-            return Err(self.throw("TypeError", "tag is not a function"));
-        }
         let mut argv = vec![strings];
         for s in subs {
             argv.push(self.eval(s, env)?);
         }
+        if !func.is_callable() {
+            return Err(self.throw("TypeError", "tag is not a function"));
+        }
         self.call(func, this, &argv)
+    }
+
+    /// Evaluate the tag reference, including the receiver of a parenthesized optional chain.
+    fn tag_reference(&mut self, tag: &Expr, env: &Env) -> Result<(Value, Value), Abrupt> {
+        match tag {
+            Expr::OptionalChain(inner) => {
+                let saved = std::mem::replace(&mut self.short_circuit, false);
+                let result = self.tag_reference(inner, env);
+                let short = std::mem::replace(&mut self.short_circuit, saved);
+                if short {
+                    Ok((Value::Undefined, Value::Undefined))
+                } else {
+                    result
+                }
+            }
+            Expr::Ident(name) => {
+                let (f, recv) = self.get_var_with(name, env)?;
+                Ok((f, recv.unwrap_or(Value::Undefined)))
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional,
+            } => {
+                if matches!(**obj, Expr::Super) {
+                    let this = self.get_var("this", env)?;
+                    let home = self.super_base(env)?;
+                    let f = self.get_member_recv(&home, prop, this.clone())?;
+                    return Ok((f, this));
+                }
+                let base = self.eval(obj, env)?;
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let f = if prop.starts_with('#') {
+                    let k = self.resolve_private(prop, env);
+                    self.get_private_member(&base, &k)?
+                } else {
+                    self.get_member(&base, prop)?
+                };
+                Ok((f, base))
+            }
+            Expr::Index {
+                obj,
+                index,
+                optional,
+            } => {
+                let base = if matches!(**obj, Expr::Super) {
+                    self.super_base(env)?
+                } else {
+                    self.eval(obj, env)?
+                };
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let idx = self.eval(index, env)?;
+                let key = self.to_property_key(&idx)?;
+                let this = if matches!(**obj, Expr::Super) {
+                    self.get_var("this", env)?
+                } else {
+                    base.clone()
+                };
+                let f = self.get_member_recv(&base, &key, this.clone())?;
+                Ok((f, this))
+            }
+            _ => Ok((self.eval(tag, env)?, Value::Undefined)),
+        }
     }
 
     /// GetTemplateObject: one frozen strings array (with a frozen `.raw`) per template *site* —
@@ -3261,15 +3319,7 @@ impl Interp {
         let Expr::TaggedTemplate { tag, parts } = e else {
             return Ok(None);
         };
-        let (func, this) = match &**tag {
-            Expr::Ident(_) | Expr::Call { .. } => (self.eval(tag, env)?, Value::Undefined),
-            Expr::Member { obj, prop, .. } if !matches!(**obj, Expr::Super) => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            _ => return Ok(None),
-        };
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(&parts.quasis)?;
         let mut argv = vec![strings];
         for s in parts.subs.iter() {
