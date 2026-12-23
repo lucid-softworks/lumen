@@ -162,7 +162,7 @@ fn custom_inspect_methods_are_called_like_in_node() {
         assert.strictEqual(logged(returning({ id: 1, name: "x" })), "{ id: 1, name: 'x' }");
         assert.strictEqual(logged({ k: returning("x") }), "{ k: x }");
         assert.strictEqual(logged(returning(undefined), returning(null), returning(-0)), "undefined null -0");
-        assert.ok(logged({ a: 1, [custom]() { return this; } }).startsWith("{ a: 1, "));
+        assert.ok(logged({ a: 1, [custom]() { return this; } }).startsWith("{\n  a: 1,\n  "));
         assert.strictEqual(logged(class { static [custom]() { return "static"; } }), "static");
 
         // The method still sees the proxy it was called on.
