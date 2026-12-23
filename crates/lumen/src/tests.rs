@@ -10593,6 +10593,12 @@ fn regex_property_escapes() {
     assert_eq!(run(r"/\p{Script=Greek}/u.test('a')"), "false");
     assert_eq!(run(r"/\p{sc=Grek}/u.test('α')"), "true");
     assert_eq!(run(r"/\p{White_Space}/u.test(' ')"), "true");
+    // `WSpace` is the UCD alias for `White_Space` (issue #990).
+    assert_eq!(run(r"/\p{WSpace}/u.test(' ')"), "true");
+    assert_eq!(run(r"/\p{WSpace}/u.test('a')"), "false");
+    assert_eq!(run(r"/\P{WSpace}/u.test('a')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/u.test('\t')"), "true");
+    assert_eq!(run(r"/[\p{WSpace}]/v.test(' ')"), "true");
     assert_eq!(run(r"/[\p{L}\p{N}]/u.test('5')"), "true");
     assert_eq!(run(r"/[^\p{L}]/u.test('A')"), "false");
     assert_eq!(run(r"/\p{Alphabetic}/u.test('A')"), "true");
