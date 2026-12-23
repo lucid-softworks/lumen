@@ -963,6 +963,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     let ja_locale = cldr_loc == "ja";
     let weekday_name = get("__dtf_weekday").map(|w| {
         let names = match (cldr_loc.as_str(), w.as_str()) {
+            ("en", "narrow") => ["S", "M", "T", "W", "T", "F", "S"],
             ("ku", "long") => [
                 "yekşem",
                 "duşem",
