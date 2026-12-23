@@ -89,8 +89,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         // Step 1-3: resolve the style and its display default.
         let style_opt = get_option(i, &options, plural, styles_list, None)?;
         let mut display_default = "always";
-        let is_frac_second = matches!(*plural, "milliseconds" | "microseconds" | "nanoseconds");
-        let style = match style_opt {
+        let mut style = match style_opt {
             Some(s) => s,
             None => {
                 if base_style == "digital" {
@@ -109,14 +108,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
                 }
             }
         };
-        // Step 4 folds a numeric sub-second unit into a "fractional" one; that style is only ever
-        // observable as "numeric" (resolvedOptions maps it back, and the formatter folds it into the
-        // preceding second), so we keep it "numeric" and merely mirror the displayDefault->"auto".
-        let mut style = style;
-        if is_frac_second && style == "numeric" {
+        // A numeric subsecond is part of the preceding unit, not an independently displayed unit.
+        if is_subsecond && style == "numeric" {
+            style = "fractional".to_string();
             display_default = "auto";
         }
-        let _ = is_subsecond;
 
         let display_prop = format!("{plural}Display");
         let display = get_option(
@@ -127,8 +123,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
             Some(display_default),
         )?
         .unwrap();
-        // Numeric sub-second units represent the specification's fractional style.
-        if display == "always" && is_frac_second && style == "numeric" {
+        if display == "always" && style == "fractional" {
             return Err(i.make_error("RangeError", "a fractional unit cannot be display:always"));
         }
         if prev_style.as_deref() == Some("fractional") && style != "fractional" {
@@ -431,7 +426,7 @@ fn partition(
         let need_separator = cur_group.is_some();
 
         // Seconds/ms/us absorb the smaller sub-second units into a single fractional value when the
-        // next unit is numeric (formatting then stops — the fold consumes everything smaller).
+        // next unit is fractional (formatting then stops — the fold consumes everything smaller).
         let mut done = false;
         let mut exact_arg: Option<String> = None;
         let mut nf_max_frac: Option<u32> = None;
@@ -439,7 +434,7 @@ fn partition(
         let mut nf_trunc = false;
         if matches!(plural, "seconds" | "milliseconds" | "microseconds") {
             let next_style = get_str(&o, &format!("__df_u_{}", UNITS[idx + 1].0));
-            if next_style == "numeric" {
+            if next_style == "fractional" {
                 let exp = match plural {
                     "seconds" => 9,
                     "milliseconds" => 6,
@@ -691,7 +686,12 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     set_data(&res, "numberingSystem", get("__df_nu"));
     set_data(&res, "style", get("__df_style"));
     for (plural, _sing) in UNITS {
-        set_data(&res, plural, get(&format!("__df_u_{plural}")));
+        let style = get(&format!("__df_u_{plural}"));
+        let public_style = match &style {
+            Value::Str(s) if s.as_str() == "fractional" => Value::str("numeric"),
+            _ => style,
+        };
+        set_data(&res, plural, public_style);
         set_data(
             &res,
             Box::leak(format!("{plural}Display").into_boxed_str()),

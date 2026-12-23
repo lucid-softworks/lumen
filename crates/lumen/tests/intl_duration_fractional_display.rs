@@ -1,57 +1,51 @@
-//! Numeric sub-second options have fractional style and cannot be displayed independently.
 #![cfg(feature = "intl")]
 
 use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]
-fn duration_format_rejects_always_display_for_fractional_units() {
+fn fractional_units_are_folded_and_cannot_be_displayed_independently() {
     let source = r#"
-        function same(actual, expected) {
-            if (actual !== expected) throw Error('expected ' + expected + ', got ' + actual);
+        function check(condition, message) {
+            if (!condition) throw Error(message);
         }
-        function rejects(options) {
-            let caught;
+        function mustReject(options, unit) {
             try { new Intl.DurationFormat('en', options); }
-            catch (e) { caught = e; }
-            same(caught instanceof RangeError, true);
+            catch (e) {
+                if (e instanceof RangeError) return;
+                throw e;
+            }
+            throw Error(unit + ': accepted always for fractional style');
         }
+        for (const [parent, unit] of [['seconds', 'milliseconds'],
+                                       ['milliseconds', 'microseconds'],
+                                       ['microseconds', 'nanoseconds']]) {
+            const display = unit + 'Display';
+            for (const options of [{[unit]: 'numeric'}, {style: 'digital'}, {[parent]: 'numeric'}]) {
+                const resolved = new Intl.DurationFormat('en', options).resolvedOptions();
+                check(resolved[unit] === 'numeric' && resolved[display] === 'auto', unit);
+                options[display] = 'always';
+                mustReject(options, unit);
+            }
 
-        // Each explicitly numeric sub-second unit is fractional.
-        for (const unit of ['milliseconds', 'microseconds', 'nanoseconds']) {
-            rejects({[unit]: 'numeric', [unit + 'Display']: 'always'});
-            const numeric = new Intl.DurationFormat('en', {
-                [unit]: 'numeric', [unit + 'Display']: 'auto'
-            }).resolvedOptions();
-            same(numeric[unit], 'numeric');
-            same(numeric[unit + 'Display'], 'auto');
+            const fmt = new Intl.DurationFormat('en', {[unit]: 'numeric', [display]: 'auto'});
+            const parts = fmt.formatToParts({[parent]: 1, [unit]: 250});
+            check(parts.some(p => p.type === 'fraction' && p.value === '25' &&
+                                  p.unit === parent.slice(0, -1)), 'fold ' + unit);
 
-            const named = new Intl.DurationFormat('en', {
-                [unit]: 'long', [unit + 'Display']: 'always'
-            }).resolvedOptions();
-            same(named[unit], 'long');
-            same(named[unit + 'Display'], 'always');
+            const text = new Intl.DurationFormat('en', {[unit]: 'long', [display]: 'always'});
+            check(text.resolvedOptions()[display] === 'always', 'text ' + unit);
         }
-
-        // Style resolution can also make a sub-second unit fractional implicitly.
-        rejects({style: 'digital', millisecondsDisplay: 'always'});
-        rejects({seconds: 'numeric', millisecondsDisplay: 'always'});
-        rejects({milliseconds: 'numeric', microsecondsDisplay: 'always'});
-        rejects({microseconds: 'numeric', nanosecondsDisplay: 'always'});
-
-        // A numeric whole-second unit may still use display:always.
-        const seconds = new Intl.DurationFormat('en', {
-            seconds: 'numeric', secondsDisplay: 'always'
-        }).resolvedOptions();
-        same(seconds.seconds, 'numeric');
-        same(seconds.secondsDisplay, 'always');
-        'passed'
+        const clock = new Intl.DurationFormat('en', {seconds: 'numeric', secondsDisplay: 'always'});
+        check(clock.resolvedOptions().secondsDisplay === 'always', 'whole seconds');
+        'ok'
     "#;
+
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut engine = Engine::new();
         engine.set_tier(tier);
         engine.set_tier_threshold(0);
         match engine.eval(source, false).unwrap() {
-            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Value(v) => assert_eq!(v, "ok", "{tier:?}"),
             Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
