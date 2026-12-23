@@ -466,8 +466,25 @@
     Url: function Url() {},
     domainToASCII: (d) => punycode.toASCII(String(d).toLowerCase()),
     domainToUnicode: (d) => punycode.toUnicode(String(d).toLowerCase()),
-    fileURLToPath: (u) => (typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, ""),
-    pathToFileURL: (p) => new URL("file://" + p),
+    fileURLToPath: (u) => {
+      let p;
+      if (typeof u === "string") {
+        if (!u.startsWith("file://")) return u;
+        p = new URL(u).pathname;
+      } else {
+        p = u.pathname;
+      }
+      if (/%2f/i.test(p)) {
+        const err = new TypeError("File URL path must not include encoded / characters");
+        err.code = "ERR_INVALID_FILE_URL_PATH";
+        throw err;
+      }
+      return decodeURIComponent(p);
+    },
+    pathToFileURL: (p) => {
+      const encoded = String(p).replace(/[%#?\s\x00-\x1f\x7f]|[^\x00-\x7f]+/g, encodeURIComponent);
+      return new URL("file://" + encoded);
+    },
   });
 }
 
