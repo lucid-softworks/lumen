@@ -2199,34 +2199,6 @@ impl Interp {
         }
     }
 
-    /// Whether `name` resolves to a declared-but-uninitialized (TDZ) lexical binding — following a
-    /// live module import through to the exporter's binding (so `typeof importedName` throws when the
-    /// exporter has not yet initialized it).
-    fn binding_in_tdz(&self, name: &str, env: &Env) -> bool {
-        let mut cur = Some(env.clone());
-        while let Some(s) = cur {
-            let (import_ref, uninit, found) = {
-                let b = s.borrow();
-                match b.vars.get(name) {
-                    Some(binding) => (
-                        binding.import_ref.as_deref().cloned(),
-                        !binding.initialized,
-                        true,
-                    ),
-                    None => (None, false, false),
-                }
-            };
-            if found {
-                if let Some((src_env, local)) = import_ref {
-                    return self.binding_in_tdz(&local, &src_env);
-                }
-                return uninit;
-            }
-            cur = s.borrow().parent.clone();
-        }
-        false
-    }
-
     /// Object-environment HasBinding for a `with (obj)` scope: HasProperty, then an object-valued
     /// `obj[@@unscopables]` whose `name` property is truthy blocks the binding.
     fn with_has_binding(&mut self, obj: &Value, name: &str) -> Result<bool, Abrupt> {
@@ -2252,11 +2224,12 @@ impl Interp {
     /// Compiled `typeof freeName`: unlike an ordinary name load, an unresolved name produces the
     /// string "undefined". A declared lexical still in its TDZ continues to throw.
     pub(crate) fn typeof_name_vm(&mut self, name: &str, env: &Env) -> Result<Value, Abrupt> {
-        match self.get_var(name, env) {
-            Ok(v) if self.is_htmldda(&v) => Ok(Value::str("undefined")),
-            Ok(v) => Ok(Value::from_string(v.type_of().to_string())),
-            Err(e) if self.binding_in_tdz(name, env) => Err(e),
-            Err(_) => Ok(Value::str("undefined")),
+        // Only an unresolvable reference skips GetValue. A binding that resolves but throws when
+        // read (TDZ, a throwing global getter, a `with` proxy trap) propagates its error.
+        match self.resolve_var_with(name, env)? {
+            None => Ok(Value::str("undefined")),
+            Some((v, _)) if self.is_htmldda(&v) => Ok(Value::str("undefined")),
+            Some((v, _)) => Ok(Value::from_string(v.type_of().to_string())),
         }
     }
 
@@ -2267,6 +2240,21 @@ impl Interp {
         name: &str,
         env: &Env,
     ) -> Result<(Value, Option<Value>), Abrupt> {
+        match self.resolve_var_with(name, env)? {
+            Some(found) => Ok(found),
+            None => Err(self.throw("ReferenceError", format!("{name} is not defined"))),
+        }
+    }
+
+    /// [`Interp::get_var_with`] that reports an unresolvable name as `Ok(None)` instead of a
+    /// ReferenceError. Errors raised while resolving or reading a binding that does exist (a TDZ
+    /// lexical, a throwing global getter, a `with` proxy trap) still propagate.
+    #[inline]
+    fn resolve_var_with(
+        &mut self,
+        name: &str,
+        env: &Env,
+    ) -> Result<Option<(Value, Option<Value>)>, Abrupt> {
         // Walk the scope chain by raw pointer: every scope is transitively kept alive by `env`
         // (the caller holds it) via the `parent` links, and nothing mutates the chain during a
         // lookup, so this avoids an `Rc` bump+drop per hop — the dominant cost when a free/global
@@ -2286,9 +2274,9 @@ impl Interp {
                 if let Some((src_env, local)) = binding.import_ref.as_deref() {
                     let (src_env, local) = (src_env.clone(), local.clone());
                     drop(b);
-                    return Ok((self.get_var(&local, &src_env)?, None));
+                    return Ok(Some((self.get_var(&local, &src_env)?, None)));
                 }
-                return Ok((binding.value.clone(), None));
+                return Ok(Some((binding.value.clone(), None)));
             }
             // `with (obj)`: resolve against the object's properties if it has the name (the proxy
             // `has` trap and @@unscopables participate here). Rare — fall to the owned path.
@@ -2304,23 +2292,23 @@ impl Interp {
                     let receiver = b.vars.get("%contextGlobal%").unwrap().value.clone();
                     drop(b);
                     if self.js_has_property(&target, name)? {
-                        return Ok((self.get_member(&target, name)?, Some(receiver)));
+                        return Ok(Some((self.get_member(&target, name)?, Some(receiver))));
                     }
                     if name == "globalThis" {
-                        return Ok((receiver.clone(), Some(receiver)));
+                        return Ok(Some((receiver.clone(), Some(receiver))));
                     }
                     let global = Value::Obj(self.global.clone());
                     if self.js_has_property(&global, name)? {
-                        return Ok((self.get_member(&global, name)?, Some(receiver)));
+                        return Ok(Some((self.get_member(&global, name)?, Some(receiver))));
                     }
                     // Script vars (including uninitialized var declarations)
                     // live in the immediately enclosing variable environment.
                     if let Some(parent) = script_vars {
                         if let Some(binding) = parent.borrow().vars.get(name) {
-                            return Ok((binding.value.clone(), None));
+                            return Ok(Some((binding.value.clone(), None)));
                         }
                     }
-                    return Err(self.throw("ReferenceError", format!("{name} is not defined")));
+                    return Ok(None);
                 }
                 let obj = obj.clone();
                 drop(b);
@@ -2333,9 +2321,9 @@ impl Interp {
                                 self.throw("ReferenceError", format!("{name} is not defined"))
                             );
                         }
-                        return Ok((Value::Undefined, Some(obj)));
+                        return Ok(Some((Value::Undefined, Some(obj))));
                     }
-                    return Ok((self.get_member(&obj, name)?, Some(obj)));
+                    return Ok(Some((self.get_member(&obj, name)?, Some(obj))));
                 }
                 // `with_has_binding` said no — continue up the chain. Re-borrow to read `parent`.
                 let b = unsafe { (*cur).borrow() };
@@ -2359,7 +2347,7 @@ impl Interp {
                     if !p.accessor() {
                         let v = p.value();
                         drop(b);
-                        return Ok((v, None));
+                        return Ok(Some((v, None)));
                     }
                 }
             }
@@ -2368,9 +2356,9 @@ impl Interp {
         // full trap-aware [[HasProperty]]: the global's prototype may be (or contain) a proxy.
         let g = Value::Obj(self.global.clone());
         if self.js_has_property(&g, name)? {
-            return Ok((self.get_member(&g, name)?, None));
+            return Ok(Some((self.get_member(&g, name)?, None)));
         }
-        Err(self.throw("ReferenceError", format!("{name} is not defined")))
+        Ok(None)
     }
 
     /// Walk the scope chain for an initialized binding without the `with`/global fallback or the
@@ -5720,14 +5708,7 @@ impl Interp {
         if op == "typeof" {
             // typeof on an unresolved identifier yields "undefined" rather than throwing.
             if let Expr::Ident(name) = arg {
-                match self.get_var(name, env) {
-                    Ok(v) if self.is_htmldda(&v) => return Ok(Value::str("undefined")),
-                    Ok(v) => return Ok(Value::from_string(v.type_of().to_string())),
-                    // A binding in its temporal dead zone still throws; only a truly-unresolved
-                    // name yields "undefined".
-                    Err(e) if self.binding_in_tdz(name, env) => return Err(e),
-                    Err(_) => return Ok(Value::str("undefined")),
-                }
+                return self.typeof_name_vm(name, env);
             }
             let v = self.eval(arg, env)?;
             if self.is_htmldda(&v) {
