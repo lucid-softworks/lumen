@@ -1,4 +1,8 @@
 (() => {
+  // Match the Bun global in every realm.
+  Object.defineProperty(globalThis, "Deno", {
+    value: globalThis.Deno, writable: true, enumerable: false, configurable: true,
+  });
   const env = globalThis.__denoEnv, read = globalThis.__denoRead;
   delete globalThis.__denoEnv;
   delete globalThis.__denoRead;

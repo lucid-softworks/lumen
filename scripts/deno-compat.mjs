@@ -72,7 +72,10 @@ try {
       ["run", "--no-prompt", "--allow-read=.", file])));
     const actual = JSON.parse(run(lumen, ...(file === "eval" ? ["-e", report] : [file])));
     assert.deepEqual(reference.slice(0, 4), ["object", true, "undefined", "function"], file);
-    assert.deepEqual(actual, ["undefined", false, "function", "function", []], file);
+    assert.deepEqual(actual.slice(0, 4), ["object", true, "function", "function"], file);
+    for (const name of ["args", "version", "build", "env", "readTextFile", "readTextFileSync"]) {
+      assert(actual[4].includes(name), file + " missing Deno." + name);
+    }
     contexts.set(file, reference[4]);
   }
   const meta = "[Deno.args, Deno.version, Deno.build]";
@@ -83,7 +86,7 @@ try {
     const args = file === "eval" ? ["a b", "--", "--flag"] : ["a b", "--flag"];
     const reference = JSON.parse(run(deno, ...(file === "eval" ? ["eval", print] :
       ["run", "--no-prompt", "--allow-read=.", file]), ...args));
-    const actual = JSON.parse(run(lumen, "--deno", ...(file === "eval" ? ["-e", print] : [file]), ...args));
+    const actual = JSON.parse(run(lumen, ...(file === "eval" ? ["-e", print] : [file]), ...args));
     assert.deepEqual(actual[0], reference[0], file);
     assert.equal(actual[1].deno, reference[1].deno);
     assert.match(actual[1].lumen, /^\d+\./);
@@ -94,9 +97,8 @@ try {
     ["NotCapable", "NotCapable", "NotCapable"]);
   assert.deepEqual(JSON.parse(run(deno, "run", "--no-prompt", "--allow-read=.",
     "--allow-env=LUMEN_COMPAT_TEST", "errors.mjs")), ["fixture", "NotFound", "contents"]);
-  assert.deepEqual(JSON.parse(run(lumen, "errors.mjs")), Array(3).fill("ReferenceError"));
 
-  assert.deepEqual(JSON.parse(run(lumen, "--deno", "errors.mjs")),
+  assert.deepEqual(JSON.parse(run(lumen, "errors.mjs")),
     ["NotCapable", "NotCapable", "NotCapable"]);
   mkdirSync(join(dir, "allowed"));
   writeFileSync(join(dir, "allowed/file.txt"), "inside");
@@ -123,12 +125,12 @@ try {
       const grants = granted ? ["--allow-read=worker.mjs,allowed", "--allow-env=LUMEN_COMPAT_TEST"] :
         ["--allow-read=worker.mjs"];
       const expected = JSON.parse(run(deno, "run", "--no-prompt", ...grants, file));
-      assert.deepEqual(JSON.parse(run(lumen, "--deno", ...grants, file)), expected, file);
+      assert.deepEqual(JSON.parse(run(lumen, ...grants, file)), expected, file);
     }
   }
   if (process.platform !== "win32") {
     symlinkSync("../fixture.txt", join(dir, "allowed/link"));
-    assert.equal(run(lumen, "--deno", "--allow-read=allowed", "-e",
+    assert.equal(run(lumen, "--allow-read=allowed", "-e",
       'try { Deno.readTextFileSync("allowed/link") } catch (e) { console.log(e.name) }'), "NotCapable");
   }
 

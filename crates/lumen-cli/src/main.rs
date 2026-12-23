@@ -149,21 +149,18 @@ fn main() -> ExitCode {
     let mut eval_source = None;
     let mut file = None;
     let mut force_repl = false;
-    let mut deno = false;
     let mut options = lumen_runtime::DenoOptions::default();
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--deno" && eval_source.is_none() {
-            deno = true;
-        } else if deno && a.starts_with("--allow-env=") {
+        if eval_source.is_none() && a.starts_with("--allow-env=") {
             for key in a["--allow-env=".len()..].split(',') {
                 if key.is_empty() || key.contains('=') {
                     die(2, "expected a nonempty environment variable name");
                 }
                 options.env.push(key.to_owned());
             }
-        } else if deno && a.starts_with("--allow-read=") {
+        } else if eval_source.is_none() && a.starts_with("--allow-read=") {
             for path in a["--allow-read=".len()..].split(',') {
                 options.read.push(std::fs::canonicalize(path).unwrap_or_else(|e| {
                     die(2, &format!("invalid --allow-read path {path}: {e}"))
@@ -185,12 +182,7 @@ fn main() -> ExitCode {
             continue;
         } else if a == "-e" || a == "--eval" {
             match args.next() {
-                Some(code) => {
-                    eval_source = Some(code);
-                    if deno {
-                        break;
-                    }
-                }
+                Some(code) => eval_source = Some(code),
                 None => die(2, "-e expects code"),
             }
         } else if matches!(a.as_str(), "install" | "i" | "add" | "remove" | "rm")
@@ -209,7 +201,7 @@ fn main() -> ExitCode {
             force_repl = true;
         } else if a == "-h" || a == "--help" {
             println!(
-                "usage: lumen-cli [--deno [--allow-env=KEY,...] [--allow-read=PATH,...]] [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
+                "usage: lumen-cli [--allow-env=KEY,...] [--allow-read=PATH,...] [repl | file.js [args...] | -e code] [--tier=interp|bytecode|jit] [--test-update-snapshots]\n       {}\n       {}", standalone::USAGE, pm::USAGE
             );
             return ExitCode::SUCCESS;
         } else if a == "-v" || a == "--version" {
@@ -222,15 +214,17 @@ fn main() -> ExitCode {
         }
     }
 
-    if deno {
-        options.args = args.collect();
-        if eval_source.is_some() {
-            if let Some(index) = options.args.iter().position(|a| a == "--") {
-                options.args.remove(index);
-            }
-        }
-        lumen_runtime::enable_deno(options);
+    if eval_source.is_some() {
+        // For eval the first positional argument belongs to the program.
+        options.args.extend(file.take());
     }
+    options.args.extend(args);
+    if eval_source.is_some() {
+        if let Some(index) = options.args.iter().position(|a| a == "--") {
+            options.args.remove(index);
+        }
+    }
+    lumen_runtime::configure_deno(options);
     let mut runtime = start_runtime(tier);
     if eval_source.is_some() || file.is_some() || (!force_repl && !std::io::stdin().is_terminal()) {
         runtime.throw_unhandled_rejections();

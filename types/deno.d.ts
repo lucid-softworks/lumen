@@ -1,4 +1,4 @@
-// Include only in programs run with lumen-cli --deno.
+// Global Deno compatibility APIs available in Lumen.
 declare namespace Deno {
   const args: string[];
   const version: { deno: "2.5.6"; lumen: string };

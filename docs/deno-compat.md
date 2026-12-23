@@ -1,11 +1,11 @@
 # Deno namespace compatibility
 
 The [inventory](deno-inventory.md) tracks the [Deno API reference](https://docs.deno.com/api/deno/)
-against Deno 2.5.6 on Linux x86-64. By default Lumen exposes no Deno namespace
-in CommonJS, ES modules, CLI evaluation or module workers. Both
-`typeof Deno === "undefined"` and `!("Deno" in globalThis)` hold in all four.
-Use `lumen-cli --deno app.mjs arg` or `lumen-cli --deno -e 'console.log(Deno.args)' arg`
-to opt in. Include [the declarations](../types/deno.d.ts) only for these programs.
+against Deno 2.5.6 on Linux x86-64. Lumen exposes `Deno` globally alongside
+`Bun` in CommonJS, ES modules, CLI evaluation and module workers. Both globals
+are writable, configurable and non-enumerable. Programs that check for `Deno`
+can now take their Deno code path. Check individual APIs before using them.
+See [the declarations](../types/deno.d.ts) for the supported subset.
 Workers inherit the entry arguments and receive their own arrays. In eval mode
 the first `--` separates positional arguments from flag-like arguments.
 `Deno.version.deno` identifies the compatibility target. `Deno.version.lumen`
@@ -14,8 +14,8 @@ so those fields are absent. Build fields come from the Lumen compilation target.
 
 | Status | Coverage |
 | --- | --- |
-| Supported | `Deno.args`, `Deno.build` with `--deno` |
-| Partial | `Deno.version`, `Deno.env.get`, `Deno.readTextFile`, `Deno.readTextFileSync`, `Deno.errors` with `--deno` |
+| Supported | `Deno.args`, `Deno.build` |
+| Partial | `Deno.version`, `Deno.env.get`, `Deno.readTextFile`, `Deno.readTextFileSync`, `Deno.errors` |
 | Missing | Other inventory entries and types. |
 | Deliberately unsupported | No exclusions have been decided. |
 
@@ -54,7 +54,7 @@ and update its status alongside the presence checks.
 
 ## Scoped reads
 
-Use `lumen-cli --deno --allow-env=HOME,LANG --allow-read=./data app.mjs`.
+Use `lumen-cli --allow-env=HOME,LANG --allow-read=./data app.mjs`.
 Without grants the three read APIs throw or reject with `Deno.errors.NotCapable`.
 Grants name individual environment variables and existing files or directories.
 Directories include descendants. Lumen resolves grants at startup and checks

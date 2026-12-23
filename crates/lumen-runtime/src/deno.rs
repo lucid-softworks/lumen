@@ -1,4 +1,4 @@
-//! CLI opt-in shared by the main realm and workers. Each realm gets fresh JS objects.
+//! Startup arguments and grants shared by the main realm and workers. Each realm gets fresh JS objects.
 use lumen_host::{CompletionSender, Ctx, Engine, TaskRegistry, Value};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -13,15 +13,15 @@ pub struct DenoOptions {
 
 static OPTIONS: OnceLock<DenoOptions> = OnceLock::new();
 
-pub fn enable_deno(options: DenoOptions) {
+pub fn configure_deno(options: DenoOptions) {
     assert!(
         OPTIONS.set(options).is_ok(),
-        "Deno compatibility already enabled"
+        "Deno arguments and grants already configured"
     );
 }
 
 pub(crate) fn install(engine: &mut Engine) {
-    let Some(options) = OPTIONS.get() else { return };
+    let options = OPTIONS.get_or_init(DenoOptions::default);
     let global = engine.global_this();
     let ctx = engine.ctx();
     let deno = Value::Obj(ctx.new_object());
