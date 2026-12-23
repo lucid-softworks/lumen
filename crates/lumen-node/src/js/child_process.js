@@ -19,8 +19,9 @@ function normalizeStdio(stdio) {
   return ["pipe", "pipe", "pipe"];
 }
 
-// env object -> array of [key, value] pairs (or undefined to inherit).
+// env object -> array of [key, value] pairs (default to this worker’s environment).
 function envPairs(env) {
+  env ??= process.env;
   if (!env || typeof env !== "object") return undefined;
   const pairs = [];
   for (const key of Object.keys(env)) {
@@ -75,6 +76,7 @@ function makeReadable(childId, which, onIpcMessage) {
   // A fork may have no stdout consumer. Wait for the pipe pump itself,
   // since Readable's end event can depend on draining ordinary output.
   if (onIpcMessage) stream._ipcDone = pump;
+  else stream._pumpDone = pump;
   return pipeHandle(stream, childId, which);
 }
 
@@ -224,7 +226,11 @@ function collect(child, encoding, callback) {
     callback(null, asText(stdout), asText(stderr));
   };
   child.on("error", (e) => finish(e));
-  child.on("close", (code) => finish(null, code));
+  // A fast child can exit before the native pipe reads deliver their final chunks.
+  child.on("close", (code) => {
+    Promise.all([child.stdout?._pumpDone, child.stderr?._pumpDone])
+      .then(() => finish(null, code), finish);
+  });
 }
 
 function exec(command, options, callback) {
