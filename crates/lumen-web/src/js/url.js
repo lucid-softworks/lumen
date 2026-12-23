@@ -74,6 +74,9 @@ class URLSearchParams {
           this._list.push(tuple);
         }
       }
+    } else {
+      // The USVString branch uses ToString, which throws for Symbols.
+      this._list = formDecode(`${init}`);
     }
   }
   _changed() {
