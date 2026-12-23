@@ -13226,6 +13226,48 @@ fn atomics_wait_async() {
 }
 
 #[test]
+fn dataview_metadata_after_resize_and_detach() {
+    assert_eq!(
+        run(r#"
+            const b = new ArrayBuffer(8, {maxByteLength: 8});
+            const fixed = new DataView(b, 4, 2);
+            const tracking = new DataView(b, 4);
+            function metadata() {
+                return [fixed.byteLength, fixed.byteOffset,
+                        tracking.byteLength, tracking.byteOffset].join(',');
+            }
+            b.resize(2);
+            const outside = metadata();
+            b.resize(4);
+            const boundary = metadata();
+            b.resize(8);
+            const restored = metadata();
+            b.transfer();
+            [outside, boundary, restored, metadata()].join('/')
+        "#),
+        "0,0,0,0/0,0,0,4/2,4,4,4/0,0,0,0"
+    );
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+                const v = new DataView(b, 4);
+                b.resize(2);
+                v.setUint8(0, 1)"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8);
+                const v = new DataView(b, 4);
+                b.transfer();
+                v.getUint8(0)"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
 fn dataview_length_tracking_and_toprimitive() {
     // A length-tracking DataView over a resizable buffer follows the buffer's current length.
     assert_eq!(
