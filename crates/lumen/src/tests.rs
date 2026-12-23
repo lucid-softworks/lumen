@@ -17869,6 +17869,48 @@ fn dynamic_import_does_not_preempt_dfs_order() {
     );
 }
 
+#[test]
+fn dynamic_import_of_member_of_errored_cycle_rejects() {
+    // Evaluate() redirects an already evaluated module to its [[CycleRoot]]. Here b, c and a
+    // form a top-level-await cycle: a and c fulfill their own bodies before b throws, so a
+    // later import of c must still reject with the error recorded on the cycle root b.
+    let files: Vec<(String, String)> = [
+        ("main", r#"import "b"; import "x";"#),
+        (
+            "b",
+            r#"import "c"; await Promise.resolve(); throw new Error("async error in B");"#,
+        ),
+        ("c", r#"import "a"; await Promise.resolve();"#),
+        ("a", r#"import "b"; await Promise.resolve();"#),
+        ("x", r#"import "a"; await Promise.resolve();"#),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let table = files.clone();
+    let loader = move |spec: &str, _referrer: &str| table.iter().find(|(k, _)| k == spec).cloned();
+    let mut engine = Engine::new();
+    match engine
+        .eval_module(&files[0].1, &files[0].0, loader)
+        .expect("parse")
+    {
+        Completion::Throw { message, .. } => assert_eq!(message, "async error in B"),
+        Completion::Value(v) => panic!("entry should reject, got {v}"),
+    }
+    engine
+        .eval(
+            r#"import("c").then(
+                 () => { globalThis.outcome = "fulfilled"; },
+                 (e) => { globalThis.outcome = e.message; });"#,
+            false,
+        )
+        .expect("parse");
+    match engine.eval("globalThis.outcome", false).expect("read") {
+        Completion::Value(v) => assert_eq!(v, "async error in B"),
+        Completion::Throw { name, message } => panic!("read threw {name}: {message}"),
+    }
+}
+
 // ---- import attributes: `with { type: "text" }` (TC39 proposal-import-text, stage 3) ----
 
 #[test]
