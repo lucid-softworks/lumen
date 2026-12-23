@@ -5,13 +5,14 @@ import { handleClaims } from './issue-claims.mjs';
 const user = { id: 1, login: 'Alice', type: 'User' };
 const other = { id: 2, login: 'Bob', type: 'User' };
 const repository = { owner: { login: 'org' }, name: 'repo', default_branch: 'main' };
-const label = 'claimed by @alice';
+const label = 'claimed';
 const pr = { number: 99, user, base: { ref: 'main' } };
 
 function fixture() {
   const issues = Array.from({ length: 10 }, (_, number) =>
     ({ number, state: 'open', labels: [], assignees: [] }));
   const comments = [];
+  let nextCommentId = 1;
   const api = {
     get: ({ issue_number }) => ({ data: issues[issue_number] }),
     addAssignees({ issue_number, assignees }) {
@@ -24,22 +25,35 @@ function fixture() {
       issue.assignees = issue.assignees.filter(person => !assignees.includes(person.login));
     },
     getLabel() { throw Object.assign(new Error('Missing label'), { status: 404 }); },
-    createLabel: ({ name }) => assert.equal(name, label),
+    createLabel: ({ name }) => assert.ok(['claimed', 'unclaimed'].includes(name)),
     addLabels: ({ issue_number, labels }) => issues[issue_number].labels.push({ name: labels[0] }),
     removeLabel({ issue_number, name }) {
       const issue = issues[issue_number];
       issue.labels = issue.labels.filter(label => label.name !== name);
     },
-    createComment: comment => comments.push(comment),
+    listComments() {},
+    createComment: comment => comments.push({ ...comment, user: { login: 'github-actions[bot]' }, id: nextCommentId++ }),
+    deleteComment({ comment_id }) {
+      const index = comments.findIndex(comment => comment.id === comment_id);
+      assert.ok(index >= 0);
+      comments.splice(index, 1);
+    },
   };
   const github = {
     rest: { issues: api },
     paginate: {
-      async *iterator(_, { state, assignee, labels }) {
+      async *iterator(method, { state, assignee, labels, issue_number }) {
+        if (method === api.listComments) {
+          for (const comment of comments) {
+            if (comment.issue_number === issue_number) yield { data: [comment] };
+          }
+          return;
+        }
         for (const issue of issues) {
           if (issue.state !== state) continue;
-          if (assignee ? issue.assignees.some(a => a.login === assignee)
-            : issue.labels.some(l => l.name === labels)) yield { data: [issue] };
+          if (labels && !issue.labels.some(l => l.name === labels)) continue;
+          if (assignee === 'none' ? issue.assignees.length : !issue.assignees.some(a => a.login === assignee)) continue;
+          yield { data: [issue] };
         }
       },
     },
@@ -103,19 +117,24 @@ test('fallback reserves the fifth slot and can be upgraded or released', async (
   await run({ pull_request: pr });
   assert.deepEqual(issues[1].labels, [{ name: label }]);
   await command('/unclaim', other);
-  assert.equal(issues[1].labels.length, 1);
+  assert.deepEqual(issues[1].labels, [{ name: label }]);
+  assert.match(comments[0].body, /Claimed by @Alice/);
   api.addAssignees = assign;
   await command('/claim');
-  assert.deepEqual(issues[1].labels, []);
+  assert.deepEqual(issues[1].labels, [{ name: label }]);
+  assert.ok(!comments.some(comment => comment.issue_number === 1));
   assert.deepEqual(issues[1].assignees, [user]);
   await command('/unclaim');
-  issues[3].labels.push({ name: label });
+  assert.deepEqual(issues[1].labels, [{ name: 'unclaimed' }]);
+  api.addAssignees = () => ({ data: issues[1] });
   await command('/claim');
+  api.addAssignees = assign;
+  await run({ pull_request: pr });
   assert.match(comments.at(-1).body, /5 open issues/);
   assert.deepEqual(issues[1].assignees, []);
-  issues[1].labels.push({ name: label });
   await command('/unclaim');
-  assert.deepEqual(issues[1].labels, []);
+  assert.deepEqual(issues[1].labels, [{ name: 'unclaimed' }]);
+  assert.ok(!comments.some(comment => comment.issue_number === 1));
 });
 
 test('a rejected assignment reserves the issue, while API outages fail the run', async () => {
@@ -128,4 +147,50 @@ test('a rejected assignment reserves the issue, while API outages fail the run',
   assert.deepEqual(issues[1].labels, [{ name: label }]);
   await command('/claim', other);
   assert.deepEqual(issues[1].labels, [{ name: label }]);
+});
+
+test('open, assign and release keep one status label and preserve other labels', async () => {
+  const { issues, run, command } = fixture();
+  const issue = issues[1];
+  issue.labels.push({ name: 'bug' });
+  await run({ issue, action: 'opened' });
+  await run({ issue, action: 'reopened' });
+  assert.deepEqual(issue.labels, [{ name: 'bug' }, { name: 'unclaimed' }]);
+  await command('/claim');
+  assert.deepEqual(issue.labels, [{ name: 'bug' }, { name: 'claimed' }]);
+  issue.assignees.push(other);
+  await command('/unclaim');
+  assert.deepEqual(issue.labels, [{ name: 'bug' }, { name: 'claimed' }]);
+  issue.assignees = [];
+  await run({ issue, action: 'unassigned' });
+  assert.deepEqual(issue.labels, [{ name: 'bug' }, { name: 'unclaimed' }]);
+  issue.assignees.push(other);
+  await run({ issue, action: 'assigned' });
+  assert.deepEqual(issue.labels, [{ name: 'bug' }, { name: 'claimed' }]);
+});
+
+test('copied comments cannot take over a reservation', async () => {
+  const { issues, comments, command, api, run } = fixture();
+  api.addAssignees = () => ({ data: issues[1] });
+  await command('/claim');
+  comments.push({ issue_number: 1, user: other, body: '<!-- lumen-claim:2 -->' });
+  await command('/unclaim', other);
+  assert.deepEqual(issues[1].labels, [{ name: label }]);
+  await run({ issue: issues[1], action: 'reopened' });
+  assert.deepEqual(issues[1].labels, [{ name: label }]);
+  issues[1].assignees.push(other);
+  await run({ issue: issues[1], action: 'assigned' });
+  assert.deepEqual(comments.map(comment => comment.user), [other]);
+  issues[1].assignees = [];
+  await run({ issue: issues[1], action: 'unassigned' });
+  assert.deepEqual(issues[1].labels, [{ name: 'unclaimed' }]);
+});
+
+test('another contributor’s reservation does not consume the fifth slot', async () => {
+  const { issues, command, api } = fixture();
+  for (const issue of issues.slice(6)) issue.assignees.push(user);
+  issues[3].labels.push({ name: label });
+  api.createComment({ issue_number: 3, body: '<!-- lumen-claim:2 -->' });
+  await command('/claim');
+  assert.deepEqual(issues[1].assignees, [user]);
 });
