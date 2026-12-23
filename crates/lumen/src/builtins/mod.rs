@@ -9067,13 +9067,11 @@ pub(crate) fn nf_string_concat(
     Ok(Value::Str(s))
 }
 
+/// RequireObjectCoercible(this), then ToString(this). String wrappers take the generic path:
+/// their `@@toPrimitive`, `toString` and `valueOf` are observable and can be overridden.
 fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value> {
     match this {
         Value::Str(s) => Ok(s.clone()),
-        Value::Obj(o) => match &o.borrow().exotic {
-            Exotic::StrWrap(s) => Ok((**s).clone()),
-            _ => ab(i.to_string(this)),
-        },
         // String.prototype methods RequireObjectCoercible(this): null/undefined → TypeError.
         Value::Undefined | Value::Null => Err(i.make_error(
             "TypeError",
