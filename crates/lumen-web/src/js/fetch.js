@@ -703,9 +703,10 @@ function fetch(input, init = {}) {
       };
       const decode = value => typeof value === "string" ? value : new TextDecoder().decode(value);
       try {
-        const url = new URL(request.url);
+        // A dispatcher receives the request target on the wire, including any empty query.
+        const { origin, path, query } = __url.parse(request.url, undefined);
         dispatcher.dispatch({
-          origin: url.origin, path: url.pathname + url.search, method: request.method,
+          origin, path: path + query, method: request.method,
           headers: headerPairs.flat(), body: bodyBytes,
         }, {
           onConnect(abort) {

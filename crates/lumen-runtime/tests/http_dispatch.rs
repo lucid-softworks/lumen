@@ -7,6 +7,7 @@ fn http_dispatch() {
             r#"
             import { createServer } from "node:http";
             const server = createServer((req, res) => {
+                if (req.url.startsWith("/echo-target")) return res.end(req.url);
                 if (req.url === "/bytes") {
                     const pos = req.rawHeaders.indexOf("x-test");
                     if (pos < 0 || req.rawHeaders[pos + 1] !== "yes" || req.headers["x-test"] !== "yes")
@@ -31,6 +32,10 @@ fn http_dispatch() {
             try {
                 const url = "http://127.0.0.1:" + server.address().port;
                 if (await (await fetch(url)).text() !== "ok") throw Error("sync response");
+                for (const target of ["/echo-target", "/echo-target?", "/echo-target?x"]) {
+                    if (await (await fetch(url + target)).text() !== target)
+                        throw Error("lost request target " + target);
+                }
                 const bytes = await fetch(url + "/bytes", {headers: {"X-Test": "yes"}});
                 if (await bytes.text() !== "ab") throw Error("response snapshot");
                 if (await (await fetch(url + "/many")).text() !== "onetwo") throw Error("chunks");

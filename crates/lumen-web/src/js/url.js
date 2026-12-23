@@ -243,14 +243,14 @@ class URL {
     this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
-    return this._c.query;
+    return this._c.query.length > 1 ? this._c.query : "";
   }
   set search(v) {
     v = String(v);
     this._recompose({ query: v === "" || v.startsWith("?") ? v : `?${v}` });
   }
   get hash() {
-    return this._c.fragment;
+    return this._c.fragment.length > 1 ? this._c.fragment : "";
   }
   set hash(v) {
     v = String(v);
