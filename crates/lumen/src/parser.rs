@@ -1126,7 +1126,7 @@ impl<'a> Parser<'a> {
                     return self.err("private names cannot be used as binding identifiers");
                 }
                 // In strict mode `eval`/`arguments` and the strict-reserved words can't be bound.
-                if self.strict && is_strict_reserved_binding(&name) {
+                if self.strict && is_strict_reserved_binding(name) {
                     return self.err(format!(
                         "'{name}' cannot be used as a binding in strict mode"
                     ));

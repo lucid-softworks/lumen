@@ -2916,10 +2916,10 @@ impl ReInput for &[u8] {
             // SSE2 is baseline on x86-64. Every unaligned load is wholly
             // contained in its chunk, including the last full vector.
             use std::arch::x86_64::*;
-            let mut blocks = bytes.chunks_exact(16);
+            let (blocks, tail) = bytes.as_chunks::<16>();
             unsafe {
                 let needle = _mm_set1_epi8(byte as i8);
-                for (index, block) in blocks.by_ref().enumerate() {
+                for (index, block) in blocks.iter().enumerate() {
                     let input = _mm_loadu_si128(block.as_ptr().cast());
                     let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(input, needle));
                     if mask != 0 {
@@ -2927,15 +2927,14 @@ impl ReInput for &[u8] {
                     }
                 }
             }
-            let tail = blocks.remainder();
             (from + bytes.len() - tail.len(), tail)
         };
         let repeated = u64::from_ne_bytes([byte; 8]);
         let low_bits = 0x0101_0101_0101_0101u64;
         let high_bits = 0x8080_8080_8080_8080u64;
-        let mut chunks = bytes.chunks_exact(8);
-        for (chunk_index, chunk) in chunks.by_ref().enumerate() {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let word = u64::from_ne_bytes(*chunk);
             let different = word ^ repeated;
             if different.wrapping_sub(low_bits) & !different & high_bits != 0 {
                 if let Some(offset) = chunk.iter().position(|candidate| *candidate == byte) {
@@ -2943,10 +2942,8 @@ impl ReInput for &[u8] {
                 }
             }
         }
-        let tail_start = from + bytes.len() - chunks.remainder().len();
-        chunks
-            .remainder()
-            .iter()
+        let tail_start = from + bytes.len() - tail.len();
+        tail.iter()
             .position(|candidate| *candidate == byte)
             .map(|offset| tail_start + offset)
     }

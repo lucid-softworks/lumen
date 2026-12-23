@@ -150,7 +150,7 @@ impl Session {
         let end = flags & 1 != 0;
         let size = data.len() as u32;
         if matches!(kind, 0 | 1) {
-            if id == 0 || id % 2 == 0 || id >= self.next {
+            if id == 0 || id.is_multiple_of(2) || id >= self.next {
                 return Err("invalid response stream");
             }
             if flags & 8 != 0 {
@@ -216,13 +216,13 @@ impl Session {
             3 if id != 0 && size == 4 => {
                 self.streams.remove(&id);
             }
-            4 if id == 0 && size % 6 == 0 => {
+            4 if id == 0 && size.is_multiple_of(6) => {
                 if end {
                     if size != 0 {
                         return Err("invalid SETTINGS ACK");
                     }
                 } else {
-                    for pair in data.chunks_exact(6) {
+                    for pair in data.as_chunks::<6>().0 {
                         if pair[..2] == [0, 3] {
                             self.limit = u32::from_be_bytes(pair[2..].try_into().unwrap()) as usize;
                             if self.limit == 0 {

@@ -86,13 +86,16 @@ for (const mode of ["exhaust", "break", "throw"]) {
 }
 
 export default "Dir lifecycle passed";
-"#.replace("FIXTURE_DIR", &format!("{:?}", dir.to_string_lossy()));
+"#
+    .replace("FIXTURE_DIR", &format!("{:?}", dir.to_string_lossy()));
     let result = {
         let mut runtime = Runtime::new();
-        runtime.eval_module(&source, "fs-dir-close.mjs").map(|mut module| {
-            matches!(module.get("default").unwrap(), Value::Str(value)
+        runtime
+            .eval_module(&source, "fs-dir-close.mjs")
+            .map(|mut module| {
+                matches!(module.get("default").unwrap(), Value::Str(value)
                 if &*value == "Dir lifecycle passed")
-        })
+            })
     };
 
     std::fs::remove_dir_all(&dir).unwrap();

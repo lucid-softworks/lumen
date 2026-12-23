@@ -153,6 +153,10 @@ struct AcceptTaskResult {
     outcome: AcceptOutcome,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Pass the accepted request inline without an allocation per connection"
+)]
 enum AcceptOutcome {
     /// A parsed request plus the still-open socket to answer on.
     Request(Accepted),

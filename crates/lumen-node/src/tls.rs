@@ -25,7 +25,6 @@ fn op_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .to_string();
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -128,7 +127,6 @@ fn op_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .to_string();
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(3).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -241,7 +239,6 @@ fn op_listen(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         .ok_or_else(|| ctx.make_error("TypeError", "TLS server private key must be bytes"))?;
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(4).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)

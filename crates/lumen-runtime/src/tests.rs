@@ -282,7 +282,10 @@ fn event_remove_all_notifies_for_symbol_listeners() {
         console.log(bus.eventNames().length);
         "#,
     );
-    assert_eq!(out.lines(), ["true", "plain, symbol last, symbol first", "0"]);
+    assert_eq!(
+        out.lines(),
+        ["true", "plain, symbol last, symbol first", "0"]
+    );
     assert!(err.lines().is_empty());
 }
 
@@ -585,13 +588,7 @@ fn node_timers_immediate_dispose_cancels_callback() {
         setImmediate((tag) => console.log(tag), "kept");
         "#,
     );
-    assert_eq!(
-        out.lines(),
-        [
-            "dispose true",
-            "kept",
-        ]
-    );
+    assert_eq!(out.lines(), ["dispose true", "kept",]);
     assert!(err.lines().is_empty());
 }
 
@@ -1512,7 +1509,12 @@ fn web_event_redispatch_resets_propagation() {
     );
     assert_eq!(
         out.lines(),
-        ["first", "first result false", "second", "second result false true"]
+        [
+            "first",
+            "first result false",
+            "second",
+            "second result false true"
+        ]
     );
     assert!(err.lines().is_empty());
 }
@@ -2703,7 +2705,8 @@ fn node_buffer_base64_matches_node() {
     let (mut rt, out, _err) = test_runtime();
     // Generated with Node 24.22.2: short tails, padding, junk, URL-safe alphabet,
     // non-ASCII UTF-16 units and deterministic randomized malformed strings.
-    let source = format!(r#"
+    let source = format!(
+        r#"
         const cases = {};
         for (const [input, expected] of cases) {{
             for (const encoding of ['base64', 'base64url']) {{
@@ -2717,7 +2720,9 @@ fn node_buffer_base64_matches_node() {
         const copy=Buffer.from(source.toString('base64'), 'base64');
         if (!copy.equals(source)) throw new Error('large base64 round trip');
         console.log('passed');
-    "#, include_str!("fixtures/buffer-base64.json"));
+    "#,
+        include_str!("fixtures/buffer-base64.json")
+    );
     eval_ok(&mut rt, &source);
     assert_eq!(out.lines(), ["passed"]);
 }
@@ -3358,8 +3363,12 @@ fn posix_normalize_and_join_match_node_vectors() {
 #[test]
 fn posix_resolve_and_dirname_match_node_vectors() {
     let (mut rt, out, _) = test_runtime();
-    eval_ok(&mut rt, concat!(
-        "const cases=", include_str!("fixtures/path-resolve-dirname.json"), r#";
+    eval_ok(
+        &mut rt,
+        concat!(
+            "const cases=",
+            include_str!("fixtures/path-resolve-dirname.json"),
+            r#";
         const p=require('node:path').posix, assert=require('node:assert').strict;
         const cwd=process.cwd;
         process.cwd=()=>cases.cwd;
@@ -3383,7 +3392,9 @@ fn posix_resolve_and_dirname_match_node_vectors() {
         assert.equal(thrown,'cwd');
         process.cwd=cwd;
         console.log('ok');
-    "#));
+    "#
+        ),
+    );
     assert_eq!(out.lines(), ["ok"]);
 }
 

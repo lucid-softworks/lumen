@@ -1465,9 +1465,9 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Property {
-        let meta = (writable as usize) * PROP_WRITABLE
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+        let meta = ((writable as usize) * PROP_WRITABLE)
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         Property {
             packed: PackedValue::pack(value),
             meta,
@@ -1481,8 +1481,8 @@ impl Property {
         configurable: bool,
     ) -> Property {
         let flags = PROP_ACCESSOR
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         let ptr = Box::into_raw(Box::new(Accessors { get, set })) as usize;
         debug_assert_eq!(ptr & PROP_FLAG_MASK, 0);
         Property {

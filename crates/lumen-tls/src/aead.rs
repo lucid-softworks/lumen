@@ -64,7 +64,7 @@ impl Mode {
             key.len() == 16
                 && (7..=13).contains(&iv.len())
                 && (4..=16).contains(&tag_len)
-                && tag_len % 2 == 0
+                && tag_len.is_multiple_of(2)
         } else {
             key.len() == 32 && (1..=15).contains(&iv.len()) && (1..=16).contains(&tag_len)
         };

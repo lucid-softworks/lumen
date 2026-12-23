@@ -1210,9 +1210,7 @@ pub(crate) fn literal_split_dependencies(i: &Interp) -> Option<()> {
             .get("constructor")
             .filter(|property| !property.accessor())
             .map(Property::value)
-            .is_some_and(
-                |value| matches!(value, Value::Obj(ref found) if Rc::ptr_eq(found, &ctor)),
-            );
+            .is_some_and(|value| matches!(value, Value::Obj(ref found) if Rc::ptr_eq(found, ctor)));
         if !split_ok || !constructor_ok {
             return None;
         }
@@ -1230,7 +1228,7 @@ pub(crate) fn literal_split_dependencies(i: &Interp) -> Option<()> {
             .filter(|property| !property.accessor())
             .map(Property::value)
             .is_some_and(
-                |value| matches!(value, Value::Obj(ref found) if Rc::ptr_eq(found, &proto)),
+                |value| matches!(value, Value::Obj(ref found) if Rc::ptr_eq(found, proto)),
             );
         if !species_ok || !prototype_ok {
             return None;

@@ -477,7 +477,7 @@ fn string_boundary(input: &[u8]) -> Option<usize> {
             let quote = _mm_set1_epi8(b'"' as i8);
             let slash = _mm_set1_epi8(b'\\' as i8);
             let control = _mm_set1_epi8(31);
-            for chunk in input.chunks_exact(16) {
+            for chunk in input.as_chunks::<16>().0 {
                 let bytes = _mm_loadu_si128(chunk.as_ptr().cast());
                 let special =
                     _mm_or_si128(_mm_cmpeq_epi8(bytes, quote), _mm_cmpeq_epi8(bytes, slash));
