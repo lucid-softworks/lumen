@@ -363,22 +363,27 @@ pub(crate) fn proxy_own_keys(
         }
         // Invariants relative to the target's own keys / extensibility.
         if let Value::Obj(t) = target {
-            let extensible = t.borrow().extensible;
-            let target_keys: Vec<(String, bool)> = t
-                .borrow()
-                .props
-                .keys()
-                .into_iter()
-                .map(|k| {
-                    let conf = t
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.configurable())
-                        .unwrap_or(true);
-                    (k.to_string(), conf)
-                })
-                .collect();
+            let extensible = js_is_extensible(i, target)?;
+            let keys = if let Some((t2, h2)) = proxy_pair(i, target) {
+                proxy_own_keys(i, &t2, &h2)?
+            } else {
+                ordinary_own_keys_ordered(i, t)
+                    .into_iter()
+                    .map(|k| i.sym_from_key(&k).unwrap_or_else(|| Value::from_string(k)))
+                    .collect()
+            };
+            let mut target_keys = Vec::with_capacity(keys.len());
+            for key in keys {
+                let k = ab(i.to_property_key(&key))?;
+                let desc = own_property_descriptor(i, t, &k)?;
+                let configurable = if matches!(desc, Value::Undefined) {
+                    true
+                } else {
+                    let flag = ab(i.get_member(&desc, "configurable"))?;
+                    i.to_boolean(&flag)
+                };
+                target_keys.push((k, configurable));
+            }
             for (tk, conf) in &target_keys {
                 if !conf && !result_set.contains(tk.as_str()) {
                     return Err(i.make_error(
