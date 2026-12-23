@@ -607,7 +607,23 @@ function fetch(input, init = {}) {
     // Set transport defaults on fetch's private Request, not the caller's Headers.
     if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
     request.headers.set("sec-fetch-mode", request[kRequestMode]);
-    const headerPairs = request.headers._pairs();
+    let headerPairs = request.headers._pairs();
+    const names = init?.[Symbol.for("lumen.http.headerNames")];
+    if (names) {
+      // Node preserves insertion order and spelling. Keep values from the
+      // validated Request and leave the public Headers iterator sorted.
+      const remaining = new Map(headerPairs);
+      headerPairs = [];
+      for (const original of names) {
+        const name = String(original);
+        const key = normalizeHeaderName(name);
+        if (remaining.has(key)) {
+          headerPairs.push([name, remaining.get(key)]);
+          remaining.delete(key);
+        }
+      }
+      headerPairs.push(...remaining);
+    }
     let bodyBytes;
     try {
       request._materialize(); // drain a deferred stream body now that we're actually sending

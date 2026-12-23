@@ -576,6 +576,7 @@ class ClientRequest extends OutgoingMessage {
         signal: this._controller.signal,
         redirect: "manual",
         [Symbol.for("lumen.http.connectAddress")]: address,
+        [Symbol.for("lumen.http.headerNames")]: Array.from(this._headers.values(), h => h.name),
       });
     } catch (err) {
       this._clearTimer();
