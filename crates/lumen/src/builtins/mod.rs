@@ -7037,55 +7037,15 @@ fn install_iterator(it: &mut Interp) {
             items.push(v.clone());
             methods.push(m);
         }
-        let obj = Object::new(i.extra_protos.get("%IteratorPrototype%").cloned());
-        let items_arr = i.make_array(items);
-        let methods_arr = i.make_array(methods);
-        set_builtin(&obj, "__cc_items", items_arr);
-        set_builtin(&obj, "__cc_methods", methods_arr);
+        let obj = Object::new(i.extra_protos.get("%IteratorHelperPrototype%").cloned());
+        set_builtin(&obj, "__cc_items", i.make_array(items));
+        set_builtin(&obj, "__cc_methods", i.make_array(methods));
         set_builtin(&obj, "__cc_idx", Value::Num(0.0));
-        set_builtin(&obj, "__cc_cur", Value::Undefined);
-        set_builtin(&obj, "__cc_curnext", Value::Undefined);
-        set_builtin(&obj, "__cc_done", Value::Bool(false));
-        i.def_method(&obj, "next", 0, concat_next);
-        // return() closes the currently-open inner iterator (once), then reports done.
-        i.def_method(&obj, "return", 0, |i, this, _a| {
-            let running = ab(i.get_member(&this, "__cc_running"))?;
-            if i.to_boolean(&running) {
-                return Err(
-                    i.make_error("TypeError", "Iterator.concat iterator is already running")
-                );
-            }
-            let done = ab(i.get_member(&this, "__cc_done"))?;
-            if !i.to_boolean(&done) {
-                let o = this.as_obj().unwrap().clone();
-                let cur = ab(i.get_member(&this, "__cc_cur"))?;
-                if matches!(cur, Value::Obj(_)) {
-                    let started = ab(i.get_member(&this, "__cc_gstarted"))?;
-                    let started = i.to_boolean(&started);
-                    if started {
-                        // Suspended at a yield: the close runs in the executing state.
-                        set_internal(&o, "__cc_running", Value::Bool(true));
-                    } else {
-                        set_internal(&o, "__cc_done", Value::Bool(true));
-                    }
-                    let res = i.iterator_close_normal(&cur);
-                    if started {
-                        set_internal(&o, "__cc_running", Value::Bool(false));
-                        set_internal(&o, "__cc_done", Value::Bool(true));
-                    }
-                    ab(res)?;
-                } else {
-                    set_internal(&o, "__cc_done", Value::Bool(true));
-                }
-            }
-            Ok(iter_result(i, Value::Undefined, true))
-        });
-        if let Some(sym) = i.iterator_sym.clone() {
-            let itf = i.make_native("[Symbol.iterator]", 0, return_this);
-            obj.borrow_mut()
-                .props
-                .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(itf)));
-        }
+        set_builtin(&obj, "__ih_kind", Value::str("concat"));
+        set_builtin(&obj, "__ih_done", Value::Bool(false));
+        // The active source is opened lazily and replaced as each input finishes.
+        set_builtin(&obj, "__ih_src", Value::Undefined);
+        set_builtin(&obj, "__ih_next", Value::Undefined);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -7751,8 +7711,10 @@ fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value
                 ab(i.iterator_close_normal(&inner))?;
             }
             let src = ab(i.get_member(&this, "__ih_src"))?;
-            // A normal return() propagates an error from the source's return method.
-            ab(i.iterator_close_normal(&src))?;
+            // A concat helper returned before its first next() has no open source.
+            if !matches!(src, Value::Undefined) {
+                ab(i.iterator_close_normal(&src))?;
+            }
             Ok(())
         })(i);
         if started {
@@ -8249,39 +8211,9 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 }
 
 /// `Iterator.concat`'s iterator: opens each captured iterable in order and yields its values.
-fn concat_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    // GeneratorValidate: re-entering the running concat iterator throws.
-    let running = ab(i.get_member(&this, "__cc_running"))?;
-    if i.to_boolean(&running) {
-        return Err(i.make_error("TypeError", "Iterator.concat iterator is already running"));
-    }
-    let done = ab(i.get_member(&this, "__cc_done"))?;
-    if i.to_boolean(&done) {
-        return Ok(iter_result(i, Value::Undefined, true));
-    }
-    let Some(o) = this.as_obj().cloned() else {
-        return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
-    };
-    set_internal(&o, "__cc_gstarted", Value::Bool(true));
-    set_internal(&o, "__cc_running", Value::Bool(true));
-    let res = concat_step(i, this);
-    set_internal(&o, "__cc_running", Value::Bool(false));
-    let finished = match &res {
-        Err(_) => true,
-        Ok(r) => matches!(r, Value::Obj(ro) if matches!(
-            ro.borrow().props.get("done").map(|p| p.value()),
-            Some(Value::Bool(true))
-        )),
-    };
-    if finished {
-        set_internal(&o, "__cc_done", Value::Bool(true));
-    }
-    res
-}
-
 fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     loop {
-        let cur = ab(i.get_member(&this, "__cc_cur"))?;
+        let cur = ab(i.get_member(&this, "__ih_src"))?;
         if matches!(cur, Value::Undefined) {
             // Open the next item's iterator (or finish).
             let idx = ab(i.get_member(&this, "__cc_idx"))?;
@@ -8302,19 +8234,19 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 return Err(i.make_error("TypeError", "@@iterator did not return an object"));
             }
             let next = ab(i.get_member(&iter, "next"))?;
-            set_internal(this.as_obj().unwrap(), "__cc_cur", iter);
-            set_internal(this.as_obj().unwrap(), "__cc_curnext", next);
+            set_internal(this.as_obj().unwrap(), "__ih_src", iter);
+            set_internal(this.as_obj().unwrap(), "__ih_next", next);
             set_internal(
                 this.as_obj().unwrap(),
                 "__cc_idx",
                 Value::Num((idx + 1) as f64),
             );
         }
-        let cur = ab(i.get_member(&this, "__cc_cur"))?;
-        let next = ab(i.get_member(&this, "__cc_curnext"))?;
+        let cur = ab(i.get_member(&this, "__ih_src"))?;
+        let next = ab(i.get_member(&this, "__ih_next"))?;
         match step_iter_with(i, &cur, &next)? {
             Some(v) => return Ok(iter_result(i, v, false)),
-            None => set_internal(this.as_obj().unwrap(), "__cc_cur", Value::Undefined),
+            None => set_internal(this.as_obj().unwrap(), "__ih_src", Value::Undefined),
         }
     }
 }
@@ -8387,10 +8319,13 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
 }
 
 fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let src = ab(i.get_member(&this, "__ih_src"))?;
-    let inext = ab(i.get_member(&this, "__ih_next"))?;
     let kind_v = ab(i.get_member(&this, "__ih_kind"))?;
     let kind = ab(i.to_string(&kind_v))?;
+    if &*kind == "concat" {
+        return concat_step(i, this);
+    }
+    let src = ab(i.get_member(&this, "__ih_src"))?;
+    let inext = ab(i.get_member(&this, "__ih_next"))?;
     let f = ab(i.get_member(&this, "__ih_fn"))?;
     let count_v = ab(i.get_member(&this, "__ih_count"))?;
     let count = ab(i.to_number(&count_v))?;

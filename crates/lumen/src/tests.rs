@@ -12129,6 +12129,38 @@ fn boxed_bigint_wrapper() {
 }
 
 #[test]
+fn iterator_concat_inherits_helper_methods() {
+    assert_eq!(
+        run(r#"
+            const proto = Object.getPrototypeOf([].values().map(x => x));
+            const it = Iterator.concat([], [1], [2, 3]);
+            [
+                Object.getPrototypeOf(Iterator.concat()) === proto,
+                Object.getPrototypeOf(it) === proto,
+                it.next === proto.next,
+                it.return === proto.return,
+                it[Symbol.iterator] === proto[Symbol.iterator],
+                proto.next.call(it).value,
+                it.next().value,
+                proto.return.call(it).done,
+                it.next().done
+            ].join(',')
+        "#),
+        "true,true,true,true,true,1,2,true,true"
+    );
+    assert_eq!(
+        run(r#"
+            let opened = false;
+            const it = Iterator.concat({
+                [Symbol.iterator]() { opened = true; return [].values(); }
+            });
+            [it.return().done, it.next().done, opened].join(',')
+        "#),
+        "true,true,false"
+    );
+}
+
+#[test]
 fn iterator_concat_return_closes_inner() {
     // The concat result iterator's return() closes the currently-open inner iterator.
     assert_eq!(
