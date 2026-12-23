@@ -22,7 +22,7 @@ use crate::jsx;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export const …`),
+/// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export let …`),
 /// generated from the enumerable export names captured during builtin installation.
 // A disabled core name must never fall through to a package of the same name.
 pub struct BuiltinModules(pub HashMap<String, Option<String>>);
@@ -33,10 +33,8 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
     } else {
         "__m"
     };
-    let mut source = format!(
-        "const __m = globalThis.__esmBuiltin({});\nexport default {default};\n",
-        js_string_literal(name)
-    );
+    let mut source = String::new();
+    let mut refresh = String::new();
     for key in keys {
         // Match the bridge's existing ASCII IdentifierName filter. Only accepted names
         // enter the generated source; punctuation and quotes cannot inject a statement.
@@ -48,12 +46,13 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
         if !valid || key == "default" {
             continue;
         }
-        source.push_str("export const ");
-        source.push_str(&key);
-        source.push_str(" = __m[\"");
-        source.push_str(&key);
-        source.push_str("\"];\n");
+        source.push_str(&format!("export let {key};\n"));
+        refresh.push_str(&format!("{key} = __m[\"{key}\"];\n"));
     }
+    source.push_str(&format!(
+        "const __m = globalThis.__esmBuiltin({}, __m => {{\n{refresh}}});\nexport default {default};\n",
+        js_string_literal(name)
+    ));
     source
 }
 
@@ -1154,6 +1153,14 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        assert_eq!(source, "const __m = globalThis.__esmBuiltin(\"a\\\"b\");\nexport default __m;\nexport const readFileSync = __m[\"readFileSync\"];\nexport const _x = __m[\"_x\"];\nexport const $x = __m[\"$x\"];\n");
+        assert_eq!(
+            source,
+            concat!(
+                "export let readFileSync;\nexport let _x;\nexport let $x;\n",
+                "const __m = globalThis.__esmBuiltin(\"a\\\"b\", __m => {\n",
+                "readFileSync = __m[\"readFileSync\"];\n_x = __m[\"_x\"];\n$x = __m[\"$x\"];\n",
+                "});\nexport default __m;\n"
+            )
+        );
     }
 }
