@@ -1627,15 +1627,19 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     // is tagged as unit/literal around the number's own parts.
     let parts = if get_str(&o, "__nf_style") == "unit" && n.is_finite() {
         if let Some(pat) = unit_pattern_of(&o, plural) {
-            let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
-            let num_only = whole
-                .strip_prefix(pre)
-                .and_then(|s| s.strip_suffix(post))
-                .unwrap_or(&whole);
-            let mut p = unit_affix_parts(pre, true);
-            p.extend(decompose_parts(num_only, "literal", dec, grp, loc_nan(&o)));
-            p.extend(unit_affix_parts(post, false));
-            p
+            if let Some((pre, post)) = pat.split_once("{0}") {
+                let num_only = whole
+                    .strip_prefix(pre)
+                    .and_then(|s| s.strip_suffix(post))
+                    .unwrap_or(&whole);
+                let mut p = unit_affix_parts(pre, true);
+                p.extend(decompose_parts(num_only, "literal", dec, grp, loc_nan(&o)));
+                p.extend(unit_affix_parts(post, false));
+                p
+            } else {
+                // Some singular and dual forms express the quantity in the unit itself.
+                unit_affix_parts(&whole, true)
+            }
         } else {
             decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
         }
