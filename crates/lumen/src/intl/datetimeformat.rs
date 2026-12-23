@@ -1181,7 +1181,6 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     } else {
         None
     };
-    let mut ja_long_date = false;
     let mut era_emitted = false;
 
     // Long Gregorian dates in Chinese and Japanese use a numeric month
@@ -1200,9 +1199,6 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         if let Some(dd) = &day_str {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
-        }
-        if ja_locale {
-            ja_long_date = true;
         }
     } else if dcal == "japanese"
         && ja_locale
@@ -1232,7 +1228,6 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
         }
-        ja_long_date = true;
     } else if named_month {
         if let Some(m) = &month_str {
             parts.push(("month", m.clone()));
@@ -1316,7 +1311,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     if ja_locale {
         if let Some(name) = weekday_name {
             if have_date {
-                if ja_long_date || get("__dtf_weekday").as_deref() == Some("long") {
+                if get("__dtf_weekday").as_deref() == Some("long") {
                     parts.push(("weekday", name.to_string()));
                 } else {
                     lit(&mut parts, "(");
