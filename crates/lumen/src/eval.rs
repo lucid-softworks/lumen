@@ -6002,23 +6002,13 @@ impl Interp {
                         }
                         return Ok(Value::Bool(false));
                     }
-                    if let Some(wobj @ Value::Obj(o)) = &with_obj {
+                    if let Some(wobj @ Value::Obj(_)) = &with_obj {
                         // @@unscopables-blocked names skip this scope entirely; a present
                         // binding deletes via the object's [[Delete]] (own property only —
                         // an inherited one is untouched and reports true per OrdinaryDelete).
-                        let (wobj, o) = (wobj.clone(), o.clone());
-                        if self.with_has_binding(&wobj, name)? {
-                            let configurable = o
-                                .borrow()
-                                .props
-                                .get(name)
-                                .map(|p| p.configurable())
-                                .unwrap_or(true);
-                            if configurable {
-                                o.borrow_mut().props.remove(name);
-                                return Ok(Value::Bool(true));
-                            }
-                            return Ok(Value::Bool(false));
+                        // `with` exists only in sloppy code, so a refused delete never throws.
+                        if self.with_has_binding(wobj, name)? {
+                            return self.delete_prop_with(wobj, name, false);
                         }
                     }
                     cur = parent;
