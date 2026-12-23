@@ -75,6 +75,7 @@ class Blob {
   stream() {
     const bytes = this[kBlobBytes];
     return new ReadableStream({
+      type: "bytes",
       start(controller) {
         if (bytes.length) controller.enqueue(bytes.slice());
         controller.close();
