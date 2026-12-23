@@ -728,6 +728,45 @@ pub(crate) fn has_own_property_trapped(
     Ok(matches!(v, Value::Obj(o) if o.borrow().props.contains(key)))
 }
 
+/// `[[GetOwnProperty]]` as a descriptor object (or undefined), through the exotic behavior of
+/// mapped arguments, typed arrays, proxies, and module namespaces.
+fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
+    // A mapped arguments index reports the live parameter value.
+    if let Some(v) = i.mapped_arg_value(Rc::as_ptr(o) as usize, key) {
+        if let Some(p) = o.borrow_mut().props.get_mut(key) {
+            p.set_value(v);
+        }
+    }
+    // A TypedArray canonical numeric index is an own data property reading from the buffer; a
+    // canonical-but-out-of-range index has no own property (a non-canonical key like "1.0" or
+    // "+1" is an ordinary property, handled below).
+    if let Some(info) = ta_info(i, o) {
+        if i.canonical_numeric_index(key).is_some() {
+            return Ok(match i.ta_index_kind(&info, key) {
+                TaIndex::Element(idx) => {
+                    let val = i.ta_read(&info, idx);
+                    descriptor_from_prop(i, Property::data(val, true, true, true))
+                }
+                _ => Value::Undefined,
+            });
+        }
+    }
+    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
+        return proxy_gopd_value(i, &target, &handler, key);
+    }
+    let ptr = Rc::as_ptr(o) as usize;
+    if i.is_namespace(ptr) {
+        if let Some(res) = i.namespace_own_property(ptr, key) {
+            return Ok(descriptor_from_prop(i, ab(res)?));
+        }
+    }
+    let prop = o.borrow().props.get(key).cloned();
+    match prop {
+        None => Ok(Value::Undefined),
+        Some(p) => Ok(descriptor_from_prop(i, p)),
+    }
+}
+
 pub(crate) fn proxy_gopd_value(
     i: &mut Interp,
     target: &Value,
@@ -739,16 +778,10 @@ pub(crate) fn proxy_gopd_value(
     }
     let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
     if matches!(trap, Value::Undefined | Value::Null) {
-        if let Some((t2, h2)) = proxy_pair(i, target) {
-            return proxy_gopd_value(i, &t2, &h2, key);
-        }
-        if let Value::Obj(t) = target {
-            let prop = t.borrow().props.get(key).cloned();
-            return Ok(prop
-                .map(|p| descriptor_from_prop(i, p))
-                .unwrap_or(Value::Undefined));
-        }
-        return Ok(Value::Undefined);
+        return match target {
+            Value::Obj(t) => own_property_descriptor(i, t, key),
+            _ => Ok(Value::Undefined),
+        };
     }
     if !trap.is_callable() {
         return Err(i.make_error(
@@ -4052,40 +4085,7 @@ fn install_object(it: &mut Interp) {
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
         }
-        // A mapped arguments index reports the live parameter value.
-        if let Some(v) = i.mapped_arg_value(Rc::as_ptr(&o) as usize, &key) {
-            if let Some(p) = o.borrow_mut().props.get_mut(&key) {
-                p.set_value(v);
-            }
-        }
-        // A TypedArray canonical numeric index is an own data property reading from the buffer; a
-        // canonical-but-out-of-range index has no own property (a non-canonical key like "1.0" or
-        // "+1" is an ordinary property, handled below).
-        if let Some(info) = ta_info(i, &o) {
-            if i.canonical_numeric_index(&key).is_some() {
-                return Ok(match i.ta_index_kind(&info, &key) {
-                    TaIndex::Element(idx) => {
-                        let val = i.ta_read(&info, idx);
-                        descriptor_from_prop(i, Property::data(val, true, true, true))
-                    }
-                    _ => Value::Undefined,
-                });
-            }
-        }
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return proxy_gopd_value(i, &target, &handler, &key);
-        }
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                return Ok(descriptor_from_prop(i, ab(res)?));
-            }
-        }
-        let prop = o.borrow().props.get(&key).cloned();
-        match prop {
-            None => Ok(Value::Undefined),
-            Some(p) => Ok(descriptor_from_prop(i, p)),
-        }
+        own_property_descriptor(i, &o, &key)
     });
     it.def_method(&ctor, "getOwnPropertyDescriptors", 1, |i, _this, args| {
         // ToObject coerces primitives (and throws for null/undefined).

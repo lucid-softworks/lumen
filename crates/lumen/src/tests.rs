@@ -1362,6 +1362,9 @@ fn object_has_own_uses_own_property_lookup() {
                     }
                 });
                 const caught = (run) => { try { return run(); } catch (e) { return e.name; } };
+                const elements = new Proxy(new Uint8Array(1), {});
+                const hiding = { getOwnPropertyDescriptor() {} };
+                const throwing = { getOwnPropertyDescriptor() { throw new RangeError('trap'); } };
                 [
                     has(new Proxy({ a: 1 }, {}), 'a'),
                     has(new Proxy({ a: 1 }, {}), 'b'),
@@ -1371,6 +1374,15 @@ fn object_has_own_uses_own_property_lookup() {
                     has(new Uint8Array(1), 0),
                     has(new Uint8Array(1), '0'),
                     has(new Uint8Array(1), '1'),
+                    has(elements, 0),
+                    has(elements, '0'),
+                    has(elements, '1'),
+                    has(new Proxy(elements, {}), '0'),
+                    has(new Proxy(elements, {}), '1'),
+                    Object.prototype.hasOwnProperty.call(elements, '0'),
+                    Object.prototype.hasOwnProperty.call(elements, '1'),
+                    has(new Proxy(new Uint8Array(1), hiding), '0'),
+                    caught(() => has(new Proxy(new Uint8Array(1), throwing), '0')),
                     has('abc', 0),
                     has('abc', 'length'),
                     has(1, 'a'),
@@ -1388,8 +1400,9 @@ fn object_has_own_uses_own_property_lookup() {
         };
         assert_eq!(
             got,
-            "true,false,false,RangeError,x+boom,true,true,false,true,true,false,\
-             TypeError,TypeError,2"
+            "true,false,false,RangeError,x+boom,true,true,false,\
+             true,true,false,true,false,true,false,false,RangeError,\
+             true,true,false,TypeError,TypeError,2"
         );
     }
 }
