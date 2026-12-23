@@ -157,7 +157,7 @@ const JS_INIT: &str = r#"(() => {
     read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: proc.isTerminal(fd === 2),
+    ...(proc.isTerminal(fd === 2) ? { isTTY: true } : {}),
     fd,
     columns: 80,
     rows: 24,
