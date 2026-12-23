@@ -150,7 +150,9 @@
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
         if (p.startsWith("file://")) p = p.slice(7);
-        if (!(p.startsWith("/") || p.startsWith("./") || p.startsWith("../"))) {
+        const relative = p.startsWith("./") || p.startsWith("../") ||
+          (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
+        if (!relative && !pathMod.isAbsolute(p)) {
           throw new TypeError(
             "The worker script or module filename must be an absolute path or a relative path " +
               `starting with './' or '../'. Received ${JSON.stringify(p)}`,
