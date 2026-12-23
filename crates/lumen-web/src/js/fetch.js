@@ -706,6 +706,8 @@ function fetch(input, init = {}) {
       return;
     }
 
+    const env = globalThis.process?.env;
+    const proxy = env?.NODE_USE_ENV_PROXY === "1" && (env.http_proxy || env.HTTP_PROXY);
     __http.request(
       request.method,
       request.url,
@@ -729,7 +731,9 @@ function fetch(input, init = {}) {
         if (signal) signal.removeEventListener("abort", onAbort);
         reject(err instanceof Error ? err : new TypeError(String(err)));
       },
-      init?.[Symbol.for("lumen.http.connectAddress")]
+      init?.[Symbol.for("lumen.http.connectAddress")],
+      proxy,
+      proxy && (env.no_proxy ?? env.NO_PROXY ?? "")
     );
   });
 }

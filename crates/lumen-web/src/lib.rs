@@ -432,6 +432,12 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
     let headers = read_header_pairs(ctx, args.get(2).unwrap_or(&Value::Undefined))?;
+    let proxy = match (args.get(7), args.get(8)) {
+        (Some(Value::Str(proxy)), Some(Value::Str(bypass))) if !proxy.as_str().is_empty() => {
+            Some((proxy.to_string(), bypass.to_string()))
+        }
+        _ => None,
+    };
     let address = match args.get(6) {
         Some(Value::Str(ip)) => Some(
             ip.as_str()
@@ -469,6 +475,7 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
             &headers,
             body.as_deref(),
             address,
+            proxy,
         ))
     });
     Ok(Value::Undefined)
