@@ -1186,25 +1186,28 @@ fn node_url_file_path_round_trips_special_characters() {
 /// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
 #[test]
 fn node_url_file_path_imports_escaped_module_names() {
+    use std::fs;
     let dir = TempDir::new("escaped-import");
-    std::fs::write(dir.path("a b.mjs"), "export default 'space';").unwrap();
-    std::fs::write(dir.path("a%20b.mjs"), "export default 'literal';").unwrap();
-    let (mut rt, out, _) = test_runtime();
-    eval_ok(
-        &mut rt,
-        &format!(
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(root.join("a%20b.mjs"), "export default 'literal';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
             r#"
-            const {{ pathToFileURL }} = require("node:url");
-            (async () => {{
-                const space = (await import(pathToFileURL({space:?}).href)).default;
-                const literal = (await import(pathToFileURL({literal:?}).href)).default;
-                console.log(space, literal);
-            }})();
+            import {{ pathToFileURL }} from "node:url";
+            const space = (await import(pathToFileURL({space:?}).href)).default;
+            const literal = (await import(pathToFileURL({literal:?}).href)).default;
+            console.log(space, literal);
             "#,
-            space = dir.path("a b.mjs"),
-            literal = dir.path("a%20b.mjs"),
+            space = root.join("a b.mjs").to_string_lossy(),
+            literal = root.join("a%20b.mjs").to_string_lossy(),
         ),
-    );
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
     assert_eq!(out.lines(), ["space literal"]);
 }
 
