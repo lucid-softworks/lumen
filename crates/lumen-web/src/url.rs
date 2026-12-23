@@ -13,6 +13,7 @@ pub(crate) struct Url {
     pub host: String,
     pub port: Option<u16>,
     pub path: String,
+    opaque_path: bool,
     pub query: String,    // includes leading '?' when non-empty
     pub fragment: String, // includes leading '#' when non-empty
 }
@@ -225,6 +226,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             host,
             port,
             path,
+            opaque_path: false,
             query: query.to_string(),
             fragment: fragment.to_string(),
         }))
@@ -232,12 +234,10 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
         Err(format!("invalid URL '{input}': special scheme without //"))
     } else {
         let (path, query, fragment) = split_query_fragment(rest);
+        let opaque_path = !path.starts_with('/');
         let mut path = path.to_owned();
         // In an opaque path, only the space immediately before '?' or '#' is escaped.
-        if !path.starts_with('/')
-            && path.ends_with(' ')
-            && (!query.is_empty() || !fragment.is_empty())
-        {
+        if opaque_path && path.ends_with(' ') && (!query.is_empty() || !fragment.is_empty()) {
             path.pop();
             path.push_str("%20");
         }
@@ -248,6 +248,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             host: String::new(),
             port: None,
             path,
+            opaque_path,
             query: query.to_string(),
             fragment: fragment.to_string(),
         }))
@@ -359,8 +360,15 @@ fn encode_path(path: &str) -> String {
     out
 }
 
-/// RFC 3986-style relative resolution against an already-parsed base.
+/// Resolve a relative reference against an already-parsed base.
 fn resolve(input: &str, base: Url) -> Result<Url, String> {
+    // An opaque base has no directory or authority for a relative reference.
+    // Only a fragment can replace the base's fragment without changing its path.
+    if base.opaque_path && !input.starts_with('#') {
+        return Err(format!(
+            "invalid URL '{input}' (relative to an opaque base)"
+        ));
+    }
     if let Some(rest) = input.strip_prefix("//") {
         // Protocol-relative: keep the scheme, reparse the rest as authority.
         return try_parse_absolute(&format!("{}://{}", base.scheme, rest))?
