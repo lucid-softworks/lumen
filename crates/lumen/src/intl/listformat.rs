@@ -123,8 +123,9 @@ fn format(i: &mut Interp, this: &Value, list: &Value, to_parts: bool) -> Result<
     let pats = data::list_patterns(lang, &kind, &style);
     let segments = assemble_segments(&parts, pats);
     if !to_parts {
+        let joined: String = segments.iter().map(|(_, s)| s.as_str()).collect();
         return Ok(Value::from_string(
-            segments.iter().map(|(_, s)| s.as_str()).collect::<String>(),
+            crate::jstr::canonicalize(&joined).unwrap_or(joined),
         ));
     }
     let arr: Vec<Value> = segments

@@ -41,10 +41,11 @@ pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
 pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     const COMMA: [&str; 4] = ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"];
     const SPACE: [&str; 4] = ["{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"];
-    // The `unit` type: narrow is space-joined everywhere; short/long is comma-joined, except a few
-    // languages (Spanish) whose `unit-long` uses the conjunction form.
+    // Most unit lists here use a space for narrow and a comma for short/long.
     if kind == "unit" {
         return match (lang, style) {
+            ("ja", "narrow") => ["{0}{1}"; 4],
+            ("ja", "short" | "long") => SPACE,
             (_, "narrow") => SPACE,
             // Spanish unit lists: the 2-item form uses "y", but 3+ item lists are comma-joined in
             // short (only `long` keeps "y" before the final item).
