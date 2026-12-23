@@ -476,6 +476,25 @@ fn template_with_comments_in_substitution() {
 }
 
 #[test]
+fn array_keys_skip_element_reads_and_observe_length_changes() {
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            const source = { length: 1, get 0() { reads++; return 42; } };
+            const keys = Array.prototype.keys.call(source);
+            if (keys.next().value !== 0 || reads !== 0) throw new Error("read element");
+            source.length = 2;
+            if (keys.next().value !== 1 || !keys.next().done) throw new Error("length");
+            if (Array.prototype.values.call(source).next().value !== 42 ||
+                Array.prototype.entries.call(source).next().value[1] !== 42 ||
+                reads !== 2) throw new Error("values and entries");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn array_methods() {
     assert_eq!(run("[1,2,3,4].find(x=>x>2)"), "3");
     assert_eq!(run("[1,2,3,4].findIndex(x=>x>2)"), "2");
@@ -1256,6 +1275,33 @@ fn temporal_duration_round_relative() {
     assert_eq!(run("Temporal.Duration.from({years:1}).round({largestUnit:'month', relativeTo:'2021-01-01'}).months"), "12");
     assert_eq!(run("Temporal.Duration.from({months:13}).round({largestUnit:'year', relativeTo:'2021-01-01'}).years"), "1");
     assert_eq!(run("Temporal.Duration.from({days:40}).round({largestUnit:'month', relativeTo:'2021-01-01'}).months"), "1");
+}
+
+#[cfg(feature = "temporal")]
+#[test]
+fn temporal_zoned_to_string_rounds_the_instant() {
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(-8639999999999999999999n, '-23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'floor'})"
+        ),
+        "-271821-04-19T00:01-23:59[-23:59]"
+    );
+    assert_eq!(
+        run(
+            "new Temporal.ZonedDateTime(8639999999999999999999n, '+23:59')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "+275760-09-13T23:59+23:59[+23:59]"
+    );
+    // At the fall transition the next minute repeats 01:00 with the new offset.
+    assert_eq!(
+        run(
+            "Temporal.ZonedDateTime.from('2021-11-07T01:59:59-04:00[America/New_York]')
+             .toString({smallestUnit: 'minute', roundingMode: 'ceil'})"
+        ),
+        "2021-11-07T01:00-05:00[America/New_York]"
+    );
 }
 
 #[cfg(feature = "temporal")]
@@ -11555,6 +11601,27 @@ fn string_replace_all_regex() {
     assert_eq!(run("'a1a2'.replaceAll(/a(\\d)/g,'[$1]')"), "[1][2]");
 }
 #[test]
+fn suppressed_error_ignores_extra_options() {
+    assert_eq!(
+        run(r#"
+            const error = {}, suppressed = {};
+            const extra = new Proxy({ cause: 1 }, {
+                has() { throw new Error("unexpected has"); },
+                get() { throw new Error("unexpected get"); }
+            });
+            for (const e of [SuppressedError(error, suppressed, true, extra),
+                             new SuppressedError(error, suppressed, true, extra)]) {
+                if (e.error !== error || e.suppressed !== suppressed ||
+                    e.message !== "true" || Object.hasOwn(e, "cause")) throw new Error("fields");
+            }
+            if (new AggregateError([], "message", {cause: 42}).cause !== 42) throw new Error("cause");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn error_cause() {
     assert_eq!(run("new Error('m',{cause:42}).cause"), "42");
     assert_eq!(run("'cause' in new Error('m')"), "false");
@@ -14028,6 +14095,23 @@ fn regexp_replace_dollar_substitutions() {
     assert_eq!(run("'abc'.replace(/b/, \"[$`|$&|$']\")"), "a[a|b|c]c");
     // Named-group substitution.
     assert_eq!(run("'2020'.replace(/(?<y>\\d{4})/, '$<y>!')"), "2020!");
+}
+
+#[test]
+fn regexp_named_indices_share_numbered_pairs() {
+    assert_eq!(
+        run(r#"
+            const indices = /(?<a>x)(?<b>y)?/d.exec("x").indices;
+            if (indices.groups.a !== indices[1] || indices.groups.b !== undefined ||
+                !Object.hasOwn(indices.groups, "b")) throw new Error("named indices");
+            indices.groups.a[0] = 7;
+            if (indices[1][0] !== 7) throw new Error("mutation");
+            const other = /(?<part>x)|(?<part>y)/d.exec("y").indices;
+            if (other.groups.part !== other[2] || other[1] !== undefined) throw new Error("alternative");
+            "passed"
+        "#),
+        "passed"
+    );
 }
 
 #[test]
@@ -17780,6 +17864,27 @@ fn bigint_relational_compare_is_exact() {
     assert_eq!(
         run("String('9007199254740992001' < 9007199254740992002n)"),
         "true"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn collator_validates_collation_before_numeric() {
+    assert_eq!(
+        run(r#"
+            for (const collation of ["", "x", "ab", "abcdefghi", "abc-", "abc--xyz", "a_b", "äbc"]) {
+                try {
+                    Intl.Collator("en", { collation, get numeric() { throw new Error("read numeric"); } });
+                    throw new Error("accepted " + collation);
+                } catch (e) {
+                    if (!(e instanceof RangeError)) throw e;
+                }
+            }
+            new Intl.Collator("en", { collation: "abc-12345678" });
+            new Intl.Collator("de", { collation: "phonebk" });
+            "passed"
+        "#),
+        "passed"
     );
 }
 
