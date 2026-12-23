@@ -149,7 +149,15 @@
         let p = filename;
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
-        if (p.startsWith("file://")) p = decodeURIComponent(p.slice(7));
+        if (p.startsWith("file://")) {
+          // Refuse encoded separators before the single decode, as fileURLToPath does.
+          if (/%2f/i.test(p.slice(7))) {
+            const e = new TypeError("File URL path must not include encoded / characters");
+            e.code = "ERR_INVALID_FILE_URL_PATH";
+            throw e;
+          }
+          p = decodeURIComponent(p.slice(7));
+        }
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
         if (!relative && !pathMod.isAbsolute(p)) {

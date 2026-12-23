@@ -1224,6 +1224,38 @@ fn node_url_file_path_imports_escaped_module_names() {
     assert_eq!(out.lines(), ["space literal true true"]);
 }
 
+/// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
+/// file `a%2Fb.mjs` and must still load it.
+#[test]
+fn node_url_file_path_refuses_encoded_separator_modules() {
+    use std::fs;
+    let dir = TempDir::new("encoded-slash-import");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export default 'slash';").unwrap();
+    fs::write(root.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            const base = "file://" + {root:?};
+            const outcomes = [];
+            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs"]) {{
+                try {{ await import(base + s); outcomes.push("loaded"); }}
+                catch (e) {{ outcomes.push("refused"); }}
+            }}
+            const literal = await import(base + "/a%252Fb.mjs");
+            console.log(outcomes.join(" "), literal.default);
+            "#,
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["refused refused literal"]);
+}
+
 #[test]
 fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
     // `file://…/w%20b.mjs` is the space file; `%2520` is the literal `w%20b.mjs` file.

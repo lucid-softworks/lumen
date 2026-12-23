@@ -91,10 +91,17 @@ pub(crate) fn require_esm(
 
 /// Turns a `file://` URL into a filesystem path, percent-decoding it once (as `pathToFileURL`
 /// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
-fn file_url_to_path(s: &str) -> String {
+/// Reduces a `file://` URL to a path. Returns `None` when the path carries an encoded
+/// separator (`%2F`/`%2f`): that byte must not become `/` (it would load `a/b` for `a%2Fb`).
+/// `%252F` is a literal `%2F` in the name and passes through the single decode.
+fn file_url_to_path(s: &str) -> Option<String> {
     let Some(rest) = s.strip_prefix("file://") else {
-        return s.to_string();
+        return Some(s.to_string());
     };
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2f") {
+        return None;
+    }
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -110,7 +117,7 @@ fn file_url_to_path(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    Some(String::from_utf8(out).unwrap_or_else(|_| s.to_string()))
 }
 
 fn resolve(
@@ -132,8 +139,9 @@ fn resolve(
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
     // `file://` specifier) to a plain path for the filesystem resolver.
-    let referrer_path = file_url_to_path(referrer);
-    let specifier_path = file_url_to_path(specifier);
+    // An encoded separator in a file URL is refused outright, not loaded as a different file.
+    let referrer_path = file_url_to_path(referrer)?;
+    let specifier_path = file_url_to_path(specifier)?;
     let (referrer, specifier) = (referrer_path.as_str(), specifier_path.as_str());
 
     let mapped = if specifier.starts_with("./")
