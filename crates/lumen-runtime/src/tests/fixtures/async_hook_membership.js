@@ -201,6 +201,45 @@ function record(name, seen) {
   record("empty-type", seen);
 }
 
+// Public hook is the callback receiver; this.disable() stops later independent emissions.
+{
+  const seen = [];
+  const h = createHook({
+    init(id, type) {
+      if (type === "test") {
+        seen.push(this === h);
+        this.disable();
+      }
+    },
+  });
+  h.enable();
+  new AsyncResource("test");
+  new AsyncResource("test");
+  assert.deepEqual(seen, [true]);
+  record("this-disable", seen);
+}
+
+// Receiver identity holds for every async_hooks callback, and captured functions stay fixed.
+{
+  const seen = [];
+  const callbacks = {
+    init(id, type) {
+      if (type === "recv" || type === "later") seen.push(["init", type, this === h]);
+    },
+    before() { seen.push(["before", this === h]); },
+    after() { seen.push(["after", this === h]); },
+    promiseResolve() { seen.push(["resolve", this === h]); },
+  };
+  const h = createHook(callbacks);
+  callbacks.init = function () { seen.push(["replaced-source"]); };
+  h.init = function () { seen.push(["replaced-public"]); };
+  h.enable();
+  const resource = new AsyncResource("recv");
+  resource.runInAsyncScope(() => {});
+  h.disable();
+  record("callback-receiver", seen);
+}
+
 function finish() {
   console.log(JSON.stringify(results));
 }
@@ -241,10 +280,30 @@ destroyA.enable();
 const gone = new AsyncResource("gone");
 gone.emitDestroy();
 
+const destroyReceiverSeen = [];
+const destroyReceiverIds = new Map();
+const destroyReceiver = createHook({
+  init(id, type) {
+    if (type === "gone-recv" || type === "later-destroy") {
+      destroyReceiverIds.set(id, type);
+      destroyReceiverSeen.push(["init", type, this === destroyReceiver]);
+    }
+  },
+  destroy(id) {
+    if (!destroyReceiverIds.has(id)) return;
+    destroyReceiverSeen.push(["destroy", destroyReceiverIds.get(id), this === destroyReceiver]);
+    this.disable();
+  },
+});
+destroyReceiver.enable();
+new AsyncResource("gone-recv").emitDestroy();
+
 setTimeout(() => {
   new AsyncResource("later");
   destroyB.disable();
   record("destroy", destroySeen);
+  new AsyncResource("later-destroy");
+  record("this-disable-destroy", destroyReceiverSeen);
   startPromiseInit();
 }, 5);
 
@@ -301,6 +360,56 @@ function afterPromiseInit() {
     new AsyncResource("later");
     b.disable();
     record("promise-resolve", seen);
-    finish();
+    startReceiverDisable();
+  });
+}
+
+function startReceiverDisable() {
+  const seen = [];
+  const beforeHook = createHook({
+    init(id, type) { if (type === "before" || type === "later-before") seen.push("init:" + type); },
+    before() {
+      seen.push(this === beforeHook);
+      this.disable();
+    },
+  });
+  beforeHook.enable();
+  new AsyncResource("before").runInAsyncScope(() => {});
+  new AsyncResource("later-before");
+
+  const afterHook = createHook({
+    init(id, type) { if (type === "after" || type === "later-after") seen.push("init:" + type); },
+    after() {
+      seen.push(this === afterHook);
+      this.disable();
+    },
+  });
+  afterHook.enable();
+  new AsyncResource("after").runInAsyncScope(() => {});
+  new AsyncResource("later-after");
+  record("this-disable-before-after", seen);
+  startResolveReceiver();
+}
+
+function startResolveReceiver() {
+  const seen = [];
+  const h = createHook({
+    init(id, type) {
+      if (type === "PROMISE" || type === "later-resolve") seen.push(["init", type, this === h]);
+    },
+    promiseResolve() {
+      seen.push(["resolve", this === h]);
+      this.disable();
+    },
+  });
+  h.enable();
+  Promise.resolve();
+  setImmediate(() => {
+    new AsyncResource("later-resolve");
+    Promise.resolve();
+    setImmediate(() => {
+      record("this-disable-resolve", seen);
+      finish();
+    });
   });
 }

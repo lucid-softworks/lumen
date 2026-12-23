@@ -5,6 +5,7 @@ const __asyncContext = (() => {
   delete globalThis.__asyncContextOps;
 
   const hooks = new Set();
+  const hookCallbacks = new WeakMap();
   const promiseHooks = new Set();
   const pendingDestroy = [];
   const trackedDestroy = new Set();
@@ -76,7 +77,7 @@ const __asyncContext = (() => {
     hookDispatchDepth++;
     try {
       for (const hook of Array.from(hooks)) {
-        const callback = hook[name];
+        const callback = hookCallbacks.get(hook)[name];
         if (callback) {
           try {
             Reflect.apply(callback, hook, args);
@@ -109,7 +110,7 @@ const __asyncContext = (() => {
 
   function hasDestroyHook() {
     for (const hook of hooks) {
-      if (hook.destroy) return true;
+      if (hookCallbacks.get(hook).destroy) return true;
     }
     return false;
   }
@@ -177,7 +178,7 @@ const __asyncContext = (() => {
   }
 
   function createHook(callbacks = {}) {
-    const hook = {};
+    const captured = {};
     for (const name of ["init", "before", "after", "destroy", "promiseResolve"]) {
       const callback = callbacks[name];
       if (callback !== undefined) {
@@ -186,12 +187,12 @@ const __asyncContext = (() => {
           error.code = "ERR_ASYNC_CALLBACK";
           throw error;
         }
-        hook[name] = callback;
+        captured[name] = callback;
       }
     }
     const result = {
       enable() {
-        mutableHooks().add(hook);
+        mutableHooks().add(result);
         if (hookDispatchDepth === 0) {
           ops.setLifecycleObserving(hooks.size !== 0);
           updatePromiseHooks();
@@ -199,7 +200,7 @@ const __asyncContext = (() => {
         return result;
       },
       disable() {
-        mutableHooks().delete(hook);
+        mutableHooks().delete(result);
         if (hookDispatchDepth === 0) {
           ops.setLifecycleObserving(hooks.size !== 0);
           updatePromiseHooks();
@@ -207,6 +208,7 @@ const __asyncContext = (() => {
         return result;
       },
     };
+    hookCallbacks.set(result, captured);
     return result;
   }
 
