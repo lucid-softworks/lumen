@@ -182,14 +182,16 @@ includes the schema and control queries. To isolate SQLite's own work, read
 `SQLITE_STMTSTATUS_REPREPARE` with `sqlite3_stmt_status` after repeatedly
 resetting, binding and stepping the same prepared statement.
 
-Windows x86_64 builds publish the standalone engine only, as
-`lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
-[release assets](https://github.com/lucid-softworks/lumen/releases) and run it with
-`.\lumen-x86_64-pc-windows-msvc.exe file.js` in PowerShell. The engine has no runtime/host
-APIs. For embedding, build `lumen-runtime` from source with the Windows x64 MSVC toolchain.
+Windows x64 [releases](https://github.com/lucid-softworks/lumen/releases) include
+`lumen-cli-x86_64-pc-windows-msvc.zip`. Extract the whole archive and run
+`.\lumen-cli-x86_64-pc-windows-msvc.exe file.js` in PowerShell. Keep the bundled
+DLLs and `openssl` directory beside the CLI. The standalone engine
+(`lumen-x86_64-pc-windows-msvc.exe`) omits runtime APIs.
 
-Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. Install it under
-`C:\Program Files\OpenSSL-Win64` or set `OPENSSL_DIR` to the absolute installation
+Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. The loader checks
+`OPENSSL_DIR` first, then the executable’s adjacent `openssl` directory, then
+`C:\Program Files\OpenSSL-Win64`. For source builds or the unbundled CLI, set
+`OPENSSL_DIR` to the absolute installation
 directory containing `bin\libssl-3-x64.dll` and `bin\libcrypto-3-x64.dll`. The DLLs
 are loaded on demand. Verified clients use OpenSSL's [Windows ROOT store loader](https://docs.openssl.org/3.4/man7/OSSL_STORE-winstore/).
 The PowerShell build and test commands are
