@@ -93,6 +93,11 @@ fn async_resource_collisions_and_nested_scopes_match_node() {
 }
 
 #[test]
+fn hook_membership_mutations_during_dispatch_match_node() {
+    assert_matches_node(include_str!("fixtures/async_hook_membership.js"));
+}
+
+#[test]
 fn async_resource_hook_store_changes_match_node() {
     assert_matches_node(
         r#"

@@ -1,0 +1,306 @@
+const assert = require("node:assert/strict");
+const { createHook, AsyncResource } = require("node:async_hooks");
+
+const results = {};
+
+function record(name, seen) {
+  results[name] = seen.slice();
+}
+
+// Reviewer case: nested init keeps the outer snapshot; later sees the mutation.
+{
+  const seen = [];
+  const b = createHook({ init(id, type) { seen.push("b:" + type); } });
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") {
+        a.disable();
+        b.enable();
+        new AsyncResource("inner");
+      }
+    },
+  });
+  a.enable();
+  new AsyncResource("outer");
+  new AsyncResource("later");
+  b.disable();
+  assert.deepEqual(seen, ["a:outer", "a:inner", "b:later"]);
+  record("reviewer", seen);
+}
+
+// Enabling a hook during init does not add it to the current or nested emit.
+{
+  const seen = [];
+  const b = createHook({ init(id, type) { seen.push("b:" + type); } });
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") {
+        b.enable();
+        new AsyncResource("inner");
+      }
+    },
+  });
+  a.enable();
+  new AsyncResource("outer");
+  new AsyncResource("later");
+  a.disable();
+  b.disable();
+  record("enable-during-init", seen);
+}
+
+// Disabling a later hook during init still lets it observe the current emit.
+{
+  const seen = [];
+  let b;
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") b.disable();
+    },
+  });
+  b = createHook({ init(id, type) { seen.push("b:" + type); } });
+  a.enable();
+  b.enable();
+  new AsyncResource("outer");
+  new AsyncResource("later");
+  a.disable();
+  record("disable-later-hook", seen);
+}
+
+// Nested dispatch keeps the original snapshot across two membership mutations.
+{
+  const seen = [];
+  const c = createHook({ init(id, type) { seen.push("c:" + type); } });
+  const b = createHook({
+    init(id, type) {
+      seen.push("b:" + type);
+      if (type === "mid") {
+        b.disable();
+        c.enable();
+        new AsyncResource("inner");
+      }
+    },
+  });
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") {
+        a.disable();
+        b.enable();
+        new AsyncResource("mid");
+      }
+    },
+  });
+  a.enable();
+  new AsyncResource("outer");
+  new AsyncResource("later");
+  b.disable();
+  c.disable();
+  record("nested-two-levels", seen);
+}
+
+// Disable during before is applied before the matching after of the same resource.
+{
+  const seen = [];
+  const a = createHook({
+    before() {
+      seen.push("before");
+      a.disable();
+    },
+    after() { seen.push("after"); },
+  });
+  a.enable();
+  new AsyncResource("resource").runInAsyncScope(() => seen.push("scope"));
+  record("disable-during-before", seen);
+}
+
+// Enable during before is visible to the matching after of the same resource.
+{
+  const seen = [];
+  const b = createHook({
+    before() { seen.push("b-before"); },
+    after() { seen.push("b-after"); },
+  });
+  const a = createHook({
+    before() {
+      seen.push("a-before");
+      b.enable();
+    },
+    after() { seen.push("a-after"); },
+  });
+  a.enable();
+  new AsyncResource("resource").runInAsyncScope(() => seen.push("scope"));
+  a.disable();
+  b.disable();
+  record("enable-during-before", seen);
+}
+
+// Nested before/init still use the snapshot after the active hook disables itself.
+{
+  const seen = [];
+  let nested = false;
+  const a = createHook({
+    init(id, type) { seen.push("init:" + type); },
+    before() {
+      seen.push("before");
+      if (nested) return;
+      nested = true;
+      a.disable();
+      const inner = new AsyncResource("inner");
+      inner.runInAsyncScope(() => seen.push("inner-scope"));
+    },
+    after() { seen.push("after"); },
+  });
+  a.enable();
+  new AsyncResource("outer").runInAsyncScope(() => seen.push("outer-scope"));
+  new AsyncResource("later");
+  record("disable-during-nested-before", seen);
+}
+
+// Disable then re-enable during dispatch restores the hook at the end of the list.
+{
+  const seen = [];
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") {
+        a.disable();
+        a.enable();
+      }
+    },
+  });
+  const b = createHook({ init(id, type) { seen.push("b:" + type); } });
+  a.enable();
+  b.enable();
+  new AsyncResource("outer");
+  new AsyncResource("later");
+  a.disable();
+  b.disable();
+  record("reenable-moves-to-end", seen);
+}
+
+// Empty type remains illegal while the snapshot still has init hooks.
+{
+  const seen = [];
+  const a = createHook({
+    init(id, type) {
+      seen.push("a:" + type);
+      if (type === "outer") {
+        a.disable();
+        try { new AsyncResource(""); seen.push("empty-ok"); }
+        catch (error) { seen.push("empty:" + error.code); }
+      }
+    },
+  });
+  a.enable();
+  new AsyncResource("outer");
+  try { new AsyncResource(""); seen.push("later-empty-ok"); }
+  catch (error) { seen.push("later-empty:" + error.code); }
+  record("empty-type", seen);
+}
+
+function finish() {
+  console.log(JSON.stringify(results));
+}
+
+// Destroy is delivered on the first runtime checkpoint, so queue these at top level.
+const destroySeen = [];
+const destroyIds = new Map();
+const destroyB = createHook({
+  init(id, type) {
+    if (type === "inner" || type === "later") {
+      destroyIds.set(id, type);
+      destroySeen.push("b-init:" + type);
+    }
+  },
+  destroy(id) {
+    if (destroyIds.has(id)) destroySeen.push("b-destroy:" + destroyIds.get(id));
+  },
+});
+let destroyMutated = false;
+const destroyA = createHook({
+  init(id, type) {
+    if (type === "gone" || type === "inner" || type === "later") {
+      destroyIds.set(id, type);
+      destroySeen.push("a-init:" + type);
+    }
+  },
+  destroy(id) {
+    if (destroyIds.get(id) !== "gone" || destroyMutated) return;
+    destroyMutated = true;
+    destroySeen.push("a-destroy:gone");
+    destroyA.disable();
+    destroyB.enable();
+    const inner = new AsyncResource("inner");
+    inner.emitDestroy();
+  },
+});
+destroyA.enable();
+const gone = new AsyncResource("gone");
+gone.emitDestroy();
+
+setTimeout(() => {
+  new AsyncResource("later");
+  destroyB.disable();
+  record("destroy", destroySeen);
+  startPromiseInit();
+}, 5);
+
+function startPromiseInit() {
+  const seen = [];
+  const b = createHook({
+    init(id, type) {
+      if (type === "PROMISE" || type === "inner" || type === "later") seen.push("b:" + type);
+    },
+  });
+  const a = createHook({
+    init(id, type) {
+      if (type !== "PROMISE" && type !== "inner" && type !== "later") return;
+      seen.push("a:" + type);
+      if (type === "PROMISE") {
+        a.disable();
+        b.enable();
+        new AsyncResource("inner");
+      }
+    },
+  });
+  a.enable();
+  Promise.resolve();
+  setImmediate(() => {
+    new AsyncResource("later");
+    b.disable();
+    record("promise-init", seen);
+    afterPromiseInit();
+  });
+}
+
+function afterPromiseInit() {
+  const seen = [];
+  const b = createHook({
+    init(id, type) {
+      if (type === "PROMISE" || type === "inner" || type === "later") seen.push("b:" + type);
+    },
+    promiseResolve() { seen.push("b-resolve"); },
+  });
+  const a = createHook({
+    init(id, type) {
+      if (type === "PROMISE" || type === "inner" || type === "later") seen.push("a:" + type);
+    },
+    promiseResolve() {
+      seen.push("a-resolve");
+      a.disable();
+      b.enable();
+      new AsyncResource("inner");
+    },
+  });
+  a.enable();
+  Promise.resolve().then(() => {});
+  setImmediate(() => {
+    new AsyncResource("later");
+    b.disable();
+    record("promise-resolve", seen);
+    finish();
+  });
+}

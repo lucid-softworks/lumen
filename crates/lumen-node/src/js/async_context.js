@@ -15,6 +15,10 @@ const __asyncContext = (() => {
   let current = { id: 1, trigger: 0, resource: {}, job: 0 };
   let deliveringDestroy = false;
   let pendingHookUpdate = false;
+  // Node snapshots active hooks for the whole nested dispatch. enable()/disable()
+  // during a callback mutate a copy that is restored only when the outermost emit ends.
+  let hookDispatchDepth = 0;
+  let pendingHooks = null;
   let domainErrorHandler;
   let resourceBefore;
   let resourceAfter;
@@ -52,17 +56,38 @@ const __asyncContext = (() => {
     }
   }
 
+  function mutableHooks() {
+    if (hookDispatchDepth === 0) return hooks;
+    if (pendingHooks === null) pendingHooks = new Set(hooks);
+    return pendingHooks;
+  }
+
+  function applyPendingHooks() {
+    if (hookDispatchDepth !== 0 || pendingHooks === null) return;
+    hooks.clear();
+    for (const hook of pendingHooks) hooks.add(hook);
+    pendingHooks = null;
+    ops.setLifecycleObserving(hooks.size !== 0);
+    updatePromiseHooks();
+  }
+
   function emit(name, ...args) {
     if (hooks.size === 0) return;
-    for (const hook of Array.from(hooks)) {
-      const callback = hook[name];
-      if (callback) {
-        try {
-          Reflect.apply(callback, hook, args);
-        } catch (error) {
-          fatalHook(error);
+    hookDispatchDepth++;
+    try {
+      for (const hook of Array.from(hooks)) {
+        const callback = hook[name];
+        if (callback) {
+          try {
+            Reflect.apply(callback, hook, args);
+          } catch (error) {
+            fatalHook(error);
+          }
         }
       }
+    } finally {
+      hookDispatchDepth--;
+      applyPendingHooks();
     }
   }
 
@@ -166,15 +191,19 @@ const __asyncContext = (() => {
     }
     const result = {
       enable() {
-        hooks.add(hook);
-        ops.setLifecycleObserving(hooks.size !== 0);
-        updatePromiseHooks();
+        mutableHooks().add(hook);
+        if (hookDispatchDepth === 0) {
+          ops.setLifecycleObserving(hooks.size !== 0);
+          updatePromiseHooks();
+        }
         return result;
       },
       disable() {
-        hooks.delete(hook);
-        ops.setLifecycleObserving(hooks.size !== 0);
-        updatePromiseHooks();
+        mutableHooks().delete(hook);
+        if (hookDispatchDepth === 0) {
+          ops.setLifecycleObserving(hooks.size !== 0);
+          updatePromiseHooks();
+        }
         return result;
       },
     };
