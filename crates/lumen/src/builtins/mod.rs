@@ -725,6 +725,15 @@ pub(crate) fn has_own_property_trapped(
 /// `[[GetOwnProperty]]` as a descriptor object (or undefined), through the exotic behavior of
 /// mapped arguments, typed arrays, proxies, and module namespaces.
 fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
+    Ok(match own_property_record(i, o, key)? {
+        Some(prop) => descriptor_from_prop(i, prop),
+        None => Value::Undefined,
+    })
+}
+
+/// `[[GetOwnProperty]]` as a complete descriptor record, for internal checks that must not read
+/// the fields back through an observable object.
+fn own_property_record(i: &mut Interp, o: &Gc, key: &str) -> Result<Option<Property>, Value> {
     // A mapped arguments index reports the live parameter value.
     if let Some(v) = i.mapped_arg_value(Rc::as_ptr(o) as usize, key) {
         if let Some(p) = o.borrow_mut().props.get_mut(key) {
@@ -740,26 +749,23 @@ fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, V
                 TaIndex::Element(idx) => {
                     let val = i.ta_read(&info, idx);
                     let mutable = !i.immutable_buffers.contains(&info.buffer);
-                    descriptor_from_prop(i, Property::data(val, mutable, true, mutable))
+                    Some(Property::data(val, mutable, true, mutable))
                 }
-                _ => Value::Undefined,
+                _ => None,
             });
         }
     }
     if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-        return proxy_gopd_value(i, &target, &handler, key);
+        return proxy_gopd_record(i, &target, &handler, key);
     }
     let ptr = Rc::as_ptr(o) as usize;
     if i.is_namespace(ptr) {
         if let Some(res) = i.namespace_own_property(ptr, key) {
-            return Ok(descriptor_from_prop(i, ab(res)?));
+            return ab(res).map(Some);
         }
     }
     let prop = o.borrow().props.get(key).cloned();
-    match prop {
-        None => Ok(Value::Undefined),
-        Some(p) => Ok(descriptor_from_prop(i, p)),
-    }
+    Ok(prop)
 }
 
 pub(crate) fn proxy_gopd_value(
@@ -768,15 +774,27 @@ pub(crate) fn proxy_gopd_value(
     handler: &Value,
     key: &str,
 ) -> Result<Value, Value> {
+    Ok(match proxy_gopd_record(i, target, handler, key)? {
+        Some(prop) => descriptor_from_prop(i, prop),
+        None => Value::Undefined,
+    })
+}
+
+fn proxy_gopd_record(
+    i: &mut Interp,
+    target: &Value,
+    handler: &Value,
+    key: &str,
+) -> Result<Option<Property>, Value> {
     if matches!(handler, Value::Null) {
         return Err(i.make_error("TypeError", "proxy is revoked"));
     }
     let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
+    let Value::Obj(t) = target else {
+        return Ok(None);
+    };
     if matches!(trap, Value::Undefined | Value::Null) {
-        return match target {
-            Value::Obj(t) => own_property_descriptor(i, t, key),
-            _ => Ok(Value::Undefined),
-        };
+        return own_property_record(i, t, key);
     }
     if !trap.is_callable() {
         return Err(i.make_error(
@@ -786,137 +804,129 @@ pub(crate) fn proxy_gopd_value(
     }
     let key_val = i.sym_from_key(key).unwrap_or_else(|| Value::str(key));
     let res = ab(i.call(trap, handler.clone(), &[target.clone(), key_val]))?;
-    if matches!(res, Value::Undefined) {
-        // The trap may report a property absent only if the target permits it.
-        if let Value::Obj(t) = target {
-            let tprop = t.borrow().props.get(key).cloned();
-            if let Some(p) = tprop {
-                if !p.configurable() {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported undefined for a non-configurable property",
-                    ));
-                }
-                if !t.borrow().extensible {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported undefined for a non-extensible target's property",
-                    ));
-                }
-            }
-        }
-        return Ok(Value::Undefined);
-    }
-    if !matches!(res, Value::Obj(_)) {
+    if !matches!(res, Value::Undefined | Value::Obj(_)) {
         return Err(i.make_error(
             "TypeError",
             "getOwnPropertyDescriptor trap must return an object or undefined",
         ));
     }
-    let pd = ab(build_partial(i, &res))?;
-    // A descriptor may be reported for a property the target lacks only on an extensible target.
-    if let Value::Obj(t) = target {
-        if !t.borrow().props.contains(key) && !t.borrow().extensible {
+    let target_prop = own_property_record(i, t, key)?;
+    if matches!(res, Value::Undefined) {
+        // The trap may report a property absent only if the target permits it.
+        if let Some(p) = target_prop {
+            if !p.configurable() {
+                return Err(i.make_error(
+                    "TypeError",
+                    "gOPD trap reported undefined for a non-configurable property",
+                ));
+            }
+            if !js_is_extensible(i, target)? {
+                return Err(i.make_error(
+                    "TypeError",
+                    "gOPD trap reported undefined for a non-extensible target's property",
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    // The target is observed before the trap result: converting the result can run getters that
+    // change the target.
+    let extensible = js_is_extensible(i, target)?;
+    // Absent fields count as their defaults, so an empty result is non-configurable.
+    let reported = complete_descriptor(ab(build_partial(i, &res))?);
+    let Some(p) = target_prop else {
+        // A property the target lacks may be reported only on an extensible target, and only as
+        // configurable.
+        if !extensible {
             return Err(i.make_error(
                 "TypeError",
                 "gOPD trap reported a property missing from a non-extensible target",
             ));
         }
+        if !reported.configurable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported a non-configurable descriptor the target lacks",
+            ));
+        }
+        return Ok(Some(reported));
+    };
+    if p.configurable() {
+        if !reported.configurable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported non-configurable for a configurable target property",
+            ));
+        }
+        return Ok(Some(reported));
     }
     // A non-configurable target property pins the reported descriptor: configurability,
     // enumerability and the data/accessor shape must all match (IsCompatiblePropertyDescriptor).
-    if let Value::Obj(t) = target {
-        if let Some(p) = t.borrow().props.get(key) {
-            if !p.configurable() {
-                if !matches!(pd.configurable, Some(false)) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report an existing non-configurable property '{key}' as configurable"),
-                    ));
-                }
-                if let Some(e) = pd.enumerable {
-                    if e != p.enumerable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy can't report a different 'enumerable' for '{key}' when the target property is not configurable"),
-                        ));
-                    }
-                }
-                let reported_accessor = pd.get.is_some() || pd.set.is_some();
-                let reported_data = pd.value.is_some() || pd.writable.is_some();
-                if (reported_accessor && !p.accessor()) || (reported_data && p.accessor()) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report a differently-shaped descriptor for the non-configurable property '{key}'"),
-                    ));
-                }
-                if !p.accessor() && !p.writable() && matches!(pd.writable, Some(true)) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report a non-configurable, non-writable property '{key}' as writable"),
-                    ));
-                }
-                if !p.accessor() && !p.writable() {
-                    if let Some(v) = &pd.value {
-                        if !same_value(v, &p.value()) {
-                            return Err(i.make_error(
-                                "TypeError",
-                                format!("proxy must report the same value for the non-writable, non-configurable property '{key}'"),
-                            ));
-                        }
-                    }
-                }
-                if p.accessor() {
-                    let same_fn = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
-                        (Some(x), Some(y)) => same_value(x, y),
-                        (None, None) => true,
-                        (Some(x), None) | (None, Some(x)) => matches!(x, Value::Undefined),
-                    };
-                    if pd.get.is_some() && !same_fn(&pd.get, &p.getter().cloned()) {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy must report the same getter for the non-configurable property '{key}'"),
-                        ));
-                    }
-                    if pd.set.is_some() && !same_fn(&pd.set, &p.setter().cloned()) {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy must report the same setter for the non-configurable property '{key}'"),
-                        ));
-                    }
-                }
-            }
+    if reported.configurable() {
+        return Err(i.make_error(
+            "TypeError",
+            format!(
+                "proxy can't report an existing non-configurable property '{key}' as configurable"
+            ),
+        ));
+    }
+    if reported.enumerable() != p.enumerable() {
+        return Err(i.make_error(
+            "TypeError",
+            format!("proxy can't report a different 'enumerable' for '{key}' when the target property is not configurable"),
+        ));
+    }
+    if reported.accessor() != p.accessor() {
+        return Err(i.make_error(
+            "TypeError",
+            format!("proxy can't report a differently-shaped descriptor for the non-configurable property '{key}'"),
+        ));
+    }
+    if p.accessor() {
+        let same_fn = |a: Option<&Value>, b: Option<&Value>| {
+            same_value(
+                a.unwrap_or(&Value::Undefined),
+                b.unwrap_or(&Value::Undefined),
+            )
+        };
+        if !same_fn(reported.getter(), p.getter()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!(
+                    "proxy must report the same getter for the non-configurable property '{key}'"
+                ),
+            ));
+        }
+        if !same_fn(reported.setter(), p.setter()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!(
+                    "proxy must report the same setter for the non-configurable property '{key}'"
+                ),
+            ));
+        }
+    } else if p.writable() {
+        if !reported.writable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported non-writable for a writable target property",
+            ));
+        }
+    } else {
+        if reported.writable() {
+            return Err(i.make_error(
+                "TypeError",
+                format!("proxy can't report a non-configurable, non-writable property '{key}' as writable"),
+            ));
+        }
+        if !same_value(&reported.value(), &p.value()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!("proxy must report the same value for the non-writable, non-configurable property '{key}'"),
+            ));
         }
     }
-    // A reported non-configurable descriptor must be backed by the target.
-    if matches!(pd.configurable, Some(false)) {
-        if let Value::Obj(t) = target {
-            let tprop = t.borrow().props.get(key).cloned();
-            match tprop {
-                None => {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported a non-configurable descriptor the target lacks",
-                    ));
-                }
-                Some(p) => {
-                    if p.configurable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            "gOPD trap reported non-configurable for a configurable target property",
-                        ));
-                    }
-                    if matches!(pd.writable, Some(false)) && !p.accessor() && p.writable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            "gOPD trap reported non-writable for a writable target property",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(descriptor_from_prop(i, complete_descriptor(pd)))
+    Ok(Some(reported))
 }
 
 fn proxy_key_enumerable(
@@ -925,35 +935,7 @@ fn proxy_key_enumerable(
     handler: &Value,
     key: &str,
 ) -> Result<bool, Value> {
-    let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
-    if trap.is_callable() {
-        let kv = i.sym_from_key(key).unwrap_or_else(|| Value::str(key));
-        let res = ab(i.call(trap, handler.clone(), &[target.clone(), kv]))?;
-        if matches!(res, Value::Undefined) {
-            return Ok(false);
-        }
-        let enum_v = ab(i.get_member(&res, "enumerable"))?;
-        Ok(i.to_boolean(&enum_v))
-    } else if let Some((t2, h2)) = proxy_pair(i, target) {
-        // Absent gOPD trap over a proxy target: forward to the target's [[GetOwnProperty]].
-        proxy_key_enumerable(i, &t2, &h2, key)
-    } else if let Value::Obj(t) = target {
-        if let Some(info) = ta_info(i, t) {
-            if i.canonical_numeric_index(key).is_some() {
-                return Ok(matches!(
-                    i.ta_index_kind(&info, key),
-                    TaIndex::Element(_)
-                ));
-            }
-        }
-        Ok(t.borrow()
-            .props
-            .get(key)
-            .map(|p| p.enumerable())
-            .unwrap_or(false))
-    } else {
-        Ok(false)
-    }
+    Ok(proxy_gopd_record(i, target, handler, key)?.is_some_and(|p| p.enumerable()))
 }
 
 fn proxy_define_property(
