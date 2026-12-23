@@ -34,7 +34,7 @@ mod esm;
 pub use esm::file_is_esm;
 mod deno;
 mod jsx;
-pub use deno::{enable_deno, DenoOptions};
+pub use deno::{configure_deno, DenoOptions};
 mod process;
 mod sigint;
 mod standalone;

@@ -1,23 +1,27 @@
-//! CLI opt-in shared by the main realm and workers. Each realm gets fresh JS objects.
-use lumen_host::{Engine, Value};
+//! Startup arguments and grants shared by the main realm and workers. Each realm gets fresh JS objects.
+use lumen_host::{CompletionSender, Ctx, Engine, TaskRegistry, Value};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Default)]
 pub struct DenoOptions {
     pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub read: Vec<PathBuf>,
 }
 
 static OPTIONS: OnceLock<DenoOptions> = OnceLock::new();
 
-pub fn enable_deno(options: DenoOptions) {
+pub fn configure_deno(options: DenoOptions) {
     assert!(
         OPTIONS.set(options).is_ok(),
-        "Deno compatibility already enabled"
+        "Deno arguments and grants already configured"
     );
 }
 
 pub(crate) fn install(engine: &mut Engine) {
-    let Some(options) = OPTIONS.get() else { return };
+    let options = OPTIONS.get_or_init(DenoOptions::default);
     let global = engine.global_this();
     let ctx = engine.ctx();
     let deno = Value::Obj(ctx.new_object());
@@ -54,4 +58,103 @@ pub(crate) fn install(engine: &mut Engine) {
     let _ = ctx.set_member(&build, "standalone", Value::Bool(false));
     let _ = ctx.set_member(&deno, "build", build);
     let _ = ctx.set_member(&global, "Deno", deno);
+    install_reads(engine);
+}
+
+type ReadResult = Result<String, &'static str>;
+
+fn allowed(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+fn read_text(path: &Path) -> ReadResult {
+    let roots = &OPTIONS.get().unwrap().read;
+    if roots.is_empty() {
+        return Err("NotCapable");
+    }
+    // Check the resolved target, including symlinks. For missing files require
+    // a granted ancestor before revealing that the requested path is absent.
+    let resolved = match path.canonicalize() {
+        Ok(p) if allowed(&p, roots) => p,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let absolute = std::env::current_dir()
+                .map_err(|_| "NotCapable")?
+                .join(path);
+            for ancestor in absolute.ancestors().skip(1) {
+                if let Ok(p) = ancestor.canonicalize() {
+                    if allowed(&p, roots) {
+                        return Err("NotFound");
+                    }
+                    break;
+                }
+            }
+            return Err("NotCapable");
+        }
+        _ => return Err("NotCapable"),
+    };
+    let map_error = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::PermissionDenied => "PermissionDenied",
+        ErrorKind::IsADirectory => "IsADirectory",
+        _ => "Error",
+    };
+    let mut file = std::fs::File::open(resolved).map_err(map_error)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|_| "NotCapable")?;
+        if !allowed(&actual, roots) {
+            return Err("NotCapable");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(map_error)?;
+    Ok(
+        String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+            .into_owned(),
+    )
+}
+
+fn result_value(ctx: &mut Ctx, result: ReadResult) -> Result<Value, Value> {
+    result
+        .map(Value::from_string)
+        .map_err(|kind| ctx.make_error("Error", kind))
+}
+
+fn install_reads(engine: &mut Engine) {
+    engine.define_global("__denoEnv", 1, |ctx, _, args| {
+        let Some(Value::Str(key)) = args.first() else {
+            return Err(ctx.make_error("TypeError", "Expected environment key"));
+        };
+        let name = key.as_str();
+        if !OPTIONS.get().unwrap().env.iter().any(|s| s == name) {
+            return Err(ctx.make_error("Error", "NotCapable"));
+        }
+        Ok(std::env::var(name)
+            .map(Value::from_string)
+            .unwrap_or(Value::Undefined))
+    });
+    engine.define_global("__denoRead", 3, |ctx, _, args| {
+        let Some(Value::Str(path)) = args.first() else {
+            return Err(ctx.make_error("TypeError", "Expected path"));
+        };
+        let path = PathBuf::from(path.as_str());
+        let [_, resolve, reject] = args else {
+            return result_value(ctx, read_text(&path));
+        };
+        let id = ctx.host_mut::<TaskRegistry>().unwrap().register(
+            resolve.clone(),
+            Some(reject.clone()),
+            |ctx, payload| {
+                result_value(ctx, *payload.downcast::<ReadResult>().unwrap()).map(|v| vec![v])
+            },
+        );
+        let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
+        sender.run_blocking(id, move || Box::new(read_text(&path)));
+        Ok(Value::Undefined)
+    });
+    engine
+        .eval(include_str!("deno_reads.js"), false)
+        .expect("Deno read bindings parse");
 }
