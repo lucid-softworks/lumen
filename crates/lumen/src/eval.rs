@@ -860,8 +860,7 @@ impl Interp {
                             Err(Abrupt::Throw(self.make_suppressed(new_err, prev)))
                         }
                         // Disposal throwing over a normal / return / break completion: the throw wins.
-                        Ok(_) => Err(Abrupt::Throw(new_err)),
-                        Err(other) => Err(other),
+                        _ => Err(Abrupt::Throw(new_err)),
                     };
                 }
                 Err(other) => return Err(other),
