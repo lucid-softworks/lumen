@@ -5141,12 +5141,17 @@ impl Interp {
     /// ToLength of an array-like's `length` property (coercing string/object lengths), clamped to
     /// the 2^53-1 spec maximum.
     pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<usize, Abrupt> {
+        Ok(self.to_length_number(obj)? as usize)
+    }
+
+    /// Keep the full ECMAScript length when addressing a property rather than host storage.
+    pub(crate) fn to_length_number(&mut self, obj: &Gc) -> Result<f64, Abrupt> {
         let v = self.get_member(&Value::Obj(obj.clone()), "length")?;
         let n = self.to_number(&v)?;
         Ok(if n.is_nan() || n <= 0.0 {
-            0
+            0.0
         } else {
-            n.trunc().min(9007199254740991.0) as usize
+            n.trunc().min(9007199254740991.0)
         })
     }
 

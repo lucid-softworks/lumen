@@ -7990,6 +7990,31 @@ fn arraylike_huge_length() {
     assert_eq!(run("[1,2,3].includes(3)"), "true");
 }
 #[test]
+fn array_at_reads_one_element_from_a_large_array_like() {
+    assert_eq!(
+        run(r#"
+            const at = Array.prototype.at;
+            const last = Number.MAX_SAFE_INTEGER - 1;
+            const trace = [];
+            const source = new Proxy({[last]: 'tail'}, {
+                get(target, key) {
+                    trace.push(key);
+                    if (key === 'length') return { valueOf() { trace.push('length value'); return Infinity; } };
+                    return target[key];
+                }
+            });
+            const index = { valueOf() { trace.push('index value'); return -1.9; } };
+            const tail = at.call(source, index);
+            const inOrder = trace.join(',') === 'length,length value,index value,' + last;
+            tail === 'tail' && inOrder && at.call(source, last) === 'tail' &&
+                at.call(source, -2) === undefined && at.call(source, Infinity) === undefined &&
+                at.call(source, -Infinity) === undefined &&
+                at.call({ length: 4294967298, 4294967297: 'wide' }, -1) === 'wide'
+            "#),
+        "true"
+    );
+}
+#[test]
 fn subarray_forwards_only_implicit_fieldless_species() {
     assert_eq!(
         run(r#"
