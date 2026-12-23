@@ -8,7 +8,7 @@
 // (`require('console') === globalThis.console`).
 //
 // The `log` family is reimplemented in JS (over `util.formatWithOptions`, so objects render like
-// `{ a: 1 }` rather than `[object Object]`) but still emits through the captured native sink, so
+// `{ a: 1 }` rather than `[object Object]`) and emits through the current process streams, so
 // output routing (and any embedder redirection) is preserved. Group indentation, counters, and
 // timers are real; `profile`/`profileEnd`/`timeStamp` are inspector-timeline hooks that are inert
 // without an attached inspector — the honest behavior for a non-inspected process, matching Node.
@@ -205,34 +205,13 @@
 
   // --- augment the global console into the module object ---------------------------------------
   // Node's `console` module *is* the global console (`require('console') === globalThis.console`).
-  // Its log family (`log`/`info`/`debug`/`warn`/`error`) stays bound to the native sinks and only
-  // formats its arguments here. The remaining surface (dir/table/group/count/time/trace/assert/…)
-  // is added in JS on top.
-  const LOG_METHODS = ["log", "info", "debug", "warn", "error"];
   const g = globalThis.console;
-  const nativeOut = typeof g.log === "function" ? g.log.bind(g) : () => {};
-  const nativeErr = typeof g.error === "function" ? g.error.bind(g) : () => {};
-  Object.defineProperty(g, kOut, { value: (s) => nativeOut(s), configurable: true });
-  Object.defineProperty(g, kErr, { value: (s) => nativeErr(s), configurable: true });
+  Object.defineProperty(g, kOut, { value: (s) => process.stdout.write(s + "\n"), configurable: true });
+  Object.defineProperty(g, kErr, { value: (s) => process.stderr.write(s + "\n"), configurable: true });
   Object.defineProperty(g, kIndent, { value: "", writable: true, configurable: true });
   const define = (name, value) =>
     Object.defineProperty(g, name, { value, writable: true, enumerable: true, configurable: true });
-  // The native sink joins strings and plain primitives with spaces exactly as util.format does, so
-  // only objects, symbols, bigints, -0 and format strings need the formatter.
-  const isPlain = (value) => {
-    const type = typeof value;
-    return type === "string" || type === "boolean" || value == null || (type === "number" && !Object.is(value, -0));
-  };
-  for (const name of LOG_METHODS) {
-    const native = g[name];
-    if (typeof native !== "function") continue;
-    define(name, function (...args) {
-      const hasFormat = args.length > 1 && typeof args[0] === "string" && args[0].includes("%");
-      if (!hasFormat && !g[kIndent] && args.every(isPlain)) return native(...args);
-      return native(withIndent(g, fmt(args)));
-    });
-  }
-  for (const name of Object.keys(methods)) if (!LOG_METHODS.includes(name)) define(name, methods[name]);
+  for (const name of Object.keys(methods)) define(name, methods[name].bind(g));
   define("Console", Console);
   // `console.context([label])` returns a fresh Console over this process's stdout/stderr.
   define("context", (_label) => new Console(process.stdout, process.stderr));
