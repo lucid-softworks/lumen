@@ -6447,9 +6447,10 @@ impl Interp {
                             }
                         }
                         PropDef::Spread(t) => {
-                            // CopyDataProperties(rest, ToObject(value), excludedNames = taken).
+                            // Resolve the rest target before a source getter can change its base.
+                            let mut lref = self.resolve_reference(t, env)?;
                             let rest = self.copy_data_properties(&value, &taken)?;
-                            self.assign_to_target(t, Value::Obj(rest), env)?;
+                            self.put_reference(&mut lref, Value::Obj(rest))?;
                         }
                         _ => return Err(self.throw("SyntaxError", "invalid destructuring target")),
                     }
