@@ -8,6 +8,7 @@
 const path = __builtins.get("path");
 const CORE = new Set([...__builtins.keys()].filter(__allowsBuiltin));
 const cache = new Map(); // resolved filename -> module
+const objectModules = new WeakSet();
 
 const EXTENSIONS = [".js", ".json", ".cjs", ".ts", ".cts", ".node"];
 
@@ -257,10 +258,8 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
 // module.registerHooks({ resolve, load }) chains user hooks onto require()'s resolve and load
 // steps, LIFO like Node's (the most recently registered hook runs first; nextResolve/nextLoad
 // walks toward the default). Hooks speak URLs — file:// for files, node: for builtins — so the
-// default steps translate to/from the path-based machinery above. Scope, honestly: this covers
-// the CommonJS require() path (resolve + load, including require.resolve and Module._load).
-// ESM `import` of files is resolved/loaded by the runtime's native loader and does NOT consult
-// these hooks (wiring that up needs loader changes in Rust, not glue).
+// default steps translate to/from the path-based machinery above. Dynamic
+// imports share the synchronous hooks. Static imports use the native loader.
 const __registeredHooks = []; // registration order; chains are built newest-outermost
 
 // Minimal path <-> file URL translation (symmetric; percent-encodes only what breaks a URL).
@@ -404,6 +403,7 @@ function loadViaHooks(module, filename) {
   // module.exports as its default, including non-JSON values and cycles.
   if (result.format === "object") {
     module.exports = result.exports;
+    objectModules.add(module);
     return true;
   }
   if (result.source == null) return false; // addon or builtin: extension dispatch handles it
@@ -830,7 +830,6 @@ function flushCompileCache() {}
 
 // registerHooks({ resolve, load }) — Node's SYNC module customization hooks, wired into the
 // resolve/load funnels above (see the "__registeredHooks" section). Returns { deregister }.
-// Covers CommonJS require(); ESM file imports go through the native loader and are not hooked.
 function registerHooks(hooks) {
   if (hooks == null || typeof hooks !== "object") {
     throw new TypeError(`Cannot destructure property 'resolve' of 'hooks' as it is ${hooks === null ? "null" : typeof hooks}.`);
@@ -846,10 +845,12 @@ function registerHooks(hooks) {
     }
   }
   __registeredHooks.push(entry);
+  __registerImportHook(runImportHooks);
   return {
     deregister() {
       const i = __registeredHooks.indexOf(entry);
       if (i >= 0) __registeredHooks.splice(i, 1);
+      if (!__registeredHooks.length && !importHooks.length) __registerImportHook(null);
     },
   };
 }
@@ -878,35 +879,59 @@ function asyncChain(hooks, kind, fallback) {
   }
   return next;
 }
-async function runImportHooks(specifier, parentURL) {
+async function runImportHooks(specifier, parentURL, importAttributes = {}) {
   const hooks = importHooks.slice();
   for (const entry of hooks) await entry.ready;
   const sources = new Map();
-  function fetchSource(name, parent) {
-    const [key, source] = __fetchImportSource(name, parent);
+  function fetchSource(name, parent, attributes) {
+    const type = attributes?.type;
+    const [key, source] = __fetchImportSource(name, parent, type);
     const builtin = Object.hasOwn(__esmBuiltinExports, key);
     const url = builtin ? key : pathToFileUrl(key);
-    const format = builtin ? "builtin" : "module";
+    const format = builtin ? "builtin" : (["json", "text", "bytes"].includes(type) ? type : "module");
     sources.set(url, {key, source, format});
     return {url, format};
   }
-  const resolve = asyncChain(hooks, "resolve", async (name, ctx) => fetchSource(name, ctx.parentURL));
-  const context = {parentURL, conditions:["node", "import", "default"], importAttributes:{}};
-  const {url, format} = await resolve(specifier, context);
+  // Synchronous hooks must receive a synchronous next() result. Wrap
+  // that chain with asynchronous loaders only when register() was used.
+  const resolve = chainHooks("resolve", (name, ctx) =>
+    fetchSource(name, ctx.parentURL, ctx.importAttributes));
+  const context = {parentURL, conditions:["node", "import", "default", ...workerConditions], importAttributes};
+  const resolved = hooks.length
+    ? await asyncChain(hooks, "resolve", resolve)(specifier, context)
+    : resolve(specifier, context);
+  const {url, format} = resolved;
   if (typeof url !== "string") throw new TypeError("resolve hook must return a URL");
-  const load = asyncChain(hooks, "load", async name => {
-    const canonical = sources.has(name) ? name : fetchSource(name, parentURL).url;
+  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
+  // Bun.plugin can supply an object with methods and cycles. Read the
+  // cached exports directly to avoid serializing it or running hooks twice.
+  const importObject = () => __importSource(key,
+    "export default globalThis.require.cache[" + JSON.stringify(key) + "].exports;");
+  if (objectModules.has(cache.get(key))) return importObject();
+  const load = chainHooks("load", (name, ctx) => {
+    const canonical = sources.has(name) ? name : fetchSource(name, parentURL, ctx.importAttributes).url;
     const {format, source} = sources.get(canonical);
     return {format, source};
   });
-  const result = await load(url, {format, importAttributes:context.importAttributes});
-  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
-  if (result.format !== "module" && result.format !== "builtin") {
+  const loadContext = {format, importAttributes:resolved.importAttributes ?? context.importAttributes};
+  const result = hooks.length
+    ? await asyncChain(hooks, "load", load)(url, loadContext)
+    : load(url, loadContext);
+  if (result.format === "object") {
+    const module = new Module(key);
+    module.filename = key;
+    module.exports = result.exports;
+    module.loaded = true;
+    objectModules.add(module);
+    cache.set(key, module);
+    return importObject();
+  }
+  if (!["module", "builtin", "json", "text", "bytes"].includes(result.format)) {
     throw new TypeError("Unsupported loader format: " + result.format);
   }
   if (result.source == null) throw new TypeError("load hook must return module source");
   const source = typeof result.source === "string" ? result.source : new TextDecoder().decode(result.source);
-  return __importSource(key, source);
+  return __importSource(key, source, result.format);
 }
 function register(specifier, parentURL, options = {}) {
   if (parentURL && typeof parentURL === "object" && !(parentURL instanceof URL)) {
