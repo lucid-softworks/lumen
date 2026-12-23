@@ -344,15 +344,9 @@ pub(crate) fn proxy_own_keys(
         if !matches!(res, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "ownKeys trap must return an array-like object"));
         }
-        let keys = ab(i.create_list_from_arraylike(&res))?;
+        let keys = ab(i.create_key_list_from_arraylike(&res))?;
         let mut key_strs: Vec<String> = Vec::with_capacity(keys.len());
         for k in &keys {
-            if !matches!(k, Value::Str(_) | Value::Sym(_)) {
-                return Err(i.make_error(
-                    "TypeError",
-                    "ownKeys trap result must contain only strings and symbols",
-                ));
-            }
             key_strs.push(ab(i.to_property_key(k))?);
         }
         // No duplicate keys.
