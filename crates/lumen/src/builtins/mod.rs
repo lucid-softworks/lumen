@@ -6733,6 +6733,9 @@ fn install_iterator(it: &mut Interp) {
     it.def_method(&proto, "drop", 1, |i, t, a| {
         make_iter_helper(i, t, "drop", arg(a, 0))
     });
+    it.def_method(&proto, "chunks", 1, |i, t, a| {
+        make_iter_helper(i, t, "chunks", arg(a, 0))
+    });
     it.def_method(&proto, "flatMap", 1, |i, t, a| {
         make_iter_helper(i, t, "flatMap", arg(a, 0))
     });
@@ -6881,7 +6884,7 @@ fn install_iterator(it: &mut Interp) {
             .insert("%WrapForValidIteratorPrototype%", wrap_proto);
     }
 
-    // %IteratorHelperPrototype%: the shared prototype of every map/filter/take/drop/flatMap
+    // %IteratorHelperPrototype%: the shared prototype of every lazy iterator
     // helper (so cross-realm helpers interoperate — the methods live here, not per-object).
     {
         let helper_proto = Object::new(Some(proto.clone()));
@@ -7578,7 +7581,7 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
     }
 }
 
-/// Build a lazy iterator-helper (map/filter/take/drop/flatMap) wrapping `source`.
+/// Build a lazy iterator helper wrapping `source`.
 fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Result<Value, Value> {
     // GetIteratorDirect requires an Object receiver (checked before the callable/limit checks).
     if !matches!(source, Value::Obj(_)) {
@@ -7588,6 +7591,20 @@ fn make_iter_helper(i: &mut Interp, source: Value, kind: &str, f: Value) -> Resu
         // A non-callable mapper/predicate still closes the underlying iterator.
         i.iterator_close(&source);
         return Err(i.make_error("TypeError", "Iterator helper argument is not callable"));
+    }
+    // Validate without coercion before reading next. An invalid size closes the source.
+    if kind == "chunks" {
+        let size = match f {
+            Value::Num(n) if n.fract() == 0.0 => n,
+            _ => {
+                i.iterator_close(&source);
+                return Err(i.make_error("TypeError", "chunk size must be an integral number"));
+            }
+        };
+        if !(1.0..=u32::MAX as f64).contains(&size) {
+            i.iterator_close(&source);
+            return Err(i.make_error("RangeError", "chunk size is out of range"));
+        }
     }
     // take/drop validate the limit (ToNumber → NaN or negative is a RangeError) before reading the
     // source's `next`; any validation failure closes the underlying iterator (calls its `return`).
@@ -8361,6 +8378,24 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 None => Ok(iter_result(i, Value::Undefined, true)),
                 Some(v) => Ok(iter_result(i, v, false)),
             }
+        }
+        "chunks" => {
+            let size = ab(i.to_number(&f))? as u32;
+            // A short source can have a very large chunk size. Grow only as values arrive.
+            let mut chunk = Vec::new();
+            for _ in 0..size {
+                let Some(value) = step_iter_with(i, &src, &inext)? else {
+                    // A partial final chunk still yields once, but the source is exhausted.
+                    set_internal(this.as_obj().unwrap(), "__ih_done", Value::Bool(true));
+                    break;
+                };
+                chunk.push(value);
+            }
+            if chunk.is_empty() {
+                return Ok(iter_result(i, Value::Undefined, true));
+            }
+            let array = i.make_array(chunk);
+            Ok(iter_result(i, array, false))
         }
         "drop" => {
             let started_v = ab(i.get_member(&this, "__ih_started"))?;
