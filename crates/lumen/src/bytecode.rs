@@ -45,6 +45,8 @@ mod for_in;
 mod initializer;
 #[cfg(lumen_jit)]
 pub(crate) mod region;
+#[cfg(lumen_x64)]
+pub(crate) mod string_fold;
 pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
@@ -358,7 +360,8 @@ pub struct CallIc {
     // pointer slot available for a generation-guarded closure binding.
     #[cfg(target_arch = "x86_64")]
     pub(crate) binding: *const crate::interpreter::Binding,
-    /// Native-callee entry: the builtin's fn pointer (0 = a user-function entry). A hit
+    /// Native entry: 0 for user code, CHECKED_NATIVE for live dispatch, or a bare
+    /// builtin function pointer. A single-realm bare hit
     /// invokes it straight from the IC — no receiver borrow, no `Callable` dispatch, no
     /// re-probe. Identity/epoch/realm guards are exactly the user-entry ones; the callee
     /// object is pinned in `call_pins` like any cached callee, and a builtin's `call` field
@@ -406,6 +409,48 @@ pub const INTRINSIC_MATH_RANDOM: u8 = 21;
 
 // IDs 13..=17 are collection operations. The JIT also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
+fn native_intrinsic(native: usize) -> u8 {
+    match native {
+        CallIc::CHECKED_NATIVE => 0,
+        p if p == crate::builtins::nf_char_code_at as *const () as usize
+            || p == crate::builtins::nf_code_point_at as *const () as usize =>
+        {
+            INTRINSIC_ASCII_CODE_UNIT
+        }
+        p if p == crate::builtins::nf_from_char_code as *const () as usize => {
+            INTRINSIC_FROM_CHAR_CODE
+        }
+        p if p == crate::builtins::nf_char_at as *const () as usize => INTRINSIC_CHAR_AT,
+        p if p == crate::builtins::nf_string_slice as *const () as usize => INTRINSIC_STRING_SLICE,
+        p if p == crate::builtins::nf_object_has_own as *const () as usize => {
+            INTRINSIC_OBJECT_HAS_OWN
+        }
+        p if p == crate::builtins::nf_function_apply as *const () as usize => {
+            INTRINSIC_FUNCTION_APPLY
+        }
+        p if p == crate::builtins::nf_math_sqrt as *const () as usize => INTRINSIC_MATH_SQRT,
+        p if p == crate::builtins::nf_math_random as *const () as usize => INTRINSIC_MATH_RANDOM,
+        p if p == crate::builtins::nf_string_concat as *const () as usize => {
+            INTRINSIC_STRING_CONCAT
+        }
+        p if p == crate::builtins::nf_array_push as *const () as usize => INTRINSIC_ARRAY_PUSH,
+        p if p == crate::builtins::nf_array_pop as *const () as usize => INTRINSIC_ARRAY_POP,
+        p if p == crate::builtins::nf_function_call as *const () as usize => {
+            INTRINSIC_FUNCTION_CALL
+        }
+        p if p == crate::builtins::regexp_exec as *const () as usize => {
+            INTRINSIC_REGEXP_EXEC_DISCARD
+        }
+        p if p == crate::builtins::nf_string_replace as *const () as usize => {
+            INTRINSIC_STRING_REPLACE_DISCARD
+        }
+        p if p == crate::builtins::nf_string_split as *const () as usize => {
+            INTRINSIC_STRING_SPLIT_DISCARD
+        }
+        p => other_intrinsic(p),
+    }
+}
+
 fn other_intrinsic(native: usize) -> u8 {
     #[cfg(lumen_jit)]
     if let Some(tag) = crate::builtins::scalar::identify(native) {
@@ -418,6 +463,10 @@ fn other_intrinsic(native: usize) -> u8 {
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
 
 impl CallIc {
+    /// Never a code address. The live function object owns the callback and its
+    /// captures. The cache stores only identity, with no new GC roots.
+    pub(crate) const CHECKED_NATIVE: usize = usize::MAX;
+
     /// Unlike the callee chunk's name site, each call-cache way identifies
     /// one closure. Two closures sharing code can keep distinct live bindings.
     #[cfg(target_arch = "x86_64")]
@@ -836,9 +885,7 @@ pub struct Chunk {
     n_params: usize,
     /// The final parameter collects the remaining actual arguments into a fresh array.
     rest_slot: Option<u16>,
-    /// Slot holding the ordinary function's materialized `arguments` object. Only compiled for
-    /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
-    /// covering common variadic helpers.
+    /// Unmapped arguments, after the positional parameter slots.
     arguments_slot: Option<u16>,
     uses_this: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
@@ -891,6 +938,8 @@ pub struct Chunk {
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
     #[cfg(lumen_jit)]
     regions: std::cell::RefCell<Vec<region::Site>>,
+    #[cfg(lumen_x64)]
+    string_folds: std::cell::RefCell<Vec<string_fold::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     #[cfg(lumen_jit)]
@@ -2228,17 +2277,29 @@ fn compile_inner(
     }
     // Body facts the scanner already knows: `new.target` is an observation channel into the
     // activation that slots do not provide; `arguments` in an arrow is a free variable
-    // we do not model. Parameterless synchronous ordinary functions can materialize an unmapped
-    // arguments object into a dedicated slot when it is not captured (the common
-    // variadic-helper shape).
+    // we do not model. Strict functions never alias arguments to their formals.
+    // Keep non-simple lists on the interpreter since parameter initialization
+    // can observe arguments before the body runs, and rest normalizes the list.
     let scan = func.scan_flags();
     if scan & SCAN_NEW_TARGET != 0 {
         log_bail("fn", "new.target");
         return None;
     }
     let uses_arguments = scan & SCAN_ARGUMENTS != 0;
-    if uses_arguments && (func.is_arrow || func.is_async || !func.params.is_empty()) {
-        log_bail("fn", "arguments with arrow/async/parameters");
+    if uses_arguments
+        && (func.is_arrow
+            || func.is_async
+            || (!func.params.is_empty() && !func.is_strict)
+            || func.params.iter().any(|p| {
+                p.rest
+                    || p.default.is_some()
+                    || !matches!(&p.pattern, Pattern::Ident(n) if n != "arguments")
+            }))
+    {
+        log_bail(
+            "fn",
+            "arguments with arrow/async/mapped or complex parameters",
+        );
         return None;
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
@@ -2291,11 +2352,6 @@ fn compile_inner(
             .unwrap_or_default(),
         ..Compiler::default()
     };
-    if uses_arguments {
-        let slot = c.fresh_slot("arguments");
-        c.scope_bind("arguments", slot, false);
-        c.arguments_slot = Some(slot);
-    }
     // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
@@ -2348,6 +2404,11 @@ fn compile_inner(
         } else {
             c.scope_bind(name, slot, false);
         }
+    }
+    if uses_arguments {
+        let slot = c.fresh_slot("arguments");
+        c.scope_bind("arguments", slot, false);
+        c.arguments_slot = Some(slot);
     }
     // All incoming values occupy the leading positional slots. Allocate
     // destructured names after them so a field cannot overwrite a later
@@ -2543,6 +2604,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         initializer_plan: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         regions: Default::default(),
+        #[cfg(lumen_x64)]
+        string_folds: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         virtual_arguments: std::cell::OnceCell::new(),
@@ -2610,6 +2673,17 @@ impl Chunk {
     pub(crate) fn should_inline(&self, threshold: u32) -> bool {
         let runs = self.jit_runs.get().wrapping_add(1);
         self.jit_runs.set(runs);
+        #[cfg(lumen_x64)]
+        if (runs == threshold || runs == 8)
+            && self
+                .string_folds
+                .borrow()
+                .iter()
+                .any(string_fold::Site::active)
+        {
+            // Keep the installed loop plan and its live dependencies.
+            return false;
+        }
         runs == threshold
             || (cfg!(lumen_x64)
                 && runs == 8
@@ -6534,6 +6608,7 @@ impl Chunk {
     /// shape (for example, one arm of a virtual task dispatch). Returning `None` for duplicate
     /// ways is defensive: a stable cache should contain a receiver shape at most once, and a
     /// contradictory snapshot is not worth specializing.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cache_for_shape(&self, idx: u32, recv_shape: u32) -> Option<IcState> {
         let mut found = None;
         for way in 0..PROP_IC_WAYS {
@@ -6579,6 +6654,7 @@ impl Chunk {
     /// only at compile time to discover a structurally recognized child transaction (for
     /// example one arm of a four-way task dispatcher); generated code must still guard the
     /// selected callee identity before consuming any child-chunk cache pointer.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_call_targets(&self, idx: u32) -> Vec<(CallIc, crate::value::Gc)> {
         let Some(site) = self.call_caches.get(idx as usize) else {
             return Vec::new();
@@ -6603,12 +6679,14 @@ impl Chunk {
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Stable address of the captured-binding cache for interned name `idx`.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cap_cache_ptr(&self, idx: u32) -> usize {
         self.cap_caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Numeric value observed at this name site before second-stage compilation. Generated code
     /// compares the live binding/property bits before taking the specialized decode path.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_name_number(&self, idx: u32) -> Option<u64> {
         matches!(self.name_feedback[idx as usize].get(), NameFeedback::Number)
             .then(|| self.name_num_bits[idx as usize].get())
@@ -7109,6 +7187,7 @@ impl Chunk {
     }
     /// Byte offset of `inline_attempted` within `Chunk` (self-probed; every Chunk shares the
     /// monomorphized layout, so the caller's offset is the callee's too).
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_inline_attempted_off(&self) -> usize {
         &self.inline_attempted as *const _ as usize - self as *const Chunk as usize
     }
@@ -7268,7 +7347,7 @@ impl Chunk {
         }
         let params = self.prepare_parameters(i, args);
         let activation = self.make_run_env(i, env, this_val, &params);
-        // Parameterized compiled functions do not materialize an arguments exotic, so only
+        // Rest and materialized arguments are mutually exclusive, so only
         // one slot needs replacing after the actual arguments move into the frame.
         let materialized = self
             .rest_slot
@@ -8072,7 +8151,9 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     let Value::Str(key) = &*base.add(3) else {
                         unreachable!("hasOwn intrinsic key guard")
                     };
-                    Ok(Value::Bool(o.borrow().props.contains(key.as_str())))
+                    crate::builtins::has_own_property(i, o, key.as_str())
+                        .map(Value::Bool)
+                        .map_err(Abrupt::Throw)
                 }
                 INTRINSIC_FUNCTION_CALL => {
                     // `target.call(thisArg, arg)`: transfer thisArg + the single forwarded argument
@@ -8832,8 +8913,13 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
         &raw mut *undef as *const Value
     };
     let r = if ic.native != 0 {
-        let nf: crate::value::NativeFn = std::mem::transmute(ic.native);
-        i.call_native_committed(nf, this_slot, args_ptr, argc)
+        let callee = &*args_ptr.sub(1);
+        let Some(call) = i.cached_native(ic.native, callee) else {
+            // A native's prototype can change without changing its identity.
+            // No operands have been consumed. Re-enter the ordinary call path.
+            return jit_call(ctx, pc, sp);
+        };
+        i.call_local_native(call, this_slot, args_ptr, argc)
     } else {
         i.call_jit_committed(ic, this_slot, args_ptr, argc)
     };
@@ -9290,7 +9376,7 @@ fn set_element_key(i: &mut Interp, obj: &Value, key: &Value, value: Value) -> Re
                 && matches!(b.exotic, crate::value::Exotic::None)
                 && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
             {
-                if let Some(p) = b.props.get_mut(name) {
+                if let Some(p) = b.props.get_keyed_mut(name) {
                     if !p.accessor() && p.writable() {
                         p.set_value(value);
                         return Ok(());
@@ -9311,6 +9397,17 @@ pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Va
     if let (Value::Obj(o), Value::Num(n)) = (obj, key) {
         if let Some(v) = i.fast_get_elem(o, *n) {
             return Ok(v);
+        }
+    }
+    // In-bounds string indices are own data properties. Avoid formatting
+    // the number and parsing it back when byte and UTF-16 offsets agree.
+    if let (Value::Str(s), Value::Num(n)) = (obj, key) {
+        let index = *n as usize;
+        if s.ascii_hint() && index < s.len() && index as f64 == *n {
+            i.poll_execution()?;
+            return Ok(Value::Str(crate::jstr::unit_lstr(
+                s.as_bytes()[index] as u16,
+            )));
         }
     }
     if matches!(obj, Value::Undefined | Value::Null) {
@@ -9505,177 +9602,15 @@ unsafe fn jit_call_inner(
     };
     let mut r = i.call_jit_cached(chunk, c, &*sp.sub(argc + 1), this_slot, args_ptr, argc);
     if r.is_none() {
-        // Plain-native fast call: a bare `fn` callee in a single-realm engine skips the
-        // call/call_inner/call_dispatch layering. The callee is ALSO recorded as a native IC
-        // entry (identity-pinned like a user callee), so subsequent calls take the machine-code
-        // probe + `call_native_committed` — no receiver borrow, no `Callable` dispatch.
-        if !i.multi_realm() {
-            let callee = &*sp.sub(argc + 1);
-            if let Value::Obj(o) = callee {
-                // Callable proxies use a native placeholder. Creation and revocation
-                // both clear ic_plain, so their traps stay on the generic path.
-                let nf = {
-                    let b = o.borrow();
-                    match &b.call {
-                        crate::value::Callable::Native(nf) if b.ic_plain.get() => Some(*nf),
-                        _ => None,
-                    }
+        let callee = &*sp.sub(argc + 1);
+        if let Value::Obj(o) = callee {
+            if let Some(call) = i.local_native(o) {
+                let native = match call {
+                    crate::value::Callable::Native(nf) if !i.multi_realm() => nf as usize,
+                    _ => CallIc::CHECKED_NATIVE,
                 };
-                if let Some(nf) = nf {
-                    {
-                        let key = Rc::as_ptr(o) as usize;
-                        let mut p = chunk.call_pins.borrow_mut();
-                        if p.len() < 4096 || p.contains_key(&key) {
-                            p.entry(key).or_insert_with(|| Rc::downgrade(o));
-                            drop(p);
-                            if !i
-                                .global_env_pins
-                                .iter()
-                                .any(|g| Rc::ptr_eq(g, &i.global_env))
-                            {
-                                let g = i.global_env.clone();
-                                i.global_env_pins.push(g);
-                            }
-                            chunk.call_caches[c as usize].fill(CallIc {
-                                callee: key,
-                                env: std::ptr::null(),
-                                chunk: std::ptr::null(),
-                                code: std::ptr::null(),
-                                global_env: Rc::as_ptr(&i.global_env) as usize,
-                                strict: true,
-                                uses_this: true,
-                                n_params: 0,
-                                n_slots: 0,
-                                direct: 0, // bit 0 clear: the direct sequence's first gate bails
-                                func: std::ptr::null(),
-                                epoch: CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-                                max_stack: 0,
-                                chunk_raw: std::ptr::null(),
-                                code_mem: std::ptr::null(),
-                                #[cfg(not(target_arch = "x86_64"))]
-                                pc_offs_ptr: std::ptr::null(),
-                                native: nf as usize,
-                                #[cfg(target_arch = "x86_64")]
-                                binding_gen: 0,
-                                #[cfg(target_arch = "x86_64")]
-                                binding: std::ptr::null(),
-                                intrinsic: match nf as *const () as usize {
-                                    p if p
-                                        == crate::builtins::nf_char_code_at as *const ()
-                                            as usize
-                                        || p == crate::builtins::nf_code_point_at as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_ASCII_CODE_UNIT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_from_char_code as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FROM_CHAR_CODE
-                                    }
-                                    p if p == crate::builtins::nf_char_at as *const () as usize => {
-                                        INTRINSIC_CHAR_AT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_slice as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_SLICE
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_object_has_own as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_OBJECT_HAS_OWN
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_function_apply as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FUNCTION_APPLY
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_math_sqrt as *const () as usize =>
-                                    {
-                                        INTRINSIC_MATH_SQRT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_math_random as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_MATH_RANDOM
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_concat as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_CONCAT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_array_push as *const () as usize =>
-                                    {
-                                        INTRINSIC_ARRAY_PUSH
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_array_pop as *const () as usize =>
-                                    {
-                                        INTRINSIC_ARRAY_POP
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_function_call as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FUNCTION_CALL
-                                    }
-                                    p if p
-                                        == crate::builtins::regexp_exec as *const () as usize =>
-                                    {
-                                        INTRINSIC_REGEXP_EXEC_DISCARD
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_replace as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_REPLACE_DISCARD
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_split as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_SPLIT_DISCARD
-                                    }
-                                    p => other_intrinsic(p),
-                                },
-                            });
-                        }
-                    }
-                    let mut undef2 = std::mem::ManuallyDrop::new(Value::Undefined);
-                    let this_slot2: *const Value = if with_this {
-                        sp.sub(argc + 2)
-                    } else {
-                        &raw mut *undef2 as *const Value
-                    };
-                    let r = i.call_native_committed(nf, this_slot2, args_ptr, argc);
-                    // Arguments and `this` were consumed; drop only the callee slot.
-                    *sp = args_ptr.sub(1);
-                    match sp.read() {
-                        Value::Obj(o) => {
-                            if Rc::strong_count(&o) > 1 {
-                                unsafe { Rc::decrement_strong_count(Rc::into_raw(o)) };
-                            } else {
-                                drop(o);
-                            }
-                        }
-                        other => drop(other),
-                    }
-                    if with_this {
-                        *sp = sp.sub(1);
-                    }
-                    let v = r?;
-                    push!(v);
-                    return Ok(());
-                }
+                chunk.cache_native(i, c, o, native);
+                r = Some(i.call_local_native(call, this_slot, args_ptr, argc));
             }
         }
     }
@@ -9779,9 +9714,14 @@ unsafe fn jit_callstat(
     {
         NATIVES.with(|counts| {
             let mut counts = counts.borrow_mut();
+            let target = if ic.native == CallIc::CHECKED_NATIVE {
+                ic.callee
+            } else {
+                ic.native
+            };
             let entry = counts
                 .0
-                .entry((ic.native, argc, with_this))
+                .entry((target, argc, with_this))
                 .or_insert_with(|| {
                     let name = match &*sp.sub(argc + 1) {
                         Value::Obj(o) => o
@@ -10901,6 +10841,14 @@ pub(crate) unsafe extern "C" fn jit_unwind(
             let mut p = target;
             while p < sp {
                 std::ptr::drop_in_place(p);
+                p = p.add(1);
+            }
+            // A region may start with an operand it then consumes: `for (const [a] of xs)` pushes
+            // its handler over the yielded value and binds the pattern inside. Those slots hold
+            // moved-out bits, which must not be dropped again below the exception.
+            let mut p = sp;
+            while p < target {
+                p.write(Value::Undefined);
                 p = p.add(1);
             }
             let Some(Abrupt::Throw(exc)) = ctx.error.take() else {

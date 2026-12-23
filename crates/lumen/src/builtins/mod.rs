@@ -728,6 +728,45 @@ pub(crate) fn has_own_property_trapped(
     Ok(matches!(v, Value::Obj(o) if o.borrow().props.contains(key)))
 }
 
+/// `[[GetOwnProperty]]` as a descriptor object (or undefined), through the exotic behavior of
+/// mapped arguments, typed arrays, proxies, and module namespaces.
+fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
+    // A mapped arguments index reports the live parameter value.
+    if let Some(v) = i.mapped_arg_value(Rc::as_ptr(o) as usize, key) {
+        if let Some(p) = o.borrow_mut().props.get_mut(key) {
+            p.set_value(v);
+        }
+    }
+    // A TypedArray canonical numeric index is an own data property reading from the buffer; a
+    // canonical-but-out-of-range index has no own property (a non-canonical key like "1.0" or
+    // "+1" is an ordinary property, handled below).
+    if let Some(info) = ta_info(i, o) {
+        if i.canonical_numeric_index(key).is_some() {
+            return Ok(match i.ta_index_kind(&info, key) {
+                TaIndex::Element(idx) => {
+                    let val = i.ta_read(&info, idx);
+                    descriptor_from_prop(i, Property::data(val, true, true, true))
+                }
+                _ => Value::Undefined,
+            });
+        }
+    }
+    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
+        return proxy_gopd_value(i, &target, &handler, key);
+    }
+    let ptr = Rc::as_ptr(o) as usize;
+    if i.is_namespace(ptr) {
+        if let Some(res) = i.namespace_own_property(ptr, key) {
+            return Ok(descriptor_from_prop(i, ab(res)?));
+        }
+    }
+    let prop = o.borrow().props.get(key).cloned();
+    match prop {
+        None => Ok(Value::Undefined),
+        Some(p) => Ok(descriptor_from_prop(i, p)),
+    }
+}
+
 pub(crate) fn proxy_gopd_value(
     i: &mut Interp,
     target: &Value,
@@ -739,16 +778,10 @@ pub(crate) fn proxy_gopd_value(
     }
     let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
     if matches!(trap, Value::Undefined | Value::Null) {
-        if let Some((t2, h2)) = proxy_pair(i, target) {
-            return proxy_gopd_value(i, &t2, &h2, key);
-        }
-        if let Value::Obj(t) = target {
-            let prop = t.borrow().props.get(key).cloned();
-            return Ok(prop
-                .map(|p| descriptor_from_prop(i, p))
-                .unwrap_or(Value::Undefined));
-        }
-        return Ok(Value::Undefined);
+        return match target {
+            Value::Obj(t) => own_property_descriptor(i, t, key),
+            _ => Ok(Value::Undefined),
+        };
     }
     if !trap.is_callable() {
         return Err(i.make_error(
@@ -2827,6 +2860,8 @@ pub fn install(it: &mut Interp) {
     dataview::install_dataview(it);
     typedarray::install_shared_array_buffer(it);
     regexp::install_regexp(it);
+    #[cfg(lumen_x64)]
+    crate::bytecode::string_fold::remember(it);
     globals::install_globals(it);
     globals::install_console(it);
     host::install_host(it);
@@ -3011,6 +3046,40 @@ fn own_array_values(i: &Interp, o: &Gc, start: usize, count: usize) -> Option<Ve
         return None;
     }
     b.props.dense_range(start, count)
+}
+
+/// After default species selection, copy dense arrays directly into one new
+/// array. No observable reads are allowed here: a later miss must be able to
+/// restart IsConcatSpreadable on the receiver without repeating side effects.
+fn concat_dense_arrays(i: &Interp, recv: &Value, args: &[Value]) -> Option<Value> {
+    let spread = well_known_key(i, "isConcatSpreadable")?;
+    let mut values = Vec::new();
+    for item in std::iter::once(recv).chain(args) {
+        let obj = item.as_obj()?;
+        if !matches!(Interp::plain_data_read(obj, &spread, 2)?, Value::Undefined) {
+            return None;
+        }
+        let b = obj.borrow();
+        if !matches!(b.exotic, Exotic::Array) || !i.ordinary_get_ptr(Rc::as_ptr(obj) as usize) {
+            return None;
+        }
+        let Value::Num(len) = b.props.length_property()?.value() else {
+            return None;
+        };
+        let len = len as usize;
+        if len > MAX_ARRAY_OP_LEN - values.len() {
+            return None;
+        }
+        if len != 0 {
+            let part = b.props.dense_range(0, len)?;
+            if values.is_empty() {
+                values = part;
+            } else {
+                values.extend(part);
+            }
+        }
+    }
+    Some(i.make_array(values))
 }
 
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
@@ -3591,35 +3660,8 @@ fn install_object(it: &mut Interp) {
     let op = it.object_proto.clone();
     it.def_method(&op, "hasOwnProperty", 1, |i, this, args| {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
-        // A private-name slot (`#x`) is never an observable own property.
-        if Interp::is_private_key(&key) {
-            return Ok(Value::Bool(false));
-        }
         let o = to_object_arg(i, this, "Object.prototype.hasOwnProperty")?;
-        // A TypedArray index in range is an own property even though it isn't in the property map;
-        // a canonical-numeric non-index is never an own property.
-        if let Some(info) = ta_info(i, &o) {
-            match i.ta_index_kind(&info, &key) {
-                crate::value::TaIndex::Element(_) => return Ok(Value::Bool(true)),
-                crate::value::TaIndex::Exotic => return Ok(Value::Bool(false)),
-                crate::value::TaIndex::Ordinary => {}
-            }
-        }
-        // A proxy's [[GetOwnProperty]] goes through its trap (recursing for a proxy target).
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            let desc = proxy_gopd_value(i, &target, &handler, &key)?;
-            return Ok(Value::Bool(!matches!(desc, Value::Undefined)));
-        }
-        // A module namespace's [[GetOwnProperty]] reads live and throws for an uninitialized export.
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                ab(res)?;
-                return Ok(Value::Bool(true));
-            }
-        }
-        let has = o.borrow().props.contains(&key);
-        Ok(Value::Bool(has))
+        Ok(Value::Bool(has_own_property(i, &o, &key)?))
     });
     // Annex B __defineGetter__/__defineSetter__/__lookupGetter__/__lookupSetter__.
     fn define_accessor(
@@ -4079,40 +4121,7 @@ fn install_object(it: &mut Interp) {
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
         }
-        // A mapped arguments index reports the live parameter value.
-        if let Some(v) = i.mapped_arg_value(Rc::as_ptr(&o) as usize, &key) {
-            if let Some(p) = o.borrow_mut().props.get_mut(&key) {
-                p.set_value(v);
-            }
-        }
-        // A TypedArray canonical numeric index is an own data property reading from the buffer; a
-        // canonical-but-out-of-range index has no own property (a non-canonical key like "1.0" or
-        // "+1" is an ordinary property, handled below).
-        if let Some(info) = ta_info(i, &o) {
-            if i.canonical_numeric_index(&key).is_some() {
-                return Ok(match i.ta_index_kind(&info, &key) {
-                    TaIndex::Element(idx) => {
-                        let val = i.ta_read(&info, idx);
-                        descriptor_from_prop(i, Property::data(val, true, true, true))
-                    }
-                    _ => Value::Undefined,
-                });
-            }
-        }
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return proxy_gopd_value(i, &target, &handler, &key);
-        }
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                return Ok(descriptor_from_prop(i, ab(res)?));
-            }
-        }
-        let prop = o.borrow().props.get(&key).cloned();
-        match prop {
-            None => Ok(Value::Undefined),
-            Some(p) => Ok(descriptor_from_prop(i, p)),
-        }
+        own_property_descriptor(i, &o, &key)
     });
     it.def_method(&ctor, "getOwnPropertyDescriptors", 1, |i, _this, args| {
         // ToObject coerces primitives (and throws for null/undefined).
@@ -4291,13 +4300,42 @@ pub(crate) fn nf_object_has_own(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let o = match arg(args, 0) {
-        Value::Obj(o) => o,
-        _ => return Err(i.make_error("TypeError", "Object.hasOwn called on non-object")),
-    };
+    let o = to_object_arg(i, arg(args, 0), "Object.hasOwn")?;
     let key = ab(i.to_property_key(&arg(args, 1)))?;
-    let has = o.borrow().props.contains(&key);
-    Ok(Value::Bool(has))
+    Ok(Value::Bool(has_own_property(i, &o, &key)?))
+}
+
+/// HasOwnProperty, through the exotic [[GetOwnProperty]] of proxies, typed arrays, and module
+/// namespaces.
+pub(crate) fn has_own_property(i: &mut Interp, o: &Gc, key: &str) -> Result<bool, Value> {
+    // A private-name slot (`#x`) is never an observable own property.
+    if Interp::is_private_key(key) {
+        return Ok(false);
+    }
+    // A TypedArray index in range is an own property even though it isn't in the property map;
+    // a canonical-numeric non-index is never an own property.
+    if let Some(info) = ta_info(i, o) {
+        match i.ta_index_kind(&info, key) {
+            crate::value::TaIndex::Element(_) => return Ok(true),
+            crate::value::TaIndex::Exotic => return Ok(false),
+            crate::value::TaIndex::Ordinary => {}
+        }
+    }
+    // A proxy's [[GetOwnProperty]] goes through its trap (recursing for a proxy target).
+    if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
+        let desc = proxy_gopd_value(i, &target, &handler, key)?;
+        return Ok(!matches!(desc, Value::Undefined));
+    }
+    // A module namespace's [[GetOwnProperty]] reads live and throws for an uninitialized export.
+    let ptr = Rc::as_ptr(o) as usize;
+    if i.is_namespace(ptr) {
+        if let Some(res) = i.namespace_own_property(ptr, key) {
+            ab(res)?;
+            return Ok(true);
+        }
+    }
+    let has = o.borrow().props.contains(key);
+    Ok(has)
 }
 
 /// TestIntegrityLevel: extensibility plus per-key configurability (and, for frozen, data-property
@@ -5245,6 +5283,105 @@ pub(crate) fn jit_array_pop(i: &Interp, o: &Gc) -> Option<Value> {
     Some(value)
 }
 
+pub(crate) fn nf_array_concat(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
+    let recv = Value::Obj(arr_to_object(i, &this)?);
+    let (result, fresh) = match custom_array_species(i, &recv, 0)? {
+        Some(result) => (result, false),
+        None => {
+            if let Some(result) = concat_dense_arrays(i, &recv, args) {
+                return Ok(result);
+            }
+            (i.make_array(Vec::new()), true)
+        }
+    };
+    let mut n = 0u64;
+    for v in std::iter::once(&recv).chain(args) {
+        // IsConcatSpreadable: @@isConcatSpreadable if defined, else IsArray.
+        let spreadable = if let Value::Obj(_) = v {
+            let key = well_known_key(i, "isConcatSpreadable");
+            let flag = match &key {
+                Some(k) => ab(i.get_member(v, k))?,
+                None => Value::Undefined,
+            };
+            match flag {
+                Value::Undefined => json_is_array(i, v)?,
+                other => i.to_boolean(&other),
+            }
+        } else {
+            false
+        };
+        if spreadable {
+            let len = ab(i.to_length(&match v {
+                Value::Obj(o) => o.clone(),
+                _ => unreachable!(),
+            }))? as u64;
+            if n + len > 9007199254740991 {
+                return Err(i.make_error("TypeError", "concat result is too long"));
+            }
+            if fresh && n + len <= MAX_ARRAY_OP_LEN as u64 {
+                if let Some(values) = own_array_values(i, v.as_obj().unwrap(), 0, len as usize) {
+                    let mut out = result.as_obj().unwrap().borrow_mut();
+                    if matches!(out.props.length_property().map(|p| p.value()), Some(Value::Num(x)) if x == n as f64)
+                        && out.props.extend_packed_array(values).is_some()
+                    {
+                        n += len;
+                        continue;
+                    }
+                }
+            }
+            for k in 0..len {
+                let key = k.to_string();
+                if ab(i.js_has_property(v, &key))? {
+                    let elem = ab(i.get_member(v, &key))?;
+                    cdp_or_throw(i, &result, &n.to_string(), elem)?;
+                }
+                n += 1; // increment for holes too, preserving their position
+            }
+        } else {
+            if n >= 9007199254740991 {
+                return Err(i.make_error("TypeError", "concat result is too long"));
+            }
+            cdp_or_throw(i, &result, &n.to_string(), v.clone())?;
+            n += 1;
+        }
+    }
+    set_length_throw(i, &result, n as f64)?;
+    Ok(result)
+}
+
+pub(crate) fn nf_array_is_array(
+    i: &mut Interp,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
+    // Only proxies require walking a target chain. Borrow the common
+    // argument directly, leaving revoked proxies on the throwing path.
+    let Some(Value::Obj(object)) = args.first() else {
+        return Ok(Value::Bool(false));
+    };
+    if object.borrow().ic_plain.get() {
+        return Ok(Value::Bool(matches!(object.borrow().exotic, Exotic::Array)));
+    }
+    let mut v = arg(args, 0);
+    loop {
+        match &v {
+            Value::Obj(o) if matches!(o.borrow().exotic, Exotic::Array) => {
+                return Ok(Value::Bool(true));
+            }
+            Value::Obj(_) => match proxy_pair(i, &v) {
+                Some((_, Value::Null)) => {
+                    return Err(i.make_error("TypeError", "proxy is revoked"));
+                }
+                Some((target, _)) => v = target,
+                None => return Ok(Value::Bool(false)),
+            },
+            _ => return Ok(Value::Bool(false)),
+        }
+    }
+}
+
 fn install_array_rest(it: &mut Interp, ap: &Gc) {
     it.def_method(&ap, "shift", 0, |i, this, _args| {
         let o = arr_to_object(i, &this)?;
@@ -5418,65 +5555,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         Ok(Value::Bool(false))
     });
     it.def_method(&ap, "join", 1, nf_array_join);
-    it.def_method(&ap, "concat", 1, |i, this, args| {
-        // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
-        let recv = Value::Obj(arr_to_object(i, &this)?);
-        let (result, fresh) = array_species_result(i, &recv, 0)?;
-        let mut n = 0u64;
-        let items: Vec<Value> = std::iter::once(recv).chain(args.iter().cloned()).collect();
-        for v in &items {
-            // IsConcatSpreadable: @@isConcatSpreadable if defined, else IsArray.
-            let spreadable = if let Value::Obj(_) = v {
-                let key = well_known_key(i, "isConcatSpreadable");
-                let flag = match &key {
-                    Some(k) => ab(i.get_member(v, k))?,
-                    None => Value::Undefined,
-                };
-                match flag {
-                    Value::Undefined => json_is_array(i, v)?,
-                    other => i.to_boolean(&other),
-                }
-            } else {
-                false
-            };
-            if spreadable {
-                let len = ab(i.to_length(&match v {
-                    Value::Obj(o) => o.clone(),
-                    _ => unreachable!(),
-                }))? as u64;
-                if n + len > 9007199254740991 {
-                    return Err(i.make_error("TypeError", "concat result is too long"));
-                }
-                if fresh && n + len <= MAX_ARRAY_OP_LEN as u64 {
-                    if let Some(values) = own_array_values(i, v.as_obj().unwrap(), 0, len as usize) {
-                        let mut out = result.as_obj().unwrap().borrow_mut();
-                        if matches!(out.props.length_property().map(|p| p.value()), Some(Value::Num(x)) if x == n as f64)
-                            && out.props.extend_packed_array(values).is_some()
-                        {
-                            n += len;
-                            continue;
-                        }
-                    }
-                }
-                for k in 0..len {
-                    let key = k.to_string();
-                    if ab(i.js_has_property(v, &key))? {
-                        let elem = ab(i.get_member(v, &key))?;
-                        cdp_or_throw(i, &result, &n.to_string(), elem)?;
-                    }
-                    n += 1; // increment for holes too, preserving their position
-                }
-            } else {
-                if n >= 9007199254740991 {
-                    return Err(i.make_error("TypeError", "concat result is too long"));
-                }
-                cdp_or_throw(i, &result, &n.to_string(), v.clone())?;
-                n += 1;
-            }
-        }
-        set_length_throw(i, &result, n as f64)?;
-        Ok(result)
-    });
+    it.def_method(&ap, "concat", 1, nf_array_concat);
     it.def_method(&ap, "forEach", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
         let len = ab(i.to_length(&o))?;
@@ -6096,33 +6175,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     ap.borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "isArray", 1, |i, _this, args| {
-        // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
-        // Only proxies require walking a target chain. Borrow the common
-        // argument directly, leaving revoked proxies on the throwing path.
-        let Some(Value::Obj(object)) = args.first() else {
-            return Ok(Value::Bool(false));
-        };
-        if object.borrow().ic_plain.get() {
-            return Ok(Value::Bool(matches!(object.borrow().exotic, Exotic::Array)));
-        }
-        let mut v = arg(args, 0);
-        loop {
-            match &v {
-                Value::Obj(o) if matches!(o.borrow().exotic, Exotic::Array) => {
-                    return Ok(Value::Bool(true));
-                }
-                Value::Obj(_) => match proxy_pair(i, &v) {
-                    Some((_, Value::Null)) => {
-                        return Err(i.make_error("TypeError", "proxy is revoked"));
-                    }
-                    Some((target, _)) => v = target,
-                    None => return Ok(Value::Bool(false)),
-                },
-                _ => return Ok(Value::Bool(false)),
-            }
-        }
-    });
+    it.def_method(&ctor, "isArray", 1, nf_array_is_array);
     it.def_method(&ctor, "of", 0, |i, this, args| {
         // If `this` is a constructor, build the result via `new this(len)`; else a plain Array.
         let len = args.len();
@@ -9069,6 +9122,19 @@ pub(crate) fn nf_string_match(i: &mut Interp, this: Value, a: &[Value]) -> Resul
         ));
     }
     let regexp = arg(a, 0);
+    // A plain non-global RegExp with just its own lastIndex cannot
+    // override @@match, flags or exec. Guard all inherited getters live.
+    // Keep RegExpBuiltinExec for captures, sticky updates and legacy statics.
+    if let (Value::Str(_), Value::Obj(o)) = (&this, &regexp) {
+        if !i.multi_realm()
+            && i.depth + 3 < crate::interpreter::MAX_EVAL_DEPTH
+            && o.borrow().props.observed_instance_capacity() == 1
+            && inherited_exec_program(i, o).is_some_and(|re| !re.global)
+            && regexp_literal_match_is_canonical(i)
+        {
+            return regexp_exec(i, regexp, &[this]);
+        }
+    }
     if matches!(regexp, Value::Obj(_)) {
         if let Some(key) = well_known_key(i, "match") {
             let matcher = ab(i.get_member(&regexp, &key))?;

@@ -1254,6 +1254,20 @@ fn prop_has(name: &str, c: char) -> bool {
         })
         .unwrap_or(false)
 }
+/// An unescaped identifier reference in module code, optionally followed by
+/// dot-separated property names. Only the first segment excludes reserved words.
+pub fn is_qualified_name(name: &str) -> bool {
+    name.split('.').enumerate().all(|(index, part)| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(is_ident_start)
+            && chars.all(is_ident_part)
+            && (index != 0
+                || (keyword(part).is_none()
+                    && !crate::parser::is_strict_reserved_word(part)
+                    && part != "await"))
+    })
+}
+
 fn is_ident_start(c: char) -> bool {
     // IdentifierStart = ID_Start ∪ {$, _} (plus `\u` escapes, handled by the caller).
     if c.is_ascii() {

@@ -1339,6 +1339,75 @@ fn resizable_arraybuffer() {
 }
 
 #[test]
+fn object_has_own_uses_own_property_lookup() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+                const has = (object, key) => Object.hasOwn(object, key);
+                // The repeated call lets the call cache specialize Object.hasOwn.
+                for (let n = 0; n < 50; n++) has({ a: 1 }, 'a');
+                const log = [];
+                const trapped = new Proxy({}, {
+                    getOwnPropertyDescriptor(target, key) {
+                        log.push(key);
+                        if (key === 'boom') throw new RangeError('trap');
+                    }
+                });
+                const caught = (run) => { try { return run(); } catch (e) { return e.name; } };
+                const elements = new Proxy(new Uint8Array(1), {});
+                const hiding = { getOwnPropertyDescriptor() {} };
+                const throwing = { getOwnPropertyDescriptor() { throw new RangeError('trap'); } };
+                [
+                    has(new Proxy({ a: 1 }, {}), 'a'),
+                    has(new Proxy({ a: 1 }, {}), 'b'),
+                    has(trapped, 'x'),
+                    caught(() => has(trapped, 'boom')),
+                    log.join('+'),
+                    has(new Uint8Array(1), 0),
+                    has(new Uint8Array(1), '0'),
+                    has(new Uint8Array(1), '1'),
+                    has(elements, 0),
+                    has(elements, '0'),
+                    has(elements, '1'),
+                    has(new Proxy(elements, {}), '0'),
+                    has(new Proxy(elements, {}), '1'),
+                    Object.prototype.hasOwnProperty.call(elements, '0'),
+                    Object.prototype.hasOwnProperty.call(elements, '1'),
+                    has(new Proxy(new Uint8Array(1), hiding), '0'),
+                    caught(() => has(new Proxy(new Uint8Array(1), throwing), '0')),
+                    has('abc', 0),
+                    has('abc', 'length'),
+                    has(1, 'a'),
+                    caught(() => has(null, 'a')),
+                    caught(() => has(undefined, { toString() { log.push('key'); } })),
+                    log.length
+                ].join()
+                "#,
+                false,
+            )
+            .expect("parse");
+        let got = match result {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+        };
+        assert_eq!(
+            got,
+            "true,false,false,RangeError,x+boom,true,true,false,\
+             true,true,false,true,false,true,false,false,RangeError,\
+             true,true,false,TypeError,TypeError,2"
+        );
+    }
+}
+
+#[test]
 fn misc_globals() {
     assert_eq!(run("Object.hasOwn({a:1},'a')"), "true");
     assert_eq!(run("Object.hasOwn({a:1},'b')"), "false");
@@ -8279,6 +8348,52 @@ fn bytecode_property_inline_cache() {
 }
 
 #[test]
+fn compiled_strict_arguments_with_formals() {
+    let src = r#"
+        function read(a, b) {
+            "use strict";
+            var original = arguments[0];
+            a = 8;
+            arguments[1] = 9;
+            return [original, arguments[0], a, b, arguments[1], arguments.length, arguments[2]].join();
+        }
+        function mapped(a) { arguments[0] = 7; return a; }
+        function wrapper(x) {
+            "use strict";
+            return arguments.length < 2 ? x : arguments[1](x);
+        }
+        function drive() {
+            var out;
+            for (var i = 0; i < 100; ++i) {
+                out = read(1, 2, 3) + "|" + read(4) + "|" + wrapper(5) + "|" +
+                    wrapper(5, function(n) { return n + 1; });
+            }
+            return out + "|" + mapped(0);
+        }
+        drive();
+    "#;
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        e.interp.tier_threshold = 0;
+        let Completion::Value(result) = e.eval(src, false).expect("parse") else {
+            panic!("arguments test threw");
+        };
+        assert_eq!(result, "1,1,8,2,9,3,3|4,4,8,,9,1,|5|6|7");
+        let env = e.interp.global_env.clone();
+        for name in ["read", "wrapper"] {
+            let Ok(crate::value::Value::Obj(obj)) = e.interp.get_var(name, &env) else {
+                panic!("expected {name}");
+            };
+            let crate::value::Callable::User(user) = &obj.borrow().call else {
+                panic!("expected user function");
+            };
+            assert!(matches!(user.func.code.get(), Some(Some(_))), "{name}");
+        }
+    }
+}
+
+#[test]
 fn compiled_parameterless_arguments_object() {
     // Parameterless variadic helpers can keep `arguments` in a VM/JIT slot. The object is still
     // fresh per call, exposes the real callee in sloppy code, poisons it in strict code, and
@@ -10962,6 +11077,46 @@ fn array_methods_coerce_primitive() {
     );
 }
 #[test]
+fn string_match_rechecks_flags_exec_and_symbol_overrides() {
+    assert_eq!(
+        run(r#"
+            var re = /(b)/y, log = "";
+            re.lastIndex = 1;
+            var m = "abc".match(re);
+            log += m[1] + m.index + re.lastIndex + RegExp.$1;
+            Object.defineProperty(re, "flags", {get() { log += "f"; return ""; }});
+            re.exec = function(s) { log += s; return null; };
+            "abc".match(re);
+            re[Symbol.match] = function(s) { return s + "!"; };
+            log + "z".match(re)
+        "#),
+        "b12bfabcz!"
+    );
+}
+
+#[test]
+fn dense_concat_preserves_identity_and_observable_fallback_order() {
+    assert_eq!(
+        run(r#"
+            var obj = {}, a = [obj], b = [2, 3], c = a.concat([], b);
+            b[0] = 4;
+            var log = "";
+            Object.defineProperty(a, "constructor", { get() {
+                log += "C";
+                return { get [Symbol.species]() { log += "S"; return Array; } };
+            }});
+            Object.defineProperty(b, Symbol.isConcatSpreadable, { get() {
+                log += "B"; a[0] = null; return true;
+            }});
+            Object.defineProperty(b, 1, { get() { log += "I"; return 5; } });
+            var d = a.concat(b);
+            [c[0] === obj, c[1], c.length, d[0] === obj, d[1], d[2], log].join();
+        "#),
+        "true,2,3,true,4,5,CSBI"
+    );
+}
+
+#[test]
 fn array_concat_slice_holes() {
     assert_eq!(run("[1,,3].concat([4]).hasOwnProperty(1)"), "false");
     assert_eq!(run("[1,,3].slice().hasOwnProperty(1)"), "false");
@@ -11443,6 +11598,27 @@ fn string_search_ascii_boundaries() {
         "#),
         "3"
     );
+}
+
+#[test]
+fn numeric_string_indices_preserve_utf16_and_inherited_keys() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let source = r#"
+            function at(s, i) { return s[i]; }
+            String.prototype[3] = 'outside';
+            String.prototype[0.5] = 'fraction';
+            String.prototype[-1] = 'negative';
+            [at('abc', -0), at('abc', 2), at('abc', 3), at('abc', 0.5),
+             at('abc', -1), at('🍪!', 2), at('abc', NaN) === undefined].join(',');
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "a,c,outside,fraction,negative,!,true"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
 }
 
 #[test]
@@ -18263,7 +18439,7 @@ fn jit_slice_and_hasown_intrinsics_preserve_slow_paths() {
              var changed = own(o, 'alpha');
              Object.hasOwn = saved;
              var thrown;
-             try { own(1, 'x'); } catch (e) { thrown = e.name; }
+             try { own(null, 'x'); } catch (e) { thrown = e.name; }
              before + ':' + deleted + ':' + restored + ':' + changed + ':' + thrown"
         ),
         "true:false:true:false:true:changed:TypeError"
@@ -19083,6 +19259,45 @@ fn jit_closure_names_and_constructor_fields_are_instance_local() {
         ),
         "changed/Item/false/false/true/true/499/498/true/true"
     );
+}
+
+#[test]
+fn closure_fields_survive_collection_and_prototype_materialization() {
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(0);
+    engine
+        .eval(
+            r#"
+            function factory(i) {
+                var C = function(x) { this.x = x + i; };
+                C.id = i;
+                C.label = "item" + i;
+                C.active = true;
+                return C;
+            }
+            var last, previous;
+            for (var i = 0; i < 100; i++) { previous = last; last = factory(i); }
+            "#,
+            false,
+        )
+        .unwrap();
+    engine.interp.gc_collect();
+    let result = engine
+        .eval(
+            r#"
+        var keys = Object.getOwnPropertyNames(last);
+        var p = last.prototype;
+        last.ref = previous;
+        delete last.active;
+        [keys.join(), last.label, last.id, last.ref.id, last.active,
+         p.constructor === last, p !== previous.prototype, (new last(7)).x].join("/");
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if
+        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]
@@ -19985,5 +20200,151 @@ fn inherited_getter_rechecks_the_live_receiver() {
             [read(), read(), calls].join(",");
         "#),
         "second,own,200"
+    );
+}
+
+#[test]
+fn json_utf8_spans_and_escapes() {
+    assert_eq!(
+        run(r#"
+            let sources = [];
+            const obj = JSON.parse('{"雪":"🍎","a\\u0062":"a\\t雪\\uD83C\\uDF4E!","x":1,"x":1.20e+2}',
+                (key, value, context) => {
+                    if (key) sources.push(context.source);
+                    return value;
+                });
+            [obj['雪'], obj.ab, obj.x, sources.join('|')].join('/')
+        "#),
+        "🍎/a\t雪🍎!/120/\"🍎\"|\"a\\t雪\\uD83C\\uDF4E!\"|1.20e+2"
+    );
+    assert_eq!(
+        run(r#"JSON.stringify(JSON.parse('["\\ud800x","\\udfff","é\\n漢"]'))"#),
+        r#"["\ud800x","\udfff","é\n漢"]"#
+    );
+    for bad in [
+        r#""\u+123""#,
+        r#""\u12""#,
+        r#""雪\ua雪中""#,
+        "1e+",
+        "01",
+        "-.1",
+    ] {
+        let quoted = bad.replace('\\', "\\\\");
+        assert_eq!(throws(&format!("JSON.parse('{quoted}')")), "SyntaxError");
+    }
+}
+
+#[test]
+fn json_compact_numbers_and_prototype_checks() {
+    assert_eq!(
+        run("JSON.stringify([-0,1e-7,1e-6,1.25,1.2e19,1e21,NaN,Infinity,-Infinity])"),
+        "[0,1e-7,0.000001,1.25,12000000000000000000,1e+21,null,null,null]"
+    );
+    assert_eq!(
+        run(r#"
+            let calls = 0;
+            const item = {x: 1}, list = [item];
+            Object.defineProperty(item, 'toJSON', {get() { calls++; return () => 3; }});
+            const first = JSON.stringify(list);
+            Object.defineProperty(list, 'toJSON', {value() { calls++; return 4; }});
+            [first, JSON.stringify(list), calls].join('|')
+        "#),
+        "[3]|4|2"
+    );
+    assert_eq!(
+        run(r#"
+            const proto = {}, a = Object.create(proto), b = Object.create(proto);
+            a.x = 1; b.x = 2;
+            const first = JSON.stringify([a, b]);
+            let n = 0;
+            Object.defineProperty(proto, 'toJSON', {get() { n++; return () => this.x; }});
+            first + JSON.stringify([a,b]) + n
+        "#),
+        r#"[{"x":1},{"x":2}][1,2]2"#
+    );
+}
+
+#[test]
+fn jit_live_property_reads_and_numeric_assignment() {
+    let source = r#"
+        function assert(ok) { if (!ok) throw Error('property check'); }
+        function add(o, rhs) { o.x += rhs(o); }
+        function load(o) { return o.x + o.read(); }
+        function size(s) { return s.length; }
+        function nested(o) { return o.text.length; }
+        function selfSize() { 'use strict'; return this.length; }
+        const one = () => 1, proto = { read() { return this.x; } };
+        const obj = Object.create(proto);
+        obj.x = 0;
+        for (let k=0; k<800; k++) {
+            if (k === 400) obj.extra = true;
+            add(obj, one);
+            assert(load(obj) === 2*(k+1));
+            assert(size('abc') === 3 && nested({text:'abc'}) === 3);
+            assert(selfSize.call('abc') === 3);
+        }
+        assert(size('🍎') === 2 && size('é') === 1 && size('') === 0);
+        assert(selfSize.call('🍎') === 2 && nested({text:'🍎'}) === 2);
+        assert(size({get length() { return 11; }}) === 11);
+        add(obj, o => {o.x = -100; return 2;});
+        assert(obj.x === 802);
+        add(obj, o => {o.x = {}; return 3;});
+        assert(obj.x === 805);
+        let written;
+        add(obj, o => { Object.defineProperty(o, 'x', {
+            get() { return 4; }, set(v) { written = v; }, configurable: true
+        }); return 1; });
+        assert(written === 806 && load(obj) === 8);
+        Object.setPrototypeOf(obj, {read() {return 33;}});
+        assert(load(obj) === 37);
+        const shifted = Object.create(proto);
+        shifted.before = 13;
+        shifted.x = 5;
+        for (let k = 0; k < 100; ++k) {
+            add(shifted, one);
+            assert(load(shifted) === 2*(k+6) && shifted.before === 13);
+        }
+        add(shifted, o => { Object.freeze(o); return 42; });
+        assert(shifted.x === 105);
+        const other = {x: 1, read() {return 2;}};
+        add(other, () => 'x');
+        assert(other.x === '1x');
+        other.x = Infinity;
+        add(other, () => -Infinity);
+        assert(Number.isNaN(other.x));
+        'passed'
+    "#;
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn shortest_decimal_ties_use_even_last_digit() {
+    assert_eq!(
+        run(r#"
+        const x = 1791523484652491.25;
+        [String(x), JSON.stringify(-x), JSON.stringify({x}, null, 0),
+         JSON.stringify(x, (key, value) => value)].join('|')
+        "#),
+        "1791523484652491.2|-1791523484652491.2|{\"x\":1791523484652491.2}|1791523484652491.2"
+    );
+    assert_eq!(
+        run("JSON.stringify([5e-324,1e-6,1e-7,-0,1e21,1.7976931348623157e308])"),
+        "[5e-324,0.000001,1e-7,0,1e+21,1.7976931348623157e+308]"
+    );
+    assert_eq!(
+        run("Object.is(JSON.parse('-0'), -0) && JSON.parse('999999999999999') === 999999999999999 && JSON.parse('10000000000000001') === 10000000000000000"),
+        "true"
     );
 }

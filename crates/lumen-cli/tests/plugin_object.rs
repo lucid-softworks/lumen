@@ -18,6 +18,8 @@ fn plugin_object_is_the_cached_default_export() {
           });
         }});
         const {default: value} = await import("./test.yml");
+        const again = await import("./test.yml");
+        if (again.default !== value || require("./test.yml") !== value) throw Error("lost identity");
         console.log(value === record, value.self === value, value.name, value.getAge(), calls);
     "#,
     )

@@ -92,8 +92,21 @@ fn try_dense_with_limit(
 
     // The replaced protocol calls values once, then next once per element and once
     // more to observe done. Preserve recursion-limit checks and amortized GC polls.
-    for _ in 0..len + 2 {
+    let mut remaining = len + 2;
+    while remaining != 0 {
+        // Between GC boundaries an uncontrolled call only advances gc_tick.
+        // Keep every actual poll (including interrupts) and the depth error.
+        if i.execution_control.is_none() && i.depth < MAX_EVAL_DEPTH {
+            let mask = crate::interpreter::GC_CALL_POLL_MASK;
+            let skip = remaining.min((mask - (i.gc_tick & mask)) as usize);
+            i.gc_tick = i.gc_tick.wrapping_add(skip as u32);
+            remaining -= skip;
+            if remaining == 0 {
+                break;
+            }
+        }
         poll_elided_native_call(i)?;
+        remaining -= 1;
     }
 
     #[cfg(test)]
@@ -184,6 +197,20 @@ mod tests {
         assert!(matches!(values[127], Value::Num(n) if n == 127.0));
         assert_eq!(engine.interp.gc_tick, 130);
         assert_eq!(engine.interp.depth, 0);
+
+        #[cfg(feature = "embed")]
+        {
+            engine.interp.gc_tick = u32::MAX - 1;
+            let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            engine.interp.set_interrupt_flag(interrupt.clone());
+            assert!(matches!(
+                super::try_dense_literal(&mut engine.interp, &input),
+                Err(crate::interpreter::Abrupt::Terminate)
+            ));
+            assert_eq!(engine.interp.gc_tick, 0);
+            assert_eq!(engine.interp.depth, 0);
+            interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
 
         engine.interp.depth = MAX_EVAL_DEPTH;
         engine.interp.gc_tick = 0;

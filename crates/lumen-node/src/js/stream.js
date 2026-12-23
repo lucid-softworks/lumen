@@ -232,7 +232,17 @@ class Writable extends Stream {
       return this;
     }
     if (chunk != null) this.write(chunk, encoding);
-    if (state.ended) return this;
+    if (state.ended) {
+      if (cb && state.finished) {
+        const error = Object.assign(new Error("Cannot call end after a stream was finished"), {
+          code: "ERR_STREAM_ALREADY_FINISHED",
+        });
+        queueMicrotask(() => cb(error));
+      } else if (cb) {
+        this.once("finish", cb);
+      }
+      return this;
+    }
     state.ended = true;
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
@@ -256,6 +266,7 @@ class Writable extends Stream {
     if (!state.corked && state.corkBuffer.length) this._queueBatch(state.corkBuffer.splice(0));
   }
   setDefaultEncoding() { return this; }
+  get writableCorked() { return this._writableState.corked; }
   get writableLength() { return this._writableState.length; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
@@ -595,11 +606,19 @@ function isDestroyed(stream) {
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.destroyed) || (w && w.destroyed));
 }
+// Kept from startup: scripts can delete or replace the global.
+const WebReadableStream = globalThis.ReadableStream;
+function isWebReadable(stream) { return stream instanceof WebReadableStream; }
 function isErrored(stream) {
+  if (isWebReadable(stream)) return stream._state === "errored";
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.errored) || (w && w.errored) || (stream && stream.errored));
 }
 function isReadable(stream) {
+  // A Web stream closed by its source stays readable until the queued chunks are read.
+  if (isWebReadable(stream)) {
+    return stream._state === "readable" || (stream._state === "closed" && stream._chunks.length > 0);
+  }
   const r = stream && stream._readableState;
   if (!r) return !!(stream && stream.readable === true);
   return !r.ended && !r.endEmitted && !r.destroyed && stream.readable !== false;
@@ -610,6 +629,7 @@ function isWritable(stream) {
   return !w.ended && !w.finished && !w.destroyed && stream.writable !== false;
 }
 function isDisturbed(stream) {
+  if (isWebReadable(stream)) return stream._disturbed;
   const r = stream && stream._readableState;
   return !!(r && (r.dataEmitted || (r.destroyed && !r.endEmitted)));
 }

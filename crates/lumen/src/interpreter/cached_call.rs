@@ -1,8 +1,78 @@
 //! Cached physical-call dispatch and the transition from closure retry to identity hits.
 use super::{Abrupt, Interp, Value};
+use crate::bytecode::CallIc;
+use crate::value::{Callable, Gc};
 use std::rc::Rc;
 
+#[cfg(all(test, lumen_jit))]
+mod tests;
+
 impl Interp {
+    // Native realm resolution follows the function prototype chain. Only a
+    // direct link to the active realm is conclusive without walking it.
+    pub(crate) fn local_native(&self, o: &Gc) -> Option<Callable> {
+        let b = o.borrow();
+        if !b.ic_plain.get() || !matches!(b.call, Callable::Native(_) | Callable::NativeData(_)) {
+            return None;
+        }
+        if self.multi_realm()
+            && (!Rc::ptr_eq(b.proto.as_ref()?, &self.function_proto)
+                || self.eval_realm_fns.contains(&(Rc::as_ptr(o) as usize)))
+        {
+            return None;
+        }
+        // Drop the object borrow before polling, reentering JS or collecting.
+        Some(b.call.clone())
+    }
+
+    /// Resolve the target before consuming any operands.
+    /// # Safety
+    /// Identity, epoch and global environment must match this native IC.
+    #[inline]
+    pub(crate) unsafe fn cached_native(&self, native: usize, callee: &Value) -> Option<Callable> {
+        debug_assert_ne!(native, 0);
+        if native != CallIc::CHECKED_NATIVE && !self.multi_realm() {
+            // Only single-realm bare functions store code addresses in the IC.
+            let nf = unsafe { std::mem::transmute::<usize, crate::value::NativeFn>(native) };
+            return Some(Callable::Native(nf));
+        }
+        // A second realm can appear after a bare native entry was filled.
+        let call = self.local_native(callee.as_obj()?)?;
+        #[cfg(all(test, lumen_jit))]
+        if native == CallIc::CHECKED_NATIVE {
+            tests::HITS.set(tests::HITS.get() + 1);
+        }
+        Some(call)
+    }
+
+    /// # Safety
+    /// The target passed local_native. Consume the receiver and all argument
+    /// slots exactly once, including on stack overflow or interruption.
+    #[inline]
+    pub(crate) unsafe fn call_local_native(
+        &mut self,
+        call: Callable,
+        this_slot: *const Value,
+        args: *mut Value,
+        argc: usize,
+    ) -> Result<Value, Abrupt> {
+        if let Callable::Native(nf) = call {
+            return unsafe { self.call_native_committed(nf, this_slot, args, argc) };
+        }
+        let receiver = unsafe { this_slot.read() };
+        let result = self.enter_call().and_then(|()| {
+            let saved_ctor = std::mem::replace(&mut self.constructing, false);
+            let saved_nt = std::mem::replace(&mut self.new_target, Value::Undefined);
+            let argv = unsafe { std::slice::from_raw_parts(args, argc) };
+            let result = self.dispatch_native(&call, receiver, argv);
+            self.constructing = saved_ctor;
+            self.new_target = saved_nt;
+            self.finish_call(result)
+        });
+        unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(args, argc)) };
+        result
+    }
+
     /// The JIT→JIT fast call (from `bytecode::jit_exec`'s Call/CallWithThis arms): a plain,
     /// same-realm, already-JIT-compiled user function with no activation environment runs with
     /// exactly the observable effects of the layered path — recursion depth, gc_check, the
@@ -68,8 +138,8 @@ impl Interp {
             }
         };
         if ic.native != 0 {
-            let nf: crate::value::NativeFn = unsafe { std::mem::transmute(ic.native) };
-            return Some(unsafe { self.call_native_committed(nf, this_slot, args, argc) });
+            let call = unsafe { self.cached_native(ic.native, callee) }?;
+            return Some(unsafe { self.call_local_native(call, this_slot, args, argc) });
         }
         // Inline-recompile trigger: a chunk that keeps running in machine code gets one shot at
         // splicing its own hot monomorphic callees (see `bytecode::plan_inlines`).
