@@ -619,20 +619,25 @@ pub(super) fn install_date(it: &mut Interp) {
         Ok(Value::Num(if y.is_nan() { f64::NAN } else { y - 1900.0 }))
     });
     it.def_method(&proto, "setYear", 1, |i, this, a| {
+        // Annex B snapshots the receiver before ToNumber can run user code.
+        let t = date_ms(i, &this)?;
         let y = ab(i.to_number(&arg(a, 0)))?;
-        let full = if y.is_nan() {
-            f64::NAN
+        let yi = y.trunc();
+        let full = if (0.0..=99.0).contains(&yi) {
+            1900.0 + yi
         } else {
-            let yi = y.trunc() as i64;
-            if (0..=99).contains(&yi) {
-                1900.0 + yi as f64
-            } else {
-                y
-            }
+            y
         };
-        date_set_multi(i, &this, 0, &[Value::Num(full)], 1)?;
-        // TimeClip: setYear reports the stored (possibly NaN) time value.
-        date_ms(i, &this).map(Value::Num)
+        let base = if t.is_nan() { 0.0 } else { t };
+        let (_, month, day, _, _, _, _, _) = ms_to_parts(base);
+        let ms = time_clip(make_date(
+            make_day(full, month as f64, day as f64),
+            base.rem_euclid(86_400_000.0),
+        ));
+        if let Value::Obj(o) = &this {
+            set_internal(o, "__date_ms", Value::Num(ms));
+        }
+        Ok(Value::Num(ms))
     });
     it.def_method(&proto, "setMonth", 2, |i, this, a| {
         date_set_multi(i, &this, 1, a, 2)
