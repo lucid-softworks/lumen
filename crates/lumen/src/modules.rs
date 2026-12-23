@@ -735,7 +735,7 @@ impl Interp {
         let meta = Object::new(None);
         let is_path = key.starts_with('/');
         let url = if is_path {
-            format!("file://{key}")
+            file_url_from_path(key)
         } else {
             key.to_string()
         };
@@ -2373,4 +2373,24 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
         Stmt::ClassDecl(c) => c.name.clone().into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// Build the `file://` URL for an absolute module path, escaping the characters that
+/// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
+fn file_url_from_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 7);
+    out.push_str("file://");
+    for ch in path.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            ' ' => out.push_str("%20"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            c => out.push(c),
+        }
+    }
+    out
 }

@@ -1190,15 +1190,20 @@ fn node_url_file_path_imports_escaped_module_names() {
     let dir = TempDir::new("escaped-import");
     let root = dir.0.clone();
     fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
-    fs::write(root.join("a%20b.mjs"), "export default 'literal';").unwrap();
+    fs::write(
+        root.join("a%20b.mjs"),
+        "export default 'literal'; export const url = import.meta.url;",
+    )
+    .unwrap();
     fs::write(
         root.join("app.mjs"),
         format!(
             r#"
             import {{ pathToFileURL }} from "node:url";
-            const space = (await import(pathToFileURL({space:?}).href)).default;
-            const literal = (await import(pathToFileURL({literal:?}).href)).default;
-            console.log(space, literal);
+            const space = await import(pathToFileURL({space:?}).href);
+            const literal = await import(pathToFileURL({literal:?}).href);
+            const again = await import(literal.url);
+            console.log(space.default, literal.default, literal.url.endsWith("/a%2520b.mjs"), again === literal);
             "#,
             space = root.join("a b.mjs").to_string_lossy(),
             literal = root.join("a%20b.mjs").to_string_lossy(),
@@ -1208,7 +1213,26 @@ fn node_url_file_path_imports_escaped_module_names() {
     let (mut rt, out, _err) = test_runtime();
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("module runs");
-    assert_eq!(out.lines(), ["space literal"]);
+    assert_eq!(out.lines(), ["space literal true true"]);
+}
+
+#[test]
+fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
+    // `file://…/w%20b.mjs` is the space file; `%2520` is the literal `w%20b.mjs` file.
+    let mut lines = worker_drive(
+        &[
+            ("w b.mjs", "postMessage('space'); close();"),
+            ("w%20b.mjs", "postMessage('literal'); close();"),
+        ],
+        r#"
+        const a = new Worker("file://{DIR}/w%20b.mjs", { type: "module" });
+        const b = new Worker("file://{DIR}/w%2520b.mjs", { type: "module" });
+        a.onmessage = (e) => console.log("a", e.data);
+        b.onmessage = (e) => console.log("b", e.data);
+        "#,
+    );
+    lines.sort();
+    assert_eq!(lines, ["a space", "b literal"]);
 }
 
 #[test]
