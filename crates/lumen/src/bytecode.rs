@@ -5652,13 +5652,10 @@ fn run_vm(
             Op::DeleteElem(strict) => {
                 let idx = pop!();
                 let base = pop!();
-                let key = i.to_property_key(&idx)?;
                 if matches!(base, Value::Undefined | Value::Null) {
-                    return Err(i.throw(
-                        "TypeError",
-                        format!("cannot delete property '{key}' of null or undefined"),
-                    ));
+                    return Err(i.delete_nullish_elem_error(&idx));
                 }
+                let key = i.to_property_key(&idx)?;
                 let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
@@ -10114,13 +10111,10 @@ unsafe fn jit_exec_inner(
         Op::DeleteElem(strict) => {
             let idx = pop!();
             let base = pop!();
-            let key = i.to_property_key(&idx)?;
             if matches!(base, Value::Undefined | Value::Null) {
-                return Err(i.throw(
-                    "TypeError",
-                    format!("cannot delete property '{key}' of null or undefined"),
-                ));
+                return Err(i.delete_nullish_elem_error(&idx));
             }
+            let key = i.to_property_key(&idx)?;
             let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
