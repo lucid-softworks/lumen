@@ -1248,7 +1248,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                 .bytes()
                 .all(|b| b == b'0');
         let count = crate::intl::data::plural_cardinal(
-            o_lang(o),
+            compact_loc.split('-').next().unwrap_or("en"),
             int_part.parse().unwrap_or(u64::MAX),
             frac_part.is_some(),
             0,
@@ -1525,11 +1525,11 @@ fn round_for_notation(o: &Gc, notation: &str, value: f64, exact: Option<&ExactDe
     }
 }
 
-/// The power-of-ten pattern key ("1000" .. "100000000000000") and the exponent a number of
+/// The power-of-ten pattern key and the exponent a number of
 /// magnitude `mag` is scaled by in compact notation, or `None` when the locale leaves it whole
 /// (below 1000, or a "0" pattern such as ja 1000).
 fn compact_scale(loc: &str, style: &str, mag: i32) -> Option<(&'static str, i32)> {
-    const TYPES: [&str; 12] = [
+    const TYPES: [&str; 17] = [
         "1000",
         "10000",
         "100000",
@@ -1542,19 +1542,30 @@ fn compact_scale(loc: &str, style: &str, mag: i32) -> Option<(&'static str, i32)
         "1000000000000",
         "10000000000000",
         "100000000000000",
+        "1000000000000000",
+        "10000000000000000",
+        "100000000000000000",
+        "1000000000000000000",
+        "10000000000000000000",
     ];
     if mag < 3 {
         return None;
     }
-    let typ = TYPES[(mag.min(14) - 3) as usize];
-    let other = crate::cldr::compact_pattern(loc, style, typ, "other")?;
+    // The last available pattern depends on the locale and display style.
+    let (typ, other) = TYPES
+        .iter()
+        .take((mag - 2) as usize)
+        .rev()
+        .find_map(|&typ| {
+            crate::cldr::compact_pattern(loc, style, typ, "other").map(|other| (typ, other))
+        })?;
     let positive = other.split(';').next().unwrap_or(other);
     if positive == "0" {
         return None;
     }
     // The pattern's zeros are the digits kept before scaling: "00K" shows 10^4 as "10K".
     let zeros = positive.bytes().filter(|&b| b == b'0').count().max(1) as i32;
-    Some((typ, mag.min(14) - (zeros - 1)))
+    Some((typ, typ.len() as i32 - zeros))
 }
 
 /// The decimal magnitude of a positive finite `x`: the `e` with 10^e <= x < 10^(e+1).

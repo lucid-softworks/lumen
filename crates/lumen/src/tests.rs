@@ -17483,6 +17483,13 @@ fn numberformat_compact_cldr_patterns() {
     assert_eq!(compact("de", "short", "1000"), "1000");
     assert_eq!(compact("es", "long", "1e6"), "1 millón");
     assert_eq!(compact("ja", "short", "12345"), "1.2万");
+    for display in ["short", "long"] {
+        assert_eq!(compact("ja", display, "1e15"), "1000兆");
+        assert_eq!(compact("ja", display, "1e16"), "1京");
+    }
+    assert_eq!(compact("sl", "long", "2e6"), "2 milijona");
+    assert_eq!(compact("sl", "long", "3e6"), "3 milijoni");
+    assert_eq!(compact("sl", "long", "5e6"), "5 milijonov");
     // Chinese picks Traditional data by script, or by region when no script is given.
     assert_eq!(compact("zh-Hant", "short", "1e12"), "1兆");
     assert_eq!(compact("zh-Hant", "short", "12000"), "1.2萬");
