@@ -1333,6 +1333,66 @@ __builtins.set("process", globalThis.process);
     if (failed && !options?.todo) throw reason;
     return value;
   }
+  // Each file has a separate hook queue, module cache and exit status.
+  test.run = function run(options = {}) {
+    const { Readable } = __builtins.get("stream");
+    const { execFile } = __builtins.get("child_process");
+    const path = __builtins.get("path");
+    const fs = __builtins.get("fs");
+    const cwd = path.resolve(options.cwd ?? process.cwd());
+    // Resolve a relative CLI path before switching to the test directory.
+    const executable = process.execPath.includes(path.sep) ? path.resolve(process.execPath) : process.execPath;
+    if (options.files !== undefined && (!Array.isArray(options.files) ||
+        options.files.some(file => typeof file !== "string"))) {
+      throw new TypeError("files must be an array of paths");
+    }
+    const stream = new Readable({ objectMode: true, read() {} });
+    const report = (type, data) => {
+      stream.emit(type, data);
+      stream.push({ type, data });
+    };
+    function discover(directory, inTestDir, files) {
+      for (const entry of fs.readdirSync(directory, {withFileTypes: true})) {
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "node_modules" && entry.name !== ".git")
+            discover(file, inTestDir || entry.name === "test", files);
+        } else if (entry.isFile() && /\.[cm]?js$/.test(entry.name) &&
+                   (inTestDir || /^(test(-.*)?|.*[.\-_]test)\.[cm]?js$/.test(entry.name))) {
+          files.push(file);
+        }
+      }
+    }
+    queueMicrotask(async () => {
+      try {
+        const files = (options.files ?? []).map(file => path.resolve(cwd, file));
+        if (options.files === undefined && process.env.NODE_TEST_CONTEXT !== "child-v8") {
+          discover(cwd, false, files);
+          files.sort();
+        }
+        let count = 0, failed = 0;
+        for (const file of files) {
+          if (stream.destroyed) return;
+          const data = {file, name: file, nesting: 0, testNumber: ++count};
+          report("test:start", data);
+          const start = performance.now();
+          const result = await new Promise(resolve => {
+            execFile(executable, [file], { cwd, env: {...process.env, NODE_TEST_CONTEXT: "child-v8"} },
+              (error, stdout, stderr) => resolve({error, stdout, stderr}));
+          });
+          if (result.stdout) report("test:stdout", {file, message: result.stdout});
+          if (result.stderr) report("test:stderr", {file, message: result.stderr});
+          const details = {duration_ms: performance.now() - start};
+          if (result.error) { failed++; details.error = result.error; }
+          report(result.error ? "test:fail" : "test:pass", {...data, details});
+        }
+        report("test:plan", { nesting: 0, count });
+        report("test:summary", { success: failed === 0, counts: { tests: count, passed: count - failed, failed } });
+        stream.push(null);
+      } catch (error) { stream.destroy(error); }
+    });
+    return stream;
+  };
   test.test = test;
   test.it = test;
   test.describe = (name, fn) => { if (typeof name === "function") name(); else if (fn) fn(); };
