@@ -1,7 +1,7 @@
 // Run with Node, Deno 2.5.6 and a built Lumen CLI. No network access required.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -95,6 +95,42 @@ try {
   assert.deepEqual(JSON.parse(run(deno, "run", "--no-prompt", "--allow-read=.",
     "--allow-env=LUMEN_COMPAT_TEST", "errors.mjs")), ["fixture", "NotFound", "contents"]);
   assert.deepEqual(JSON.parse(run(lumen, "errors.mjs")), Array(3).fill("ReferenceError"));
+
+  assert.deepEqual(JSON.parse(run(lumen, "--deno", "errors.mjs")),
+    ["NotCapable", "NotCapable", "NotCapable"]);
+  mkdirSync(join(dir, "allowed"));
+  writeFileSync(join(dir, "allowed/file.txt"), "inside");
+  const access = `
+    async function check(fn) {
+      try { return await fn(); } catch (error) {
+        return error instanceof Deno.errors[error.name] ? error.name : "wrong error";
+      }
+    }
+    const values = await Promise.all([
+      check(() => Deno.env.get("LUMEN_COMPAT_TEST")),
+      check(() => Deno.env.get("PATH")),
+      check(() => Deno.readTextFileSync("allowed/file.txt")),
+      check(() => Deno.readTextFile("allowed/file.txt")),
+      check(() => Deno.readTextFile("allowed/missing")),
+      check(() => Deno.readTextFileSync("allowed/../fixture.txt")),
+      check(() => Deno.readTextFile("fixture.txt")),
+    ]);
+  `;
+  writeFileSync(join(dir, "access.mjs"), access + "console.log(JSON.stringify(values))");
+  writeFileSync(join(dir, "worker.mjs"), access + "postMessage(values)");
+  for (const file of ["access.mjs", "main.mjs"]) {
+    for (const granted of [false, true]) {
+      const grants = granted ? ["--allow-read=worker.mjs,allowed", "--allow-env=LUMEN_COMPAT_TEST"] :
+        ["--allow-read=worker.mjs"];
+      const expected = JSON.parse(run(deno, "run", "--no-prompt", ...grants, file));
+      assert.deepEqual(JSON.parse(run(lumen, "--deno", ...grants, file)), expected, file);
+    }
+  }
+  if (process.platform !== "win32") {
+    symlinkSync("../fixture.txt", join(dir, "allowed/link"));
+    assert.equal(run(lumen, "--deno", "--allow-read=allowed", "-e",
+      'try { Deno.readTextFileSync("allowed/link") } catch (e) { console.log(e.name) }'), "NotCapable");
+  }
 
   const inventory = declarations(run(deno, "types"));
   assert(inventory.has("errors.NotFound") && inventory.has("readTextFile") && inventory.has("openKv"));

@@ -11,3 +11,15 @@ declare namespace Deno {
     standalone: false;
   };
 }
+
+declare namespace Deno {
+  namespace errors {
+    class NotCapable extends Error {}
+    class NotFound extends Error {}
+    class PermissionDenied extends Error {}
+    class IsADirectory extends Error {}
+  }
+  const env: { get(key: string): string | undefined };
+  function readTextFile(path: string | URL): Promise<string>;
+  function readTextFileSync(path: string | URL): string;
+}
