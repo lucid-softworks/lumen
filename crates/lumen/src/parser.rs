@@ -1929,9 +1929,19 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect_punct("{")?;
-            let body = self.parse_block_body()?;
+            // The extra scope collects the block's VarDeclaredNames, nested blocks included.
+            self.push_decl_scope();
+            let body = self.parse_block_body();
+            let var_names = self
+                .decl_scopes
+                .last()
+                .map(|s| s.var.clone())
+                .unwrap_or_default();
+            self.pop_decl_scope();
+            let body = body?;
             // A catch parameter name can't be re-declared by a lexical (`let`/`const`/`class`) in the
-            // catch block (a `var` of the same name is allowed — Annex B.3.4).
+            // catch block. A `var` of the same name is allowed only for a simple identifier
+            // parameter (Annex B.3.4), not for a destructuring one.
             if let Some(p) = &param {
                 let mut params = Vec::new();
                 pattern_names(p, &mut params);
@@ -1942,6 +1952,13 @@ impl<'a> Parser<'a> {
                 if let Some(name) = lexical.iter().find(|n| params.contains(n)) {
                     return self
                         .err_semantic(format!("Identifier '{name}' has already been declared"));
+                }
+                if !matches!(p, Pattern::Ident(_)) {
+                    if let Some(name) = var_names.iter().find(|n| params.contains(n)) {
+                        return self.err_semantic(format!(
+                            "Identifier '{name}' has already been declared"
+                        ));
+                    }
                 }
             }
             Some(P::new((param, body)))
