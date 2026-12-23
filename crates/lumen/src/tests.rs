@@ -17526,6 +17526,44 @@ fn numberformat_compact_cldr_patterns() {
 }
 #[cfg(feature = "intl")]
 #[test]
+fn numberformat_compact_swahili() {
+    // Regression (issue #997): sw resolved to en, so compact notation used the English "K" suffix
+    // instead of the Swahili prefix pattern.
+    let compact = |display: &str, x: &str, options: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('sw',{{notation:'compact',compactDisplay:'{display}'{options}}})\
+             .format({x})"
+        ))
+    };
+    assert_eq!(compact("short", "12345", ""), "elfu\u{a0}12");
+    assert_eq!(compact("short", "1e6", ""), "1M");
+    assert_eq!(compact("long", "1e6", ""), "milioni 1");
+    // The negative subpattern ("elfu -0") puts the sign after the compact word.
+    assert_eq!(compact("short", "-1500", ""), "elfu\u{a0}-1.5");
+    assert_eq!(compact("short", "-1e6", ""), "-1M");
+    assert_eq!(compact("long", "-2e9", ""), "bilioni -2");
+    assert_eq!(
+        compact("short", "1500", ",signDisplay:'always'"),
+        "elfu\u{a0}+1.5"
+    );
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('sw',{notation:'compact'}).formatToParts(-1500)\
+             .map(p => p.type + ':' + p.value).join()"
+        ),
+        "compact:elfu,literal:\u{a0},minusSign:-,integer:1,decimal:.,fraction:5"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').resolvedOptions().locale"),
+        "sw"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').format(12345.678)"),
+        "12,345.678"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
 fn dtf_chinese_calendar_year_parts() {
     assert_eq!(
         run("JSON.stringify(new Intl.DateTimeFormat('zh-u-ca-chinese',{year:'numeric'})

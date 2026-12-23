@@ -1,7 +1,7 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
 use super::service::{
-    brand_slot, formatting_language, get_option, install_matching_locales, instance_proto,
+    brand_slot, get_option, install_matching_locales, instance_proto, number_format_language,
     read_locale_matcher,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
@@ -10,7 +10,7 @@ use crate::value::{set_builtin, set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "NumberFormat", 0, construct);
-    install_matching_locales(it, &ctor, formatting_language);
+    install_matching_locales(it, &ctor, number_format_language);
     it.def_method(&proto, "format", 1, |i, this, a| {
         // `format` is a bound-ish getter in the spec; here it's a plain method (sufficient for most
         // tests) — but many tests read `.format` then call it, so return a stable per-instance fn.
@@ -210,8 +210,11 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {ns}")));
         }
     }
-    let (resolved_locale, numbering) =
-        super::service::resolve_matching_nu(&requested, numbering.as_deref(), formatting_language);
+    let (resolved_locale, numbering) = super::service::resolve_matching_nu(
+        &requested,
+        numbering.as_deref(),
+        number_format_language,
+    );
 
     let style = get_option(
         i,
@@ -1295,7 +1298,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
     let sign_display = get_str(o, "__nf_signdisplay");
     let zeroish = rounded_zero || value.is_nan();
-    let sign = match sign_display.as_str() {
+    let mut sign = match sign_display.as_str() {
         "never" => "",
         "always" => {
             if negative {
@@ -1329,11 +1332,20 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
     };
     if let Some(pattern) = compact_pattern {
-        let positive = pattern.split(';').next().unwrap_or(pattern);
-        num = match (positive.find('0'), positive.rfind('0')) {
-            (Some(a), Some(b)) => format!("{}{num}{}", &positive[..a], &positive[b + 1..]),
+        let (positive, negative_pattern) = pattern.split_once(';').unwrap_or((pattern, ""));
+        // An explicit negative subpattern (sw "elfu -0") puts the sign inside the pattern, and a
+        // displayed plus sign takes the same place; otherwise the sign precedes the pattern.
+        let sub = if !sign.is_empty() && negative_pattern.contains('-') {
+            let signed = negative_pattern.replacen('-', sign, 1);
+            sign = "";
+            signed
+        } else {
+            positive.to_string()
+        };
+        num = match (sub.find('0'), sub.rfind('0')) {
+            (Some(a), Some(b)) => format!("{}{num}{}", &sub[..a], &sub[b + 1..]),
             // A pattern without digits (it "mille") replaces the number.
-            _ => positive.to_string(),
+            _ => sub,
         };
     }
 
@@ -1739,6 +1751,8 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
         ("zh", "TW" | "HK" | "MO") => "zh-Hant",
         ("zh", _) => "zh-Hans",
         ("en", "IN") => "en-IN",
+        // No Swahili unit data yet: keep the English patterns sw used when it resolved to en.
+        ("sw", _) => "en",
         _ => lang,
     };
     let cat = crate::intl::data::plural_cardinal(
@@ -1876,13 +1890,23 @@ fn decompose_parts(
     }
     if !prefix.is_empty() && suffix_type == "compact" {
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
-        // before the number is its own literal.
-        let word = prefix.trim_end_matches(is_space);
+        // before the number is its own literal, and a sign placed inside the pattern (sw
+        // "elfu -1") follows it.
+        let (body, sign) = match prefix.strip_suffix(['-', '+']) {
+            Some(body) => (body, &prefix[body.len()..]),
+            None => (prefix.as_str(), ""),
+        };
+        let word = body.trim_end_matches(is_space);
         if !word.is_empty() {
             parts.push(("compact", word.to_string()));
         }
-        if word.len() < prefix.len() {
-            parts.push(("literal", prefix[word.len()..].to_string()));
+        if word.len() < body.len() {
+            parts.push(("literal", body[word.len()..].to_string()));
+        }
+        match sign {
+            "-" => parts.push(("minusSign", "-".to_string())),
+            "+" => parts.push(("plusSign", "+".to_string())),
+            _ => {}
         }
     } else if !prefix.is_empty() {
         // A leading currency symbol vs. a stray literal — classify a $ / letters as currency.

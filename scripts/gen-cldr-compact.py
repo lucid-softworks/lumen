@@ -29,11 +29,11 @@ BASE_URL = (
 )
 
 # Locales whose numbers NumberFormat formats, in table order: the languages of
-# `formatting_language` in crates/lumen/src/intl/service.rs plus the regional data
+# `number_format_language` in crates/lumen/src/intl/service.rs plus the regional data
 # the formatter selects (en-IN, and zh-Hant for zh-TW/HK/MO).
 LOCALES = [
     "en", "en-IN", "de", "fr", "es", "it", "pt", "nl", "ja", "zh", "zh-Hant", "ko",
-    "ru", "ar", "sr", "th", "gv", "sl", "pl", "si", "ln", "sv", "hi", "ku", "ckb",
+    "ru", "ar", "sr", "th", "gv", "sl", "pl", "si", "ln", "sv", "hi", "ku", "ckb", "sw",
 ]
 
 STYLES = ["short", "long"]
