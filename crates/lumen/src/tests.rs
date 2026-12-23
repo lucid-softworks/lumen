@@ -15387,6 +15387,32 @@ fn object_rest_destructuring_assignment() {
 }
 
 #[test]
+fn object_rest_assignment_resolves_target_before_copy() {
+    assert_eq!(
+        run(r#"
+            let destination = {}, original = destination, trace = '';
+            function target() { trace += 't'; return destination; }
+            const source = { skip: 1, get kept() { trace += 'g'; destination = {}; return 2; } };
+            let skip;
+            ({skip, ...target().rest} = source);
+            [trace, skip, original.rest?.kept, 'skip' in (original.rest || {}), 'rest' in destination].join(',')
+        "#),
+        "tg,1,2,false,false"
+    );
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            function fail() { throw 'target'; }
+            const source = { get value() { reads++; } };
+            let caught;
+            try { ({...fail().rest} = source); } catch (error) { caught = error; }
+            caught + ':' + reads
+        "#),
+        "target:0"
+    );
+}
+
+#[test]
 fn simple_assignment_reference_before_rhs() {
     // `base[prop()] = rhs()`: the LHS reference (base + key expression) is evaluated before the RHS.
     assert_eq!(
