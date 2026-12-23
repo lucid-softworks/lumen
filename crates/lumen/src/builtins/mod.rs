@@ -1840,8 +1840,9 @@ fn object_define_properties(
             .map(|k| k.to_string())
             .collect()
     };
-    // Collect descriptor objects for enumerable own keys first (so all Gets precede any Defines).
-    let mut descs: Vec<(String, Value)> = Vec::new();
+    // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
+    // earlier one. All of this precedes any define.
+    let mut descs: Vec<(String, PartialDesc)> = Vec::new();
     for key in keys {
         let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
@@ -1864,14 +1865,15 @@ fn object_define_properties(
         };
         if enumerable {
             let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, desc_obj));
+            descs.push((key, ab(build_partial(i, &desc_obj))?));
         }
     }
-    for (key, desc_obj) in descs {
+    for (key, desc) in &descs {
+        let desc = DescriptorInput::Internal(desc);
         let ok = if let Some((t, h)) = proxy_pair(i, o) {
-            ab(proxy_define_property(i, &t, &h, &key, &desc_obj))?
+            ab(proxy_define_property_input(i, &t, &h, key, desc))?
         } else {
-            ab(define_own_property(i, o.as_obj().unwrap(), &key, &desc_obj))?
+            ab(define_own_property_input(i, o.as_obj().unwrap(), key, desc))?
         };
         if !ok {
             return Err(i.make_error("TypeError", "cannot define property"));
