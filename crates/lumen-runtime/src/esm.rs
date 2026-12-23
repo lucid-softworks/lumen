@@ -106,18 +106,21 @@ fn file_url_to_path(s: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            // A malformed or truncated escape is refused, not loaded as a literal path.
+            let hex = bytes.get(i + 1..i + 3)?;
+            let v = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    Some(String::from_utf8(out).unwrap_or_else(|_| s.to_string()))
+    // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
+    String::from_utf8(out).ok()
 }
 
 fn resolve(
