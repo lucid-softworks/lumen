@@ -14,6 +14,22 @@ use lumen_host::{
 
 use crate::console::{write_output, OutputCounts};
 
+/// Per-realm event loop counters. Waiting events were ready without a blocking poll.
+#[derive(Default)]
+pub(crate) struct LoopMetrics {
+    pub turns: u64,
+    pub events: u64,
+    pub waiting: u64,
+}
+
+fn op_loop_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let m = ctx
+        .host_mut::<LoopMetrics>()
+        .expect("loop metrics installed");
+    let values = [m.turns, m.events, m.waiting];
+    Ok(ctx.make_array(values.into_iter().map(|n| Value::Num(n as f64)).collect()))
+}
+
 /// Process-start monotonic reference for `hrtime()`.
 struct ProcStart {
     start: Instant,
@@ -113,12 +129,16 @@ pub(crate) fn extension() -> Extension {
                     "getgroups" (0) => op_getgroups,
                     "setgroups" (1) => op_setgroups,
                     "initgroups" (2) => op_initgroups,
+                    "loopMetrics" (0) => op_loop_metrics,
                     "metrics" (0) => op_metrics,
                     "rss" (0) => op_rss,
                 ],
             ),
         ],
-        state_init: Some(|state: &mut OpState| state.put(ProcStart::new())),
+        state_init: Some(|state: &mut OpState| {
+            state.put(ProcStart::new());
+            state.put(LoopMetrics::default());
+        }),
         js_init: Some(JS_INIT),
         js_init_snapshot: None,
     }
@@ -135,6 +155,7 @@ const JS_INIT: &str = r#"(() => {
   const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
+  process[Symbol.for("lumen.loopMetrics")] = proc.loopMetrics;
 
   // Wrap the populated snapshot so startup never writes inherited values back.
   process.env = new Proxy(proc.envSnapshot(), {
@@ -158,7 +179,7 @@ const JS_INIT: &str = r#"(() => {
     read() { return null; },
     write(chunk) { writeFn(chunk); return true; },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: proc.isTerminal(fd === 2),
+    ...(proc.isTerminal(fd === 2) ? { isTTY: true } : {}),
     fd,
     columns: 80,
     rows: 24,
@@ -258,16 +279,28 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     let argv0_str = std::env::args()
         .next()
         .unwrap_or_else(|| "lumen".to_string());
-    // Tier flags before the entry point belong to the host. Keep script arguments intact.
+    // Only interpret flags before the entry point. Keep script arguments intact.
+    let mut update_snapshots = false;
     let mut args = std::env::args();
-    let argv =
-        args.next()
-            .into_iter()
-            .chain(args.skip_while(|arg| {
-                arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
-            }))
-            .map(Value::from_string)
-            .collect();
+    let argv = args
+        .next()
+        .into_iter()
+        .chain(args.skip_while(|arg| {
+            if arg == "--test-update-snapshots" {
+                update_snapshots = true;
+                return true;
+            }
+            arg.starts_with("--allow-env=")
+                || arg.starts_with("--allow-read=")
+                || arg.starts_with("--tier=")
+                || arg.starts_with("--tier-threshold=")
+        }))
+        .map(Value::from_string)
+        .collect();
+    if update_snapshots {
+        let flags = ctx.make_array(vec![Value::str("--test-update-snapshots")]);
+        let _ = ctx.set_member(&process, "execArgv", flags);
+    }
     let argv = ctx.make_array(argv);
     let _ = ctx.set_member(&process, "argv", argv);
 

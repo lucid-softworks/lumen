@@ -53,6 +53,7 @@ pub(crate) fn request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     address: Option<std::net::IpAddr>,
+    proxy: Option<(String, String)>,
 ) -> Result<HttpResponse, FetchError> {
     let mut method = method.to_ascii_uppercase();
     let mut target = target.to_string();
@@ -63,7 +64,46 @@ pub(crate) fn request(
             "http" | "https" => {}
             other => return Err(format!("fetch: unsupported scheme '{other}'").into()),
         }
-        let response = one_request(&method, &u, headers, body.as_deref(), address)?;
+        // Evaluate bypass rules again for every redirect. Pinned requests must
+        // connect directly to the address already checked by the caller.
+        let forward = match &proxy {
+            Some((target, bypass))
+                if address.is_none() && u.scheme == "http" && !bypass_proxy(&u, bypass) =>
+            {
+                let proxy = url::parse(target, None)
+                    .map_err(|_| "fetch: invalid HTTP proxy".to_string())?;
+                if proxy.scheme != "http"
+                    || !proxy.username.is_empty()
+                    || !proxy.password.is_empty()
+                {
+                    return Err("fetch: expected an unauthenticated HTTP proxy"
+                        .to_string()
+                        .into());
+                }
+                Some(proxy)
+            }
+            _ => None,
+        };
+        // Each exchange owns its connection. Release a misdirected response
+        // before opening a fresh connection to the same destination.
+        let send = || {
+            let conn = connect(forward.as_ref().unwrap_or(&u), None, address)?;
+            exchange(
+                &method,
+                &u,
+                headers,
+                body.as_deref(),
+                conn,
+                None,
+                forward.is_some(),
+            )
+            .map_err(FetchError::from)
+        };
+        let mut response = send()?;
+        if response.status == 421 && method == "GET" && body.is_none() && address.is_none() {
+            drop(response);
+            response = send()?;
+        }
         // A pinned Node request must return redirects to the caller. Never
         // reuse a checked address for another origin or resolve a new one.
         if address.is_some() {
@@ -107,14 +147,28 @@ fn header(headers: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-fn one_request(
-    method: &str,
-    u: &url::Url,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    address: Option<std::net::IpAddr>,
-) -> Result<HttpResponse, FetchError> {
-    exchange(method, u, headers, body, connect(u, None, address)?, None).map_err(Into::into)
+fn bypass_proxy(url: &url::Url, rules: &str) -> bool {
+    let host = url.host.to_ascii_lowercase();
+    rules.split(',').map(str::trim).any(|rule| {
+        if rule == "*" {
+            return true;
+        }
+        let (name, port) = match rule.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') || name.ends_with(']') => (name, Some(port)),
+            _ => (rule, None),
+        };
+        if port.is_some_and(|p| p.parse::<u16>().ok() != Some(url.port.unwrap_or(80))) {
+            return false;
+        }
+        let name = name.to_ascii_lowercase();
+        let suffix = name.strip_prefix("*.").or_else(|| name.strip_prefix('.'));
+        match suffix {
+            Some(domain) => host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.')),
+            None => host == name,
+        }
+    })
 }
 
 type Connection = BufReader<Box<dyn ReadWrite + Send>>;
@@ -205,6 +259,7 @@ fn exchange(
     body: Option<&[u8]>,
     mut reader: Connection,
     registry: Option<(&RegistryClient, &mut Consumer<'_>)>,
+    absolute_form: bool,
 ) -> Result<HttpResponse, String> {
     let connection = if registry.is_some() {
         "keep-alive"
@@ -215,8 +270,13 @@ fn exchange(
         Some(p) => format!("{}:{}", u.host, p),
         None => u.host.clone(),
     };
+    let prefix = if absolute_form {
+        format!("http://{host_header}")
+    } else {
+        String::new()
+    };
     let mut req = format!(
-        "{method} {}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\n",
+        "{method} {prefix}{}{} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {connection}\r\n",
         u.path, u.query
     );
     let mut have_ua = false;
@@ -669,7 +729,15 @@ impl RegistryClient {
             .and_then(fastest);
         let mut consumer = Some(consume);
         let send = |conn, callback: &mut Consumer<'_>| {
-            exchange("GET", &url, &headers, None, conn, Some((self, callback)))
+            exchange(
+                "GET",
+                &url,
+                &headers,
+                None,
+                conn,
+                Some((self, callback)),
+                false,
+            )
         };
         let mut receive = |conn| {
             send(conn, &mut |reader, coding| {
@@ -816,7 +884,7 @@ mod tests {
     #[test]
     #[ignore = "requires external network and a system OpenSSL trust store"]
     fn https_uses_verified_tls() {
-        let response = request("GET", "https://example.com/", &[], None, None).unwrap();
+        let response = request("GET", "https://example.com/", &[], None, None, None).unwrap();
         assert_eq!(response.status, 200);
     }
 }

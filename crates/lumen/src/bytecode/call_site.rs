@@ -16,6 +16,32 @@ pub struct CallSite {
 }
 
 impl super::Chunk {
+    pub(super) fn cache_native(&self, i: &mut super::Interp, index: u32, o: &Gc, native: usize) {
+        let key = Rc::as_ptr(o) as usize;
+        let mut pins = self.call_pins.borrow_mut();
+        if pins.len() >= 4096 && !pins.contains_key(&key) {
+            return;
+        }
+        pins.entry(key).or_insert_with(|| Rc::downgrade(o));
+        if !i
+            .global_env_pins
+            .iter()
+            .any(|g| Rc::ptr_eq(g, &i.global_env))
+        {
+            i.global_env_pins.push(i.global_env.clone());
+        }
+        self.call_site(index).fill(CallIc {
+            callee: key,
+            global_env: Rc::as_ptr(&i.global_env) as usize,
+            strict: true,
+            uses_this: true,
+            epoch: super::CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+            native,
+            intrinsic: super::native_intrinsic(native),
+            ..CallIc::EMPTY
+        });
+    }
+
     pub(crate) fn call_site(&self, index: u32) -> &CallSite {
         &self.call_caches[index as usize]
     }

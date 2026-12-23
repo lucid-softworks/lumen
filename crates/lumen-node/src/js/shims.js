@@ -9,6 +9,14 @@
 // fires, which is the honest behavior for a runtime that emits no such entries.
 {
   const perf = globalThis.performance;
+  const readMetrics = process[Symbol.for("lumen.loopMetrics")];
+  delete process[Symbol.for("lumen.loopMetrics")];
+  Object.defineProperty(perf, "nodeTiming", { value: {
+    get uvMetricsInfo() {
+      const [loopCount, events, eventsWaiting] = readMetrics();
+      return { loopCount, events, eventsWaiting };
+    },
+  }});
   const now = () => perf.now();
 
   const buffer = []; // all recorded PerformanceEntry objects
@@ -43,13 +51,25 @@
     }
   }
 
+  function missingArgument(name) {
+    const error = new TypeError(`The "${name}" argument must be specified`);
+    error.code = "ERR_MISSING_ARGS";
+    return error;
+  }
+
   class PerformanceObserverEntryList {
     constructor(entries) { this._entries = entries; }
     getEntries() { return this._entries.slice(); }
-    getEntriesByName(name, type) {
-      return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      return this._entries.filter((e) => e.name === name && (type == null || e.entryType === type));
     }
-    getEntriesByType(type) { return this._entries.filter((e) => e.entryType === type); }
+    getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return this._entries.filter((e) => e.entryType === type);
+    }
   }
 
   class PerformanceObserver {
@@ -131,9 +151,17 @@
       }
     };
     perf.getEntries = () => buffer.slice();
-    perf.getEntriesByName = (name, type) =>
-      buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-    perf.getEntriesByType = (type) => buffer.filter((e) => e.entryType === type);
+    perf.getEntriesByName = function getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      if (type !== undefined) type = `${type}`;
+      return buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    };
+    perf.getEntriesByType = function getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return buffer.filter((e) => e.entryType === type);
+    };
     perf.clearResourceTimings = () => {
       for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].entryType === "resource") buffer.splice(i, 1);
     };
@@ -704,6 +732,7 @@ __builtins.set("tty", {
   WriteStream: function () { throw new Error("node:tty streams are not supported"); },
 });
 
+
 // ---- node:zlib --------------------------------------------------------------------------------
 // Real gzip/deflate/Brotli/Zstd/crc32 over shared native codec ops: sync, async-callback, and
 // Transform-stream forms, plus the full constants/codes tables.
@@ -716,12 +745,19 @@ __builtins.set("tty", {
   };
 
   const toBuf = (input, enc) => (input instanceof Uint8Array ? input : Buffer.from(input, enc));
+  const dictionaryBytes = (options) => {
+    const dict = options?.dictionary;
+    if (dict === undefined) return;
+    if (dict instanceof ArrayBuffer) return new Uint8Array(dict);
+    if (ArrayBuffer.isView(dict)) return new Uint8Array(dict.buffer, dict.byteOffset, dict.byteLength);
+    throw new TypeError("dictionary must be an ArrayBuffer or view");
+  };
   const sync = (fn) => (input) => Buffer.from(fn(toBuf(input)));
   const asyncOf = (syncFn) => (input, opts, cb) => {
     if (typeof opts === "function") cb = opts;
     queueMicrotask(() => {
       try {
-        cb(null, syncFn(input));
+        cb(null, syncFn(input, opts));
       } catch (e) {
         cb(e);
       }
@@ -743,6 +779,7 @@ __builtins.set("tty", {
           constructor(options) {
             super(options);
             this._chunks = [];
+            this._codecOptions = options;
           }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
@@ -750,7 +787,7 @@ __builtins.set("tty", {
           }
           _flush(done) {
             try {
-              this.push(syncFn(Buffer.concat(this._chunks)));
+              this.push(syncFn(Buffer.concat(this._chunks), this._codecOptions));
               done();
             } catch (e) {
               done(e);
@@ -770,7 +807,7 @@ __builtins.set("tty", {
 
   for (const [name, fn] of Object.entries(codecs)) {
     const cap = name[0].toUpperCase() + name.slice(1);
-    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf);
+    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf, dictionaryBytes);
     zlib[`${name}Sync`] = syncFn;
     zlib[name] = asyncOf(syncFn);
     // Gzip / Gunzip / Deflate / Inflate / DeflateRaw / InflateRaw (+ their create* factories).

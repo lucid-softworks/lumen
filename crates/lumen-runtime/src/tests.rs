@@ -753,7 +753,7 @@ fn console_renders_empty_array_metadata() {
         [
             "result [ command: 'INSERT', count: 1 ]",
             "[ command: 'INSERT', count: 1, extra: [Getter] ]",
-            "ordinary 1,2"
+            "ordinary [ 1, 2 ]"
         ]
     );
 }
@@ -771,9 +771,56 @@ fn console_streams_and_renders_common_values() {
     );
     assert_eq!(
         out.lines(),
-        ["s 1.5 true null undefined Symbol(sym) 1,2 [object Object]"]
+        ["s 1.5 true null undefined Symbol(sym) [ 1, 2 ] { a: 1 }"]
     );
     assert_eq!(err.lines(), ["careful", "bad"]);
+}
+
+#[test]
+fn global_console_formats_its_arguments() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log({ PROBE: "hello" });
+        console.log("value=%s count=%d", "ok", 3);
+        console.info("%cred %cgreen", "color:red", "color:green");
+        console.log("100%", -0, 1n);
+        console.group("outer");
+        console.log("in\nside", { a: 1 });
+        console.warn("%s!", "careful");
+        console.groupEnd();
+        const { log } = console;
+        log("out", [1]);
+        console.log([], ["[  ]"]);
+        console.log({ get constructor() { throw Error("ran"); } });
+        const array = [];
+        Object.defineProperty(array, 0, { enumerable: true, get() { throw Error("ran"); } });
+        console.log(array);
+        console.log(new Proxy({ a: 1 }, { get() { throw Error("ran"); } }));
+        const { inspect } = require("node:util");
+        console.log({ [inspect.custom](depth, options, inspect) { return `<${options.stylize(inspect([depth]))}>`; } });
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "{ PROBE: 'hello' }",
+            "value=ok count=3",
+            "red green",
+            "100% -0 1n",
+            "outer",
+            "  in",
+            "  side { a: 1 }",
+            "out [ 1 ]",
+            "[] [ '[  ]' ]",
+            "{ constructor: [Getter] }",
+            "[ [Getter] ]",
+            "{ a: 1 }",
+            "<[ 2 ]>",
+        ]
+    );
+    assert_eq!(err.lines(), ["  careful!"]);
 }
 
 #[test]
@@ -2297,6 +2344,25 @@ fn ws_drive(mode: WsMode, script: &str) -> Vec<String> {
 }
 
 #[test]
+fn websocket_backpressure_does_not_block_send_or_close() {
+    let lines = ws_drive(
+        WsMode::PauseReads,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => {
+            const data = new Uint8Array(8 * 1024 * 1024);
+            setTimeout(() => console.log("timer"), 50);
+            ws.send(data);
+            ws.close();
+            console.log("queued");
+        };
+        ws.onclose = () => console.log("closed");
+        "#,
+    );
+    assert_eq!(lines, ["queued", "timer", "closed"]);
+}
+
+#[test]
 fn websocket_text_and_binary_round_trip() {
     let lines = ws_drive(
         WsMode::Echo,
@@ -3563,4 +3629,362 @@ fn http_upgrade_transfers_live_sockets() {
     "#,
     );
     assert_eq!(out.lines(), ["101 echo hello"]);
+}
+
+#[test]
+fn immediate_batch_preserves_args_checkpoints_and_live_cancellation() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const log = tag => console.log(tag);
+        setImmediate((a, b) => {
+            console.log(a + b);
+            setImmediate(log, "next turn");
+            setTimeout(log, 0, "timer");
+            Promise.resolve().then(() => {
+                console.log("microtask");
+                clearImmediate(cancelled);
+            });
+        }, 19, 23);
+        const cancelled = setImmediate(log, "cancelled");
+        setImmediate(log, "same turn");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["42", "microtask", "same turn", "timer", "next turn"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn cleared_and_dispatched_immediates_cannot_be_referenced_again() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const a = setImmediate(() => console.log("cancelled"));
+        clearImmediate(a);
+        console.log(a.hasRef());
+        a.ref();
+        console.log(a.hasRef());
+        const b = setImmediate(() => console.log(b.hasRef()));
+        "#,
+    );
+    assert_eq!(out.lines(), ["false", "false", "false"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn unreferenced_immediates_survive_until_other_work_keeps_the_loop_alive() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const handle = setImmediate(() => console.log("ran"));
+        console.log(handle.hasRef(), handle.unref().unref() === handle, handle.hasRef());
+        require("node:timers/promises").setImmediate("promise", {ref: false}).then(console.log);
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(out.lines(), ["true true false", "false"]);
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log(handle.ref().ref() === handle, handle.hasRef());
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true true false",
+            "false",
+            "true true",
+            "true",
+            "ran",
+            "promise"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn earlier_timer_can_cancel_another_already_due_timer() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        setTimeout(() => {
+            console.log("first");
+            clearTimeout(other);
+        }, 0);
+        const other = setTimeout(() => console.log("cancelled"), 0);
+        "#,
+    );
+    assert_eq!(out.lines(), ["first"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
+    for worker in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.define_global("count", 0, |ctx, _, _| {
+            Ok(Value::Num(*ctx.op_state().get::<usize>().unwrap() as f64))
+        });
+        rt.engine
+            .eval(
+                "setImmediate(() => setImmediate(() => console.log(count())))",
+                false,
+            )
+            .unwrap();
+        let task = TaskRegistry::register(
+            rt.engine.ctx(),
+            Value::Undefined,
+            None,
+            |_, _| unreachable!(),
+            "LUMENWORK",
+        )
+        .unwrap_or_else(|_| panic!("register completion test task"));
+        let state = rt.engine.ctx().op_state();
+        let sender = state.get::<CompletionSender>().unwrap();
+        for n in 0..=COMPLETIONS_PER_TURN {
+            assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
+                let queue = ctx.op_state();
+                let expected = queue.get_mut::<usize>().unwrap();
+                assert_eq!(*expected, n);
+                *expected += 1;
+                Ok(())
+            }));
+        }
+        state.put(0usize);
+        if worker {
+            rt.run_worker_loop(&AtomicBool::new(false));
+        } else {
+            rt.run_to_completion();
+        }
+        assert_eq!(out.lines(), [COMPLETIONS_PER_TURN.to_string()]);
+        assert_eq!(
+            *rt.engine.ctx().op_state().get::<usize>().unwrap(),
+            COMPLETIONS_PER_TURN + 1
+        );
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[test]
+fn rejection_listener_jobs_run_before_the_loop_sleeps() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        // A fallback keeps this regression bounded if the loop sleeps too early.
+        const fallback = setTimeout(() => console.log("slept"), 100);
+        onunhandledrejection = event => {
+            event.preventDefault();
+            queueMicrotask(() => {
+                clearTimeout(fallback);
+                console.log("job");
+            });
+        };
+        Promise.reject("handled");
+        "#,
+    );
+    assert_eq!(out.lines(), ["job"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_handles_are_branded_and_keep_independent_id_spaces() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const t = setTimeout(() => console.log("timeout"), 0);
+        const i = setImmediate(() => console.log("immediate"));
+        clearImmediate(t);
+        clearImmediate(Object.create(i));
+        clearImmediate(+t);
+        clearTimeout(i);
+        console.log(t.constructor.name, i.constructor.name, typeof +t);
+        const cancelled = setTimeout(() => console.log("cancelled"), 0);
+        clearTimeout(+cancelled);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout Immediate number", "timeout", "immediate"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_context_is_captured_at_registration_and_hooks_can_reenter() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { AsyncLocalStorage, createHook } = require("node:async_hooks");
+        const storage = new AsyncLocalStorage();
+        const hook = createHook({ init(id, kind, trigger, resource) {
+            if (kind === "Timeout") {
+                hook.disable();
+                console.log(kind, resource.hasRef());
+                setImmediate(() => console.log("nested", storage.getStore()));
+            }
+        }});
+        storage.run("A", () => {
+            hook.enable();
+            setTimeout(() => console.log("timeout", storage.getStore()), 0);
+        });
+        storage.run("B", () => setImmediate(() => console.log("immediate", storage.getStore())));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout true", "timeout A", "nested A", "immediate B"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn callback_reads_deliver_owned_buffers_and_errors_asynchronously() {
+    let dir = TempDir::new("loop-read-buffer");
+    let file = dir.0.join("data");
+    std::fs::write(&file, [0, 0xff, 42]).unwrap();
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let sync = true;
+        const seen = [];
+        function record(item) {
+            if (sync) throw Error("synchronous read callback");
+            seen.push(item);
+            if (seen.length === 3) console.log(seen.sort().join(","));
+        }
+        for (let n = 0; n < 2; n++) fs.readFile("FILE", (err, buf) => {
+            if (err || !Buffer.isBuffer(buf)) throw err || Error("expected Buffer");
+            record(buf.toString("hex"));
+            buf[1] = 0;
+        });
+        fs.readFile("FILE.missing", (err, buf) => record(err.code + "-" + typeof buf));
+        sync = false;
+        "#
+        .replace("FILE", &file.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["00ff2a,00ff2a,ENOENT-undefined"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn pooled_reads_handle_empty_files_and_split_buffers() {
+    let dir = TempDir::new("loop-read-sizes");
+    for size in [0, 4095, 4096, 4097, 65537] {
+        std::fs::write(dir.0.join(size.to_string()), vec![0xdb; size]).unwrap();
+    }
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let done = 0;
+        for (const size of [0, 4095, 4096, 4097, 65537]) {
+            fs.readFile("DIR/" + size, null, (err, buf) => {
+                if (err) throw err;
+                if (buf.length !== size || (size && buf[size - 1] !== 219)) throw Error("bad read");
+                if (++done === 5) console.log("complete");
+            });
+        }
+        "#
+        .replace("DIR", &dir.0.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["complete"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn hot_callbacks_keep_their_own_scope_receiver_and_error_handling() {
+    let (mut rt, out, err) = test_runtime();
+    rt.engine.set_tier(lumen_host::Tier::Jit);
+    rt.engine.set_tier_threshold(0);
+    eval_ok(
+        &mut rt,
+        r#"
+        const totals = [0, 0];
+        function make(i) {
+            return function add(x, y) {
+                "use strict";
+                if (this.hasRef()) throw Error("still referenced");
+                totals[i] += x + y;
+            };
+        }
+        const add = [make(0), make(1)];
+        for (let i = 0; i < 40; ++i) setImmediate(add[i % 2], i, 1);
+        const bound = (function() { console.log(this.label); }).bind({label: "bound"});
+        setImmediate(bound);
+        setImmediate(new Proxy(add[0], {
+            apply(target, receiver, args) {
+                console.log("proxy");
+                return Reflect.apply(target, receiver, args);
+            }
+        }), 2, 1);
+        setImmediate(() => console.log(totals.join(",")));
+        "#,
+    );
+    assert_eq!(out.lines(), ["bound", "proxy", "403,420"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn immediate_receiver_is_the_dispatched_handle_across_tiers() {
+    for tier in [
+        lumen_host::Tier::Interp,
+        lumen_host::Tier::Bytecode,
+        lumen_host::Tier::Jit,
+    ] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.set_tier(tier);
+        rt.engine.set_tier_threshold(0);
+        eval_ok(
+            &mut rt,
+            r#"
+            const h = setImmediate(function () {
+                "use strict";
+                console.log(this === h, this.hasRef());
+            });
+            const handles = [];
+            let done = 0;
+            function check(a, b) {
+                "use strict";
+                if (this !== handles[done] || this.hasRef()) throw Error("wrong handle");
+                if ((done % 2 ? a + b : arguments.length) !== (done % 2 ? 42 : 0)) throw Error("wrong arguments");
+                if (++done === handles.length) console.log(done);
+            }
+            for (let i = 0; i < 80; i++) {
+                handles.push(i % 2 ? setImmediate(check, 40, 2) : setImmediate(check));
+            }
+            function reaction() {
+                "use strict";
+                if (this !== undefined) throw Error("wrong reaction receiver");
+            }
+            for (let i = 0; i < 40; i++) Promise.resolve(i).then(reaction);
+            "#,
+        );
+        assert_eq!(out.lines(), ["true false", "80"]);
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[test]
+fn runtime_drop_releases_the_realm_and_codec_helpers() {
+    let global = {
+        let mut runtime = Runtime::new();
+        let value = runtime.engine().ctx().global_this();
+        Rc::downgrade(value.as_obj().unwrap())
+    };
+    assert!(global.upgrade().is_none(), "runtime kept its global alive");
 }

@@ -63,3 +63,111 @@ fn natural_exit_defaults_to_zero() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"0\n");
 }
+
+#[test]
+fn natural_exit_fires_before_exit_before_exit() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            process.on("beforeExit", code => console.log("beforeExit", code));
+            process.on("exit", code => console.log("exit", code));
+            require("node:test").test("sample", () => console.log("ran"));
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ran\nbeforeExit 0\nexit 0\n");
+}
+
+#[test]
+fn before_exit_can_schedule_async_work_and_update_exit_code() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            let round = 0;
+            process.on("beforeExit", code => {
+                console.log("beforeExit", round, code);
+                if (round === 0) {
+                    round++;
+                    setTimeout(() => {
+                        console.log("timer");
+                        process.exitCode = 7;
+                    }, 5);
+                } else if (round === 1) {
+                    round++;
+                    setImmediate(() => console.log("immediate"));
+                }
+            });
+            process.on("exit", code => console.log("exit", code));
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"beforeExit 0 0\ntimer\nbeforeExit 1 7\nimmediate\nbeforeExit 2 7\nexit 7\n"
+    );
+}
+
+#[test]
+fn before_exit_microtasks_and_next_tick_drain_without_extra_before_exit() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            let count = 0;
+            process.on("beforeExit", code => {
+                count++;
+                console.log("beforeExit", count, code);
+                Promise.resolve().then(() => console.log("microtask"));
+                process.nextTick(() => console.log("nextTick"));
+            });
+            process.on("exit", code => console.log("exit", code));
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"beforeExit 1 0\nnextTick\nmicrotask\nexit 0\n"
+    );
+}
+
+#[test]
+fn before_exit_is_skipped_after_fatal_rejection_and_handles_thrown_errors() {
+    let fatal = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            process.on("beforeExit", () => console.log("unexpected beforeExit"));
+            process.on("exit", code => console.log("exit", code));
+            Promise.reject(new Error("fatal"));
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fatal.status.code(), Some(1), "{fatal:?}");
+    assert_eq!(fatal.stdout, b"exit 1\n");
+
+    let thrown = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            process.on("beforeExit", () => {
+                console.log("beforeExit");
+                throw new Error("boom");
+            });
+            process.on("exit", code => console.log("exit", code));
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(thrown.status.code(), Some(1), "{thrown:?}");
+    assert_eq!(thrown.stdout, b"beforeExit\nexit 1\n");
+    assert!(String::from_utf8_lossy(&thrown.stderr).contains("boom"));
+}

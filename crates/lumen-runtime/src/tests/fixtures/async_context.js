@@ -65,6 +65,75 @@ storage.run("companion", () => {
 });
 assert.equal(storage.getStore(), undefined);
 
+const sharedStore = {};
+const runCases = [
+  { store: sharedStore },
+  { store: "outer" },
+  { store: undefined },
+  { store: undefined, defaultValue: "default" },
+  { store: "default", defaultValue: "default" },
+  { store: sharedStore, defaultValue: sharedStore },
+  { store: NaN },
+];
+
+for (const { store, defaultValue } of runCases) {
+  for (const operation of ["disable", "enterWith"]) {
+    for (const throwing of [false, true]) {
+      const local = new AsyncLocalStorage({ defaultValue });
+      const companion = new AsyncLocalStorage();
+      const failure = new Error("identical-store callback");
+      const isolate = new AsyncResource("IdenticalStoreTest");
+      isolate.runInAsyncScope(() => {
+        companion.enterWith("companion");
+        local.run(store, () => {
+          function callback(first, second) {
+            "use strict";
+            assert.equal(this, null, "run callback receiver");
+            assert.equal(first, 3);
+            assert.equal(second, 4);
+            assert(Object.is(local.getStore(), store), "identical store inside nested run");
+            assert.equal(companion.getStore(), "companion");
+            if (operation === "disable") local.disable();
+            else local.enterWith("changed");
+            companion.enterWith("companion changed");
+            if (throwing) throw failure;
+            return 7;
+          }
+
+          if (throwing) {
+            assert.throws(() => local.run(store, callback, 3, 4), error => error === failure);
+          } else {
+            assert.equal(local.run(store, callback, 3, 4), 7);
+          }
+          const expected = operation === "disable" ? defaultValue : "changed";
+          assert(Object.is(local.getStore(), expected), "nested run must preserve store changes");
+          assert.equal(companion.getStore(), "companion changed");
+        });
+        const expected = Object.is(store, defaultValue) && operation === "enterWith"
+          ? "changed" : defaultValue;
+        assert(Object.is(local.getStore(), expected), "outer run restoration");
+      });
+      isolate.emitDestroy();
+      assert.equal(local.getStore(), defaultValue);
+      assert.equal(companion.getStore(), undefined);
+    }
+  }
+}
+
+// Equal-looking objects and signed zero are distinct stores under Node's Object.is check.
+for (const [outer, inner] of [[{}, {}], [0, -0], [-0, 0]]) {
+  const local = new AsyncLocalStorage();
+  local.run(outer, () => {
+    assert.throws(() => local.run(inner, () => {
+      assert(Object.is(local.getStore(), inner));
+      local.enterWith("changed");
+      throw new Error("different store");
+    }), /different store/);
+    assert(Object.is(local.getStore(), outer), "different store must restore its caller");
+  });
+  assert.equal(local.getStore(), undefined);
+}
+
 const resource = storage.run("resource", () => new AsyncResource("ContextTest"));
 assert.equal(storage.run("caller", () => resource.runInAsyncScope(() => storage.getStore())), "resource");
 assert.equal(storage.getStore(), undefined);

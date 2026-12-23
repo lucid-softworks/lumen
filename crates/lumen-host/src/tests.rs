@@ -349,3 +349,32 @@ fn function_templates_keep_names_and_prototypes_local_to_each_function() {
         assert_eq!(result, "second,1,true,false,arrow,1,false,false");
     }
 }
+
+#[test]
+fn task_liveness_counts_each_reference_once() {
+    let mut tasks = TaskRegistry::default();
+    let first = tasks.insert(
+        Value::Undefined,
+        None,
+        |_, _| unreachable!(),
+        AsyncScope::default(),
+    );
+    let last = tasks.insert(
+        Value::Undefined,
+        None,
+        |_, _| unreachable!(),
+        AsyncScope::default(),
+    );
+    tasks.set_unref(first);
+    tasks.set_unref(first);
+    assert!(tasks.has_ref_pending());
+    tasks.take(last);
+    assert!(!tasks.has_ref_pending());
+    tasks.set_ref(last);
+    assert!(!tasks.has_ref_pending());
+    tasks.set_ref(first);
+    tasks.set_ref(first);
+    assert!(tasks.has_ref_pending());
+    tasks.take(first);
+    assert!(!tasks.has_ref_pending());
+}

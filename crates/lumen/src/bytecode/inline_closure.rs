@@ -148,7 +148,7 @@ thread_local! {
 }
 
 /// Scoped override for execution tests of optimizations composed with shared inlines.
-#[cfg(test)]
+#[cfg(all(test, lumen_arm64))]
 pub(crate) fn test_with_enabled(run: impl FnOnce()) {
     struct Reset(Option<bool>);
     impl Drop for Reset {

@@ -398,6 +398,7 @@ const __asyncContext = (() => {
 
     run(store, callback, ...args) {
       checkFunction(callback, "callback");
+      if (Object.is(this.getStore(), store)) return Reflect.apply(callback, null, args);
       const previous = ops.capture();
       this.enterWith(store);
       try {

@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: dependencies-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   dependencies:
     name: No new external dependencies
@@ -19,6 +23,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 2
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-dependencies.py
+            Cargo.toml
+            Cargo.lock
+            package.json
+            package-lock.json
           persist-credentials: false
       - name: Compare manifests and lockfiles with the base
         # The event's base SHA can be older than the checked-out merge's first parent.

@@ -8,15 +8,17 @@
 //! A loop turn, in order (see [`Runtime::run_to_completion`]):
 //! 1. drain **microtasks** (promise reactions and queued callbacks),
 //! 2. run ordinary queued **callbacks**, such as `process.nextTick`,
-//! 3. run **immediates**,
+//! 3. run one batch of **immediates**,
 //! 4. fire due **timers**,
-//! 5. dispatch ready **completions** from the threadpool.
+//! 5. dispatch a bounded batch of ready **completions** from the threadpool.
 //! When entering the loop, also run already-due timers before the first immediate phase.
 //! Then block on the completion channel until the next timer deadline (or indefinitely if
-//! only completions remain). The loop exits when nothing is pending anywhere. A readiness
+//! only completions remain). Only referenced work keeps the loop alive. A readiness
 //! reactor (epoll/kqueue) would need raw syscalls and stays out unless explicitly authorized;
 //! threadpool + completions is libuv's own fs strategy and covers everything we host today.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +33,9 @@ use lumen_host::install;
 mod console;
 mod esm;
 pub use esm::file_is_esm;
+mod deno;
 mod jsx;
+pub use deno::{configure_deno, DenoOptions};
 mod process;
 mod sigint;
 mod standalone;
@@ -43,6 +47,9 @@ pub use lumen_host::{Completion, Ctx, Value};
 
 /// Workers for blocking work. libuv's default; revisit when async fs lands and has numbers.
 const POOL_SIZE: usize = 4;
+
+// Give timers and callbacks another turn even when producers never stop posting.
+const COMPLETIONS_PER_TURN: usize = 64;
 
 /// Select public Node modules. Host globals and private dependencies remain installed.
 /// This controls module resolution and is not a security boundary.
@@ -70,7 +77,7 @@ impl RuntimeBuilder {
     pub fn build(self) -> Result<Runtime, String> {
         let mut runtime =
             Runtime::configured(None, Some(&self.names)).map_err(|e| e.to_string())?;
-        let available = runtime.builtin_names();
+        let available = runtime.builtin_names("__builtinNames");
         for name in &self.names {
             if !available.split(',').any(|n| n == name) {
                 return Err(format!("unknown Node builtin: {name}"));
@@ -112,14 +119,16 @@ struct FatalCallback;
 
 pub struct Runtime {
     rejections: Rejections,
-    engine: Engine,
-    pool: ThreadPool,
-    completions: mpsc::Receiver<TaskCompletion>,
     /// The error-reporting shims (see `Runtime::new`): `(error) -> suppressed` for the global
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     fire_error: Value,
     fire_rejection: Value,
     process: Value,
+    // Fields drop in declaration order. Release the JS handles above before
+    // Engine's final cycle collection, particularly on departing worker threads.
+    engine: Engine,
+    pool: ThreadPool,
+    completions: mpsc::Receiver<TaskCompletion>,
 }
 
 impl Drop for Runtime {
@@ -181,6 +190,10 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
+        engine
+            .ctx()
+            .op_state()
+            .put(lumen_node::JsxFileTransform(esm::transform_jsx));
         if let Some(names) = allowed {
             let global = engine.global_this();
             engine
@@ -216,7 +229,10 @@ impl Runtime {
         });
         engine.define_global("__requireEsm", 1, esm::require_esm);
         engine.define_global("__registerImportHook", 1, |ctx, _, args| {
-            let Some(hook) = args.first().filter(|value| value.is_callable()) else {
+            let Some(hook) = args
+                .first()
+                .filter(|value| value.is_callable() || matches!(value, Value::Null))
+            else {
                 return Err(ctx.make_error("TypeError", "Expected an import hook"));
             };
             ctx.set_dynamic_import_hook(hook.clone());
@@ -227,7 +243,12 @@ impl Runtime {
             let [Value::Str(specifier), Value::Str(parent), ..] = args else {
                 return Err(ctx.make_error("TypeError", "Expected specifier and parent URL"));
             };
-            let (key, source) = ctx.fetch_import_source(specifier.as_str(), parent.as_str())?;
+            let kind = match args.get(2) {
+                Some(Value::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let (key, source) =
+                ctx.fetch_typed_import_source(specifier.as_str(), parent.as_str(), kind)?;
             Ok(ctx.make_array(vec![Value::from_string(key), Value::from_string(source)]))
         });
         engine.define_global("__importSource", 2, |ctx, _, args| {
@@ -235,9 +256,14 @@ impl Runtime {
             let [Value::Str(key), Value::Str(source), ..] = args else {
                 return Err(ctx.make_error("TypeError", "Expected module key and source"));
             };
-            Ok(ctx.import_source(key.to_string(), source.to_string()))
+            let kind = match args.get(2) {
+                Some(Value::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            Ok(ctx.import_typed_source(key.to_string(), source.to_string(), kind))
         });
         process::install_data_props(&mut engine);
+        deno::install(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
         {
@@ -469,7 +495,8 @@ impl Runtime {
             .put(process::CliNextTicks::default());
     }
 
-    /// The CLI's final synchronous exit notification, after the entry has drained.
+    /// The CLI's natural shutdown sequence: emit `beforeExit` (pumping the loop whenever a
+    /// listener schedules more work), then emit the final synchronous `exit` notification.
     /// Exit listeners may change the status but cannot start another turn of the loop.
     pub fn emit_process_exit(&mut self) -> Result<i32, String> {
         fn exit_code(ctx: &mut Ctx, process: &Value) -> Result<i32, Value> {
@@ -479,19 +506,50 @@ impl Runtime {
             }
         }
 
-        let process = &self.process;
+        let process = self.process.clone();
         let result = (|| {
+            while self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                let code = exit_code(self.engine.ctx(), &process)?;
+                let emit = self.engine.ctx().member_get(&process, "emit")?;
+                let emitted = self.engine.call_function(
+                    &emit,
+                    process.clone(),
+                    &[Value::str("beforeExit"), Value::Num(code.into())],
+                );
+                if let Err(error) = emitted {
+                    if self.rejections == Rejections::Throw {
+                        self.report_uncaught(&error);
+                    } else {
+                        return Err(error);
+                    }
+                }
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                    self.drain_cli_ticks();
+                }
+                if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
+                    self.engine.run_microtasks();
+                    self.rejection_checkpoint();
+                }
+                if self.rejections == Rejections::Fatal
+                    || self.engine.is_interrupted()
+                    || self.idle()
+                {
+                    break;
+                }
+                self.run_to_completion();
+            }
+
             let ctx = self.engine.ctx();
-            ctx.member_set(process, "_exiting", Value::Bool(true))?;
-            let code = exit_code(ctx, process)?;
-            let emit = ctx.member_get(process, "emit")?;
+            ctx.member_set(&process, "_exiting", Value::Bool(true))?;
+            let code = exit_code(ctx, &process)?;
+            let emit = ctx.member_get(&process, "emit")?;
             self.engine.call_function(
                 &emit,
                 process.clone(),
                 &[Value::str("exit"), Value::Num(code.into())],
             )?;
             self.engine.run_microtasks();
-            exit_code(self.engine.ctx(), process)
+            exit_code(self.engine.ctx(), &process)
         })();
         result.map_err(|e| describe_error(self.engine.ctx(), &e))
     }
@@ -542,7 +600,8 @@ impl Runtime {
             std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         // A `.jsx` entry is lowered to plain JS before the engine parses it.
         let source = if path.ends_with(".jsx") {
-            jsx::transform(&source).map_err(|e| format!("JSX transform failed for {path}: {e}"))?
+            esm::transform_jsx(std::path::Path::new(path), &source)
+                .map_err(|e| format!("JSX transform failed for {path}: {e}"))?
         } else {
             source
         };
@@ -573,7 +632,7 @@ impl Runtime {
             self.engine.set_module_loader_attrs(loader);
             let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
             if key.ends_with(".jsx") {
-                jsx::transform(&source)?
+                esm::transform_jsx(std::path::Path::new(key), &source)?
             } else {
                 source
             }
@@ -730,86 +789,16 @@ impl Runtime {
         }
     }
 
-    /// Like [`run_to_completion`](Runtime::run_to_completion), but for a Worker: it does NOT exit
-    /// when idle (the armed message inbox keeps it alive), and it returns promptly when `stop` is
-    /// set — a cooperative terminate that also drops any still-pending timers. The blocking wait
-    /// polls `stop` on a short interval so a `terminate()` from another thread is noticed even
-    /// with no message or timer due.
-    pub fn run_worker_loop(&mut self, stop: &std::sync::atomic::AtomicBool) {
-        use std::sync::atomic::Ordering;
-        let poll = Duration::from_millis(50);
-        let mut first_turn = true;
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            self.engine.run_microtasks();
-            self.rejection_checkpoint();
-            loop {
-                let mut progressed = false;
-                for (cb, args, scope) in self.take_queued_callbacks() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args, &scope);
-                }
-                // Check liveness while the initial immediate batch is still queued.
-                if first_turn {
-                    first_turn = false;
-                    for (cb, args, scope) in self.take_due_timers() {
-                        progressed = true;
-                        self.fire(&cb, &args, &scope);
-                    }
-                }
-                for (cb, args, scope) in self.take_immediates() {
-                    progressed = true;
-                    self.fire(&cb, &args, &scope);
-                }
-                for (cb, args, scope) in self.take_due_timers() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args, &scope);
-                }
-                while let Ok(done) = self.completions.try_recv() {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    progressed = true;
-                    self.dispatch(done);
-                }
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if !progressed {
-                    break;
-                }
-            }
-            if stop.load(Ordering::SeqCst) || self.idle() {
-                return;
-            }
-            let wait = match self.next_timer_deadline() {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline <= now {
-                        continue;
-                    }
-                    (deadline - now).min(poll)
-                }
-                None => poll,
-            };
-            if let Ok(done) = self.completions.recv_timeout(wait) {
-                self.dispatch(done);
-            }
-        }
+    /// Workers keep a referenced inbox task and poll for cooperative termination
+    /// even when the channel has no messages and there is no timer deadline.
+    pub fn run_worker_loop(&mut self, stop: &AtomicBool) {
+        self.drive_event_loop(Some(stop));
     }
 
-    fn builtin_names(&mut self) -> String {
+    fn builtin_names(&mut self, property: &str) -> String {
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
-        ctx.get_member(&global, "__builtinNames")
+        ctx.get_member(&global, property)
             .ok()
             .and_then(|v| ctx.coerce_string(&v).ok())
             .map(|s| s.to_string())
@@ -818,17 +807,17 @@ impl Runtime {
 
     /// Build synthetic ESM source from the export names captured during builtin installation.
     fn builtin_modules(&mut self) -> esm::BuiltinModules {
-        let names = self.builtin_names();
+        let names = self.builtin_names("__esmBuiltinNames");
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();
         let mut map = std::collections::HashMap::new();
         let exports = ctx.get_member(&global, "__esmBuiltinExports").ok();
         if let Some(exports) = exports {
-            for name in names.split(',').filter(|s| !s.is_empty()) {
-                let key = format!("node:{name}");
-                if let Ok(keys) = ctx.get_member(&exports, &key) {
+            for key in names.split(',').filter(|s| !s.is_empty()) {
+                let name = key.strip_prefix("node:").unwrap_or(key);
+                if let Ok(keys) = ctx.get_member(&exports, key) {
                     if matches!(keys, Value::Null) {
-                        map.insert(key, None);
+                        map.insert(key.to_owned(), None);
                         continue;
                     }
                     let len = ctx
@@ -843,7 +832,7 @@ impl Runtime {
                             names.push(name.to_string());
                         }
                     }
-                    map.insert(key, Some(esm::builtin_source(name, names)));
+                    map.insert(key.to_owned(), Some(esm::builtin_source(name, names)));
                 }
             }
         }
@@ -872,106 +861,109 @@ impl Runtime {
         Ok(())
     }
 
-    /// Run the loop until nothing is pending: no microtasks, no queued callbacks, no live
-    /// timers, no in-flight tasks.
+    /// Run until no queued callbacks, jobs or referenced handles remain.
     pub fn run_to_completion(&mut self) {
+        self.drive_event_loop(None);
+    }
+
+    fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
+        self.rejections == Rejections::Fatal
+            || self.engine.is_interrupted()
+            || stop.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn drive_event_loop(&mut self, stop: Option<&AtomicBool>) {
         let mut first_turn = true;
-        loop {
-            // Run everything already runnable. Each JS entry is followed by a microtask
-            // checkpoint, matching the "after every macrotask" model.
-            self.engine.run_microtasks();
-            self.rejection_checkpoint();
-            if self.rejections == Rejections::Fatal {
+        let mut callbacks = VecDeque::new();
+        if self.stopped(stop) {
+            return;
+        }
+        self.engine.run_microtasks();
+        self.rejection_checkpoint();
+
+        while !self.stopped(stop) {
+            // Swap empty buffers back into the queues. JS can enqueue the next
+            // batch while this one runs, without extending the current turn.
+            self.take_queued_callbacks(&mut callbacks);
+            if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                metrics.turns += 1;
+                metrics.waiting += callbacks.len() as u64;
+            }
+            let mut progressed = !callbacks.is_empty();
+            while let Some((cb, args, scope)) = callbacks.pop_front() {
+                if self.stopped(stop) {
+                    return;
+                }
+                self.fire_with_rejections(&cb, &args, &scope);
+            }
+            if first_turn {
+                first_turn = false;
+                // Check liveness while the startup immediates are still queued.
+                progressed |= self.fire_due_timers(stop);
+            }
+            if self.stopped(stop) {
                 return;
             }
-            loop {
-                let mut progressed = false;
-                for (cb, args, scope) in self.take_queued_callbacks() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
+            if self.immediates_ready() {
+                self.immediates().begin_phase();
+                while !self.stopped(stop) {
+                    let Some((cb, receiver, args, scope)) = self.immediates().pop_active() else {
+                        break;
+                    };
                     progressed = true;
-                    self.fire_with_rejections(&cb, &args, &scope);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                // Check liveness while the initial immediate batch is still queued.
-                if first_turn {
-                    first_turn = false;
-                    for (cb, args, scope) in self.take_due_timers() {
-                        if self.engine.is_interrupted() {
-                            return;
-                        }
-                        progressed = true;
-                        self.fire_with_rejections(&cb, &args, &scope);
-                        if self.rejections == Rejections::Fatal {
-                            return;
-                        }
-                    }
-                }
-                for (cb, args, scope) in self.take_immediates() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args, &scope);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                for (cb, args, scope) in self.take_due_timers() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.fire_with_rejections(&cb, &args, &scope);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                while let Ok(done) = self.completions.try_recv() {
-                    if self.engine.is_interrupted() {
-                        return;
-                    }
-                    progressed = true;
-                    self.dispatch(done);
-                    if self.rejections == Rejections::Fatal {
-                        return;
-                    }
-                }
-                if !progressed {
-                    break;
+                    self.fire_callback(&cb, receiver, &args, &scope);
                 }
             }
-
+            progressed |= self.fire_due_timers(stop);
+            for _ in 0..COMPLETIONS_PER_TURN {
+                if self.stopped(stop) {
+                    return;
+                }
+                let Ok(done) = self.completions.try_recv() else {
+                    break;
+                };
+                progressed = true;
+                if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                    metrics.waiting += 1;
+                }
+                self.dispatch(done);
+            }
+            // A web-style rejection listener may have queued more jobs.
             if self.engine.has_pending_jobs() {
+                self.engine.run_microtasks();
+                self.rejection_checkpoint();
+                continue;
+            }
+            if progressed {
                 continue;
             }
             if self.idle() {
                 return;
             }
-
-            // Blocked: only a timer deadline or a task completion can make progress now.
-            match self.next_timer_deadline() {
-                Some(deadline) => {
-                    let now = Instant::now();
-                    if deadline > now {
-                        if let Ok(done) = self.completions.recv_timeout(deadline - now) {
-                            self.dispatch(done);
-                            if self.rejections == Rejections::Fatal {
-                                return;
-                            }
-                        }
-                    }
-                }
+            // Only a timer, completion, signal or worker stop can wake us.
+            let mut wait = self
+                .next_timer_deadline()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if stop.is_some() {
+                let poll = Duration::from_millis(50);
+                wait = Some(wait.map_or(poll, |delay| delay.min(poll)));
+            }
+            let done = match wait {
+                Some(delay) if delay.is_zero() => continue,
+                Some(delay) => match self.completions.recv_timeout(delay) {
+                    Ok(done) => done,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                },
                 None => match self.completions.recv() {
-                    Ok(done) => self.dispatch(done),
-                    // The pool is gone (unreachable while `self.pool` lives); nothing can
-                    // ever complete, so pending tasks are abandoned rather than spun on.
+                    Ok(done) => done,
                     Err(_) => return,
                 },
+            };
+            if self.stopped(stop) {
+                return;
             }
+            self.dispatch(done);
         }
     }
 
@@ -992,43 +984,63 @@ impl Runtime {
         let tasks_pending = state
             .get::<TaskRegistry>()
             .is_some_and(|r| r.has_ref_pending());
-        !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
+        let ports_pending = state.get::<lumen_node::PortRef>().is_some_and(|r| r.0);
+        !callbacks_queued
+            && !immediates_pending
+            && !timers_pending
+            && !tasks_pending
+            && !ports_pending
     }
 
-    fn take_immediates(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
-        self.engine
-            .ctx()
-            .host_mut::<lumen_timers::Immediates>()
-            .map(lumen_timers::Immediates::take)
-            .unwrap_or_default()
+    fn immediates(&mut self) -> &mut lumen_timers::Immediates {
+        self.engine.ctx().host_mut().expect("timers installed")
     }
 
-    fn take_queued_callbacks(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
+    fn immediates_ready(&mut self) -> bool {
+        let queue = self.immediates();
+        queue.has_pending() || (!queue.is_empty() && !self.idle())
+    }
+
+    fn take_queued_callbacks(&mut self, callbacks: &mut VecDeque<(Value, Vec<Value>, AsyncScope)>) {
         let state = self.engine.ctx().op_state();
-        let mut callbacks = match state.get_mut::<CallbackQueue>() {
-            Some(q) => std::mem::take(&mut q.queue).into(),
-            None => Vec::new(),
-        };
+        if let Some(q) = state.get_mut::<CallbackQueue>() {
+            std::mem::swap(callbacks, &mut q.queue);
+        }
         if let Some((cb, scope)) = state
             .get_mut::<sigint::Watch>()
             .and_then(sigint::Watch::pending)
         {
-            callbacks.push((cb, Vec::new(), scope));
+            callbacks.push_back((cb, Vec::new(), scope));
         }
-        callbacks
     }
 
-    fn take_due_timers(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
-        // Even an already-due unref'd timer must not keep an otherwise idle runtime alive.
-        // When a referenced timer/task or queued work exists, all due timers may still fire.
+    fn fire_due_timers(&mut self, stop: Option<&AtomicBool>) -> bool {
+        let Some(phase) = self
+            .engine
+            .ctx()
+            .host_mut::<lumen_timers::Timers>()
+            .and_then(|timers| timers.begin_phase())
+        else {
+            return false;
+        };
+        // Include unreferenced timers only when other work keeps the loop alive.
         if self.idle() {
-            return Vec::new();
+            return false;
         }
-        let now = Instant::now();
-        match self.engine.ctx().host_mut::<lumen_timers::Timers>() {
-            Some(t) => t.take_due(now),
-            None => Vec::new(),
+        let mut fired = false;
+        while !self.stopped(stop) {
+            let Some((cb, args, scope)) = self
+                .engine
+                .ctx()
+                .host_mut::<lumen_timers::Timers>()
+                .and_then(|timers| timers.pop_due(&phase))
+            else {
+                break;
+            };
+            fired = true;
+            self.fire_with_rejections(&cb, &args, &scope);
         }
+        fired
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {
@@ -1059,6 +1071,7 @@ impl Runtime {
             if finished {
                 tasks.take(done.task);
             }
+            self.record_event();
             if let Err(error) = scope.run(self.engine.ctx(), |ctx| {
                 let result = (update.run)(ctx, callback).map(|()| Value::Undefined);
                 AsyncLifecycle::callback_result(ctx, result)
@@ -1103,11 +1116,28 @@ impl Runtime {
     }
 
     fn fire_with_rejections(&mut self, callback: &Value, args: &[Value], scope: &AsyncScope) {
+        self.fire_callback(callback, Value::Undefined, args, scope);
+    }
+
+    fn record_event(&mut self) {
+        if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+            metrics.events += 1;
+        }
+    }
+
+    fn fire_callback(
+        &mut self,
+        callback: &Value,
+        receiver: Value,
+        args: &[Value],
+        scope: &AsyncScope,
+    ) {
+        self.record_event();
         if self.rejections == Rejections::Report {
-            return self.fire(callback, args, scope);
+            return self.fire(callback, receiver, args, scope);
         }
         if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
-            let result = ctx.invoke(callback.clone(), Value::Undefined, args);
+            let result = ctx.invoke(callback.clone(), receiver, args);
             AsyncLifecycle::callback_result(ctx, result)
         }) {
             self.report_uncaught(&e);
@@ -1117,12 +1147,12 @@ impl Runtime {
     }
 
     /// One JS callback entry: call, report an uncaught throw, then the microtask checkpoint.
-    fn fire(&mut self, callback: &Value, args: &[Value], scope: &AsyncScope) {
+    fn fire(&mut self, callback: &Value, receiver: Value, args: &[Value], scope: &AsyncScope) {
         if self.engine.is_interrupted() {
             return;
         }
         if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
-            let result = ctx.invoke(callback.clone(), Value::Undefined, args);
+            let result = ctx.invoke(callback.clone(), receiver, args);
             AsyncLifecycle::callback_result(ctx, result)
         }) {
             if !self.engine.is_interrupted() {

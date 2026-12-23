@@ -2,14 +2,17 @@
 //! independently and runs its callback on its own event loop.
 use lumen_host::{AsyncScope, Ctx, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Mutex;
 
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
 static HANDLER: Mutex<Handler> = Mutex::new(Handler {
     subscribers: 0,
     previous: 0,
 });
 
+#[cfg(unix)]
 struct Handler {
     subscribers: usize,
     previous: usize,
@@ -44,12 +47,12 @@ impl Watch {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Watch {
     fn drop(&mut self) {
         let mut handler = HANDLER.lock().unwrap();
         handler.subscribers -= 1;
         if handler.subscribers == 0 {
-            #[cfg(unix)]
             // SAFETY: Restore the disposition returned by signal on first use.
             unsafe {
                 signal(2, handler.previous);

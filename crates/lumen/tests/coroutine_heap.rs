@@ -1,4 +1,3 @@
-#![cfg(feature = "embed")]
 use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]

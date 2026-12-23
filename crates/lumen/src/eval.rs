@@ -327,10 +327,10 @@ operations! {
             ImportPhase::Evaluation | ImportPhase::Defer => {
                 // `{ with: { type: ... } }` selects a JSON/text/bytes module. An abrupt
                 // attributes validation rejects the promise like the specifier coercion.
-                let mut attr_type = None;
+                let mut attributes = Vec::new();
                 if let Some(o) = &opts_val {
                     match self.import_attributes(o) {
-                        Ok(t) => attr_type = t,
+                        Ok(t) => attributes = t,
                         Err(e) => {
                             let p = self.new_promise();
                             let reason = crate::interpreter::abrupt_value(e);
@@ -355,7 +355,7 @@ operations! {
                 let referrer = self.peek_binding("%importmeta%", env);
                 Ok(self.dynamic_import(
                     &s,
-                    attr_type.as_deref(),
+                    attributes,
                     matches!(phase, ImportPhase::Defer),
                     referrer,
                 ))
@@ -2444,19 +2444,19 @@ impl Interp {
         name.to_string()
     }
 
-    /// Validate a dynamic import's already-evaluated options value, returning the `with.type`
-    /// attribute. Non-object options/attributes and non-string attribute values are TypeErrors
+    /// Validate a dynamic import's already-evaluated options value, snapshotting each value
+    /// once for loader hooks. Non-object options/attributes and non-string attribute values are TypeErrors
     /// (which the caller turns into a rejected promise).
-    fn import_attributes(&mut self, o: &Value) -> Result<Option<String>, Abrupt> {
+    fn import_attributes(&mut self, o: &Value) -> Result<Vec<(String, crate::lstr::LStr)>, Abrupt> {
         if matches!(o, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(o, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import options must be an object"));
         }
         let with = self.get_member(o, "with")?;
         if matches!(with, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(with, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import attributes must be an object"));
@@ -2464,7 +2464,7 @@ impl Interp {
         // EnumerableOwnProperties(with, key+value): own string keys in order (through a proxy's
         // ownKeys/getOwnPropertyDescriptor traps), re-checking each descriptor before its Get;
         // every attribute value must be a string.
-        let mut ty = None;
+        let mut attributes = Vec::new();
         if let Some((t, h)) = crate::builtins::proxy_pair(self, &with) {
             let keys = crate::builtins::proxy_own_keys(self, &t, &h).map_err(Abrupt::Throw)?;
             for k in keys {
@@ -2485,11 +2485,9 @@ impl Interp {
                 let Value::Str(sv) = v else {
                     return Err(self.throw("TypeError", "import attribute values must be strings"));
                 };
-                if pk == "type" {
-                    ty = Some(sv.to_string());
-                }
+                attributes.push((pk, sv));
             }
-            return Ok(ty);
+            return Ok(attributes);
         }
         let keys: Vec<std::rc::Rc<str>> = with
             .as_obj()
@@ -2513,11 +2511,9 @@ impl Interp {
             let Value::Str(sv) = v else {
                 return Err(self.throw("TypeError", "import attribute values must be strings"));
             };
-            if &*k == "type" {
-                ty = Some(sv.to_string());
-            }
+            attributes.push((k.to_string(), sv));
         }
-        Ok(ty)
+        Ok(attributes)
     }
 
     /// Annex B.3.3 sync step: copy the block-scope binding of `name` (or a freshly-made function
@@ -3597,13 +3593,17 @@ impl Interp {
         self.new_promise_from(&Value::Undefined)
     }
 
-    /// A pending promise. `parent` is reported to the `init` promise hook.
-    pub(crate) fn new_promise_from(&mut self, parent: &Value) -> Value {
-        let promise = Value::Obj(Object::new_with_parts(
-            self.extra_protos.get("Promise").cloned(),
+    pub(crate) fn promise_with_proto(proto: Option<Gc>) -> Value {
+        Value::Obj(Object::new_with_parts(
+            proto,
             Props::with_capacity(0),
             Exotic::Promise(Box::default()),
-        ));
+        ))
+    }
+
+    /// A pending promise. `parent` is reported to the `init` promise hook.
+    pub(crate) fn new_promise_from(&mut self, parent: &Value) -> Value {
+        let promise = Self::promise_with_proto(self.extra_protos.get("Promise").cloned());
         if self.promise_hooks.is_some() {
             self.run_promise_hook(PromiseHook::Init, &promise, parent);
         }
@@ -3894,7 +3894,9 @@ impl Interp {
             JobHandler::Callback(callback) => {
                 // Unlike a promise reaction, a callback receives no arguments
                 // and its return value is ignored, even when it is thenable.
-                if let Err(Abrupt::Throw(error)) = self.call(callback, Value::Undefined, &[]) {
+                if let Err(Abrupt::Throw(error)) =
+                    self.call_callback(&callback, Value::Undefined, &[])
+                {
                     let _ = self.call(job.result, Value::Undefined, &[error]);
                 }
                 return;
@@ -4035,7 +4037,7 @@ impl Interp {
     #[inline(always)]
     fn run_reaction(&mut self, handler: Value, result: &Value, value: Value, fulfilled: bool) {
         if handler.is_callable() {
-            match self.call(handler, Value::Undefined, std::slice::from_ref(&value)) {
+            match self.call_callback(&handler, Value::Undefined, std::slice::from_ref(&value)) {
                 Ok(r) => self.resolve_promise(result, r),
                 Err(Abrupt::Throw(e)) => self.reject_promise(result, e),
                 Err(_) => {}
@@ -7328,9 +7330,6 @@ impl Interp {
         if n.is_nan() {
             return "NaN".to_string();
         }
-        if n == 0.0 {
-            return "0".to_string();
-        }
         if n.is_infinite() {
             return if n > 0.0 {
                 "Infinity".to_string()
@@ -7338,41 +7337,69 @@ impl Interp {
                 "-Infinity".to_string()
             };
         }
-        let neg = n < 0.0;
-        // Rust's `{:e}` yields the shortest round-tripping mantissa + exponent (`d[.ddd]e±E`).
-        let sci = format!("{:e}", n.abs());
-        let (mantissa, exp_str) = sci.split_once('e').unwrap();
-        let exp: i32 = exp_str.parse().unwrap();
-        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-        let digits = digits.trim_end_matches('0');
-        let digits = if digits.is_empty() { "0" } else { digits };
-        let k = digits.len() as i32;
-        let np = exp + 1; // the spec's `n`: value = digits × 10^(n-k)
-        let body = if k <= np && np <= 21 {
-            format!("{}{}", digits, "0".repeat((np - k) as usize))
-        } else if 0 < np && np <= 21 {
-            format!("{}.{}", &digits[..np as usize], &digits[np as usize..])
-        } else if -6 < np && np <= 0 {
-            format!("0.{}{}", "0".repeat((-np) as usize), digits)
+        let mut out = String::with_capacity(24);
+        Self::write_finite_number(&mut out, n);
+        out
+    }
+
+    /// Append the shortest JS rendering directly to an existing buffer.
+    pub(crate) fn write_finite_number(out: &mut String, n: f64) {
+        use std::fmt::Write;
+        debug_assert!(n.is_finite());
+        if n.trunc() == n && n.abs() <= 9_007_199_254_740_992.0 {
+            write!(out, "{}", n as i64).unwrap();
+            return;
+        }
+        let start = out.len();
+        if (1e-6..1e21).contains(&n.abs()) {
+            write!(out, "{n}").unwrap();
         } else {
-            let exp_part = np - 1;
-            let sign = if exp_part >= 0 { "+" } else { "-" };
-            if k == 1 {
-                format!("{}e{}{}", digits, sign, exp_part.abs())
-            } else {
-                format!(
-                    "{}.{}e{}{}",
-                    &digits[..1],
-                    &digits[1..],
-                    sign,
-                    exp_part.abs()
-                )
+            write!(out, "{n:e}").unwrap();
+            if n.abs() >= 1e21 {
+                // Rust omits the plus sign on positive exponents.
+                let e = out[start..].find('e').unwrap();
+                out.insert(start + e + 1, '+');
+                return;
             }
+        }
+        Self::round_shortest_tie(out, start, n);
+    }
+
+    // Rust can round a halfway shortest decimal away from zero. JS picks
+    // the even last digit if both nearest decimals round-trip. For a finite
+    // binary fraction in lowest terms with denominator 2^k, multiplying
+    // by 10^d leaves exactly half a unit iff k = d + 1.
+    fn round_shortest_tie(out: &mut String, start: usize, n: f64) {
+        let bits = n.abs().to_bits();
+        let exp = (bits >> 52) as i32;
+        let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+        let k = 1075 - exp - significand.trailing_zeros() as i32;
+        // A subnormal has a much larger denominator than its shortest
+        // decimal needs. Integers and exact halves need no correction.
+        if exp == 0 || k < 2 {
+            return;
+        }
+        let text = &out[start..];
+        let (mantissa, exponent) = match text.split_once('e') {
+            Some((m, e)) => (m, e.parse::<i32>().unwrap()),
+            None => (text, 0),
         };
-        if neg {
-            format!("-{body}")
-        } else {
-            body
+        let last = *mantissa.as_bytes().last().unwrap();
+        if last & 1 == 0 {
+            return;
+        }
+        let decimals = mantissa
+            .split_once('.')
+            .map_or(0, |(_, tail)| tail.len() as i32);
+        if k != decimals - exponent + 1 {
+            return;
+        }
+        let index = start + mantissa.len() - 1;
+        // Check the adjacent candidate too: a power of two can have
+        // asymmetric rounding intervals.
+        out.replace_range(index..=index, &((last - 1) as char).to_string());
+        if out[start..].parse::<f64>() != Ok(n) {
+            out.replace_range(index..=index, &(last as char).to_string());
         }
     }
 

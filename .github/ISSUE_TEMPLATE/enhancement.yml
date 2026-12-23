@@ -1,0 +1,28 @@
+name: Enhancement request
+description: Suggest a new feature, missing API, or performance improvement.
+labels: [enhancement, help wanted]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Reports are public, so remove secrets and private data.
+        If existing behavior broke, use the bug report form.
+  - type: textarea
+    id: limitation
+    attributes:
+      label: Current limitation
+      description: Describe what you’re trying to do and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: improvement
+    attributes:
+      label: Proposed improvement
+      description: Describe the behavior or performance goal you’d like Lumen to support.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example or benchmark
+      description: Share a code sample, a reference link, or a benchmark command with timings.

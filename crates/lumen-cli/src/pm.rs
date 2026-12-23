@@ -141,6 +141,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         ..Graph::default()
     };
     let mut registry = Registry::new(offline)?;
+    let files = registry.workers.files;
     let path = lockfile::select(&manifest)?;
     let contents = if Path::new(path).try_exists()? {
         Some(fs::read_to_string(path)?)
@@ -151,12 +152,8 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     if install {
         if let Some(lock) = &contents {
             let key = plan::key(&graph.roots, &registry, path, lock);
-            if let Ok((count, pins)) = plan::load(
-                &store.join("graphs").join(&key),
-                &key,
-                registry.workers.files,
-            ) {
-                if install::attach(&store, &key, &pins, Vec::new())? {
+            if let Ok((count, pins)) = plan::load(&store.join("graphs").join(&key), &key, files) {
+                if install::attach(&store, &key, &pins, files, Vec::new())? {
                     println!("Installed {count} packages");
                 } else {
                     println!("Already up to date");
@@ -263,7 +260,7 @@ pub fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         .ok_or("missing lockfile")?;
     let key = plan::key(&graph.roots, &registry, path, lock);
     build.publish(&store, &key, &graph, registry.workers, offline)?;
-    if install::attach(&store, &key, &graph.pins, updates)? {
+    if install::attach(&store, &key, &graph.pins, files, updates)? {
         println!("Installed {} packages", graph.packages.len());
     } else {
         println!("Already up to date");

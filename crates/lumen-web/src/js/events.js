@@ -7,8 +7,13 @@ class DOMException extends Error {
   }
 }
 
+// Brand platform objects at construction so cloning never enumerates their
+// implementation fields, even if the caller changes the prototype.
+const uncloneableObjects = new WeakSet();
+
 class Event {
   constructor(type, init = {}) {
+    uncloneableObjects.add(this);
     if (arguments.length === 0) {
       throw new TypeError("Event constructor requires a type");
     }
@@ -57,10 +62,20 @@ class CustomEvent extends Event {
 }
 Object.defineProperty(CustomEvent.prototype, "detail", { enumerable: true });
 
+// The Web IDL type tag: Object.prototype.toString.call(value) gives "[object <name>]".
+function defineTypeTag(interfaceObject) {
+  Object.defineProperty(interfaceObject.prototype, Symbol.toStringTag, {
+    value: interfaceObject.name,
+    configurable: true,
+  });
+}
+defineTypeTag(CustomEvent);
+
 const dispatchingEvents = new WeakSet();
 
 class EventTarget {
   constructor() {
+    uncloneableObjects.add(this);
     this._listeners = new Map();
   }
   addEventListener(type, callback, options = {}) {
@@ -106,13 +121,16 @@ class EventTarget {
     try {
       event.target = this;
       event.currentTarget = this;
-      const list = this._listeners.get(event.type);
-      if (list) {
-        for (const entry of [...list]) {
+      // At the target, capture listeners run first. Each phase checks propagation and takes its own
+      // listener snapshot (DOM "invoke").
+      for (const capture of [true, false]) {
+        if (event._propagationStopped) break;
+        const list = this._listeners.get(event.type) ?? [];
+        for (const entry of list.filter((l) => l.capture === capture)) {
           if (event._immediateStopped) break;
           if (entry.removed) continue;
           if (entry.once) {
-            this.removeEventListener(event.type, entry.callback, { capture: entry.capture });
+            this.removeEventListener(event.type, entry.callback, { capture });
           }
           try {
             if (typeof entry.callback === "function") {
@@ -176,7 +194,9 @@ class AbortSignal extends EventTarget {
   }
   static timeout(ms) {
     const controller = new AbortController();
-    setTimeout(() => controller.abort(new DOMException("signal timed out", "TimeoutError")), ms);
+    const timer = setTimeout(() => controller.abort(new DOMException("signal timed out", "TimeoutError")), ms);
+    // As in Node, the timeout alone does not keep the process alive. A replaced setTimeout may return a number.
+    timer?.unref?.();
     return controller.signal;
   }
 }

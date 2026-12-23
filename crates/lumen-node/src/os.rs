@@ -1,5 +1,6 @@
 //! Host data for node:os. Keep changing values out of the startup snapshot.
 use lumen_host::{Ctx, Value};
+#[cfg(unix)]
 use std::ffi::{c_char, CStr};
 
 #[cfg(target_os = "macos")]
@@ -123,9 +124,11 @@ pub(super) fn uptime(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Val
 }
 
 pub(super) fn loadavg(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
-    let mut loads = [0.0; 3];
+    #[cfg(not(unix))]
+    let loads = [0.0; 3];
     #[cfg(unix)]
-    {
+    let loads = {
+        let mut loads = [0.0; 3];
         unsafe extern "C" {
             fn getloadavg(out: *mut f64, count: i32) -> i32;
         }
@@ -133,7 +136,8 @@ pub(super) fn loadavg(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Val
         unsafe {
             getloadavg(loads.as_mut_ptr(), 3);
         }
-    }
+        loads
+    };
     Ok(ctx.make_array(loads.into_iter().map(Value::Num).collect()))
 }
 
@@ -209,7 +213,10 @@ pub(super) fn user_info(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, 
 }
 
 pub(super) fn cpus(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut rows = Vec::new();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let rows = Vec::new();
     #[cfg(target_os = "linux")]
     {
         // /proc/stat reports USER_HZ (100 on Linux x86_64 and arm64), not kernel HZ.
