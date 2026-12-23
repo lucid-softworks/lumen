@@ -2444,7 +2444,16 @@ fn compile_inner(
         let name = func.name.as_deref()?;
         let slot = c.fresh_slot(name);
         c.scope_bind(name, slot, true);
-        c.emit(Op::LoadCallee);
+        if GENERATOR_COMPILE.with(|g| g.get()) {
+            // A generator body starts on its first resume, when the call's frame
+            // is gone. Its activation scope already chains to the function's
+            // immutable self-name binding, which the scan found unshadowed.
+            let n = c.name_idx(name);
+            let cache = c.new_name_cache(n);
+            c.emit(Op::LoadName(n, cache));
+        } else {
+            c.emit(Op::LoadCallee);
+        }
         c.emit(Op::StoreLocal(slot));
     }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
