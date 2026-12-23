@@ -58,8 +58,27 @@ function makeDirent(name, kind, parentPath) {
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
-// The mode of a file or directory to create, which may be an octal string.
-const parseMode = (mode) => (typeof mode === "string" && /^[0-7]+$/.test(mode) ? parseInt(mode, 8) : mode);
+
+// The mode of a file or directory to create, which may be an octal string. A bad one must
+// throw: ignoring it would create the file with the default, wider permissions.
+function parseMode(mode) {
+  if (mode === undefined || mode === null) return undefined;
+  if (typeof mode === "string") {
+    if (!/^[0-7]+$/.test(mode)) {
+      throw Object.assign(
+        new TypeError(`The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '${mode}'`),
+        { code: "ERR_INVALID_ARG_VALUE" }
+      );
+    }
+    mode = parseInt(mode, 8);
+  }
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 0xffffffff) throw outOfRange("mode", ">= 0 && <= 4294967295", mode);
+  return mode;
+}
 
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
@@ -292,7 +311,8 @@ const nodeFs = {
   },
   mkdirSync(path, options) {
     // The second argument can be the mode itself.
-    const mode = parseMode(typeof options === "object" ? options?.mode : options);
+    const isMode = typeof options === "number" || typeof options === "string";
+    const mode = parseMode(isMode ? options : options?.mode);
     return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
   },
   rmdirSync(path, options) {

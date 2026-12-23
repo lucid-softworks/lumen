@@ -47,6 +47,35 @@ fn files_and_directories_are_created_with_the_requested_mode() {
                 check("default", 0o644);
                 fs.mkdirSync(at("default directory"));
                 check("default directory", 0o755);
+                fs.writeFileSync(at("null"), "x", { mode: null });
+                check("null", 0o644);
+
+                // A bad mode throws before anything is created or changed.
+                const calls = {
+                    writeFileSync: (mode, path) => fs.writeFileSync(path, "x", { mode }),
+                    appendFileSync: (mode, path) => fs.appendFileSync(path, "x", { mode }),
+                    openSync: (mode, path) => fs.openSync(path, "w", mode),
+                    mkdirSync: (mode, path) => fs.mkdirSync(path, { mode }),
+                    "mkdirSync argument": (mode, path) => fs.mkdirSync(path, mode),
+                    "mkdirSync recursive": (mode, path) => fs.mkdirSync(path, { recursive: true, mode }),
+                    "promises.writeFile": (mode, path) => fs.promises.writeFile(path, "x", { mode }),
+                    "promises.appendFile": (mode, path) => fs.promises.appendFile(path, "x", { mode }),
+                    "promises.mkdir": (mode, path) => fs.promises.mkdir(path, { mode }),
+                };
+                for (const [name, call] of Object.entries(calls)) {
+                    for (const [mode, code] of [
+                        ["600x", "ERR_INVALID_ARG_VALUE"], ["", "ERR_INVALID_ARG_VALUE"],
+                        [-1, "ERR_OUT_OF_RANGE"], [1.5, "ERR_OUT_OF_RANGE"], [2 ** 32, "ERR_OUT_OF_RANGE"],
+                        ...(name === "mkdirSync argument" ? [] : [[true, "ERR_INVALID_ARG_TYPE"]]),
+                    ]) {
+                        let error;
+                        try { await call(mode, at("bad")); } catch (e) { error = e; }
+                        if (error?.code !== code) throw Error(`${name} with ${mode}: ${error}, expected ${code}`);
+                        if (fs.existsSync(at("bad"))) throw Error(`${name} with ${mode} created the path`);
+                    }
+                }
+                try { fs.writeFileSync(at("umask"), "", { mode: "600x" }); } catch {}
+                if (fs.readFileSync(at("umask"), "utf8") !== "y") throw Error("the file was truncated");
                 console.log("ok");
             })().finally(() => fs.rmSync(dir, { recursive: true }));
         "#,
