@@ -9340,6 +9340,17 @@ pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Va
             return Ok(v);
         }
     }
+    // In-bounds string indices are own data properties. Avoid formatting
+    // the number and parsing it back when byte and UTF-16 offsets agree.
+    if let (Value::Str(s), Value::Num(n)) = (obj, key) {
+        let index = *n as usize;
+        if s.ascii_hint() && index < s.len() && index as f64 == *n {
+            i.poll_execution()?;
+            return Ok(Value::Str(crate::jstr::unit_lstr(
+                s.as_bytes()[index] as u16,
+            )));
+        }
+    }
     if matches!(obj, Value::Undefined | Value::Null) {
         return Err(i.throw("TypeError", "cannot read property of null or undefined"));
     }
