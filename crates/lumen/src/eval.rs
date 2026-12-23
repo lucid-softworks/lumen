@@ -4178,6 +4178,7 @@ impl Interp {
             allow_new_target,
             allow_super,
             &private_names,
+            direct,
         )
         .map_err(|e| self.throw("SyntaxError", e.message))?;
         // A direct `eval` inherits the caller's super-call context: a `super(...)` in the eval is an
