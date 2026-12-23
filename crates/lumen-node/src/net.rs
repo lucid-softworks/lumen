@@ -60,7 +60,7 @@ pub const NET_OPS: &[OpDecl] = ops![
     "setKeepAlive" (3) => op_set_keep_alive,
     "address" (1) => op_address,
     "socketRef" (2) => op_socket_ref,
-    "listen" (3) => op_listen,
+    "listen" (4) => op_listen,
     "listenPath" (2) => op_listen_path,
     "accept" (3) => op_accept,
     "closeServer" (1) => op_close_server,
@@ -525,20 +525,11 @@ fn connect_path(path: &str) -> std::io::Result<UnixStream> {
 }
 
 #[cfg(target_os = "linux")]
-fn connect_full_path(path: &[u8; 108]) -> std::io::Result<UnixStream> {
-    use std::os::fd::FromRawFd;
-
-    #[repr(C)]
-    struct SockAddrUn {
-        family: u16,
-        path: [u8; 108],
-    }
+fn stream_socket(domain: i32) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
     extern "C" {
         fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
-        fn connect(fd: i32, addr: *const SockAddrUn, len: u32) -> i32;
     }
-
-    const AF_UNIX: i32 = 1;
     const SOCK_STREAM: i32 = if cfg!(any(
         target_arch = "mips",
         target_arch = "mips64",
@@ -555,17 +546,35 @@ fn connect_full_path(path: &[u8; 108]) -> std::io::Result<UnixStream> {
         0o2000000
     };
 
+    // SAFETY: socket takes integers and returns a new descriptor on success.
+    let fd = unsafe { socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is valid and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn connect_full_path(path: &[u8; 108]) -> std::io::Result<UnixStream> {
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct SockAddrUn {
+        family: u16,
+        path: [u8; 108],
+    }
+    extern "C" {
+        fn connect(fd: i32, addr: *const SockAddrUn, len: u32) -> i32;
+    }
+
+    const AF_UNIX: i32 = 1;
     let addr = SockAddrUn {
         family: AF_UNIX as u16,
         path: *path,
     };
-    // SAFETY: socket takes only integers and returns a fresh descriptor on success.
-    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: transfer sole ownership immediately so a failed connect closes the fd.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let stream = UnixStream::from(stream_socket(AF_UNIX)?);
+    let fd = stream.as_raw_fd();
     // SAFETY: stream keeps fd live and addr is a fully initialized Linux sockaddr_un.
     if unsafe { connect(fd, &addr, std::mem::size_of_val(&addr) as u32) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -812,7 +821,72 @@ fn op_socket_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Valu
 
 // ---- TCP server ops -----------------------------------------------------------------------------
 
-/// `(host, port, backlog)` — bind a listener (synchronous, like `std`); returns
+// Linux requires IPV6_V6ONLY before bind. std::net only exposes bound listeners.
+#[cfg(target_os = "linux")]
+fn bind_ipv6_only(addr: std::net::SocketAddrV6) -> std::io::Result<TcpListener> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_void;
+    #[repr(C)]
+    struct SockAddrIn6 {
+        family: u16,
+        port: u16,
+        flow: u32,
+        ip: [u8; 16],
+        scope: u32,
+    }
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrIn6, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    const AF_INET6: i32 = 10;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 26;
+    let socket = stream_socket(AF_INET6)?;
+    let fd = socket.as_raw_fd();
+    let enabled = 1i32;
+    let raw = SockAddrIn6 {
+        family: AF_INET6 as u16,
+        port: addr.port().to_be(),
+        flow: addr.flowinfo().to_be(),
+        ip: addr.ip().octets(),
+        scope: addr.scope_id(),
+    };
+    // SAFETY: socket owns fd throughout. The integer and initialized Linux
+    // sockaddr_in6 live through their calls and use their exact byte sizes.
+    unsafe {
+        if setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+        ) != 0
+            || bind(fd, &raw, std::mem::size_of_val(&raw) as u32) != 0
+            || listen(fd, 128) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(TcpListener::from(socket))
+}
+
+fn bind_tcp(host: &str, port: u16, ipv6_only: bool) -> std::io::Result<TcpListener> {
+    if ipv6_only {
+        if let Some(SocketAddr::V6(addr)) = (host, port).to_socket_addrs()?.next() {
+            #[cfg(target_os = "linux")]
+            return bind_ipv6_only(addr);
+            #[cfg(not(target_os = "linux"))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("ipv6Only unavailable for {addr}"),
+            ));
+        }
+    }
+    TcpListener::bind((host, port))
+}
+
+/// `(host, port, backlog, ipv6Only)` — bind a listener (synchronous, like `std`); returns
 /// `{ serverId, address, port, family }` or throws an errno-tagged error (`EADDRINUSE`, …). The
 /// `backlog` is accepted but inert (std uses its default and exposes no setter).
 fn op_listen(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
@@ -824,7 +898,8 @@ fn op_listen(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     }
     let port = arg_u64(args, 1) as u16;
 
-    let listener = match TcpListener::bind((host.as_str(), port)) {
+    let ipv6_only = matches!(args.get(3), Some(Value::Bool(true)));
+    let listener = match bind_tcp(&host, port, ipv6_only) {
         Ok(l) => l,
         Err(e) => {
             let err = net_err("listen", &e, Some((host, port)));
