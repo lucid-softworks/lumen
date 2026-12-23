@@ -3,6 +3,22 @@ const { createHook, AsyncResource } = require("node:async_hooks");
 
 const results = {};
 
+// Missing callbacks stay absent even if a prototype changes after registration.
+{
+  const hook = createHook({});
+  let calls = 0;
+  Object.prototype.before = () => calls++;
+  try {
+    hook.enable();
+    new AsyncResource("prototype").runInAsyncScope(() => {});
+  } finally {
+    hook.disable();
+    delete Object.prototype.before;
+  }
+  assert.equal(calls, 0);
+  results.prototypeCalls = calls;
+}
+
 function record(name, seen) {
   results[name] = seen.slice();
 }

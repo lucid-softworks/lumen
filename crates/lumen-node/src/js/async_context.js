@@ -178,7 +178,7 @@ const __asyncContext = (() => {
   }
 
   function createHook(callbacks = {}) {
-    const captured = {};
+    const captured = Object.create(null);
     for (const name of ["init", "before", "after", "destroy", "promiseResolve"]) {
       const callback = callbacks[name];
       if (callback !== undefined) {
@@ -213,7 +213,7 @@ const __asyncContext = (() => {
   }
 
   function addPromiseHook(callbacks = {}) {
-    const hook = {};
+    const hook = Object.create(null);
     for (const name of ["init", "before", "after", "settled"]) {
       const callback = callbacks[name];
       if (callback !== undefined) {
