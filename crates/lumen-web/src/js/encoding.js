@@ -135,6 +135,9 @@ function structuredClone(value, options = {}) {
       throw new DOMException("value could not be cloned", "DataCloneError");
     }
     if (v === null || typeof v !== "object") return v;
+    if (uncloneableObjects.has(v)) {
+      throw new DOMException("Platform object cannot be cloned", "DataCloneError");
+    }
     if (seen.has(v)) return seen.get(v);
     if (v instanceof Date) return new Date(v.getTime());
     if (v instanceof RegExp) return new RegExp(v.source, v.flags);

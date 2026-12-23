@@ -42,6 +42,7 @@ function normalizeHeaderValue(value) {
 
 class Headers {
   constructor(init) {
+    uncloneableObjects.add(this);
     this._map = new Map(); // lower-name -> { name, value }
     if (init === undefined) return;
     for (const entry of headerEntries(init)) {
@@ -385,6 +386,7 @@ function makeBodyStream(owner) {
 const serverConnections = new WeakMap();
 class Request {
   constructor(input, init = {}) {
+    uncloneableObjects.add(this);
     init = init && typeof init === "object" ? init : {};
     const { signal } = init;
     if (signal !== undefined && signal !== null && !abortSignals.has(signal)) {
@@ -493,6 +495,7 @@ bodyMixin(Request.prototype);
 
 class Response {
   constructor(body = null, init = {}) {
+    uncloneableObjects.add(this);
     init = init && typeof init === "object" ? init : {};
     // Read and convert each member once, in WebIDL dictionary order: they can be getters, which can
     // also change the headers record.

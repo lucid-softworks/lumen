@@ -48,6 +48,7 @@ function searchParamsIterator(params, kind) {
 
 class URLSearchParams {
   constructor(init = "") {
+    uncloneableObjects.add(this);
     this._list = [];
     this._onchange = null;
     if (typeof init === "string") {
@@ -152,6 +153,7 @@ const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
 
 class URL {
   constructor(input, base) {
+    uncloneableObjects.add(this);
     this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
     this._searchParams = null;
   }
