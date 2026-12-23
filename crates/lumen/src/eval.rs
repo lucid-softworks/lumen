@@ -5857,13 +5857,10 @@ impl Interp {
                     return Ok(Value::Bool(true));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
                 if matches!(base, Value::Undefined | Value::Null) {
-                    return Err(self.throw(
-                        "TypeError",
-                        format!("cannot delete property '{key}' of null or undefined"),
-                    ));
+                    return Err(self.delete_nullish_elem_error(&idx));
                 }
+                let key = self.to_property_key(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             // A parenthesized reference still deletes.
@@ -5874,6 +5871,25 @@ impl Interp {
                 self.eval(other, env)?;
                 Ok(Value::Bool(true))
             }
+        }
+    }
+
+    /// The TypeError for `delete base[key]` when `base` is null or undefined. The delete
+    /// operator calls ToObject on the base before ToPropertyKey on the key, so an object key
+    /// must not be converted here (its `toString`/`valueOf` would observably run first).
+    pub(crate) fn delete_nullish_elem_error(&mut self, idx: &Value) -> Abrupt {
+        match idx {
+            Value::Obj(_) | Value::Sym(_) => {
+                self.throw("TypeError", "cannot delete a property of null or undefined")
+            }
+            // Converting any other primitive has no side effects and can't fail.
+            _ => match self.to_property_key(idx) {
+                Ok(key) => self.throw(
+                    "TypeError",
+                    format!("cannot delete property '{key}' of null or undefined"),
+                ),
+                Err(e) => e,
+            },
         }
     }
 
