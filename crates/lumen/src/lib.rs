@@ -486,7 +486,7 @@ impl Engine {
             .map_err(interpreter::abrupt_value)
     }
 
-    /// The host's event loop settles `Atomics.waitAsync` through [`Engine::run_microtasks`] and
+    /// The host's event loop settles `Atomics.waitAsync` through [`Engine::settle_async_waits`] and
     /// [`Engine::next_async_wait_deadline`], so evaluating code does not block on a pending wait.
     pub fn settle_async_waits_from_host(&mut self) {
         self.interp.host_settles_async_waits = true;
@@ -505,10 +505,18 @@ impl Engine {
     /// every `Atomics.waitAsync` that completed.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.settle_async_waits();
+        self.interp.kept_targets.borrow_mut().clear();
+    }
+
+    /// Resolve every `Atomics.waitAsync` that completed and run its reactions. `false` if none was.
+    pub fn settle_async_waits(&mut self) -> bool {
+        let mut settled = false;
         while !self.interp.is_interrupted() && self.interp.settle_async_waits() {
+            settled = true;
             self.interp.drain_microtasks();
         }
-        self.interp.kept_targets.borrow_mut().clear();
+        settled
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask

@@ -839,6 +839,11 @@ impl Runtime {
         self.rejection_checkpoint();
 
         while !self.stopped(stop) {
+            // Before the timers, which may be due later than a wait that ran out of time.
+            let settled = self.engine.settle_async_waits();
+            if settled {
+                self.rejection_checkpoint();
+            }
             // Swap empty buffers back into the queues. JS can enqueue the next
             // batch while this one runs, without extending the current turn.
             self.take_queued_callbacks(&mut callbacks);
@@ -846,7 +851,7 @@ impl Runtime {
                 metrics.turns += 1;
                 metrics.waiting += callbacks.len() as u64;
             }
-            let mut progressed = !callbacks.is_empty();
+            let mut progressed = settled || !callbacks.is_empty();
             while let Some((cb, args)) = callbacks.pop_front() {
                 if self.stopped(stop) {
                     return;
