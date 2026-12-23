@@ -176,6 +176,84 @@
     }
   }
 
+  // Node ports share the web queue, but message listeners control both
+  // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
+  const referencedPorts = new Set();
+  const nodeListeners = new WeakMap();
+  class MessagePort extends (globalThis.MessagePort ?? Object) {
+    ref() {
+      if (!this._closed && !referencedPorts.has(this)) {
+        referencedPorts.add(this);
+        if (referencedPorts.size === 1) __node.setPortRef(true);
+      }
+      return this;
+    }
+    unref() {
+      if (referencedPorts.delete(this) && !referencedPorts.size) __node.setPortRef(false);
+      return this;
+    }
+    hasRef() { return referencedPorts.has(this); }
+    close() {
+      this.unref();
+      super.close();
+    }
+    dispatchEvent(event) {
+      if (event.type === "close" && this._closed) this.unref();
+      return super.dispatchEvent(event);
+    }
+    start() {
+      // Clearing onmessage also invokes start() in the web IDL setter.
+      if (this._listeners.get("message")?.length) super.start();
+    }
+    addEventListener(type, fn, options) {
+      const first = !this._listeners.get("message")?.length;
+      super.addEventListener(type, fn, options);
+      if (first && this._listeners.get("message")?.length) {
+        this.ref();
+        this.start();
+      }
+    }
+    removeEventListener(type, fn, options) {
+      const hadMessages = this._listeners.get("message")?.length;
+      super.removeEventListener(type, fn, options);
+      if (hadMessages && !this._listeners.get("message")?.length) {
+        this._started = false;
+        this.unref();
+      }
+    }
+    on(type, fn) {
+      if (typeof fn !== "function") throw new TypeError("listener must be a function");
+      const wrapped = event => {
+        if (type === "close") fn.call(this);
+        else fn.call(this, type === "message" ? event.data : event);
+      };
+      let list = nodeListeners.get(this);
+      if (!list) nodeListeners.set(this, list = []);
+      list.push({ type, fn, wrapped });
+      this.addEventListener(type, wrapped);
+      return this;
+    }
+    off(type, fn) {
+      const list = nodeListeners.get(this);
+      if (list) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].type !== type || list[i].fn !== fn) continue;
+          this.removeEventListener(type, list[i].wrapped);
+          list.splice(i, 1);
+          break;
+        }
+      }
+      return this;
+    }
+  }
+  class MessageChannel extends (globalThis.MessageChannel ?? Object) {
+    constructor() {
+      super();
+      Object.setPrototypeOf(this.port1, MessagePort.prototype);
+      Object.setPrototypeOf(this.port2, MessagePort.prototype);
+    }
+  }
+
   // Real for the same-realm MessageChannel ports (messages queue on the receiving port until it
   // starts): a queued message pops synchronously, exactly Node's contract.
   function receiveMessageOnPort(port) {
@@ -205,8 +283,8 @@
     Worker,
     // The same-realm entangled pair from the web glue; transferring a port across threads is what
     // the non-empty-transferList throw above refuses.
-    MessageChannel: globalThis.MessageChannel,
-    MessagePort: globalThis.MessagePort,
+    MessageChannel,
+    MessagePort,
     BroadcastChannel: globalThis.BroadcastChannel,
     markAsUntransferable: () => {},
     isMarkedAsUntransferable: () => false,

@@ -52,6 +52,10 @@ fn spawn_handle(ctx: &mut Ctx) -> SpawnHandle {
         .clone()
 }
 
+/// Whether this realm has any referenced same-thread Node message ports.
+#[derive(Default)]
+pub struct PortRef(pub bool);
+
 pub fn extension() -> Extension {
     Extension {
         name: "node",
@@ -62,6 +66,10 @@ pub fn extension() -> Extension {
                 ops![
                     "vmTimeout" (2) => op_vm_timeout,
                     "cookieFields" (1) => op_cookie_fields,
+                    "setPortRef" (1) => |ctx, _, args| {
+                        ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
+                        Ok(Value::Undefined)
+                    },
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
