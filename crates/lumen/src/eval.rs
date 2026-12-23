@@ -2933,11 +2933,26 @@ impl Interp {
                 // evaluate like a plain key/value for robustness.
                 PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
                     let k = self.literal_key(key, env)?;
-                    let v = self.eval(value, env)?;
-                    if is_anonymous_fn(value) {
-                        let name = self.fn_name_for_key(&k);
-                        self.set_fn_name(&v, &name);
+                    let mut definition = value;
+                    while let Expr::Paren(inner) = definition {
+                        definition = inner;
                     }
+                    let v = if matches!(definition, Expr::Class(c) if c.name.is_none()) {
+                        // NamedEvaluation gives the constructor its name before static fields
+                        // run. They may replace or delete it; don't name the result again.
+                        let name = self.fn_name_for_key(&k);
+                        let saved = self.pending_fn_name.replace(name);
+                        let value = self.eval(value, env);
+                        self.pending_fn_name = saved;
+                        value?
+                    } else {
+                        let v = self.eval(value, env)?;
+                        if is_anonymous_fn(value) {
+                            let name = self.fn_name_for_key(&k);
+                            self.set_fn_name(&v, &name);
+                        }
+                        v
+                    };
                     obj.borrow_mut().props.insert_data(&k, v);
                 }
                 PropDef::Method { key, func } => {
@@ -4508,14 +4523,21 @@ impl Interp {
     fn eval_class(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
         // ClassDefinitionEvaluation is strict code throughout — the heritage expression and
         // computed member keys included, whatever the surrounding mode.
+        // Capture this class's name before its heritage can evaluate another class.
+        let inferred_name = self.pending_fn_name.take();
         let saved_strict = self.strict;
         self.strict = true;
-        let r = self.eval_class_strict(class, env);
+        let r = self.eval_class_strict(class, env, inferred_name);
         self.strict = saved_strict;
         r
     }
 
-    fn eval_class_strict(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
+    fn eval_class_strict(
+        &mut self,
+        class: &Rc<Class>,
+        env: &Env,
+        inferred_name: Option<String>,
+    ) -> Result<Value, Abrupt> {
         // The class scope opens before the heritage evaluates: a named class's own name is in
         // scope there — uninitialized (TDZ) until the constructor exists, and immutable.
         let outer_class_env = new_scope(Some(env.clone()));
@@ -4659,7 +4681,7 @@ impl Interp {
         // NamedEvaluation: an anonymous class takes its target name *before* any static
         // initializer runs.
         if class.name.is_none() {
-            if let Some(n) = self.pending_fn_name.take() {
+            if let Some(n) = inferred_name {
                 self.set_fn_name(&ctor_val, &n);
             }
         }
