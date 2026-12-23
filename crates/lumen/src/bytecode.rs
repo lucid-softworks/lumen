@@ -6223,6 +6223,11 @@ impl VmCoro {
         self
     }
 
+    /// Fill a slot before the first resume.
+    pub(crate) fn set_slot(&mut self, slot: u16, value: Value) {
+        self.slots[slot as usize] = value;
+    }
+
     /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
     /// step (run on the first `resume`).
     pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {

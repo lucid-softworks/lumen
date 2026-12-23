@@ -8747,10 +8747,18 @@ impl Interp {
                 } else {
                     Value::Undefined
                 };
-                let coro = crate::coroutine::Coroutine::Vm(
+                // The call has already built the arguments object in its scope.
+                let arguments = match chunk.jit_arguments_slot() {
+                    Some(slot) => Some((slot, self.get_var("arguments", scope)?)),
+                    None => None,
+                };
+                let mut coro =
                     crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
-                        .with_strict(func.is_strict),
-                );
+                        .with_strict(func.is_strict);
+                if let Some((slot, value)) = arguments {
+                    coro.set_slot(slot, value);
+                }
+                let coro = crate::coroutine::Coroutine::Vm(coro);
                 let obj = self.make_generator(false, gen_proto);
                 return self.finish_generator(obj, coro);
             }
