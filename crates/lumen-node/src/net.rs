@@ -437,6 +437,7 @@ pub(crate) fn take_stream(ctx: &mut Ctx, id: u64) -> Result<TcpStream, Value> {
     }
 }
 
+#[cfg(unix)]
 fn path_err(syscall: &'static str, path: String, error: std::io::Error) -> NetErr {
     NetErr {
         code: match error.kind() {
