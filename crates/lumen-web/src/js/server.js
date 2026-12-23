@@ -4,7 +4,7 @@
 // NOT a server. This follows the cross-runtime `serve(handler)` convention shared by Deno.serve,
 // Bun.serve, and Cloudflare Workers: the handler is `(request, info) => Response | Promise<Response>`,
 // taking a standard `Request` and returning a standard `Response`. Compared with those runtimes,
-// this v1 does not do keep-alive (every connection is Connection: close), request/response body
+// keep-alive requires explicit negotiation. There is no request/response body
 // streaming (bodies are buffered), HTTP/2, or TLS/https. See server.rs for the wire + concurrency
 // limits.
 //
