@@ -18,15 +18,21 @@ If your application must execute untrusted scripts, enforce isolation outside Lu
 
 ## Install
 
-On macOS or Linux, install the nightly runtime with one command.
+Install the nightly runtime on Windows x64 from PowerShell or Command Prompt.
+
+```powershell
+powershell -NoProfile -c "irm https://lumenjs.org/install.ps1 | iex"
+```
+
+On macOS or Linux, run
 
 ```sh
 curl -fsSL https://lumenjs.org/install.sh | bash
 ```
 
-Open a new terminal and run `lumen` for an interactive shell.
-
-On Windows x64, [download the standalone engine](https://github.com/lucid-softworks/lumen/releases/download/nightly/lumen-x86_64-pc-windows-msvc.exe). It runs JavaScript files without runtime APIs such as `Lumen.serve`.
+Both installers put `lumen` in `~/.lumen/bin` by default. Restart your terminal and run
+`lumen --version` to check the install or `lumen` to start the interactive shell.
+On Windows, see [OpenSSL setup](docs/development.md) for HTTPS and other TLS features.
 
 ## Manage npm and JSR packages
 

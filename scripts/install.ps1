@@ -43,7 +43,7 @@
     $tag = [Uri]::EscapeDataString($release)
     $url = "https://github.com/lucid-softworks/lumen/releases/download/$tag/lumen-cli-$target.exe"
     $destination = Join-Path $binDirectory 'lumen.exe'
-    $staged = Join-Path $binDirectory ('.lumen-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $staged = Join-Path $binDirectory ('.lumen-' + [Guid]::NewGuid().ToString('N') + '.exe')
 
     Write-Host "Installing lumen ($target, $release release)"
     $null = [IO.Directory]::CreateDirectory($binDirectory)
@@ -61,31 +61,18 @@
             }
         }
 
-        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($staged))
+        # Exercise the staged runtime before replacing a working installation.
+        $stream = [IO.File]::OpenRead($staged)
         try {
-            # Check the DOS header and the PE signature, machine, and optional header.
-            $stream = $reader.BaseStream
-            $valid = $false
-            if ($stream.Length -ge 64 -and $reader.ReadUInt16() -eq 0x5a4d) {
-                $stream.Position = 60
-                $offset = $reader.ReadInt32()
-                if ($offset -ge 64 -and $offset -le ($stream.Length - 26)) {
-                    $stream.Position = $offset
-                    if ($reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664) {
-                        $stream.Position = $offset + 20
-                        $headerSize = $reader.ReadUInt16()
-                        $flags = $reader.ReadUInt16()
-                        $valid = $headerSize -ge 112 -and
-                            ($offset + 24 + $headerSize) -le $stream.Length -and
-                            ($flags -band 0x2002) -eq 2 -and $reader.ReadUInt16() -eq 0x20b
-                    }
-                }
-            }
-            if (-not $valid) {
-                throw 'The downloaded file is not a Windows x64 executable.'
+            if ($stream.ReadByte() -ne 0x4d -or $stream.ReadByte() -ne 0x5a) {
+                throw 'Expected a Windows executable.'
             }
         } finally {
-            $reader.Dispose()
+            $stream.Dispose()
+        }
+        $version = & $staged --version
+        if ($LASTEXITCODE -ne 0 -or $version -notmatch '^lumen [0-9]') {
+            throw 'The downloaded runtime failed its version check.'
         }
 
         if ([IO.File]::Exists($destination)) {
