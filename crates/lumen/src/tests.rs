@@ -14031,6 +14031,23 @@ fn regexp_replace_dollar_substitutions() {
 }
 
 #[test]
+fn regexp_named_indices_share_numbered_pairs() {
+    assert_eq!(
+        run(r#"
+            const indices = /(?<a>x)(?<b>y)?/d.exec("x").indices;
+            if (indices.groups.a !== indices[1] || indices.groups.b !== undefined ||
+                !Object.hasOwn(indices.groups, "b")) throw new Error("named indices");
+            indices.groups.a[0] = 7;
+            if (indices[1][0] !== 7) throw new Error("mutation");
+            const other = /(?<part>x)|(?<part>y)/d.exec("y").indices;
+            if (other.groups.part !== other[2] || other[1] !== undefined) throw new Error("alternative");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn regexp_d_flag_indices() {
     assert_eq!(run("/b/d.exec('abc').indices[0].join(',')"), "1,2");
     assert_eq!(run("'has indices: '+/x/d.hasIndices"), "has indices: true");
