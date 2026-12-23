@@ -715,10 +715,12 @@ function nearestPackageScope(start) {
   return null;
 }
 
-// syncBuiltinESMExports(): a no-op. Node uses it to push CJS monkeypatches of a builtin onto that
-// builtin's ESM named exports. lumen's ESM builtins re-read the live module object at import time
-// (see __esmBuiltin below), so there is nothing to re-sync; returns undefined like Node.
-function syncBuiltinESMExports() {}
+// Only synthetic modules already evaluated have bindings to refresh.
+// The generated callback captures the original fixed list of export names.
+const builtinRefresh = new Map();
+function syncBuiltinESMExports() {
+  for (const [name, refresh] of builtinRefresh) refresh(__builtins.get(name));
+}
 
 // Source-maps: lumen carries no per-frame source information (see the placeholder CallSites in
 // preamble.js), so there are no maps to hand back. The support flags are honest state — settable
@@ -994,7 +996,15 @@ globalThis.__resolveCommonJS = defaultResolveFilename;
 // --- ESM interop: synthetic re-export modules for the builtins ---
 // Capture enumerable export names while the builtins are assembled. The runtime loader
 // generates synthetic module source without executing a JS loop for every exported key.
-globalThis.__esmBuiltin = (name) => __allowsBuiltin(name) ? __builtins.get(name) : undefined;
+globalThis.__esmBuiltin = (name, refresh) => {
+  if (!__allowsBuiltin(name)) return undefined;
+  const value = __builtins.get(name);
+  if (refresh) {
+    refresh(value);
+    if (name !== "bun" && !name.startsWith("bun:")) builtinRefresh.set(name, refresh);
+  }
+  return value;
+};
 
 // `process` is populated (env/argv/…) by the runtime *after* this glue runs, so enumerating its
 // keys here would miss them. Emit a fixed superset of its named exports instead; each reads the
