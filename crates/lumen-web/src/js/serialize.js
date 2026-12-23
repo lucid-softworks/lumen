@@ -7,8 +7,9 @@
 // DataCloneError exactly where structuredClone does.
 //
 // Format: a tag byte then a type-specific payload. Multi-byte integers are little-endian; f64 uses
-// the platform DataView. Object/array/Map/Set/ArrayBuffer register in the memory before their
-// contents are written, so a self-reference emits a back-ref (tag REF + u32 index).
+// the platform DataView. Every object registers in the memory before its contents are written, so a
+// repeat or a self-reference emits a back-ref (tag REF + u32 index). The reader must number the
+// objects in the same order.
 
 const T_UNDEFINED = 0;
 const T_NULL = 1;
@@ -84,8 +85,8 @@ function serializeForClone(value) {
     if (memory.has(v)) { u8(T_REF); return u32(memory.get(v)); }
     const ref = memory.size;
 
-    if (v instanceof Date) { u8(T_DATE); return f64(v.getTime()); }
-    if (v instanceof RegExp) { u8(T_REGEXP); str(v.source); return str(v.flags); }
+    if (v instanceof Date) { memory.set(v, ref); u8(T_DATE); return f64(v.getTime()); }
+    if (v instanceof RegExp) { memory.set(v, ref); u8(T_REGEXP); str(v.source); return str(v.flags); }
     if (v instanceof Promise) {
       throw new DOMException("a Promise cannot be cloned", "DataCloneError");
     }
@@ -194,8 +195,8 @@ function deserializeClone(buf) {
       case T_STRING: return str();
       case T_BIGINT: return BigInt(str());
       case T_REF: return memory[u32()];
-      case T_DATE: return new Date(f64());
-      case T_REGEXP: { const source = str(); return new RegExp(source, str()); }
+      case T_DATE: { const d = new Date(f64()); memory.push(d); return d; }
+      case T_REGEXP: { const source = str(); const re = new RegExp(source, str()); memory.push(re); return re; }
       case T_ARRAYBUFFER: {
         const len = u32();
         const ab = new ArrayBuffer(len);
@@ -207,18 +208,17 @@ function deserializeClone(buf) {
       case T_DATAVIEW: {
         const byteOffset = u32();
         const byteLength = u32();
-        const dv = new DataView(read(), byteOffset, byteLength);
-        memory.push(dv);
-        return dv;
+        // The writer numbers a view before its buffer, so keep its place while reading the buffer.
+        const ref = memory.push(undefined) - 1;
+        return (memory[ref] = new DataView(read(), byteOffset, byteLength));
       }
       case T_TYPEDARRAY: {
         const kind = u8();
         const byteOffset = u32();
         const length = u32();
         const ctor = globalThis[TA_KINDS[kind]];
-        const ta = new ctor(read(), byteOffset, length);
-        memory.push(ta);
-        return ta;
+        const ref = memory.push(undefined) - 1; // as for a DataView
+        return (memory[ref] = new ctor(read(), byteOffset, length));
       }
       case T_MAP: {
         const m = new Map();

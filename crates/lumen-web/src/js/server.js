@@ -4,7 +4,7 @@
 // NOT a server. This follows the cross-runtime `serve(handler)` convention shared by Deno.serve,
 // Bun.serve, and Cloudflare Workers: the handler is `(request, info) => Response | Promise<Response>`,
 // taking a standard `Request` and returning a standard `Response`. Compared with those runtimes,
-// this v1 does not do keep-alive (every connection is Connection: close), request/response body
+// keep-alive requires explicit negotiation. There is no request/response body
 // streaming (bodies are buffered), HTTP/2, or TLS/https. See server.rs for the wire + concurrency
 // limits.
 //
@@ -175,6 +175,7 @@ function upgradeWebSocket(request, options = {}) {
   conn.upgraded = true;
   __http_server.detach(conn.connId);
   handle.send = (data) => (closed ? false : __ws.send(id, data));
+  handle.terminate = () => { if (!closed) __ws.terminate(id); };
   handle.close = (code, reason) => {
     __ws.close(id, code === undefined ? 1000 : code, reason === undefined ? "" : reason);
   };

@@ -42,3 +42,36 @@ server.listen(0, "127.0.0.1", async () => {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "ok");
 }
+
+#[test]
+fn closed_observes_truncation_without_consuming_successful_bodies() {
+    let out = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+const net = require("node:net");
+const server = net.createServer(peer => peer.once("data", data => {
+  const length = data.toString().includes("/cut") ? 100 : 3;
+  peer.end("HTTP/1.1 200 OK\r\nContent-Length: "+length+"\r\n\r\nabc");
+}));
+server.listen(0, "127.0.0.1", async () => {
+  const url = "http://127.0.0.1:"+server.address().port;
+  const timer = setTimeout(() => process.exit(2), 3000);
+  const cut = await fetch(url+"/cut");
+  const reader = cut.body.getReader();
+  console.log(await reader.closed.then(()=>"closed",()=>"rejected"),cut.bodyUsed);
+  const good = await fetch(url+"/good");
+  const r = good.body.getReader();
+  const closed = r.closed;
+  console.log(new TextDecoder().decode((await r.read()).value));
+  await closed;
+  clearTimeout(timer);
+  server.close();
+});
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"rejected false\nabc\n");
+}

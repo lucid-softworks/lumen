@@ -582,9 +582,12 @@ pub(super) fn attach(
         }
     }
     let shared = store.join("graphs").join(key);
+    // An empty install has no dependency links that traverse the graph.
+    let needs_graph_link = !cfg!(windows) || !pins.is_empty();
     if updates.is_empty()
         && fs::read_to_string(modules.join(".lumen/installed")).is_ok_and(|id| id == key)
-        && fs::read_link(modules.join(".lumen/graph")).is_ok_and(|p| p == shared)
+        && (!needs_graph_link
+            || fs::read_link(modules.join(".lumen/graph")).is_ok_and(|p| p == shared))
         && links(modules, pins, ".lumen/graph", true).is_ok()
     {
         return Ok(false);
@@ -593,10 +596,12 @@ pub(super) fn attach(
     let tree = stage.path.join(modules);
     let local = tree.join(".lumen");
     fs::create_dir_all(&local)?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(shared, local.join("graph"))?;
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(shared, local.join("graph"))?;
+    if needs_graph_link {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(shared, local.join("graph"))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(shared, local.join("graph"))?;
+    }
     project_links(&tree, pins, files)?;
     fs::write(local.join("installed"), key)?;
     for (name, contents) in &updates {

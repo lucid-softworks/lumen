@@ -1,7 +1,8 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
 use super::service::{
-    brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
+    brand_slot, formatting_language, get_option, install_matching_locales, instance_proto,
+    read_locale_matcher,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
@@ -9,7 +10,7 @@ use crate::value::{set_builtin, set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "NumberFormat", 0, construct);
-    install_supported_locales(it, &ctor);
+    install_matching_locales(it, &ctor, formatting_language);
     it.def_method(&proto, "format", 1, |i, this, a| {
         // `format` is a bound-ish getter in the spec; here it's a plain method (sufficient for most
         // tests) — but many tests read `.format` then call it, so return a stable per-instance fn.
@@ -210,7 +211,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         }
     }
     let (resolved_locale, numbering) =
-        super::service::resolve_locale_nu(&requested, numbering.as_deref());
+        super::service::resolve_matching_nu(&requested, numbering.as_deref(), formatting_language);
 
     let style = get_option(
         i,
@@ -1257,7 +1258,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     let region = lparts
         .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
         .unwrap_or("");
-    let (dec_sep, grp_sep, sizes) = crate::intl::data::number_symbols(lang, region);
+    let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !value.is_finite() {
         int_part.clone()
@@ -1707,6 +1708,18 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+fn number_symbols(
+    o: &Gc,
+    lang: &str,
+    region: &str,
+) -> (&'static str, &'static str, (usize, usize)) {
+    if lang == "ckb" && get_str(o, "__nf_nu") == "arab" {
+        ("٫", "٬", (3, 3))
+    } else {
+        crate::intl::data::number_symbols(lang, region)
+    }
+}
+
 /// The (decimal, group) separator chars for a formatter's locale.
 fn loc_seps(o: &Gc) -> (char, char) {
     let loc = get_str(o, "__nf_locale");
@@ -1715,7 +1728,7 @@ fn loc_seps(o: &Gc) -> (char, char) {
     let region = lp
         .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
         .unwrap_or("");
-    let (dec, grp, _) = crate::intl::data::number_symbols(lang, region);
+    let (dec, grp, _) = number_symbols(o, lang, region);
     (
         dec.chars().next().unwrap_or('.'),
         grp.chars().next().unwrap_or(','),

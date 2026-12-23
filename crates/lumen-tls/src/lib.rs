@@ -413,6 +413,28 @@ impl ClientContext {
     }
 }
 impl TlsStream {
+    /// Copy the borrowed OpenSSL ticket before any more I/O on this stream.
+    pub fn session_ticket(&self) -> Option<Vec<u8>> {
+        type GetSession = unsafe extern "C" fn(*const Ssl) -> *mut c_void;
+        type GetTicket = unsafe extern "C" fn(*const c_void, *mut *const u8, *mut usize);
+        // SAFETY: the stream owns SSL and the loaded library for this entire call.
+        unsafe {
+            let session: GetSession = self.api._ssl_lib.function("SSL_get_session").ok()?;
+            let ticket: GetTicket = self.api._ssl_lib.function("SSL_SESSION_get0_ticket").ok()?;
+            let session = session(self.ssl);
+            if session.is_null() {
+                return None;
+            }
+            let mut data = std::ptr::null();
+            let mut len = 0;
+            ticket(session, &mut data, &mut len);
+            if data.is_null() || len == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data, len).to_vec())
+        }
+    }
+
     pub fn accept(
         stream: TcpStream,
         certificate_pem: &[u8],

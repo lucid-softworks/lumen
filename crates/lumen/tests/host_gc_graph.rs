@@ -1,4 +1,3 @@
-#![cfg(feature = "embed")]
 use lumen::{bytecode::Tier, embed::WeakObject, Completion, Engine};
 use std::rc::Rc;
 

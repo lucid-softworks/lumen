@@ -141,7 +141,10 @@ fn broadcast(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
+mod profile;
+
 struct WorkerEntry {
+    profiles: Arc<profile::Profiles>,
     /// `None` once terminated (dropping the sender unblocks the worker's inbox receive).
     to_worker: Option<Sender<ToWorker>>,
     dispatch: Value,
@@ -174,6 +177,7 @@ struct MainInboxResult {
 
 /// What the spawned thread needs to build and run the worker realm.
 struct WorkerSpec {
+    profiles: Arc<profile::Profiles>,
     broadcasts: BroadcastHub,
     /// The entry: a path, or the source itself when `is_eval`.
     entry: String,
@@ -245,7 +249,9 @@ fn op_worker_spawn_with(
     let interrupt = Arc::new(AtomicBool::new(false));
     let thread_id = NEXT_THREAD_ID.fetch_add(1, Ordering::SeqCst);
 
+    let profiles = Arc::new(profile::Profiles::default());
     let spec = WorkerSpec {
+        profiles: profiles.clone(),
         broadcasts: registry(ctx).broadcasts.clone(),
         entry,
         is_module,
@@ -271,6 +277,7 @@ fn op_worker_spawn_with(
         reg.workers.insert(
             id,
             WorkerEntry {
+                profiles,
                 to_worker: Some(to_worker_tx),
                 dispatch,
                 stop,
@@ -539,6 +546,12 @@ fn run_worker(
         return;
     }
 
+    if spec.is_node {
+        let profiles = spec.profiles.clone();
+        rt.engine()
+            .ctx()
+            .set_sample_hook(move |ctx| profiles.sample(ctx));
+    }
     let _ = to_main_tx.send(ToMain::Online);
 
     let entry_result = if spec.is_eval {
@@ -796,6 +809,8 @@ pub(crate) fn extension() -> Extension {
                 "unsubscribe" (1) => unsubscribe,
                 "broadcast" (2) => broadcast,
                 "spawn" (4) => op_worker_spawn,
+                "startProfile" (4) => profile::start,
+                "stopProfile" (2) => profile::stop,
                 "post" (2) => op_worker_post,
                 "terminate" (1) => op_worker_terminate,
                 "setRef" (2) => op_worker_set_ref,
@@ -990,6 +1005,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let spec = WorkerSpec {
+            profiles: Default::default(),
             broadcasts: BroadcastHub::default(),
             entry,
             is_module: true,

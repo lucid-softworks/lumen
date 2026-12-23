@@ -46,6 +46,7 @@ mod jit;
 mod jit_ir;
 mod jstr;
 mod lexer;
+pub use lexer::is_qualified_name;
 mod lstr;
 mod modules;
 #[cfg(feature = "embed")]

@@ -444,13 +444,13 @@ class Server extends EventEmitter {
     }
     if (this.listening) throw new Error("Server is already listening");
     const port = options.port === undefined ? 0 : Number(options.port) | 0;
-    const host = options.host !== undefined ? String(options.host) : "";
+    const host = options.host !== undefined ? String(options.host) : (options.ipv6Only === true ? "::" : "");
     if (cb) this.once("listening", cb);
     let info;
     try {
       info = options.path !== undefined
         ? __net.listenPath(String(options.path), Number(options.backlog) || 0)
-        : __net.listen(host, port, Number(options.backlog) || 0);
+        : __net.listen(host, port, Number(options.backlog) || 0, options.ipv6Only === true);
     } catch (err) {
       queueMicrotask(() => this.emit("error", err));
       return this;

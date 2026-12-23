@@ -1001,7 +1001,14 @@ struct AsyncFrame {
     parent: std::rc::Weak<AsyncFrame>,
 }
 
+#[cfg(feature = "embed")]
+type SampleHook = Box<dyn Fn(&Interp) + Send + Sync>;
+
 pub struct Interp {
+    #[cfg(feature = "embed")]
+    pub(crate) sample_hook: Option<SampleHook>,
+    #[cfg(feature = "embed")]
+    pub(crate) sample_tick: u8,
     pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
     pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
@@ -1255,7 +1262,7 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::fasthash::FastMap<&'static str, Value>>,
     pub(crate) realm_host_resources: crate::fasthash::FastMap<
         usize,
-        std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+        crate::fasthash::FastMap<std::any::TypeId, Rc<dyn std::any::Any>>,
     >,
     /// Original Promise constructor, resolve, prototype, then and species getter.
     pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 5],
@@ -1497,6 +1504,7 @@ pub const GC_TRIGGER: i64 = 100_000;
 pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
+#[cfg(any(test, lumen_arm64))]
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
 /// Prune expired weak references in batches small enough for the allocator to
 /// reuse their scope headers. The threshold still grows with the live set.
@@ -1772,6 +1780,10 @@ impl Interp {
         Interp {
             execution_control: None,
             execution_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_hook: None,
             global,
             global_env,
             object_proto,
@@ -2395,6 +2407,18 @@ impl Interp {
             .map_err(abrupt_value)
     }
 
+    /// The target of a proxy, or `null` once it has been revoked. `None` for any other value.
+    /// Hosts need this to describe a proxy without running its traps, as Node's inspect does.
+    pub fn proxy_target_value(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        let (target, handler) = self.proxy_at(object)?;
+        Some(if matches!(handler, Value::Null) {
+            Value::Null
+        } else {
+            target
+        })
+    }
+
     /// Whether `v` has Proxy exotic behavior. Hosts need this for Node's
     /// `util.types.isProxy()`; exposing the predicate avoids leaking proxy targets or handlers.
     pub fn is_proxy_value(&self, v: &Value) -> bool {
@@ -2435,6 +2459,9 @@ impl Interp {
         }
     }
 
+    // Both keys are engine-controlled. Use the same fast hashing as the other
+    // realm registries and keep a single owner for replacement and retirement.
+    #[inline]
     pub fn realm_resource_for_host<T: 'static>(&self, global: &Value) -> Option<Rc<T>> {
         self.realm_host_resources
             .get(&self.object_addr(global)?)?
@@ -2687,6 +2714,37 @@ impl Interp {
         }
         .or_else(|| Some(self.object_proto.clone()));
         Value::Obj(Object::new(proto))
+    }
+
+    /// Observe cooperative interpreter safepoints without sharing engine values across threads.
+    #[cfg(feature = "embed")]
+    pub fn set_sample_hook(&mut self, hook: impl Fn(&Self) + Send + Sync + 'static) {
+        self.sample_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn allocated_object_bytes(&self) -> u64 {
+        crate::value::allocated_object_bytes()
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn sample_stack(&self, depth: usize) -> Vec<String> {
+        self.reflected_frames()
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee
+                    .try_borrow()
+                    .ok()
+                    .and_then(|b| b.props.get("name").map(|p| p.value()));
+                match name {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            })
+            .collect()
     }
 
     /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
@@ -3260,7 +3318,7 @@ impl Interp {
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
-        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw get_index_mut).
+        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw mutable borrow).
         match b.props.set_index_value(n, v) {
             Ok(()) => return Ok(()),
             Err(back) => v = back,
@@ -4095,11 +4153,10 @@ impl Interp {
                     return Ok(Value::Num(self.str_len(&s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
-                    let s = s.clone();
-                    return Ok(match self.unit_at(&s, i) {
-                        Some(u) => Value::Str(crate::jstr::unit_lstr(u)),
-                        None => Value::Undefined,
-                    });
+                    if let Some(u) = self.unit_at(s, i) {
+                        return Ok(Value::Str(crate::jstr::unit_lstr(u)));
+                    }
+                    // Out-of-range keys can still be inherited from String.prototype.
                 }
                 let proto = self.string_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
@@ -10070,6 +10127,61 @@ mod gc_tests {
     use super::*;
 
     #[test]
+    fn host_resources_follow_explicit_globals_types_and_replacement() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let main = i.global_this();
+        let child = i.create_realm();
+        let original = Rc::new(1u32);
+        let weak = Rc::downgrade(&original);
+        i.set_realm_resource_for_host(&main, original);
+        assert_eq!(i.realm_resource_for_host::<u32>(&main).as_deref(), Some(&1));
+        assert!(i.realm_resource_for_host::<u32>(&child).is_none());
+        assert!(i.realm_resource_for_host::<i32>(&main).is_none());
+        assert!(i.realm_resource_for_host::<u32>(&Value::Null).is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(2u32));
+        assert!(weak.upgrade().is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(3i32));
+        i.set_realm_resource_for_host(&child, Rc::new(4u32));
+
+        fn reader(i: &Interp) -> Value {
+            i.new_native_fn(
+                "read",
+                0,
+                Rc::new(|i, _, args| {
+                    let active = i.global_this();
+                    let global = args.first().unwrap_or(&active);
+                    let value = i.realm_resource_for_host::<u32>(global).unwrap();
+                    Ok(Value::Num(*value as f64))
+                }),
+            )
+        }
+        let parent = i.snapshot_realm();
+        let parent_reader = reader(i);
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        assert!(i.member_set(&child, "read", reader(i)).is_ok());
+        assert!(i.member_set(&child, "parentRead", parent_reader).is_ok());
+        assert!(i.member_set(&child, "parentGlobal", main.clone()).is_ok());
+        i.restore_realm(&parent);
+        let result = i.eval_in_realm(
+            &child,
+            "1000*read() + 100*parentRead() + 10*read(parentGlobal) + read()",
+        );
+        assert!(matches!(result, Ok(Value::Num(4224.0))));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&i.global_this())
+                .as_deref(),
+            Some(&2)
+        );
+        assert_eq!(i.realm_resource_for_host::<i32>(&main).as_deref(), Some(&3));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&child).as_deref(),
+            Some(&4)
+        );
+    }
+
+    #[test]
     fn escaped_function_retains_retired_realm_until_release() {
         let mut engine = crate::Engine::new();
         let i = &mut engine.interp;
@@ -10082,6 +10194,10 @@ mod gc_tests {
             .ok()
             .unwrap();
         i.retire_realm_for_host(&child);
+        assert_eq!(
+            i.realm_resource_for_host::<i32>(&child).as_deref(),
+            Some(&42)
+        );
         drop(child);
         i.gc_collect();
         assert!(weak.upgrade().is_some());

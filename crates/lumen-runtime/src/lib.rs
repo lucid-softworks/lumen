@@ -32,7 +32,9 @@ use lumen_host::install;
 mod console;
 mod esm;
 pub use esm::file_is_esm;
+mod deno;
 mod jsx;
+pub use deno::{configure_deno, DenoOptions};
 mod process;
 mod sigint;
 mod standalone;
@@ -117,14 +119,16 @@ struct FatalCallback;
 
 pub struct Runtime {
     rejections: Rejections,
-    engine: Engine,
-    pool: ThreadPool,
-    completions: mpsc::Receiver<TaskCompletion>,
     /// The error-reporting shims (see `Runtime::new`): `(error) -> suppressed` for the global
     /// `onerror` convention and `(promise, reason) -> suppressed` for `onunhandledrejection`.
     fire_error: Value,
     fire_rejection: Value,
     process: Value,
+    // Fields drop in declaration order. Release the JS handles above before
+    // Engine's final cycle collection, particularly on departing worker threads.
+    engine: Engine,
+    pool: ThreadPool,
+    completions: mpsc::Receiver<TaskCompletion>,
 }
 
 impl Drop for Runtime {
@@ -186,6 +190,7 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
+        engine.ctx().op_state().put(lumen_node::JsxFileTransform(esm::transform_jsx));
         if let Some(names) = allowed {
             let global = engine.global_this();
             engine
@@ -221,7 +226,10 @@ impl Runtime {
         });
         engine.define_global("__requireEsm", 1, esm::require_esm);
         engine.define_global("__registerImportHook", 1, |ctx, _, args| {
-            let Some(hook) = args.first().filter(|value| value.is_callable()) else {
+            let Some(hook) = args
+                .first()
+                .filter(|value| value.is_callable() || matches!(value, Value::Null))
+            else {
                 return Err(ctx.make_error("TypeError", "Expected an import hook"));
             };
             ctx.set_dynamic_import_hook(hook.clone());
@@ -232,7 +240,12 @@ impl Runtime {
             let [Value::Str(specifier), Value::Str(parent), ..] = args else {
                 return Err(ctx.make_error("TypeError", "Expected specifier and parent URL"));
             };
-            let (key, source) = ctx.fetch_import_source(specifier.as_str(), parent.as_str())?;
+            let kind = match args.get(2) {
+                Some(Value::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let (key, source) =
+                ctx.fetch_typed_import_source(specifier.as_str(), parent.as_str(), kind)?;
             Ok(ctx.make_array(vec![Value::from_string(key), Value::from_string(source)]))
         });
         engine.define_global("__importSource", 2, |ctx, _, args| {
@@ -240,9 +253,14 @@ impl Runtime {
             let [Value::Str(key), Value::Str(source), ..] = args else {
                 return Err(ctx.make_error("TypeError", "Expected module key and source"));
             };
-            Ok(ctx.import_source(key.to_string(), source.to_string()))
+            let kind = match args.get(2) {
+                Some(Value::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            Ok(ctx.import_typed_source(key.to_string(), source.to_string(), kind))
         });
         process::install_data_props(&mut engine);
+        deno::install(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
         {
@@ -534,7 +552,8 @@ impl Runtime {
             std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         // A `.jsx` entry is lowered to plain JS before the engine parses it.
         let source = if path.ends_with(".jsx") {
-            jsx::transform(&source).map_err(|e| format!("JSX transform failed for {path}: {e}"))?
+            esm::transform_jsx(std::path::Path::new(path), &source)
+                .map_err(|e| format!("JSX transform failed for {path}: {e}"))?
         } else {
             source
         };
@@ -565,7 +584,7 @@ impl Runtime {
             self.engine.set_module_loader_attrs(loader);
             let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
             if key.ends_with(".jsx") {
-                jsx::transform(&source)?
+                esm::transform_jsx(std::path::Path::new(key), &source)?
             } else {
                 source
             }
@@ -834,6 +853,10 @@ impl Runtime {
             // Swap empty buffers back into the queues. JS can enqueue the next
             // batch while this one runs, without extending the current turn.
             self.take_queued_callbacks(&mut callbacks);
+            if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                metrics.turns += 1;
+                metrics.waiting += callbacks.len() as u64;
+            }
             let mut progressed = !callbacks.is_empty();
             while let Some((cb, args)) = callbacks.pop_front() {
                 if self.stopped(stop) {
@@ -868,6 +891,9 @@ impl Runtime {
                     break;
                 };
                 progressed = true;
+                if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+                    metrics.waiting += 1;
+                }
                 self.dispatch(done);
             }
             // A web-style rejection listener may have queued more jobs.
@@ -928,7 +954,12 @@ impl Runtime {
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
         let tasks_pending = state.get::<TaskRegistry>().is_some_and(has_pending);
-        !callbacks_queued && !immediates_pending && !timers_pending && !tasks_pending
+        let ports_pending = state.get::<lumen_node::PortRef>().is_some_and(|r| r.0);
+        !callbacks_queued
+            && !immediates_pending
+            && !timers_pending
+            && !tasks_pending
+            && !ports_pending
     }
 
     fn immediates(&mut self) -> &mut lumen_timers::Immediates {
@@ -1008,6 +1039,7 @@ impl Runtime {
             if update.finished {
                 tasks.take(done.task);
             }
+            self.record_event();
             if let Err(error) = (update.run)(self.engine.ctx(), callback) {
                 self.report_uncaught(&error);
             }
@@ -1038,7 +1070,14 @@ impl Runtime {
         self.fire_callback(callback, Value::Undefined, args);
     }
 
+    fn record_event(&mut self) {
+        if let Some(metrics) = self.engine.ctx().host_mut::<process::LoopMetrics>() {
+            metrics.events += 1;
+        }
+    }
+
     fn fire_callback(&mut self, callback: &Value, receiver: Value, args: &[Value]) {
+        self.record_event();
         if self.rejections == Rejections::Report {
             return self.fire(callback, receiver, args);
         }

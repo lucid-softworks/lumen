@@ -1928,6 +1928,12 @@ pub fn compile(
         }
         // Probe once on entry. A failed guard must resume the original loop
         // without retrying on each backedge after partial progress.
+        if polls[pc] && latches[pc].is_some() {
+            // Keep retry_labels pointing at the poll for controlled searches.
+            if kernels::search::emit(&mut a, &kernels::Source(chunk), pc) {
+                emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+            }
+        }
         if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
             let source = kernels::Source(chunk);
             retry_labels[pc] = a.new_label();
@@ -3782,8 +3788,8 @@ pub fn compile(
                             a.cbnz(1, false, l_unwind);
                             a.b(done);
 
-                            // Object.hasOwn(obj, string): the named intrinsic's implementation
-                            // is exactly an own-map lookup for this non-coercing argument shape.
+                            // Object.hasOwn(obj, string): this argument shape needs no coercion,
+                            // so the named intrinsic goes straight to the own-property lookup.
                             a.bind(has_own);
                             a.ldurb(9, 20, -32);
                             a.cmp_imm_w(9, 8);
