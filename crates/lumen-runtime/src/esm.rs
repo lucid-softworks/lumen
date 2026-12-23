@@ -70,9 +70,7 @@ pub(crate) fn make_loader_with_paths(
     builtins: BuiltinModules,
     paths: ModulePaths,
 ) -> impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> {
-    move |specifier, referrer, attr_type| {
-        resolve(specifier, referrer, &builtins, attr_type, &paths)
-    }
+    move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type, &paths)
 }
 
 pub(crate) fn require_esm(
@@ -122,9 +120,11 @@ fn resolve(
         Some(rest) => (true, rest),
         None => (false, referrer),
     };
-    let mapped_referrer = paths.borrow().get(raw_referrer).cloned().or_else(|| {
-        is_file_url_referrer.then(|| decode_percent(raw_referrer))
-    });
+    let mapped_referrer = paths
+        .borrow()
+        .get(raw_referrer)
+        .cloned()
+        .or_else(|| is_file_url_referrer.then(|| decode_percent(raw_referrer)));
     let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
     let (is_file_url_specifier, specifier) = match specifier.strip_prefix("file://") {
         Some(rest) => (true, rest),
@@ -138,6 +138,15 @@ fn resolve(
         }
         None => (specifier, ""),
     };
+    // Check the encoded pathname only. A literal %252F is a filename, not a separator.
+    if is_file_url_specifier
+        && specifier.as_bytes().windows(3).any(|part| {
+            part.eq_ignore_ascii_case(b"%2f")
+                || (cfg!(windows) && part.eq_ignore_ascii_case(b"%5c"))
+        })
+    {
+        return None;
+    }
     let decoded_specifier = is_file_url_specifier.then(|| decode_percent(specifier));
     let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
     let with_suffix = |(path, src): (String, String)| {

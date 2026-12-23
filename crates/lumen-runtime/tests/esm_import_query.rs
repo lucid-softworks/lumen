@@ -10,6 +10,9 @@ fn dynamic_import_preserves_query_in_module_identity() {
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&dir).unwrap();
     fs::create_dir_all(&lit_dir).unwrap();
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::write(dir.join("a/b.mjs"), "export default 'nested';").unwrap();
+    fs::write(dir.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
 
     fs::write(dir.join("helper.mjs"), "export const tag = 'helper';\n").unwrap();
     fs::write(
@@ -49,6 +52,15 @@ fn dynamic_import_preserves_query_in_module_identity() {
             globalThis.__loads = 0;
             const entryUrl = new URL(import.meta.url);
             const entryMeta = [entryUrl.pathname.endsWith("/project%231/entry.mjs"), import.meta.filename, import.meta.dirname];
+            const base = import.meta.url.slice(0, -9);
+            for (const slash of ["%2F", "%2f"]) {
+              let rejected = false;
+              try { await import(base + "a" + slash + "b.mjs?i=1"); }
+              catch { rejected = true; }
+              if (!rejected) throw Error("accepted " + slash);
+            }
+            const literal = await import(base + "a%252Fb.mjs?i=%2F");
+            if (literal.default !== "literal") throw Error("decoded twice");
             const sibling = await import("./helper.mjs");
             const plain1 = await import("./mod.mjs");
             const plain2 = await import("./mod.mjs");
