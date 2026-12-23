@@ -64,7 +64,20 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        i.array_buffers.resize(ptr, new_len as usize);
+        let new_len = new_len as usize;
+        i.array_buffers.resize(ptr, new_len);
+        // Element access goes through the shared block, so grow it too. The local buffer only
+        // records the length.
+        let block = i
+            .shared_buffers
+            .get(&ptr)
+            .and_then(|&id| crate::interpreter::shared_mem_get(id));
+        if let Some(block) = block {
+            let mut bytes = block.lock().unwrap();
+            if bytes.len() < new_len {
+                bytes.resize(new_len, 0);
+            }
+        }
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
