@@ -17764,6 +17764,27 @@ fn bigint_relational_compare_is_exact() {
 
 #[cfg(feature = "intl")]
 #[test]
+fn collator_validates_collation_before_numeric() {
+    assert_eq!(
+        run(r#"
+            for (const collation of ["", "x", "ab", "abcdefghi", "abc-", "abc--xyz", "a_b", "äbc"]) {
+                try {
+                    Intl.Collator("en", { collation, get numeric() { throw new Error("read numeric"); } });
+                    throw new Error("accepted " + collation);
+                } catch (e) {
+                    if (!(e instanceof RangeError)) throw e;
+                }
+            }
+            new Intl.Collator("en", { collation: "abc-12345678" });
+            new Intl.Collator("de", { collation: "phonebk" });
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
 fn collator_three_level_compare() {
     // Case is a tertiary difference: lowercase sorts first in en.
     assert_eq!(run("String('a'.localeCompare('A'))"), "-1");
