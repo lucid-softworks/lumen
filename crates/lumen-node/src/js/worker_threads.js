@@ -53,6 +53,76 @@
     return m ? new Ctor(m[2]) : new Error(String(text));
   }
 
+  // Build the call tree in the parent. Each row is a delta (microseconds or
+  // shallow object bytes) followed by a root-to-leaf stack from the worker.
+  function encodeProfile(heap, [elapsed, rows]) {
+    const nodes = [];
+    const edges = new Map();
+    const samples = [];
+    const timeDeltas = [];
+    function node(functionName) {
+      const callFrame = {functionName, scriptId: "0", url: "", lineNumber: -1, columnNumber: -1};
+      const entry = {id: nodes.length + 1, callFrame, children: []};
+      if (heap) entry.selfSize = 0;
+      else entry.hitCount = 0;
+      nodes.push(entry);
+      edges.set(entry, new Map());
+      return entry;
+    }
+    const head = node("(root)");
+    for (const [delta, stack] of rows) {
+      let current = head;
+      for (const name of stack) {
+        const children = edges.get(current);
+        if (!children.has(name)) {
+          const child = node(name);
+          children.set(name, child);
+          current.children.push(heap ? child : child.id);
+        }
+        current = children.get(name);
+      }
+      if (heap) {
+        current.selfSize += delta;
+        samples.push({size: delta, nodeId: current.id, ordinal: samples.length + 1});
+      } else {
+        current.hitCount++;
+        samples.push(current.id);
+        timeDeltas.push(delta);
+      }
+    }
+    return JSON.stringify(heap ? {head, samples} : {nodes, startTime: 0, endTime: elapsed, samples, timeDeltas});
+  }
+
+  function profileError(code, message) {
+    return Object.assign(new Error(message), {code});
+  }
+
+  async function startProfile(id, heap, options = {}) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Expected profile options");
+    if (heap && (options.forceGC || options.includeObjectsCollectedByMajorGC || options.includeObjectsCollectedByMinorGC)) {
+      throw new Error("Worker heap profiles do not support GC controls in Lumen");
+    }
+    const interval = options.sampleInterval ?? (heap ? 524288 : 0);
+    const depth = heap ? options.stackDepth ?? 16 : 128;
+    if (!Number.isSafeInteger(interval) || interval < 0) throw new RangeError("Invalid sampleInterval");
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256) throw new RangeError("Invalid stackDepth");
+    const ops = getWorkerOps();
+    const token = ops.startProfile(id, heap, heap ? interval : (interval || 1) * 1000, depth);
+    const stopped = () => profileError("ERR_WORKER_NOT_RUNNING", "Worker is not running");
+    if (token === undefined) throw stopped();
+    if (token === null) throw profileError("ERR_HEAP_PROFILE_HAVE_BEEN_STARTED", "Heap profile already active");
+    let result;
+    const stop = async () => {
+      if (result === undefined) {
+        const rows = ops.stopProfile(id, token);
+        if (rows === undefined) throw stopped();
+        result = encodeProfile(heap, rows);
+      }
+      return result;
+    };
+    return {stop, async [Symbol.asyncDispose]() { await stop(); }};
+  }
+
   class Worker extends EventEmitter {
     #id;
     #exited = false;
@@ -167,6 +237,12 @@
     unref() {
       getWorkerOps().setRef(this.#id, false);
       return this;
+    }
+    startCpuProfile(options) {
+      return startProfile(this.#id, false, options);
+    }
+    startHeapProfile(options) {
+      return startProfile(this.#id, true, options);
     }
     getHeapSnapshot() {
       return Promise.reject(new Error("worker.getHeapSnapshot is not supported in lumen"));

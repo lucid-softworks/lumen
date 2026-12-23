@@ -1001,7 +1001,14 @@ struct AsyncFrame {
     parent: std::rc::Weak<AsyncFrame>,
 }
 
+#[cfg(feature = "embed")]
+type SampleHook = Box<dyn Fn(&Interp) + Send + Sync>;
+
 pub struct Interp {
+    #[cfg(feature = "embed")]
+    pub(crate) sample_hook: Option<SampleHook>,
+    #[cfg(feature = "embed")]
+    pub(crate) sample_tick: u8,
     pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
     pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
@@ -1772,6 +1779,10 @@ impl Interp {
         Interp {
             execution_control: None,
             execution_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_hook: None,
             global,
             global_env,
             object_proto,
@@ -2702,6 +2713,37 @@ impl Interp {
         }
         .or_else(|| Some(self.object_proto.clone()));
         Value::Obj(Object::new(proto))
+    }
+
+    /// Observe cooperative interpreter safepoints without sharing engine values across threads.
+    #[cfg(feature = "embed")]
+    pub fn set_sample_hook(&mut self, hook: impl Fn(&Self) + Send + Sync + 'static) {
+        self.sample_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn allocated_object_bytes(&self) -> u64 {
+        crate::value::allocated_object_bytes()
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn sample_stack(&self, depth: usize) -> Vec<String> {
+        self.reflected_frames()
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee
+                    .try_borrow()
+                    .ok()
+                    .and_then(|b| b.props.get("name").map(|p| p.value()));
+                match name {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            })
+            .collect()
     }
 
     /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
