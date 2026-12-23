@@ -2011,27 +2011,9 @@ impl Interp {
         Ok(())
     }
 
-    /// Collect every value an iterable yields. Strings and plain arrays use a fast path; everything
-    /// else goes through the `Symbol.iterator` protocol (call `@@iterator`, then drain `.next()`).
+    /// Collect every value an iterable yields through the `Symbol.iterator` protocol (call
+    /// `@@iterator`, then drain `.next()`). `iterate_with` shortcuts unmodified arrays.
     pub(crate) fn iterate(&mut self, v: &Value) -> Result<Vec<Value>, Abrupt> {
-        match v {
-            Value::Str(s) => {
-                return Ok(s
-                    .chars()
-                    .map(|c| Value::from_string(c.to_string()))
-                    .collect());
-            }
-            Value::Obj(o) if matches!(o.borrow().exotic, Exotic::Array) => {
-                let len = self.checked_array_len(o)?;
-                let mut out = Vec::with_capacity(len.min(1024));
-                for i in 0..len {
-                    out.push(self.get_member(v, &i.to_string())?);
-                }
-                return Ok(out);
-            }
-            _ => {}
-        }
-        // General iterator protocol.
         if let Some(sym) = self.iterator_sym.clone() {
             let key = Interp::sym_key(&sym);
             let itfn = self.get_member(v, &key)?;
