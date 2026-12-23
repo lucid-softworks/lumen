@@ -2340,6 +2340,25 @@ fn ws_drive(mode: WsMode, script: &str) -> Vec<String> {
 }
 
 #[test]
+fn websocket_backpressure_does_not_block_send_or_close() {
+    let lines = ws_drive(
+        WsMode::PauseReads,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => {
+            const data = new Uint8Array(8 * 1024 * 1024);
+            setTimeout(() => console.log("timer"), 50);
+            ws.send(data);
+            ws.close();
+            console.log("queued");
+        };
+        ws.onclose = () => console.log("closed");
+        "#,
+    );
+    assert_eq!(lines, ["queued", "timer", "closed"]);
+}
+
+#[test]
 fn websocket_text_and_binary_round_trip() {
     let lines = ws_drive(
         WsMode::Echo,
