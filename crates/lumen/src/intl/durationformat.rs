@@ -127,7 +127,8 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
             Some(display_default),
         )?
         .unwrap();
-        if display == "always" && style == "fractional" {
+        // Numeric sub-second units represent the specification's fractional style.
+        if display == "always" && is_frac_second && style == "numeric" {
             return Err(i.make_error("RangeError", "a fractional unit cannot be display:always"));
         }
         if prev_style.as_deref() == Some("fractional") && style != "fractional" {
