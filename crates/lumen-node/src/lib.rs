@@ -111,7 +111,7 @@ pub fn extension() -> Extension {
                     "stat" (3) => op_stat,
                     "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
-                    "mkdir" (2) => op_mkdir,
+                    "mkdir" (3) => op_mkdir,
                     "rename" (2) => op_rename,
                     "copyFile" (3) => op_copy_file,
                     "readdirTypes" (1) => op_readdir_types,
@@ -692,15 +692,22 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     }
 }
 
-/// `mkdir(path, recursive)` — returns the first created directory (Node's recursive contract).
+/// `mkdir(path, recursive, mode)` — returns the first created directory (Node's recursive contract).
 fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    if let Some(bits) = args.get(2).and_then(Value::as_num_opt) {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(bits as u32);
+    }
     let result = if recursive {
-        // `create_dir_all` fails on a trailing `.`, which `components` drops.
-        std::fs::create_dir_all(Path::new(&p).components().collect::<std::path::PathBuf>())
+        // A recursive create fails on a trailing `.`, which `components` drops.
+        builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
     } else {
-        std::fs::create_dir(&p)
+        builder.create(&p)
     };
     match result {
         Ok(()) => Ok(Value::from_string(p)),

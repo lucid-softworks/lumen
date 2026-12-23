@@ -59,6 +59,27 @@ function makeDirent(name, kind, parentPath) {
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
+// The mode of a file or directory to create, which may be an octal string. A bad one must
+// throw: ignoring it would create the file with the default, wider permissions.
+function parseMode(mode) {
+  if (mode === undefined || mode === null) return undefined;
+  if (typeof mode === "string") {
+    if (!/^[0-7]+$/.test(mode)) {
+      throw Object.assign(
+        new TypeError(`The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '${mode}'`),
+        { code: "ERR_INVALID_ARG_VALUE" }
+      );
+    }
+    mode = parseInt(mode, 8);
+  }
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 0xffffffff) throw outOfRange("mode", ">= 0 && <= 4294967295", mode);
+  return mode;
+}
+
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
     `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
@@ -275,21 +296,24 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(openPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag), parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(openPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a", parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    return __node.mkdir(toPath(path), !!(options && options.recursive));
+    // The second argument can be the mode itself.
+    const isMode = typeof options === "number" || typeof options === "string";
+    const mode = parseMode(isMode ? options : options?.mode);
+    return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
   },
   rmdirSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), false);
@@ -366,8 +390,7 @@ const nodeFs = {
 
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
-    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(openPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), parseMode(mode));
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
