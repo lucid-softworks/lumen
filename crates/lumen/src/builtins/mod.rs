@@ -9083,9 +9083,9 @@ fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value>
     }
 }
 
-/// JS WhiteSpace + LineTerminator (includes U+FEFF, which Rust's char::is_whitespace omits).
+/// ECMAScript WhiteSpace + LineTerminator excludes NEL (U+0085) and includes BOM (U+FEFF).
 fn is_js_ws(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+    (c != '\u{0085}' && c.is_whitespace()) || c == '\u{FEFF}'
 }
 
 /// IsRegExp(arg): true if it has a truthy `@@match`, or (fallback) is a compiled RegExp object.
