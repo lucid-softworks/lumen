@@ -383,6 +383,7 @@ function hookSourceToString(source) {
 function requireFormat(filename) {
   switch (path.extname(filename)) {
     case ".cjs": return "commonjs";
+    case ".mjs": return "module";
     case ".json": return "json";
     case ".node": return "addon";
   }
@@ -415,6 +416,11 @@ function loadViaHooks(module, filename) {
   }
   if (result.source == null) return false; // addon or builtin: extension dispatch handles it
   const source = hookSourceToString(result.source);
+  if (result.format === "module") {
+    // Use the hook's source, including edits, with the normal synchronous ESM cache.
+    module.exports = __requireEsm(filename, source);
+    return true;
+  }
   if (result.format === "json") {
     module.exports = JSON.parse(source);
     return true;
@@ -424,7 +430,7 @@ function loadViaHooks(module, filename) {
     return true;
   }
   throw new Error(
-    `registerHooks: load format '${result.format}' is not supported in lumen (commonjs and json are)`,
+    `registerHooks: load format '${result.format}' is not supported in lumen (module, commonjs and json are)`,
   );
 }
 

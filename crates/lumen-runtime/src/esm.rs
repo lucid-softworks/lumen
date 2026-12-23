@@ -77,6 +77,10 @@ pub(crate) fn require_esm(
         return Ok(Value::Undefined);
     };
     let path = Path::new(filename.as_str());
+    if let Some(Value::Str(source)) = args.get(1) {
+        let key = module_key(path);
+        return ctx.require_module(&key, source.to_string());
+    }
     if !file_is_esm(path) {
         return Ok(Value::Undefined);
     }
@@ -392,11 +396,15 @@ fn package_is_esm(pkg_dir: &Path) -> bool {
 }
 
 /// Resolve the canonical key and source. CommonJS dependencies get a wrapper.
-fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
-    let key = std::fs::canonicalize(file)
+fn module_key(file: &Path) -> String {
+    std::fs::canonicalize(file)
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
-        .into_owned();
+        .into_owned()
+}
+
+fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
+    let key = module_key(file);
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     let source = match ext {
         "json" => {
