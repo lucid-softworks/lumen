@@ -147,7 +147,7 @@ pub fn extension() -> Extension {
             (
                 "__zlib",
                 ops![
-                    "bindSync" (3) => op_zlib_bind,
+                    "bindSync" (4) => op_zlib_bind,
                     "brotliCompress" (1) => op_zlib_brotli_compress,
                     "brotliDecompress" (1) => op_zlib_brotli_decompress,
                     "zstdCompress" (1) => op_zlib_zstd_compress,
@@ -1404,7 +1404,7 @@ fn zlib_decompress_op(
 // be reused after copying into the fresh Buffer returned to the caller.
 fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     use lumen_host::deflate::*;
-    let [Value::Str(name), proto, convert] = args else {
+    let [Value::Str(name), proto, convert, dictionary_bytes] = args else {
         return Err(ctx.make_error("TypeError", "invalid codec binding"));
     };
     let codec: fn(&[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
@@ -1427,8 +1427,20 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     };
     let proto = proto.clone();
     let convert = convert.clone();
+    let dictionary_bytes = dictionary_bytes.clone();
+    let raw = matches!(name.as_ref(), "deflateRaw" | "inflateRaw");
+    let compress = name.as_ref() == "deflateRaw";
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let dictionary = if raw && args.len() > 1 {
+                let view = ctx.invoke(dictionary_bytes.clone(), Value::Undefined, &args[1..2])?;
+                ctx.uint8array_bytes(&view).map(|bytes| {
+                    // Snapshot at most one DEFLATE window before input conversion can run JS.
+                    bytes[bytes.len().saturating_sub(32 * 1024)..].to_vec()
+                })
+            } else {
+                None
+            };
             let input = args.first().unwrap_or(&Value::Undefined);
             let converted;
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
@@ -1444,7 +1456,15 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
                 static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
             }
             let mut out = OUTPUT.take();
-            if let Err(e) = codec(&bytes, &mut out) {
+            let result = match dictionary.as_deref() {
+                Some(dict) if !dict.is_empty() && compress => {
+                    deflate_with_dictionary(&bytes, dict, &mut out);
+                    Ok(())
+                }
+                Some(dict) if !dict.is_empty() => inflate_with_dictionary(&bytes, dict, &mut out),
+                _ => codec(&bytes, &mut out),
+            };
+            if let Err(e) = result {
                 return Err(ctx.make_error("Error", e));
             }
             // Transfer large allocations into the Buffer. Only small
