@@ -7578,9 +7578,8 @@ fn require_iterator_object(i: &Interp, this: &Value) -> Result<(), Value> {
     }
 }
 
-/// Advance an iterator using an already-captured `next` method (iterator helpers read `next` exactly
-/// once at creation per GetIteratorDirect, then reuse it).
-fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
+/// IteratorStep uses the captured next method and checks done without reading value.
+fn step_result_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
     if !next.is_callable() {
         return Err(i.make_error("TypeError", "iterator.next is not a function"));
     }
@@ -7589,11 +7588,14 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
         return Err(i.make_error("TypeError", "iterator result is not an object"));
     }
     let done = ab(i.get_member(&res, "done"))?;
-    if i.to_boolean(&done) {
-        Ok(None)
-    } else {
-        Ok(Some(ab(i.get_member(&res, "value"))?))
-    }
+    Ok((!i.to_boolean(&done)).then_some(res))
+}
+
+/// IteratorStepValue reads value only when the caller consumes a non-done result.
+fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
+    step_result_with(i, src, next)?
+        .map(|res| ab(i.get_member(&res, "value")))
+        .transpose()
 }
 
 /// Build a lazy iterator helper wrapping `source`.
@@ -8433,7 +8435,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 let nv = ab(i.get_member(&this, "__ih_n"))?;
                 let n = ab(i.to_number(&nv))? as usize;
                 for _ in 0..n {
-                    if step_iter_with(i, &src, &inext)?.is_none() {
+                    if step_result_with(i, &src, &inext)?.is_none() {
                         // Exhausted while skipping: the helper completes here — no further
                         // step of the underlying iterator.
                         let o = this.as_obj().unwrap();
