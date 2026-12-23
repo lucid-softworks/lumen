@@ -108,7 +108,11 @@ fn file_url_to_path(s: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             // A malformed or truncated escape is refused, not loaded as a literal path.
+            // Both bytes must be ASCII hex digits: from_str_radix alone accepts a leading `+`.
             let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
             let v = std::str::from_utf8(hex)
                 .ok()
                 .and_then(|h| u8::from_str_radix(h, 16).ok())?;

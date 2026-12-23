@@ -1235,19 +1235,22 @@ fn node_url_file_path_refuses_encoded_separator_modules() {
     fs::write(root.join("a").join("b.mjs"), "export default 'slash';").unwrap();
     fs::write(root.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
     fs::write(root.join("a%ZZ.mjs"), "export default 'zz';").unwrap();
+    // A file whose name contains a tab: `%+9` must not select it (from_str_radix takes a leading `+`).
+    fs::write(root.join("a\tb.mjs"), "export default 'tab';").unwrap();
     fs::write(
         root.join("app.mjs"),
         format!(
             r#"
             const base = "file://" + {root:?};
             const outcomes = [];
-            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs", "/a%ZZ.mjs"]) {{
+            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs", "/a%ZZ.mjs", "/a%+9b.mjs"]) {{
                 try {{ await import(base + s); outcomes.push("loaded"); }}
                 catch (e) {{ outcomes.push("refused"); }}
             }}
             const literal = await import(base + "/a%252Fb.mjs");
             const zz = await import(base + "/a%25ZZ.mjs");
-            console.log(outcomes.join(" "), literal.default, zz.default);
+            const tab = await import(base + "/a%09b.mjs");
+            console.log(outcomes.join(" "), literal.default, zz.default, tab.default);
             "#,
         ),
     )
@@ -1255,7 +1258,7 @@ fn node_url_file_path_refuses_encoded_separator_modules() {
     let (mut rt, out, _err) = test_runtime();
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("module runs");
-    assert_eq!(out.lines(), ["refused refused refused literal zz"]);
+    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab"]);
 }
 
 #[test]
