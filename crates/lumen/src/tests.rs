@@ -20973,3 +20973,52 @@ fn shortest_decimal_ties_use_even_last_digit() {
         "true"
     );
 }
+
+#[test]
+fn typed_array_prototype_stops_canonical_numeric_lookup_before_proxy() {
+    let source = r#"
+        const hits = [];
+        const view = new Uint8Array([42]);
+        const guard = new Proxy({}, {
+            get(_t, key) {
+                hits.push(typeof key === 'symbol' ? 'symbol' : String(key));
+                return 'from-proxy:' + String(key);
+            }
+        });
+        Object.setPrototypeOf(view, guard);
+        const object = Object.create(view);
+
+        const assertSame = (a, b, label) => {
+            if (!Object.is(a, b)) throw Error(label + ': got ' + String(a) + ', expected ' + String(b));
+        };
+
+        assertSame(object["0"], 42, 'inherited in-bounds element');
+        for (const key of ["-1", "-0", "1", "1.5", "NaN", "Infinity", "-Infinity"]) {
+            assertSame(view[key], undefined, 'direct ' + key);
+            assertSame(object[key], undefined, 'inherited ' + key);
+        }
+        assertSame(hits.length, 0, 'canonical numeric keys must not hit proxy: ' + hits.join(','));
+
+        // Non-canonical keys still traverse past the TypedArray to its prototype.
+        assertSame(object["foo"], 'from-proxy:foo', 'named key');
+        assertSame(object["-01"], 'from-proxy:-01', 'leading-zero negative');
+        assertSame(object[" 1"], 'from-proxy: 1', 'padded numeric');
+        const sym = Symbol('s');
+        assertSame(object[sym], 'from-proxy:Symbol(s)', 'symbol key');
+        assertSame(hits.join(','), 'foo,-01, 1,symbol', 'proxy hit log');
+        'passed'
+    "#;
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
