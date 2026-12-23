@@ -378,6 +378,16 @@ function hookSourceToString(source) {
   return String(source);
 }
 
+// Explicit extensions determine the format before the first synchronous load
+// hook. Leave ambiguous .js files to the existing extension dispatch.
+function requireFormat(filename) {
+  switch (path.extname(filename)) {
+    case ".cjs": return "commonjs";
+    case ".json": return "json";
+    case ".node": return "addon";
+  }
+}
+
 // With load hooks registered, run the chain for `filename` and materialize the result. Returns
 // true when the hooks produced the module; false to fall through to the extension dispatch
 // (builtin/addon results, i.e. source === null on a non-transformable format).
@@ -386,16 +396,13 @@ function loadViaHooks(module, filename) {
     const url = String(u);
     if (url.startsWith("node:")) return { format: "builtin", source: null, shortCircuit: true };
     const p = url.startsWith("file://") ? fileUrlToPath(url) : url;
-    const ext = path.extname(p);
-    if (ext === ".json") return { format: "json", source: __node.readText(p), shortCircuit: true };
-    if (ext === ".node") return { format: "addon", source: null, shortCircuit: true };
-    // Node v22's default nextLoad reports `format: undefined` for a required .js file (the CJS
-    // loader decides by extension after the chain); mirror that so format-switching hooks match.
-    return { format: undefined, source: __node.readText(p), shortCircuit: true };
+    const format = requireFormat(p);
+    const source = format === "addon" ? null : __node.readText(p);
+    return { format, source, shortCircuit: true };
   };
   const run = chainHooks("load", defaultStep);
   const result = run(pathToFileUrl(filename), {
-    format: undefined,
+    format: requireFormat(filename),
     conditions: hookConditions(),
     importAttributes: {},
   });
