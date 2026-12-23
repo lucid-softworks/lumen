@@ -17,7 +17,11 @@ def asset_names():
     targets = ("aarch64-apple-darwin", "x86_64-apple-darwin",
                "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
     names = [f"{binary}-{target}" for binary in ("lumen", "lumen-cli") for target in targets]
-    names.append("lumen-x86_64-pc-windows-msvc.exe")
+    names.extend((
+        "lumen-x86_64-pc-windows-msvc.exe",
+        "lumen-cli-x86_64-pc-windows-msvc.exe",
+        "lumen-cli-x86_64-pc-windows-msvc.zip",
+    ))
     return names
 
 
