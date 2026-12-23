@@ -111,10 +111,20 @@ function atob(data) {
 }
 
 const transferBuffer = ArrayBuffer.prototype.transfer;
+const isDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
+function validateTransfer(buffer) {
+  // The intrinsic checks the internal slot even for a forged prototype or a shadowed getter.
+  try {
+    if (!isDetached.call(buffer)) return;
+  } catch {}
+  throw new DOMException("Invalid transferable", "DataCloneError");
+}
+
 function structuredClone(value, options = {}) {
   const transfers = new Set();
   for (const buffer of options?.transfer ?? []) {
-    if (!(buffer instanceof ArrayBuffer) || buffer.detached || transfers.has(buffer)) {
+    validateTransfer(buffer);
+    if (transfers.has(buffer)) {
       throw new DOMException("Invalid or duplicate transferable", "DataCloneError");
     }
     transfers.add(buffer);
@@ -177,6 +187,8 @@ function structuredClone(value, options = {}) {
   };
   // A failed clone must leave all of the sender's buffers attached.
   const result = clone(value);
+  // A getter may have detached a later entry while cloning.
+  for (const buffer of transfers) validateTransfer(buffer);
   for (const buffer of transfers) transferBuffer.call(buffer, 0);
   return result;
 }
