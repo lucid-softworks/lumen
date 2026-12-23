@@ -43,3 +43,17 @@ fn tail_tag_receiver() {
         "true",
     );
 }
+
+#[test]
+fn computed_super_tag_reads_prototype_after_key_expression() {
+    check(
+        r#"const a = { tag() { return "a"; } };
+           const b = { tag() { return this === obj ? "b" : "wrong receiver"; } };
+           const obj = {
+               __proto__: a,
+               run() { return super[(Object.setPrototypeOf(obj, b), "tag")]``; }
+           };
+           obj.run()"#,
+        "b",
+    );
+}

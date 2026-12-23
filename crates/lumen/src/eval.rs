@@ -3127,16 +3127,20 @@ impl Interp {
                 };
                 Ok((f, base))
             }
+            Expr::Index { obj, index, .. } if matches!(**obj, Expr::Super) => {
+                let this = self.get_var("this", env)?;
+                let idx = self.eval(index, env)?;
+                let home = self.super_base(env)?;
+                let key = self.to_property_key(&idx)?;
+                let f = self.get_member_recv(&home, &key, this.clone())?;
+                Ok((f, this))
+            }
             Expr::Index {
                 obj,
                 index,
                 optional,
             } => {
-                let base = if matches!(**obj, Expr::Super) {
-                    self.super_base(env)?
-                } else {
-                    self.eval(obj, env)?
-                };
+                let base = self.eval(obj, env)?;
                 if self.short_circuit
                     || (*optional && matches!(base, Value::Undefined | Value::Null))
                 {
@@ -3145,13 +3149,8 @@ impl Interp {
                 }
                 let idx = self.eval(index, env)?;
                 let key = self.to_property_key(&idx)?;
-                let this = if matches!(**obj, Expr::Super) {
-                    self.get_var("this", env)?
-                } else {
-                    base.clone()
-                };
-                let f = self.get_member_recv(&base, &key, this.clone())?;
-                Ok((f, this))
+                let f = self.get_member(&base, &key)?;
+                Ok((f, base))
             }
             _ => Ok((self.eval(tag, env)?, Value::Undefined)),
         }
