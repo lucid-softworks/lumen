@@ -6745,6 +6745,36 @@ fn install_iterator(it: &mut Interp) {
         }
         Ok(i.make_array(out))
     });
+    it.def_method(&proto, "join", 1, |i, this, a| {
+        require_iterator_object(i, &this)?;
+        // Only coercion failures close the source, not errors from the iterator protocol.
+        let stringify =
+            |i: &mut Interp, v: &Value| ab(i.to_string(v)).inspect_err(|_| i.iterator_close(&this));
+        let sep = match arg(a, 0) {
+            Value::Undefined => ",".into(),
+            v => stringify(i, &v)?,
+        };
+        let next = ab(i.get_member(&this, "next"))?;
+        let mut out = String::new();
+        let mut first = true;
+        while let Some(v) = step_iter_with(i, &this, &next)? {
+            let part = match v {
+                Value::Null | Value::Undefined => "".into(),
+                _ => stringify(i, &v)?,
+            };
+            let prefix = if first { "" } else { sep.as_str() };
+            if out.len() + prefix.len() + part.len() > MAX_STR_LEN {
+                i.iterator_close(&this);
+                return Err(i.make_error("RangeError", "Invalid string length"));
+            }
+            out.push_str(prefix);
+            out.push_str(&part);
+            first = false;
+        }
+        Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ))
+    });
     it.def_method(&proto, "forEach", 1, |i, this, a| {
         require_iterator_object(i, &this)?;
         let f = arg(a, 0);
