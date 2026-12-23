@@ -147,17 +147,9 @@ class ReadableStreamBYOBReader {
     if (s._state === "closed") {
       return Promise.resolve({ value: new view.constructor(view.buffer, view.byteOffset, 0), done: true });
     }
-    // Auto-allocating source: hand it a byobRequest over the caller's view, then pull.
-    if (typeof s._source.pull === "function") {
-      s._controller._byobRequest = new ReadableStreamBYOBRequest(s._controller, view);
-      s._maybePull();
-      s._controller._byobRequest = null;
-      if (s._chunks.length) return Promise.resolve({ value: fillFromQueue(s, view), done: false });
-      if (s._state === "closed") {
-        return Promise.resolve({ value: new view.constructor(view.buffer, view.byteOffset, 0), done: true });
-      }
-    }
-    return new Promise((resolve, reject) => this._readRequests.push({ view, resolve, reject }));
+    const result = new Promise((resolve, reject) => this._readRequests.push({ view, resolve, reject }));
+    s._maybePull();
+    return result;
   }
   releaseLock() {
     const s = this[kStream];
@@ -264,7 +256,8 @@ class ReadableStream {
     this._disturbed = false; // read from or canceled
     this._reader = null;
     this._source = underlyingSource;
-    this._pulling = false;
+    this._pulling = false; // a `pull` call has not settled yet
+    this._pullAgain = false; // more demand arrived meanwhile
     this._isBytes = underlyingSource.type === "bytes";
     this._controller = this._isBytes
       ? new ReadableByteStreamController(this)
@@ -272,22 +265,38 @@ class ReadableStream {
     const start = underlyingSource.start;
     if (typeof start === "function") start.call(underlyingSource, this._controller); // sync start only
   }
-  // A failing `pull` errors the stream a microtask later, per spec; `sync` errors it at once.
+  // Per spec, `pull` is not called again until the previous call settles, and a failing one errors
+  // the stream a microtask later. `sync` (body draining) waits for neither.
   _maybePull(sync = false) {
-    if (this._state !== "readable" || this._pulling) return;
+    if (this._state !== "readable") return;
+    if (this._pulling) {
+      this._pullAgain = true;
+      return;
+    }
     const pull = this._source.pull;
     if (typeof pull !== "function") return;
     this._pulling = true;
+    this._pullAgain = false;
+    // Hand a byte source a byobRequest over the view of the read it is serving.
+    const view = this._reader?._readRequests[0]?.view;
+    if (view) this._controller._byobRequest = new ReadableStreamBYOBRequest(this._controller, view);
     let pulled;
     try {
       pulled = pull.call(this._source, this._controller);
     } catch (e) {
       if (sync) this._controller.error(e);
       else pulled = Promise.reject(e);
-    } finally {
-      this._pulling = false;
     }
-    if (pulled) Promise.resolve(pulled).catch((e) => this._controller.error(e));
+    if (sync) this._pulling = false;
+    Promise.resolve(pulled).then(
+      () => {
+        if (sync) return;
+        this._pulling = false;
+        if (view) this._controller._byobRequest = null;
+        if (this._pullAgain && this._reader?._readRequests.length) this._maybePull();
+      },
+      (e) => this._controller.error(e),
+    );
   }
   _fulfillReads() {
     const reader = this._reader;
@@ -304,6 +313,7 @@ class ReadableStream {
       } else if (this._state === "errored") {
         reader._readRequests.shift().reject(this._storedError);
       } else {
+        this._maybePull();
         break;
       }
     }

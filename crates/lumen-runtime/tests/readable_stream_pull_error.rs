@@ -82,3 +82,68 @@ fn tee_gives_every_chunk_to_both_branches() {
         assert.strictEqual(await settle(reader.read(), reader.read(), reader.read(), reader.read()), "1,2,3,done");
     "#);
 }
+
+#[test]
+fn concurrent_reads_all_reject_when_the_first_pull_fails() {
+    run(r#"
+        for (const fail of [() => { throw Error("failed"); }, () => Promise.reject(Error("failed"))]) {
+            let calls = 0;
+            const reader = new ReadableStream({
+                pull(c) {
+                    if (++calls === 1) return fail();
+                    c.enqueue("unexpected");
+                    c.close();
+                },
+            }, { highWaterMark: 0 }).getReader();
+            assert.strictEqual(
+                await settle(reader.read(), reader.read(), reader.closed),
+                "failed,failed,failed",
+            );
+            assert.strictEqual(calls, 1);
+        }
+    "#);
+}
+
+#[test]
+fn queued_reads_are_pulled_one_call_at_a_time() {
+    run(r#"
+        for (const type of [undefined, "bytes"]) {
+            let calls = 0, active = 0, most = 0;
+            const reader = new ReadableStream({
+                type,
+                async pull(c) {
+                    most = Math.max(most, ++active);
+                    await null;
+                    const n = ++calls;
+                    if (type) {
+                        c.byobRequest.view[0] = n;
+                        c.byobRequest.respond(1);
+                    } else c.enqueue([n]);
+                    await null;
+                    active--;
+                },
+            }, { highWaterMark: 0 }).getReader(type && { mode: "byob" });
+            const read = () => reader.read(new Uint8Array(4)).then(({ value }) => ({ value: value[0] }));
+            assert.strictEqual(await settle(read(), read(), read()), "1,2,3");
+            assert.deepStrictEqual([calls, most], [3, 1]);
+        }
+
+        // One pull that serves both reads leaves no demand for another.
+        let pulls = 0;
+        const both = new ReadableStream({
+            async pull(c) { pulls++; await null; c.enqueue("a"); c.enqueue("b"); },
+        }, { highWaterMark: 0 }).getReader();
+        assert.strictEqual(await settle(both.read(), both.read()), "a,b");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.strictEqual(pulls, 1);
+
+        // A source that only enqueues later is not pulled again in a loop.
+        let calls = 0, controller;
+        const idle = new ReadableStream({ start(c) { controller = c; }, pull() { calls++; } }, { highWaterMark: 0 }).getReader();
+        const first = settle(idle.read());
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.strictEqual(calls, 1);
+        controller.enqueue("late");
+        assert.strictEqual(await first, "late");
+    "#);
+}
