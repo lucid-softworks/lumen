@@ -746,7 +746,8 @@ fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, V
             return Ok(match i.ta_index_kind(&info, key) {
                 TaIndex::Element(idx) => {
                     let val = i.ta_read(&info, idx);
-                    descriptor_from_prop(i, Property::data(val, true, true, true))
+                    let mutable = !i.immutable_buffers.contains(&info.buffer);
+                    descriptor_from_prop(i, Property::data(val, mutable, true, mutable))
                 }
                 _ => Value::Undefined,
             });
@@ -3773,6 +3774,14 @@ fn install_object(it: &mut Interp) {
     it.def_method(&op, "propertyIsEnumerable", 1, |i, this, args| {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
         let o = to_object_arg(i, this, "Object.prototype.propertyIsEnumerable")?;
+        // Typed array elements are enumerable even when the buffer is immutable.
+        if let Some(info) = ta_info(i, &o) {
+            match i.ta_index_kind(&info, &key) {
+                TaIndex::Element(_) => return Ok(Value::Bool(true)),
+                TaIndex::Exotic => return Ok(Value::Bool(false)),
+                TaIndex::Ordinary => {}
+            }
+        }
         let ptr = Rc::as_ptr(&o) as usize;
         if i.is_namespace(ptr) {
             if let Some(res) = i.namespace_own_property(ptr, &key) {
@@ -4692,12 +4701,20 @@ fn define_own_property_ordinary(
             None => Ok(false),
         };
     }
-    // TypedArray integer-index [[DefineOwnProperty]]: a valid in-range index accepts only a
-    // configurable+enumerable+writable data descriptor and writes the value; a canonical-numeric
-    // non-index can't be defined; both never touch the property map.
+    // TypedArray indices are backed by the buffer, never the ordinary property map.
     if let Some(info) = ta_info(i, o) {
         match i.ta_index_kind(&info, key) {
             crate::value::TaIndex::Element(idx) => {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    // Only a compatible no-op is allowed. Compare before any element coercion.
+                    return Ok(!d.is_accessor()
+                        && d.configurable != Some(true)
+                        && d.enumerable != Some(false)
+                        && d.writable != Some(true)
+                        && d.value
+                            .as_ref()
+                            .is_none_or(|v| same_value(v, &i.ta_read(&info, idx))));
+                }
                 if d.is_accessor()
                     || d.configurable == Some(false)
                     || d.enumerable == Some(false)
