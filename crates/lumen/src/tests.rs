@@ -1895,6 +1895,33 @@ fn not_a_constructor() {
     assert_eq!(run("new Error('m').message"), "m");
 }
 #[test]
+fn array_constructor_gets_new_target_prototype_before_validating_length() {
+    assert_eq!(
+        run(r#"
+            let reads = 0, abrupt = true;
+            const sentinel = {}, proto = {};
+            const target = new Proxy(function () {}, { get(t, k, r) {
+                if (k !== 'prototype') return Reflect.get(t, k, r);
+                ++reads;
+                if (abrupt) throw sentinel;
+                return proto;
+            }});
+            function invalid() {
+                try { Reflect.construct(Array, [-1], target); }
+                catch (e) { return e; }
+            }
+            const first = invalid();
+            abrupt = false;
+            const second = invalid();
+            const arr = Reflect.construct(Array, [3], target);
+            first === sentinel && second instanceof RangeError && reads === 3 &&
+                Object.getPrototypeOf(arr) === proto && arr.length === 3 && !(0 in arr)
+            "#,),
+        "true"
+    );
+}
+
+#[test]
 fn array_length_index() {
     assert_eq!(run("var a=[]; a[4294967295]=1; a.length"), "0");
     assert_eq!(run("var a=[]; a[4294967294]=1; a.length"), "4294967295");
