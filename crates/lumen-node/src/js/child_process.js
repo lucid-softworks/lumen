@@ -1,7 +1,7 @@
 // node:child_process over the __child native ops (real std::process subprocesses). spawn returns a
 // ChildProcess (EventEmitter) whose stdout/stderr are Readable node streams pumped by one-shot
 // reads and whose stdin is a Writable; exec*/spawnSync build on that or the synchronous execSync
-// op. `kill()` sends SIGKILL (std can't send arbitrary signals). `fork` re-execs the current Lumen
+// op. `fork` re-execs the current Lumen
 // binary and carries line-framed IPC over its piped stdin/stdout.
 
 const EventEmitter = __builtins.get("events");
@@ -118,14 +118,17 @@ class ChildProcess extends EventEmitter {
       ? this.stdout._ipcDone.then(() => this.disconnect())
       : null;
     queueMicrotask(() => this.emit("spawn"));
-    new Promise((resolve, reject) => __child.wait(childId, resolve, reject)).then(
-      (code) => {
+    new Promise((resolve, reject) =>
+      __child.wait(childId, (code, signal) => resolve([code, signal]), reject)).then(
+      ([code, signal]) => {
         this.exitCode = code;
-        this.emit("exit", code, null);
+        const signals = __builtins.get("os").constants.signals;
+        this.signalCode = signal == null ? null : Object.keys(signals).find(key => signals[key] === signal) ?? null;
+        this.emit("exit", code, this.signalCode);
         // Writable.destroy queues close once, ahead of the child's close.
         if (this.stdin) this.stdin.destroy();
         // The exit notification may win the race with the final IPC read.
-        const close = () => this.emit("close", code, null);
+        const close = () => this.emit("close", code, this.signalCode);
         if (disconnected) disconnected.then(close);
         else queueMicrotask(close);
       },
@@ -134,8 +137,17 @@ class ChildProcess extends EventEmitter {
   }
   kill(signal) {
     if (this._id === undefined) return false;
-    this.killed = true;
-    return __child.kill(this._id, typeof signal === "number" ? signal : 0);
+    const signals = __builtins.get("os").constants.signals;
+    signal ??= "SIGTERM";
+    const number = typeof signal === "string" ? signals[signal.toUpperCase()] : signal;
+    if (number !== 0 && !Object.values(signals).includes(number)) {
+      const error = new TypeError("Unknown signal: " + signal);
+      error.code = "ERR_UNKNOWN_SIGNAL";
+      throw error;
+    }
+    const sent = __child.kill(this._id, number);
+    if (sent && number !== 0) this.killed = true;
+    return sent;
   }
   ref() {
     if (this._id !== undefined) __child.setRef(this._id, 3, true);

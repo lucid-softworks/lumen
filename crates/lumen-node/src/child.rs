@@ -313,10 +313,10 @@ fn op_wait(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     completions(ctx).run_blocking(id, move || {
         // Poll try_wait(), releasing the child lock between checks, so `kill()` can acquire it (a
         // blocking wait() would hold the lock for the child's whole life and deadlock kill).
-        let result: Result<Option<i32>, String> = loop {
+        let result: Result<std::process::ExitStatus, String> = loop {
             {
                 match handle.lock().expect("child lock").try_wait() {
-                    Ok(Some(status)) => break Ok(status.code()),
+                    Ok(Some(status)) => break Ok(status),
                     Ok(None) => {}
                     Err(e) => break Err(e.to_string()),
                 }
@@ -330,11 +330,20 @@ fn op_wait(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
 
 fn decode_exit(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     match *payload
-        .downcast::<Result<Option<i32>, String>>()
+        .downcast::<Result<std::process::ExitStatus, String>>()
         .expect("exit payload")
     {
-        Ok(Some(code)) => Ok(vec![Value::Num(code as f64)]),
-        Ok(None) => Ok(vec![Value::Null]), // terminated by signal
+        Ok(status) => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal: Option<i32> = None;
+            let number = |n: i32| Value::Num(n as f64);
+            Ok(vec![
+                status.code().map_or(Value::Null, number),
+                signal.map_or(Value::Null, number),
+            ])
+        }
         Err(e) => Err(ctx.make_error("Error", e)),
     }
 }
@@ -381,10 +390,30 @@ fn op_set_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> 
 
 fn op_kill(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let child_id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
+    let signal = args.get(1).and_then(Value::as_num_opt).unwrap_or(15.0) as i32;
     let killed = ctx
         .host_mut::<ChildRegistry>()
         .and_then(|r| r.procs.get(&child_id))
-        .map(|p| p.child.lock().expect("child lock").kill().is_ok())
+        .map(|p| {
+            let mut child = p.child.lock().expect("child lock");
+            // Keep the wait task from reaping the child and releasing its PID until delivery.
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                let pid = child.id() as i32;
+                // SAFETY: only target this live child's positive PID, never a process group.
+                pid > 0 && unsafe { kill(pid, signal) == 0 }
+            }
+            #[cfg(not(unix))]
+            {
+                signal == 0 || child.kill().is_ok()
+            }
+        })
         .unwrap_or(false);
     Ok(Value::Bool(killed))
 }
