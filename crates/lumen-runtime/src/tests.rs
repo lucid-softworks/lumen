@@ -1275,6 +1275,33 @@ fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
     assert_eq!(lines, ["a space", "b literal"]);
 }
 
+/// The global `new Worker(...)` must refuse `%2F`/`%2f` before decoding, so it never loads
+/// `a/b.mjs` for `a%2Fb.mjs`; `%252F` names the literal file and still loads.
+#[test]
+fn global_worker_refuses_encoded_separator_paths() {
+    use std::fs;
+    let dir = TempDir::new("worker-encoded-slash");
+    fs::create_dir_all(dir.0.join("a")).unwrap();
+    fs::write(dir.0.join("a").join("b.mjs"), "postMessage('slash'); close();").unwrap();
+    fs::write(dir.0.join("a%2Fb.mjs"), "postMessage('literal'); close();").unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    let src = r#"
+        const base = "file://{DIR}";
+        for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs"]) {
+            try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
+            catch (e) { console.log(e.code); }
+        }
+        const w = new Worker(base + "/a%252Fb.mjs", { type: "module" });
+        w.onmessage = (e) => console.log("literal", e.data);
+    "#
+    .replace("{DIR}", &dir.0.to_string_lossy());
+    rt.eval(&src).expect("worker main parses and runs to quiescence");
+    assert_eq!(
+        out.lines(),
+        ["ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH", "literal literal"]
+    );
+}
+
 #[test]
 fn bun_sqlite_file_control_reaches_native_sqlite() {
     let dir = TempDir::new("sqlite-file-control");
