@@ -476,6 +476,25 @@ fn template_with_comments_in_substitution() {
 }
 
 #[test]
+fn array_keys_skip_element_reads_and_observe_length_changes() {
+    assert_eq!(
+        run(r#"
+            let reads = 0;
+            const source = { length: 1, get 0() { reads++; return 42; } };
+            const keys = Array.prototype.keys.call(source);
+            if (keys.next().value !== 0 || reads !== 0) throw new Error("read element");
+            source.length = 2;
+            if (keys.next().value !== 1 || !keys.next().done) throw new Error("length");
+            if (Array.prototype.values.call(source).next().value !== 42 ||
+                Array.prototype.entries.call(source).next().value[1] !== 42 ||
+                reads !== 2) throw new Error("values and entries");
+            "passed"
+        "#),
+        "passed"
+    );
+}
+
+#[test]
 fn array_methods() {
     assert_eq!(run("[1,2,3,4].find(x=>x>2)"), "3");
     assert_eq!(run("[1,2,3,4].findIndex(x=>x>2)"), "2");
