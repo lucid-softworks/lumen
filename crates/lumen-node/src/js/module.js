@@ -8,6 +8,7 @@
 const path = __builtins.get("path");
 const CORE = new Set([...__builtins.keys()].filter(__allowsBuiltin));
 const cache = new Map(); // resolved filename -> module
+const objectModules = new WeakSet();
 
 const EXTENSIONS = [".js", ".json", ".cjs", ".ts", ".cts", ".node"];
 
@@ -402,6 +403,7 @@ function loadViaHooks(module, filename) {
   // module.exports as its default, including non-JSON values and cycles.
   if (result.format === "object") {
     module.exports = result.exports;
+    objectModules.add(module);
     return true;
   }
   if (result.source == null) return false; // addon or builtin: extension dispatch handles it
@@ -898,6 +900,12 @@ async function runImportHooks(specifier, parentURL, importAttributes = {}) {
     : resolve(specifier, context);
   const {url, format} = resolved;
   if (typeof url !== "string") throw new TypeError("resolve hook must return a URL");
+  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
+  // Bun.plugin can supply an object with methods and cycles. Read the
+  // cached exports directly to avoid serializing it or running hooks twice.
+  const importObject = () => __importSource(key,
+    "export default globalThis.require.cache[" + JSON.stringify(key) + "].exports;");
+  if (objectModules.has(cache.get(key))) return importObject();
   const load = chainHooks("load", (name, ctx) => {
     const canonical = sources.has(name) ? name : fetchSource(name, parentURL, ctx.importAttributes).url;
     const {format, source} = sources.get(canonical);
@@ -907,7 +915,15 @@ async function runImportHooks(specifier, parentURL, importAttributes = {}) {
   const result = hooks.length
     ? await asyncChain(hooks, "load", load)(url, loadContext)
     : load(url, loadContext);
-  const key = sources.get(url)?.key ?? (url.startsWith("file://") ? fileUrlToPath(url) : url);
+  if (result.format === "object") {
+    const module = new Module(key);
+    module.filename = key;
+    module.exports = result.exports;
+    module.loaded = true;
+    objectModules.add(module);
+    cache.set(key, module);
+    return importObject();
+  }
   if (!["module", "builtin", "json", "text", "bytes"].includes(result.format)) {
     throw new TypeError("Unsupported loader format: " + result.format);
   }
