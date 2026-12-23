@@ -1874,6 +1874,13 @@ fn emit_code(
         if !ilayout.interruptible && matches!(op, Op::GetIter) {
             array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
         }
+        if polls[pc] && back_edges[pc].is_some() {
+            // A bounded search returns to the ordinary header. Controlled
+            // backedges target pcs[pc], including its cancellation poll.
+            if search::emit(&mut a, chunk, pc) {
+                a.helper_spflag(super::H_POLL, pc as u32, unwind);
+            }
+        }
         if let Some(jump) = back_edges[pc].filter(|_| !ilayout.interruptible) {
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)

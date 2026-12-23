@@ -1928,6 +1928,12 @@ pub fn compile(
         }
         // Probe once on entry. A failed guard must resume the original loop
         // without retrying on each backedge after partial progress.
+        if polls[pc] && latches[pc].is_some() {
+            // Keep retry_labels pointing at the poll for controlled searches.
+            if kernels::search::emit(&mut a, &kernels::Source(chunk), pc) {
+                emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+            }
+        }
         if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
             let source = kernels::Source(chunk);
             retry_labels[pc] = a.new_label();
