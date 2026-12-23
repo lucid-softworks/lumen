@@ -749,7 +749,15 @@ impl Runtime {
     /// Workers keep a referenced inbox task and poll for cooperative termination
     /// even when the channel has no messages and there is no timer deadline.
     pub fn run_worker_loop(&mut self, stop: &AtomicBool) {
-        self.drive_event_loop(Some(stop));
+        self.run_worker_loop_until(stop, |_| false);
+    }
+
+    fn run_worker_loop_until(
+        &mut self,
+        stop: &AtomicBool,
+        should_stop: impl FnMut(&mut Self) -> bool,
+    ) {
+        self.drive_event_loop(Some(stop), should_stop);
     }
 
     fn builtin_names(&mut self, property: &str) -> String {
@@ -826,7 +834,7 @@ impl Runtime {
 
     /// Run until no queued callbacks, jobs or referenced handles remain.
     pub fn run_to_completion(&mut self) {
-        self.drive_event_loop(None);
+        self.drive_event_loop(None, |_| false);
     }
 
     fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
@@ -835,7 +843,11 @@ impl Runtime {
             || stop.is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    fn drive_event_loop(&mut self, stop: Option<&AtomicBool>) {
+    fn drive_event_loop(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        mut should_stop: impl FnMut(&mut Self) -> bool,
+    ) {
         let mut first_turn = true;
         let mut callbacks = VecDeque::new();
         if self.stopped(stop) {
@@ -900,7 +912,7 @@ impl Runtime {
             if progressed {
                 continue;
             }
-            if self.idle() {
+            if self.stopped(stop) || self.idle() || should_stop(self) {
                 return;
             }
             // Only a timer, completion, signal or worker stop can wake us.
@@ -931,6 +943,10 @@ impl Runtime {
     }
 
     fn idle(&mut self) -> bool {
+        self.idle_with_tasks(TaskRegistry::has_ref_pending)
+    }
+
+    fn idle_with_tasks(&mut self, has_pending: impl FnOnce(&TaskRegistry) -> bool) -> bool {
         if self.engine.has_pending_jobs() {
             return false;
         }
@@ -944,9 +960,7 @@ impl Runtime {
         let timers_pending = state
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
-        let tasks_pending = state
-            .get::<TaskRegistry>()
-            .is_some_and(|r| r.has_ref_pending());
+        let tasks_pending = state.get::<TaskRegistry>().is_some_and(has_pending);
         let ports_pending = state.get::<lumen_node::PortRef>().is_some_and(|r| r.0);
         !callbacks_queued
             && !immediates_pending
