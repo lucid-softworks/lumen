@@ -10,6 +10,14 @@ const CASES: &[(&str, &str)] = &[
         "(function (x, undefined) { return x === undefined; })(void 0, 1)",
         "false",
     ),
+    (
+        "const f = function* undefined() { yield typeof undefined; }; f().next().value",
+        "function",
+    ),
+    (
+        "const f = function* named() { yield named; }; f().next().value === f",
+        "true",
+    ),
     ("(function (undefined) { return undefined; })(1)", "1"),
     ("(undefined => undefined)(2)", "2"),
     ("((a, undefined) => undefined)(0, 3)", "3"),

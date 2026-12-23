@@ -1362,6 +1362,9 @@ impl CaptureScan {
         if sc.self_referenced
             && (sc.self_shadowed
                 || (func.is_strict && sc.self_tail)
+                // A generator resumes after its call frame has gone away. LoadCallee
+                // would read the caller's frame (or panic if there is none).
+                || func.is_generator
                 || func.is_async
                 || func.is_arrow
                 || func.params.iter().any(|p| p.default.is_some())
