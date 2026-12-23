@@ -59,6 +59,12 @@ Object.defineProperty(CustomEvent.prototype, "detail", { enumerable: true });
 
 const dispatchingEvents = new WeakSet();
 
+function removeListenerAt(target, type, list, index) {
+  list[index].removed = true;
+  list.splice(index, 1);
+  if (type === "abort") updateAbortSignalRetention(target);
+}
+
 class EventTarget {
   constructor() {
     this._listeners = new Map();
@@ -86,14 +92,12 @@ class EventTarget {
   removeEventListener(type, callback, options = {}) {
     if (typeof options === "boolean") options = { capture: options };
     options = options && typeof options === "object" ? options : {};
-    const list = this._listeners.get(String(type));
+    const key = String(type);
+    const list = this._listeners.get(key);
     if (!list) return;
     const capture = !!options.capture;
     const i = list.findIndex((l) => l.callback === callback && l.capture === capture);
-    if (i >= 0) {
-      list[i].removed = true;
-      list.splice(i, 1);
-    }
+    if (i >= 0) removeListenerAt(this, key, list, i);
   }
   dispatchEvent(event) {
     if (!(event instanceof Event)) {
@@ -106,13 +110,14 @@ class EventTarget {
     try {
       event.target = this;
       event.currentTarget = this;
-      const list = this._listeners.get(event.type);
+      const type = event.type;
+      const list = this._listeners.get(type);
       if (list) {
         for (const entry of [...list]) {
           if (event._immediateStopped) break;
           if (entry.removed) continue;
           if (entry.once) {
-            this.removeEventListener(event.type, entry.callback, { capture: entry.capture });
+            removeListenerAt(this, type, list, list.indexOf(entry));
           }
           try {
             if (typeof entry.callback === "function") {
@@ -205,10 +210,6 @@ class AbortSignal extends EventTarget {
   }
   addEventListener(type, callback, options) {
     super.addEventListener(type, callback, options);
-    updateAbortSignalRetention(this);
-  }
-  removeEventListener(type, callback, options) {
-    super.removeEventListener(type, callback, options);
     updateAbortSignalRetention(this);
   }
   throwIfAborted() {

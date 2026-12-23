@@ -117,6 +117,10 @@ fn request_signal_keeps_abort_observers_but_releases_unobserved_signals() {
                 cleared.onabort = callback;
                 cleared.onabort = null;
                 refs.push(new WeakRef(cleared));
+                const spent = new Request(url, { signal: c.signal }).signal;
+                spent.addEventListener("abort", () => {}, { once: true });
+                spent.dispatchEvent(new Event("abort"));
+                refs.push(new WeakRef(spent));
                 const observed = new Request(url, { signal: c.signal }).signal;
                 observed.onabort = callback;
             })();
@@ -217,6 +221,37 @@ fn internal_abort_dispatch_ignores_instance_dispatch_event() {
             }
             "#,
             "request_signal_internal_dispatch.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn abort_dispatch_removes_once_listeners_without_calling_public_remove() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const c = new AbortController();
+            const follow = () => new Request("http://localhost/", { signal: c.signal }).signal;
+            const first = follow(), sibling = follow();
+            let sourceHits = 0, firstHits = 0, siblingHits = 0, synthetic = 0;
+            c.signal.addEventListener("abort", () => sourceHits++, { once: true });
+            first.addEventListener("abort", () => firstHits++, { once: true });
+            Object.defineProperty(first, "removeEventListener", {
+                get() { throw Error("dispatch read public removeEventListener"); }
+            });
+            sibling.addEventListener("abort", () => siblingHits++);
+            c.abort(42);
+            c.abort(84);
+            if (sourceHits !== 1 || firstHits !== 1 || siblingHits !== 1 || sibling.reason !== 42) {
+                throw Error("incorrect abort delivery");
+            }
+            first.addEventListener("abort", () => synthetic++);
+            first.dispatchEvent(new Event("abort"));
+            if (firstHits !== 1 || synthetic !== 1 || siblingHits !== 1) {
+                throw Error("incorrect synthetic delivery");
+            }
+            "#,
+            "abort_once_internal_removal.mjs",
         )
         .unwrap();
 }
