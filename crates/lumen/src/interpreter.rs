@@ -4620,7 +4620,16 @@ impl Interp {
             // the write fails — a silent no-op in sloppy mode, a TypeError in strict mode.
             _ => {
                 let proto = match base {
-                    Value::Str(_) => Some(self.string_proto.clone()),
+                    Value::Str(s) => {
+                        // The string wrapper's own read-only properties shadow inherited setters.
+                        if key == "length"
+                            || crate::value::canonical_index(key)
+                                .is_some_and(|idx| (idx as usize) < self.str_len(s))
+                        {
+                            return Ok(false);
+                        }
+                        Some(self.string_proto.clone())
+                    }
                     Value::Num(_) => Some(self.number_proto.clone()),
                     Value::Bool(_) => Some(self.boolean_proto.clone()),
                     Value::Sym(_) => Some(self.symbol_proto.clone()),
