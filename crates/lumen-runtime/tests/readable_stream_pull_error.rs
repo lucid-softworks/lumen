@@ -172,3 +172,36 @@ fn enqueue_invalidates_the_byob_request_it_fulfills() {
         assert.deepStrictEqual([calls, most], [2, 1]);
     "#);
 }
+
+#[test]
+fn saved_byob_views_cannot_overwrite_delivered_bytes() {
+    run(r#"
+        for (const how of ["enqueue", "respond", "respondWithNewView"]) {
+            let saved;
+            const reader = new ReadableStream({
+                type: "bytes",
+                async pull(c) {
+                    const request = c.byobRequest;
+                    saved = request.view;
+                    if (how === "enqueue") c.enqueue(Uint8Array.of(7));
+                    else {
+                        saved[0] = 7;
+                        if (how === "respond") request.respond(1);
+                        else request.respondWithNewView(saved.subarray(0, 1));
+                    }
+                    await Promise.resolve();
+                    saved[0] = 9;
+                },
+            }).getReader({ mode: "byob" });
+            const input = new Uint8Array(new ArrayBuffer(4), 1, 2);
+            const pending = reader.read(input);
+            assert.strictEqual(input.buffer.byteLength, 0);
+            const { value } = await pending;
+            await new Promise(resolve => setTimeout(resolve, 5));
+            assert.strictEqual(saved.buffer.byteLength, 0);
+            assert.strictEqual(value.byteOffset, 1);
+            assert.strictEqual(value.byteLength, 1);
+            assert.strictEqual(value[0], 7);
+        }
+    "#);
+}
