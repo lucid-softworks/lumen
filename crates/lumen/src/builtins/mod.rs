@@ -6914,14 +6914,14 @@ fn install_iterator(it: &mut Interp) {
             v.filter(|v| !matches!(v, Value::Undefined))
         }
         it.def_method(&wrap_proto, "next", 0, |i, this, _a| {
-            let Some(iter) = wrap_slot(&this, "__wrap_iter") else {
+            let Some(iter) = wrap_slot(&this, "#\0wrap_iter") else {
                 return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
             };
-            let nx = wrap_slot(&this, "__wrap_next").unwrap_or(Value::Undefined);
+            let nx = wrap_slot(&this, "#\0wrap_next").unwrap_or(Value::Undefined);
             ab(i.call(nx, iter, &[]))
         });
         it.def_method(&wrap_proto, "return", 0, |i, this, _a| {
-            let Some(iter) = wrap_slot(&this, "__wrap_iter") else {
+            let Some(iter) = wrap_slot(&this, "#\0wrap_iter") else {
                 return Err(i.make_error("TypeError", "return called on an incompatible receiver"));
             };
             // GetMethod(iterator, "return"); its result is returned as-is.
@@ -7010,8 +7010,8 @@ fn install_iterator(it: &mut Interp) {
                 .get("%WrapForValidIteratorPrototype%")
                 .cloned(),
         );
-        set_builtin(&obj, "__wrap_iter", iter);
-        set_builtin(&obj, "__wrap_next", next);
+        set_internal(&obj, "#\0wrap_iter", iter);
+        set_internal(&obj, "#\0wrap_next", next);
         Ok(Value::Obj(obj))
     });
     it.def_method(&ctor, "zip", 1, |i, _t, a| iterator_zip(i, a, false));
@@ -7037,14 +7037,14 @@ fn install_iterator(it: &mut Interp) {
             methods.push(m);
         }
         let obj = Object::new(i.extra_protos.get("%IteratorHelperPrototype%").cloned());
-        set_builtin(&obj, "__cc_items", i.make_array(items));
-        set_builtin(&obj, "__cc_methods", i.make_array(methods));
-        set_builtin(&obj, "__cc_idx", Value::Num(0.0));
-        set_builtin(&obj, "__ih_kind", Value::str("concat"));
-        set_builtin(&obj, "__ih_done", Value::Bool(false));
+        set_internal(&obj, "#\0cc_items", i.make_array(items));
+        set_internal(&obj, "#\0cc_methods", i.make_array(methods));
+        set_internal(&obj, "#\0cc_idx", Value::Num(0.0));
+        set_internal(&obj, "#\0ih_kind", Value::str("concat"));
+        set_internal(&obj, "#\0ih_done", Value::Bool(false));
         // The active source is opened lazily and replaced as each input finishes.
-        set_builtin(&obj, "__ih_src", Value::Undefined);
-        set_builtin(&obj, "__ih_next", Value::Undefined);
+        set_internal(&obj, "#\0ih_src", Value::Undefined);
+        set_internal(&obj, "#\0ih_next", Value::Undefined);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -7667,51 +7667,54 @@ fn make_iter_helper(
     let obj = Object::new(proto);
     // GetIteratorDirect: read the source's `next` method exactly once, now.
     let next = ab(i.get_member(&source, "next"))?;
-    set_builtin(&obj, "__ih_next", next);
-    set_builtin(&obj, "__ih_src", source);
-    set_builtin(&obj, "__ih_kind", Value::str(kind));
-    set_builtin(&obj, "__ih_fn", f.clone());
+    set_internal(&obj, "#\0ih_next", next);
+    set_internal(&obj, "#\0ih_src", source);
+    set_internal(&obj, "#\0ih_kind", Value::str(kind));
+    set_internal(&obj, "#\0ih_fn", f.clone());
     if kind == "windows" {
-        set_internal(&obj, "__ih_partial", Value::Bool(allow_partial));
-        set_internal(&obj, "__ih_tail", Value::Undefined);
+        set_internal(&obj, "#\0ih_partial", Value::Bool(allow_partial));
+        set_internal(&obj, "#\0ih_tail", Value::Undefined);
     }
     if let Some(n) = limit {
-        set_builtin(&obj, "__ih_n", Value::Num(n));
-        set_builtin(&obj, "__ih_started", Value::Bool(false));
+        set_internal(&obj, "#\0ih_n", Value::Num(n));
+        set_internal(&obj, "#\0ih_started", Value::Bool(false));
     }
-    set_builtin(&obj, "__ih_count", Value::Num(0.0));
-    set_builtin(&obj, "__ih_done", Value::Bool(false));
+    set_internal(&obj, "#\0ih_count", Value::Num(0.0));
+    set_internal(&obj, "#\0ih_done", Value::Bool(false));
     Ok(Value::Obj(obj))
 }
 
 /// %IteratorHelperPrototype%.return: closes the underlying iterator once.
 fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("__ih_kind")) {
+    if matches!(&this, Value::Obj(o) if o.borrow().props.contains("#\0zip_iters")) {
+        return zip_return(i, this);
+    }
+    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("#\0ih_kind")) {
         return Err(i.make_error("TypeError", "return called on an incompatible receiver"));
     }
-    let running = ab(i.get_member(&this, "__ih_running"))?;
+    let running = helper_slot(&this, "#\0ih_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "iterator helper is already running"));
     }
-    let done = ab(i.get_member(&this, "__ih_done"))?;
+    let done = helper_slot(&this, "#\0ih_done");
     if !i.to_boolean(&done) {
         let o = this.as_obj().unwrap().clone();
-        let started = ab(i.get_member(&this, "__ih_gstarted"))?;
+        let started = helper_slot(&this, "#\0ih_gstarted");
         let started = i.to_boolean(&started);
         if started {
             // Suspended at a yield: the close runs in the executing state.
-            set_internal(&o, "__ih_running", Value::Bool(true));
+            set_internal(&o, "#\0ih_running", Value::Bool(true));
         } else {
             // Suspended-start: the generator completes before the close.
-            set_internal(&o, "__ih_done", Value::Bool(true));
+            set_internal(&o, "#\0ih_done", Value::Bool(true));
         }
         let res = (|i: &mut Interp| -> Result<(), Value> {
             // A helper suspended inside a flatMap inner iterator closes it first.
-            let inner = ab(i.get_member(&this, "__ih_inner"))?;
+            let inner = helper_slot(&this, "#\0ih_inner");
             if matches!(inner, Value::Obj(_)) {
                 ab(i.iterator_close_normal(&inner))?;
             }
-            let src = ab(i.get_member(&this, "__ih_src"))?;
+            let src = helper_slot(&this, "#\0ih_src");
             // A concat helper returned before its first next() has no open source.
             if !matches!(src, Value::Undefined) {
                 ab(i.iterator_close_normal(&src))?;
@@ -7719,8 +7722,8 @@ fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value
             Ok(())
         })(i);
         if started {
-            set_internal(&o, "__ih_running", Value::Bool(false));
-            set_internal(&o, "__ih_done", Value::Bool(true));
+            set_internal(&o, "#\0ih_running", Value::Bool(false));
+            set_internal(&o, "#\0ih_done", Value::Bool(true));
         }
         res?;
     }
@@ -7752,6 +7755,14 @@ fn iterator_proto_weird_set(
         }
         _ => Err(i.make_error("TypeError", "cannot create property on a primitive")),
     }
+}
+
+/// Read an iterator helper's internal slot, or undefined. Slots use private element keys, which
+/// reflection and proxies never see, and the prototype chain is not consulted.
+fn helper_slot(this: &Value, key: &str) -> Value {
+    this.as_obj()
+        .and_then(|o| o.borrow().props.get(key).map(|p| p.value()))
+        .unwrap_or(Value::Undefined)
 }
 
 fn iter_result(i: &mut Interp, value: Value, done: bool) -> Value {
@@ -7942,56 +7953,19 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
             .or_else(|| i.extra_protos.get("%IteratorPrototype%"))
             .cloned(),
     );
-    set_builtin(&obj, "__zip_iters", i.make_array(iters));
-    set_builtin(&obj, "__zip_nexts", i.make_array(nexts));
-    set_builtin(
+    set_internal(&obj, "#\0zip_iters", i.make_array(iters));
+    set_internal(&obj, "#\0zip_nexts", i.make_array(nexts));
+    set_internal(
         &obj,
-        "__zip_state",
+        "#\0zip_state",
         i.make_array(vec![Value::Bool(false); n_iters]),
     );
-    set_builtin(&obj, "__zip_mode", Value::from_string(mode.clone()));
-    set_builtin(&obj, "__zip_pad", i.make_array(padding));
-    set_builtin(&obj, "__zip_finished", Value::Bool(false));
+    set_internal(&obj, "#\0zip_mode", Value::from_string(mode.clone()));
+    set_internal(&obj, "#\0zip_pad", i.make_array(padding));
+    set_internal(&obj, "#\0zip_finished", Value::Bool(false));
     if keyed {
         let karr = i.make_array(keys.into_iter().map(Value::from_string).collect());
-        set_builtin(&obj, "__zip_keys", karr);
-    }
-    i.def_method(&obj, "next", 0, zip_next);
-    // return(): close every still-open input in reverse order; the close runs in the executing
-    // state, and the first close error wins (later ones are swallowed).
-    i.def_method(&obj, "return", 0, |i, this, _a| {
-        let finished = ab(i.get_member(&this, "__zip_finished"))?;
-        if i.to_boolean(&finished) {
-            return Ok(iter_result(i, Value::Undefined, true));
-        }
-        let running = ab(i.get_member(&this, "__zip_running"))?;
-        if i.to_boolean(&running) {
-            return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
-        }
-        let o = this.as_obj().unwrap().clone();
-        let started = ab(i.get_member(&this, "__zip_started"))?;
-        let res = if i.to_boolean(&started) {
-            // Suspended at a yield: the close runs in the executing state and the
-            // generator completes afterwards.
-            set_internal(&o, "__zip_running", Value::Bool(true));
-            let res = zip_close_open(i, &this, None);
-            set_internal(&o, "__zip_running", Value::Bool(false));
-            set_internal(&o, "__zip_finished", Value::Bool(true));
-            res
-        } else {
-            // Suspended-start: the generator completes first, then the inputs close
-            // (reentrant next/return during the close see the completed state).
-            set_internal(&o, "__zip_finished", Value::Bool(true));
-            zip_close_open(i, &this, None)
-        };
-        res?;
-        Ok(iter_result(i, Value::Undefined, true))
-    });
-    if let Some(sym) = i.iterator_sym.clone() {
-        let itf = i.make_native("[Symbol.iterator]", 0, return_this);
-        obj.borrow_mut()
-            .props
-            .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(itf)));
+        set_internal(&obj, "#\0zip_keys", karr);
     }
     Ok(Value::Obj(obj))
 }
@@ -8047,8 +8021,8 @@ fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
 /// error (`err`) all close errors are swallowed and the pending error is returned; on a normal
 /// completion the first close error wins (later closes still run but are swallowed).
 fn zip_close_open(i: &mut Interp, this: &Value, err: Option<Value>) -> Result<(), Value> {
-    let iters = ab(i.get_member(this, "__zip_iters"))?;
-    let state = ab(i.get_member(this, "__zip_state"))?;
+    let iters = helper_slot(this, "#\0zip_iters");
+    let state = helper_slot(this, "#\0zip_state");
     let n = match &iters {
         Value::Obj(o) => i.array_length(o),
         _ => 0,
@@ -8073,23 +8047,54 @@ fn zip_close_open(i: &mut Interp, this: &Value, err: Option<Value>) -> Result<()
     }
 }
 
-fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    // GeneratorValidate: re-entering the running zip iterator throws.
-    let running = ab(i.get_member(&this, "__zip_running"))?;
+/// %IteratorHelperPrototype%.return for zip: close every still-open input in reverse order. The
+/// close runs in the executing state, and the first close error wins (later ones are swallowed).
+fn zip_return(i: &mut Interp, this: Value) -> Result<Value, Value> {
+    let finished = helper_slot(&this, "#\0zip_finished");
+    if i.to_boolean(&finished) {
+        return Ok(iter_result(i, Value::Undefined, true));
+    }
+    let running = helper_slot(&this, "#\0zip_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
     }
-    let finished = ab(i.get_member(&this, "__zip_finished"))?;
+    let o = this.as_obj().unwrap().clone();
+    let started = helper_slot(&this, "#\0zip_started");
+    let res = if i.to_boolean(&started) {
+        // Suspended at a yield: the close runs in the executing state and the
+        // generator completes afterwards.
+        set_internal(&o, "#\0zip_running", Value::Bool(true));
+        let res = zip_close_open(i, &this, None);
+        set_internal(&o, "#\0zip_running", Value::Bool(false));
+        set_internal(&o, "#\0zip_finished", Value::Bool(true));
+        res
+    } else {
+        // Suspended-start: the generator completes first, then the inputs close
+        // (reentrant next/return during the close see the completed state).
+        set_internal(&o, "#\0zip_finished", Value::Bool(true));
+        zip_close_open(i, &this, None)
+    };
+    res?;
+    Ok(iter_result(i, Value::Undefined, true))
+}
+
+fn zip_next(i: &mut Interp, this: Value) -> Result<Value, Value> {
+    // GeneratorValidate: re-entering the running zip iterator throws.
+    let running = helper_slot(&this, "#\0zip_running");
+    if i.to_boolean(&running) {
+        return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
+    }
+    let finished = helper_slot(&this, "#\0zip_finished");
     if i.to_boolean(&finished) {
         return Ok(iter_result(i, Value::Undefined, true));
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     };
-    set_internal(&o, "__zip_started", Value::Bool(true));
-    set_internal(&o, "__zip_running", Value::Bool(true));
+    set_internal(&o, "#\0zip_started", Value::Bool(true));
+    set_internal(&o, "#\0zip_running", Value::Bool(true));
     let res = zip_step(i, this);
-    set_internal(&o, "__zip_running", Value::Bool(false));
+    set_internal(&o, "#\0zip_running", Value::Bool(false));
     let done = match &res {
         Err(_) => true,
         Ok(r) => matches!(r, Value::Obj(ro) if matches!(
@@ -8098,18 +8103,18 @@ fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
         )),
     };
     if done {
-        set_internal(&o, "__zip_finished", Value::Bool(true));
+        set_internal(&o, "#\0zip_finished", Value::Bool(true));
     }
     res
 }
 
 /// One lockstep round of the zip closure.
 fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let iters = ab(i.get_member(&this, "__zip_iters"))?;
-    let nexts = ab(i.get_member(&this, "__zip_nexts"))?;
-    let state = ab(i.get_member(&this, "__zip_state"))?;
-    let pad = ab(i.get_member(&this, "__zip_pad"))?;
-    let mode_v = ab(i.get_member(&this, "__zip_mode"))?;
+    let iters = helper_slot(&this, "#\0zip_iters");
+    let nexts = helper_slot(&this, "#\0zip_nexts");
+    let state = helper_slot(&this, "#\0zip_state");
+    let pad = helper_slot(&this, "#\0zip_pad");
+    let mode_v = helper_slot(&this, "#\0zip_mode");
     let mode = ab(i.to_string(&mode_v))?.to_string();
     let n = match &iters {
         Value::Obj(o) => i.array_length(o),
@@ -8211,7 +8216,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
         }
     }
     // finishResults: zip yields an Array; zipKeyed a null-prototype object keyed like the input.
-    let keys = ab(i.get_member(&this, "__zip_keys"))?;
+    let keys = helper_slot(&this, "#\0zip_keys");
     let result = if matches!(keys, Value::Obj(_)) {
         let o = Object::new(None);
         for (j, v) in values.into_iter().enumerate() {
@@ -8234,12 +8239,12 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 /// `Iterator.concat`'s iterator: opens each captured iterable in order and yields its values.
 fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     loop {
-        let cur = ab(i.get_member(&this, "__ih_src"))?;
+        let cur = helper_slot(&this, "#\0ih_src");
         if matches!(cur, Value::Undefined) {
             // Open the next item's iterator (or finish).
-            let idx = ab(i.get_member(&this, "__cc_idx"))?;
+            let idx = helper_slot(&this, "#\0cc_idx");
             let idx = ab(i.to_number(&idx))? as usize;
-            let methods = ab(i.get_member(&this, "__cc_methods"))?;
+            let methods = helper_slot(&this, "#\0cc_methods");
             let mlen = match &methods {
                 Value::Obj(o) => i.array_length(o),
                 _ => 0,
@@ -8247,7 +8252,7 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             if idx >= mlen {
                 return Ok(iter_result(i, Value::Undefined, true));
             }
-            let items = ab(i.get_member(&this, "__cc_items"))?;
+            let items = helper_slot(&this, "#\0cc_items");
             let item = ab(i.get_member(&items, &idx.to_string()))?;
             let method = ab(i.get_member(&methods, &idx.to_string()))?;
             let iter = ab(i.call(method, item, &[]))?;
@@ -8255,19 +8260,19 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 return Err(i.make_error("TypeError", "@@iterator did not return an object"));
             }
             let next = ab(i.get_member(&iter, "next"))?;
-            set_internal(this.as_obj().unwrap(), "__ih_src", iter);
-            set_internal(this.as_obj().unwrap(), "__ih_next", next);
+            set_internal(this.as_obj().unwrap(), "#\0ih_src", iter);
+            set_internal(this.as_obj().unwrap(), "#\0ih_next", next);
             set_internal(
                 this.as_obj().unwrap(),
-                "__cc_idx",
+                "#\0cc_idx",
                 Value::Num((idx + 1) as f64),
             );
         }
-        let cur = ab(i.get_member(&this, "__ih_src"))?;
-        let next = ab(i.get_member(&this, "__ih_next"))?;
+        let cur = helper_slot(&this, "#\0ih_src");
+        let next = helper_slot(&this, "#\0ih_next");
         match step_iter_with(i, &cur, &next)? {
             Some(v) => return Ok(iter_result(i, v, false)),
-            None => set_internal(this.as_obj().unwrap(), "__ih_src", Value::Undefined),
+            None => set_internal(this.as_obj().unwrap(), "#\0ih_src", Value::Undefined),
         }
     }
 }
@@ -8304,27 +8309,29 @@ fn get_iterator_flattenable(
 fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     // Brand check: only real iterator-helper objects carry the [[UnderlyingIterator]] slots (a
     // generator also inherits from %IteratorPrototype% but must be rejected here).
-    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("__ih_kind") || o.borrow().props.contains("__zip_iters"))
-    {
+    if matches!(&this, Value::Obj(o) if o.borrow().props.contains("#\0zip_iters")) {
+        return zip_next(i, this);
+    }
+    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("#\0ih_kind")) {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     }
     // GeneratorValidate: re-entering a running helper throws.
-    let running = ab(i.get_member(&this, "__ih_running"))?;
+    let running = helper_slot(&this, "#\0ih_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "iterator helper is already running"));
     }
     // A helper that has already finished stays done (and never re-touches the source).
-    let done = ab(i.get_member(&this, "__ih_done"))?;
+    let done = helper_slot(&this, "#\0ih_done");
     if i.to_boolean(&done) {
         return Ok(iter_result(i, Value::Undefined, true));
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     };
-    set_internal(&o, "__ih_gstarted", Value::Bool(true));
-    set_internal(&o, "__ih_running", Value::Bool(true));
+    set_internal(&o, "#\0ih_gstarted", Value::Bool(true));
+    set_internal(&o, "#\0ih_running", Value::Bool(true));
     let res = iter_helper_step(i, this);
-    set_internal(&o, "__ih_running", Value::Bool(false));
+    set_internal(&o, "#\0ih_running", Value::Bool(false));
     // Any completion — a done result or a throw — moves the helper to the completed state.
     let finished = match &res {
         Err(_) => true,
@@ -8334,21 +8341,21 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         )),
     };
     if finished {
-        set_internal(&o, "__ih_done", Value::Bool(true));
+        set_internal(&o, "#\0ih_done", Value::Bool(true));
     }
     res
 }
 
 fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let kind_v = ab(i.get_member(&this, "__ih_kind"))?;
+    let kind_v = helper_slot(&this, "#\0ih_kind");
     let kind = ab(i.to_string(&kind_v))?;
     if &*kind == "concat" {
         return concat_step(i, this);
     }
-    let src = ab(i.get_member(&this, "__ih_src"))?;
-    let inext = ab(i.get_member(&this, "__ih_next"))?;
-    let f = ab(i.get_member(&this, "__ih_fn"))?;
-    let count_v = ab(i.get_member(&this, "__ih_count"))?;
+    let src = helper_slot(&this, "#\0ih_src");
+    let inext = helper_slot(&this, "#\0ih_next");
+    let f = helper_slot(&this, "#\0ih_fn");
+    let count_v = helper_slot(&this, "#\0ih_count");
     let count = ab(i.to_number(&count_v))?;
     match &*kind {
         "map" => match step_iter_with(i, &src, &inext)? {
@@ -8363,7 +8370,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 };
                 set_internal(
                     this.as_obj().unwrap(),
-                    "__ih_count",
+                    "#\0ih_count",
                     Value::Num(count + 1.0),
                 );
                 Ok(iter_result(i, mv, false))
@@ -8388,7 +8395,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         };
                         k += 1.0;
                         if i.to_boolean(&r) {
-                            set_internal(this.as_obj().unwrap(), "__ih_count", Value::Num(k));
+                            set_internal(this.as_obj().unwrap(), "#\0ih_count", Value::Num(k));
                             return Ok(iter_result(i, v, false));
                         }
                     }
@@ -8396,16 +8403,16 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             }
         }
         "take" => {
-            let nv = ab(i.get_member(&this, "__ih_n"))?;
+            let nv = helper_slot(&this, "#\0ih_n");
             let n = ab(i.to_number(&nv))?;
             if count >= n {
-                set_internal(this.as_obj().unwrap(), "__ih_done", Value::Bool(true));
+                set_internal(this.as_obj().unwrap(), "#\0ih_done", Value::Bool(true));
                 ab(i.iterator_close_normal(&src))?;
                 return Ok(iter_result(i, Value::Undefined, true));
             }
             set_internal(
                 this.as_obj().unwrap(),
-                "__ih_count",
+                "#\0ih_count",
                 Value::Num(count + 1.0),
             );
             match step_iter_with(i, &src, &inext)? {
@@ -8421,19 +8428,19 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             let mut group = Vec::new();
             let mut partial = !windows;
             if windows {
-                let tail = ab(i.get_member(&this, "__ih_tail"))?;
+                let tail = helper_slot(&this, "#\0ih_tail");
                 if let Value::Obj(_) = tail {
-                    set_internal(obj, "__ih_tail", Value::Undefined);
+                    set_internal(obj, "#\0ih_tail", Value::Undefined);
                     group = create_list_from_array_like(i, &tail)?;
                 } else {
                     // Only a source shorter than the first window can yield a partial.
-                    partial = matches!(ab(i.get_member(&this, "__ih_partial"))?, Value::Bool(true));
+                    partial = matches!(helper_slot(&this, "#\0ih_partial"), Value::Bool(true));
                 }
             }
             // Grow as values arrive, even for sizes up to 2^32 - 1.
             while group.len() < size {
                 let Some(value) = step_iter_with(i, &src, &inext)? else {
-                    set_internal(obj, "__ih_done", Value::Bool(true));
+                    set_internal(obj, "#\0ih_done", Value::Bool(true));
                     if !partial || group.is_empty() {
                         return Ok(iter_result(i, Value::Undefined, true));
                     }
@@ -8442,28 +8449,28 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 group.push(value);
             }
             if windows && group.len() == size && size > 1 {
-                set_internal(obj, "__ih_tail", i.make_array(group[1..].to_vec()));
+                set_internal(obj, "#\0ih_tail", i.make_array(group[1..].to_vec()));
             }
             let array = i.make_array(group);
             Ok(iter_result(i, array, false))
         }
         "drop" => {
-            let started_v = ab(i.get_member(&this, "__ih_started"))?;
+            let started_v = helper_slot(&this, "#\0ih_started");
             let started = i.to_boolean(&started_v);
             if !started {
-                let nv = ab(i.get_member(&this, "__ih_n"))?;
+                let nv = helper_slot(&this, "#\0ih_n");
                 let n = ab(i.to_number(&nv))? as usize;
                 for _ in 0..n {
                     if step_result_with(i, &src, &inext)?.is_none() {
                         // Exhausted while skipping: the helper completes here — no further
                         // step of the underlying iterator.
                         let o = this.as_obj().unwrap();
-                        set_internal(o, "__ih_started", Value::Bool(true));
-                        set_internal(o, "__ih_done", Value::Bool(true));
+                        set_internal(o, "#\0ih_started", Value::Bool(true));
+                        set_internal(o, "#\0ih_done", Value::Bool(true));
                         return Ok(iter_result(i, Value::Undefined, true));
                     }
                 }
-                set_internal(this.as_obj().unwrap(), "__ih_started", Value::Bool(true));
+                set_internal(this.as_obj().unwrap(), "#\0ih_started", Value::Bool(true));
             }
             match step_iter_with(i, &src, &inext)? {
                 None => Ok(iter_result(i, Value::Undefined, true)),
@@ -8474,13 +8481,13 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             let mut c = count;
             loop {
                 // Drain the active inner iterator first (lazily — it may be infinite).
-                let inner = ab(i.get_member(&this, "__ih_inner"))?;
+                let inner = helper_slot(&this, "#\0ih_inner");
                 if matches!(inner, Value::Obj(_)) {
-                    let inext = ab(i.get_member(&this, "__ih_inner_next"))?;
+                    let inext = helper_slot(&this, "#\0ih_inner_next");
                     match step_iter_with(i, &inner, &inext) {
                         Ok(Some(v)) => return Ok(iter_result(i, v, false)),
                         Ok(None) => {
-                            set_internal(this.as_obj().unwrap(), "__ih_inner", Value::Undefined);
+                            set_internal(this.as_obj().unwrap(), "#\0ih_inner", Value::Undefined);
                             continue;
                         }
                         Err(e) => {
@@ -8503,7 +8510,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                             }
                         };
                         c += 1.0;
-                        set_internal(this.as_obj().unwrap(), "__ih_count", Value::Num(c));
+                        set_internal(this.as_obj().unwrap(), "#\0ih_count", Value::Num(c));
                         // GetIteratorFlattenable (reject primitives), fetching `next` once.
                         let opened = (|i: &mut Interp| -> Result<(Value, Value), Value> {
                             let it = get_iterator_flattenable(i, &mapped, false)?;
@@ -8512,8 +8519,8 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         })(i);
                         match opened {
                             Ok((it, n)) => {
-                                set_internal(this.as_obj().unwrap(), "__ih_inner", it);
-                                set_internal(this.as_obj().unwrap(), "__ih_inner_next", n);
+                                set_internal(this.as_obj().unwrap(), "#\0ih_inner", it);
+                                set_internal(this.as_obj().unwrap(), "#\0ih_inner_next", n);
                             }
                             Err(e) => {
                                 i.iterator_close(&src);
