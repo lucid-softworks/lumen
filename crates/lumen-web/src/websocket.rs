@@ -10,13 +10,12 @@
 //! fires the socket's JS dispatch (`"open"`), and arms a reader task. Each reader task blocks
 //! until ONE complete message (transparently answering pings and swallowing pongs), returns it as
 //! a completion — which re-arms the next read — and carries the fragmentation-capable reader back
-//! and forth by value. Sends/closes write on the loop thread under a per-socket write mutex (a
-//! write timeout bounds a stalled peer; real backpressure handling is future work, matching the
-//! server's v1 notes).
+//! and forth by value. A bounded per-socket FIFO feeds a writer thread so stalled
+//! peers cannot block JavaScript or interleave frames.
 //!
 //! ## What's intentionally missing (v1)
 //! - **permessage-deflate** and other extensions (`extensions` is always `""`).
-//! - **Backpressure**: `send` writes synchronously; `bufferedAmount` is 0 once `send` returns.
+//! - The JS `bufferedAmount` counter does not yet expose the native queue.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
@@ -31,7 +30,7 @@ use crate::sha1::sha1;
 use crate::url;
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/// Bound reads/writes so a dead peer can't pin a pool worker (reads) or the loop (writes).
+/// Bound reads/writes so a dead peer can't pin a pool worker (reads) or a writer thread.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Message size cap (mirrors the HTTP body cap); exceeding it fails the connection with 1009.
 const MAX_MESSAGE: usize = 32 << 20;
@@ -238,9 +237,58 @@ impl Write for SharedStream {
     }
 }
 
+// The event loop never takes the stream mutex. One writer serializes complete
+// frames, including pongs and the close handshake, even across partial writes.
+#[derive(Clone)]
+struct FrameWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    socket: Arc<TcpStream>,
+}
+
+impl FrameWriter {
+    fn start(mut stream: SharedStream, socket: TcpStream) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        let writer = Self {
+            tx,
+            pending: Arc::default(),
+            socket: Arc::new(socket),
+        };
+        let pending = writer.pending.clone();
+        let socket = writer.socket.clone();
+        std::thread::Builder::new()
+            .name("lumen-ws-write".into())
+            .spawn(move || {
+                for frame in rx {
+                    let result = stream.write_all(&frame);
+                    pending.fetch_sub(frame.len(), Ordering::Relaxed);
+                    if result.is_err() {
+                        // Wake the reader so the existing IO error path notifies JS.
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                }
+            })?;
+        Ok(writer)
+    }
+
+    fn enqueue(&self, frame: Vec<u8>) -> bool {
+        let len = frame.len();
+        // Bound both many tiny frames and a few large frames. A saturated
+        // socket must fail rather than silently skip a frame in the stream.
+        let before = self.pending.fetch_add(len, Ordering::Relaxed);
+        if before.saturating_add(len) <= 2 * MAX_MESSAGE && self.tx.try_send(frame).is_ok() {
+            return true;
+        }
+        self.pending.fetch_sub(len, Ordering::Relaxed);
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        false
+    }
+}
+
 pub(crate) struct WsReader {
     stream: BufReader<SharedStream>,
-    writer: SharedStream,
+    writer: FrameWriter,
     mask_seed: u64,
     /// true = we are the CLIENT end (mask outgoing pongs); false = server end (never mask).
     masked: bool,
@@ -273,9 +321,9 @@ impl WsReader {
                     } else {
                         encode_frame_unmasked(0xA, &frame.payload)
                     };
-                    self.writer
-                        .write_all(&pong)
-                        .map_err(|e| WsError::Io(e.to_string()))?;
+                    if !self.writer.enqueue(pong) {
+                        return Err(WsError::Io("WebSocket writer unavailable".into()));
+                    }
                 }
                 0xA => {} // unsolicited pong: ignore (§5.5.3)
                 0x8 => {
@@ -340,7 +388,7 @@ pub(crate) struct WsRegistry {
 
 struct WsEntry {
     /// Write half; `None` until the handshake completes.
-    writer: Option<SharedStream>,
+    writer: Option<FrameWriter>,
     /// One close frame ever goes out (ours or the echo of theirs).
     close_sent: Arc<AtomicBool>,
     /// Stops the read re-arm after close/error delivery.
@@ -358,7 +406,8 @@ struct ConnectResult {
 }
 
 struct ConnectedSocket {
-    stream: Box<dyn WsStream>,
+    reader: SharedStream,
+    writer: FrameWriter,
     protocol: String,
 }
 
@@ -452,6 +501,7 @@ fn handshake(u: &url::Url, key: &str, protocols: &str) -> Result<ConnectedSocket
     tcp.set_nodelay(true).ok();
     tcp.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
     tcp.set_read_timeout(Some(Duration::from_millis(100))).ok();
+    let shutdown = tcp.try_clone().map_err(|e| e.to_string())?;
     let mut stream: Box<dyn WsStream> = if u.scheme == "wss" {
         Box::new(lumen_tls::TlsStream::connect(tcp, host)?)
     } else {
@@ -529,7 +579,21 @@ fn handshake(u: &url::Url, key: &str, protocols: &str) -> Result<ConnectedSocket
             "server selected unrequested subprotocol '{protocol}'"
         ));
     }
-    Ok(ConnectedSocket { stream, protocol })
+    let stream = SharedStream(Arc::new(Mutex::new(stream)));
+    // TLS needs the same session in both directions. Plain TCP can read
+    // independently even when the peer has stopped accepting writes.
+    let reader = if u.scheme == "wss" {
+        stream.clone()
+    } else {
+        let read_half = shutdown.try_clone().map_err(|e| e.to_string())?;
+        SharedStream(Arc::new(Mutex::new(Box::new(read_half))))
+    };
+    let writer = FrameWriter::start(stream, shutdown).map_err(|e| e.to_string())?;
+    Ok(ConnectedSocket {
+        reader,
+        writer,
+        protocol,
+    })
 }
 
 fn decode_connect(
@@ -548,8 +612,11 @@ fn decode_connect(
                 Value::from_string(msg),
             ])
         }
-        Ok(ConnectedSocket { stream, protocol }) => {
-            let writer = SharedStream(Arc::new(Mutex::new(stream)));
+        Ok(ConnectedSocket {
+            reader,
+            writer,
+            protocol,
+        }) => {
             let mask_seed = {
                 let reg = ws_registry(ctx);
                 let Some(entry) = reg.socks.get_mut(&id) else {
@@ -559,7 +626,7 @@ fn decode_connect(
                 entry.mask_seed
             };
             let reader = WsReader {
-                stream: BufReader::new(writer.clone()),
+                stream: BufReader::new(reader),
                 writer,
                 mask_seed,
                 masked: true,
@@ -633,8 +700,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
                     } else {
                         encode_frame_unmasked(0x8, &payload)
                     };
-                    let mut writer = w.clone();
-                    let _ = writer.write_all(&frame);
+                    w.enqueue(frame);
                 }
             }
             Ok(vec![
@@ -654,8 +720,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
                     } else {
                         encode_frame_unmasked(0x8, &payload)
                     };
-                    let mut writer = w.clone();
-                    let _ = writer.write_all(&frame);
+                    w.enqueue(frame);
                 }
             }
             Ok(vec![
@@ -674,7 +739,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     }
 }
 
-/// `__ws.send(id, stringOrBytes)` — encodes and writes one masked data frame on the loop thread.
+/// `__ws.send(id, stringOrBytes)` — queue one data frame without waiting for the peer.
 pub(crate) fn op_ws_send(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let id = match args.first() {
         Some(Value::Num(n)) => *n as u64,
@@ -712,11 +777,7 @@ pub(crate) fn op_ws_send(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<
         Some(m) => encode_frame(opcode, &bytes, m),
         None => encode_frame_unmasked(opcode, &bytes),
     };
-    let mut writer = writer;
-    writer
-        .write_all(&frame)
-        .map_err(|e| ctx.make_error("Error", format!("WebSocket send: {e}")))?;
-    Ok(Value::Bool(true))
+    Ok(Value::Bool(writer.enqueue(frame)))
 }
 
 /// `__ws.close(id, code, reason)` — sends the close frame (once); the read loop then surfaces
@@ -743,14 +804,14 @@ pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result
         }
         (e.writer.clone(), e.masked)
     };
-    if let Some(mut w) = writer {
+    if let Some(w) = writer {
         let payload = close_payload(code, &reason);
         let frame = if masked {
             encode_frame(0x8, &payload, [0x1f, 0x2e, 0x3d, 0x4c])
         } else {
             encode_frame_unmasked(0x8, &payload)
         };
-        let _ = w.write_all(&frame);
+        w.enqueue(frame);
     }
     Ok(Value::Undefined)
 }
@@ -800,8 +861,7 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
     stream.set_nodelay(true).ok();
 
-    // Write the 101 upgrade response. It is small; writing on the loop thread matches how sends
-    // and closes are written.
+    // Finish the 101 upgrade before accepting WebSocket frames.
     let mut resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Accept: {}\r\n",
@@ -831,7 +891,14 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         .try_clone()
         .map_err(|e| ctx.make_error("Error", format!("WebSocket upgrade: {e}")))?;
     let read_half = SharedStream(Arc::new(Mutex::new(Box::new(read_half))));
-    let writer = SharedStream(Arc::new(Mutex::new(Box::new(stream))));
+    let shutdown = stream
+        .try_clone()
+        .map_err(|e| ctx.make_error("Error", e.to_string()))?;
+    let writer = FrameWriter::start(
+        SharedStream(Arc::new(Mutex::new(Box::new(stream)))),
+        shutdown,
+    )
+    .map_err(|e| ctx.make_error("Error", format!("WebSocket writer: {e}")))?;
 
     let id = {
         let reg = ws_registry(ctx);
@@ -885,6 +952,8 @@ pub mod testing {
         CloseImmediately,
         /// Answer the upgrade with a WRONG Sec-WebSocket-Accept.
         BadAccept,
+        /// Hold the connection open without reading frames.
+        PauseReads,
     }
 
     /// Spawn the server; returns its port. It serves `conns` connections then exits.
@@ -954,6 +1023,10 @@ pub mod testing {
         };
 
         match mode {
+            Mode::PauseReads => {
+                std::thread::sleep(Duration::from_secs(2));
+                return Ok(());
+            }
             Mode::CloseImmediately => {
                 let mut p = 4001u16.to_be_bytes().to_vec();
                 p.extend_from_slice(b"going away");
