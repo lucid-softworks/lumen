@@ -725,11 +725,19 @@ const http = {
 
 __builtins.set("http", http);
 
-// node:https — express does `require('https')`; reuse the http server surface (TLS termination
-// isn't available: lumen has no TLS, same STOP-AND-FLAG as fetch/https).
+// The client supports TLS, but Lumen.serve has no TLS listener. Never
+// substitute a plaintext server for either HTTPS construction path.
+class HttpsServer {
+  constructor() {
+    const error = new Error("HTTPS servers are unavailable because Lumen lacks server-side TLS");
+    error.code = "ERR_HTTPS_SERVER_UNSUPPORTED";
+    throw error;
+  }
+}
+
 __builtins.set("https", {
-  Server,
-  createServer,
+  Server: HttpsServer,
+  createServer() { return new HttpsServer(); },
   request: httpsRequest,
   get: httpsGet,
   ClientRequest: HttpsClientRequest,
