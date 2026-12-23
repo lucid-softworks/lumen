@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(key.sign(b""), sig);
         assert!(verifier.verify(b"", &sig));
         assert!(!verifier.verify(b"x", &sig));
-        for (chunk, word) in sig[32..].chunks_exact_mut(8).zip(L) {
+        for (chunk, word) in sig[32..].as_chunks_mut::<8>().0.iter_mut().zip(L) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         assert!(!verifier.verify(b"", &sig));

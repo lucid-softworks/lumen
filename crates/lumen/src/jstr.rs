@@ -88,7 +88,7 @@ pub fn unit_range_bytes(s: &str, start: usize, end: usize) -> Option<(usize, usi
             // (std's `is_ascii` checks a word at a time), then finish byte by byte.
             let window = &bytes[at..at + (target - units).min(bytes.len() - at)];
             let mut run = 0;
-            for chunk in window.chunks_exact(64) {
+            for chunk in window.as_chunks::<64>().0 {
                 if !chunk.is_ascii() {
                     break;
                 }

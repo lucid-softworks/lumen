@@ -66,7 +66,7 @@ impl Sha256 {
         self.tail[56..].copy_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
         compress(&mut self.h, &self.tail);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.h) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
@@ -84,9 +84,9 @@ fn compress(h: &mut [u32; 8], msg: &[u8]) {
 
 fn portable(h: &mut [u32; 8], msg: &[u8]) {
     let mut w = [0u32; 64];
-    for block in msg.chunks_exact(64) {
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for block in msg.as_chunks::<64>().0 {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -132,7 +132,7 @@ unsafe fn compress_sha(h: &mut [u32; 8], msg: &[u8]) {
     let mut abef = _mm_set_epi32(h[0] as i32, h[1] as i32, h[4] as i32, h[5] as i32);
     let mut cdgh = _mm_set_epi32(h[2] as i32, h[3] as i32, h[6] as i32, h[7] as i32);
     let swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let saved = (abef, cdgh);
         let mut w = [_mm_setzero_si128(); 4];
         for i in 0..16 {

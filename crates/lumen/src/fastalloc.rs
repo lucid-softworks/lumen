@@ -106,7 +106,7 @@ thread_local! {
 #[inline]
 fn class_of(size: usize, align: usize) -> Option<usize> {
     if align <= STEP && size <= MAX_CLASS && size > 0 {
-        Some((size + STEP - 1) / STEP - 1)
+        Some(size.div_ceil(STEP) - 1)
     } else {
         None
     }

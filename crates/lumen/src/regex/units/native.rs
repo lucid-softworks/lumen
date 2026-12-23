@@ -70,7 +70,7 @@ fn class_table(re: &Regex, c: &Class) -> Option<Table> {
         if left >= right || !re.first_matches(std::slice::from_ref(&c.rep), left as u32) {
             continue;
         }
-        while left < right && left % 32 != 0 {
+        while left < right && !left.is_multiple_of(32) {
             bits[left / 32] |= 1 << (left % 32);
             left += 1;
         }

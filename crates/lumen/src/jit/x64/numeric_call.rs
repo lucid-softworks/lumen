@@ -414,17 +414,17 @@ pub(super) fn emit(
                 depth += 1;
             }
             Op::GetPropThis(..) | Op::GetPropLocal(..) => {
-                let recv = Some(match op {
+                let recv = match op {
                     Op::GetPropLocal(slot, ..) => argument(slot as usize),
                     _ => receiver,
-                });
+                };
                 let cache = source.site(first + pc).cache;
                 if view_fields & (1 << pc) != 0 {
-                    object_field(a, layout, offsets, cache, recv, depth, miss);
+                    object_field(a, layout, offsets, cache, Some(recv), depth, miss);
                 } else if comparison.is_some() {
-                    predicate_field(a, layout, offsets, cache, recv.unwrap(), depth, miss);
+                    predicate_field(a, layout, offsets, cache, recv, depth, miss);
                 } else {
-                    field(a, layout, offsets, cache, recv, depth, miss);
+                    field(a, layout, offsets, cache, Some(recv), depth, miss);
                 }
                 depth += 1;
             }

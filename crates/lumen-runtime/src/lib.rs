@@ -191,7 +191,10 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
-        engine.ctx().op_state().put(lumen_node::JsxFileTransform(esm::transform_jsx));
+        engine
+            .ctx()
+            .op_state()
+            .put(lumen_node::JsxFileTransform(esm::transform_jsx));
         if let Some(names) = allowed {
             let global = engine.global_this();
             engine
