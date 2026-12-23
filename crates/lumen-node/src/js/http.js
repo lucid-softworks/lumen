@@ -259,7 +259,13 @@ class Server extends __builtins.get("net").Server {
       res.end();
     } else {
       scope(() => {
-        this.emit("request", req, res);
+        // The fetch bridge catches rejected handlers and turns them into
+        // HTTP 500s. Node listener throws belong to the uncaught-error path.
+        try {
+          this.emit("request", req, res);
+        } catch (error) {
+          queueMicrotask(() => { throw error; });
+        }
         if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
         req.push(null);
         req.complete = true;
