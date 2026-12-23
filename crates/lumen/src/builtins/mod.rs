@@ -3903,24 +3903,15 @@ fn install_object(it: &mut Interp) {
 
     it.def_method(&ctor, "hasOwn", 2, nf_object_has_own);
     it.def_method(&ctor, "groupBy", 2, |i, _this, args| {
-        let cb = arg(args, 1);
-        if !cb.is_callable() {
-            return Err(i.make_error("TypeError", "Object.groupBy callback is not callable"));
-        }
-        let elems = ab(i.iterate(&arg(args, 0)))?;
         let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
-        for (idx, el) in elems.into_iter().enumerate() {
-            let key_v = ab(i.call(
-                cb.clone(),
-                Value::Undefined,
-                &[el.clone(), Value::Num(idx as f64)],
-            ))?;
-            let key = ab(i.to_property_key(&key_v))?;
+        group_by(i, args, "Object.groupBy", |i, key, el| {
+            let key = ab(i.to_property_key(&key))?;
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some(g) => g.1.push(el),
                 None => groups.push((key, vec![el])),
             }
-        }
+            Ok(())
+        })?;
         let result = i.new_object();
         result.borrow_mut().proto = None; // groupBy returns a null-prototype object
         for (k, v) in groups {
@@ -8698,6 +8689,45 @@ fn norm_index(n: f64, len: i64) -> i64 {
         (len + i).max(0)
     } else {
         i.min(len)
+    }
+}
+
+/// GroupBy: call the callback for each value as the iterator produces it and pass the key and the
+/// value to `add`. An error from the callback or from `add` closes the iterator.
+fn group_by(
+    i: &mut Interp,
+    args: &[Value],
+    name: &str,
+    mut add: impl FnMut(&mut Interp, Value, Value) -> Result<(), Value>,
+) -> Result<(), Value> {
+    use crate::bytecode::array_iterator_step;
+    let (items, cb) = (arg(args, 0), arg(args, 1));
+    if !cb.is_callable() {
+        return Err(i.make_error("TypeError", format!("{name} callback is not callable")));
+    }
+    let (iter, next) = ab(match items {
+        Value::Obj(_) => array_iterator_step::start_loop(i, items),
+        _ => i.get_iterator_protocol(&items),
+    })?;
+    let mut slots = [iter, next];
+    let mut index = 0;
+    loop {
+        let step = match array_iterator_step::step(i, &mut slots, 0, 1) {
+            Some(value) => value,
+            None => ab(i.iterator_step(&slots[0], &slots[1]))?,
+        };
+        let Some(value) = step else { return Ok(()) };
+        let added = if index < crate::interpreter::MAX_ARRAY_OP_LEN {
+            let call_args = [value.clone(), Value::Num(index as f64)];
+            ab(i.call(cb.clone(), Value::Undefined, &call_args)).and_then(|key| add(i, key, value))
+        } else {
+            Err(i.make_error("RangeError", "iterator produced too many values"))
+        };
+        if let Err(e) = added {
+            i.iterator_close(&array_iterator_step::for_close(i, &slots, 0));
+            return Err(e);
+        }
+        index += 1;
     }
 }
 
