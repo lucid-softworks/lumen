@@ -5464,7 +5464,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let result = match custom_array_species(i, &this, count)? {
+        let ov = Value::Obj(o.clone());
+        let result = match custom_array_species(i, &ov, count)? {
             Some(result) => result,
             None => {
                 // Argument coercion and species getters may have changed the
@@ -5475,14 +5476,13 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 make_sparse_array(i, count)?
             }
         };
-        let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;
         while k < end {
             let key = k.to_string();
             // Preserve holes: only copy indices the source actually has (HasProperty).
             if ab(i.js_has_property(&ov, &key))? {
-                let v = ab(i.get_member(&this, &key))?;
+                let v = ab(i.get_member(&ov, &key))?;
                 cdp_or_throw(i, &result, &to.to_string(), v)?;
             }
             k += 1;
