@@ -12883,6 +12883,43 @@ fn shared_array_buffer_getters() {
 }
 
 #[test]
+fn atomics_revalidate_after_resize() {
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b);
+             Atomics.load(a, {valueOf() { b.resize(7); return 1; }})"
+        ),
+        "RangeError"
+    );
+    // A tracking view at the new end is valid but empty.
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b, 4);
+             Atomics.add(a, 0, {valueOf() { b.resize(4); return 1; }})"
+        ),
+        "RangeError"
+    );
+    // A fixed view becomes invalid even when the requested element still fits.
+    assert_eq!(
+        throws(
+            "const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b, 0, 2);
+             Atomics.store(a, 0, {valueOf() { b.resize(7); return 1; }})"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        run("const b = new ArrayBuffer(8, {maxByteLength: 8});
+             const a = new Int32Array(b);
+             a[0] = 42;
+             Atomics.load(a, {valueOf() { b.resize(7); return 0; }})"),
+        "42"
+    );
+}
+
+#[test]
 fn atomics_index_and_ops() {
     assert_eq!(
         run("var ta=new Int32Array(new SharedArrayBuffer(8)); Atomics.store(ta,0,42); Atomics.load(ta,0)"),
