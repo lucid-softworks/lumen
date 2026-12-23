@@ -11987,6 +11987,32 @@ fn iterator_helpers_close_and_from() {
 }
 
 #[test]
+fn iterator_drop_checks_done_without_reading_discarded_values() {
+    assert_eq!(
+        run(r#"
+            let steps = 0, log = [];
+            const src = {
+                next() {
+                    const n = ++steps;
+                    return {
+                        get done() { log.push('done' + n); return n > 3; },
+                        get value() {
+                            if (n !== 3) throw Error('unexpected value read');
+                            log.push('value' + n);
+                            return n;
+                        }
+                    };
+                }
+            };
+            const it = Iterator.prototype.drop.call(src, 2);
+            log.push(it.next().value, it.next().done);
+            log.join(',')
+        "#),
+        "done1,done2,done3,value3,done4,3,true"
+    );
+}
+
+#[test]
 fn iterator_take_drop() {
     assert_eq!(
         run("[1,2,3,4,5].values().take(2).toArray().join(',')"),
