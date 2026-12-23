@@ -19,8 +19,9 @@ function normalizeStdio(stdio) {
   return ["pipe", "pipe", "pipe"];
 }
 
-// env object -> array of [key, value] pairs (or undefined to inherit).
+// env object -> array of [key, value] pairs (default to this worker’s environment).
 function envPairs(env) {
+  env ??= process.env;
   if (!env || typeof env !== "object") return undefined;
   const pairs = [];
   for (const key of Object.keys(env)) {
