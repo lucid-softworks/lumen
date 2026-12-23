@@ -1340,6 +1340,8 @@ __builtins.set("process", globalThis.process);
     const path = __builtins.get("path");
     const fs = __builtins.get("fs");
     const cwd = path.resolve(options.cwd ?? process.cwd());
+    // Resolve a relative CLI path before switching to the test directory.
+    const executable = process.execPath.includes(path.sep) ? path.resolve(process.execPath) : process.execPath;
     if (options.files !== undefined && (!Array.isArray(options.files) ||
         options.files.some(file => typeof file !== "string"))) {
       throw new TypeError("files must be an array of paths");
@@ -1375,7 +1377,7 @@ __builtins.set("process", globalThis.process);
           report("test:start", data);
           const start = performance.now();
           const result = await new Promise(resolve => {
-            execFile(process.execPath, [file], { cwd, env: {...process.env, NODE_TEST_CONTEXT: "child-v8"} },
+            execFile(executable, [file], { cwd, env: {...process.env, NODE_TEST_CONTEXT: "child-v8"} },
               (error, stdout, stderr) => resolve({error, stdout, stderr}));
           });
           if (result.stdout) report("test:stdout", {file, message: result.stdout});
