@@ -190,7 +190,7 @@ impl Engine {
         }
         let prefix = if body_has_tla(&body) { "async " } else { "" };
         Ok(Some((
-            format!("{prefix}function({h}){{\n\"use strict\";\n{exports}{imports}{code}\n}}"),
+            format!("{prefix}function({h}){{\n\"use strict\";\n{exports}{h}.linked();\n{imports}{code}\n}}"),
             deps,
             lazy,
         )))

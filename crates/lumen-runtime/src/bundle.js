@@ -61,7 +61,23 @@
               return obj[name];
             },
             forward(key, obj, name) {
+              if (!Object.hasOwn(obj, name)) {
+                const source = deps.find(dep => dep.ns === obj);
+                const check = () => {
+                  if (!Object.hasOwn(obj, name)) throw new SyntaxError("Missing export " + name + " re-exported by " + filename);
+                };
+                // A cycle can expose the namespace before the source registers its exports.
+                if (source && source.loaded === false) (source.checks ??= []).push(check);
+                else check();
+              }
               bind(key, binding(obj, name));
+            },
+            linked() {
+              mod.loaded = true;
+              if (mod.checks) {
+                for (const check of mod.checks) check();
+                delete mod.checks;
+              }
             },
             stars(sources) {
               const candidates = new Map();

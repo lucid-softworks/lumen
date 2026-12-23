@@ -1271,3 +1271,64 @@ fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
         "{named:?}"
     );
 }
+
+#[test]
+fn bundle_checks_named_reexports_before_running_the_entry() {
+    for (source, valid) in [
+        ("export const y = 1;", false),
+        (
+            "export * from './left.mjs'; export * from './right.mjs';",
+            false,
+        ),
+        ("export const x = undefined;", true),
+    ] {
+        let dir = Fixture::new();
+        dir.sources(&[
+            ("left.mjs", "export const x = 1;"),
+            ("right.mjs", "export const x = 2;"),
+            ("a.mjs", source),
+            ("barrel.mjs", "export { x } from './a.mjs';"),
+            (
+                "main.mjs",
+                "import { x } from './barrel.mjs'; console.log('entry'); console.log(x);",
+            ),
+        ]);
+        let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+        assert!(build.status.success(), "{build:?}");
+        fs::remove_dir_all(dir.0.join("src")).unwrap();
+        let run = dir.cli(&["bundle.js"]);
+        assert_eq!(run.status.success(), valid, "{run:?}");
+        if valid {
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout)
+                    .replace("\r\n", "\n")
+                    .trim(),
+                "entry\nundefined"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains("SyntaxError"),
+                "{run:?}"
+            );
+            assert!(run.stdout.is_empty(), "{run:?}");
+        }
+    }
+}
+
+#[test]
+fn bundle_allows_named_reexports_through_a_cycle() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            "import * as barrel from './barrel.mjs'; export const x = 42; console.log(barrel.x);",
+        ),
+        ("barrel.mjs", "export { x } from './main.mjs';"),
+    ]);
+    let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+    assert!(build.status.success(), "{build:?}");
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}
