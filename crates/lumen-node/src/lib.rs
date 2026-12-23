@@ -198,7 +198,8 @@ pub fn extension() -> Extension {
                 "__dns",
                 ops![
                     "lookup" (4) => dns::op_lookup,
-                    "resolve" (4) => dns::op_resolve,
+                    "resolve" (6) => dns::op_resolve,
+                    "validServer" (1) => dns::op_valid_server,
                     "getServers" (0) => dns::op_get_servers,
                 ],
             ),
