@@ -76,3 +76,48 @@ fn explicit_dev_stdin_reads_piped_script() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"1\n");
 }
+
+#[test]
+fn uncaught_entry_errors_do_not_wait_for_an_open_stdin_pipe() {
+    use std::time::{Duration, Instant};
+
+    for args in [
+        vec!["-e", include_str!("fixtures/stdin_uncaught.cjs")],
+        vec![concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/stdin_uncaught.cjs"
+        )],
+        vec![concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/stdin_uncaught.mjs"
+        )],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lumen-cli");
+        // Taking the handle prevents wait_with_output from implicitly closing the pipe.
+        let stdin = child.stdin.take().expect("piped stdin");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().expect("poll lumen-cli").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().expect("reap lumen-cli");
+                panic!("{args:?} waited for stdin EOF: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("read lumen-cli output");
+        drop(stdin);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("stdin-uncaught-fixture"),
+            "{args:?}: {output:?}"
+        );
+    }
+}

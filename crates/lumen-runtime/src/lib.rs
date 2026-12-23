@@ -512,7 +512,10 @@ impl Runtime {
     /// uncaught error. This is what the CLI uses for `lumen-cli file.js`.
     pub fn run_main(&mut self, path: &str) -> Result<(), String> {
         let result = self.start_main(path);
-        self.run_to_completion();
+        // A fatal entry error must not wait for unrelated work such as an open stdin pipe.
+        if result.is_ok() || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         result
     }
 
@@ -682,7 +685,9 @@ impl Runtime {
     pub fn eval_module(&mut self, source: &str, key: &str) -> Result<Module<'_>, String> {
         let loader = esm::make_loader(self.builtin_modules());
         let result = self.engine.eval_module_attrs(source, key, loader);
-        self.run_to_completion();
+        if matches!(&result, Ok(Completion::Value(_))) || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         match result {
             Ok(Completion::Value(_)) => {
                 let namespace = self
@@ -795,7 +800,9 @@ impl Runtime {
     /// work completed, promise queue empty.
     pub fn eval(&mut self, src: &str) -> Result<Completion, lumen_host::ParseError> {
         let result = self.engine.eval(src, false);
-        self.run_to_completion();
+        if matches!(&result, Ok(Completion::Value(_))) || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         result
     }
 
