@@ -32,7 +32,9 @@ use lumen_host::install;
 mod console;
 mod esm;
 pub use esm::file_is_esm;
+mod deno;
 mod jsx;
+pub use deno::{enable_deno, DenoOptions};
 mod process;
 mod sigint;
 mod standalone;
@@ -258,6 +260,7 @@ impl Runtime {
             Ok(ctx.import_typed_source(key.to_string(), source.to_string(), kind))
         });
         process::install_data_props(&mut engine);
+        deno::install(&mut engine);
         if std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
         {
