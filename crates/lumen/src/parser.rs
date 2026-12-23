@@ -1028,11 +1028,17 @@ impl<'a> Parser<'a> {
     /// `using x` is a declaration when an identifier follows on the same line (no `[no LT]` break);
     /// otherwise `using` is just an identifier reference.
     fn starts_using_decl(&self) -> bool {
-        matches!(self.peek_kind(1), Tok::Ident(_) | Tok::OwnedIdent(_)) && !self.nl_at(1)
+        !self.cur_escaped()
+            && matches!(self.peek_kind(1), Tok::Ident(_) | Tok::OwnedIdent(_))
+            && !self.nl_at(1)
     }
     /// `await using x` (async context only): `using` then a binding identifier, all on one line.
     fn starts_await_using(&self) -> bool {
-        (self.peek_kind(1).ident() == Some("using"))
+        !self.cur_escaped()
+            && self
+                .toks
+                .get(self.pos + 1)
+                .is_some_and(|t| !t.escaped && t.kind.ident() == Some("using"))
             && matches!(self.peek_kind(2), Tok::Ident(_) | Tok::OwnedIdent(_))
             && !self.nl_at(1)
             && !self.nl_at(2)
