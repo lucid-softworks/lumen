@@ -7873,6 +7873,34 @@ pub(crate) fn to_int32(n: f64) -> i32 {
     }
 }
 
+/// The Number closest to an integer written in radix 2, 4, 8, 16 or 32, with ties to even. The
+/// digits must be valid. Folding them into an f64 one at a time would round more than once.
+pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
+    let bits = radix.trailing_zeros();
+    let mut head = 0u64;
+    let mut dropped = 0u32;
+    let mut sticky = false;
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        for shift in (0..bits).rev() {
+            let bit = (digit >> shift) & 1;
+            if head >> 63 == 0 {
+                head = head << 1 | bit as u64;
+            } else {
+                dropped = dropped.saturating_add(1);
+                sticky |= bit == 1;
+            }
+        }
+    }
+    // A full head has more bits than the significand, so its lowest bit only affects ties.
+    let head = (head | sticky as u64) as f64;
+    // The largest finite Number has 1024 bits.
+    if dropped > 960 {
+        f64::INFINITY
+    } else {
+        head * 2f64.powi(dropped as i32)
+    }
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
@@ -7886,7 +7914,7 @@ fn parse_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Radix literals take no sign and may exceed i64, so fold digit-by-digit into an f64.
+    // Radix literals take no sign.
     let radix = |digits: &str, r: u32| -> f64 {
         if digits.is_empty() {
             return f64::NAN;
@@ -7897,6 +7925,10 @@ fn parse_number(s: &str) -> f64 {
                 Some(d) => acc = acc * r as f64 + d as f64,
                 None => return f64::NAN,
             }
+        }
+        // Up to 13 hex digits fit the significand, so only a longer string can have rounded.
+        if digits.len() > 13 {
+            return parse_power_of_two_radix(digits, r);
         }
         acc
     };
