@@ -6307,6 +6307,15 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
 }
 
 pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    // GetPrototypeFromConstructor precedes the single-number length check. A
+    // throwing prototype getter takes precedence over an invalid array length.
+    let proto = match i.new_target.clone() {
+        nt @ Value::Obj(_) if i.constructing => match ab(i.get_member(&nt, "prototype"))? {
+            Value::Obj(p) => Some(p),
+            _ => ctor_realm_proto(i, &nt, "Array")?,
+        },
+        _ => None,
+    };
     let a = if args.len() == 1 && matches!(args[0], Value::Num(_)) {
         // `new Array(len)` sets length without materializing elements; the length setter
         // validates that it is a valid uint32 (else RangeError: Invalid array length).
@@ -6326,20 +6335,9 @@ pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Res
     } else {
         i.make_array(args.to_vec())
     };
-    // GetPrototypeFromConstructor: a subclass / cross-realm new.target redirects the
-    // instance prototype (falling back to new.target's realm's %Array.prototype%).
-    if i.constructing {
-        let nt = i.new_target.clone();
-        if let Value::Obj(_) = &nt {
-            let proto = match ab(i.get_member(&nt, "prototype"))? {
-                Value::Obj(p) => Some(p),
-                _ => ctor_realm_proto(i, &nt, "Array")?,
-            };
-            if let (Value::Obj(o), Some(p)) = (&a, proto) {
-                if !Rc::ptr_eq(&p, &i.array_proto) {
-                    o.borrow_mut().proto = Some(p);
-                }
-            }
+    if let (Value::Obj(o), Some(p)) = (&a, proto) {
+        if !Rc::ptr_eq(&p, &i.array_proto) {
+            o.borrow_mut().proto = Some(p);
         }
     }
     Ok(a)
