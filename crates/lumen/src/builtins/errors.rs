@@ -297,7 +297,6 @@ pub(super) fn install_errors(it: &mut Interp) {
                 .props
                 .insert("suppressed", Property::builtin(arg(a, 1)));
         }
-        install_error_cause(i, &err, a.get(3))?;
         Ok(err)
     });
     sup_ctor.borrow_mut().props.insert(
