@@ -50,6 +50,9 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             // Spanish unit lists: the 2-item form uses "y", but 3+ item lists are comma-joined in
             // short (only `long` keeps "y" before the final item).
             ("es", "long") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
+            // CLDR uses a literal vav-dash in the Hebrew long-unit end pattern, even
+            // before Hebrew text; unlike the conjunction, this pattern is not contextual.
+            ("he", "long") => ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0} ו-{1}"],
             ("es", "short") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"],
             _ => COMMA,
         };
@@ -59,6 +62,13 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
         return match kind {
             "conjunction" => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
             "disjunction" => ["{0} o {1}", "{0}, {1}", "{0}, {1}", "{0} o {1}"],
+            _ => COMMA,
+        };
+    }
+    if lang == "he" {
+        return match kind {
+            "conjunction" => ["{0} ו{1}", "{0}, {1}", "{0}, {1}", "{0} ו{1}"],
+            "disjunction" => ["{0} או {1}", "{0}, {1}", "{0}, {1}", "{0} או {1}"],
             _ => COMMA,
         };
     }
@@ -149,6 +159,36 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
                 "other"
             }
         }
+    }
+}
+
+/// The line direction of a script, from the RTL column of CLDR's scriptMetadata.txt. `None` when
+/// CLDR marks it UNKNOWN or does not list the script.
+pub fn script_direction(script: &str) -> Option<&'static str> {
+    match script {
+        "Adlm" | "Arab" | "Armi" | "Avst" | "Chrs" | "Cprt" | "Elym" | "Gara" | "Hatr" | "Hebr"
+        | "Hung" | "Khar" | "Lydi" | "Mand" | "Mani" | "Mend" | "Merc" | "Mero" | "Narb"
+        | "Nbat" | "Nkoo" | "Orkh" | "Ougr" | "Palm" | "Phli" | "Phlp" | "Phnx" | "Prti"
+        | "Rohg" | "Samr" | "Sarb" | "Sidt" | "Sogd" | "Sogo" | "Syrc" | "Thaa" | "Yezi" => {
+            Some("rtl")
+        }
+        "Aghb" | "Ahom" | "Armn" | "Bali" | "Bamu" | "Bass" | "Batk" | "Beng" | "Berf" | "Bhks"
+        | "Bopo" | "Brah" | "Bugi" | "Buhd" | "Cakm" | "Cans" | "Cari" | "Cham" | "Cher"
+        | "Copt" | "Cpmn" | "Cyrl" | "Deva" | "Diak" | "Dogr" | "Dsrt" | "Dupl" | "Egyp"
+        | "Elba" | "Ethi" | "Geor" | "Glag" | "Gong" | "Gonm" | "Goth" | "Gran" | "Grek"
+        | "Gujr" | "Gukh" | "Guru" | "Hanb" | "Hang" | "Hani" | "Hano" | "Hans" | "Hant"
+        | "Hira" | "Hluw" | "Hmng" | "Hmnp" | "Ital" | "Jamo" | "Java" | "Jpan" | "Jurc"
+        | "Kali" | "Kana" | "Kawi" | "Khmr" | "Khoj" | "Kits" | "Knda" | "Kore" | "Krai"
+        | "Kthi" | "Lana" | "Laoo" | "Latn" | "Lepc" | "Limb" | "Lina" | "Linb" | "Lisu"
+        | "Lyci" | "Mahj" | "Maka" | "Marc" | "Medf" | "Mlym" | "Modi" | "Mong" | "Mroo"
+        | "Mtei" | "Mult" | "Mymr" | "Nagm" | "Nand" | "Newa" | "Nshu" | "Ogam" | "Olck"
+        | "Onao" | "Orya" | "Osge" | "Osma" | "Pauc" | "Pcun" | "Perm" | "Phag" | "Plrd"
+        | "Rjng" | "Runr" | "Saur" | "Seal" | "Sgnw" | "Shaw" | "Shrd" | "Sidd" | "Sind"
+        | "Sinh" | "Sora" | "Soyo" | "Sund" | "Sunu" | "Sylo" | "Tagb" | "Takr" | "Tale"
+        | "Talu" | "Taml" | "Tang" | "Tavt" | "Tayo" | "Telu" | "Tfng" | "Tglg" | "Thai"
+        | "Tibt" | "Tirh" | "Tnsa" | "Todr" | "Tols" | "Toto" | "Tutg" | "Ugar" | "Vaii"
+        | "Vith" | "Wara" | "Wcho" | "Xpeo" | "Xsux" | "Yiii" | "Zanb" => Some("ltr"),
+        _ => None,
     }
 }
 

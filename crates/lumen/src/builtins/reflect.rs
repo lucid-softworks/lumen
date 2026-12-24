@@ -87,20 +87,14 @@ pub(super) fn install_reflect(it: &mut Interp) {
         Ok(Value::Bool(ab(i.js_has_property(&target, &key))?))
     });
     it.def_method(&r, "getOwnPropertyDescriptor", 2, |i, _t, a| {
-        let o = match arg(a, 0) {
-            Value::Obj(o) => {
-                let key = ab(i.to_property_key(&arg(a, 1)))?;
-                ab(i.defer_trigger(&o, Some(&key)))?;
-                o
-            }
-            _ => {
-                return Err(i.make_error(
-                    "TypeError",
-                    "Reflect.getOwnPropertyDescriptor on non-object",
-                ));
-            }
+        let Value::Obj(o) = arg(a, 0) else {
+            return Err(i.make_error(
+                "TypeError",
+                "Reflect.getOwnPropertyDescriptor on non-object",
+            ));
         };
         let key = ab(i.to_property_key(&arg(a, 1)))?;
+        ab(i.defer_trigger(&o, Some(&key)))?;
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
         }
@@ -192,21 +186,12 @@ pub(super) fn install_reflect(it: &mut Interp) {
         Ok(Value::Bool(js_set_prototype_of(i, &obj, &proto)?))
     });
     it.def_method(&r, "defineProperty", 3, |i, _t, a| {
-        let o = match arg(a, 0) {
-            Value::Obj(o) => o,
-            _ => return Err(i.make_error("TypeError", "Reflect.defineProperty on non-object")),
-        };
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return Ok(Value::Bool(ab(proxy_define_property(
-                i,
-                &target,
-                &handler,
-                &key,
-                &arg(a, 2),
-            ))?));
+        let holder = arg(a, 0);
+        if !matches!(holder, Value::Obj(_)) {
+            return Err(i.make_error("TypeError", "Reflect.defineProperty on non-object"));
         }
-        let ok = ab(define_own_property(i, &o, &key, &arg(a, 2)))?;
+        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let ok = ab(define_property_from_object(i, &holder, &key, &arg(a, 2)))?;
         Ok(Value::Bool(ok))
     });
     it.def_method(&r, "apply", 3, |i, _t, a| {

@@ -1317,9 +1317,8 @@ pub struct Interp {
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
     /// handler is later attached; whatever remains after a microtask checkpoint is a genuine
     /// unhandled rejection the embedder can report (see [`Engine::take_unhandled_rejections`]).
-    /// Keyed by the promise object's pointer; holds `(promise, reason)` so the runtime can hand
-    /// both to a global `unhandledrejection` handler.
-    pub(crate) unhandled_rejections: crate::fasthash::FastMap<usize, (Value, Value)>,
+    pub(crate) unhandled_rejections:
+        crate::fasthash::FastMap<usize, crate::diagnostics::PendingRejection>,
     /// Temporal object internal slots, keyed by the object's pointer.
     pub(crate) temporal: crate::fasthash::FastMap<usize, crate::temporal::Temporal>,
     /// The calendar id of a Temporal date-bearing object (default "iso8601"), keyed by object ptr.
@@ -1360,6 +1359,9 @@ pub struct Interp {
     /// clear it, so a stray `super()` (including one reached through a direct `eval`) is rejected
     /// instead of re-entering instance-field initialization unboundedly.
     pub(crate) super_call_ok: bool,
+    /// Retain statement locations for file-based CLI diagnostics.
+    pub(crate) file_diagnostics: bool,
+    pub(crate) primitive_trace: std::cell::RefCell<Option<crate::diagnostics::PrimitiveTrace>>,
     /// Live user-function activations, oldest first: (fn ptr, fn object, arguments object,
     /// strict). Backs the legacy SpiderMonkey `fn.caller` / `fn.arguments` reflection.
     pub(crate) fn_frames: Vec<FnFrame>,
@@ -1950,6 +1952,8 @@ impl Interp {
             scope_gc_next: SCOPE_GC_TRIGGER,
             constructing: false,
             super_call_ok: false,
+            file_diagnostics: false,
+            primitive_trace: Default::default(),
             fn_frames: Vec::new(),
             module_async_seq: 0,
             in_field_init_code: false,
@@ -2074,26 +2078,38 @@ impl Interp {
         Some(limit)
     }
 
-    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
-    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
-    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
+    fn frame_name(callee: &Gc) -> Option<Rc<str>> {
+        let object = callee.try_borrow().ok()?;
+        let Value::Str(name) = object.props.get("name")?.value() else {
+            return None;
+        };
+        if name.is_empty() {
+            return None;
+        }
+        match Self::method_class_name(callee, &object.call) {
+            Some(Value::Str(class)) if !class.is_empty() => {
+                Some(Rc::from(format!("{class}.{name}")))
+            }
+            _ => Some(Rc::from(&*name)),
+        }
+    }
+
+    pub(crate) fn current_frame_name(&self) -> Option<Rc<str>> {
+        match self.fn_frames.last() {
+            Some(frame) => Self::frame_name(&frame.callee()),
+            None => self
+                .resumed_async
+                .as_ref()
+                .map(|frame| Rc::from(frame.name.as_str())),
+        }
+    }
+
+    /// JS-visible names are captured at construction, innermost frame first.
     fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
         let limit = self.error_stack_limit()?;
         let mut names = Vec::new();
         for frame in self.reflected_frames().iter().rev().take(limit) {
-            let callee = frame.callee();
-            let b = callee.borrow();
-            names.push(match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => {
-                    match Self::method_class_name(&callee, &b.call) {
-                        Some(Value::Str(class)) if !class.is_empty() => {
-                            Some(Rc::from(format!("{class}.{s}")))
-                        }
-                        _ => Some(Rc::from(&*s)),
-                    }
-                }
-                _ => None,
-            });
+            names.push(Self::frame_name(&frame.callee()));
         }
         // After await, the original physical frames have unwound. Include
         // resumed callers in the same stackTraceLimit budget.
@@ -2578,8 +2594,8 @@ impl Interp {
     pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
         let object = value.as_obj()?;
         match &object.borrow().exotic {
-            Exotic::Error(frames) => {
-                let names = frames.as_ref().as_ref()?;
+            Exotic::Error(data) => {
+                let names = data.frames.as_ref()?;
                 Some(
                     self.make_array(
                         names
@@ -5177,12 +5193,17 @@ impl Interp {
     /// ToLength of an array-like's `length` property (coercing string/object lengths), clamped to
     /// the 2^53-1 spec maximum.
     pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<usize, Abrupt> {
+        Ok(self.to_length_number(obj)? as usize)
+    }
+
+    /// Keep the full ECMAScript length when addressing a property rather than host storage.
+    pub(crate) fn to_length_number(&mut self, obj: &Gc) -> Result<f64, Abrupt> {
         let v = self.get_member(&Value::Obj(obj.clone()), "length")?;
         let n = self.to_number(&v)?;
         Ok(if n.is_nan() || n <= 0.0 {
-            0
+            0.0
         } else {
-            n.trunc().min(9007199254740991.0) as usize
+            n.trunc().min(9007199254740991.0)
         })
     }
 
@@ -8395,9 +8416,15 @@ impl Interp {
             if func.code.get().is_none() {
                 let n = func.calls.get().saturating_add(1);
                 func.calls.set(n);
-                // A body with a loop compiles on its first call: one call can run a million
-                // iterations, so the call-count threshold would leave it on the tree-walker.
-                if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
+                // A single invocation can contain a long loop. Give small
+                // literal loops one interpreted call to avoid compiling
+                // helpers that are used just once.
+                let eager = if n == 1 {
+                    crate::ast::SCAN_EAGER_LOOP
+                } else {
+                    crate::ast::SCAN_HAS_LOOP
+                };
+                if n > self.tier_threshold || func.scan_flags() & eager != 0 {
                     let compiled = crate::bytecode::compile(func);
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let src = func.source.as_deref().unwrap_or("<no source>");
@@ -9649,8 +9676,13 @@ impl Interp {
         if let Some(&(code, _)) = body.native {
             return code(self, env, body);
         }
-        for stmt in body {
-            self.exec_stmt(stmt, env)?;
+        for (index, stmt) in body.iter().enumerate() {
+            if let Err(abrupt) = self.exec_stmt(stmt, env) {
+                if let (Abrupt::Throw(error), Some(locations)) = (&abrupt, &body.locations) {
+                    self.add_file_frame(error, locations, index, true);
+                }
+                return Err(abrupt);
+            }
         }
         Ok(Value::Undefined)
     }
@@ -9663,6 +9695,15 @@ impl Interp {
         &mut self,
         body: &[Stmt],
         entry: Option<crate::snapshot::aot::Body>,
+    ) -> Result<Value, Value> {
+        self.run_script(body, entry, None)
+    }
+
+    pub(crate) fn run_script(
+        &mut self,
+        body: &[Stmt],
+        entry: Option<crate::snapshot::aot::Body>,
+        locations: Option<&crate::diagnostics::Locations>,
     ) -> Result<Value, Value> {
         // GlobalDeclarationInstantiation early checks, before any binding is created. A probe
         // hoist into a throwaway scope yields this script's VarDeclaredNames.
@@ -9790,14 +9831,19 @@ impl Interp {
             return code(self, &env, body).map_err(abrupt_value);
         }
         let mut last = Value::Undefined;
-        for stmt in body {
+        for (index, stmt) in body.iter().enumerate() {
             match self.exec_stmt(stmt, &env) {
                 Ok(v) => {
                     if !matches!(v, Value::Empty) {
                         last = v;
                     }
                 }
-                Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(locations) = locations {
+                        self.add_file_frame(&v, locations, index, false);
+                    }
+                    return Err(v);
+                }
                 Err(Abrupt::Terminate) if self.execution_cancelled() => {
                     return Err(Value::Undefined)
                 }
@@ -10210,6 +10256,39 @@ impl Default for Interp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn small_counted_loops_get_one_cold_call() {
+    let mut engine = crate::Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Bytecode);
+    engine.set_tier_threshold(8);
+    engine
+        .eval(
+            r#"
+        function short() { let s=0; for (let j=1;j<4;j++) s+=j; return s; }
+        function dynamic(n) { for (let j=0;j<n;j++) {} }
+        function nested(n) { for (let j=0;j<2;j++) for (let k=0;k<n;k++) {} }
+        function long() { for (let j=0;j<100;j++) {} }
+        dynamic(1); nested(1); long(); short();
+    "#,
+            false,
+        )
+        .unwrap();
+    let compiled = |e: &crate::Engine, name: &str| {
+        let value = e.interp.global.borrow().props.get(name).unwrap().value();
+        let object = value.as_obj().unwrap().borrow();
+        let Callable::User(u) = &object.call else {
+            panic!()
+        };
+        u.func.code.get().is_some()
+    };
+    assert!(!compiled(&engine, "short"));
+    for name in ["dynamic", "nested", "long"] {
+        assert!(compiled(&engine, name), "{name}");
+    }
+    assert!(matches!(engine.eval("short()",false).unwrap(), crate::Completion::Value(v) if v=="6"));
+    assert!(compiled(&engine, "short"));
 }
 
 #[cfg(test)]

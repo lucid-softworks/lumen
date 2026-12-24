@@ -8017,6 +8017,31 @@ fn arraylike_huge_length() {
     assert_eq!(run("[1,2,3].includes(3)"), "true");
 }
 #[test]
+fn array_at_reads_one_element_from_a_large_array_like() {
+    assert_eq!(
+        run(r#"
+            const at = Array.prototype.at;
+            const last = Number.MAX_SAFE_INTEGER - 1;
+            const trace = [];
+            const source = new Proxy({[last]: 'tail'}, {
+                get(target, key) {
+                    trace.push(key);
+                    if (key === 'length') return { valueOf() { trace.push('length value'); return Infinity; } };
+                    return target[key];
+                }
+            });
+            const index = { valueOf() { trace.push('index value'); return -1.9; } };
+            const tail = at.call(source, index);
+            const inOrder = trace.join(',') === 'length,length value,index value,' + last;
+            tail === 'tail' && inOrder && at.call(source, last) === 'tail' &&
+                at.call(source, -2) === undefined && at.call(source, Infinity) === undefined &&
+                at.call(source, -Infinity) === undefined &&
+                at.call({ length: 4294967298, 4294967297: 'wide' }, -1) === 'wide'
+            "#),
+        "true"
+    );
+}
+#[test]
 fn subarray_forwards_only_implicit_fieldless_species() {
     assert_eq!(
         run(r#"
@@ -17045,6 +17070,41 @@ fn uint8array_base64_hex_spec() {
 
 #[cfg(feature = "intl")]
 #[test]
+fn listformat_spanish_contextual_separators() {
+    assert_eq!(
+        run(r#"
+            const f = new Intl.ListFormat("es");
+            const o = new Intl.ListFormat("es", {type: "disjunction"});
+            const u = new Intl.ListFormat("es", {type: "unit", style: "short"});
+            const literal = (fmt, items) => fmt.formatToParts(items).filter(p => p.type === "literal").map(p => p.value).join("");
+            [f.format(["agua","iglesia"]), literal(f, ["a","i","HIJO"]),
+             literal(f, ["a","hielo"]), literal(f, ["a","Hiato"]),
+             ["ocho","HORA","80","11","11 horas","110"].map(s => literal(o, ["a",s])).join("|"),
+             literal(u, ["a","i"]), literal(u, ["a","b","i"])].join(";")
+        "#),
+        "agua e iglesia;,  e ; y ; y ; u | u | u | u | u | o ; e ;, , "
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn listformat_hebrew_contextual_separators() {
+    assert_eq!(
+        run(r#"
+            const f = new Intl.ListFormat("he-IL");
+            const u = new Intl.ListFormat("he", {type: "unit"});
+            [f.resolvedOptions().locale, Intl.ListFormat.supportedLocalesOf(["iw"]).join(),
+             f.format(["שלום","abc"]), f.format(["א","ב","ג"]), f.format(["א",""]),
+             f.formatToParts(["א","1"]).map(p => p.type + ":" + p.value).join("|"),
+             u.format(["א","abc"]), u.format(["א","ב","abc"]),
+             u.format(["א","ב","ג"]), u.format(["א","ב",""])].join(";")
+        "#),
+        "he-IL;he;שלום ו-abc;א, ב וג;א ו;element:א|literal: ו-|element:1;א, abc;א, ב ו-abc;א, ב ו-ג;א, ב ו-"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
 fn listformat_to_parts_and_temporal_removed_methods() {
     assert_eq!(
         run(
@@ -18227,6 +18287,87 @@ fn numberformat_exact_decimal_inputs() {
     assert_eq!(
         run("new Intl.NumberFormat('en',{useGrouping:false,maximumFractionDigits:9}).format('9007200.256743991')"),
         "9007200.256743991"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
+fn numberformat_compact_cldr_patterns() {
+    // Regression (issue #998): compact notation appended English suffixes ("1 thousand") for
+    // locales without a hand-written tier table, and could not show a pattern without digits.
+    let compact = |loc: &str, display: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'{display}'}})\
+             .format({x})"
+        ))
+    };
+    let parts = |loc: &str, display: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'{display}'}})\
+             .formatToParts({x}).map(p => p.type + ':' + p.value).join()"
+        ))
+    };
+    assert_eq!(compact("it", "long", "1000"), "mille");
+    assert_eq!(compact("it", "long", "2000"), "2 mila");
+    assert_eq!(compact("it", "long", "1500"), "1,5 mila");
+    assert_eq!(compact("it", "long", "-1000"), "-mille");
+    assert_eq!(compact("it", "long", "2e6"), "2 milioni");
+    assert_eq!(compact("it", "short", "1e6"), "1\u{a0}Mln");
+    assert_eq!(parts("it", "long", "1000"), "compact:mille");
+    // French has an explicit pattern for exactly one thousand, and plural forms otherwise.
+    assert_eq!(compact("fr", "long", "1000"), "mille");
+    assert_eq!(compact("fr", "long", "1500"), "1,5 millier");
+    assert_eq!(compact("fr", "long", "2000"), "2 mille");
+    assert_eq!(compact("fr", "long", "-1000"), "-1 millier");
+    assert_eq!(compact("de", "long", "1000"), "1 Tausend");
+    assert_eq!(compact("de", "short", "1000"), "1000");
+    assert_eq!(compact("es", "long", "1e6"), "1 millón");
+    assert_eq!(compact("ja", "short", "12345"), "1.2万");
+    for display in ["short", "long"] {
+        assert_eq!(compact("ja", display, "1e15"), "1000兆");
+        assert_eq!(compact("ja", display, "1e16"), "1京");
+    }
+    assert_eq!(compact("sl", "long", "2e6"), "2 milijona");
+    assert_eq!(compact("sl", "long", "3e6"), "3 milijoni");
+    assert_eq!(compact("sl", "long", "5e6"), "5 milijonov");
+    // Chinese picks Traditional data by script, or by region when no script is given.
+    assert_eq!(compact("zh-Hant", "short", "1e12"), "1兆");
+    assert_eq!(compact("zh-Hant", "short", "12000"), "1.2萬");
+    assert_eq!(compact("zh-Hant-CN", "long", "1.5e8"), "1.5億");
+    assert_eq!(compact("zh-TW", "short", "12000"), "1.2萬");
+    assert_eq!(compact("zh", "short", "1e12"), "1万亿");
+    assert_eq!(compact("zh-Hans-TW", "short", "12000"), "1.2万");
+    assert_eq!(compact("zh-Hans-HK", "short", "1e12"), "1万亿");
+    // A rounding carry moves to the next pattern (ECMA-402 ComputeExponent).
+    assert_eq!(compact("en", "short", "999999"), "1M");
+    assert_eq!(compact("en", "short", "999.9"), "1K");
+    // Currency has only short compact patterns (de long 999 rounds to 1000, which stays whole).
+    let currency = |loc: &str, x: &str, options: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'long',\
+             style:'currency',currency:'USD'{options}}}).format({x})"
+        ))
+    };
+    assert_eq!(
+        currency("de", "999", ",maximumSignificantDigits:2"),
+        "1000\u{a0}$"
+    );
+    assert_eq!(currency("de", "1e6", ""), "1\u{a0}Mio.\u{a0}$");
+    assert_eq!(currency("en", "1234", ""), "$1.2K");
+    // Sinhala places the compact word before the number.
+    assert_eq!(compact("si", "short", "1500"), "ද1.5");
+    assert_eq!(compact("si", "long", "-1500"), "-දහස 1.5");
+    assert_eq!(
+        parts("si", "long", "-1500"),
+        "minusSign:-,compact:දහස,literal: ,integer:1,decimal:.,fraction:5"
+    );
+    // The space before a compact word is a literal, not a group separator.
+    assert_eq!(
+        parts("pl", "short", "1000"),
+        "integer:1,literal:\u{a0},compact:tys."
+    );
+    assert_eq!(
+        parts("en-IN", "long", "1e6"),
+        "integer:10,literal:\u{202f},compact:lakh"
     );
 }
 #[cfg(feature = "intl")]

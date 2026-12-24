@@ -45,7 +45,9 @@ mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
 #[cfg(lumen_jit)]
-pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
+pub(crate) use math::{
+    nf_math_abs, nf_math_atan2, nf_math_cos, nf_math_max, nf_math_pow, nf_math_sin,
+};
 pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
 
 /// `args[i]` or `undefined`.
@@ -4088,24 +4090,16 @@ fn install_object(it: &mut Interp) {
             }
         };
         let key = ab(i.to_property_key(&arg(args, 1)))?;
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            if !ab(proxy_define_property(
-                i,
-                &target,
-                &handler,
-                &key,
-                &arg(args, 2),
-            ))? {
-                return Err(
-                    i.make_error("TypeError", "proxy defineProperty returned a falsish value")
-                );
-            }
-            return Ok(Value::Obj(o));
+        let holder = Value::Obj(o);
+        if !ab(define_property_from_object(i, &holder, &key, &arg(args, 2)))? {
+            let message = if proxy_pair(i, &holder).is_some() {
+                "proxy defineProperty returned a falsish value"
+            } else {
+                "Cannot redefine property"
+            };
+            return Err(i.make_error("TypeError", message));
         }
-        if !ab(define_own_property(i, &o, &key, &arg(args, 2)))? {
-            return Err(i.make_error("TypeError", "Cannot redefine property"));
-        }
-        Ok(Value::Obj(o))
+        Ok(holder)
     });
     it.def_method(&ctor, "getOwnPropertyDescriptor", 2, |i, _this, args| {
         // ToObject coerces a primitive target (and throws for null/undefined).
@@ -4430,7 +4424,27 @@ fn create_data_property(
         configurable: Some(true),
         ..PartialDesc::default()
     };
-    let input = DescriptorInput::Internal(&desc);
+    define_property_input(i, holder, key, DescriptorInput::Internal(&desc))
+}
+
+/// `Object.defineProperty` and `Reflect.defineProperty`: ToPropertyDescriptor finishes before
+/// [[DefineOwnProperty]] looks at the object, so a getter on `desc` can still revoke a proxy.
+fn define_property_from_object(
+    i: &mut Interp,
+    holder: &Value,
+    key: &str,
+    desc: &Value,
+) -> Result<bool, Abrupt> {
+    let desc = build_partial(i, desc)?;
+    define_property_input(i, holder, key, DescriptorInput::Internal(&desc))
+}
+
+fn define_property_input(
+    i: &mut Interp,
+    holder: &Value,
+    key: &str,
+    input: DescriptorInput<'_>,
+) -> Result<bool, Abrupt> {
     if let Some((target, handler)) = proxy_pair(i, holder) {
         proxy_define_property_input(i, &target, &handler, key, input)
     } else if let Value::Obj(object) = holder {
@@ -5837,7 +5851,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(ap, "at", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
-        let len = ab(i.checked_array_len(&o))? as i64;
+        // Relative indexing only reads one property, even when length exceeds host storage.
+        let len = ab(i.to_length_number(&o))? as i64;
         let mut idx = ab(i.to_number(&arg(args, 0)))? as i64;
         if idx < 0 {
             idx += len;
