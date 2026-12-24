@@ -1261,6 +1261,8 @@ fn node_url_file_path_round_trips_windows_drive_paths() {
 
 /// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
 /// file `a%2Fb.mjs` and must still load it.
+// Windows rejects the tab-named fixture at `fs::write`, so this test is Unix-only.
+#[cfg(unix)]
 #[test]
 fn node_url_file_path_refuses_encoded_separator_modules() {
     use std::fs;

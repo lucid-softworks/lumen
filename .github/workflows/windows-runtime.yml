@@ -57,3 +57,4 @@ jobs:
           "$root\bin" >> $env:GITHUB_PATH
       - run: cargo test --locked -p lumen-tls
       - run: cargo test --locked -p lumen-runtime --test embedding --test tls_server --test http2_secure_client
+      - run: cargo test --locked -p lumen-runtime --lib node_url_file_path
