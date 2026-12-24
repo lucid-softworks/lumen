@@ -21,25 +21,28 @@ pub struct ParseError {
 /// Parse a complete script. `strict` seeds strict mode (e.g. for the strict test262 variant); a
 /// `"use strict"` directive prologue also turns it on.
 pub fn parse_script(src: &str, strict: bool) -> Result<Vec<Stmt>, ParseError> {
-    parse_script_eval(src, strict, false, false, &[])
+    parse_script_eval(src, strict, false, false, &[], false)
 }
 
 /// Parse eval code. Like [`parse_script`], but `allow_new_target` permits a top-level `new.target`
-/// (a direct eval whose caller is inside a function).
+/// (a direct eval whose caller is inside a function). `undefined_is_name` reads `undefined` through
+/// the scope chain instead of as a constant, since an eval cannot see whether its caller binds it.
 pub fn parse_script_eval(
     src: &str,
     strict: bool,
     allow_new_target: bool,
     allow_super: bool,
     private_names: &[String],
+    undefined_is_name: bool,
 ) -> Result<Vec<Stmt>, ParseError> {
-    parse_script_with_locations(
+    parse_script_source(
         src,
         strict,
         allow_new_target,
         allow_super,
         private_names,
         None,
+        undefined_is_name,
     )
 }
 
@@ -50,6 +53,26 @@ pub(crate) fn parse_script_with_locations(
     allow_super: bool,
     private_names: &[String],
     locations: Option<&mut Locations>,
+) -> Result<Vec<Stmt>, ParseError> {
+    parse_script_source(
+        src,
+        strict,
+        allow_new_target,
+        allow_super,
+        private_names,
+        locations,
+        false,
+    )
+}
+
+fn parse_script_source(
+    src: &str,
+    strict: bool,
+    allow_new_target: bool,
+    allow_super: bool,
+    private_names: &[String],
+    mut locations: Option<&mut Locations>,
+    undefined_is_name: bool,
 ) -> Result<Vec<Stmt>, ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
@@ -94,10 +117,30 @@ pub(crate) fn parse_script_with_locations(
         last_paren: false,
         single_stmt: false,
         in_static_block: false,
+        undefined_is_name,
+        rebinds_undefined: false,
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
-    let body = p.parse_stmts_until_eof(None, locations)?;
+    let first_offset = locations.as_deref().map_or(0, |l| l.offsets.len());
+    let body = p.parse_stmts_until_eof(None, locations.as_deref_mut());
+    if !undefined_is_name && (p.rebinds_undefined || body.is_err()) {
+        // A use may precede the binding, and the constant is not a valid assignment target, so the
+        // whole source is parsed again.
+        if let Some(locations) = locations.as_deref_mut() {
+            locations.offsets.truncate(first_offset);
+        }
+        return parse_script_source(
+            src,
+            strict,
+            allow_new_target,
+            allow_super,
+            private_names,
+            locations,
+            true,
+        );
+    }
+    let body = body?;
     if p.has_private_names {
         // A direct eval sees the private names visible where it was called.
         let mut st = PrivateNames::default();
@@ -131,6 +174,15 @@ pub(crate) fn parse_module_with_lines(
     src: &str,
     lines: Option<&mut Vec<u32>>,
     locations: Option<&mut Locations>,
+) -> Result<Vec<Stmt>, ParseError> {
+    parse_module_source(src, lines, locations, false)
+}
+
+fn parse_module_source(
+    src: &str,
+    mut lines: Option<&mut Vec<u32>>,
+    mut locations: Option<&mut Locations>,
+    undefined_is_name: bool,
 ) -> Result<Vec<Stmt>, ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
@@ -175,8 +227,22 @@ pub(crate) fn parse_module_with_lines(
         last_paren: false,
         single_stmt: false,
         in_static_block: false,
+        undefined_is_name,
+        rebinds_undefined: false,
     };
-    let body = p.parse_stmts_until_eof(lines, locations)?;
+    let first_line = lines.as_deref().map_or(0, Vec::len);
+    let first_offset = locations.as_deref().map_or(0, |l| l.offsets.len());
+    let body = p.parse_stmts_until_eof(lines.as_deref_mut(), locations.as_deref_mut());
+    if !undefined_is_name && (p.rebinds_undefined || body.is_err()) {
+        if let Some(lines) = lines.as_deref_mut() {
+            lines.truncate(first_line);
+        }
+        if let Some(locations) = locations.as_deref_mut() {
+            locations.offsets.truncate(first_offset);
+        }
+        return parse_module_source(src, lines, locations, true);
+    }
+    let body = body?;
     validate_module(&body, &p)?;
     if p.has_private_names {
         let mut st = PrivateNames::default();
@@ -487,6 +553,11 @@ struct Parser<'a> {
     /// Inside a `static { … }` class block, where `await` is reserved entirely (neither an
     /// identifier nor an await expression). Cleared by nested function boundaries.
     in_static_block: bool,
+    /// Parse a reference to `undefined` as an identifier instead of as the constant.
+    undefined_is_name: bool,
+    /// The source binds the name `undefined`, has a `with` statement or may run a sloppy direct
+    /// eval, so a reference to it may not be the global one.
+    rebinds_undefined: bool,
 }
 
 #[derive(Default)]
@@ -1279,6 +1350,7 @@ impl<'a> Parser<'a> {
                 {
                     return self.err(format!("'{name}' cannot be used as a binding here"));
                 }
+                self.rebinds_undefined |= name == "undefined";
                 let name = self.advance().into_ident().expect("identifier token");
                 Ok(name.into_owned())
             }
@@ -1350,6 +1422,7 @@ impl<'a> Parser<'a> {
                     _ => return self.err("invalid shorthand destructuring target"),
                 };
                 self.check_shorthand_ident(&name)?;
+                self.rebinds_undefined |= name == "undefined";
                 let d = if self.eat_punct("=") {
                     Some(self.parse_assign()?)
                 } else {
@@ -1439,6 +1512,7 @@ impl<'a> Parser<'a> {
         if self.strict {
             return self.err("'with' statements are not allowed in strict mode");
         }
+        self.rebinds_undefined = true;
         self.expect_punct("(")?;
         let obj = self.parse_expr()?;
         self.expect_punct(")")?;
@@ -1936,6 +2010,7 @@ impl<'a> Parser<'a> {
                             "'{imported}' cannot be used as a binding in strict mode"
                         ));
                     }
+                    self.rebinds_undefined |= imported == "undefined";
                     imported.clone()
                 };
                 specs.push(ImportSpec::Named { imported, local });
@@ -3084,8 +3159,10 @@ impl<'a> Parser<'a> {
                 if matches!(name.as_ref(), "yield" | "await") {
                     self.split_regex_as_division();
                 }
+                // A sloppy direct eval can declare `undefined` in the enclosing function.
+                self.rebinds_undefined |= name == "eval" && !self.strict;
                 match name.as_ref() {
-                    "undefined" => Ok(Expr::Undefined),
+                    "undefined" if !self.undefined_is_name => Ok(Expr::Undefined),
                     _ => Ok(Expr::Ident(IdentName::from(name).at(offset))),
                 }
             }
@@ -3170,6 +3247,8 @@ impl<'a> Parser<'a> {
             last_paren: false,
             single_stmt: false,
             in_static_block: false,
+            undefined_is_name: self.undefined_is_name,
+            rebinds_undefined: false,
         };
         sub.source.file = self.source.file.clone();
         sub.source.file_base = self.source.file_base.saturating_add(offset);
@@ -3178,6 +3257,7 @@ impl<'a> Parser<'a> {
             error
         })?;
         self.has_private_names |= sub.has_private_names;
+        self.rebinds_undefined |= sub.rebinds_undefined;
         for error in &mut sub.proto_dups {
             error.offset = error.offset.saturating_add(offset);
         }
@@ -3505,6 +3585,7 @@ impl<'a> Parser<'a> {
             {
                 return self.err(format!("'{n}' cannot be used as a function name here"));
             }
+            self.rebinds_undefined |= n == "undefined";
             let n = self.advance().into_ident().expect("identifier token");
             Some(n.into_owned())
         } else {
@@ -3648,6 +3729,7 @@ impl<'a> Parser<'a> {
         self.eat_kw("class");
         let name = if let Some(n) = self.cur().clone().into_ident() {
             self.advance();
+            self.rebinds_undefined |= n == "undefined";
             // A class definition is always strict, so its name can't be a reserved word;
             // `await` is additionally reserved in modules, async bodies and static blocks.
             if is_strict_reserved_binding(&n) {
@@ -4112,6 +4194,7 @@ impl<'a> Parser<'a> {
                 {
                     return self.err(format!("'{name}' cannot be used as a binding here"));
                 }
+                self.rebinds_undefined |= name == "undefined";
                 let params = vec![Param {
                     pattern: Pattern::Ident(name),
                     default: None,
@@ -5207,7 +5290,8 @@ mod private_name_early_error_tests {
             false,
             false,
             false,
-            &["#x".into()]
+            &["#x".into()],
+            false
         )
         .is_ok());
     }
@@ -5268,11 +5352,11 @@ mod private_name_early_error_tests {
             "#x in object",
         ] {
             assert!(
-                parse_script_eval(source, false, false, false, &["#x".into()]).is_ok(),
+                parse_script_eval(source, false, false, false, &["#x".into()], false).is_ok(),
                 "{source}"
             );
             assert!(
-                parse_script_eval(source, false, false, false, &["#other".into()]).is_err(),
+                parse_script_eval(source, false, false, false, &["#other".into()], false).is_err(),
                 "{source}"
             );
         }
