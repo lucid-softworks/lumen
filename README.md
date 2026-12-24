@@ -24,7 +24,7 @@ Install the nightly runtime on Windows x64 from PowerShell or Command Prompt.
 powershell -NoProfile -c "irm https://lumenjs.org/install.ps1 | iex"
 ```
 
-On macOS or Linux, run
+On an Apple Silicon Mac or Linux, run
 
 ```sh
 curl -fsSL https://lumenjs.org/install.sh | bash
