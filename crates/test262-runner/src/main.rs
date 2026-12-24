@@ -26,8 +26,9 @@ use frontmatter::{Frontmatter, Phase};
 use lumen::{Completion, Engine};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,6 +106,7 @@ static ALLOC: CapAlloc = CapAlloc;
 /// Per-worker address-space ceiling (passed to `ulimit -v`, in KiB) so a runaway allocation makes
 /// `malloc` fail (the worker aborts and is recorded as a crash) instead of eating all RAM. Enforced
 /// on Linux; macOS may not honor RLIMIT_AS, so lumen's in-engine caps are the primary defense.
+#[cfg(unix)]
 const WORKER_AS_LIMIT_KIB: u64 = 2 * 1024 * 1024; // 2 GiB
 
 /// Wall-clock budget for one worker (a whole chunk). A normal chunk finishes in well under a
@@ -271,14 +273,41 @@ fn acquire_instance_lock() -> Result<InstanceLock, u32> {
 }
 
 /// Whether `pid` is a live process (via `kill -0`, which needs no libc binding).
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
+    Command::new("kill")
         .arg("-0")
         .arg(pid.to_string())
-        .stderr(std::process::Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|st| st.success())
         .unwrap_or(false)
+}
+
+/// Probe the process named by the instance lock, without spawning a shell or relying on a PID
+/// changing after its process exits. Treat access failures conservatively as a live holder.
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    // SAFETY: OpenProcess returns either null or an owned process handle with wait access.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: Ownership of the valid handle transfers to OwnedHandle, which closes it on drop.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: The handle remains valid during the nonblocking wait. A signaled process has exited.
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
 }
 
 fn run_isolated(root: &Path, files: &[PathBuf]) -> Vec<(String, Outcome)> {
@@ -382,21 +411,12 @@ fn worker_loop(
             None => return,
         };
         let out_file = unique_tmp("out");
-        // Launch the worker under `ulimit -v` so a runaway allocation hits the address-space limit
-        // (malloc fails → worker aborts → recorded as a crash) rather than exhausting system RAM.
-        let worker_cmd = format!(
-            "ulimit -v {limit} 2>/dev/null; exec {exe} --worker {root} {paths} {out} {lo} {hi}",
-            limit = WORKER_AS_LIMIT_KIB,
-            exe = shell_quote(&self_exe.to_string_lossy()),
-            root = shell_quote(root),
-            paths = shell_quote(paths_file),
-            out = shell_quote(&out_file.to_string_lossy()),
-        );
-        // Spawn the worker and wait with a deadline; kill it if it blows the time budget.
+        // Keep the write end of the worker's stdin pipe in its Child handle until it exits.
+        // Closing the pipe (including when the orchestrator is killed) wakes the worker's
+        // parent-death watchdog on every host.
         let mut timed_out = false;
-        let status = match std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&worker_cmd)
+        let status = match worker_command(self_exe, root, paths_file, &out_file, lo, hi)
+            .stdin(Stdio::piped())
             .spawn()
         {
             Ok(mut child) => {
@@ -487,16 +507,65 @@ fn worker_loop(
     }
 }
 
+/// Preserve the Unix address-space limit; on Windows launch the executable directly and
+/// rely on the same counting allocator and timeout watchdog for memory and time budgets.
+#[cfg(unix)]
+fn worker_command(
+    self_exe: &Path,
+    root: &str,
+    paths_file: &str,
+    out_file: &Path,
+    lo: usize,
+    hi: usize,
+) -> Command {
+    let worker_cmd = format!(
+        "ulimit -v {limit} 2>/dev/null; exec {exe} --worker {root} {paths} {out} {lo} {hi}",
+        limit = WORKER_AS_LIMIT_KIB,
+        exe = shell_quote(&self_exe.to_string_lossy()),
+        root = shell_quote(root),
+        paths = shell_quote(paths_file),
+        out = shell_quote(&out_file.to_string_lossy()),
+    );
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(worker_cmd);
+    command
+}
+
+#[cfg(windows)]
+fn worker_command(
+    self_exe: &Path,
+    root: &str,
+    paths_file: &str,
+    out_file: &Path,
+    lo: usize,
+    hi: usize,
+) -> Command {
+    let mut command = Command::new(self_exe);
+    command
+        .arg("--worker")
+        .arg(root)
+        .arg(paths_file)
+        .arg(out_file)
+        .arg(lo.to_string())
+        .arg(hi.to_string());
+    command
+}
+
 fn run_worker(argv: &[String]) {
-    // Die with the parent: an interrupted orchestrator (Ctrl-C, kill, tool timeout) must not
-    // leave workers running — orphans from successive runs stack up and exhaust RAM. When the
-    // parent disappears we get reparented (parent id changes), which this watchdog polls for.
-    let parent = std::os::unix::process::parent_id();
-    std::thread::spawn(move || loop {
-        if std::os::unix::process::parent_id() != parent {
-            std::process::exit(0);
+    // The orchestrator never writes to this pipe. Its write end closes even on forced
+    // termination, so EOF is a reliable lifetime signal without polling or PID reuse races.
+    // A worker blocked in the engine still exits when its watchdog observes EOF.
+    std::thread::spawn(|| {
+        let mut stdin = std::io::stdin().lock();
+        let mut byte = [0];
+        loop {
+            match stdin.read(&mut byte) {
+                Ok(0) => std::process::exit(0),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => std::process::exit(0),
+            }
         }
-        std::thread::sleep(Duration::from_millis(300));
     });
     // Run on a thread with a large stack: a tree-walker (and especially generators/async, which
     // add frames) needs headroom for legitimately deep — but depth-bounded — recursion. The child's
@@ -560,6 +629,7 @@ fn decode_line(line: &str) -> Option<(usize, Outcome)> {
 }
 
 /// POSIX single-quote a string so it survives `/bin/sh -c` as one argument.
+#[cfg(unix)]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
