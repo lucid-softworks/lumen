@@ -853,7 +853,7 @@ fn round_up_decision(
 
 /// Round `x` to at most `max_frac` fraction digits, snapping to `increment`, per `mode`; pad to
 /// `min_frac`.
-fn round_fraction_dec(
+pub(super) fn round_fraction_dec(
     x: &ExactDec,
     negative: bool,
     min_frac: u32,
@@ -903,7 +903,7 @@ fn msd_exponent(x: &ExactDec) -> i32 {
 /// the significant-digit or fraction-digit result. The rounding magnitude uses the *maximum*
 /// settings (ToRawPrecision: `e - maxSig + 1`; ToRawFixed: `-maxFrac`).
 #[allow(clippy::too_many_arguments)]
-fn round_priority(
+pub(super) fn round_priority(
     x: &ExactDec,
     negative: bool,
     min_sig: u32,
@@ -927,7 +927,7 @@ fn round_priority(
 }
 
 /// Round `x` to `max_sig` significant digits (per `mode`), keeping at least `min_sig`.
-fn round_significant_dec(
+pub(super) fn round_significant_dec(
     x: &ExactDec,
     negative: bool,
     max_sig: u32,
@@ -987,7 +987,7 @@ fn group_integer(int_part: &str, grouping: &Value, sep: &str, sizes: (usize, usi
 /// The integer and fraction digits of an unsigned decimal value. A BigInt or a plain decimal
 /// string input keeps all of its digits here instead of rounding through f64.
 #[derive(Clone)]
-struct ExactDec {
+pub(super) struct ExactDec {
     pub int: String,
     pub frac: String,
 }
@@ -1020,7 +1020,7 @@ impl ExactDec {
 
     /// The digits of a finite `|x|` as Number::toString prints them. Rounding is performed on this
     /// decimal expansion (not the binary f64) so `1.015` rounds like the source `1.015`.
-    fn from_f64(x: f64) -> ExactDec {
+    pub(super) fn from_f64(x: f64) -> ExactDec {
         let text = Interp::format_number(x.abs());
         let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
         let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -1059,6 +1059,17 @@ impl ExactDec {
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
+    assemble_number_plural(i, o, x, exact).0
+}
+
+/// Format `x`, also returning the cardinal plural category of the displayed number (the category
+/// that selects a unit pattern).
+fn assemble_number_plural(
+    i: &mut Interp,
+    o: &Gc,
+    x: f64,
+    exact: Option<ExactDec>,
+) -> (String, &'static str) {
     let style = get_str(o, "__nf_style");
     // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
     // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
@@ -1089,7 +1100,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     }
     // compact notation: scale by the CLDR compact pattern for the value's magnitude; the pattern
     // itself (prefix and/or suffix, or a word with no digits) is chosen once the number is rounded.
-    let unscaled = value;
+
     // CLDR has no long compact currency patterns, so a currency symbol or code uses the short ones
     // (as ICU does: de long 1e6 USD is "1 Mio. $"); a currency name keeps the decimal patterns.
     let short_currency = style == "currency" && get_str(o, "__nf_currencydisplay") != "name";
@@ -1104,11 +1115,14 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     } else {
         String::new()
     };
+    let unscaled_unit = digits
+        .as_ref()
+        .filter(|_| compacting && style == "unit")
+        .map(|d| format_magnitude(d, negative, o));
     let mut compact = None;
     if let Some(digits) = digits.as_mut().filter(|_| compacting) {
         compact = compact_scale(compact_loc, compact_style, msd_exponent(digits));
         if let Some((_, e)) = compact {
-            value = unscaled / 10f64.powi(e);
             digits.scale(-e);
         }
     }
@@ -1136,7 +1150,6 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                 let next_scale = next.map_or(0, |(_, e)| e);
                 if next_scale != scale {
                     compact = next;
-                    value = unscaled / 10f64.powi(next_scale);
                     digits.scale(scale - next_scale);
                     mag = format_magnitude(&digits, negative, o);
                 }
@@ -1160,6 +1173,25 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     } else {
         ("\u{221e}".to_string(), None)
     };
+    // The unit plural follows the CLDR operands of the number shown. Scientific and engineering
+    // notation shift the rounded significand by the exponent, which is also the `e` operand
+    // (`1.2E3` has i=1200, v=0, e=3). Compact notation, as in ICU, takes them from the unscaled
+    // number rounded with the formatter's digit options (ru 1234 is "1,2 тыс. метра", few, and
+    // with minimumFractionDigits: 1, 1500 is 1500.0, other).
+    let plural = if !finite {
+        "other"
+    } else if let Some(mag) = unscaled_unit.filter(|_| compact.is_some()) {
+        let (int, frac) = mag.split_once('.').unwrap_or((&mag, ""));
+        let operands = crate::intl::data::PluralOperands::from_digits(int, frac, 0);
+        crate::intl::data::plural_cardinal(o_lang(o), &operands)
+    } else {
+        let operands = crate::intl::data::PluralOperands::from_digits(
+            &int_part,
+            frac_part.as_deref().unwrap_or(""),
+            exponent.unwrap_or(0),
+        );
+        crate::intl::data::plural_cardinal(o_lang(o), &operands)
+    };
     // The compact pattern follows the plural category of the rounded, scaled number; CLDR's
     // explicit "1" pattern (fr "mille") applies when that number is exactly one.
     let compact_pattern = compact.and_then(|(typ, _)| {
@@ -1172,9 +1204,11 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                 .all(|b| b == b'0');
         let count = crate::intl::data::plural_cardinal(
             compact_loc.split('-').next().unwrap_or("en"),
-            int_part.parse().unwrap_or(u64::MAX),
-            frac_part.is_some(),
-            0,
+            &crate::intl::data::PluralOperands::from_digits(
+                &int_part,
+                frac_part.as_deref().unwrap_or(""),
+                0,
+            ),
         );
         one.then(|| crate::cldr::compact_pattern(compact_loc, compact_style, typ, "1"))
             .flatten()
@@ -1316,18 +1350,12 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
         "unit" => {
             let signed = format!("{sign}{num}");
-            num = match unit_pattern_of(o, value) {
+            num = match unit_pattern_of(o, plural) {
                 Some(p) => p.replace("{0}", &signed),
                 None => {
                     let unit = get_str(o, "__nf_unit");
                     let disp = get_str(o, "__nf_unitdisplay");
-                    let cat = crate::intl::data::plural_cardinal(
-                        o_lang(o),
-                        value.abs().trunc() as u64,
-                        value.is_finite() && value.fract() != 0.0,
-                        0,
-                    );
-                    format!("{sign}{}", unit_wrap(&num, &unit, &disp, cat != "one"))
+                    format!("{sign}{}", unit_wrap(&num, &unit, &disp, plural != "one"))
                 }
             };
         }
@@ -1336,7 +1364,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
     }
     let _ = i;
-    num
+    (num, plural)
 }
 
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
@@ -1568,28 +1596,31 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let o = instance(i, this)?;
     let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
     let finite = n.is_finite() || exact.is_some();
-    let whole = assemble_number_exact(i, &o, n, exact);
+    let (whole, plural) = assemble_number_plural(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
     let (dec, grp) = loc_seps(&o);
     // Unit style: rebuild from the CLDR pattern so a unit prefix/suffix (e.g. ko "시속 {0}킬로미터")
     // is tagged as unit/literal around the number's own parts.
     let parts = if get_str(&o, "__nf_style") == "unit" && finite {
-        if let Some(pat) = unit_pattern_of(&o, n) {
-            let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
-            let num_only = whole
-                .strip_prefix(pre)
-                .and_then(|s| s.strip_suffix(post))
-                .unwrap_or(&whole);
-            let mut p = unit_affix_parts(pre, true);
-            // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
-            let affix = if get_str(&o, "__nf_notation") == "compact" {
-                "compact"
+        if let Some(pat) = unit_pattern_of(&o, plural) {
+            if let Some((pre, post)) = pat.split_once("{0}") {
+                let num_only = whole
+                    .strip_prefix(pre)
+                    .and_then(|s| s.strip_suffix(post))
+                    .unwrap_or(&whole);
+                let mut p = unit_affix_parts(pre, true);
+                let affix = if get_str(&o, "__nf_notation") == "compact" {
+                    "compact"
+                } else {
+                    "literal"
+                };
+                p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
+                p.extend(unit_affix_parts(post, false));
+                p
             } else {
-                "literal"
-            };
-            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
-            p.extend(unit_affix_parts(post, false));
-            p
+                // Some singular and dual forms express the quantity in the unit itself.
+                unit_affix_parts(&whole, true)
+            }
         } else {
             decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
         }
@@ -1617,10 +1648,11 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
 /// Break an assembled number string into typed parts (minusSign/plusSign, currency/percentSign/
 /// literal affixes, grouped integer, decimal, fraction, and the exponent group). `suffix_type`
 /// classifies the trailing affix ("compact" for compact notation, else percent/literal by content).
-/// The formatter locale's primary language subtag.
+/// The formatter locale's plural language: its primary language subtag, or pt-PT.
 fn o_lang(o: &Gc) -> &'static str {
     let loc = get_str(o, "__nf_locale");
-    match loc.split('-').next().unwrap_or("en") {
+    match crate::intl::data::plural_language(&loc) {
+        "pt-PT" => "pt-PT",
         "de" => "de",
         "fr" => "fr",
         "es" => "es",
@@ -1637,9 +1669,9 @@ fn o_lang(o: &Gc) -> &'static str {
     }
 }
 
-/// The CLDR unit-display pattern ("{0} km/h") for a formatter and value (plural category from the
-/// value; zh split by script, en-IN region-specific).
-fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
+/// The CLDR unit-display pattern ("{0} km/h") for a formatter and the displayed number's plural
+/// category (zh split by script, en-IN region-specific).
+fn unit_pattern_of(o: &Gc, cat: &str) -> Option<String> {
     let unit = get_str(o, "__nf_unit");
     let disp = get_str(o, "__nf_unitdisplay");
     let style = if disp.is_empty() {
@@ -1659,12 +1691,6 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
         ("en", "IN") => "en-IN",
         _ => lang,
     };
-    let cat = crate::intl::data::plural_cardinal(
-        o_lang(o),
-        value.abs().trunc() as u64,
-        value.is_finite() && value.fract() != 0.0,
-        0,
-    );
     crate::cldr::unit_pattern(cldr_loc, &unit, style, cat)
         .or_else(|| crate::cldr::unit_pattern(cldr_loc, &unit, style, "other"))
         .or_else(|| crate::cldr::unit_pattern(lang, &unit, style, "other"))

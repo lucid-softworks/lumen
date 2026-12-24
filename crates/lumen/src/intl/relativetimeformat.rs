@@ -220,7 +220,8 @@ fn format(
     let lang = locale.split('-').next().unwrap_or("en");
     // (unit word, future prefix/suffix, past prefix/suffix) around the "<n> <unit>" core.
     let (unit_word, fut_pre, fut_post, past_pre, past_post) = if lang == "pl" {
-        let cat = crate::intl::data::plural_cardinal("pl", n.trunc() as u64, n.fract() != 0.0, 0);
+        let operands = crate::intl::data::PluralOperands::from_f64(n);
+        let cat = crate::intl::data::plural_cardinal("pl", &operands);
         (unit_word_pl(sing, cat, &style), "za ", "", "", " temu")
     } else {
         (unit_word_en(sing, n != 1.0, &style), "in ", "", "", " ago")

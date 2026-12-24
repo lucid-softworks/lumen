@@ -18534,6 +18534,244 @@ fn cldr_unit_patterns_correct_ids() {
 }
 #[cfg(feature = "intl")]
 #[test]
+fn unit_plural_follows_notation_exponent() {
+    let hours = |n: u8| {
+        run(&format!(
+            "new Intl.NumberFormat('ar',{{style:'unit',unit:'hour',unitDisplay:'long'}})\
+             .formatToParts({n}).map(p => p.type + ':' + p.value).join()"
+        ))
+    };
+    assert_eq!(hours(2), "unit:ساعتان");
+    assert_eq!(hours(3), "integer:٣,literal: ,unit:ساعات");
+    // Regression (issue #999): the unit plural came from the significand alone ("1E3 метр"), and
+    // Russian had neither few/many plural rules nor few/many unit patterns.
+    let unit = |loc: &str, notation: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{style:'unit',unit:'meter',unitDisplay:'long',\
+             notation:'{notation}'}}).format({x})"
+        ))
+    };
+    assert_eq!(unit("ru", "scientific", "1000"), "1E3 метров");
+    assert_eq!(unit("ru", "scientific", "21"), "2,1E1 метр");
+    assert_eq!(unit("ru", "scientific", "2"), "2E0 метра");
+    assert_eq!(unit("ru", "scientific", "0.001"), "1E-3 метра");
+    assert_eq!(unit("ru", "engineering", "21000"), "21E3 метров");
+    assert_eq!(unit("ru", "standard", "5"), "5 метров");
+    assert_eq!(unit("ru", "standard", "21"), "21 метр");
+    assert_eq!(unit("en", "scientific", "1000"), "1E3 meters");
+    assert_eq!(unit("en", "scientific", "1"), "1E0 meter");
+    assert_eq!(unit("en", "engineering", "1000"), "1E3 meters");
+    assert_eq!(unit("en", "compact", "1000"), "1K meters");
+    assert_eq!(unit("pl", "standard", "5"), "5 metrów");
+    assert_eq!(unit("pl", "scientific", "1000"), "1E3 metrów");
+    // French: e outside 0..5 is many (falling back to the other pattern), even for i = 0.
+    assert_eq!(unit("fr", "scientific", "0.001"), "1E-3\u{a0}mètres");
+    assert_eq!(unit("fr", "scientific", "1e6"), "1E6\u{a0}mètres");
+    assert_eq!(unit("fr", "scientific", "1.2"), "1,2E0\u{a0}mètre");
+    // CLDR's v operand counts the visible fraction digits, trailing zeros included, after the
+    // exponent moves the decimal point ("1,0E3" is 1000 with v = 0).
+    let digits = |loc: &str, options: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{style:'unit',unit:'meter',unitDisplay:'long'\
+             {options}}}).format({x})"
+        ))
+    };
+    assert_eq!(digits("ru", ",minimumFractionDigits:1", "5"), "5,0 метра");
+    assert_eq!(
+        digits(
+            "ru",
+            ",notation:'scientific',minimumFractionDigits:1",
+            "1000"
+        ),
+        "1,0E3 метров"
+    );
+    assert_eq!(
+        digits("ru", ",notation:'scientific'", "1234.5"),
+        "1,235E3 метров"
+    );
+    assert_eq!(
+        digits("en", ",minimumFractionDigits:1", "0.9999"),
+        "1.0 meters"
+    );
+    assert_eq!(digits("es", ",minimumFractionDigits:1", "1"), "1,0 metro");
+    assert_eq!(digits("pt", "", "0"), "0 metro");
+    assert_eq!(digits("pt-PT", "", "0"), "0 metros");
+    // Compact notation takes the plural from the unscaled number, as ICU does.
+    let compact_unit = |loc: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{style:'unit',unit:'meter',unitDisplay:'long',\
+             notation:'compact'}}).formatToParts({x}).find(p => p.type == 'unit').value"
+        ))
+    };
+    assert_eq!(compact_unit("ru", "1234"), "метра");
+    assert_eq!(compact_unit("ru", "2001"), "метр");
+    assert_eq!(compact_unit("ru", "5000"), "метров");
+    assert_eq!(compact_unit("fr", "1e6"), "mètres");
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('ru',{style:'unit',unit:'meter',unitDisplay:'long',\
+             notation:'compact',minimumFractionDigits:1}).formatToParts(1500)\
+             .find(p => p.type == 'unit').value"
+        ),
+        "метра"
+    );
+    // The plural follows the rounded number that is displayed.
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('en',{style:'unit',unit:'meter',unitDisplay:'long',\
+             maximumFractionDigits:0}).format(1.2)"
+        ),
+        "1 meter"
+    );
+    // formatToParts picks the same pattern as format.
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('ru',{style:'unit',unit:'meter',unitDisplay:'long',\
+             notation:'scientific'}).formatToParts(1000).map(p => p.type + ':' + p.value).join()"
+        ),
+        "integer:1,exponentSeparator:E,exponentInteger:3,literal: ,unit:метров"
+    );
+    assert_eq!(
+        run("[0, 1, 2, 5, 11, 21, 22, 1.5].map(x => new Intl.PluralRules('ru').select(x)).join()"),
+        "many,one,few,many,many,one,few,other"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
+fn pluralrules_cldr_operands_and_type() {
+    let select = |loc: &str, options: &str, xs: &str| {
+        run(&format!(
+            "[{xs}].map(x => new Intl.PluralRules('{loc}',{{{options}}}).select(x)).join()"
+        ))
+    };
+    // The digit options round first, so visible trailing zeros make v != 0.
+    assert_eq!(
+        select("ru", "minimumFractionDigits:1", "5, 1, 2"),
+        "other,other,other"
+    );
+    assert_eq!(select("en", "", "1.0001, 0.9999"), "one,one");
+    assert_eq!(
+        select("en", "minimumSignificantDigits:2", "1, 2"),
+        "other,other"
+    );
+    // Ordinal rules are separate from the cardinal ones (ru has only "other").
+    assert_eq!(
+        select("ru", "type:'ordinal'", "1, 2, 5"),
+        "other,other,other"
+    );
+    assert_eq!(
+        select("en", "type:'ordinal'", "1, 2, 3, 4, 11, 22, 1.5"),
+        "one,two,few,other,other,two,other"
+    );
+    assert_eq!(
+        run(
+            "new Intl.PluralRules('en',{type:'ordinal'}).resolvedOptions().pluralCategories.join()"
+        ),
+        "one,two,few,other"
+    );
+    // CLDR 48 cardinal rules: the Romance "many", es n = 1, pt i = 0..1, pt-PT i = 1 and v = 0.
+    assert_eq!(select("pt", "", "0, 1, 1.5, 1e6"), "one,one,one,many");
+    assert_eq!(select("pt-PT", "", "0, 1, 1e6"), "other,one,many");
+    assert_eq!(
+        select("es", "minimumFractionDigits:1", "1, 1e6"),
+        "one,other"
+    );
+    assert_eq!(
+        select("ar", "", "0, 1, 2, 3, 11, 100, 1.5"),
+        "zero,one,two,few,many,other,other"
+    );
+    assert_eq!(select("sr", "", "1.1, 2.3, 1.5, 21"), "one,few,other,one");
+    assert_eq!(select("si", "", "0, 0.1, 0.2, 1"), "one,one,other,one");
+    assert_eq!(select("hi", "", "0, 0.5, 1.5"), "one,one,other");
+}
+#[cfg(feature = "intl")]
+#[test]
+fn pluralrules_rounding_options_and_ranges() {
+    let select = |loc: &str, options: &str, xs: &str| {
+        run(&format!(
+            "[{xs}].map(x => new Intl.PluralRules('{loc}',{{{options}}}).select(x)).join()"
+        ))
+    };
+    let range = |loc: &str, options: &str, pairs: &str| {
+        run(&format!(
+            "[{pairs}].map(([x, y]) => new Intl.PluralRules('{loc}',{{{options}}})\
+             .selectRange(x, y)).join()"
+        ))
+    };
+    // roundingPriority picks the significant-digit or the fraction-digit rounding; without
+    // significant-digit options it compares with the default 1..21.
+    assert_eq!(
+        select(
+            "en",
+            "minimumFractionDigits:2,roundingPriority:'lessPrecision'",
+            "1"
+        ),
+        "other"
+    );
+    assert_eq!(
+        select(
+            "en",
+            "maximumFractionDigits:0,maximumSignificantDigits:3,roundingPriority:'lessPrecision'",
+            "1.2"
+        ),
+        "one"
+    );
+    assert_eq!(
+        select("en", "roundingPriority:'lessPrecision'", "1.0001"),
+        "one"
+    );
+    assert_eq!(
+        select("en", "roundingPriority:'morePrecision'", "1.0001"),
+        "other"
+    );
+    assert_eq!(
+        run(
+            "var o = new Intl.PluralRules('en',{roundingPriority:'lessPrecision'})\
+             .resolvedOptions(); o.minimumSignificantDigits + ',' + o.maximumSignificantDigits"
+        ),
+        "1,21"
+    );
+    // trailingZeroDisplay "stripIfInteger" drops the fraction digits of a rounded whole number.
+    let strip = "trailingZeroDisplay:'stripIfInteger'";
+    assert_eq!(
+        select("ru", &format!("minimumFractionDigits:1,{strip}"), "5, 5.25"),
+        "many,other"
+    );
+    assert_eq!(
+        select(
+            "ru",
+            &format!("maximumFractionDigits:1,{strip}"),
+            "1.04, 2.96"
+        ),
+        "one,few"
+    );
+    // An integer part past 18 digits keeps its last 18 digits in `i` (as a double), as in ICU,
+    // but is not n = 0.
+    assert_eq!(select("fr", "", "1e21"), "one");
+    assert_eq!(select("es", "", "1e21"), "other");
+    assert_eq!(select("ar", "", "1e21"), "other");
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('pl',{style:'unit',unit:'hour',unitDisplay:'long'})\
+             .formatToParts('12345678901234567890').find(p => p.type == 'unit').value"
+        ),
+        "godziny"
+    );
+    // selectRange combines the categories of both ends through the CLDR plural-range data,
+    // for ordinal rules too; a pair the data does not list is "other".
+    assert_eq!(range("ru", "", "[1, 2], [1, 5], [2, 21]"), "few,many,one");
+    assert_eq!(range("ar", "", "[1, 2], [0, 1], [1, 3]"), "other,zero,few");
+    assert_eq!(range("it", "", "[1e6, 2e6], [0, 1]"), "other,one");
+    assert_eq!(range("sl", "", "[5, 1]"), "few");
+    assert_eq!(range("pt-PT", "", "[1, 1]"), "one");
+    assert_eq!(
+        range("en", "type:'ordinal'", "[1, 2], [1, 1]"),
+        "other,other"
+    );
+    assert_eq!(range("fr", "type:'ordinal'", "[1, 1], [1, 2]"), "one,other");
+}
+#[cfg(feature = "intl")]
+#[test]
 fn numberformat_exact_decimal_inputs() {
     // A BigInt beyond 2^53 keeps its exact digits.
     assert_eq!(
