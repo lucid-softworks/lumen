@@ -3517,7 +3517,11 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::StrWrap(_)) && b.ic_plain.get()
+        // Iterator helper slots are not properties, so those objects read like ordinary ones.
+        matches!(
+            b.exotic,
+            Exotic::None | Exotic::Array | Exotic::StrWrap(_) | Exotic::IteratorHelper(_)
+        ) && b.ic_plain.get()
     }
 
     #[inline]
