@@ -10907,7 +10907,7 @@ pub(crate) unsafe extern "C" fn jit_poll(
     if let Some(control) = &i.execution_control {
         control.record_native_poll();
     }
-    if let Err(error) = i.poll_execution() {
+    if let Err(error) = i.gc_check_amortized() {
         ctx.error = Some(error);
         return crate::jit::SpFlag { sp, flag: 1 };
     }
