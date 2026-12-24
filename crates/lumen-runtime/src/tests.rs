@@ -1250,24 +1250,34 @@ fn node_url_file_path_round_trips_windows_drive_paths() {
     let root = dir.0.clone();
     fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
     fs::write(
+        root.join("w.mjs"),
+        "import { parentPort } from \"node:worker_threads\"; parentPort.postMessage('worker ok');",
+    )
+    .unwrap();
+    fs::write(
         root.join("app.mjs"),
         format!(
             r#"
             import {{ pathToFileURL, fileURLToPath }} from "node:url";
+            import {{ Worker }} from "node:worker_threads";
             const p = {path:?};
             const url = pathToFileURL(p);
             console.log(url.href.startsWith("file:///"), fileURLToPath(url) === p, fileURLToPath(url.href) === p);
             const m = await import(url.href);
             console.log(m.default);
+            // The worker_threads Worker must decode the same drive-letter URL and load the real file.
+            const w = new Worker(pathToFileURL({worker:?}).href);
+            w.on("message", (msg) => console.log(msg));
             "#,
             path = root.join("a b.mjs").to_string_lossy(),
+            worker = root.join("w.mjs").to_string_lossy(),
         ),
     )
     .unwrap();
     let (mut rt, out, _err) = test_runtime();
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("module runs");
-    assert_eq!(out.lines(), ["true true true", "space"]);
+    assert_eq!(out.lines(), ["true true true", "space", "worker ok"]);
 }
 
 /// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
