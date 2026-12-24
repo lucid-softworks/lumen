@@ -764,8 +764,7 @@ fn own_property_record(i: &mut Interp, o: &Gc, key: &str) -> Result<Option<Prope
             return ab(res).map(Some);
         }
     }
-    let prop = o.borrow().props.get(key).cloned();
-    Ok(prop)
+    Ok(i.own_property(o, key))
 }
 
 pub(crate) fn proxy_gopd_value(
@@ -1003,7 +1002,7 @@ fn proxy_define_property_input(
     // Invariants relative to the target's existing property and extensibility.
     let setting_config_false = matches!(pd.configurable, Some(false));
     if let Value::Obj(t) = target {
-        let tprop = t.borrow().props.get(key).cloned();
+        let tprop = i.own_property(t, key);
         let extensible = t.borrow().extensible;
         match tprop {
             None => {
@@ -1529,6 +1528,9 @@ pub(crate) fn reflect_ordinary_get(
                 TaIndex::Exotic => return Ok(Value::Undefined),
                 TaIndex::Ordinary => {}
             }
+        }
+        if let Some(value) = i.activation_property(&obj, key) {
+            return Ok(value);
         }
         let own = obj.borrow().props.get(key).cloned();
         match own {
@@ -4128,7 +4130,7 @@ fn install_object(it: &mut Interp) {
             let prop = if ta.is_some() {
                 own_property_record(i, &o, &key)?
             } else {
-                o.borrow().props.get(&key).cloned()
+                i.own_property(&o, &key)
             };
             if let Some(p) = prop {
                 let d = descriptor_from_prop(i, p);
@@ -4765,7 +4767,7 @@ fn define_own_property_ordinary(
             return Ok(false);
         }
     }
-    let existing = o.borrow().props.get(key).cloned();
+    let existing = i.own_property(o, key);
 
     let mut cur = match existing {
         None => {
@@ -4827,6 +4829,10 @@ fn define_own_property_ordinary(
                 }
             }
         }
+    }
+    if !cur.configurable() && !cur.accessor() && !cur.writable() {
+        // Nothing can change. A function's `arguments` and `caller` must keep their placeholder.
+        return Ok(true);
     }
     // Apply the present fields.
     if d.is_accessor() {

@@ -105,7 +105,7 @@ struct FunctionEntries {
 }
 
 // Keep the common undecorated closure allocation-free. Once a creation
-// cache appends fields, keep the three standard descriptors in the same
+// cache appends fields, keep the standard descriptors in the same
 // vector, leaving the prototype placeholder untouched until observation.
 #[cfg(target_arch = "x86_64")]
 enum FunctionFields {
@@ -117,16 +117,21 @@ enum FunctionFields {
 impl FunctionEntries {
     fn len(&self) -> usize {
         match &self.fields {
-            FunctionFields::Initial(_) => 3,
+            FunctionFields::Initial(_) => self.template().len(),
             FunctionFields::Extended(fields) => fields.len(),
         }
+    }
+
+    /// The initial entries, always ending with `prototype`.
+    fn template(&self) -> &[Entry] {
+        &self.function.fn_maps.get().unwrap().0.entries
     }
 
     fn fields(&self, capacity: usize) -> Vec<Entry> {
         match &self.fields {
             FunctionFields::Initial(name) => {
                 let mut fields = Vec::with_capacity(capacity);
-                fields.extend_from_slice(&self.function.fn_maps.get().unwrap().0.entries);
+                fields.extend_from_slice(self.template());
                 if let Some(name) = name {
                     fields[1].1.set_value(name.clone());
                 }
@@ -139,14 +144,16 @@ impl FunctionEntries {
     fn materialize(&self) -> &[Entry] {
         self.ready.get_or_init(|| {
             let (_, proto) = self.function.fn_maps.get().unwrap();
-            let mut entries = self.fields(3);
+            let mut entries = self.fields(self.len());
             let mut props = proto.as_ref().unwrap().clone();
             props.entries[0]
                 .1
                 .set_value(Value::Obj(self.owner.upgrade().unwrap()));
             let prototype =
                 Object::new_with_parts(Some(self.object_proto.clone()), props, Exotic::None);
-            entries[2].1.set_value(Value::Obj(prototype));
+            entries[self.template().len() - 1]
+                .1
+                .set_value(Value::Obj(prototype));
             entries.into_boxed_slice()
         })
     }
@@ -270,7 +277,7 @@ impl Props {
         }
         if let Storage::Function(f) = &self.entries.storage {
             return Some(match &f.fields {
-                FunctionFields::Initial(_) => vec!["length", "name", "prototype"],
+                FunctionFields::Initial(_) => f.template().iter().map(|(k, _)| &**k).collect(),
                 FunctionFields::Extended(fields) => {
                     fields.iter().take(4).map(|(k, _)| &**k).collect()
                 }
@@ -448,7 +455,7 @@ impl Entries {
             if f.ready.get().is_none() && !item.1.accessor() && item.1.with_object(|_| ()).is_none()
             {
                 if let FunctionFields::Initial(_) = f.fields {
-                    f.fields = FunctionFields::Extended(f.fields(6));
+                    f.fields = FunctionFields::Extended(f.fields(f.len() + 3));
                 }
                 if let FunctionFields::Extended(fields) = &mut f.fields {
                     fields.push(item);
@@ -670,7 +677,7 @@ mod tests {
             let (key, shape) = super::super::shapes::named_transition(props.shape, key);
             props.append_new(key, Property::plain(Value::Num(42.0)), shape);
         }
-        assert_eq!(props.entries.len(), 5);
+        assert_eq!(props.entries.len(), 7);
         assert!(matches!(&props.entries.storage, Storage::Function(f) if f.ready.get().is_none()));
         assert!(matches!(
             props.get("second").unwrap().value(),

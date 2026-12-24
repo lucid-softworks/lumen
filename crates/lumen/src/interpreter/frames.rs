@@ -1,6 +1,6 @@
 //! Physical frames and source-location metadata for calls spliced into optimized code.
 use super::{Env, Interp};
-use crate::value::{Gc, Value};
+use crate::value::{Gc, Property, Value};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -168,6 +168,56 @@ impl Interp {
             frames[start..].reverse();
         }
         frames
+    }
+
+    /// The descriptor of `object`'s own property `key`. A function's `arguments` and `caller` are
+    /// permanent read-only data properties, whose reported value must never change. Report null
+    /// even during a call, when [[Get]] returns the live value (see `activation_property`).
+    pub(crate) fn own_property(&self, object: &Gc, key: &str) -> Option<Property> {
+        let object = object.borrow();
+        let property = object.props.get(key)?;
+        if property.accessor() && object.has_activation_property(key) {
+            return Some(Property::data(Value::Null, false, false, false));
+        }
+        Some(property.clone())
+    }
+
+    /// The value of a sloppy function's own `arguments` or `caller`: the youngest activation's
+    /// arguments object or calling function. It is null when the function is inactive or its
+    /// caller is strict. Eval runs inline, so eval frames are naturally skipped.
+    pub(crate) fn activation_property(&mut self, function: &Gc, key: &str) -> Option<Value> {
+        if !function.borrow().has_activation_property(key) {
+            return None;
+        }
+        let identity = Rc::as_ptr(function) as usize;
+        let frames = self.reflected_frames();
+        let Some(top) = frames.iter().rposition(|frame| frame.fn_ptr == identity) else {
+            return Some(Value::Null);
+        };
+        if key == "caller" {
+            return Some(match frames[..top].last() {
+                Some(frame) if !frame.strict => Value::Obj(frame.callee()),
+                _ => Value::Null,
+            });
+        }
+        let Some(index) = frames[top].physical else {
+            return Some(Value::Null);
+        };
+        // The activation skipped building its arguments object because the body never names it.
+        let lazy = match self.fn_frames[index].extra.as_deref() {
+            Some(extra) if matches!(extra.args_obj, Value::Null) => extra.lazy.clone(),
+            _ => None,
+        };
+        if let Some((func, args, scope)) = lazy {
+            let object = self.make_arguments_object(&func, &args, &scope, function);
+            if let Some(extra) = self.fn_frames[index].extra.as_deref_mut() {
+                extra.args_obj = Value::Obj(object);
+            }
+        }
+        Some(match self.fn_frames[index].extra.as_deref() {
+            Some(extra) => extra.args_obj.clone(),
+            None => Value::Null,
+        })
     }
 
     /// Snapshot names for the host, starting at the caller of the innermost matching
