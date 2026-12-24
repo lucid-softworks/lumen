@@ -974,6 +974,30 @@ fn gc_reclaims_cycles() {
 }
 
 #[test]
+fn gc_reclaims_cycles_in_a_loop_without_calls() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+    ] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(0);
+        match e
+            .eval(
+                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
+                false,
+            )
+            .expect("parse")
+        {
+            Completion::Value(v) => assert_eq!(v, "done"),
+            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        }
+        let live = crate::value::live_objects();
+        assert!(live < 250_000, "{tier:?}: {live} objects are live");
+    }
+}
+
+#[test]
 fn gc_keeps_reachable_cycles() {
     // A cycle still reachable from a live binding must survive collection unscathed.
     assert_eq!(
