@@ -172,6 +172,57 @@ fn async_hooks_compatibility_matches_node() {
 }
 
 #[test]
+fn promise_hook_bookkeeping_does_not_grow_across_completed_batches() {
+    let (mut runtime, output, errors) = test_runtime();
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { createHook } = require('node:async_hooks');
+        let befores = 0;
+        const silent = [];
+        const tracking = [];
+        createHook({
+            before() { befores++; },
+        }).enable();
+        createHook({
+            trackPromises: false,
+            before(id) { silent.push(id); },
+            after(id) { silent.push(id); },
+            destroy(id) { silent.push(id); },
+        }).enable();
+        createHook({
+            destroy(id) { tracking.push(id); },
+        }).enable();
+
+        function batch(count) {
+            const pending = [];
+            for (let i = 0; i < count; i++) {
+                pending.push(Promise.resolve(i).then(value => value + 1));
+            }
+            return Promise.all(pending);
+        }
+
+        (async () => {
+            const counts = [];
+            for (let i = 0; i < 5; i++) {
+                await batch(40);
+                counts.push(befores);
+            }
+            const deltas = counts.slice(1).map((count, index) => count - counts[index]);
+            console.log(deltas.join(",") + "|" + silent.length);
+        })();
+        "#,
+    );
+    let line = output.lines().into_iter().next().expect("batch summary");
+    let (deltas, silent) = line.split_once('|').expect("batch summary format");
+    let deltas: Vec<u64> = deltas.split(',').map(|value| value.parse().unwrap()).collect();
+    assert_eq!(deltas.len(), 4);
+    assert!(deltas.iter().all(|delta| *delta == deltas[0] && *delta > 0));
+    assert_eq!(silent, "0");
+    assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
 fn async_resource_hook_store_changes_match_node() {
     assert_matches_node(
         r#"

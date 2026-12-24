@@ -7,7 +7,6 @@ const __asyncContext = (() => {
   const hooks = new Set();
   const hookCallbacks = new WeakMap();
   const promiseHooks = new Set();
-  const promiseIds = new Set();
   const pendingDestroy = [];
   const trackedDestroy = new Set();
   const stack = [];
@@ -74,10 +73,15 @@ const __asyncContext = (() => {
   }
 
   function emit(name, ...args) {
+    dispatchHook(false, name, args);
+  }
+
+  function emitPromiseEvent(name, ...args) {
+    dispatchHook(true, name, args);
+  }
+
+  function dispatchHook(promiseEvent, name, args) {
     if (hooks.size === 0) return;
-    const promiseEvent = name === "promiseResolve"
-      || (name === "init" && args[1] === "PROMISE")
-      || ((name === "before" || name === "after") && promiseIds.has(args[0]));
     hookDispatchDepth++;
     try {
       for (const hook of Array.from(hooks)) {
@@ -135,13 +139,12 @@ const __asyncContext = (() => {
       // children can use it as triggerAsyncId, but Node does not emit init for them.
       const parentInfo = parent === undefined ? undefined : promiseInfo(parent, undefined, false);
       info = { id: ++nextId, trigger: parentInfo ? parentInfo.id : executionInfo().id };
-      promiseIds.add(info.id);
       ops.setPromiseData(promise, info);
       if (hasDestroyHook()) {
         trackedDestroy.add(info.id);
         ops.trackPromise(promise, info.id);
       }
-      if (emitInit) emit("init", info.id, "PROMISE", info.trigger, promise);
+      if (emitInit) emitPromiseEvent("init", info.id, "PROMISE", info.trigger, promise);
     }
     return info;
   }
@@ -161,7 +164,7 @@ const __asyncContext = (() => {
         stack.push(current);
         current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob() };
         frame.pushed = true;
-        emit("before", current.id);
+        emitPromiseEvent("before", current.id);
       }
       emitPromise("before", promise);
     },
@@ -170,7 +173,7 @@ const __asyncContext = (() => {
       try {
         emitPromise("after", promise);
         // Node emits after even when hooks were enabled during the current promise callback.
-        if (hooks.size) emit("after", promiseInfo(promise, undefined, false).id);
+        if (hooks.size) emitPromiseEvent("after", promiseInfo(promise, undefined, false).id);
       } finally {
         if (frame) {
           const popped = promiseFrames.pop();
@@ -181,7 +184,7 @@ const __asyncContext = (() => {
       }
     },
     settled(promise) {
-      if (hooks.size) emit("promiseResolve", promiseInfo(promise, undefined, false).id);
+      if (hooks.size) emitPromiseEvent("promiseResolve", promiseInfo(promise, undefined, false).id);
       emitPromise("settled", promise);
     },
   };
@@ -301,7 +304,7 @@ const __asyncContext = (() => {
     deliveringDestroy = true;
     try {
       for (const id of ops.takeDestroyed()) {
-        if (trackedDestroy.delete(id)) emit("destroy", id);
+        if (trackedDestroy.delete(id)) emitPromiseEvent("destroy", id);
       }
       while (pendingDestroy.length) {
         const batch = pendingDestroy.splice(0);
