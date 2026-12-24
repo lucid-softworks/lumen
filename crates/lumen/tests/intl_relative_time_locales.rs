@@ -13,6 +13,11 @@ fn relative_time_follows_the_locale() {
             new Intl.RelativeTimeFormat(locale, options).format(value, unit);
         const auto = (locale, value, unit) => format(locale, value, unit, {numeric: 'auto'});
 
+        const german = new Intl.RelativeTimeFormat('de');
+        for (const [n, expected] of [[0.9999, 'in 1 Tag'], [1.9999, 'in 2 Tagen']]) {
+            same(german.format(n, 'day'), expected);
+            same(german.formatToParts(n, 'day').map(p => p.value).join(''), expected);
+        }
         same(auto('ja', -1, 'day'), '昨日');
         same(auto('es', -2, 'day'), 'anteayer');
         same(auto('de', 2, 'day'), 'übermorgen');

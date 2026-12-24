@@ -135,7 +135,11 @@ fn plural_category(lang: &str, n: f64) -> &'static str {
         "hi" | "si" | "pt" => "other",
         _ => crate::intl::data::plural_cardinal(
             lang.split('-').next().unwrap_or("en"),
-            n.trunc() as u64,
+            if small {
+                i
+            } else {
+                i + 1_000_000_000_000_000_000
+            },
             !whole,
             0,
         ),

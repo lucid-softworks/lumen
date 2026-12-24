@@ -1718,31 +1718,40 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             .collect()
     };
     for key in keys {
-        let is_accessor = if let Some((t, h)) = &proxy {
-            let d = proxy_gopd_value(i, t, h, &key)?;
-            matches!(&d, Value::Obj(o) if o.borrow().props.contains("get") || o.borrow().props.contains("set"))
-        } else {
-            obj.as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.accessor())
-                .unwrap_or(false)
-        };
-        let desc = i.new_object();
-        set_data(&desc, "configurable", Value::Bool(false));
-        if freeze && !is_accessor {
-            set_data(&desc, "writable", Value::Bool(false));
+        // Only freezing reads the current descriptor, and a key a trap reports as absent is skipped.
+        let mut writable = None;
+        if freeze {
+            let is_accessor = if let Some((t, h)) = &proxy {
+                match proxy_gopd_value(i, t, h, &key)? {
+                    Value::Obj(d) => d.borrow().props.contains("get"),
+                    _ => continue,
+                }
+            } else {
+                obj.as_obj()
+                    .unwrap()
+                    .borrow()
+                    .props
+                    .get(&key)
+                    .is_some_and(|p| p.accessor())
+            };
+            writable = (!is_accessor).then_some(false);
         }
+        // An internal record: a descriptor object would also pick up fields inherited from
+        // Object.prototype.
+        let desc = PartialDesc {
+            writable,
+            configurable: Some(false),
+            ..PartialDesc::default()
+        };
+        let input = DescriptorInput::Internal(&desc);
         let ok = if let Some((t, h)) = &proxy {
-            ab(proxy_define_property(i, t, h, &key, &Value::Obj(desc)))?
+            ab(proxy_define_property_input(i, t, h, &key, input))?
         } else {
-            ab(define_own_property(
+            ab(define_own_property_input(
                 i,
                 obj.as_obj().unwrap(),
                 &key,
-                &Value::Obj(desc),
+                input,
             ))?
         };
         if !ok {
@@ -1821,8 +1830,9 @@ fn object_define_properties(
             .map(|k| k.to_string())
             .collect()
     };
-    // Collect descriptor objects for enumerable own keys first (so all Gets precede any Defines).
-    let mut descs: Vec<(String, Value)> = Vec::new();
+    // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
+    // earlier one. All of this precedes any define.
+    let mut descs: Vec<(String, PartialDesc)> = Vec::new();
     for key in keys {
         let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
@@ -1845,14 +1855,15 @@ fn object_define_properties(
         };
         if enumerable {
             let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, desc_obj));
+            descs.push((key, ab(build_partial(i, &desc_obj))?));
         }
     }
-    for (key, desc_obj) in descs {
+    for (key, desc) in &descs {
+        let desc = DescriptorInput::Internal(desc);
         let ok = if let Some((t, h)) = proxy_pair(i, o) {
-            ab(proxy_define_property(i, &t, &h, &key, &desc_obj))?
+            ab(proxy_define_property_input(i, &t, &h, key, desc))?
         } else {
-            ab(define_own_property(i, o.as_obj().unwrap(), &key, &desc_obj))?
+            ab(define_own_property_input(i, o.as_obj().unwrap(), key, desc))?
         };
         if !ok {
             return Err(i.make_error("TypeError", "cannot define property"));
@@ -4576,7 +4587,12 @@ fn to_precision(n: f64, p: usize) -> String {
     }
     let neg = n < 0.0;
     // `p` significant digits via scientific notation (`d.ddde±E`, the mantissa has exactly `p` digits).
-    let sci = format!("{:.*e}", p - 1, n.abs());
+    // `format!` rounds an exact tie to even instead of up. A tie has a 5 as its one further digit.
+    let sci = if format!("{:.*e}", p, n.abs()).contains("5e") {
+        to_exponential(n.abs(), p - 1, false)
+    } else {
+        format!("{:.*e}", p - 1, n.abs())
+    };
     let (mantissa, exp_str) = sci.split_once('e').unwrap();
     let e: i32 = exp_str.parse().unwrap();
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
@@ -9250,12 +9266,15 @@ pub(crate) fn nf_string_replace(
     let s = this_string(i, &this)?;
     let pat = ab(i.to_string(&arg(args, 0)))?;
     let repl = prep_repl(i, &arg(args, 1))?;
+    if crate::jstr::search_can_split_pair(&s, &pat) {
+        return replace_units(i, &repl, &pat, &s, false, MAX_STR_LEN);
+    }
     match s.find(pat.as_ref()) {
         None => Ok(Value::Str(s)),
         Some(pos) => {
             let matched = &s[pos..pos + pat.len()];
-            let rep = string_replacement(i, &repl, matched, &s, pos)?;
-            Ok(Value::from_string(format!(
+            let rep = string_replacement(i, &repl, matched, &s, MatchAt::Byte(pos))?;
+            Ok(joined_string(format!(
                 "{}{}{}",
                 &s[..pos],
                 rep,
@@ -9399,6 +9418,20 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     .into_iter()
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
                     .collect()
+            } else if crate::jstr::search_can_split_pair(&s, &sep) {
+                let (text, needle) = (crate::jstr::units(&s), crate::jstr::units(&sep));
+                let piece = |units: &[u16]| Value::from_string(crate::jstr::from_units(units));
+                let mut parts = Vec::new();
+                let mut last = 0;
+                for at in crate::jstr::unit_matches(&text, &needle) {
+                    parts.push(piece(&text[last..at]));
+                    last = at + needle.len();
+                    if parts.len() >= limit {
+                        break;
+                    }
+                }
+                parts.push(piece(&text[last..]));
+                parts
             } else {
                 s.split(sep.as_ref()).map(Value::str).collect()
             };
@@ -9930,17 +9963,20 @@ fn install_string(it: &mut Interp) {
         let pat = ab(i.to_string(&arg(args, 0)))?;
         // ToString(replaceValue) happens exactly once, before any matching.
         let repl = prep_repl(i, &arg(args, 1))?;
+        if crate::jstr::search_can_split_pair(&s, &pat) {
+            return replace_units(i, &repl, &pat, &s, true, MAX_STR_LEN);
+        }
         if pat.is_empty() {
             // An empty search matches at every position: insert the replacement between each char.
             let mut out = String::new();
             let mut byte = 0usize;
             for ch in s.chars() {
-                out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
+                out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
                 out.push(ch);
                 byte += ch.len_utf8();
             }
-            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-            return Ok(Value::from_string(out));
+            out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
+            return Ok(joined_string(out));
         }
         let mut out = String::new();
         let mut rest = s.as_str();
@@ -9950,7 +9986,7 @@ fn install_string(it: &mut Interp) {
         let mut base = 0usize;
         loop {
             out.push_str(&rest[..pos]);
-            let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
+            let rep = string_replacement(i, &repl, pat.as_ref(), &s, MatchAt::Byte(base + pos))?;
             out.push_str(&rep);
             rest = &rest[pos + pat.len()..];
             base += pos + pat.len();
@@ -9960,7 +9996,7 @@ fn install_string(it: &mut Interp) {
             }
         }
         out.push_str(rest);
-        Ok(Value::from_string(out))
+        Ok(joined_string(out))
     });
 
     let ctor = it.make_native("String", 1, nf_string_ctor);
@@ -9988,7 +10024,10 @@ fn install_string(it: &mut Interp) {
                 }
             }
         }
-        Ok(Value::from_string(out))
+        // A high surrogate ending one part and a low one starting the next form a character.
+        Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ))
     });
     it.def_method(&ctor, "fromCodePoint", 1, |i, _this, args| {
         let mut s = String::new();
@@ -10183,16 +10222,65 @@ fn prep_repl(i: &mut Interp, v: &Value) -> Result<Repl, Value> {
     }
 }
 
+/// A string assembled from pieces, where a trailing high surrogate can meet a leading low one.
+fn joined_string(out: String) -> Value {
+    Value::from_string(crate::jstr::canonicalize(&out).unwrap_or(out))
+}
+
+/// Where a literal search matched: a byte offset, or a code-unit offset for a match that can
+/// start or end inside a surrogate pair.
+#[derive(Clone, Copy)]
+enum MatchAt<'a> {
+    Byte(usize),
+    Unit(&'a [u16], usize),
+}
+
+/// String.prototype.replace/replaceAll over code units, for searches that can split a pair. A
+/// result over `max_len` stored bytes is a RangeError, raised before the buffer grows past it.
+fn replace_units(
+    i: &mut Interp,
+    repl: &Repl,
+    search: &str,
+    whole: &crate::lstr::LStr,
+    all: bool,
+    max_len: usize,
+) -> Result<Value, Value> {
+    let (text, needle) = (crate::jstr::units(whole), crate::jstr::units(search));
+    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let mut stored = 0usize;
+    let mut push = |i: &mut Interp, piece: &[u16]| {
+        stored += crate::jstr::stored_len_after(out.last().copied(), piece);
+        if stored > max_len {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        out.extend_from_slice(piece);
+        Ok(())
+    };
+    let mut last = 0;
+    let count = if all { usize::MAX } else { 1 };
+    for at in crate::jstr::unit_matches(&text, &needle).take(count) {
+        push(i, &text[last..at])?;
+        let rep = string_replacement(i, repl, search, whole, MatchAt::Unit(&text, at))?;
+        push(i, &crate::jstr::units(&rep))?;
+        last = at + needle.len();
+    }
+    push(i, &text[last..])?;
+    Ok(Value::from_string(crate::jstr::from_units(&out)))
+}
+
 fn string_replacement(
     i: &mut Interp,
     repl: &Repl,
     matched: &str,
     whole: &crate::lstr::LStr,
-    pos: usize,
+    at: MatchAt<'_>,
 ) -> Result<String, Value> {
     if let Repl::Fn(f) = repl {
         // The callback's position argument counts UTF-16 code units, not bytes.
-        let unit_pos = crate::jstr::unit_len(&whole[..pos.min(whole.len())]);
+        let unit_pos = match at {
+            MatchAt::Byte(pos) => crate::jstr::unit_len(&whole[..pos.min(whole.len())]),
+            MatchAt::Unit(_, pos) => pos,
+        };
         let r = ab(i.call(
             f.clone(),
             Value::Undefined,
@@ -10212,8 +10300,6 @@ fn string_replacement(
         // GetSubstitution for a string match: $$ → $, $& → match, $` → preceding, $' → following.
         // (No captures, so $n and $<name> stay literal.) Growth past the engine's string
         // ceiling dies as a RangeError, not an OOM.
-        let before = &whole[..pos.min(whole.len())];
-        let after = whole.get(pos + matched.len()..).unwrap_or("");
         let tchars: Vec<char> = template.chars().collect();
         let mut out = String::new();
         let mut k = 0;
@@ -10231,12 +10317,25 @@ fn string_replacement(
                         continue;
                     }
                     '`' => {
-                        out.push_str(before);
+                        match at {
+                            MatchAt::Byte(pos) => out.push_str(&whole[..pos.min(whole.len())]),
+                            MatchAt::Unit(text, pos) => {
+                                crate::jstr::append_units(&mut out, &text[..pos])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
                     '\'' => {
-                        out.push_str(after);
+                        match at {
+                            MatchAt::Byte(pos) => {
+                                out.push_str(whole.get(pos + matched.len()..).unwrap_or(""))
+                            }
+                            MatchAt::Unit(text, pos) => {
+                                let end = pos + crate::jstr::unit_len(matched);
+                                crate::jstr::append_units(&mut out, &text[end..])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
@@ -10369,4 +10468,34 @@ fn array_copy_observes_species_holes_and_accessors() {
         keys["4294967294"]=4;
         if(keys.length!==4294967295)throw 8;
     "#,false).unwrap();
+}
+
+#[cfg(test)]
+mod replace_units_tests {
+    use super::{replace_units, Repl, Value};
+    use crate::interpreter::Interp;
+
+    #[test]
+    fn combined_replacements_stop_at_the_string_limit() {
+        let mut i = Interp::new();
+        let realm = Value::Obj(i.global.clone());
+        let Ok(callback) = i.eval_in_realm(&realm, "(() => 'abc')") else {
+            panic!("callback did not evaluate");
+        };
+        let whole = crate::lstr::LStr::from("😀😀😀");
+        // Each low half becomes "abc": three stored high halves (4 bytes) and three "abc".
+        for repl in [Repl::Text("abc".into()), Repl::Fn(callback)] {
+            let mut run = |max| replace_units(&mut i, &repl, "\u{10fe00}", &whole, true, max);
+            match run(21) {
+                Ok(Value::Str(s)) => assert_eq!(s.len(), 21),
+                _ => panic!("a result at the limit must fit"),
+            }
+            assert!(run(20).is_err());
+        }
+        // Halves that join take one character's four bytes, not eight.
+        let joined = Repl::Text("\u{10fe01}".into());
+        let mut run = |max| replace_units(&mut i, &joined, "\u{10fe00}", &whole, true, max);
+        assert!(matches!(run(12), Ok(Value::Str(s)) if s.as_str() == "😁😁😁"));
+        assert!(run(11).is_err());
+    }
 }
