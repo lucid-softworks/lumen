@@ -1194,9 +1194,6 @@ fn node_url_file_path_round_trips_special_characters() {
 
 /// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
 /// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
-// Unix only for now: the `node:url` shim's `pathToFileURL` builds `file://` + path and has no
-// Windows drive-letter or `\\?\` handling, so on Windows it throws before the import runs.
-#[cfg(unix)]
 #[test]
 fn node_url_file_path_imports_escaped_module_names() {
     use std::fs;
@@ -1227,6 +1224,36 @@ fn node_url_file_path_imports_escaped_module_names() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("module runs");
     assert_eq!(out.lines(), ["space literal true true"]);
+}
+
+/// On Windows, `pathToFileURL` must turn `C:\\dir\\a b.mjs` into `file:///C:/dir/a%20b.mjs`,
+/// `fileURLToPath` must invert it, and the generated URL must import the real file.
+#[cfg(windows)]
+#[test]
+fn node_url_file_path_round_trips_windows_drive_paths() {
+    use std::fs;
+    let dir = TempDir::new("windows-drive-url");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL, fileURLToPath }} from "node:url";
+            const p = {path:?};
+            const url = pathToFileURL(p);
+            console.log(url.href.startsWith("file:///"), fileURLToPath(url) === p, fileURLToPath(url.href) === p);
+            const m = await import(url.href);
+            console.log(m.default);
+            "#,
+            path = root.join("a b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["true true true", "space"]);
 }
 
 /// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
