@@ -1,4 +1,4 @@
 self-hosted-runner:
   labels:
     - pulsar-macos
-    - intel-macos
+    - quasar-macos

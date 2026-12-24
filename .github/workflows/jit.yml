@@ -44,7 +44,7 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - pulsar-macos
-          - intel-macos
+          - quasar-macos
           - windows-latest
           - windows-11-arm
     # Pulsar (ARM) and Quasar (Intel) provision a disposable macOS VM per job.
