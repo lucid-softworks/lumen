@@ -408,6 +408,7 @@ const __asyncContext = (() => {
     bind(callback, thisArg) {
       checkFunction(callback);
       const resource = this;
+      let exposed = this;
       const fixedThis = thisArg !== undefined;
       function bound(...args) {
         return resource.runInAsyncScope(callback, fixedThis ? thisArg : this, ...args);
@@ -422,8 +423,8 @@ const __asyncContext = (() => {
       Object.defineProperty(bound, "asyncResource", {
         enumerable: true,
         configurable: true,
-        get: deprecate(function () { return resource; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
-        set: deprecate(function (value) { resource = value; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
+        get: deprecate(function () { return exposed; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
+        set: deprecate(function (value) { exposed = value; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
       });
       return bound;
     }

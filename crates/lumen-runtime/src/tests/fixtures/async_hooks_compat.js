@@ -174,6 +174,18 @@ function finish() {
         });
         Promise.resolve().then(() => {
           record("als-async-outer", [a.getStore(), b.getStore()]);
+          const { executionAsyncResource } = require("node:async_hooks");
+          const storage = new AsyncLocalStorage();
+          const resource = storage.run("bound-store", () => new AsyncResource("r"));
+          const bound = resource.bind(() => [executionAsyncResource() === resource, storage.getStore()]);
+          bound.asyncResource = 42;
+          const first = [bound.asyncResource, bound()];
+          bound.asyncResource = "again";
+          record("bind-asyncResource", {
+            first,
+            second: [bound.asyncResource, bound()],
+            original: bound()[0] && resource.asyncId() > 0,
+          });
           setImmediate(finish);
         });
       });
