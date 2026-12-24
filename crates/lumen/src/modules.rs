@@ -895,7 +895,7 @@ impl Interp {
     }
 
     /// The (cached, per canonical key) ModuleSource object a source-phase import binds: an
-    /// ordinary object whose prototype is %AbstractModuleSource%.prototype.
+    /// host module source object whose prototype inherits from %AbstractModuleSource%.prototype.
     pub(crate) fn module_source_of(&mut self, dep: &str) -> Value {
         if let Some(v) = self.module_source_objs.get(dep) {
             return v.clone();
@@ -904,7 +904,7 @@ impl Interp {
             .extra_protos
             .get("%AbstractModuleSourceProto%")
             .cloned();
-        let obj = Object::new(proto);
+        let obj = Object::new(Some(Object::new(proto)));
         let v = Value::Obj(obj);
         self.module_source_objs.insert(dep.to_string(), v.clone());
         v
