@@ -1606,11 +1606,18 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let lang = locale.split('-').next().unwrap_or("en");
+    let mut lparts = locale.split('-');
+    let lang = lparts.next().unwrap_or("en");
+    let region = lparts
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("");
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
-        && !curr_symbol_after(lang)
+        && !crate::intl::data::currency_symbol_after(lang, region)
         && !whole.starts_with('(')
     {
         // Separate the currency before parsing compact prefixes with an internal sign.
