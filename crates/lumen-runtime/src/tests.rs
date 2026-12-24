@@ -1149,6 +1149,9 @@ fn bun_sqlite_attach_honors_readonly_uri() {
     assert_eq!(out.lines(), ["42", "true"]);
 }
 
+// POSIX expectations: `%5C` decodes to a backslash here, and Windows refuses it. The Windows
+// side is covered by `node_url_file_path_round_trips_windows_drive_paths` below.
+#[cfg(unix)]
 #[test]
 fn node_url_file_path_round_trips_special_characters() {
     let (mut rt, out, _) = test_runtime();

@@ -137,6 +137,20 @@ fn file_url_to_path(s: &str) -> Option<String> {
     Some(path)
 }
 
+/// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
+/// `Path::join` treats as absolute rather than joining it onto the referrer's directory.
+fn is_absolute_specifier(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let b = s.as_bytes();
+    cfg!(windows)
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
@@ -163,7 +177,7 @@ fn resolve(
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
-        || specifier.starts_with('/')
+        || is_absolute_specifier(specifier)
         || specifier.starts_with('#')
         || specifier.starts_with("node:")
     {
@@ -181,7 +195,7 @@ fn resolve(
             file
         } else if specifier.starts_with("./")
             || specifier.starts_with("../")
-            || specifier.starts_with('/')
+            || is_absolute_specifier(specifier)
         {
             let base = Path::new(referrer).parent()?.join(specifier);
             resolve_file_or_dir(&normalize(&base))?
@@ -195,7 +209,10 @@ fn resolve(
         return Some((key, read_raw(&file, attr_type)?));
     }
 
-    if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+    if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || is_absolute_specifier(specifier)
+    {
         let base = Path::new(referrer).parent()?.join(specifier);
         let file = resolve_file_or_dir(&normalize(&base))?;
         // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
