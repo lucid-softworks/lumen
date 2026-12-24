@@ -95,6 +95,68 @@ pub(crate) fn require_esm(
     ctx.require_module(&key, src)
 }
 
+/// Turns a `file://` URL into a filesystem path, percent-decoding it once (as `pathToFileURL`
+/// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
+/// Reduces a `file://` URL to a path. Returns `None` when the path carries an encoded
+/// separator (`%2F`/`%2f`): that byte must not become `/` (it would load `a/b` for `a%2Fb`).
+/// On Windows `%5C`/`%5c` is a separator too, so it is refused as well. `%252F` and `%255C`
+/// are literal `%2F` and `%5C` in the name and pass through the single decode.
+fn file_url_to_path(s: &str) -> Option<String> {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return Some(s.to_string());
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // A malformed or truncated escape is refused, not loaded as a literal path.
+            // Both bytes must be ASCII hex digits: from_str_radix alone accepts a leading `+`.
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let v = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
+    let mut path = String::from_utf8(out).ok()?;
+    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
+    // filesystem resolver sees `C:/x`.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
+    }
+    Some(path)
+}
+
+/// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
+/// `Path::join` treats as absolute rather than joining it onto the referrer's directory.
+fn is_absolute_specifier(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let b = s.as_bytes();
+    cfg!(windows)
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
@@ -116,21 +178,15 @@ fn resolve(
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
     // `file://` specifier) to a plain path for the filesystem resolver. Consult `paths` for
     // query/fragment-suffixed keys instead of splitting real `#`/`?` filesystem names.
-    let (is_file_url_referrer, raw_referrer) = match referrer.strip_prefix("file://") {
-        Some(rest) => (true, rest),
-        None => (false, referrer),
-    };
-    let mapped_referrer = if is_file_url_referrer {
+    // An encoded separator in a file URL is refused outright, not loaded as a different file.
+    let mapped_referrer = if referrer.starts_with("file://") {
         // Strip URL syntax before decoding literal filename characters.
-        Some(decode_percent(raw_referrer.split(['?', '#']).next()?)?)
+        Some(file_url_to_path(referrer.split(['?', '#']).next()?)?)
     } else {
-        paths.borrow().get(raw_referrer).cloned()
+        paths.borrow().get(referrer).cloned()
     };
-    let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
-    let (is_file_url_specifier, specifier) = match specifier.strip_prefix("file://") {
-        Some(rest) => (true, rest),
-        None => (false, specifier),
-    };
+    let referrer = mapped_referrer.as_deref().unwrap_or(referrer);
+    let is_file_url_specifier = specifier.starts_with("file://");
     let fragment_start = usize::from(!is_file_url_specifier && specifier.starts_with('#'));
     let (specifier, suffix) = match specifier[fragment_start..].find(['?', '#']) {
         Some(i) => {
@@ -139,17 +195,8 @@ fn resolve(
         }
         None => (specifier, ""),
     };
-    // Check the encoded pathname only. A literal %252F is a filename, not a separator.
-    if is_file_url_specifier
-        && specifier.as_bytes().windows(3).any(|part| {
-            part.eq_ignore_ascii_case(b"%2f")
-                || (cfg!(windows) && part.eq_ignore_ascii_case(b"%5c"))
-        })
-    {
-        return None;
-    }
     let decoded_specifier = if is_file_url_specifier {
-        Some(decode_percent(specifier)?)
+        Some(file_url_to_path(specifier)?)
     } else {
         None
     };
@@ -168,7 +215,7 @@ fn resolve(
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
-        || specifier.starts_with('/')
+        || is_absolute_specifier(specifier)
         || specifier.starts_with('#')
         || specifier.starts_with("node:")
     {
@@ -186,7 +233,7 @@ fn resolve(
             file
         } else if specifier.starts_with("./")
             || specifier.starts_with("../")
-            || specifier.starts_with('/')
+            || is_absolute_specifier(specifier)
         {
             let base = Path::new(referrer).parent()?.join(specifier);
             resolve_file_or_dir(&normalize(&base))?
@@ -200,7 +247,10 @@ fn resolve(
         return Some(with_suffix((key, read_raw(&file, attr_type)?)));
     }
 
-    if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+    if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || is_absolute_specifier(specifier)
+    {
         let base = Path::new(referrer).parent()?.join(specifier);
         let file = resolve_file_or_dir(&normalize(&base))?;
         // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
@@ -238,34 +288,6 @@ fn resolve(
     let from = Path::new(referrer).parent()?;
     let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
-}
-
-fn decode_percent(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let hex = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) else {
-                return None;
-            };
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).

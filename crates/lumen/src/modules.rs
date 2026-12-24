@@ -759,20 +759,20 @@ impl Interp {
     /// plain paths.
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
-        let is_path = key.starts_with('/');
-        let resolved_path = is_path.then(|| {
-            self.module_path_resolver
-                .as_ref()
-                .and_then(|f| f(key))
-                .unwrap_or_else(|| key.to_string())
-        });
-        let url = match &resolved_path {
-            Some(path) => {
+        let resolved_path = self
+            .module_path_resolver
+            .as_ref()
+            .and_then(|f| f(key))
+            .unwrap_or_else(|| key.to_string());
+        let file_url = file_url_from_path(&resolved_path);
+        let is_path = file_url.is_some();
+        let url = match file_url {
+            Some(base) => {
                 let suffix = key
-                    .strip_prefix(path.as_str())
+                    .strip_prefix(resolved_path.as_str())
                     .and_then(|s| s.strip_prefix('\0'))
                     .unwrap_or("");
-                format!("file://{}{suffix}", encode_file_url_path(path))
+                format!("{base}{suffix}")
             }
             None => key.to_string(),
         };
@@ -782,14 +782,14 @@ impl Interp {
                 "url",
                 Property::data(Value::from_string(url), true, true, true),
             );
-            if let Some(path) = resolved_path {
-                let dir = std::path::Path::new(&path)
+            if is_path {
+                let dir = std::path::Path::new(&resolved_path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 b.props.insert(
                     "filename",
-                    Property::data(Value::from_string(path), true, true, true),
+                    Property::data(Value::from_string(resolved_path), true, true, true),
                 );
                 b.props.insert(
                     "dirname",
@@ -2429,11 +2429,37 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
     }
 }
 
-fn encode_file_url_path(path: &str) -> String {
+/// Build the `file://` URL for an absolute module path, escaping the characters that
+/// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
+pub(crate) fn file_url_from_path(path: &str) -> Option<String> {
+    module_file_url(path, cfg!(windows))
+}
+
+fn module_file_url(path: &str, windows: bool) -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(path.len());
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("file://");
+    let path = if windows && !path.starts_with('/') {
+        // canonicalize returns verbatim drive paths. Keep the native key for the
+        // module cache, but expose the same URL as pathToFileURL.
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+        match drive.as_bytes() {
+            [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => {
+                out.push('/');
+                drive
+            }
+            _ => return None,
+        }
+    } else if path.starts_with('/') {
+        path
+    } else {
+        return None;
+    };
     for &b in path.as_bytes() {
-        if matches!(b, b'%' | b'#' | b'?') || b <= 0x20 || b >= 0x7f {
+        // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
+        if b == b'\\' && windows {
+            out.push('/');
+        } else if matches!(b, b'%' | b'#' | b'?' | b'\\') || b <= 0x20 || b >= 0x7f {
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0f) as usize] as char);
@@ -2441,5 +2467,25 @@ fn encode_file_url_path(path: &str) -> String {
             out.push(b as char);
         }
     }
-    out
+    Some(out)
+}
+
+#[test]
+fn module_urls_escape_drive_paths_and_preserve_non_file_keys() {
+    for path in [
+        r"C:\dir name\a%20b.mjs",
+        r"\\?\C:\dir name\a%20b.mjs",
+        "C:/dir name/a%20b.mjs",
+    ] {
+        assert_eq!(
+            module_file_url(path, true).as_deref(),
+            Some("file:///C:/dir%20name/a%2520b.mjs")
+        );
+    }
+    assert_eq!(module_file_url("node:fs", true), None);
+    assert_eq!(module_file_url("C:relative.mjs", true), None);
+    assert_eq!(
+        module_file_url(r"/a\b.mjs", false).as_deref(),
+        Some("file:///a%5Cb.mjs")
+    );
 }

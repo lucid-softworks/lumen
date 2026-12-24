@@ -30,9 +30,6 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: ''
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            ext: ''
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: '.exe'
@@ -47,6 +44,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust compilations
+        id: rust-cache
         uses: ./.github/actions/rust-cache
         with:
           variant: release
@@ -87,6 +85,14 @@ jobs:
           name: lumen-cli-${{ matrix.target }}-bundle
           path: lumen-cli-${{ matrix.target }}.zip
           if-no-files-found: error
+      - name: Save Rust compilations
+        if: steps.rust-cache.outputs.save-key != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.KACHE_CACHE_DIR }}
+          key: ${{ steps.rust-cache.outputs.save-key }}
 
   publish:
     needs: build

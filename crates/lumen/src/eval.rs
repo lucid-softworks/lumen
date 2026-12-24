@@ -5511,19 +5511,14 @@ impl Interp {
                         return Ok(());
                     }
                 }
-                let keys = src.borrow().props.ordered_keys();
-                for k in keys {
+                let ta = crate::builtins::ta_info(self, src);
+                for k in crate::builtins::untrapped_own_keys(self, src, ta.as_ref()) {
                     if is_excluded(&k) {
                         continue;
                     }
-                    let enumerable = src
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.enumerable())
-                        .unwrap_or(false);
-                    if enumerable {
-                        let v = self.get_member(value, &k)?;
+                    if let Some(v) =
+                        crate::builtins::enumerable_own_value(self, value, src, ta.as_ref(), &k)?
+                    {
                         rest.borrow_mut()
                             .props
                             .insert(k, crate::value::Property::plain(v));

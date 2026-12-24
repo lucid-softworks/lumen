@@ -6,7 +6,7 @@ use crate::fasthash::FastMap;
 use crate::interpreter::{Completion as Flow, Env, Interp};
 use crate::value::Value;
 use crate::{
-    modules::{dep_map_key, module_dependency_specifiers},
+    modules::{dep_map_key, file_url_from_path, module_dependency_specifiers},
     Completion, Engine,
 };
 use std::collections::HashMap;
@@ -311,6 +311,14 @@ impl Engine {
             let spec = r.str()?;
             let to = r.str()?;
             required.push(to.clone());
+            // Dynamic imports are recorded by raw path, but the runtime asks with the
+            // encoded file:// URL (see file_url_from_path). Store both forms.
+            if let Some(url) = file_url_from_path(&from) {
+                imports
+                    .entry(url)
+                    .or_default()
+                    .insert(spec.clone(), to.clone());
+            }
             imports.entry(from).or_default().insert(spec, to);
         }
         if r.pos != bytes.len()
@@ -334,7 +342,11 @@ impl Engine {
             let loader = self.interp.module_loader.take();
             self.interp.module_loader = Some(Rc::new(move |spec, from, attr| {
                 if attr.is_none() {
-                    let key = from.strip_prefix("file://").unwrap_or(from);
+                    let key = if from.starts_with("file://") {
+                        from.split(['?', '#']).next().unwrap_or(from)
+                    } else {
+                        from
+                    };
                     if let Some(to) = imports.get(key).and_then(|m| m.get(spec)) {
                         return Some((to.clone(), String::new()));
                     }

@@ -1380,9 +1380,6 @@ impl CaptureScan {
         if sc.self_referenced
             && (sc.self_shadowed
                 || (func.is_strict && sc.self_tail)
-                // A generator resumes after its call frame has gone away. LoadCallee
-                // would read the caller's frame (or panic if there is none).
-                || func.is_generator
                 || func.is_async
                 || func.is_arrow
                 || func.params.iter().any(|p| p.default.is_some())
@@ -2465,7 +2462,16 @@ fn compile_inner(
         let name = func.name.as_deref()?;
         let slot = c.fresh_slot(name);
         c.scope_bind(name, slot, true);
-        c.emit(Op::LoadCallee);
+        if GENERATOR_COMPILE.with(|g| g.get()) {
+            // A generator body starts on its first resume, when the call's frame
+            // is gone. Its activation scope already chains to the function's
+            // immutable self-name binding, which the scan found unshadowed.
+            let n = c.name_idx(name);
+            let cache = c.new_name_cache(n);
+            c.emit(Op::LoadName(n, cache));
+        } else {
+            c.emit(Op::LoadCallee);
+        }
         c.emit(Op::StoreLocal(slot));
     }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
@@ -10991,6 +10997,20 @@ pub(crate) unsafe extern "C" fn jit_unwind(
             }
         }
     }
+}
+
+#[test]
+fn generator_self_reference_compiles_to_scope_lookup() {
+    let body = crate::parser::parse_script("(function* selfName() { yield selfName; });", false)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let [Stmt::Expr(Expr::Func(func))] = body.as_slice() else {
+        panic!("expected generator")
+    };
+    let chunk = compile_generator(func).expect("generator should compile");
+    assert!(chunk.ops.iter().any(
+        |op| matches!(op, Op::LoadName(n, _) if chunk.names[*n as usize].as_ref() == "selfName")
+    ));
+    assert!(!chunk.ops.iter().any(|op| matches!(op, Op::LoadCallee)));
 }
 
 #[cfg(test)]

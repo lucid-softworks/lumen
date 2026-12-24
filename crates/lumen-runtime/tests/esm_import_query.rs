@@ -84,11 +84,11 @@ fn dynamic_import_preserves_query_in_module_identity() {
               q1: [q1a.count, q1b.count, q1a.helper],
               q2: [q2.count, q2.helper],
               urlParts: [parsedUrl.pathname.endsWith("/project%231/mod.mjs"), parsedUrl.search, parsedUrl.hash],
-              fsMeta: [qMeta.meta[1], qMeta.meta[2]],
+              fsMeta: [qMeta.meta[1].replace(/\\/g, "/"), qMeta.meta[2].replace(/\\/g, "/")],
               litDistinct: litMod !== plain1 && litAgain === litMod,
               litKind: litMod.kind,
               litUrlEndsWith: litParsed.pathname.endsWith("/project%25231/mod.mjs"),
-              litFilename: litMod.meta[1],
+              litFilename: litMod.meta[1].replace(/\\/g, "/"),
             });
             "#,
             &entry_path,
@@ -125,7 +125,8 @@ fn fragments_and_literal_hashes_have_distinct_keys_in_both_orders() {
             const [a, b] = {reverse} ? [await literal(), await plain()] : [await plain(), await literal()];
             const [first, second] = {reverse} ? [b, a] : [a, b];
             if (first.default !== 'a.mjs' || second.default !== 'a.mjs#x.mjs' ||
-                !first.file.endsWith('/a.mjs') || !second.file.endsWith('/a.mjs#x.mjs'))
+                !first.file.replace(/\\/g, '/').endsWith('/a.mjs') ||
+                !second.file.replace(/\\/g, '/').endsWith('/a.mjs#x.mjs'))
                 throw Error('module cache collision');
         "##), &dir.join("entry.mjs").to_string_lossy()).unwrap();
     }
