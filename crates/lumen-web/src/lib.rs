@@ -87,6 +87,7 @@ pub fn extension() -> Extension {
                     "close" (1) => server::op_server_close,
                     "closeConnections" (1) => server::op_server_close_connections,
                     "detach" (1) => server::op_server_detach,
+                    "watch" (2) => server::op_server_watch,
                     "version" (0) => server::op_server_version,
                 ],
             ),
