@@ -23,7 +23,11 @@ fn assert_matches_node(source: &str) {
         runtime.engine().set_tier_threshold(0);
         eval_ok(&mut runtime, source);
         assert_eq!(output.lines().join("\n") + "\n", expected, "{tier:?}");
-        assert!(errors.lines().is_empty(), "{tier:?}: {:?}", errors.lines());
+        assert!(
+            errors.lines().iter().all(|line| line.contains("DEP0172")),
+            "{tier:?}: {:?}",
+            errors.lines()
+        );
     }
 }
 

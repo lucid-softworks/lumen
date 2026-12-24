@@ -128,10 +128,12 @@ const __asyncContext = (() => {
     return false;
   }
 
-  function promiseInfo(promise, parent) {
+  function promiseInfo(promise, parent, emitInit) {
     let info = ops.promiseData(promise);
     if (info === undefined) {
-      const parentInfo = parent === undefined ? undefined : ops.promiseData(parent);
+      // Promises created before hooks were enabled still receive an async id so later
+      // children can use it as triggerAsyncId, but Node does not emit init for them.
+      const parentInfo = parent === undefined ? undefined : promiseInfo(parent, undefined, false);
       info = { id: ++nextId, trigger: parentInfo ? parentInfo.id : executionInfo().id };
       promiseIds.add(info.id);
       ops.setPromiseData(promise, info);
@@ -139,14 +141,14 @@ const __asyncContext = (() => {
         trackedDestroy.add(info.id);
         ops.trackPromise(promise, info.id);
       }
-      emit("init", info.id, "PROMISE", info.trigger, promise);
+      if (emitInit) emit("init", info.id, "PROMISE", info.trigger, promise);
     }
     return info;
   }
 
   const engineHooks = {
     init(promise, parent) {
-      if (hooks.size) promiseInfo(promise, parent);
+      if (hooks.size) promiseInfo(promise, parent, true);
       emitPromise("init", promise, parent);
     },
     before(promise) {
@@ -155,7 +157,7 @@ const __asyncContext = (() => {
       const frame = { pushed: false };
       promiseFrames.push(frame);
       if (observing) {
-        const info = promiseInfo(promise);
+        const info = promiseInfo(promise, undefined, false);
         stack.push(current);
         current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob() };
         frame.pushed = true;
@@ -167,16 +169,19 @@ const __asyncContext = (() => {
       const frame = promiseFrames[promiseFrames.length - 1];
       try {
         emitPromise("after", promise);
-        if (frame.pushed) emit("after", current.id);
+        // Node emits after even when hooks were enabled during the current promise callback.
+        if (hooks.size) emit("after", promiseInfo(promise, undefined, false).id);
       } finally {
-        const popped = promiseFrames.pop();
-        if (popped.pushed) current = stack.pop();
-        activeDepth--;
+        if (frame) {
+          const popped = promiseFrames.pop();
+          if (popped.pushed) current = stack.pop();
+          activeDepth--;
+        }
         if (pendingHookUpdate && activeDepth === 0) updatePromiseHooks();
       }
     },
     settled(promise) {
-      if (hooks.size) emit("promiseResolve", promiseInfo(promise).id);
+      if (hooks.size) emit("promiseResolve", promiseInfo(promise, undefined, false).id);
       emitPromise("settled", promise);
     },
   };
@@ -413,11 +418,12 @@ const __asyncContext = (() => {
         enumerable: false,
         configurable: true,
       });
+      const deprecate = __builtins.get("util").deprecate;
       Object.defineProperty(bound, "asyncResource", {
         enumerable: true,
         configurable: true,
-        get() { return resource; },
-        set(value) { resource = value; },
+        get: deprecate(function () { return resource; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
+        set: deprecate(function (value) { resource = value; }, "The asyncResource property on bound functions is deprecated", "DEP0172"),
       });
       return bound;
     }

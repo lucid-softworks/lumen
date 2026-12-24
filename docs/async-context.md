@@ -120,8 +120,10 @@ and asynchronous callback failures can be routed through domains. A synchronous 
 `domain.run` remains catchable by the caller, as in Node.
 
 Collection timing and destruction order are not deterministic and can differ from Node. Delivering
-`destroy` requires a subsequent runtime checkpoint. General `WeakRef` and `FinalizationRegistry`
-behavior is unchanged; this implementation does not rely on them for promise destruction.
+`destroy` requires a subsequent runtime checkpoint. On the CLI, `process.nextTick` callbacks run
+before that checkpoint, matching Node's nextTick-before-destroy ordering. General `WeakRef` and
+`FinalizationRegistry` behavior is unchanged; this implementation does not rely on them for
+promise destruction.
 
 ## Validation and benchmarks
 

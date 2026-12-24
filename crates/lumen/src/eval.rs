@@ -4071,13 +4071,13 @@ impl Interp {
             JobHandler::TrackedAwait(throwaway) => {
                 // The spec's await reaction: its capability is the throwaway promise, which
                 // settles with undefined once the async function has run to its next step.
-                let hooked = self.promise_hooks.is_some();
-                if hooked {
+                if self.promise_hooks.is_some() {
                     self.run_promise_hook(PromiseHook::Before, &throwaway, &Value::Undefined);
                 }
                 self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
                 self.resolve_promise(&throwaway, Value::Undefined);
-                if hooked {
+                // Hooks enabled during the callback still observe after, matching Node.
+                if self.promise_hooks.is_some() {
                     self.run_promise_hook(PromiseHook::After, &throwaway, &Value::Undefined);
                 }
                 return;
@@ -4085,24 +4085,24 @@ impl Interp {
             JobHandler::ResolveThenable(runner) => {
                 // `job.result` is the promise being resolved. It is only reported to the hooks;
                 // the runner settles it through its resolving functions.
-                let hooked = self.promise_hooks.is_some();
-                if hooked {
+                if self.promise_hooks.is_some() {
                     self.run_promise_hook(PromiseHook::Before, &job.result, &Value::Undefined);
                 }
                 let _ = self.call(runner, Value::Undefined, &[]);
-                if hooked {
+                if self.promise_hooks.is_some() {
                     self.run_promise_hook(PromiseHook::After, &job.result, &Value::Undefined);
                 }
                 return;
             }
         };
         let (result, value, fulfilled) = (job.result, job.value, job.fulfilled);
-        if self.promise_hooks.is_none() {
-            return self.run_reaction(handler, &result, value, fulfilled);
+        if self.promise_hooks.is_some() {
+            self.run_promise_hook(PromiseHook::Before, &result, &Value::Undefined);
         }
-        self.run_promise_hook(PromiseHook::Before, &result, &Value::Undefined);
         self.run_reaction(handler, &result, value, fulfilled);
-        self.run_promise_hook(PromiseHook::After, &result, &Value::Undefined);
+        if self.promise_hooks.is_some() {
+            self.run_promise_hook(PromiseHook::After, &result, &Value::Undefined);
+        }
     }
 
     /// PromiseReactionJob: run the handler and settle the derived promise with its outcome.

@@ -121,29 +121,61 @@ function finish() {
 
 {
   const seen = [];
-  createHook({
+  const silent = createHook({
     trackPromises: false,
     init(id, type) { if (type === "res" || type === "PROMISE") seen.push("no:" + type); },
     before() { seen.push("no-before"); },
   }).enable();
-  createHook({
+  const tracking = createHook({
     init(id, type) { if (type === "PROMISE") seen.push("yes:PROMISE"); },
   }).enable();
   new AsyncResource("res");
   Promise.resolve().then(() => {
     record("trackPromises", seen.filter(item => item.includes("PROMISE") || item.includes("res") || item.includes("before")));
-    const a = new AsyncLocalStorage();
-    const b = new AsyncLocalStorage();
-    a.run("a1", () => {
-      b.enterWith("b1");
-      a.run("a2", () => {
-        Promise.resolve().then(() => {
-          record("als-async-inner", [a.getStore(), b.getStore()]);
-        });
+    silent.disable();
+    tracking.disable();
+    const preexisting = Promise.resolve("late");
+    preexisting.then(value => value);
+    const late = [];
+    let freshParent;
+    let freshParentId;
+    const lateHook = createHook({
+      init(id, type, trigger, resource) {
+        if (type !== "PROMISE") return;
+        if (resource === preexisting) late.push("init-parent");
+        else late.push("init-other");
+        if (resource === freshParent) freshParentId = id;
+        else if (freshParentId !== undefined && late.childTrigger === undefined) late.childTrigger = trigger;
+      },
+      before() { late.push("before"); },
+      after() { late.push("after"); },
+      promiseResolve() { late.push("resolve"); },
+    }).enable();
+    freshParent = Promise.resolve("parent");
+    freshParent.then(() => {});
+    setImmediate(() => {
+      lateHook.disable();
+      record("late-promise-hooks", {
+        sawParentInit: late.includes("init-parent"),
+        otherInits: late.filter(item => item === "init-other").length,
+        sawBefore: late.includes("before"),
+        sawAfter: late.includes("after"),
+        sawResolve: late.includes("resolve"),
+        childTriggerMatchesParent: late.childTrigger === freshParentId,
       });
-      Promise.resolve().then(() => {
-        record("als-async-outer", [a.getStore(), b.getStore()]);
-        setImmediate(finish);
+      const a = new AsyncLocalStorage();
+      const b = new AsyncLocalStorage();
+      a.run("a1", () => {
+        b.enterWith("b1");
+        a.run("a2", () => {
+          Promise.resolve().then(() => {
+            record("als-async-inner", [a.getStore(), b.getStore()]);
+          });
+        });
+        Promise.resolve().then(() => {
+          record("als-async-outer", [a.getStore(), b.getStore()]);
+          setImmediate(finish);
+        });
       });
     });
   });

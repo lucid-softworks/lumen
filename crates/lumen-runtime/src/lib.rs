@@ -1253,6 +1253,16 @@ impl Runtime {
     }
 
     fn rejection_checkpoint(&mut self) {
+        // Node runs nextTick before destroy immediates. Drain CLI ticks first so a
+        // callback that enables hooks cannot observe a later resource's before hook
+        // after destroy has already disabled those hooks.
+        if self.rejections == Rejections::Throw {
+            self.drain_cli_ticks();
+            if self.rejections == Rejections::Fatal {
+                return;
+            }
+        }
+
         let checkpoint = self
             .engine
             .ctx()
