@@ -125,7 +125,16 @@ fn file_url_to_path(s: &str) -> Option<String> {
         i += 1;
     }
     // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
-    String::from_utf8(out).ok()
+    let mut path = String::from_utf8(out).ok()?;
+    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
+    // filesystem resolver sees `C:/x`.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
+    }
+    Some(path)
 }
 
 fn resolve(
