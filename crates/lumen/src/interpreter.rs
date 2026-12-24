@@ -9902,7 +9902,7 @@ impl Interp {
     }
 
     /// Replay a hoisting plan against `scope` (see [`HoistOp`] for the op semantics).
-    fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+    pub(crate) fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
         for op in ops {
             match op {
                 HoistOp::Var(name) => {
