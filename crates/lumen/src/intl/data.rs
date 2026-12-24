@@ -33,7 +33,9 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
 fn latin_american_spanish(region: &str) -> bool {
     matches!(
         region,
-        "419" | "AR" | "BO"
+        "419"
+            | "AR"
+            | "BO"
             | "BR"
             | "BZ"
             | "CL"
