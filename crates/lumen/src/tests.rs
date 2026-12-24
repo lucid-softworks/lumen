@@ -9743,6 +9743,69 @@ fn proxy_gopd_trap() {
     assert_eq!(run("var p=new Proxy({},{getOwnPropertyDescriptor(){return {value:9,configurable:true}}}); Object.getOwnPropertyDescriptor(p,'x').writable"), "false");
 }
 #[test]
+fn proxy_gopd_completes_the_trap_result_before_checking_it() {
+    // An absent `configurable` means false, which needs a non-configurable target property.
+    for (target, reported) in [
+        ("{}", "{}"),
+        ("{}", "{value:1}"),
+        ("{x:1}", "{value:1,writable:true,enumerable:true}"),
+        ("Object.freeze({x:1})", "{value:1}"),
+        ("Object.freeze({x:1})", "{enumerable:true}"),
+        ("Object.seal({x:1})", "{value:1,enumerable:true}"),
+    ] {
+        assert_eq!(
+            throws(&format!(
+                "Reflect.getOwnPropertyDescriptor(new Proxy({target},{{getOwnPropertyDescriptor(){{return {reported}}}}}),'x')"
+            )),
+            "TypeError",
+            "{target} reported as {reported}"
+        );
+    }
+    // A frozen target property may be reported with its `false` fields left out.
+    assert_eq!(
+        run("var d=Reflect.getOwnPropertyDescriptor(new Proxy(Object.freeze({x:1}),{getOwnPropertyDescriptor(){return {value:1,enumerable:true}}}),'x'); [d.value,d.writable,d.enumerable,d.configurable].join()"),
+        "1,false,true,false"
+    );
+}
+#[test]
+fn proxy_gopd_observes_the_target_before_converting_the_trap_result() {
+    assert_eq!(
+        run("var t={},p=new Proxy(t,{getOwnPropertyDescriptor(){return {configurable:true,get value(){Reflect.preventExtensions(t);return 42}}}});
+             [Reflect.getOwnPropertyDescriptor(p,'x').value,Reflect.isExtensible(t)].join()"),
+        "42,false"
+    );
+    // The getter adds the property too late to back the reported descriptor.
+    assert_eq!(
+        throws("var t={},p=new Proxy(t,{getOwnPropertyDescriptor(){return {get value(){Object.defineProperty(t,'x',{value:42});return 42}}}});
+             Reflect.getOwnPropertyDescriptor(p,'x')"),
+        "TypeError"
+    );
+    // A proxy target answers through its own traps, in order, before the result is read.
+    assert_eq!(
+        run("var log=[],inner=new Proxy({},{getOwnPropertyDescriptor(){log.push('inner gopd')},isExtensible(){log.push('inner ext');return true}}),
+             p=new Proxy(inner,{getOwnPropertyDescriptor(){log.push('trap');return {get configurable(){log.push('read');return true}}}});
+             Reflect.getOwnPropertyDescriptor(p,'x'); log.join()"),
+        "trap,inner gopd,inner ext,read"
+    );
+}
+#[test]
+fn proxy_key_listing_checks_the_descriptors_it_reads() {
+    // Listing keys reads each descriptor through [[GetOwnProperty]], with the same checks.
+    for call in ["Object.keys(p)", "Object.entries(p)", "({...p})"] {
+        assert_eq!(
+            throws(&format!(
+                "var p=new Proxy({{}},{{ownKeys(){{return ['x']}},getOwnPropertyDescriptor(){{return {{value:1,enumerable:true}}}}}}); {call}"
+            )),
+            "TypeError",
+            "{call}"
+        );
+    }
+    assert_eq!(
+        run("Object.keys(new Proxy({},{ownKeys(){return ['x','y']},getOwnPropertyDescriptor(t,k){return {value:1,enumerable:k==='x',configurable:true}}})).join()"),
+        "x"
+    );
+}
+#[test]
 fn proxy_defineprop_trap() {
     assert_eq!(run("var log=''; var p=new Proxy({},{defineProperty(t,k,d){log+=k+':'+d.value;return true}}); Object.defineProperty(p,'x',{value:7}); log"), "x:7");
     assert_eq!(throws("var p=new Proxy({},{defineProperty(){return false}}); Object.defineProperty(p,'x',{value:1})"), "TypeError");
