@@ -488,7 +488,7 @@
       }
       return decodeURIComponent(url.pathname);
     },
-    pathToFileURL: (p) => new URL("file://" + String(p).replace(/[%#?\t\n\r ]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))),
+    pathToFileURL: (p) => new URL("file://" + String(p).replace(/[%#?\\\t\n\r ]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))),
   });
 }
 

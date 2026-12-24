@@ -1156,12 +1156,14 @@ fn node_url_file_path_round_trips_special_characters() {
         &mut rt,
         r#"
         const { pathToFileURL, fileURLToPath } = require("node:url");
-        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a "]) {
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a ", "/tmp/a\\b"]) {
             const url = pathToFileURL(p);
             console.log(fileURLToPath(url) === p && fileURLToPath(url.href) === p);
         }
         console.log(pathToFileURL("/tmp/a#b").href);
         console.log(pathToFileURL("/tmp/a ").href);
+        console.log(pathToFileURL("/tmp/a\\b").href);
+        console.log(fileURLToPath("file:///tmp/a%5Cb"));
         console.log(fileURLToPath("file:///tmp/a%20b"));
         console.log(fileURLToPath("file:///tmp/a%252Fb"));
         console.log(fileURLToPath("file:///tmp/a?q#f"));
@@ -1180,8 +1182,8 @@ fn node_url_file_path_round_trips_special_characters() {
     assert_eq!(
         out.lines(),
         [
-            "true", "true", "true", "true", "true", "true", "true", "true",
-            "file:///tmp/a%23b", "file:///tmp/a%20",
+            "true", "true", "true", "true", "true", "true", "true", "true", "true",
+            "file:///tmp/a%23b", "file:///tmp/a%20", "file:///tmp/a%5Cb", "/tmp/a\\b",
             "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
             "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
             "/tmp/a", "/tmp/a",
@@ -1237,6 +1239,8 @@ fn node_url_file_path_refuses_encoded_separator_modules() {
     fs::write(root.join("a%ZZ.mjs"), "export default 'zz';").unwrap();
     // A file whose name contains a tab: `%+9` must not select it (from_str_radix takes a leading `+`).
     fs::write(root.join("a\tb.mjs"), "export default 'tab';").unwrap();
+    // A literal backslash-escape name: `%255C` must name `a%5Cb.mjs`, not a backslash.
+    fs::write(root.join("a%5Cb.mjs"), "export default 'bs';").unwrap();
     fs::write(
         root.join("app.mjs"),
         format!(
@@ -1250,7 +1254,8 @@ fn node_url_file_path_refuses_encoded_separator_modules() {
             const literal = await import(base + "/a%252Fb.mjs");
             const zz = await import(base + "/a%25ZZ.mjs");
             const tab = await import(base + "/a%09b.mjs");
-            console.log(outcomes.join(" "), literal.default, zz.default, tab.default);
+            const bs = await import(base + "/a%255Cb.mjs");
+            console.log(outcomes.join(" "), literal.default, zz.default, tab.default, bs.default);
             "#,
         ),
     )
@@ -1258,7 +1263,7 @@ fn node_url_file_path_refuses_encoded_separator_modules() {
     let (mut rt, out, _err) = test_runtime();
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("module runs");
-    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab"]);
+    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab bs"]);
 }
 
 #[test]

@@ -151,7 +151,9 @@
         p = String(p);
         if (p.startsWith("file://")) {
           // Refuse encoded separators before the single decode, as fileURLToPath does.
-          if (/%2f/i.test(p.slice(7))) {
+          // On Windows an encoded backslash is a separator too.
+          const encodedSep = pathMod.sep === "\\" ? /%2f|%5c/i : /%2f/i;
+          if (encodedSep.test(p.slice(7))) {
             const e = new TypeError("File URL path must not include encoded / characters");
             e.code = "ERR_INVALID_FILE_URL_PATH";
             throw e;

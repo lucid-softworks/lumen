@@ -93,13 +93,14 @@ pub(crate) fn require_esm(
 /// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
 /// Reduces a `file://` URL to a path. Returns `None` when the path carries an encoded
 /// separator (`%2F`/`%2f`): that byte must not become `/` (it would load `a/b` for `a%2Fb`).
-/// `%252F` is a literal `%2F` in the name and passes through the single decode.
+/// On Windows `%5C`/`%5c` is a separator too, so it is refused as well. `%252F` and `%255C`
+/// are literal `%2F` and `%5C` in the name and pass through the single decode.
 fn file_url_to_path(s: &str) -> Option<String> {
     let Some(rest) = s.strip_prefix("file://") else {
         return Some(s.to_string());
     };
     let lower = rest.to_ascii_lowercase();
-    if lower.contains("%2f") {
+    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
         return None;
     }
     let bytes = rest.as_bytes();
