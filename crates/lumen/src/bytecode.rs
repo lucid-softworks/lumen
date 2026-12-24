@@ -6305,26 +6305,27 @@ pub struct VmCoro {
     handlers: Vec<Handler>,
     pub done: bool,
     pub started: bool,
-    /// The body's strictness for generator coroutines, installed on every resume and restored on
-    /// suspension, completion or throw (a generator can be resumed from code of either mode).
-    strict: Option<bool>,
+    /// The body's strictness, installed on every resume and restored on suspension, completion or
+    /// throw (a coroutine can be resumed from code of either mode, or from the microtask queue).
+    strict: bool,
 }
 
 impl VmCoro {
-    /// Run every resume of this coroutine with `strict` as the ambient strictness.
-    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
-        self.strict = Some(strict);
-        self
-    }
-
     /// Fill a slot before the first resume.
     pub(crate) fn set_slot(&mut self, slot: u16, value: Value) {
         self.slots[slot as usize] = value;
     }
 
-    /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
-    /// step (run on the first `resume`).
-    pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {
+    /// Build a coroutine for `chunk`, the compiled body of a function whose strictness is `strict`,
+    /// with params seeded from `args`, parked before its first step (run on the first `resume`).
+    pub fn new(
+        i: &Interp,
+        chunk: Rc<Chunk>,
+        strict: bool,
+        env: Env,
+        this_val: Value,
+        args: &[Value],
+    ) -> VmCoro {
         let params = chunk.prepare_parameters(i, args);
         let args = params.as_ref();
         let env = chunk.make_run_env(i, &env, &this_val, args);
@@ -6343,7 +6344,7 @@ impl VmCoro {
             handlers: Vec::new(),
             done: false,
             started: false,
-            strict: None,
+            strict,
         }
     }
 
@@ -6387,7 +6388,7 @@ impl VmCoro {
             }
         };
         self.started = true;
-        let saved_strict = self.strict.map(|s| std::mem::replace(&mut i.strict, s));
+        let saved_strict = std::mem::replace(&mut i.strict, self.strict);
         let step = drive_vm(
             i,
             &self.chunk,
@@ -6400,9 +6401,7 @@ impl VmCoro {
             draining,
             pending_throw,
         );
-        if let Some(s) = saved_strict {
-            i.strict = s;
-        }
+        i.strict = saved_strict;
         match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
             Ok(VmStep::Yield(v)) => Suspend::Yield(v),

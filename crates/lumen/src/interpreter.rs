@@ -8865,9 +8865,14 @@ impl Interp {
                     Some(slot) => Some((slot, self.get_var("arguments", scope)?)),
                     None => None,
                 };
-                let mut coro =
-                    crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
-                        .with_strict(func.is_strict);
+                let mut coro = crate::bytecode::VmCoro::new(
+                    self,
+                    chunk,
+                    func.is_strict,
+                    scope.clone(),
+                    this_val,
+                    args,
+                );
                 if let Some((slot, value)) = arguments {
                     coro.set_slot(slot, value);
                 }
@@ -8999,6 +9004,7 @@ impl Interp {
             crate::coroutine::Coroutine::Vm(crate::bytecode::VmCoro::new(
                 self,
                 chunk,
+                func.is_strict,
                 scope.clone(),
                 this_val,
                 args,
