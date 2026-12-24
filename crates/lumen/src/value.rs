@@ -855,6 +855,8 @@ pub enum Exotic {
     Arguments,
     ArrayBuffer,
     Proxy(Box<ProxySlots>),
+    /// Internal slots of an iterator helper or an `Iterator.from` wrapper.
+    IteratorHelper(Box<Props>),
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
@@ -924,6 +926,21 @@ pub struct Object {
 }
 
 impl Object {
+    pub(crate) fn iterator_helper(proto: Option<Gc>) -> Gc {
+        Self::new_with_parts(
+            proto,
+            Props::default(),
+            Exotic::IteratorHelper(Box::default()),
+        )
+    }
+
+    pub(crate) fn helper_slots(&self) -> Option<&Props> {
+        match &self.exotic {
+            Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
     pub(crate) fn gc_marked(&self) -> bool {
         self.gc_mark.get() == GcMark::Marked
     }
@@ -1033,6 +1050,10 @@ impl Drop for Object {
             .is_some_and(|proto| Rc::strong_count(proto) == 1)
         {
             drain(&state.dropping_protos, self.proto.take());
+        }
+        // Chained iterator helpers own each other through their slots.
+        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
+            drain(&state.dropping_props, std::mem::take(&mut **slots));
         }
     }
 }

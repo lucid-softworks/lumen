@@ -12,7 +12,25 @@ use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Value};
 
 fn list_language(lang: &str) -> bool {
-    lang == "he" || supported_language(lang)
+    matches!(lang, "he" | "tr") || supported_language(lang)
+}
+
+/// The language whose patterns a locale uses: Chinese splits by script (or by region when no
+/// script is given), and European Portuguese has its own unit lists.
+fn pattern_language(locale: &str) -> &str {
+    let mut subtags = locale.split('-').take_while(|p| p.len() > 1);
+    let lang = subtags.next().unwrap_or("en");
+    let rest: Vec<&str> = subtags.collect();
+    match lang {
+        "zh" if rest.contains(&"Hant")
+            || (!rest.contains(&"Hans")
+                && rest.iter().any(|p| matches!(*p, "TW" | "HK" | "MO"))) =>
+        {
+            "zh-Hant"
+        }
+        "pt" if rest.contains(&"PT") => "pt-PT",
+        _ => lang,
+    }
 }
 
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
@@ -166,7 +184,7 @@ fn format(i: &mut Interp, this: &Value, list: &Value, to_parts: bool) -> Result<
         _ => String::new(),
     };
     let (locale, kind, style) = (get("__lf_locale"), get("__lf_type"), get("__lf_style"));
-    let lang = locale.split('-').next().unwrap_or("en");
+    let lang = pattern_language(&locale);
     let parts = string_list(i, list)?;
     let pats = data::list_patterns(lang, &kind, &style);
     let segments = assemble_segments(lang, &parts, pats);
