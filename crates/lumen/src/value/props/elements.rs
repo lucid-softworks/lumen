@@ -94,7 +94,7 @@ impl Props {
         input
             .iter()
             .all(|p| !p.accessor() && matches!(p.value(), Value::Num(_)))
-            .then(|| input.as_ptr())
+            .then_some(input.as_ptr())
     }
 
     /// Reserve initialized data properties for a proven full overwrite.

@@ -10,6 +10,7 @@ use super::service::{
 use super::{
     ab, arg, canonicalize_locale_list, data, get_options_object as coerce_options, make_service,
 };
+use crate::eval::Hint;
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Gc, Value};
 
@@ -188,10 +189,23 @@ fn read_digits_opt(
     Ok(Some(n.floor() as u32))
 }
 
+// Keep integer digits for BigInt inputs, including values beyond the f64 range.
+enum Input {
+    Number(f64),
+    Integer(String),
+}
+
+fn operands(i: &mut Interp, value: &Value) -> Result<Input, Value> {
+    let primitive = ab(i.to_primitive(value, Hint::Number))?;
+    if let Value::BigInt(b) = &primitive {
+        return Ok(Input::Integer(b.to_string_radix(10)));
+    }
+    Ok(Input::Number(ab(i.to_number(&primitive))?))
+}
+
 fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
-    let x = ab(i.to_number(n))?;
-    Ok(Value::str(resolve_plural(&o, x)))
+    Ok(Value::str(resolve_plural(&o, operands(i, n)?)))
 }
 
 /// ResolvePlural: the category of `x` once it is rounded with the rules' digit options, so the
@@ -199,8 +213,12 @@ fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
 /// roundingPriority picks between the significant-digit and fraction-digit roundings as
 /// NumberFormat does, and trailingZeroDisplay "stripIfInteger" drops the fraction digits of a
 /// rounded whole number. The rules' `type` picks the cardinal or ordinal rules.
-fn resolve_plural(o: &Gc, x: f64) -> &'static str {
-    if !x.is_finite() {
+fn resolve_plural(o: &Gc, input: Input) -> &'static str {
+    let x = match &input {
+        Input::Number(n) => *n,
+        Input::Integer(s) => s.parse().unwrap_or(f64::INFINITY),
+    };
+    if matches!(input, Input::Number(_)) && !x.is_finite() {
         return "other";
     }
     let get = |k: &str| o.borrow().props.get(k).map(|p| p.value());
@@ -219,16 +237,29 @@ fn resolve_plural(o: &Gc, x: f64) -> &'static str {
     let min_frac = num("__pr_minfrac").unwrap_or(0);
     let max_frac = num("__pr_maxfrac").unwrap_or(3);
     let priority = text("__pr_roundingpriority");
-    let mut digits = match (num("__pr_minsig"), num("__pr_maxsig")) {
-        (Some(min_sig), Some(max_sig))
-            if priority == "morePrecision" || priority == "lessPrecision" =>
-        {
-            let more = priority == "morePrecision";
-            round_priority(x, min_sig, max_sig, min_frac, max_frac, 1, &mode, more)
-        }
-        (Some(min_sig), Some(max_sig)) => round_significant_dec(x, max_sig, min_sig, &mode),
-        _ => round_fraction_dec(x, min_frac, max_frac, 1, &mode),
+    let integer = match &input {
+        Input::Integer(s) => Some(s.trim_start_matches('-')),
+        _ => None,
     };
+    let mut digits =
+        if let Some(int) = integer.filter(|_| !x.is_finite() || num("__pr_maxsig").is_none()) {
+            if min_frac == 0 {
+                int.to_owned()
+            } else {
+                format!("{int}.{}", "0".repeat(min_frac as usize))
+            }
+        } else {
+            match (num("__pr_minsig"), num("__pr_maxsig")) {
+                (Some(min_sig), Some(max_sig))
+                    if priority == "morePrecision" || priority == "lessPrecision" =>
+                {
+                    let more = priority == "morePrecision";
+                    round_priority(x, min_sig, max_sig, min_frac, max_frac, 1, &mode, more)
+                }
+                (Some(min_sig), Some(max_sig)) => round_significant_dec(x, max_sig, min_sig, &mode),
+                _ => round_fraction_dec(x, min_frac, max_frac, 1, &mode),
+            }
+        };
     if text("__pr_trailingzero") == "stripIfInteger" {
         if let Some((int, frac)) = digits.split_once('.') {
             if frac.bytes().all(|c| c == b'0') {
@@ -238,13 +269,19 @@ fn resolve_plural(o: &Gc, x: f64) -> &'static str {
     }
     let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
     let mut operands = data::PluralOperands::from_digits(int, frac, 0);
+    if integer.is_some() {
+        // Retain the low decimal digits exactly for modulo rules on large integers.
+        let tail = &int[int.len().saturating_sub(18)..];
+        operands.i = tail.parse::<u64>().unwrap_or(0)
+            + if int.len() > 18 {
+                1_000_000_000_000_000_000
+            } else {
+                0
+            };
+    }
     // The compact exponent operand `e`: the largest 10^(3k) tier not exceeding the magnitude.
     if text("__pr_notation") == "compact" {
-        let mut v = x.abs();
-        while v >= 1000.0 {
-            v /= 1000.0;
-            operands.e += 3;
-        }
+        operands.e = (int.len().saturating_sub(1) / 3 * 3) as i32;
     }
     let locale = text("__pr_locale");
     let lang = data::plural_language(if locale.is_empty() { "en" } else { &locale });
@@ -263,9 +300,9 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
         return Err(i.make_error("TypeError", "selectRange requires two numbers"));
     }
-    let x = ab(i.to_number(start))?;
-    let y = ab(i.to_number(end))?;
-    if x.is_nan() || y.is_nan() {
+    let x = operands(i, start)?;
+    let y = operands(i, end)?;
+    if matches!(x, Input::Number(n) if n.is_nan()) || matches!(y, Input::Number(n) if n.is_nan()) {
         return Err(i.make_error("RangeError", "selectRange arguments must not be NaN"));
     }
     let (start, end) = (resolve_plural(&o, x), resolve_plural(&o, y));

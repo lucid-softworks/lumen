@@ -64,6 +64,12 @@ pub enum Suspend {
 pub struct InterpPtr(pub *mut Interp);
 unsafe impl Send for InterpPtr {}
 
+// Both directions of the handoff carry the sender's current interpreter borrow. `&mut Interp` is
+// `noalias`: if the pointer never left the parking side, the optimizer could assume `strict`,
+// `depth` and `tco_ok` are unchanged across the channel calls and delete the writes restoring them.
+type ResumeMsg = (InterpPtr, Resume);
+type SuspendMsg = (InterpPtr, Suspend);
+
 /// The generator body, boxed. It captures `Rc`s (the function + its scope) so it is not really
 /// `Send`; the strict handoff makes moving it to the worker thread sound.
 pub struct SendBody(pub Box<dyn FnOnce(&mut Interp) -> Suspend>);
@@ -71,8 +77,8 @@ unsafe impl Send for SendBody {}
 
 /// The generator-thread side of the channels, kept in the worker thread's TLS.
 struct Yielder {
-    suspend_tx: Sender<Suspend>,
-    resume_rx: Receiver<Resume>,
+    suspend_tx: Sender<SuspendMsg>,
+    resume_rx: Receiver<ResumeMsg>,
 }
 
 thread_local! {
@@ -147,8 +153,8 @@ pub struct ThreadCoro {
     // Until first drive, captures stay on the driver. Dropping an unstarted coroutine must
     // not release its Rc values concurrently with Engine teardown on another thread.
     pending: Option<(Sender<Job>, Job)>,
-    resume_tx: Sender<Resume>,
-    suspend_rx: Receiver<Suspend>,
+    resume_tx: Sender<ResumeMsg>,
+    suspend_rx: Receiver<SuspendMsg>,
     /// Set once the body has finished (Done/Throw); further resumes are no-ops.
     pub done: bool,
     /// Set on the first resume — distinguishes "suspendedStart" from a suspended yield.
@@ -183,14 +189,14 @@ impl ThreadCoro {
         self.started = true;
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
         let saved_coro = std::mem::replace(&mut i.cur_coro, self.id);
-        let _ = self.resume_tx.send(signal);
+        let _ = self.resume_tx.send((InterpPtr(i), signal));
         let s = self.suspend_rx.recv();
         i.cur_coro = saved_coro;
         i.strict = saved_strict;
         i.depth = saved_depth;
         i.tco_ok = saved_tco;
         match s {
-            Ok(s) => {
+            Ok((_, s)) => {
                 if matches!(s, Suspend::Done(_) | Suspend::Throw(_)) {
                     self.done = true;
                 }
@@ -237,14 +243,14 @@ fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let resumed = YIELDER.with(|y| {
         let b = y.borrow();
         let yl = b.as_ref().expect("suspend outside a coroutine");
-        let _ = yl.suspend_tx.send(msg);
+        let _ = yl.suspend_tx.send((InterpPtr(i), msg));
         yl.resume_rx.recv()
     });
     match resumed {
-        Ok(r) => {
-            i.strict = gen_strict;
-            i.depth = gen_depth;
-            i.tco_ok = gen_tco;
+        Ok((InterpPtr(interp), r)) => {
+            // SAFETY: the driver sent its live interpreter and is now blocked in `recv`.
+            let i = unsafe { &mut *interp };
+            (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
             r
         }
         // `recv` errors only when the driver's `resume_tx` was dropped — i.e. the `Coroutine` (and
@@ -283,8 +289,8 @@ struct Job {
     symbols: SendSymbols,
     ptr: InterpPtr,
     body: SendBody,
-    resume_rx: Receiver<Resume>,
-    suspend_tx: Sender<Suspend>,
+    resume_rx: Receiver<ResumeMsg>,
+    suspend_tx: Sender<SuspendMsg>,
 }
 
 // The symbol registry travels with the interpreter under the same strict handoff as InterpPtr.
@@ -351,22 +357,22 @@ fn run_job(job: Job) {
             previous_symbols.replace();
             return; // dropped before first drive
         }
-        Ok(Resume::Next(_)) => {
+        Ok((ptr, Resume::Next(_))) => {
             let interp = unsafe { &mut *ptr.0 };
             body(interp)
         }
-        Ok(Resume::Return(v)) => {
+        Ok((_, Resume::Return(v))) => {
             drop(body);
             Suspend::Done(v)
         }
-        Ok(Resume::Throw(e)) => {
+        Ok((_, Resume::Throw(e))) => {
             drop(body);
             Suspend::Throw(e)
         }
     };
     // Release this worker's symbol registry handle before waking the driver.
     previous_symbols.replace();
-    let _ = suspend_tx.send(outcome);
+    let _ = suspend_tx.send((ptr, outcome));
     // Clear the TLS so the next job starts clean and `in_coroutine()` reads false between jobs.
     YIELDER.with(|y| *y.borrow_mut() = None);
 }
@@ -378,8 +384,8 @@ pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<C
     if let Ok(stack) = fiber::stack() {
         return Ok(Coroutine::Fiber(fiber::Fiber::new(body, stack)));
     }
-    let (resume_tx, resume_rx) = channel::<Resume>();
-    let (suspend_tx, suspend_rx) = channel::<Suspend>();
+    let (resume_tx, resume_rx) = channel::<ResumeMsg>();
+    let (suspend_tx, suspend_rx) = channel::<SuspendMsg>();
     let worker = get_worker()?;
     let context = crate::value::gc_context();
     let body = SendBody(Box::new(move |interp| {

@@ -333,11 +333,11 @@ fn looks_incompressible(data: &[u8]) -> bool {
     let mut words = [0u32; 256];
     let mut hits = 0;
     for sample in data.chunks(data.len() / 8).take(8) {
-        for chunk in sample[..64].chunks_exact(4) {
+        for chunk in sample[..64].as_chunks::<4>().0 {
             for &b in chunk {
                 seen[b as usize >> 6] |= 1u64 << (b & 63);
             }
-            let v = u32::from_le_bytes(chunk.try_into().unwrap());
+            let v = u32::from_le_bytes(*chunk);
             let index = (v.wrapping_mul(2654435761) >> 24) as usize;
             if words[index] == v {
                 hits += 1;

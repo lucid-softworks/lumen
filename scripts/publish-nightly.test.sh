@@ -10,11 +10,11 @@ import tempfile
 publish = runpy.run_path("publish-nightly.py")["publish"]
 with tempfile.TemporaryDirectory() as tmp:
     directory = Path(tmp)
-    for target in ("aarch64-apple-darwin", "x86_64-apple-darwin",
-                   "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
-        for binary in ("lumen", "lumen-cli"):
-            (directory / f"{binary}-{target}").write_bytes(b"binary")
-    (directory / "lumen-x86_64-pc-windows-msvc.exe").write_bytes(b"binary")
+    asset_names = publish.__globals__["asset_names"]
+    assert "lumen-cli-x86_64-pc-windows-msvc.exe" in asset_names()
+    assert "lumen-cli-x86_64-pc-windows-msvc.zip" in asset_names()
+    for name in asset_names():
+        (directory / name).write_bytes(b"binary")
     original = {str(i): f.name for i, f in enumerate(directory.iterdir())}
 
     def run(*args):
@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as tmp:
             digest = hashlib.sha256(b"binary").hexdigest()
             return "\n".join(f"{name}\t{i}\tsha256:{digest}" for i, name in assets.items())
         elif args[:3] == ("gh", "release", "upload"):
-            for i, file in enumerate(args[4:], 10):
+            for i, file in enumerate(args[4:], len(original)):
                 assets[str(i)] = file.name
         elif args[:3] == ("gh", "api", "--method"):
             key = args[4].split("/")[-1]

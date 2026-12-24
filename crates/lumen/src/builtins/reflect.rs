@@ -87,55 +87,18 @@ pub(super) fn install_reflect(it: &mut Interp) {
         Ok(Value::Bool(ab(i.js_has_property(&target, &key))?))
     });
     it.def_method(&r, "getOwnPropertyDescriptor", 2, |i, _t, a| {
-        let o = match arg(a, 0) {
-            Value::Obj(o) => {
-                let key = ab(i.to_property_key(&arg(a, 1)))?;
-                ab(i.defer_trigger(&o, Some(&key)))?;
-                o
-            }
-            _ => {
-                return Err(i.make_error(
-                    "TypeError",
-                    "Reflect.getOwnPropertyDescriptor on non-object",
-                ));
-            }
+        let Value::Obj(o) = arg(a, 0) else {
+            return Err(i.make_error(
+                "TypeError",
+                "Reflect.getOwnPropertyDescriptor on non-object",
+            ));
         };
         let key = ab(i.to_property_key(&arg(a, 1)))?;
+        ab(i.defer_trigger(&o, Some(&key)))?;
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
         }
-        // A mapped arguments index reports the live parameter value.
-        if let Some(v) = i.mapped_arg_value(Rc::as_ptr(&o) as usize, &key) {
-            if let Some(p) = o.borrow_mut().props.get_mut(&key) {
-                p.set_value(v);
-            }
-        }
-        // A TypedArray canonical numeric index reads from the buffer (out-of-range → undefined).
-        if let Some(info) = ta_info(i, &o) {
-            if i.canonical_numeric_index(&key).is_some() {
-                return Ok(match i.ta_index_kind(&info, &key) {
-                    TaIndex::Element(idx) => {
-                        let val = i.ta_read(&info, idx);
-                        descriptor_from_prop(i, Property::data(val, true, true, true))
-                    }
-                    _ => Value::Undefined,
-                });
-            }
-        }
-        // A proxy's [[GetOwnProperty]] goes through its getOwnPropertyDescriptor trap.
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return proxy_gopd_value(i, &target, &handler, &key);
-        }
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            if let Some(res) = i.namespace_own_property(ptr, &key) {
-                return Ok(descriptor_from_prop(i, ab(res)?));
-            }
-        }
-        let prop = o.borrow().props.get(&key).cloned();
-        Ok(prop
-            .map(|p| descriptor_from_prop(i, p))
-            .unwrap_or(Value::Undefined))
+        own_property_descriptor(i, &o, &key)
     });
     it.def_method(&r, "deleteProperty", 2, |i, _t, a| {
         let key = ab(i.to_property_key(&arg(a, 1)))?;
@@ -223,21 +186,12 @@ pub(super) fn install_reflect(it: &mut Interp) {
         Ok(Value::Bool(js_set_prototype_of(i, &obj, &proto)?))
     });
     it.def_method(&r, "defineProperty", 3, |i, _t, a| {
-        let o = match arg(a, 0) {
-            Value::Obj(o) => o,
-            _ => return Err(i.make_error("TypeError", "Reflect.defineProperty on non-object")),
-        };
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            return Ok(Value::Bool(ab(proxy_define_property(
-                i,
-                &target,
-                &handler,
-                &key,
-                &arg(a, 2),
-            ))?));
+        let holder = arg(a, 0);
+        if !matches!(holder, Value::Obj(_)) {
+            return Err(i.make_error("TypeError", "Reflect.defineProperty on non-object"));
         }
-        let ok = ab(define_own_property(i, &o, &key, &arg(a, 2)))?;
+        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let ok = ab(define_property_from_object(i, &holder, &key, &arg(a, 2)))?;
         Ok(Value::Bool(ok))
     });
     it.def_method(&r, "apply", 3, |i, _t, a| {

@@ -185,7 +185,10 @@ fn threadpool_drains_and_closes_with_a_retained_handle() {
     // Release the retained handle and join even if shutdown did not signal.
     drop(handle);
     dropper.join().unwrap();
-    assert!(closed.is_ok(), "a retained handle must not keep the pool open");
+    assert!(
+        closed.is_ok(),
+        "a retained handle must not keep the pool open"
+    );
 
     let results: Vec<_> = rx
         .try_iter()
@@ -206,7 +209,9 @@ fn threadpool_keeps_accepted_work_when_producers_race_shutdown() {
         })) {
             Ok(()) => true,
             Err(error) => {
-                let message = error.downcast_ref::<String>().map(String::as_str)
+                let message = error
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
                     .or_else(|| error.downcast_ref::<&str>().copied());
                 assert!(message.is_some_and(|msg| msg.contains("worker threads gone")));
                 false
@@ -252,19 +257,29 @@ fn threadpool_keeps_accepted_work_when_producers_race_shutdown() {
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let mut accepted = vec![0u64];
     for _ in 0..writers.len() {
-        accepted.extend(accepted_rx.recv_timeout(remaining()).expect("producer stopped"));
+        accepted.extend(
+            accepted_rx
+                .recv_timeout(remaining())
+                .expect("producer stopped"),
+        );
     }
     for writer in writers {
         writer.join().unwrap();
     }
-    closed_rx.recv_timeout(remaining()).expect("pool closed with a retained handle");
-    assert!(!submit(&handle, 999), "a closed pool must reject submissions");
+    closed_rx
+        .recv_timeout(remaining())
+        .expect("pool closed with a retained handle");
+    assert!(
+        !submit(&handle, 999),
+        "a closed pool must reject submissions"
+    );
     drop(handle);
     dropper.join().unwrap();
 
-    let mut completed: Vec<_> = rx.try_iter().map(|entry| {
-        (entry.task, *entry.result.downcast::<u64>().unwrap())
-    }).collect();
+    let mut completed: Vec<_> = rx
+        .try_iter()
+        .map(|entry| (entry.task, *entry.result.downcast::<u64>().unwrap()))
+        .collect();
     let mut expected: Vec<_> = accepted.into_iter().map(|id| (id, id)).collect();
     expected.sort_unstable();
     completed.sort_unstable();

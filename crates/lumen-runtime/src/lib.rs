@@ -191,7 +191,10 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
-        engine.ctx().op_state().put(lumen_node::JsxFileTransform(esm::transform_jsx));
+        engine
+            .ctx()
+            .op_state()
+            .put(lumen_node::JsxFileTransform(esm::transform_jsx));
         if let Some(names) = allowed {
             let global = engine.global_this();
             engine
@@ -566,7 +569,7 @@ impl Runtime {
             .to_string_lossy()
             .into_owned();
         let result = self.eval_module(&source, &key).map(|_| ());
-        if result.is_err() {
+        if result.is_err() && self.rejections == Rejections::Report {
             if let Err(error) = self.engine.module_namespace(&key) {
                 let ctx = self.engine.ctx();
                 if ctx.is_error_value(&error) {
@@ -1192,24 +1195,29 @@ impl Runtime {
             if self.rejections == Rejections::Fatal {
                 return;
             }
-            let pending = self.engine.take_unhandled_rejections_full();
+            let pending = self.engine.take_cli_rejections();
             if pending.is_empty() {
                 return;
             }
-            for (promise, reason) in pending {
+            for (promise, reason, primitive_diagnostic) in pending {
                 // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
                 // suppresses the default report.
                 let fire = self.fire_rejection.clone();
-                let unhandled = match self.engine.call_function(
+                let text = match self.engine.call_function(
                     &fire,
                     Value::Undefined,
                     &[promise, reason.clone(), proc.clone()],
                 ) {
                     Ok(Value::Bool(true)) => continue,
-                    Err(handler_error) => handler_error,
-                    Ok(err) => err,
+                    Err(handler_error) => {
+                        console::describe_error(self.engine.ctx(), &handler_error)
+                    }
+                    Ok(err) => {
+                        let mut text = console::describe_error(self.engine.ctx(), &err);
+                        text.push_str(&primitive_diagnostic);
+                        text
+                    }
                 };
-                let text = console::describe_error(self.engine.ctx(), &unhandled);
                 console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
                 self.rejections = Rejections::Fatal;
                 let _ = self

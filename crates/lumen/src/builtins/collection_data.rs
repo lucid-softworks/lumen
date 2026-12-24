@@ -1,6 +1,8 @@
 //! Insertion-ordered collection storage. The index owns only slot numbers, never JS values.
 //! Deleted slots remain in place so live iterators and forEach can observe later appends.
 
+#[cfg(lumen_x64)]
+pub(crate) mod columns;
 mod dense;
 use dense::DenseIndex;
 
@@ -48,6 +50,8 @@ pub(crate) struct CollectionData {
     index: FastMap<u64, usize>,
     dense: DenseIndex,
     live_len: usize,
+    #[cfg(lumen_x64)]
+    columns: std::cell::RefCell<Option<Box<columns::Columns>>>,
 }
 
 impl CollectionData {
@@ -67,6 +71,8 @@ impl CollectionData {
     }
 
     pub(crate) fn next(&self, cursor: &mut usize) -> Option<&(Value, Value)> {
+        #[cfg(lumen_x64)]
+        self.materialize();
         *cursor = (*cursor).max(self.base);
         while let Some(entry) = self.entries.get(*cursor - self.base) {
             *cursor += 1;
@@ -78,6 +84,8 @@ impl CollectionData {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &(Value, Value)> {
+        #[cfg(lumen_x64)]
+        self.materialize();
         self.entries.iter().filter_map(|entry| entry.pair.as_ref())
     }
 
@@ -129,9 +137,26 @@ impl CollectionData {
         None
     }
 
+    /// Borrow a direct-addressed entry for a checked numeric loop. A miss
+    /// can still be a sparse key and must fall back to ordinary lookup.
+    #[cfg(lumen_x64)]
+    #[inline]
+    pub(crate) fn dense_value(&self, index: usize) -> Option<&Value> {
+        self.expose(index);
+        self.raw_dense_value(index)
+    }
+
+    #[cfg(lumen_x64)]
+    fn raw_dense_value(&self, index: usize) -> Option<&Value> {
+        let slot = self.dense.get(index)?;
+        Some(&self.entries[slot].pair.as_ref()?.1)
+    }
+
     pub(crate) fn lookup(&self, key: &Value) -> Option<&Value> {
-        if matches!(key, Value::Num(_)) {
+        if let Value::Num(_index) = key {
             if let Some(slot) = self.dense.lookup(key) {
+                #[cfg(lumen_x64)]
+                self.expose(*_index as usize);
                 return Some(&self.entries[slot].pair.as_ref().unwrap().1);
             }
             if self.index.is_empty() {
@@ -147,6 +172,8 @@ impl CollectionData {
     }
 
     pub(crate) fn insert(&mut self, key: Value, value: Value) {
+        #[cfg(lumen_x64)]
+        self.materialize();
         let key = match key {
             Value::Num(n) if n == 0.0 && n.is_sign_negative() => Value::Num(0.0),
             other => other,
@@ -206,6 +233,8 @@ impl CollectionData {
     }
 
     pub(crate) fn remove(&mut self, key: &Value) -> bool {
+        #[cfg(lumen_x64)]
+        self.materialize();
         if let Some(slot) = self.dense.remove(key) {
             self.entries[slot].pair = None;
             self.live_len -= 1;
@@ -281,6 +310,8 @@ impl CollectionData {
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(lumen_x64)]
+        self.materialize();
         // Older cursors jump to this base, so clear can release every key/value and slot.
         self.base += self.entries.len();
         self.entries.clear();

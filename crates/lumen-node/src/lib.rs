@@ -344,10 +344,13 @@ fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
     let result = match (args.get(1), ctx.op_state().get::<JsxFileTransform>()) {
-        (Some(Value::Str(file)), Some(transform)) => (transform.0)(Path::new(file.as_str()), &source),
+        (Some(Value::Str(file)), Some(transform)) => {
+            (transform.0)(Path::new(file.as_str()), &source)
+        }
         _ => jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT),
     };
-    result.map(Value::from_string)
+    result
+        .map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
 

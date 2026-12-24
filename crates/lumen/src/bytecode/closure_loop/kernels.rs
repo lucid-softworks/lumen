@@ -71,8 +71,8 @@ unsafe fn xor_sum<const PREFIX: bool>(data: &[f64], y: i32) -> i64 {
     let mask = _mm_set1_epi32(y);
     let mut sum = _mm256_setzero_si256();
     let mut weights = _mm256_setr_epi64x(n, n - 1, n - 2, n - 3);
-    let mut blocks = data.chunks_exact(4);
-    for block in &mut blocks {
+    let (blocks, tail) = data.as_chunks::<4>();
+    for block in blocks {
         let v = _mm256_cvttpd_epi32(_mm256_loadu_pd(block.as_ptr()));
         let v = _mm256_cvtepi32_epi64(_mm_xor_si128(v, mask));
         let term = if PREFIX {
@@ -86,7 +86,7 @@ unsafe fn xor_sum<const PREFIX: bool>(data: &[f64], y: i32) -> i64 {
     let mut lanes = [0i64; 4];
     _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sum);
     let mut total = lanes.into_iter().sum::<i64>();
-    for (j, &x) in blocks.remainder().iter().rev().enumerate() {
+    for (j, &x) in tail.iter().rev().enumerate() {
         total += i64::from((x as i32) ^ y) * if PREFIX { j as i64 + 1 } else { 1 };
     }
     total
