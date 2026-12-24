@@ -822,7 +822,9 @@ const WORKER_JS: &str = r#"
       let path = String(scriptURL);
       if (path.startsWith("file://")) {
         // Refuse encoded separators before the single decode, as fileURLToPath and the module loader do.
-        if (/%2f/i.test(path.slice(7))) {
+        // On Windows a backslash is a separator too, so %5C must be refused as well.
+        const encodedSep = process.platform === "win32" ? /%2f|%5c/i : /%2f/i;
+        if (encodedSep.test(path.slice(7))) {
           const e = new TypeError("File URL path must not include encoded / characters");
           e.code = "ERR_INVALID_FILE_URL_PATH";
           throw e;

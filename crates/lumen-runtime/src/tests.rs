@@ -1294,22 +1294,30 @@ fn global_worker_refuses_encoded_separator_paths() {
     fs::create_dir_all(dir.0.join("a")).unwrap();
     fs::write(dir.0.join("a").join("b.mjs"), "postMessage('slash'); close();").unwrap();
     fs::write(dir.0.join("a%2Fb.mjs"), "postMessage('literal'); close();").unwrap();
+    // On Windows a backslash is a separator, so an encoded %5C is refused like %2F.
+    // %255C decodes once to a literal %5C and stays a file name on every platform.
+    let mut refused = vec!["/a%2Fb.mjs", "/a%2fb.mjs"];
+    if cfg!(windows) {
+        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('literal'); close();").unwrap();
+        refused.extend(["/a%5Cb.mjs", "/a%5cb.mjs"]);
+    }
     let (mut rt, out, _err) = test_runtime();
+    let list = refused.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
     let src = r#"
         const base = "file://{DIR}";
-        for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs"]) {
+        for (const s of [{LIST}]) {
             try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
             catch (e) { console.log(e.code); }
         }
         const w = new Worker(base + "/a%252Fb.mjs", { type: "module" });
         w.onmessage = (e) => console.log("literal", e.data);
     "#
-    .replace("{DIR}", &dir.0.to_string_lossy());
+    .replace("{DIR}", &dir.0.to_string_lossy())
+    .replace("{LIST}", &list);
     rt.eval(&src).expect("worker main parses and runs to quiescence");
-    assert_eq!(
-        out.lines(),
-        ["ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH", "literal literal"]
-    );
+    let mut expected: Vec<&str> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH").collect();
+    expected.push("literal literal");
+    assert_eq!(out.lines(), expected);
 }
 
 #[test]
