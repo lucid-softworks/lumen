@@ -170,17 +170,25 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "hypot", 2, |i, _t, a| {
         // Coerce every argument (in order), then: any infinite operand yields +Infinity (even
         // alongside a NaN), otherwise any NaN yields NaN, otherwise the Euclidean norm.
-        let mut sum = 0.0;
+        // Track the sum of squares in units of the largest finite magnitude. The
+        // squares of the inputs themselves need not be representable as f64.
+        let mut scale = 0.0;
+        let mut sum = 0.0_f64;
         let mut any_inf = false;
         let mut any_nan = false;
         for v in a {
-            let n = ab(i.to_number(v))?;
+            let n = ab(i.to_number(v))?.abs();
             if n.is_infinite() {
                 any_inf = true;
             } else if n.is_nan() {
                 any_nan = true;
-            } else {
-                sum += n * n;
+            } else if n > scale {
+                let ratio = scale / n;
+                sum = 1.0 + sum * ratio * ratio;
+                scale = n;
+            } else if n != 0.0 {
+                let ratio = n / scale;
+                sum += ratio * ratio;
             }
         }
         Ok(Value::Num(if any_inf {
@@ -188,7 +196,7 @@ pub(super) fn install_math(it: &mut Interp) {
         } else if any_nan {
             f64::NAN
         } else {
-            sum.sqrt()
+            scale * sum.sqrt()
         }))
     });
     it.def_method(&math, "imul", 2, nf_math_imul);
