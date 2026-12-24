@@ -99,9 +99,10 @@ objects. An I/O operation can expose additional internal promises, and resource 
 counts can differ. Callback-style filesystem operations retain their existing `nextTick` wrappers
 rather than exposing Node's `FSREQCALLBACK` object.
 
-`nextTick` uses a separate priority queue in the CLI. Embedders using `Runtime::new` retain
-callback-queue scheduling, whose ordering relative to promise checkpoints can differ from Node.
-Both queues capture context when callbacks are registered.
+`nextTick` uses a separate priority queue in the CLI. That queue currently runs after promise
+microtasks, unlike Node, but still before the destroy checkpoint. Embedders using `Runtime::new`
+retain callback-queue scheduling, whose ordering relative to promise checkpoints can differ from
+Node. Both queues capture context when callbacks are registered.
 
 Accepted socket callbacks inherit Lumen's registered accept/read context. Node can initialize an
 accepted socket in a different ambient context. Bind a callback explicitly when the application
@@ -124,6 +125,10 @@ Collection timing and destruction order are not deterministic and can differ fro
 before that checkpoint, matching Node's nextTick-before-destroy ordering. General `WeakRef` and
 `FinalizationRegistry` behavior is unchanged; this implementation does not rely on them for
 promise destruction.
+
+Debug CLI builds can overflow the interpreter stack on deep `AsyncLocalStorage.run`/`exit`
+recursion, such as the upstream depth-100 leak test. Release builds complete that case. This is a
+debug stack-consumption limit, not an ALS store leak.
 
 ## Validation and benchmarks
 
