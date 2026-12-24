@@ -553,6 +553,13 @@ impl Checks<'_, '_> {
                 d.reads += 1
             }
         }
+        if self.level(NoDuplicateImports) > 0
+            || self.opts.levels[ImportTypes as usize..=Unambiguous as usize]
+                .iter()
+                .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.import_checks(&ix)
+        }
         if self.opts.levels[CallbackReturn as usize..=TopAwait as usize]
             .iter()
             .any(|v| matches!(v, Some(1 | 2)))

@@ -4,6 +4,7 @@ mod config;
 mod constants;
 mod defaults;
 mod expressions;
+mod imports;
 mod node;
 mod optional;
 mod oxc;
@@ -28,6 +29,7 @@ use std::{
 pub const USAGE: &str = "lumen-cli lint [--fix] [--format json] [paths...]";
 const HELP: &str = "Check JavaScript, TypeScript, JSX and TSX without running the code.
   --rules                  List implemented checks
+  --import-plugin          Enable import and export rules
   --node-plugin            Enable Node rules
   --promise-plugin         Enable Promise rules
   --jest-plugin            Enable Jest rules
@@ -78,7 +80,7 @@ struct Options {
 }
 #[derive(Debug)]
 struct Finding {
-    secondary: Option<Range<usize>>,
+    secondary: Vec<Range<usize>>,
     rule: Option<Cow<'static, str>>,
     level: u8,
     range: Range<usize>,
@@ -149,6 +151,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             "--disable-oxc-plugin" => rules.push(("oxc/*".into(), 0)),
             "--react-plugin" => opt.extra_plugins.push("react".into()),
             "--promise-plugin" => opt.extra_plugins.push("promise".into()),
+            "--import-plugin" => opt.extra_plugins.push("import".into()),
             "--node-plugin" => opt.extra_plugins.push("node".into()),
             "--vitest-plugin" => opt.extra_plugins.push("vitest".into()),
             "--jest-plugin" => opt.extra_plugins.push("jest".into()),
@@ -306,7 +309,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
 fn error(offset: usize, message: impl Into<Cow<'static, str>>) -> Vec<Finding> {
     vec![Finding {
         rule: None,
-        secondary: None,
+        secondary: Vec::new(),
         range: offset..offset,
         level: 2,
         message: message.into(),

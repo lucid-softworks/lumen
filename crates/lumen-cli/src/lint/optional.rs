@@ -3,11 +3,11 @@ use super::{
     rules::{Checks, Rule::*, RULES},
     scan::Kind,
 };
-use std::collections::HashMap;
+
 impl Checks<'_, '_> {
     pub(super) fn optional(&mut self) {
         let f = self.f;
-        let mut imports = HashMap::new();
+
         let mut constructors = Vec::new();
         for (i, t) in f.t.iter().enumerate() {
             let s = f.at(i);
@@ -56,26 +56,6 @@ impl Checks<'_, '_> {
                         || f.at(j) == "(" && matches!(f.at(f.after(j)), ";" | "}" | "")
                     {
                         self.warn(NoNew, f.span(i, j))
-                    }
-                }
-                "import" if !matches!(a, "(" | ".") => {
-                    let from = if f.t.get(i + 1).is_some_and(|t| t.kind == Kind::String) {
-                        i + 1
-                    } else {
-                        f.until(i + 1, f.t.len(), &["from", ";"]) + 1
-                    };
-                    if f.t.get(from).is_some_and(|t| t.kind == Kind::String) {
-                        let name = f.at(from).trim_matches(['\'', '"']);
-                        if let Some(&first) = imports.get(name) {
-                            self.pair(
-                                NoDuplicateImports,
-                                f.t[from].range(),
-                                f.span(first, first + 1),
-                                format!("'{name}' import is duplicated"),
-                            )
-                        } else {
-                            imports.insert(name, from);
-                        }
                     }
                 }
                 "switch" if a == "(" && f.at(f.after(i + 1)) == "{" => {

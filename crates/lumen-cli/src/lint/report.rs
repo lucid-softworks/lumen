@@ -99,10 +99,7 @@ pub(super) fn format(
                 write!(out, ",\"severity\":\"{severity}\",\"filename\":").unwrap();
                 quote(&mut out, &path);
                 out.push_str(",\"labels\":[");
-                for (idx, range) in std::iter::once(&d.range)
-                    .chain(d.secondary.as_ref())
-                    .enumerate()
-                {
+                for (idx, range) in std::iter::once(&d.range).chain(&d.secondary).enumerate() {
                     if idx != 0 {
                         out.push(',')
                     }

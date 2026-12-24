@@ -241,6 +241,30 @@ rules! {
     VObjectTest "vitest/prefer-to-be-object" 0 "prefer-to-be-object";
     VNodeTest "vitest/no-import-node-test" 0 "no-import-node-test";
     VWarnTodo "vitest/warn-todo" 0 "warn-todo";
+    ImportTypes "import/consistent-type-specifier-style" 0 "Prefer using a top-level type-only import instead of inline type specifiers.";
+    ExportsLast "import/exports-last" 0 "Export statements should appear at the end of the file";
+    ImportFirst "import/first" 0 "Import statements must come first";
+    GroupExports "import/group-exports" 0 "Multiple named export declarations; consolidate all named exports into a single export declaration";
+    MaxDeps "import/max-dependencies" 0 "Too many dependencies.";
+    NewlineImport "import/newline-after-import" 0 "Expected empty line after import.";
+    AbsolutePath "import/no-absolute-path" 0 "Do not import modules using an absolute path";
+    Amd "import/no-amd" 0 "Do not use AMD `require` and `define` calls.";
+    AnonymousDefault "import/no-anonymous-default-export" 0 "Unexpected anonymous default export.";
+    CommonJs "import/no-commonjs" 0 "Expected import instead of require";
+    NoDefaultExport "import/no-default-export" 0 "Prefer named exports";
+    DuplicateModules "import/no-duplicates" 0 "Duplicate module.";
+    DynamicRequire "import/no-dynamic-require" 0 "Expected a literal string or immutable template literal";
+    EmptyNamed "import/no-empty-named-blocks" 0 "Unexpected empty named `import` block.";
+    MutableExports "import/no-mutable-exports" 0 "Mutable export.";
+    NamedDefault "import/no-named-default" 0 "Replace default import with named import.";
+    NamedExport "import/no-named-export" 0 "Named exports are not allowed.";
+    WildcardImport "import/no-namespace" 0 "Usage of namespaced aka wildcard \"*\" imports prohibited";
+    NodeModules "import/no-nodejs-modules" 0 "Node.js builtin module.";
+    ParentImport "import/no-relative-parent-imports" 0 "Relative imports from parent directories are not allowed";
+    UnassignedImport "import/no-unassigned-import" 0 "Imported module should be assigned";
+    WebpackLoader "import/no-webpack-loader-syntax" 0 "Unexpected webpack loader syntax.";
+    PreferDefault "import/prefer-default-export" 0 "Prefer default export on a file with single export.";
+    Unambiguous "import/unambiguous" 0 "This module could be mistakenly parsed as script instead of module";
 }
 use Rule::*;
 impl Rule {
@@ -267,9 +291,9 @@ impl Rule {
             Console | Alert | Empty | Any | Var | Proto | NotNull | NoVoid | Increment
             | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn
             | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
-            | SpecOnly | BadBitwise | NoAsync | ConstEnum | NoChaining | RestProperties => {
-                "restriction"
-            }
+            | SpecOnly | BadBitwise | NoAsync | ConstEnum | NoChaining | RestProperties | Amd
+            | CommonJs | NoDefaultExport | DynamicRequire | ParentImport | WebpackLoader
+            | Unambiguous => "restriction",
             PreferConst | FunctionConstructor | StringTemplate | Ternary | ReturnAssign
             | NoLabels | ExtraSemi | NoContinue | NoScriptUrl | NoMultiAssign | NoNested
             | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
@@ -280,18 +304,21 @@ impl Rule {
             | JCalledWith | VCalledWith | JMockTimes | VMockTimes | JHooks | VHooks | JPrefix
             | VPrefix | JTodo | VTodo | JMocks | VMocks | JComparison | VComparison | JEquality
             | VEquality | VOnce | VTimes | VStrictBool | VTruthy | VFalsy | VObjectTest
-            | VNodeTest => "style",
+            | VNodeTest | ImportTypes | ExportsLast | ImportFirst | GroupExports
+            | NewlineImport | AnonymousDefault | DuplicateModules | MutableExports
+            | NamedDefault | NamedExport | WildcardImport | NodeModules | PreferDefault => "style",
             SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
             | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
-            | NoElse => "pedantic",
+            | NoElse | MaxDeps => "pedantic",
             Undef | ReturnFinally => "nursery",
             NoNew | NoConcat | NoBoolTernary | ExportsAssign | AlwaysReturn | MultipleResolved
             | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis | JCommentTest
-            | VCommentTest => "suspicious",
+            | VCommentTest | AbsolutePath | EmptyNamed | UnassignedImport => "suspicious",
         }
     }
     pub fn fix_kind(self) -> &'static str {
         match self {
+            DuplicateModules | EmptyNamed | NewlineImport => "conditional_fix",
             Debugger => "fixable_suggestion",
             TestOnly | VFocused | JStrictEqual | VStrictEqual | JContain | VContain
             | JCalledWith | VCalledWith | JToBe | VToBe | JEquality | VEquality | VNodeTest
@@ -305,7 +332,7 @@ impl Rule {
                 "conditional_suggestion"
             }
             Console => "conditional_suggestion",
-            ExtraBool => "conditional_safe_fix_or_suggestion",
+            ImportTypes | ExtraBool => "conditional_safe_fix_or_suggestion",
             Eq | Radix => "conditional_dangerous_fix",
             ConstEnum | RedundantRename | Namespace | EmptyExport | UnneededEscape
             | WrapperType | DoubleBang | AsConst | PreferConst | NoReturn | Shorthand => {
@@ -364,7 +391,7 @@ impl Checks<'_, '_> {
             return;
         }
         self.out.push(Finding {
-            secondary: None,
+            secondary: Vec::new(),
             rule: Some(rule.name().into()),
             level,
             range,
@@ -382,7 +409,7 @@ impl Checks<'_, '_> {
         let n = self.out.len();
         self.emit(rule, first, message, None);
         if self.out.len() > n {
-            self.out[n].secondary = Some(second)
+            self.out[n].secondary.push(second)
         }
     }
     pub fn warn(&mut self, r: Rule, range: Range<usize>) {

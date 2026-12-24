@@ -944,3 +944,195 @@ fn mock_call_count_edit_keeps_explanatory_comments() {
     );
     assert_eq!(fs::read_to_string(p.0.join("a.test.js")).unwrap(), src)
 }
+
+#[test]
+fn import_rules_distinguish_types_namespaces_and_reexports() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["import"],"categories":{"correctness":"off"},"rules":{
+    "no-duplicate-imports":["error",{"includeExports":true,"allowSeparateTypeImports":true}],
+    "import/no-namespace":["error",{"ignore":["*.css"]}],
+    "import/max-dependencies":["error",{"max":1,"ignoreTypeImports":true}]
+    }}"#,
+    );
+    p.put(
+        "app.ts",
+        r#"import type {Options} from 'lib';
+import {run} from 'lib';
+import * as styles from './styles.css';
+export {start} from 'lib';"#,
+    );
+    let out = p.run(&["-f", "json", "app.ts"], 1);
+    assert_eq!(
+        out.matches("eslint(no-duplicate-imports)").count(),
+        1,
+        "{out}"
+    );
+    assert!(
+        out.contains("'lib' export is duplicated") && out.contains("import(max-dependencies)"),
+        "{out}"
+    );
+    assert!(!out.contains("import(no-namespace)"), "{out}");
+    p.put(
+        "app.ts",
+        "import foo, * as ns from 'x'; import {bar} from 'x';",
+    );
+    let out = p.run(&["-f", "json", "app.ts"], 1);
+    assert!(
+        out.contains("import(no-namespace)") && !out.contains("eslint(no-duplicate-imports)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn import_duplicate_fix_is_atomic_and_respects_attributes_and_comments() {
+    let p = Project::new();
+    let args = [
+        "--import-plugin",
+        "-A",
+        "all",
+        "-D",
+        "import/no-duplicates",
+        "--fix",
+        "app.ts",
+    ];
+    p.put(
+        "app.ts",
+        "import {x} from 'lib';\nimport {y} from 'lib';\nimport {z} from 'lib';\nuse(x,y,z);\n",
+    );
+    p.run(&args, 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import {x,y,z} from 'lib';\nuse(x,y,z);\n"
+    );
+    let separate="import {x} from 'lib' with {type:'json'}; import {y} from 'lib' with {type:'css'}; import type {Z} from 'lib';";
+    p.put("app.ts", separate);
+    p.run(&args, 0);
+    assert_eq!(fs::read_to_string(p.0.join("app.ts")).unwrap(), separate);
+    let comment = "import {x} from 'lib';\n// preserve this\nimport {y} from 'lib';";
+    p.put("app.ts", comment);
+    p.run(&args, 1);
+    assert_eq!(fs::read_to_string(p.0.join("app.ts")).unwrap(), comment);
+}
+
+#[test]
+fn imports_respect_dynamic_options_and_shadowed_require() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["import"],"categories":{"correctness":"off"},"rules":{
+    "import/no-commonjs":"error","import/no-dynamic-require":["error",{"esmodule":true}],
+    "import/no-nodejs-modules":["error",{"allow":["node:path"]}],
+    "import/no-relative-parent-imports":"error"}}"#,
+    );
+    p.put("input.ts","function f(require){return require('local')} import('node:path'); import('../src'); import(name); const fs = require('node:fs');");
+    let out = p.run(&["-f", "json", "input.ts"], 1);
+    for rule in [
+        "no-commonjs",
+        "no-dynamic-require",
+        "no-nodejs-modules",
+        "no-relative-parent-imports",
+    ] {
+        assert_eq!(out.matches(&format!("import({rule})")).count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn import_spacing_handles_crlf_and_comments() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["import"],"categories":{"correctness":"off"},"rules":{
+    "import/newline-after-import":["error",{"considerComments":true}]}}"#,
+    );
+    p.put("app.ts", "import mod from 'm';\r\n// important\r\nmod();");
+    p.run(&["--fix", "app.ts"], 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import mod from 'm';\r\n\r\n// important\r\nmod();"
+    );
+}
+
+#[test]
+fn import_empty_blocks_use_suggestion_for_runtime_side_effects() {
+    let p = Project::new();
+    p.put(
+        "app.ts",
+        "import {} from 'run';\nimport type {} from 'types';\nimport lib, {} from 'lib';",
+    );
+    let args = [
+        "--import-plugin",
+        "-A",
+        "all",
+        "-D",
+        "import/no-empty-named-blocks",
+        "app.ts",
+    ];
+    p.run(&[&args[..], &["--fix"]].concat(), 1);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import {} from 'run';\n\nimport lib from 'lib';"
+    );
+    p.run(&[&args[..], &["--fix-suggestions"]].concat(), 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "\n\nimport lib from 'lib';"
+    );
+}
+
+#[test]
+fn import_type_edits_keep_runtime_and_type_bindings_separate() {
+    let p = Project::new();
+    p.put("app.ts", "import main, {type T as Ty, use} from 'lib';");
+    let args = [
+        "--import-plugin",
+        "-A",
+        "all",
+        "-D",
+        "import/consistent-type-specifier-style",
+        "--fix",
+        "app.ts",
+    ];
+    p.run(&args, 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import main, { use } from 'lib';\nimport type { T as Ty } from 'lib';"
+    );
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["import"],"categories":{"correctness":"off"},"rules":{
+    "import/consistent-type-specifier-style":["error","prefer-inline"]}}"#,
+    );
+    p.put("app.ts", "import type { A, /** doc */ B } from 'lib';");
+    p.run(&["--fix", "app.ts"], 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import  { type A, /** doc */ type B } from 'lib';"
+    );
+}
+
+#[test]
+fn import_duplicate_fix_preserves_line_comments_and_final_newline() {
+    let p = Project::new();
+    p.put(
+        "app.ts",
+        "import { a, // attached\n} from 'lib';\nimport {b} from 'lib';",
+    );
+    p.run(
+        &[
+            "--import-plugin",
+            "-A",
+            "all",
+            "-D",
+            "import/no-duplicates",
+            "--fix",
+            "app.ts",
+        ],
+        0,
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.ts")).unwrap(),
+        "import { a, // attached\nb\n} from 'lib';\n"
+    );
+}

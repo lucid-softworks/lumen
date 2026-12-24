@@ -264,7 +264,7 @@ impl Host {
                 _ => None,
             };
             checks.out.push(Finding {
-                secondary: None,
+                secondary: Vec::new(),
                 rule: Some(key.to_owned().into()),
                 range,
                 level: if row["level"] == Value::Literal("2".into()) {

@@ -511,23 +511,26 @@ impl<'a> Scanner<'a> {
             };
             let id = self.push(p, kind);
             expr = match kind {
-                Kind::Name => matches!(
-                    self.f.at(id),
-                    "throw"
-                        | "case"
-                        | "typeof"
-                        | "delete"
-                        | "void"
-                        | "return"
-                        | "yield"
-                        | "await"
-                        | "in"
-                        | "of"
-                        | "instanceof"
-                        | "else"
-                        | "do"
-                        | "new"
-                ),
+                Kind::Name => {
+                    self.f.at(id) == "default" && self.f.prev(id) == "export"
+                        || matches!(
+                            self.f.at(id),
+                            "throw"
+                                | "case"
+                                | "typeof"
+                                | "delete"
+                                | "void"
+                                | "return"
+                                | "yield"
+                                | "await"
+                                | "in"
+                                | "of"
+                                | "instanceof"
+                                | "else"
+                                | "do"
+                                | "new"
+                        )
+                }
                 Kind::Op => !matches!(self.f.at(id), "++" | "--" | "." | "?."),
                 _ => false,
             }

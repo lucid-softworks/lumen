@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Clone, Default)]
 pub(super) struct Native {
+    pub imports: ImportOptions,
     pub promise: PromiseOptions,
     pub spread_message: String,
     pub rest_message: String,
@@ -43,6 +44,32 @@ pub(super) struct Native {
     pub ignore_export: bool,
     pub ignore_import: bool,
     pub ignore_destructuring: bool,
+}
+#[derive(Clone, Default)]
+pub(super) struct ImportOptions {
+    pub include_exports: bool,
+    pub separate_types: bool,
+    pub absolute_first: bool,
+    pub skip_esm: bool,
+    pub skip_cjs: bool,
+    pub amd: bool,
+    pub dynamic_import: bool,
+    pub allow_node: Vec<String>,
+    pub unassigned: Vec<String>,
+    pub namespace: Vec<String>,
+    pub allow_require: bool,
+    pub primitive: bool,
+    pub forbid_conditional: bool,
+    pub query: bool,
+    pub inline: bool,
+    pub any: bool,
+    pub anonymous: Vec<String>,
+    pub type_style: String,
+    pub max: Option<usize>,
+    pub skip_types: bool,
+    pub lines: Option<usize>,
+    pub exact: bool,
+    pub comments: bool,
 }
 #[derive(Clone, Default)]
 pub(super) struct UnusedOptions {
@@ -126,7 +153,120 @@ impl Native {
             _ => Err(invalid()),
         };
         let promise = &mut self.promise;
+        let imports = &mut self.imports;
+        let number = |v: &Value| match v {
+            Value::Literal(s) => s.parse::<usize>().map_err(|_| invalid()),
+            _ => Err(invalid()),
+        };
         match (rule, args) {
+            (Rule::NoDuplicateImports, [o]) => {
+                keys(o, &["includeExports", "allowSeparateTypeImports"])?;
+                imports.include_exports = flag(o, "includeExports")?;
+                imports.separate_types = flag(o, "allowSeparateTypeImports")?;
+            }
+            (Rule::ImportFirst, [Value::String(s)])
+                if matches!(s.as_str(), "absolute-first" | "disable-absolute-first") =>
+            {
+                imports.absolute_first = s == "absolute-first"
+            }
+            (Rule::ImportTypes, [Value::String(s)])
+                if matches!(
+                    s.as_str(),
+                    "prefer-top-level" | "prefer-inline" | "prefer-top-level-if-only-type-imports"
+                ) =>
+            {
+                imports.type_style = s.clone()
+            }
+            (Rule::MaxDeps, [v @ Value::Literal(_)]) => {
+                imports.max = Some(number(v)?);
+                imports.skip_types = false
+            }
+            (Rule::MaxDeps, [o]) => {
+                keys(o, &["max", "ignoreTypeImports"])?;
+                imports.max = o.get("max").map(number).transpose()?;
+                imports.skip_types = flag(o, "ignoreTypeImports")?;
+            }
+            (Rule::NewlineImport, [o]) => {
+                keys(o, &["count", "exactCount", "considerComments"])?;
+                imports.lines = o.get("count").map(number).transpose()?;
+                if imports.lines.is_some_and(|n| n > 10000) {
+                    return Err(invalid());
+                }
+                imports.exact = flag(o, "exactCount")?;
+                imports.comments = flag(o, "considerComments")?;
+            }
+            (Rule::PreferDefault, [o]) => {
+                keys(o, &["target"])?;
+                imports.any = match o.get("target") {
+                    None => false,
+                    Some(Value::String(s)) if s == "any" || s == "single" => s == "any",
+                    _ => return Err(invalid()),
+                }
+            }
+            (Rule::DuplicateModules, [o]) => {
+                keys(o, &["considerQueryString", "prefer-inline", "preferInline"])?;
+                imports.query = flag(o, "considerQueryString")?;
+                imports.inline = flag(o, "prefer-inline")? || flag(o, "preferInline")?;
+            }
+            (Rule::AbsolutePath, [o]) => {
+                keys(o, &["esmodule", "commonjs", "amd"])?;
+                imports.skip_esm = o.get("esmodule").is_some() && !flag(o, "esmodule")?;
+                imports.skip_cjs = o.get("commonjs").is_some() && !flag(o, "commonjs")?;
+                imports.amd = flag(o, "amd")?;
+            }
+            (Rule::DynamicRequire, [o]) => {
+                keys(o, &["esmodule"])?;
+                imports.dynamic_import = flag(o, "esmodule")?
+            }
+            (Rule::NodeModules, [o]) => {
+                keys(o, &["allow"])?;
+                imports.allow_node = strings(o, "allow")?
+            }
+            (Rule::UnassignedImport, [o]) => {
+                keys(o, &["allow"])?;
+                imports.unassigned = strings(o, "allow")?
+            }
+            (Rule::WildcardImport, [o]) => {
+                keys(o, &["ignore"])?;
+                imports.namespace = strings(o, "ignore")?
+            }
+            (Rule::CommonJs, [o]) => {
+                keys(
+                    o,
+                    &[
+                        "allowRequire",
+                        "allowConditionalRequire",
+                        "allowPrimitiveModules",
+                    ],
+                )?;
+                imports.allow_require = flag(o, "allowRequire")?;
+                imports.primitive = flag(o, "allowPrimitiveModules")?;
+                imports.forbid_conditional = o.get("allowConditionalRequire").is_some()
+                    && !flag(o, "allowConditionalRequire")?;
+            }
+            (Rule::AnonymousDefault, [o]) => {
+                let allowed = [
+                    "allowLiteral",
+                    "allowObject",
+                    "allowNew",
+                    "allowArray",
+                    "allowArrowFunction",
+                    "allowAnonymousClass",
+                    "allowAnonymousFunction",
+                    "allowCallExpression",
+                ];
+                keys(o, &allowed)?;
+                imports.anonymous.clear();
+                for k in allowed {
+                    if k == "allowCallExpression" {
+                        if o.get(k).is_some() && !flag(o, k)? {
+                            imports.anonymous.push(k.into())
+                        }
+                    } else if flag(o, k)? {
+                        imports.anonymous.push(k.into())
+                    }
+                }
+            }
             (Rule::JHooks | Rule::VHooks, [o]) => {
                 keys(o, &["allow"])?;
                 self.hooks[usize::from(rule == Rule::VHooks)] = strings(o, "allow")?;

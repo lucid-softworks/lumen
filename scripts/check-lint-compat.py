@@ -98,6 +98,9 @@ def cases(path):
                     kind, fixed = vec[1] or vec[2], None
                     mode = "--fix-dangerously"
                     try:
+                        # Upstream also converts whole tuples to ExpectFixTestCase.
+                        if item[-4:] == [".", "into", "(", ")"]:
+                            item = item[:-4]
                         if item[0] == "(" and item[-1] == ")":
                             item = item[1:-1]
                         # Strip literal string conversions without evaluating Rust.

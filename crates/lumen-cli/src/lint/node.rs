@@ -12,6 +12,19 @@ pub(super) fn property_display(s: &str) -> String {
     while let Some((before, after)) = rest.split_once("\\u") {
         name.push_str(before);
         if let Some(v) = after.get(..4).and_then(|v| u16::from_str_radix(v, 16).ok()) {
+            if (0xd800..=0xdbff).contains(&v) && after[4..].starts_with("\\u") {
+                if let Some(lo) = after
+                    .get(6..10)
+                    .and_then(|s| u16::from_str_radix(s, 16).ok())
+                    .filter(|n| (0xdc00..=0xdfff).contains(n))
+                {
+                    if let Some(Ok(ch)) = char::decode_utf16([v, lo]).next() {
+                        name.push(ch);
+                        rest = &after[10..];
+                        continue;
+                    }
+                }
+            }
             if let Some(c) = char::from_u32(v.into()) {
                 name.push(c)
             } else {
@@ -31,7 +44,7 @@ fn separator(s: &str) -> bool {
     s.starts_with('/') || s.starts_with("\\\\") || s.starts_with("\\/")
 }
 
-fn require_group(name: &str) -> u8 {
+pub(super) fn require_group(name: &str) -> u8 {
     if name.starts_with("./") || name.starts_with("../") || name.starts_with('/') {
         return 1;
     }

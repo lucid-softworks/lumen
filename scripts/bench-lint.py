@@ -41,6 +41,69 @@ SAMPLES = {
 }
 
 
+# Separate opt-in projects. Disable correctness defaults so that any
+# missing rule cannot be masked by a default finding on the same line.
+OPTIONAL = {
+    "import": (
+        "no-nodejs-modules no-relative-parent-imports no-namespace no-dynamic-require "
+        "no-mutable-exports no-default-export no-absolute-path no-empty-named-blocks "
+        "no-named-default no-unassigned-import",
+        """import {readFile} from 'node:fs';
+import * as config from '../settings';
+import {default as root} from '/local';
+import {} from 'nothing';
+import './setup';
+export let cached = false;
+export default (name) => require(name);
+"""),
+    "node": (
+        "no-process-env no-sync no-new-require global-require",
+        """const fs = require('fs');
+const filename = process.env.CONFIG;
+const options = fs.readFileSync(filename);
+export function go() { return require('client'); }
+export const service = new require('service');
+"""),
+    "promise": (
+        "no-nesting no-new-statics no-return-wrap prefer-catch",
+        """export function load(client) {
+  return client.get().then(value => {
+    return Promise.resolve(value);
+  }, error => console.error(error));
+}
+export const failed = new Promise.reject('failed');
+"""),
+    "jest": (
+        "no-focused-tests no-disabled-tests prefer-strict-equal prefer-to-have-length",
+        """describe.only('queue', () => {
+  it.skip('starts empty', () => expect(queue.length).toBe(0));
+  test('has values', () => expect(queue).toEqual(['one']));
+});
+"""),
+    "vitest": (
+        "no-focused-tests no-disabled-tests prefer-strict-equal prefer-to-have-length",
+        """import {describe, it, test, expect} from 'vitest';
+describe.only('queue', () => {
+  it.skip('starts empty', () => expect(queue.length).toBe(0));
+  test('has values', () => expect(queue).toEqual(['one']));
+});
+"""),
+}
+
+
+def optional_project(cwd, scope, count):
+    names, source = OPTIONAL[scope]
+    config = {"plugins": [scope], "categories": {"correctness": "off"},
+              "rules": {f"{scope}/{rule}": "error" for rule in names.split()}}
+    (cwd / ".oxlintrc.json").write_text(json.dumps(config))
+    src = cwd / "src"
+    src.mkdir()
+    ext = "test.ts" if scope in ("jest", "vitest") else "ts"
+    for i in range(count):
+        (src / f"case{i}.{ext}").write_text(source)
+    return sorted(src.iterdir())
+
+
 # Positive and negative cases for declarations, control flow and regex diagnostics.
 CONTROL_FLOW = {
     "bugs.js": r"""export class Base {}
@@ -319,6 +382,7 @@ def main():
     parser.add_argument("--bun", type=Path)
     parser.add_argument("--rounds", default=9, type=int)
     parser.add_argument("--ox-config",action="store_true",help="Use an empty .oxlintrc.json for all non-plugin projects")
+    parser.add_argument("--optional", action="store_true", help="Measure the five configured plugin projects separately")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     tools = {"lumen":[str(args.lumen.absolute()), "lint"], "oxlint":[str(args.oxlint.absolute())]}
@@ -329,6 +393,18 @@ def main():
     results = {"rounds": args.rounds,"ox_config":args.ox_config, "versions": {}, "cases": {}}
     for tool, cmd in tools.items():
         results["versions"][tool] = subprocess.check_output([cmd[0], "--version"], text=True).strip()
+    if args.optional:
+        if args.ox_config:
+            parser.error("--optional creates its own rule configurations")
+        results["optional"] = True
+        for scope in OPTIONAL:
+            with tempfile.TemporaryDirectory() as work:
+                cwd = Path(work)
+                files = optional_project(cwd, scope, 100)
+                compare(results["cases"], scope, tools, cwd, files, args.rounds)
+                results["cases"][scope]["config"] = json.loads((cwd / ".oxlintrc.json").read_text())
+                args.out.write_text(json.dumps(results, indent=2) + "\n")
+        return
     for name, kind, n, reps in [
         ("single", "js", 1, 1), ("small-js", "js", 100, 4), ("many-js", "js", 1000, 12),
         ("large-js", "js", 1, 3500), ("many-ts", "ts", 1000, 12),
