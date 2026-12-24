@@ -949,11 +949,22 @@ fn round_significant_dec(x: f64, max_sig: u32, min_sig: u32, mode: &str) -> Stri
     s
 }
 
-fn group_integer(int_part: &str, grouping: &Value, sep: &str, sizes: (usize, usize)) -> String {
+/// `min_digits` is the locale's own minimum before the first separator; "always" ignores it.
+fn group_integer(
+    int_part: &str,
+    grouping: &Value,
+    sep: &str,
+    sizes: (usize, usize),
+    min_digits: usize,
+) -> String {
     let enabled = !matches!(grouping, Value::Bool(false));
-    let min2 = matches!(grouping, Value::Str(s) if &**s == "min2");
+    let min_digits = match grouping {
+        Value::Str(s) if &**s == "always" => 1,
+        Value::Str(s) if &**s == "min2" => min_digits.max(2),
+        _ => min_digits,
+    };
     let (primary, secondary) = sizes;
-    if !enabled || int_part.len() <= primary || (min2 && int_part.len() <= primary + 1) {
+    if !enabled || int_part.len() < primary + min_digits {
         return int_part.to_string();
     }
     // Insert separators right-to-left: the first (rightmost) group is `primary` digits, the rest are
@@ -1281,7 +1292,8 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     let grouped = if exponent.is_some() || !value.is_finite() {
         int_part.clone()
     } else {
-        group_integer(&int_part, &grouping, grp_sep, sizes)
+        let min_digits = crate::intl::data::minimum_grouping_digits(lang, region);
+        group_integer(&int_part, &grouping, grp_sep, sizes, min_digits)
     };
     let mut num = match frac_part {
         Some(f) => format!("{grouped}{dec_sep}{f}"),
@@ -1376,9 +1388,10 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
             let lang = loc.split('-').next().unwrap_or("en");
             let sym = currency_symbol_loc(lang, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = curr_symbol_after(lang);
+            let after = crate::intl::data::currency_symbol_after(lang, region);
             let body = if after {
-                format!("{num}\u{a0}{sym}")
+                // A code carries the space that separates it from a number after it.
+                format!("{num}\u{a0}{}", sym.trim_end_matches('\u{a0}'))
             } else {
                 format!("{sym}{num}")
             };
@@ -1414,14 +1427,6 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     }
     let _ = i;
     num
-}
-
-/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
-fn curr_symbol_after(lang: &str) -> bool {
-    matches!(
-        lang,
-        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt"
-    )
 }
 
 /// The locale-aware currency symbol. For USD the default "symbol" form is "$" in en/de but "US$"
