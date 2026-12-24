@@ -38,6 +38,11 @@ mod units;
 #[rustfmt::skip]
 #[path="src/cldr_likely.rs"]
 mod likely;
+#[cfg(feature="intl")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path="src/cldr_compact.rs"]
+mod compact;
 
 #[cfg(feature = "intl")]
 fn pack(name: &str, rows: impl Iterator<Item = (String, &'static str)>) {
@@ -87,6 +92,12 @@ fn main() {
         pack(
             "likely",
             likely::LIKELY.iter().map(|&(k, v)| (k.to_owned(), v)),
+        );
+        pack(
+            "compact",
+            compact::COMPACT_PATTERNS
+                .iter()
+                .map(|&(l, s, t, c, v)| ([l, s, t, c].join("\0"), v)),
         );
     }
 

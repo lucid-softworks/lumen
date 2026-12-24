@@ -7,6 +7,7 @@ use crate::token::{keyword, punctuator, Tok, Token, TplPart};
 pub struct LexError {
     pub message: String,
     pub line: u32,
+    pub offset: u32,
     /// The lexer ran out of input mid-construct (unterminated template/comment/...). A REPL uses
     /// this to keep reading lines instead of reporting a SyntaxError.
     pub at_eof: bool,
@@ -109,6 +110,7 @@ impl<'a> Lexer<'a> {
         LexError {
             message: message.into(),
             line: self.line,
+            offset: self.tok_start as u32,
             at_eof: self.pos >= self.src.len(),
         }
     }
@@ -588,7 +590,10 @@ impl<'a> Lexer<'a> {
                     cooked.clear();
                     self.bump(); // '$'
                     self.bump(); // '{'
-                    parts.push(TplPart::Sub(self.read_template_sub()?));
+                    parts.push(TplPart::Sub {
+                        offset: self.pos as u32,
+                        source: self.read_template_sub()?,
+                    });
                     raw_start = self.pos;
                 }
                 Some('\\') => {
@@ -1075,9 +1080,9 @@ impl<'a> Lexer<'a> {
                 self.push(Tok::BigInt(n));
                 return Ok(());
             }
-            let n = u64::from_str_radix(&digits, radix)
-                .map_err(|_| self.err("invalid numeric literal"))?;
-            self.push(Tok::Num(n as f64));
+            let n =
+                integer_value(&digits, radix).ok_or_else(|| self.err("invalid numeric literal"))?;
+            self.push(Tok::Num(n));
             return Ok(());
         }
         // Decimal: integer . fraction e exponent
@@ -1096,8 +1101,9 @@ impl<'a> Lexer<'a> {
             }
             let text = &self.src[start..self.pos];
             if text.chars().all(|c| ('0'..='7').contains(&c)) {
-                let n = i64::from_str_radix(text, 8).unwrap_or(0);
-                self.push(Tok::Num(n as f64));
+                let n =
+                    integer_value(text, 8).ok_or_else(|| self.err("invalid numeric literal"))?;
+                self.push(Tok::Num(n));
                 self.mark_legacy_octal();
                 return Ok(());
             } else if text.chars().all(|c| c.is_ascii_digit()) {
@@ -1230,6 +1236,15 @@ fn regex_allowed_after(last: Option<char>) -> bool {
         None => true,
         Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}')),
     }
+}
+
+/// The Number closest to an integer literal's digits, for radix 2, 8 or 16. `None` when there are no
+/// digits or one is invalid.
+fn integer_value(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    Some(crate::eval::parse_power_of_two_radix(digits, radix))
 }
 
 fn is_line_terminator(c: char) -> bool {

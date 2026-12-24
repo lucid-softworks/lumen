@@ -99,6 +99,7 @@ operations! {
     },
     op_stmt_throw: Stmt::Throw(e) => {
         let v = self.eval(e, env)?;
+        self.reset_primitive_trace(&v);
         Err(Abrupt::Throw(v))
     },
     op_stmt_if: Stmt::If { test, cons, alt } => {
@@ -149,6 +150,7 @@ operations! {
                 self.throw("TypeError", "Cannot convert undefined or null to object")
             );
         }
+        let o = crate::builtins::box_primitive_pub(self, o);
         let with_env = crate::interpreter::new_with_scope(env.clone(), o);
         match self.exec_stmt(body, &with_env) {
             Ok(v) => Ok(crate::interpreter::update_empty(v)),
@@ -212,7 +214,7 @@ operations! {
     op_expr_bool: Expr::Bool(b) => Ok(Value::Bool(*b)),
     op_expr_null: Expr::Null => Ok(Value::Null),
     op_expr_undefined: Expr::Undefined => Ok(Value::Undefined),
-    op_expr_ident: Expr::Ident(name) => self.get_var(name, env),
+    op_expr_ident: Expr::Ident(name) => self.get_var(name, env).inspect_err(|err| crate::diagnostics::expression_error(err, name.offset())),
     op_expr_this: Expr::This => self.lexical_this(env),
     op_expr_regex: Expr::Regex { body, flags } => self.make_regexp(body, flags),
     op_expr_array: Expr::Array(elems) => self.eval_array(elems, env),
@@ -390,6 +392,7 @@ operations! {
         obj,
         prop,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding first (TDZ ReferenceError), then Get(base, key, actualThis):
@@ -417,12 +420,13 @@ operations! {
             let k = self.resolve_private(prop, env);
             return self.get_private_member(&base, &k);
         }
-        self.get_member(&base, prop)
+        self.get_member(&base, prop).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_index: Expr::Index {
         obj,
         index,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding, the key expression, GetSuperBase, then ToPropertyKey.
@@ -448,13 +452,13 @@ operations! {
             return Ok(Value::Undefined);
         }
         let idx = self.eval(index, env)?;
-        crate::bytecode::get_element(self, &base, &idx)
+        crate::bytecode::get_element(self, &base, &idx).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_call: Expr::Call {
         callee,
         args,
         optional,
-    } => self.eval_call(callee, args, *optional, env),
+    } => self.eval_call(callee, args, *optional, env).inspect_err(|err| crate::diagnostics::expression_error(err, callee.continuation())),
     op_expr_tagged_template: Expr::TaggedTemplate { tag, parts } => {
         self.eval_tagged_template(tag, &parts.quasis, &parts.subs, env)
     },
@@ -701,7 +705,7 @@ impl Interp {
         Ok(last)
     }
 
-    pub(crate) fn exec_block(&mut self, stmts: &[Stmt], parent: &Env) -> Completion {
+    pub(crate) fn exec_block(&mut self, stmts: &Block, parent: &Env) -> Completion {
         // An empty block needs no environment (a hot case in machine-generated code).
         if stmts.is_empty() {
             return Ok(Value::Empty);
@@ -711,14 +715,17 @@ impl Interp {
         // skips a scope allocation + declaration walk per entry (hot for loop and if bodies).
         if !stmts.iter().any(block_declares_lexical) {
             let mut v = Value::Empty;
-            for s in stmts {
+            for (index, s) in stmts.iter().enumerate() {
                 match self.exec_stmt(s, parent) {
                     Ok(sv) => {
                         if !matches!(sv, Value::Empty) {
                             v = sv;
                         }
                     }
-                    Err(e) => return Err(crate::interpreter::update_abrupt_empty(e, v)),
+                    Err(e) => {
+                        self.record_block_error(stmts, index, &e);
+                        return Err(crate::interpreter::update_abrupt_empty(e, v));
+                    }
                 }
             }
             return Ok(v);
@@ -726,7 +733,7 @@ impl Interp {
         self.exec_lexical_block(stmts, &new_scope(Some(parent.clone())))
     }
 
-    fn exec_lexical_block(&mut self, stmts: &[Stmt], scope: &Env) -> Completion {
+    fn exec_lexical_block(&mut self, stmts: &Block, scope: &Env) -> Completion {
         self.declare_block_lexicals(stmts, scope, true);
         // A block is a disposal boundary only when it actually declares a `using` resource.
         let has_using = stmts.iter().any(stmt_declares_using);
@@ -737,7 +744,7 @@ impl Interp {
         // break/continue escaping the block carries V per UpdateEmpty.
         let mut v = Value::Empty;
         let mut result = Ok(Value::Empty);
-        for s in stmts {
+        for (index, s) in stmts.iter().enumerate() {
             match self.exec_stmt(s, scope) {
                 Ok(sv) => {
                     if !matches!(sv, Value::Empty) {
@@ -746,6 +753,7 @@ impl Interp {
                     result = Ok(v.clone());
                 }
                 Err(e) => {
+                    self.record_block_error(stmts, index, &e);
                     result = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
                     break;
                 }
@@ -860,8 +868,7 @@ impl Interp {
                             Err(Abrupt::Throw(self.make_suppressed(new_err, prev)))
                         }
                         // Disposal throwing over a normal / return / break completion: the throw wins.
-                        Ok(_) => Err(Abrupt::Throw(new_err)),
-                        Err(other) => Err(other),
+                        _ => Err(Abrupt::Throw(new_err)),
                     };
                 }
                 Err(other) => return Err(other),
@@ -1519,7 +1526,7 @@ impl Interp {
             let collection = self.collection_next_intrinsic(&slots[1]);
             let entry_names = match (left, mode) {
                 (Pattern::Array(elems), BindMode::Lexical(constant))
-                    if collection && dispose.is_none() =>
+                    if collection.is_some() && dispose.is_none() =>
                 {
                     match elems.as_slice() {
                         [ArrayPatElem::Elem {
@@ -1572,8 +1579,8 @@ impl Interp {
                         return Ok(LoopStep::Done(result));
                     }
                 }
-                let step = if collection {
-                    match me.collection_step(&slots[0]).map_err(Abrupt::Throw)? {
+                let step = if let Some(kind) = collection {
+                    match me.collection_step(&slots[0], kind).map_err(Abrupt::Throw)? {
                         Some((k, Some(v))) => {
                             // An entries() array is fresh. Recheck its iterator and
                             // close behavior each time, since the body may change them.
@@ -2055,9 +2062,9 @@ impl Interp {
 
     fn exec_try(
         &mut self,
-        block: &[Stmt],
-        handler: &Option<P<(Option<Pattern>, Vec<Stmt>)>>,
-        finalizer: &Option<Vec<Stmt>>,
+        block: &Block,
+        handler: &Option<P<(Option<Pattern>, Block)>>,
+        finalizer: &Option<Block>,
         env: &Env,
     ) -> Completion {
         // HasCallInTailPosition: the try block is never a tail position (its calls must run
@@ -2068,39 +2075,29 @@ impl Interp {
         let result = self.exec_block(block, env);
         self.tco_ok = saved_tco;
         let after_catch = match result {
-            Err(Abrupt::Throw(ex)) => {
+            Err(Abrupt::Throw(ex)) => 'catch: {
                 if let Some((param, body)) = handler.as_deref() {
+                    self.reset_primitive_trace(&ex);
                     // The catch parameter lives in its own environment (flagged so a sloppy `eval`'s
                     // var-hoisting walk skips it); the body's lexicals + statements run in a child
                     // block environment.
                     let body_env = if let Some(pat) = param {
                         let catch_env = new_catch_scope(env.clone());
-                        self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false))?;
+                        // The finalizer still runs when destructuring the parameter throws.
+                        let bound =
+                            self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false));
+                        if let Err(e) = bound {
+                            break 'catch Err(e);
+                        }
                         new_scope(Some(catch_env))
                     } else {
                         new_scope(Some(env.clone()))
                     };
-                    let mut v = Value::Empty;
-                    let mut last = Ok(Value::Empty);
-                    self.declare_block_lexicals(body, &body_env, true);
                     let catch_tco = self.tco_ok && finalizer.is_none();
                     let saved_tco = std::mem::replace(&mut self.tco_ok, catch_tco);
-                    for s in body {
-                        match self.exec_stmt(s, &body_env) {
-                            Ok(sv) => {
-                                if !matches!(sv, Value::Empty) {
-                                    v = sv;
-                                }
-                                last = Ok(v.clone());
-                            }
-                            Err(e) => {
-                                last = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
-                                break;
-                            }
-                        }
-                    }
+                    let result = self.exec_lexical_block(body, &body_env);
                     self.tco_ok = saved_tco;
-                    last
+                    result
                 } else {
                     Err(Abrupt::Throw(ex))
                 }
@@ -2687,9 +2684,13 @@ impl Interp {
         self.set_member(&g, name, value)
     }
 
-    /// CreateListFromArrayLike: read `obj.length` then elements `0..length` into a Vec (used by the
-    /// Proxy `ownKeys` trap, which returns an array-like, not an iterable).
-    pub(crate) fn create_list_from_arraylike(&mut self, obj: &Value) -> Result<Vec<Value>, Abrupt> {
+    /// CreateListFromArrayLike with property-key elements: read `obj.length` then elements
+    /// `0..length` into a Vec, rejecting an element that is not a string or symbol before the next
+    /// read (used by the Proxy `ownKeys` trap, which returns an array-like, not an iterable).
+    pub(crate) fn create_key_list_from_arraylike(
+        &mut self,
+        obj: &Value,
+    ) -> Result<Vec<Value>, Abrupt> {
         let len_v = self.get_member(obj, "length")?;
         let len = self.to_number(&len_v)?;
         let len = if len.is_nan() || len < 0.0 {
@@ -2699,7 +2700,14 @@ impl Interp {
         };
         let mut out = Vec::with_capacity(len.min(1024));
         for k in 0..len {
-            out.push(self.get_member(obj, &k.to_string())?);
+            let key = self.get_member(obj, &k.to_string())?;
+            if !matches!(key, Value::Str(_) | Value::Sym(_)) {
+                return Err(self.throw(
+                    "TypeError",
+                    "ownKeys trap result must contain only strings and symbols",
+                ));
+            }
+            out.push(key);
         }
         Ok(out)
     }
@@ -2933,11 +2941,26 @@ impl Interp {
                 // evaluate like a plain key/value for robustness.
                 PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
                     let k = self.literal_key(key, env)?;
-                    let v = self.eval(value, env)?;
-                    if is_anonymous_fn(value) {
-                        let name = self.fn_name_for_key(&k);
-                        self.set_fn_name(&v, &name);
+                    let mut definition = value;
+                    while let Expr::Paren(inner) = definition {
+                        definition = inner;
                     }
+                    let v = if matches!(definition, Expr::Class(c) if c.name.is_none()) {
+                        // NamedEvaluation gives the constructor its name before static fields
+                        // run. They may replace or delete it; don't name the result again.
+                        let name = self.fn_name_for_key(&k);
+                        let saved = self.pending_fn_name.replace(name);
+                        let value = self.eval(value, env);
+                        self.pending_fn_name = saved;
+                        value?
+                    } else {
+                        let v = self.eval(value, env)?;
+                        if is_anonymous_fn(value) {
+                            let name = self.fn_name_for_key(&k);
+                            self.set_fn_name(&v, &name);
+                        }
+                        v
+                    };
                     obj.borrow_mut().props.insert_data(&k, v);
                 }
                 PropDef::Method { key, func } => {
@@ -3072,31 +3095,90 @@ impl Interp {
         subs: &[Expr],
         env: &Env,
     ) -> Result<Value, Abrupt> {
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(quasis)?;
-        // Evaluate the tag callee, capturing `this` for method tags (`obj.tag\`...\``).
-        let (func, this) = match tag {
-            Expr::Member { obj, prop, .. } => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            Expr::Index { obj, index, .. } => {
-                let base = self.eval(obj, env)?;
-                let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
-                let f = self.get_member(&base, &key)?;
-                (f, base)
-            }
-            _ => (self.eval(tag, env)?, Value::Undefined),
-        };
-        if !func.is_callable() {
-            return Err(self.throw("TypeError", "tag is not a function"));
-        }
         let mut argv = vec![strings];
         for s in subs {
             argv.push(self.eval(s, env)?);
         }
+        if !func.is_callable() {
+            return Err(self.throw("TypeError", "tag is not a function"));
+        }
         self.call(func, this, &argv)
+    }
+
+    /// Evaluate the tag reference, including the receiver of a parenthesized optional chain.
+    fn tag_reference(&mut self, tag: &Expr, env: &Env) -> Result<(Value, Value), Abrupt> {
+        match tag {
+            Expr::OptionalChain(inner) => {
+                let saved = std::mem::replace(&mut self.short_circuit, false);
+                let result = self.tag_reference(inner, env);
+                let short = std::mem::replace(&mut self.short_circuit, saved);
+                if short {
+                    Ok((Value::Undefined, Value::Undefined))
+                } else {
+                    result
+                }
+            }
+            Expr::Ident(name) => {
+                let (f, recv) = self.get_var_with(name, env)?;
+                Ok((f, recv.unwrap_or(Value::Undefined)))
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional,
+                ..
+            } => {
+                if matches!(**obj, Expr::Super) {
+                    let this = self.get_var("this", env)?;
+                    let home = self.super_base(env)?;
+                    let f = self.get_member_recv(&home, prop, this.clone())?;
+                    return Ok((f, this));
+                }
+                let base = self.eval(obj, env)?;
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let f = if prop.starts_with('#') {
+                    let k = self.resolve_private(prop, env);
+                    self.get_private_member(&base, &k)?
+                } else {
+                    self.get_member(&base, prop)?
+                };
+                Ok((f, base))
+            }
+            Expr::Index { obj, index, .. } if matches!(**obj, Expr::Super) => {
+                let this = self.get_var("this", env)?;
+                let idx = self.eval(index, env)?;
+                let home = self.super_base(env)?;
+                let key = self.to_property_key(&idx)?;
+                let f = self.get_member_recv(&home, &key, this.clone())?;
+                Ok((f, this))
+            }
+            Expr::Index {
+                obj,
+                index,
+                optional,
+                ..
+            } => {
+                let base = self.eval(obj, env)?;
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let idx = self.eval(index, env)?;
+                let key = self.to_property_key(&idx)?;
+                let f = self.get_member(&base, &key)?;
+                Ok((f, base))
+            }
+            _ => Ok((self.eval(tag, env)?, Value::Undefined)),
+        }
     }
 
     /// GetTemplateObject: one frozen strings array (with a frozen `.raw`) per template *site* —
@@ -3144,7 +3226,9 @@ impl Interp {
     fn eval_return_expr(&mut self, e: &Expr, env: &Env) -> Result<TailEval, Abrupt> {
         match e {
             Expr::Call { .. } => {
-                if let Some(result) = self.eval_tail_call(e, env)? {
+                if let Some(result) = self.eval_tail_call(e, env).inspect_err(|err| {
+                    crate::diagnostics::expression_error(err, e.continuation())
+                })? {
                     return Ok(result);
                 }
                 Ok(TailEval::Val(self.eval(e, env)?))
@@ -3221,6 +3305,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3261,15 +3346,7 @@ impl Interp {
         let Expr::TaggedTemplate { tag, parts } = e else {
             return Ok(None);
         };
-        let (func, this) = match &**tag {
-            Expr::Ident(_) | Expr::Call { .. } => (self.eval(tag, env)?, Value::Undefined),
-            Expr::Member { obj, prop, .. } if !matches!(**obj, Expr::Super) => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            _ => return Ok(None),
-        };
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(&parts.quasis)?;
         let mut argv = vec![strings];
         for s in parts.subs.iter() {
@@ -3449,6 +3526,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3470,6 +3548,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3684,8 +3763,14 @@ impl Interp {
         // A rejection with no reactions attached yet is (so far) unhandled — track it. A later
         // `.then`/`.catch` clears it (see `promise_then_into`).
         if !fulfilled && reactions.is_empty() {
+            let pending = crate::diagnostics::PendingRejection {
+                promise: promise.clone(),
+                reason: value.clone(),
+                #[cfg(feature = "embed")]
+                primitive_frames: self.primitive_frames(&value),
+            };
             self.unhandled_rejections
-                .insert(Rc::as_ptr(obj) as usize, (promise.clone(), value.clone()));
+                .insert(Rc::as_ptr(obj) as usize, pending);
         }
         for reaction in reactions {
             self.microtasks
@@ -4232,7 +4317,7 @@ impl Interp {
         if in_field_init && stmts_have_arguments_ref(&body) {
             return Err(self.throw(
                 "SyntaxError",
-                "'arguments' is not allowed in class field initializer code",
+                "'arguments' is not allowed in class field initializers or static blocks",
             ));
         }
         let directive_strict = matches!(
@@ -4509,14 +4594,21 @@ impl Interp {
     fn eval_class(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
         // ClassDefinitionEvaluation is strict code throughout — the heritage expression and
         // computed member keys included, whatever the surrounding mode.
+        // Capture this class's name before its heritage can evaluate another class.
+        let inferred_name = self.pending_fn_name.take();
         let saved_strict = self.strict;
         self.strict = true;
-        let r = self.eval_class_strict(class, env);
+        let r = self.eval_class_strict(class, env, inferred_name);
         self.strict = saved_strict;
         r
     }
 
-    fn eval_class_strict(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
+    fn eval_class_strict(
+        &mut self,
+        class: &Rc<Class>,
+        env: &Env,
+        inferred_name: Option<String>,
+    ) -> Result<Value, Abrupt> {
         // The class scope opens before the heritage evaluates: a named class's own name is in
         // scope there — uninitialized (TDZ) until the constructor exists, and immutable.
         let outer_class_env = new_scope(Some(env.clone()));
@@ -4660,7 +4752,7 @@ impl Interp {
         // NamedEvaluation: an anonymous class takes its target name *before* any static
         // initializer runs.
         if class.name.is_none() {
-            if let Some(n) = self.pending_fn_name.take() {
+            if let Some(n) = inferred_name {
                 self.set_fn_name(&ctor_val, &n);
             }
         }
@@ -4904,9 +4996,8 @@ impl Interp {
         for (block, key, init, transforms) in static_els {
             let scope = new_scope(Some(static_env.clone()));
             bind(&scope, "this", ctor_val.clone());
-            if block.is_none() {
-                bind(&scope, "%fieldinit%", Value::Bool(true));
-            }
+            // Initializers and static blocks alike: a direct eval may not reference `arguments`.
+            bind(&scope, "%fieldinit%", Value::Bool(true));
             if let Some(func) = block {
                 // A static block instantiates its declarations like a function body,
                 // including a `using` disposal frame.
@@ -5777,6 +5868,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -5792,6 +5884,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -6448,9 +6541,10 @@ impl Interp {
                             }
                         }
                         PropDef::Spread(t) => {
-                            // CopyDataProperties(rest, ToObject(value), excludedNames = taken).
+                            // Resolve the rest target before a source getter can change its base.
+                            let mut lref = self.resolve_reference(t, env)?;
                             let rest = self.copy_data_properties(&value, &taken)?;
-                            self.assign_to_target(t, Value::Obj(rest), env)?;
+                            self.put_reference(&mut lref, Value::Obj(rest))?;
                         }
                         _ => return Err(self.throw("SyntaxError", "invalid destructuring target")),
                     }
@@ -6992,9 +7086,16 @@ impl Interp {
             Value::Obj(x) if !matches!(x.borrow().call, Callable::None) => x.clone(),
             _ => return Ok(false),
         };
-        if let Callable::Bound(bound) = &co.borrow().call {
-            let target = Value::Obj(bound.target.clone());
-            return self.ordinary_has_instance(&target, o);
+        let bound_target = match &co.borrow().call {
+            Callable::Bound(bound) => Some(bound.target.clone()),
+            _ => None,
+        };
+        if let Some(target) = bound_target {
+            // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
+            // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
+            let target = Value::Obj(target);
+            let result = self.instanceof(o, &target)?;
+            return Ok(self.to_boolean(&result));
         }
         let o_obj = match o {
             Value::Obj(x) => x.clone(),
@@ -7874,6 +7975,34 @@ pub(crate) fn to_int32(n: f64) -> i32 {
     }
 }
 
+/// The Number closest to an integer written in radix 2, 4, 8, 16 or 32, with ties to even. The
+/// digits must be valid. Folding them into an f64 one at a time would round more than once.
+pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
+    let bits = radix.trailing_zeros();
+    let mut head = 0u64;
+    let mut dropped = 0u32;
+    let mut sticky = false;
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        for shift in (0..bits).rev() {
+            let bit = (digit >> shift) & 1;
+            if head >> 63 == 0 {
+                head = head << 1 | bit as u64;
+            } else {
+                dropped = dropped.saturating_add(1);
+                sticky |= bit == 1;
+            }
+        }
+    }
+    // A full head has more bits than the significand, so its lowest bit only affects ties.
+    let head = (head | sticky as u64) as f64;
+    // The largest finite Number has 1024 bits.
+    if dropped > 960 {
+        f64::INFINITY
+    } else {
+        head * 2f64.powi(dropped as i32)
+    }
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
@@ -7887,7 +8016,7 @@ fn parse_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Radix literals take no sign and may exceed i64, so fold digit-by-digit into an f64.
+    // Radix literals take no sign.
     let radix = |digits: &str, r: u32| -> f64 {
         if digits.is_empty() {
             return f64::NAN;
@@ -7898,6 +8027,10 @@ fn parse_number(s: &str) -> f64 {
                 Some(d) => acc = acc * r as f64 + d as f64,
                 None => return f64::NAN,
             }
+        }
+        // Up to 13 hex digits fit the significand, so only a longer string can have rounded.
+        if digits.len() > 13 {
+            return parse_power_of_two_radix(digits, r);
         }
         acc
     };
