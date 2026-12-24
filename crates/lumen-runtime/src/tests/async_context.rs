@@ -171,55 +171,296 @@ fn async_hooks_compatibility_matches_node() {
     assert_matches_node(include_str!("fixtures/async_hooks_compat.js"));
 }
 
+fn whitebox_runtime() -> (crate::Runtime, super::Captured, super::Captured) {
+    let mut runtime = crate::Runtime::new_without_node_glue();
+    let out = super::Captured::default();
+    let err = super::Captured::default();
+    runtime.engine().ctx().op_state().put(crate::console::ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(err.clone()),
+    });
+    (runtime, out, err)
+}
+
+fn install_whitebox_async_context(runtime: &mut crate::Runtime) {
+    eval_ok(
+        runtime,
+        r#"
+        if (typeof require === 'function') {
+            throw new Error('white-box runtime still loaded the production async context');
+        }
+        if (globalThis.__asyncContextOps === undefined) {
+            throw new Error('white-box runtime is missing async context ops');
+        }
+        "#,
+    );
+
+    let implementation = include_str!("../../../lumen-node/src/js/async_context.js").replace(
+        "    promiseHooks: v8PromiseHooks,\n  };",
+        "    promiseHooks: v8PromiseHooks,\n    hookBookkeeping: () => ({ trackedDestroy: trackedDestroy.size, pendingDestroy: pendingDestroy.length }),\n  };",
+    );
+    assert!(
+        implementation.contains("hookBookkeeping"),
+        "white-box harness could not attach test-only bookkeeping"
+    );
+    eval_ok(
+        runtime,
+        &format!(
+            r#"
+            const __builtins = {{
+                get() {{ return {{ deprecate(fn) {{ return fn; }} }}; }},
+                set(_, exports) {{ globalThis.__whiteboxAsyncHooks = exports; }},
+            }};
+            {implementation}
+            globalThis.__whiteboxAsyncContext = __asyncContext;
+            "#
+        ),
+    );
+}
+
+fn whitebox_bookkeeping(runtime: &mut crate::Runtime, output: &super::Captured) -> (u64, u64) {
+    eval_ok(
+        runtime,
+        r#"
+        {
+            const snapshot = __whiteboxAsyncContext.hookBookkeeping();
+            console.log(snapshot.trackedDestroy + " " + snapshot.pendingDestroy);
+        }
+        "#,
+    );
+    let line = output.lines().into_iter().last().expect("bookkeeping");
+    let (tracked, pending) = line.split_once(' ').expect("bookkeeping format");
+    (
+        tracked.parse().expect("trackedDestroy"),
+        pending.parse().expect("pendingDestroy"),
+    )
+}
+
+fn collect_and_checkpoint(runtime: &mut crate::Runtime) {
+    runtime.engine().ctx().collect_garbage_for_host();
+    eval_ok(runtime, "0");
+}
+
 #[test]
 fn promise_hook_bookkeeping_does_not_grow_across_completed_batches() {
-    let (mut runtime, output, errors) = test_runtime();
+    let (mut public_runtime, _, public_errors) = test_runtime();
+    eval_ok(
+        &mut public_runtime,
+        r#"
+        const names = Object.getOwnPropertyNames(require('node:async_hooks'));
+        if (names.includes('_hookBookkeeping') || names.includes('hookBookkeeping')) {
+            throw new Error('async_hooks exposes test bookkeeping');
+        }
+        "#,
+    );
+    assert!(public_errors.lines().is_empty(), "{:?}", public_errors.lines());
+
+    let (mut runtime, output, errors) = whitebox_runtime();
+    install_whitebox_async_context(&mut runtime);
     eval_ok(
         &mut runtime,
         r#"
-        const { createHook } = require('node:async_hooks');
-        let befores = 0;
-        const silent = [];
-        const tracking = [];
+        const { createHook } = __whiteboxAsyncHooks;
+        globalThis.silentPromiseEvents = 0;
+        const promiseIds = new Set();
         createHook({
-            before() { befores++; },
+            before() {},
         }).enable();
-        createHook({
+        globalThis.silentHook = createHook({
             trackPromises: false,
-            before(id) { silent.push(id); },
-            after(id) { silent.push(id); },
-            destroy(id) { silent.push(id); },
+            init(id, type) { if (type === 'PROMISE') silentPromiseEvents++; },
+            before(id) { if (promiseIds.has(id)) silentPromiseEvents++; },
+            after(id) { if (promiseIds.has(id)) silentPromiseEvents++; },
+            destroy(id) { if (promiseIds.has(id)) silentPromiseEvents++; },
         }).enable();
-        createHook({
-            destroy(id) { tracking.push(id); },
+        globalThis.destroyHook = createHook({
+            init(id, type) { if (type === 'PROMISE') promiseIds.add(id); },
+            destroy() {},
         }).enable();
-
-        function batch(count) {
+        globalThis.runPromiseBatch = async function () {
             const pending = [];
-            for (let i = 0; i < count; i++) {
+            for (let i = 0; i < 40; i++) {
                 pending.push(Promise.resolve(i).then(value => value + 1));
             }
-            return Promise.all(pending);
-        }
-
-        (async () => {
-            const counts = [];
-            for (let i = 0; i < 5; i++) {
-                await batch(40);
-                counts.push(befores);
-            }
-            const deltas = counts.slice(1).map((count, index) => count - counts[index]);
-            console.log(deltas.join(",") + "|" + silent.length);
-        })();
+            await Promise.all(pending);
+        };
         "#,
     );
-    let line = output.lines().into_iter().next().expect("batch summary");
-    let (deltas, silent) = line.split_once('|').expect("batch summary format");
-    let deltas: Vec<u64> = deltas.split(',').map(|value| value.parse().unwrap()).collect();
-    assert_eq!(deltas.len(), 4);
-    assert!(deltas.iter().all(|delta| *delta == deltas[0] && *delta > 0));
-    assert_eq!(silent, "0");
+
+    collect_and_checkpoint(&mut runtime);
+    let baseline = whitebox_bookkeeping(&mut runtime, &output);
+
+    let mut sizes = Vec::new();
+    for _ in 0..5 {
+        eval_ok(&mut runtime, "runPromiseBatch()");
+        collect_and_checkpoint(&mut runtime);
+        sizes.push(whitebox_bookkeeping(&mut runtime, &output));
+    }
+
+    eval_ok(
+        &mut runtime,
+        r#"
+        destroyHook.disable();
+        silentHook.disable();
+        globalThis.held = [];
+        for (let i = 0; i < 20; i++) held.push(Promise.resolve(i));
+        "#,
+    );
+    collect_and_checkpoint(&mut runtime);
+    let held = whitebox_bookkeeping(&mut runtime, &output);
+    eval_ok(&mut runtime, "held = null");
+    collect_and_checkpoint(&mut runtime);
+    eval_ok(&mut runtime, "console.log('silent', silentPromiseEvents)");
+    let released = whitebox_bookkeeping(&mut runtime, &output);
+    let silent = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("silent "))
+        .expect("silent promise events");
+
+    assert!(
+        sizes.iter().all(|size| *size == baseline),
+        "tracked destroy bookkeeping diverged from baseline {baseline:?}: {sizes:?}"
+    );
+    assert_eq!(
+        held, baseline,
+        "disabling the last destroy hook still tracked newly created live promises"
+    );
+    assert!(
+        released == baseline && silent == "silent 0",
+        "released promises left extra bookkeeping or silent promise events: {released:?} silent={silent} vs {baseline:?}"
+    );
     assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
+fn tracked_promises_survive_destroy_hook_disable_and_reenable() {
+    let (mut runtime, output, errors) = whitebox_runtime();
+    install_whitebox_async_context(&mut runtime);
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { createHook } = __whiteboxAsyncHooks;
+        const ids = new Set();
+        globalThis.destroyCount = 0;
+        globalThis.destroyHook = createHook({
+            init(id, type) { if (type === 'PROMISE') ids.add(id); },
+            destroy(id) { if (ids.has(id)) destroyCount++; },
+        }).enable();
+        globalThis.held = [];
+        for (let i = 0; i < 10; i++) held.push(Promise.resolve(i));
+        "#,
+    );
+    eval_ok(&mut runtime, "destroyHook.disable()");
+    let disabled = whitebox_bookkeeping(&mut runtime, &output);
+    eval_ok(
+        &mut runtime,
+        r#"
+        destroyHook.enable();
+        held = null;
+        "#,
+    );
+    collect_and_checkpoint(&mut runtime);
+    eval_ok(&mut runtime, "console.log('destroys', destroyCount)");
+    let released = whitebox_bookkeeping(&mut runtime, &output);
+    let destroys = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("destroys "))
+        .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("destroy count");
+
+    assert!(
+        disabled.0 >= 10,
+        "held promises lost destroy tracking while the hook was disabled: {disabled:?}"
+    );
+    assert!(
+        destroys >= 10 && released.0 < disabled.0,
+        "re-enabled destroy hook did not observe previously tracked promises: destroys={destroys} released={released:?}"
+    );
+    assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
+fn promises_collected_while_destroy_hooks_are_disabled_do_not_emit_later() {
+    let (mut runtime, output, errors) = whitebox_runtime();
+    install_whitebox_async_context(&mut runtime);
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { createHook } = __whiteboxAsyncHooks;
+        const ids = new Set();
+        globalThis.destroyCount = 0;
+        globalThis.destroyHook = createHook({
+            init(id, type) { if (type === 'PROMISE') ids.add(id); },
+            destroy(id) { if (ids.has(id)) destroyCount++; },
+        }).enable();
+        globalThis.held = [];
+        for (let i = 0; i < 10; i++) held.push(Promise.resolve(i));
+        destroyHook.disable();
+        held = null;
+        "#,
+    );
+    collect_and_checkpoint(&mut runtime);
+    eval_ok(&mut runtime, "console.log('collected', destroyCount)");
+    let collected = whitebox_bookkeeping(&mut runtime, &output);
+    eval_ok(&mut runtime, "destroyHook.enable()");
+    collect_and_checkpoint(&mut runtime);
+    eval_ok(&mut runtime, "console.log('reenabled', destroyCount)");
+
+    let collected_line = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("collected "))
+        .expect("collected while disabled");
+    let reenabled_line = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("reenabled "))
+        .expect("after reenable");
+    assert_eq!(
+        collected_line, "collected 0",
+        "destroy ran while the hook was disabled"
+    );
+    assert!(
+        collected.0 < 10,
+        "promises collected while disabled remained in trackedDestroy: {collected:?}"
+    );
+    assert_eq!(
+        reenabled_line, "reenabled 0",
+        "re-enabled hook received destroy for promises collected while disabled"
+    );
+    assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
+fn mixed_track_promises_hooks_filter_every_promise_lifecycle_event() {
+    assert_matches_node(
+        r#"
+        const { createHook } = require('node:async_hooks');
+        const silent = { init: 0, before: 0, after: 0, destroy: 0 };
+        const tracking = { init: 0, before: 0, after: 0, resolve: 0 };
+        const promiseIds = new Set();
+        createHook({
+            trackPromises: false,
+            init(id, type) { if (type === 'PROMISE') silent.init++; },
+            before(id) { if (promiseIds.has(id)) silent.before++; },
+            after(id) { if (promiseIds.has(id)) silent.after++; },
+            destroy(id) { if (promiseIds.has(id)) silent.destroy++; },
+        }).enable();
+        createHook({
+            init(id, type) { if (type === 'PROMISE') { promiseIds.add(id); tracking.init++; } },
+            before(id) { if (promiseIds.has(id)) tracking.before++; },
+            after(id) { if (promiseIds.has(id)) tracking.after++; },
+            promiseResolve(id) { if (promiseIds.has(id)) tracking.resolve++; },
+        }).enable();
+        Promise.resolve().then(() => {});
+        setImmediate(() => {
+            console.log(JSON.stringify({ silent, tracking }));
+        });
+        "#,
+    );
 }
 
 #[test]

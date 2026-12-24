@@ -165,9 +165,25 @@ impl Runtime {
         Self::configured(tier, None)
     }
 
+    /// Isolated runtime for white-box async-context tests. Node ops are present, but the
+    /// production async-context glue is not installed, so a test copy cannot replace the
+    /// original implementation's promise observers or destruction callbacks.
+    #[cfg(test)]
+    pub(crate) fn new_without_node_glue() -> Runtime {
+        Self::configured_with_node_glue(None, None, false).expect("failed to start runtime worker pool")
+    }
+
     fn configured(
         tier: Option<lumen_host::Tier>,
         allowed: Option<&[String]>,
+    ) -> std::io::Result<Runtime> {
+        Self::configured_with_node_glue(tier, allowed, true)
+    }
+
+    fn configured_with_node_glue(
+        tier: Option<lumen_host::Tier>,
+        allowed: Option<&[String]>,
+        node_glue: bool,
     ) -> std::io::Result<Runtime> {
         let (tx, rx) = mpsc::channel();
         let pool = ThreadPool::try_new(POOL_SIZE, tx.clone())?;
@@ -206,6 +222,16 @@ impl Runtime {
                 )
                 .unwrap_or_else(|_| panic!("cannot configure builtin registry"));
         }
+        let mut node = lumen_node::extension();
+        if !node_glue {
+            node.js_init = None;
+            node.js_init_snapshot = None;
+        }
+        let indexes: &[(&[u8], lumen_host::EmbeddedIndex)] = if node_glue {
+            &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX]
+        } else {
+            &[lumen_web::GLUE_INDEX]
+        };
         lumen_host::install_indexed(
             &mut engine,
             &[
@@ -216,10 +242,10 @@ impl Runtime {
                 lumen_web::extension(),
                 // Last: node's glue wraps the fs global, Buffer uses TextEncoder (web), and
                 // require() calls process.cwd().
-                lumen_node::extension(),
+                node,
                 worker::extension(),
             ],
-            &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX],
+            indexes,
         );
         engine.define_global("__compileCommonJS", 2, |ctx, _, args| {
             let [lumen_host::Value::Str(filename), lumen_host::Value::Str(source), ..] = args
@@ -265,7 +291,8 @@ impl Runtime {
         });
         process::install_data_props(&mut engine);
         deno::install(&mut engine);
-        if std::env::var_os("NODE_COMPILE_CACHE").is_some()
+        if node_glue
+            && std::env::var_os("NODE_COMPILE_CACHE").is_some()
             && allowed.is_none_or(|names| names.iter().any(|n| n == "module"))
         {
             engine
@@ -385,14 +412,16 @@ impl Runtime {
             .expect("error-reporting shim parses");
         let global = engine.global_this();
         // Capture the same stripper used by CommonJS before application code can replace it.
-        let strip = engine
-            .ctx()
-            .get_member(&global, "__lumenStripTypeScriptTypes")
-            .unwrap_or_else(|_| panic!("TypeScript stripper installed by lumen-node"));
-        engine.ctx().set_module_source_transform(
-            |key| key.ends_with(".ts") || key.ends_with(".mts"),
-            strip,
-        );
+        if node_glue {
+            let strip = engine
+                .ctx()
+                .get_member(&global, "__lumenStripTypeScriptTypes")
+                .unwrap_or_else(|_| panic!("TypeScript stripper installed by lumen-node"));
+            engine.ctx().set_module_source_transform(
+                |key| key.ends_with(".ts") || key.ends_with(".mts"),
+                strip,
+            );
+        }
         // Capture the runtime's original reporter, independent of later
         // changes to the global reportError or Promise methods.
         let report = engine
