@@ -6047,6 +6047,8 @@ fn run_vm(
             Op::Jump(t) => {
                 if (t as usize) < *pc {
                     i.check_interrupt()?;
+                    // A loop that allocates cycles without a call has no other safe point.
+                    i.gc_check_amortized()?;
                 }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
