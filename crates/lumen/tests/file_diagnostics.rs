@@ -7,7 +7,10 @@ fn run(source: &str, flags: &[&str]) -> std::process::Output {
         std::thread::current().name().unwrap()
     ));
     fs::write(&path, source).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_lumen"))
+    // Nextest unpacks the Intel macOS test archive on a different runner.
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_lumen")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_lumen").into());
+    let output = Command::new(executable)
         .args(flags)
         .arg(&path)
         .output()
