@@ -50,6 +50,9 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             // Spanish unit lists: the 2-item form uses "y", but 3+ item lists are comma-joined in
             // short (only `long` keeps "y" before the final item).
             ("es", "long") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
+            // CLDR uses a literal vav-dash in the Hebrew long-unit end pattern, even
+            // before Hebrew text; unlike the conjunction, this pattern is not contextual.
+            ("he", "long") => ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0} ו-{1}"],
             ("es", "short") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"],
             _ => COMMA,
         };
@@ -59,6 +62,13 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
         return match kind {
             "conjunction" => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
             "disjunction" => ["{0} o {1}", "{0}, {1}", "{0}, {1}", "{0} o {1}"],
+            _ => COMMA,
+        };
+    }
+    if lang == "he" {
+        return match kind {
+            "conjunction" => ["{0} ו{1}", "{0}, {1}", "{0}, {1}", "{0} ו{1}"],
+            "disjunction" => ["{0} או {1}", "{0}, {1}", "{0}, {1}", "{0} או {1}"],
             _ => COMMA,
         };
     }
