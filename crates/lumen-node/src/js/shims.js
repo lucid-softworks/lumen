@@ -454,7 +454,8 @@
   // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
   // mapping step that matters in practice.
   const punycode = __builtins.get("punycode");
-  const isWin = typeof process !== "undefined" && process !== null && process.platform === "win32";
+  // Read at call time: the process data properties are installed after this shim runs.
+  const isWinPlatform = () => typeof process !== "undefined" && process !== null && process.platform === "win32";
 
   __builtins.set("url", {
     parse: legacyParse,
@@ -482,25 +483,25 @@
         e.code = "ERR_INVALID_FILE_URL_HOST";
         throw e;
       }
-      if (/%2f/i.test(url.pathname) || (isWin && /%5c/i.test(url.pathname))) {
+      if (/%2f/i.test(url.pathname) || (isWinPlatform() && /%5c/i.test(url.pathname))) {
         const e = new TypeError("File URL path must not include encoded / characters");
         e.code = "ERR_INVALID_FILE_URL_PATH";
         throw e;
       }
       const decoded = decodeURIComponent(url.pathname);
-      if (!isWin) return decoded;
+      if (!isWinPlatform()) return decoded;
       // Windows: "/C:/dir/x" becomes "C:\dir\x"; the leading slash goes only before a drive letter.
       const drive = /^\/[A-Za-z]:/.test(decoded) ? decoded.slice(1) : decoded;
       return drive.replace(/\//g, "\\");
     },
     pathToFileURL: (p) => {
       let s = String(p);
-      if (isWin) {
+      if (isWinPlatform()) {
         // Native separators become "/" before escaping, and a drive prefix gets the leading "/" a file URL needs.
         s = s.replace(/\\/g, "/");
         if (/^[A-Za-z]:\//.test(s)) s = "/" + s;
       }
-      const escape = isWin ? /[%#?\t\n\r ]/g : /[%#?\\\t\n\r ]/g;
+      const escape = isWinPlatform() ? /[%#?\t\n\r ]/g : /[%#?\\\t\n\r ]/g;
       return new URL("file://" + s.replace(escape, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")));
     },
   });

@@ -159,6 +159,8 @@
             throw e;
           }
           p = decodeURIComponent(p.slice(7));
+          // Windows: "file:///C:/x" leaves "/C:/x"; drop the leading slash so win32Root sees a drive.
+          if (pathMod.sep === "\\" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
         }
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
