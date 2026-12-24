@@ -16343,6 +16343,45 @@ fn annexb_function_in_block_hoisting() {
 }
 
 #[test]
+fn annexb_block_function_updates_implicit_arguments_at_evaluation() {
+    assert_eq!(
+        run("(function() { let before = arguments;
+                { function arguments() { return 'called'; } }
+                return [typeof before, arguments()];
+             }()).join(',')"),
+        "object,called"
+    );
+    assert_eq!(
+        run("(function() { if (false) { function arguments() {} } return arguments[0]; }(17))"),
+        "17"
+    );
+    assert_eq!(
+        run("(function({arguments}) { { function arguments() {} } return arguments; }({arguments: 7}))"),
+        "7"
+    );
+    // An arrow can still see the enclosing arguments object before the declaration executes.
+    assert_eq!(
+        run("(function() { return (() => { let before = arguments[0];
+                { function arguments() { return 2; } }
+                return [before, arguments()].join(',');
+             })(); }(1))"),
+        "1,2"
+    );
+    // A parameter initializer can observe its own arguments binding. The block declaration
+    // creates no body binding at entry; once evaluated it writes to the body environment only.
+    assert_eq!(
+        run(
+            "(function(set = x => { arguments = x; }, get = () => arguments) {
+                set(3); let before = arguments;
+                { function arguments() { return 4; } }
+                return [before, arguments(), get()].join(',');
+             }())"
+        ),
+        "3,4,3"
+    );
+}
+
+#[test]
 fn destructured_catch_parameter_rejects_var_redeclaration() {
     let check = |src: &str| {
         run(&format!(
