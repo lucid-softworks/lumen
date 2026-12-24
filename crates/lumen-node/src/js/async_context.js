@@ -7,6 +7,7 @@ const __asyncContext = (() => {
   const hooks = new Set();
   const hookCallbacks = new WeakMap();
   const promiseHooks = new Set();
+  const promiseIds = new Set();
   const pendingDestroy = [];
   const trackedDestroy = new Set();
   const stack = [];
@@ -74,10 +75,15 @@ const __asyncContext = (() => {
 
   function emit(name, ...args) {
     if (hooks.size === 0) return;
+    const promiseEvent = name === "promiseResolve"
+      || (name === "init" && args[1] === "PROMISE")
+      || ((name === "before" || name === "after") && promiseIds.has(args[0]));
     hookDispatchDepth++;
     try {
       for (const hook of Array.from(hooks)) {
-        const callback = hookCallbacks.get(hook)[name];
+        const captured = hookCallbacks.get(hook);
+        if (promiseEvent && captured.noPromise) continue;
+        const callback = captured[name];
         if (callback) {
           try {
             Reflect.apply(callback, hook, args);
@@ -115,11 +121,19 @@ const __asyncContext = (() => {
     return false;
   }
 
+  function hasInitHook() {
+    for (const hook of hooks) {
+      if (hookCallbacks.get(hook).init) return true;
+    }
+    return false;
+  }
+
   function promiseInfo(promise, parent) {
     let info = ops.promiseData(promise);
     if (info === undefined) {
       const parentInfo = parent === undefined ? undefined : ops.promiseData(parent);
       info = { id: ++nextId, trigger: parentInfo ? parentInfo.id : executionInfo().id };
+      promiseIds.add(info.id);
       ops.setPromiseData(promise, info);
       if (hasDestroyHook()) {
         trackedDestroy.add(info.id);
@@ -177,8 +191,11 @@ const __asyncContext = (() => {
     ops.setPromiseHooks(hooks.size || promiseHooks.size ? engineHooks : {});
   }
 
-  function createHook(callbacks = {}) {
-    const captured = Object.create(null);
+  function createHook(callbacks) {
+    if (callbacks === undefined || callbacks === null) {
+      throw new TypeError("Cannot destructure property 'init' of '" + callbacks + "' as it is " + callbacks + ".");
+    }
+    const captured = { __proto__: null };
     for (const name of ["init", "before", "after", "destroy", "promiseResolve"]) {
       const callback = callbacks[name];
       if (callback !== undefined) {
@@ -189,6 +206,20 @@ const __asyncContext = (() => {
         }
         captured[name] = callback;
       }
+    }
+    const trackPromises = callbacks.trackPromises;
+    if (trackPromises !== undefined && typeof trackPromises !== "boolean") {
+      throw argumentError("trackPromises", "of type boolean");
+    }
+    if (trackPromises === false) {
+      if (captured.promiseResolve) {
+        const error = new TypeError(
+          "The argument 'trackPromises' must not be false when promiseResolve is enabled. Received false",
+        );
+        error.code = "ERR_INVALID_ARG_VALUE";
+        throw error;
+      }
+      captured.noPromise = true;
     }
     const result = {
       enable() {
@@ -212,20 +243,16 @@ const __asyncContext = (() => {
     return result;
   }
 
-  function addPromiseHook(callbacks = {}) {
-    const hook = Object.create(null);
-    for (const name of ["init", "before", "after", "settled"]) {
-      const callback = callbacks[name];
-      if (callback !== undefined) {
-        checkFunction(callback, name);
-        if (Object.prototype.toString.call(callback) === "[object AsyncFunction]") {
-          const error = new TypeError("Promise hook callbacks must be synchronous");
-          error.code = "ERR_INVALID_ARG_TYPE";
-          throw error;
-        }
-        hook[name] = callback;
-      }
+  function checkPromiseHook(callback, name) {
+    if (typeof callback !== "function" || Object.prototype.toString.call(callback) === "[object AsyncFunction]") {
+      throw argumentError(name, "of type function");
     }
+  }
+
+  function registerPromiseHook(name, callback) {
+    checkPromiseHook(callback, name + "Hook");
+    const hook = { __proto__: null };
+    hook[name] = callback;
     promiseHooks.add(hook);
     updatePromiseHooks();
     return () => {
@@ -235,22 +262,27 @@ const __asyncContext = (() => {
   }
 
   const v8PromiseHooks = {
-    createHook: addPromiseHook,
+    createHook(callbacks = {}) {
+      const stops = [];
+      if (callbacks.init) stops.push(registerPromiseHook("init", callbacks.init));
+      if (callbacks.before) stops.push(registerPromiseHook("before", callbacks.before));
+      if (callbacks.after) stops.push(registerPromiseHook("after", callbacks.after));
+      if (callbacks.settled) stops.push(registerPromiseHook("settled", callbacks.settled));
+      return () => {
+        for (const stop of stops) stop();
+      };
+    },
     onInit(init) {
-      checkFunction(init, "init");
-      return addPromiseHook({ init });
+      return registerPromiseHook("init", init);
     },
     onBefore(before) {
-      checkFunction(before, "before");
-      return addPromiseHook({ before });
+      return registerPromiseHook("before", before);
     },
     onAfter(after) {
-      checkFunction(after, "after");
-      return addPromiseHook({ after });
+      return registerPromiseHook("after", after);
     },
     onSettled(settled) {
-      checkFunction(settled, "settled");
-      return addPromiseHook({ settled });
+      return registerPromiseHook("settled", settled);
     },
   };
 
@@ -293,7 +325,7 @@ const __asyncContext = (() => {
 
     constructor(type, options = {}) {
       if (typeof type !== "string") throw argumentError("type", "of type string");
-      if (type.length === 0 && hooks.size) {
+      if (type.length === 0 && hasInitHook()) {
         const error = new TypeError("The type must not be an empty string");
         error.code = "ERR_ASYNC_TYPE";
         throw error;
@@ -347,7 +379,6 @@ const __asyncContext = (() => {
     }
 
     runInAsyncScope(callback, thisArg, ...args) {
-      checkFunction(callback);
       let previous = ops.capture();
       let entered = false;
       try {
@@ -376,8 +407,18 @@ const __asyncContext = (() => {
       function bound(...args) {
         return resource.runInAsyncScope(callback, fixedThis ? thisArg : this, ...args);
       }
-      Object.defineProperty(bound, "length", { value: callback.length });
-      bound.asyncResource = resource;
+      Object.defineProperty(bound, "length", {
+        value: callback.length,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+      Object.defineProperty(bound, "asyncResource", {
+        enumerable: true,
+        configurable: true,
+        get() { return resource; },
+        set(value) { resource = value; },
+      });
       return bound;
     }
 
@@ -391,9 +432,8 @@ const __asyncContext = (() => {
 
     static bind(callback, type, thisArg) {
       checkFunction(callback);
-      const resourceType = type === undefined ? callback.name || "bound-anonymous-fn" : type;
-      const resource = new AsyncResource(resourceType);
-      return arguments.length > 2 ? resource.bind(callback, thisArg) : resource.bind(callback);
+      const resourceType = type || callback.name || "bound-anonymous-fn";
+      return new AsyncResource(resourceType).bind(callback, thisArg);
     }
   }
 
@@ -407,7 +447,7 @@ const __asyncContext = (() => {
     #name;
 
     constructor(options = {}) {
-      if (options === null || typeof options !== "object") {
+      if (options === null || typeof options !== "object" || Array.isArray(options)) {
         throw argumentError("options", "of type object");
       }
       this.#defaultValue = options.defaultValue;
@@ -430,12 +470,12 @@ const __asyncContext = (() => {
     run(store, callback, ...args) {
       checkFunction(callback, "callback");
       if (Object.is(this.getStore(), store)) return Reflect.apply(callback, null, args);
-      const previous = ops.capture();
+      const prior = this.getStore();
       this.enterWith(store);
       try {
         return Reflect.apply(callback, null, args);
       } finally {
-        ops.exchange(previous);
+        this.enterWith(prior);
       }
     }
 

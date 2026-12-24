@@ -98,6 +98,11 @@ fn hook_membership_mutations_during_dispatch_match_node() {
 }
 
 #[test]
+fn async_hooks_compatibility_matches_node() {
+    assert_matches_node(include_str!("fixtures/async_hooks_compat.js"));
+}
+
+#[test]
 fn async_resource_hook_store_changes_match_node() {
     assert_matches_node(
         r#"
