@@ -15015,6 +15015,29 @@ fn function_bind_length_and_tostring() {
 }
 
 #[test]
+fn literal_string_search_matches_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    // split
+    check(r#"JSON.stringify("😀".split("\ud83d")) === JSON.stringify(["", "\ude00"])"#);
+    check(r#"JSON.stringify("😀".split("\ude00")) === JSON.stringify(["\ud83d", ""])"#);
+    check(
+        r#"JSON.stringify("😀x😀".split("\ude00x\ud83d")) === JSON.stringify(["\ud83d", "\ude00"])"#,
+    );
+    check(r#"JSON.stringify("😀😀".split("\ud83d", 2)) === JSON.stringify(["", "\ude00"])"#);
+    check(r#""😀x😀".split("x").join() === "😀,😀""#);
+    // replace and replaceAll
+    check(r#""😀".replace("\ud83d", "_") === "_\ude00""#);
+    check(r#""😀😀".replaceAll("\ude00", "_") === "\ud83d_\ud83d_""#);
+    check(r#""😀".replaceAll("", "_") === "_\ud83d_\ude00_""#);
+    check(r#""😀".replace("\ude00", "[$&][$\u0060][$']") === "\ud83d[\ude00][\ud83d][]""#);
+    check(r#""a😀😀".replaceAll("\ude00", (m, at) => at) === "a\ud83d2\ud83d4""#);
+    // Halves that meet in the result form the character again.
+    check(r#""😀".replaceAll("\ude00", "\ude01") === "😁""#);
+    check(r#""\ud83dx\ude00".replace("x", "") === "😀""#);
+    check(r#""\ud83dx\ude00".replaceAll("x", "") === "😀""#);
+}
+
+#[test]
 fn string_replace_all_spec_order() {
     // A non-global regexp searchValue is a TypeError.
     assert_eq!(

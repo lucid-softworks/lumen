@@ -9250,12 +9250,15 @@ pub(crate) fn nf_string_replace(
     let s = this_string(i, &this)?;
     let pat = ab(i.to_string(&arg(args, 0)))?;
     let repl = prep_repl(i, &arg(args, 1))?;
+    if crate::jstr::search_can_split_pair(&s, &pat) {
+        return replace_units(i, &repl, &pat, &s, false, MAX_STR_LEN);
+    }
     match s.find(pat.as_ref()) {
         None => Ok(Value::Str(s)),
         Some(pos) => {
             let matched = &s[pos..pos + pat.len()];
-            let rep = string_replacement(i, &repl, matched, &s, pos)?;
-            Ok(Value::from_string(format!(
+            let rep = string_replacement(i, &repl, matched, &s, MatchAt::Byte(pos))?;
+            Ok(joined_string(format!(
                 "{}{}{}",
                 &s[..pos],
                 rep,
@@ -9399,6 +9402,20 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     .into_iter()
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
                     .collect()
+            } else if crate::jstr::search_can_split_pair(&s, &sep) {
+                let (text, needle) = (crate::jstr::units(&s), crate::jstr::units(&sep));
+                let piece = |units: &[u16]| Value::from_string(crate::jstr::from_units(units));
+                let mut parts = Vec::new();
+                let mut last = 0;
+                for at in crate::jstr::unit_matches(&text, &needle) {
+                    parts.push(piece(&text[last..at]));
+                    last = at + needle.len();
+                    if parts.len() >= limit {
+                        break;
+                    }
+                }
+                parts.push(piece(&text[last..]));
+                parts
             } else {
                 s.split(sep.as_ref()).map(Value::str).collect()
             };
@@ -9930,17 +9947,20 @@ fn install_string(it: &mut Interp) {
         let pat = ab(i.to_string(&arg(args, 0)))?;
         // ToString(replaceValue) happens exactly once, before any matching.
         let repl = prep_repl(i, &arg(args, 1))?;
+        if crate::jstr::search_can_split_pair(&s, &pat) {
+            return replace_units(i, &repl, &pat, &s, true, MAX_STR_LEN);
+        }
         if pat.is_empty() {
             // An empty search matches at every position: insert the replacement between each char.
             let mut out = String::new();
             let mut byte = 0usize;
             for ch in s.chars() {
-                out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
+                out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
                 out.push(ch);
                 byte += ch.len_utf8();
             }
-            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-            return Ok(Value::from_string(out));
+            out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
+            return Ok(joined_string(out));
         }
         let mut out = String::new();
         let mut rest = s.as_str();
@@ -9950,7 +9970,7 @@ fn install_string(it: &mut Interp) {
         let mut base = 0usize;
         loop {
             out.push_str(&rest[..pos]);
-            let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
+            let rep = string_replacement(i, &repl, pat.as_ref(), &s, MatchAt::Byte(base + pos))?;
             out.push_str(&rep);
             rest = &rest[pos + pat.len()..];
             base += pos + pat.len();
@@ -9960,7 +9980,7 @@ fn install_string(it: &mut Interp) {
             }
         }
         out.push_str(rest);
-        Ok(Value::from_string(out))
+        Ok(joined_string(out))
     });
 
     let ctor = it.make_native("String", 1, nf_string_ctor);
@@ -10183,16 +10203,65 @@ fn prep_repl(i: &mut Interp, v: &Value) -> Result<Repl, Value> {
     }
 }
 
+/// A string assembled from pieces, where a trailing high surrogate can meet a leading low one.
+fn joined_string(out: String) -> Value {
+    Value::from_string(crate::jstr::canonicalize(&out).unwrap_or(out))
+}
+
+/// Where a literal search matched: a byte offset, or a code-unit offset for a match that can
+/// start or end inside a surrogate pair.
+#[derive(Clone, Copy)]
+enum MatchAt<'a> {
+    Byte(usize),
+    Unit(&'a [u16], usize),
+}
+
+/// String.prototype.replace/replaceAll over code units, for searches that can split a pair. A
+/// result over `max_len` stored bytes is a RangeError, raised before the buffer grows past it.
+fn replace_units(
+    i: &mut Interp,
+    repl: &Repl,
+    search: &str,
+    whole: &crate::lstr::LStr,
+    all: bool,
+    max_len: usize,
+) -> Result<Value, Value> {
+    let (text, needle) = (crate::jstr::units(whole), crate::jstr::units(search));
+    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let mut stored = 0usize;
+    let mut push = |i: &mut Interp, piece: &[u16]| {
+        stored += crate::jstr::stored_len_after(out.last().copied(), piece);
+        if stored > max_len {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        out.extend_from_slice(piece);
+        Ok(())
+    };
+    let mut last = 0;
+    let count = if all { usize::MAX } else { 1 };
+    for at in crate::jstr::unit_matches(&text, &needle).take(count) {
+        push(i, &text[last..at])?;
+        let rep = string_replacement(i, repl, search, whole, MatchAt::Unit(&text, at))?;
+        push(i, &crate::jstr::units(&rep))?;
+        last = at + needle.len();
+    }
+    push(i, &text[last..])?;
+    Ok(Value::from_string(crate::jstr::from_units(&out)))
+}
+
 fn string_replacement(
     i: &mut Interp,
     repl: &Repl,
     matched: &str,
     whole: &crate::lstr::LStr,
-    pos: usize,
+    at: MatchAt<'_>,
 ) -> Result<String, Value> {
     if let Repl::Fn(f) = repl {
         // The callback's position argument counts UTF-16 code units, not bytes.
-        let unit_pos = crate::jstr::unit_len(&whole[..pos.min(whole.len())]);
+        let unit_pos = match at {
+            MatchAt::Byte(pos) => crate::jstr::unit_len(&whole[..pos.min(whole.len())]),
+            MatchAt::Unit(_, pos) => pos,
+        };
         let r = ab(i.call(
             f.clone(),
             Value::Undefined,
@@ -10212,8 +10281,6 @@ fn string_replacement(
         // GetSubstitution for a string match: $$ → $, $& → match, $` → preceding, $' → following.
         // (No captures, so $n and $<name> stay literal.) Growth past the engine's string
         // ceiling dies as a RangeError, not an OOM.
-        let before = &whole[..pos.min(whole.len())];
-        let after = whole.get(pos + matched.len()..).unwrap_or("");
         let tchars: Vec<char> = template.chars().collect();
         let mut out = String::new();
         let mut k = 0;
@@ -10231,12 +10298,25 @@ fn string_replacement(
                         continue;
                     }
                     '`' => {
-                        out.push_str(before);
+                        match at {
+                            MatchAt::Byte(pos) => out.push_str(&whole[..pos.min(whole.len())]),
+                            MatchAt::Unit(text, pos) => {
+                                crate::jstr::append_units(&mut out, &text[..pos])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
                     '\'' => {
-                        out.push_str(after);
+                        match at {
+                            MatchAt::Byte(pos) => {
+                                out.push_str(whole.get(pos + matched.len()..).unwrap_or(""))
+                            }
+                            MatchAt::Unit(text, pos) => {
+                                let end = pos + crate::jstr::unit_len(matched);
+                                crate::jstr::append_units(&mut out, &text[end..])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
@@ -10369,4 +10449,34 @@ fn array_copy_observes_species_holes_and_accessors() {
         keys["4294967294"]=4;
         if(keys.length!==4294967295)throw 8;
     "#,false).unwrap();
+}
+
+#[cfg(test)]
+mod replace_units_tests {
+    use super::{replace_units, Repl, Value};
+    use crate::interpreter::Interp;
+
+    #[test]
+    fn combined_replacements_stop_at_the_string_limit() {
+        let mut i = Interp::new();
+        let realm = Value::Obj(i.global.clone());
+        let Ok(callback) = i.eval_in_realm(&realm, "(() => 'abc')") else {
+            panic!("callback did not evaluate");
+        };
+        let whole = crate::lstr::LStr::from("😀😀😀");
+        // Each low half becomes "abc": three stored high halves (4 bytes) and three "abc".
+        for repl in [Repl::Text("abc".into()), Repl::Fn(callback)] {
+            let mut run = |max| replace_units(&mut i, &repl, "\u{10fe00}", &whole, true, max);
+            match run(21) {
+                Ok(Value::Str(s)) => assert_eq!(s.len(), 21),
+                _ => panic!("a result at the limit must fit"),
+            }
+            assert!(run(20).is_err());
+        }
+        // Halves that join take one character's four bytes, not eight.
+        let joined = Repl::Text("\u{10fe01}".into());
+        let mut run = |max| replace_units(&mut i, &joined, "\u{10fe00}", &whole, true, max);
+        assert!(matches!(run(12), Ok(Value::Str(s)) if s.as_str() == "😁😁😁"));
+        assert!(run(11).is_err());
+    }
 }
