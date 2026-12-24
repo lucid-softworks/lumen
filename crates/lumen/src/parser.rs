@@ -1536,7 +1536,9 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
         // A `for (let … )` head shares one lexical scope with the body.
         self.push_decl_scope();
+        let outer = self.last_for_await;
         let r = self.parse_for_inner();
+        let is_await = std::mem::replace(&mut self.last_for_await, outer);
         self.pop_decl_scope();
         // `for await` only exists in the for-of form: a C-style or for-in head is a SyntaxError.
         if let Ok(stmt) = &r {
@@ -1548,7 +1550,7 @@ impl<'a> Parser<'a> {
                     _ => false,
                 }
             }
-            if self.last_for_await && !body_is_await_of(stmt) {
+            if is_await && !body_is_await_of(stmt) {
                 return self.err("'for await' is only valid with a for-of head");
             }
         }
@@ -1557,7 +1559,8 @@ impl<'a> Parser<'a> {
 
     fn parse_for_inner(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
-        let is_await = self.eat_ident_word("await");
+        // An escaped spelling is not the keyword.
+        let is_await = !self.cur_escaped() && self.eat_ident_word("await");
         self.last_for_await = is_await;
         if is_await && !self.in_async {
             return self.err("'for await' is only valid in an async context");
