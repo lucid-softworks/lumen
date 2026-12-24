@@ -4991,6 +4991,25 @@ impl Interp {
             }
         }
 
+        // The instance elements are complete here too. A static initializer can construct the class
+        // (`static instance = new C()`), so record them before running any.
+        self.gc_pin(&ctor_obj);
+        self.class_info.insert(
+            Rc::as_ptr(&ctor_obj) as usize,
+            ClassInfo {
+                fields: inst_fields,
+                field_env: inst_env,
+                derived,
+                implicit_super: derived
+                    && !class
+                        .members
+                        .iter()
+                        .any(|m| m.kind == MemberKind::Constructor),
+                instance_initializers: instance_inits,
+                private_members: priv_members,
+            },
+        );
+
         for (block, key, init, transforms) in static_els {
             let scope = new_scope(Some(static_env.clone()));
             bind(&scope, "this", ctor_val.clone());
@@ -5024,7 +5043,8 @@ impl Interp {
                 Some(e) => {
                     let v = self.eval(e, &scope);
                     if let (Ok(v), true) = (&v, is_anonymous_fn(e)) {
-                        self.set_fn_name(v, private_display(&key));
+                        let name = self.fn_name_for_key(private_display(&key));
+                        self.set_fn_name(v, &name);
                     }
                     v
                 }
@@ -5048,23 +5068,6 @@ impl Interp {
             }
             ctor_obj.borrow_mut().props.insert(key, Property::plain(v));
         }
-
-        self.gc_pin(&ctor_obj);
-        self.class_info.insert(
-            Rc::as_ptr(&ctor_obj) as usize,
-            ClassInfo {
-                fields: inst_fields,
-                field_env: inst_env,
-                derived,
-                implicit_super: derived
-                    && !class
-                        .members
-                        .iter()
-                        .any(|m| m.kind == MemberKind::Constructor),
-                instance_initializers: instance_inits,
-                private_members: priv_members,
-            },
-        );
 
         // Class decorators apply after the body is built; a callable return replaces the class.
         let mut class_value = ctor_val;
@@ -5607,7 +5610,8 @@ impl Interp {
                         let e = class.members[index].value.as_ref().unwrap();
                         let v = me.eval(e, &scope)?;
                         if is_anonymous_fn(e) {
-                            me.set_fn_name(&v, private_display(&key));
+                            let name = me.fn_name_for_key(private_display(&key));
+                            me.set_fn_name(&v, &name);
                         }
                         v
                     }
