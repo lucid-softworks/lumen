@@ -121,7 +121,16 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         info_list(i, &this, "__locale_hc", &["h23"])
     });
     it.def_method(&proto, "getNumberingSystems", 0, |i, this, _| {
-        info_list(i, &this, "__locale_nu", &["latn"])
+        let language = slot(i, &this, "__locale_language")?;
+        let region = opt_slot(i, &this, "__locale_region")?;
+        // CLDR's locale preferences list the default first, then additional systems.
+        let defaults: &[&str] = match language.as_str() {
+            "ar" if matches!(region, Value::Str(s) if &*s == "SA") => &["arab"],
+            "ar" => &["latn", "arab"],
+            "hi" => &["latn", "deva"],
+            _ => &["latn"],
+        };
+        info_list(i, &this, "__locale_nu", defaults)
     });
     it.def_method(&proto, "getTimeZones", 0, |i, this, _| {
         // Defined only for a locale with a region; otherwise `undefined`.
