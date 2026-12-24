@@ -555,8 +555,8 @@ struct Parser<'a> {
     in_static_block: bool,
     /// Parse a reference to `undefined` as an identifier instead of as the constant.
     undefined_is_name: bool,
-    /// The source binds the name `undefined` or has a `with` statement, so a reference to it may not
-    /// be the global one.
+    /// The source binds the name `undefined`, has a `with` statement or may run a sloppy direct
+    /// eval, so a reference to it may not be the global one.
     rebinds_undefined: bool,
 }
 
@@ -3159,6 +3159,8 @@ impl<'a> Parser<'a> {
                 if matches!(name.as_ref(), "yield" | "await") {
                     self.split_regex_as_division();
                 }
+                // A sloppy direct eval can declare `undefined` in the enclosing function.
+                self.rebinds_undefined |= name == "eval" && !self.strict;
                 match name.as_ref() {
                     "undefined" if !self.undefined_is_name => Ok(Expr::Undefined),
                     _ => Ok(Expr::Ident(IdentName::from(name).at(offset))),

@@ -114,6 +114,44 @@ const CASES: &[(&str, &str)] = &[
         "(function (undefined) { for (undefined of [24]); return undefined; })(1)",
         "24",
     ),
+    // A sloppy direct eval declares the binding in the function that calls it.
+    (
+        "(function () { eval('var undefined = 42'); return undefined; })()",
+        "42",
+    ),
+    (
+        "(function () { const a = undefined; (eval)('var undefined = 43'); return [a, undefined].join(); })()",
+        ",43",
+    ),
+    (
+        "(function () { eval('function undefined() {}'); return (() => typeof undefined)(); })()",
+        "function",
+    ),
+    (
+        "(function () { `${eval('var undefined = 44')}`; return undefined; })()",
+        "44",
+    ),
+    (
+        "(function (a = eval('var undefined = 45'), b = undefined) { return b; })()",
+        "45",
+    ),
+    // A strict eval keeps the binding to itself, and an indirect one runs in the global scope.
+    (
+        "(function () { 'use strict'; eval('var undefined = 42'); return typeof undefined; })()",
+        "undefined",
+    ),
+    (
+        "(function () { eval('\"use strict\"; var undefined = 42'); return typeof undefined; })()",
+        "undefined",
+    ),
+    (
+        "(function () { eval('\"use strict\"; var undefined = 46; this.seen = undefined'); return seen; })()",
+        "46",
+    ),
+    (
+        "(function () { try { (0, eval)('var undefined = 42'); } catch {} return typeof undefined; })()",
+        "undefined",
+    ),
     // The global value cannot be changed.
     (
         "undefined++; [undefined] = [1]; typeof undefined",
