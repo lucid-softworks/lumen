@@ -10135,10 +10135,18 @@ fn string_pad(i: &mut Interp, this: Value, args: &[Value], at_start: bool) -> Re
     if pad.is_empty() {
         return Ok(Value::from_string(s));
     }
+    // The limit is in bytes, and a string takes at least one for each unit. This bounds what the
+    // filler can take before it is built. Its exact size is checked after that.
+    if target > MAX_STR_LEN {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
     let need = target - cur;
     let pad_units = crate::jstr::units(&pad);
     let fill_units: Vec<u16> = pad_units.iter().copied().cycle().take(need).collect();
     let fill = crate::jstr::from_units(&fill_units);
+    if fill.len() + s.len() > MAX_STR_LEN {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
     Ok(Value::from_string(if at_start {
         format!("{fill}{s}")
     } else {

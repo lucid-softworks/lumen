@@ -2515,8 +2515,8 @@ impl Interp {
                     b.value = val;
                     return;
                 }
-                // The binding can be missing here only if a deletable (eval-created) one was
-                // deleted; B.3.3.3 re-creates it, still deletable.
+                // Sloppy SetMutableBinding creates a deletable binding when none exists
+                // (e.g. `arguments` with a separate body environment, or a deleted eval var).
                 if !Rc::ptr_eq(&s, &self.global_env) {
                     let mut b = Binding::data(val, true, true);
                     b.deletable = true;
@@ -4488,15 +4488,39 @@ impl Interp {
         lex_env: &Env,
         strict: bool,
     ) -> Result<(), Abrupt> {
-        // VarDeclaredNames (every `var` binding name plus hoisted function names, top-level and Annex
-        // B.3.3 block-scoped) together with their instantiation values — gathered by hoisting into a
-        // throwaway scope, which mirrors the interpreter's own var-scoping and function-precedence
-        // rules exactly. Its parent is the eval's lexical environment so any function closes over it.
-        // The hoist runs in the eval's strict mode so Annex B block functions apply only when sloppy.
+        let is_global = Rc::ptr_eq(var_env, &self.global_env);
+        let conflicts_with_lexical = |name: &str| {
+            let mut cur = Some(lex_env.clone());
+            while let Some(scope) = cur {
+                if Rc::ptr_eq(&scope, var_env) {
+                    break;
+                }
+                let s = scope.borrow();
+                // Object environments and simple catch parameters do not block a var.
+                if s.with_obj.is_none() && !s.catch_param && s.vars.contains_key(name) {
+                    return true;
+                }
+                cur = s.parent.clone();
+            }
+            // Function body lexicals share storage with vars; global vars instead
+            // live on the global object, outside the declarative environment.
+            let vars = var_env.borrow();
+            vars.lexical_names.iter().any(|n| n == name)
+                || (is_global && name != "this" && vars.vars.contains_key(name))
+        };
+
+        // Annex B promotions are optional: skip an ineligible declaration before it
+        // registers a declaration-time copy. A real var/function of the same name is
+        // still validated below and must throw on a lexical conflict.
+        let mut ops = collect_hoist_ops(body, strict, &[]);
+        ops.retain(|op| match op {
+            HoistOp::AnnexB(name, _) => !conflicts_with_lexical(name),
+            _ => true,
+        });
         let probe = new_scope(Some(lex_env.clone()));
         let saved_strict = self.strict;
         self.strict = strict;
-        self.hoist(body, &probe, &[]);
+        self.apply_hoist_ops(&ops, &probe);
         self.strict = saved_strict;
         let var_names: Vec<String> = probe.borrow().vars.keys().map(|k| k.to_string()).collect();
         // A callable hoisted value is a function declaration (which becomes a global *function*
@@ -4509,49 +4533,9 @@ impl Interp {
                 .map(|b| b.value.is_callable())
                 .unwrap_or(false)
         };
-        let is_global = Rc::ptr_eq(var_env, &self.global_env);
-
         if !strict {
-            // A sloppy eval must not hoist a `var` over a same-named global lexical declaration...
-            if is_global {
-                for name in &var_names {
-                    if name != "this" && self.global_env.borrow().vars.contains_key(name.as_str()) {
-                        return Err(self.throw(
-                            "SyntaxError",
-                            format!("Identifier '{name}' has already been declared"),
-                        ));
-                    }
-                }
-            }
-            // ...nor over a like-named lexical binding in any scope between the eval and its variable
-            // environment (block `let`/`const`, a parameter scope's `arguments`/parameters, etc.).
-            let mut cur = Some(lex_env.clone());
-            while let Some(s) = cur {
-                if Rc::ptr_eq(&s, var_env) {
-                    break;
-                }
-                let (skip, parent) = {
-                    let b = s.borrow();
-                    // A `with` object environment holds no lexical declarations, and a `catch`
-                    // parameter environment is exempt from the var/lexical conflict check.
-                    (b.with_obj.is_some() || b.catch_param, b.parent.clone())
-                };
-                if !skip {
-                    for name in &var_names {
-                        if s.borrow().vars.contains_key(name.as_str()) {
-                            return Err(self.throw(
-                                "SyntaxError",
-                                format!("Identifier '{name}' has already been declared"),
-                            ));
-                        }
-                    }
-                }
-                cur = parent;
-            }
-            // The variable environment itself may hold body-level lexicals (our function body
-            // scope carries both); a var may not hoist over one of those either.
             for name in &var_names {
-                if var_env.borrow().lexical_names.iter().any(|n| n == name) {
+                if conflicts_with_lexical(name) {
                     return Err(self.throw(
                         "SyntaxError",
                         format!("Identifier '{name}' has already been declared"),
@@ -4595,11 +4579,15 @@ impl Interp {
                     self.create_global_var_binding(name);
                 }
             } else if is_func(name) {
-                var_env.borrow_mut().vars.insert(name.clone(), {
-                    let mut b = Binding::data(value, true, true);
-                    b.deletable = true;
-                    b
-                });
+                let mut scope = var_env.borrow_mut();
+                if let Some(binding) = scope.vars.get_mut(name.as_str()) {
+                    // SetMutableBinding preserves the existing binding's attributes.
+                    binding.value = value;
+                } else {
+                    let mut binding = Binding::data(value, true, true);
+                    binding.deletable = true;
+                    scope.vars.insert(name.clone(), binding);
+                }
             } else if !var_env.borrow().vars.contains_key(name.as_str()) {
                 var_env.borrow_mut().vars.insert(name.clone(), {
                     let mut b = Binding::data(Value::Undefined, true, true);

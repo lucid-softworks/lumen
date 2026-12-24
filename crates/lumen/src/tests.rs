@@ -977,6 +977,30 @@ fn gc_reclaims_cycles() {
 }
 
 #[test]
+fn gc_reclaims_cycles_in_a_loop_without_calls() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+    ] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(0);
+        match e
+            .eval(
+                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
+                false,
+            )
+            .expect("parse")
+        {
+            Completion::Value(v) => assert_eq!(v, "done"),
+            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        }
+        let live = crate::value::live_objects();
+        assert!(live < 250_000, "{tier:?}: {live} objects are live");
+    }
+}
+
+#[test]
 fn gc_keeps_reachable_cycles() {
     // A cycle still reachable from a live binding must survive collection unscathed.
     assert_eq!(
@@ -16318,6 +16342,45 @@ fn annexb_function_in_block_hoisting() {
     assert_eq!(
         run("(function() { return eval('let f = 1; if (true) function f() {} else function _f() {} f;'); }()).toString()"),
         "1"
+    );
+}
+
+#[test]
+fn annexb_block_function_updates_implicit_arguments_at_evaluation() {
+    assert_eq!(
+        run("(function() { let before = arguments;
+                { function arguments() { return 'called'; } }
+                return [typeof before, arguments()];
+             }()).join(',')"),
+        "object,called"
+    );
+    assert_eq!(
+        run("(function() { if (false) { function arguments() {} } return arguments[0]; }(17))"),
+        "17"
+    );
+    assert_eq!(
+        run("(function({arguments}) { { function arguments() {} } return arguments; }({arguments: 7}))"),
+        "7"
+    );
+    // An arrow can still see the enclosing arguments object before the declaration executes.
+    assert_eq!(
+        run("(function() { return (() => { let before = arguments[0];
+                { function arguments() { return 2; } }
+                return [before, arguments()].join(',');
+             })(); }(1))"),
+        "1,2"
+    );
+    // A parameter initializer can observe its own arguments binding. The block declaration
+    // creates no body binding at entry; once evaluated it writes to the body environment only.
+    assert_eq!(
+        run(
+            "(function(set = x => { arguments = x; }, get = () => arguments) {
+                set(3); let before = arguments;
+                { function arguments() { return 4; } }
+                return [before, arguments(), get()].join(',');
+             }())"
+        ),
+        "3,4,3"
     );
 }
 

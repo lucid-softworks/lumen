@@ -112,7 +112,8 @@ pub fn install(it: &mut Interp, ns: &Gc) {
     // Intl.Locale-info: getX() return the locale's preferred values (the keyword override, if any,
     // else a data default) as a fresh Array.
     it.def_method(&proto, "getCalendars", 0, |i, this, _| {
-        info_list(i, &this, "__locale_ca", &["gregory"])
+        let tag = slot(i, &this, "__locale_tag")?;
+        info_list(i, &this, "__locale_ca", calendar_preferences(&tag))
     });
     it.def_method(&proto, "getCollations", 0, |i, this, _| {
         let language = slot(i, &this, "__locale_language")?;
@@ -124,7 +125,8 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         info_list(i, &this, "__locale_co", defaults)
     });
     it.def_method(&proto, "getHourCycles", 0, |i, this, _| {
-        info_list(i, &this, "__locale_hc", &["h23"])
+        let tag = slot(i, &this, "__locale_tag")?;
+        info_list(i, &this, "__locale_hc", hour_cycle_preferences(&tag))
     });
     it.def_method(&proto, "getNumberingSystems", 0, |i, this, _| {
         let language = slot(i, &this, "__locale_language")?;
@@ -161,21 +163,111 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         Ok(Value::Obj(o))
     });
     it.def_method(&proto, "getWeekInfo", 0, |i, this, _| {
-        let _ = slot(i, &this, "__locale_tag")?;
-        // firstDay comes from the fw keyword (option or -u-fw-), defaulting to Monday.
+        let tag = slot(i, &this, "__locale_tag")?;
+        let (default_first, weekend) = week_preferences(&tag);
+        // A recognized fw keyword overrides the first day, but never the weekend.
         let first = match opt_slot(i, &this, "__locale_fw")? {
-            Value::Str(s) => fw_to_num(&s).unwrap_or(1.0),
-            _ => 1.0,
+            Value::Str(s) => fw_to_num(&s).unwrap_or(f64::from(default_first)),
+            _ => f64::from(default_first),
         };
         let o = i.new_object();
         set_data(&o, "firstDay", Value::Num(first));
         set_data(
             &o,
             "weekend",
-            i.make_array(vec![Value::Num(6.0), Value::Num(7.0)]),
+            i.make_array(
+                weekend
+                    .iter()
+                    .map(|day| Value::Num(f64::from(*day)))
+                    .collect(),
+            ),
         );
         Ok(Value::Obj(o))
     });
+}
+
+/// Extract and canonicalize the region of a single Unicode subdivision identifier.
+fn subdivision_region(tag: &tags::LangTag, key: &str) -> Option<String> {
+    let (_, keywords) = tag.unicode.as_ref()?;
+    let (_, values) = keywords.iter().find(|(k, _)| k == key)?;
+    let [subdivision] = values.as_slice() else {
+        return None;
+    };
+    let n = if subdivision.as_bytes().first()?.is_ascii_digit() {
+        3
+    } else {
+        2
+    };
+    let region = subdivision.get(..n)?;
+    let suffix = subdivision.get(n..)?;
+    if !valid_region(region) || !(1..=4).contains(&suffix.len()) || !is_alnum(suffix) {
+        return None;
+    }
+    // CanonicalUnicodeSubdivision aliases the territory in isolation, as "und-REGION".
+    let canonical = tags::canonicalize_language_tag(&format!("und-{region}"))?;
+    Some(canonical.strip_prefix("und-")?.to_owned())
+}
+
+/// RegionPreference: an explicit region wins over a subdivision or a likely region.
+/// Keep rg separate, since it is only selected if the requested data are available.
+fn region_preference(tag: &tags::LangTag) -> (String, Option<String>) {
+    let region = if tag.region.is_empty() {
+        subdivision_region(tag, "sd")
+            .or_else(|| add_likely(&tag.language, &tag.script, "").map(|v| v.2))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "001".to_owned())
+    } else {
+        tag.region.clone()
+    };
+    (region, subdivision_region(tag, "rg"))
+}
+
+fn lookup_region_preference<T>(
+    tag: &tags::LangTag,
+    lookup: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let (region, override_region) = region_preference(tag);
+    override_region
+        .as_deref()
+        .and_then(&lookup)
+        .or_else(|| lookup(&region))
+}
+
+fn calendar_preferences(tag: &str) -> &'static [&'static str] {
+    tags::parse(tag)
+        .and_then(|tag| lookup_region_preference(&tag, super::data::regional_calendars))
+        .unwrap_or(&["gregory"])
+}
+
+fn hour_cycle_preferences(tag: &str) -> &'static [&'static str] {
+    tags::parse(tag)
+        .and_then(|tag| {
+            lookup_region_preference(&tag, |region| {
+                super::data::regional_hour_cycles(&tag.language, region)
+            })
+        })
+        .unwrap_or(&["h23"])
+}
+
+fn week_preferences(tag: &str) -> (u8, &'static [u8]) {
+    use super::data::regional_week_info;
+    let Some(t) = tags::parse(tag) else {
+        return (1, &[6, 7]);
+    };
+    let (region, override_region) = region_preference(&t);
+    if let Some(info) = override_region.as_deref().and_then(regional_week_info) {
+        return info;
+    }
+    let (mut first_day, weekend) = regional_week_info(&region).unwrap_or((1, &[6, 7]));
+    // UTS #35 First Day Overrides: ISO 8601 specifies Monday unless rg or fw wins.
+    if t.unicode.as_ref().is_some_and(|(_, keywords)| {
+        keywords
+            .iter()
+            .any(|(key, value)| key == "ca" && value.as_slice() == ["iso8601"])
+    }) {
+        first_day = 1;
+    }
+    (first_day, weekend)
 }
 
 /// The value list for a `getX` info method: `[keyword]` if the locale carries that keyword, else the

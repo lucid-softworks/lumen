@@ -10272,69 +10272,79 @@ impl Interp {
     pub(crate) fn hoist_fn_body(&mut self, func: &Rc<Function>, scope: &Env) {
         let strict = self.strict;
         let make_plan = || {
-            // These names only affect sloppy Annex B promotion. Derive them once with the
-            // plan, not on every activation that replays it. "arguments" blocks promotion
-            // in ordinary functions, while arrows inherit their enclosing binding.
-            let mut blocked = Vec::new();
-            if !strict {
-                blocked = param_bound_names(&func.params);
-                if !func.is_arrow {
-                    blocked.push("arguments".to_string());
-                }
-            }
+            // Annex B tests the bound names of the formals, not the implicit arguments binding.
+            let blocked = if strict {
+                Vec::new()
+            } else {
+                param_bound_names(&func.params)
+            };
             collect_hoist_ops(&func.body, strict, &blocked)
         };
         let cached = func.hoist.get_or_init(|| (strict, Rc::new(make_plan())));
         if cached.0 == strict {
             let ops = cached.1.clone();
-            self.apply_hoist_ops(&ops, scope);
+            self.apply_fn_hoist_ops(&ops, scope);
         } else {
             // Strictness differs from the cached computation (shouldn't happen — a function's
             // strictness is fixed at parse) — fall back to an uncached walk.
             let ops = make_plan();
-            self.apply_hoist_ops(&ops, scope);
+            self.apply_fn_hoist_ops(&ops, scope);
         }
     }
 
     /// Replay a hoisting plan against `scope` (see [`HoistOp`] for the op semantics).
-    fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+    pub(crate) fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
         for op in ops {
-            match op {
-                HoistOp::Var(name) => {
-                    if !scope.borrow().vars.contains_key(name.as_str()) {
-                        scope
-                            .borrow_mut()
-                            .vars
-                            .insert(name.clone(), undef_var_binding());
-                    }
+            self.apply_hoist_op(op, scope, false);
+        }
+    }
+
+    fn apply_fn_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+        for op in ops {
+            self.apply_hoist_op(op, scope, true);
+        }
+    }
+
+    fn apply_hoist_op(&mut self, op: &HoistOp, scope: &Env, in_function: bool) {
+        match op {
+            HoistOp::Var(name) => {
+                if !scope.borrow().vars.contains_key(name.as_str()) {
+                    scope
+                        .borrow_mut()
+                        .vars
+                        .insert(name.clone(), undef_var_binding());
                 }
-                HoistOp::Fn(name, func) => {
-                    let f = self.make_function(func.clone(), scope.clone());
-                    if name == "*default*" {
-                        self.set_fn_name(&f, "default");
-                    }
-                    scope.borrow_mut().vars.insert(
-                        name.clone(),
-                        Binding {
-                            value: f,
-                            mutable: true,
-                            strict_immutable: false,
-                            initialized: true,
-                            import_ref: None,
-                            deletable: false,
-                        },
-                    );
+            }
+            HoistOp::Fn(name, func) => {
+                let f = self.make_function(func.clone(), scope.clone());
+                if name == "*default*" {
+                    self.set_fn_name(&f, "default");
                 }
-                HoistOp::AnnexB(name, func) => {
-                    if !scope.borrow().vars.contains_key(name.as_str()) {
-                        scope
-                            .borrow_mut()
-                            .vars
-                            .insert(name.clone(), undef_var_binding());
-                    }
-                    self.annexb_fn_sync
-                        .insert(Rc::as_ptr(func) as usize, func.clone());
+                scope.borrow_mut().vars.insert(
+                    name.clone(),
+                    Binding {
+                        value: f,
+                        mutable: true,
+                        strict_immutable: false,
+                        initialized: true,
+                        import_ref: None,
+                        deletable: false,
+                    },
+                );
+            }
+            HoistOp::AnnexB(name, func) => {
+                // FunctionDeclarationInstantiation excludes `arguments` from var creation,
+                // but the declaration still assigns the function when execution reaches it.
+                if !(in_function && name == "arguments")
+                    && !scope.borrow().vars.contains_key(name.as_str())
+                {
+                    scope
+                        .borrow_mut()
+                        .vars
+                        .insert(name.clone(), undef_var_binding());
                 }
+                self.annexb_fn_sync
+                    .insert(Rc::as_ptr(func) as usize, func.clone());
             }
         }
     }

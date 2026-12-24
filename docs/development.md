@@ -448,6 +448,17 @@ scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
 LUMEN_TIER=jit scripts/run-test262.sh    # same suite against the compiled tiers
 ```
 
+On native Windows, use PowerShell and a Windows Rust toolchain. The runner starts
+worker executables directly, retaining its counting allocator and per-test timeout
+(the Unix shell's address-space limit is unavailable on Windows):
+
+```powershell
+git clone --depth 1 https://github.com/tc39/test262.git test262
+$env:TEST262 = (Resolve-Path test262).Path
+cargo build --release -p test262-runner
+.\target\release\test262-runner.exe built-ins/Math/abs
+```
+
 The execution tiers are also held together by a differential fuzzer: every generated program
 runs in all three tiers, which must agree on the completion value, thrown errors, the
 observable side-effect trace, and final global state. Divergences are delta-minimized into a
