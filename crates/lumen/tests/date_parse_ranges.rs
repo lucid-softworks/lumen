@@ -47,6 +47,9 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         }
         const hour = 3600000;
         const ten = Date.UTC(2026, 0, 1, 10);
+        same('01 Jan 2026 10:xx:00 GMT', NaN);
+        same('01 Jan 2026 10:00:xx GMT', NaN);
+        same('01 Jan 2026 10:00 GMT', ten);
         same('Thu, 01 Jan 2026 10:00:00 GMT', ten);
         same('Thu, 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
         same('Thu, 01 Jan 2026 10:00:00 -0530', ten + 5.5 * hour);

@@ -974,6 +974,30 @@ fn gc_reclaims_cycles() {
 }
 
 #[test]
+fn gc_reclaims_cycles_in_a_loop_without_calls() {
+    for tier in [
+        crate::bytecode::Tier::Interp,
+        crate::bytecode::Tier::Bytecode,
+    ] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(0);
+        match e
+            .eval(
+                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
+                false,
+            )
+            .expect("parse")
+        {
+            Completion::Value(v) => assert_eq!(v, "done"),
+            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        }
+        let live = crate::value::live_objects();
+        assert!(live < 250_000, "{tier:?}: {live} objects are live");
+    }
+}
+
+#[test]
 fn gc_keeps_reachable_cycles() {
     // A cycle still reachable from a live binding must survive collection unscathed.
     assert_eq!(
@@ -9740,6 +9764,69 @@ fn proxy_gopd_trap() {
     assert_eq!(run("var p=new Proxy({},{getOwnPropertyDescriptor(){return {value:9,configurable:true}}}); Object.getOwnPropertyDescriptor(p,'x').writable"), "false");
 }
 #[test]
+fn proxy_gopd_completes_the_trap_result_before_checking_it() {
+    // An absent `configurable` means false, which needs a non-configurable target property.
+    for (target, reported) in [
+        ("{}", "{}"),
+        ("{}", "{value:1}"),
+        ("{x:1}", "{value:1,writable:true,enumerable:true}"),
+        ("Object.freeze({x:1})", "{value:1}"),
+        ("Object.freeze({x:1})", "{enumerable:true}"),
+        ("Object.seal({x:1})", "{value:1,enumerable:true}"),
+    ] {
+        assert_eq!(
+            throws(&format!(
+                "Reflect.getOwnPropertyDescriptor(new Proxy({target},{{getOwnPropertyDescriptor(){{return {reported}}}}}),'x')"
+            )),
+            "TypeError",
+            "{target} reported as {reported}"
+        );
+    }
+    // A frozen target property may be reported with its `false` fields left out.
+    assert_eq!(
+        run("var d=Reflect.getOwnPropertyDescriptor(new Proxy(Object.freeze({x:1}),{getOwnPropertyDescriptor(){return {value:1,enumerable:true}}}),'x'); [d.value,d.writable,d.enumerable,d.configurable].join()"),
+        "1,false,true,false"
+    );
+}
+#[test]
+fn proxy_gopd_observes_the_target_before_converting_the_trap_result() {
+    assert_eq!(
+        run("var t={},p=new Proxy(t,{getOwnPropertyDescriptor(){return {configurable:true,get value(){Reflect.preventExtensions(t);return 42}}}});
+             [Reflect.getOwnPropertyDescriptor(p,'x').value,Reflect.isExtensible(t)].join()"),
+        "42,false"
+    );
+    // The getter adds the property too late to back the reported descriptor.
+    assert_eq!(
+        throws("var t={},p=new Proxy(t,{getOwnPropertyDescriptor(){return {get value(){Object.defineProperty(t,'x',{value:42});return 42}}}});
+             Reflect.getOwnPropertyDescriptor(p,'x')"),
+        "TypeError"
+    );
+    // A proxy target answers through its own traps, in order, before the result is read.
+    assert_eq!(
+        run("var log=[],inner=new Proxy({},{getOwnPropertyDescriptor(){log.push('inner gopd')},isExtensible(){log.push('inner ext');return true}}),
+             p=new Proxy(inner,{getOwnPropertyDescriptor(){log.push('trap');return {get configurable(){log.push('read');return true}}}});
+             Reflect.getOwnPropertyDescriptor(p,'x'); log.join()"),
+        "trap,inner gopd,inner ext,read"
+    );
+}
+#[test]
+fn proxy_key_listing_checks_the_descriptors_it_reads() {
+    // Listing keys reads each descriptor through [[GetOwnProperty]], with the same checks.
+    for call in ["Object.keys(p)", "Object.entries(p)", "({...p})"] {
+        assert_eq!(
+            throws(&format!(
+                "var p=new Proxy({{}},{{ownKeys(){{return ['x']}},getOwnPropertyDescriptor(){{return {{value:1,enumerable:true}}}}}}); {call}"
+            )),
+            "TypeError",
+            "{call}"
+        );
+    }
+    assert_eq!(
+        run("Object.keys(new Proxy({},{ownKeys(){return ['x','y']},getOwnPropertyDescriptor(t,k){return {value:1,enumerable:k==='x',configurable:true}}})).join()"),
+        "x"
+    );
+}
+#[test]
 fn proxy_defineprop_trap() {
     assert_eq!(run("var log=''; var p=new Proxy({},{defineProperty(t,k,d){log+=k+':'+d.value;return true}}); Object.defineProperty(p,'x',{value:7}); log"), "x:7");
     assert_eq!(throws("var p=new Proxy({},{defineProperty(){return false}}); Object.defineProperty(p,'x',{value:1})"), "TypeError");
@@ -11106,6 +11193,14 @@ fn number_methods_fixed() {
         ("(12345).toPrecision(2)", "1.2e+4"),
         ("(0.0001).toPrecision(1)", "0.0001"),
         ("(5).toPrecision(1)", "5"),
+        // An exact tie rounds up, also when that adds a digit.
+        ("(25).toPrecision(1)", "3e+1"),
+        ("(-2.5).toPrecision(1)", "-3"),
+        ("(0.125).toPrecision(2)", "0.13"),
+        ("(1.25).toPrecision(2)", "1.3"),
+        ("(99.5).toPrecision(2)", "1.0e+2"),
+        ("(2 ** -24).toPrecision(16)", "5.960464477539063e-8"),
+        ("(1.005).toPrecision(3)", "1.00"),
         ("(0).toPrecision(3)", "0.00"),
         ("(123.456).toPrecision()", "123.456"),
         ("(1).toPrecision(5)", "1.0000"),
@@ -11662,6 +11757,23 @@ fn sort_rechecks_typed_array_indices_when_deleting_holes() {
             [error, view[0], view[1], view[2]].join(',')
         "#),
         "TypeError,5,7,0"
+    );
+}
+
+#[test]
+fn assembled_strings_join_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    check(r#"String.raw({raw: ["a", "\ud83d", "\ude00", "b"]}) === "a😀b""#);
+    check(r#"String.raw({raw: ["\ud83d", ""]}, "\ude00") === "😀""#);
+    check(r#"String.raw({raw: ["\ude00", "\ud83d"]}) === "\ude00\ud83d""#);
+    check(r#"JSON.stringify([[1]], null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud8001""#);
+    check(
+        r#"JSON.stringify({a: {b: 1}}, null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud800\"b\": 1""#,
+    );
+    // The gap keeps ten code units, not ten characters.
+    check(r#"JSON.stringify([1], null, "😀".repeat(6)).split("\n")[1] === "😀".repeat(5) + "1""#);
+    check(
+        r#"JSON.stringify([1], null, "a" + "😀".repeat(6)).split("\n")[1] === "a" + "😀".repeat(4) + "\ud83d1""#,
     );
 }
 
@@ -13326,6 +13438,57 @@ fn array_integrity_preserves_holes_and_accessors() {
 }
 
 #[test]
+fn integrity_levels_ignore_fields_inherited_from_object_prototype() {
+    for target in [
+        "{get x(){throw 1}}",
+        "new Proxy({get x(){throw 1}},{})",
+        "{x:1}",
+        "new Proxy({x:1},{})",
+    ] {
+        for field in ["writable", "get", "value", "enumerable"] {
+            assert_eq!(
+                run(&format!(
+                    "Object.defineProperty(Object.prototype,'{field}',{{configurable:true,get(){{throw 2}}}});
+                     var o=Object.freeze({target}),s=Object.seal({target});
+                     delete Object.prototype.{field};
+                     [Object.isFrozen(o),Object.isSealed(s)].join()"
+                )),
+                "true,true",
+                "{target} with an inherited {field}"
+            );
+        }
+    }
+}
+#[test]
+fn integrity_levels_read_proxy_descriptors_only_to_freeze() {
+    let log = |call: &str| {
+        run(&format!(
+            "var log=[],t={{a:1,b:2}},p=new Proxy(t,{{
+                 getOwnPropertyDescriptor(t,k){{log.push('get '+k);return Reflect.getOwnPropertyDescriptor(t,k)}},
+                 defineProperty(t,k,d){{log.push('define '+k+' '+Object.keys(d).join('+'));return Reflect.defineProperty(t,k,d)}}
+             }});
+             {call}; log.join()"
+        ))
+    };
+    assert_eq!(
+        log("Object.freeze(p)"),
+        "get a,define a writable+configurable,get b,define b writable+configurable"
+    );
+    assert_eq!(
+        log("Object.seal(p)"),
+        "define a configurable,define b configurable"
+    );
+    // A property that is gone by the time it is read is left alone.
+    assert_eq!(
+        run("var log=[],t={a:1,b:2},p=new Proxy(t,{
+                 getOwnPropertyDescriptor(t,k){log.push('get '+k);if(k==='a')delete t.b;return Reflect.getOwnPropertyDescriptor(t,k)},
+                 defineProperty(t,k,d){log.push('define '+k);return Reflect.defineProperty(t,k,d)}
+             });
+             Object.freeze(p); log.join()"),
+        "get a,define a,get b"
+    );
+}
+#[test]
 fn object_freeze_seal_integrity() {
     assert_eq!(
         run("var o=Object.freeze({a:1}); [Object.isFrozen(o), Object.isExtensible(o)].join(',')"),
@@ -13366,6 +13529,38 @@ fn object_define_properties_spec() {
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
         "false"
+    );
+}
+
+#[test]
+fn define_properties_converts_each_descriptor_when_read() {
+    for define in [
+        "Object.create(null, props)",
+        "Object.defineProperties({}, props)",
+        "Object.defineProperties(new Proxy({}, {}), props)",
+    ] {
+        let define = |props: &str, result: &str| {
+            run(&format!(
+                "const attrs = {{ value: 9 }}; const props = {props}; const o = {define}; {result}"
+            ))
+        };
+        // The getter for y doesn't change the descriptor already read for x.
+        assert_eq!(
+            define(
+                "{ x: attrs, get y() { attrs.value = 3; attrs.writable = true; return attrs; } }",
+                "[o.x, o.y, Object.getOwnPropertyDescriptor(o, 'x').writable, \
+                 Object.getOwnPropertyDescriptor(o, 'y').writable].join()"
+            ),
+            "9,3,false,true"
+        );
+    }
+    // An invalid descriptor throws before the next key is read.
+    assert_eq!(
+        run(
+            "let read = false; try { Object.create({}, { a: 1, get b() { read = true; } }); } \
+             catch (e) { e.name + read; }"
+        ),
+        "TypeErrorfalse"
     );
 }
 
@@ -14928,6 +15123,29 @@ fn function_bind_length_and_tostring() {
 }
 
 #[test]
+fn literal_string_search_matches_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    // split
+    check(r#"JSON.stringify("😀".split("\ud83d")) === JSON.stringify(["", "\ude00"])"#);
+    check(r#"JSON.stringify("😀".split("\ude00")) === JSON.stringify(["\ud83d", ""])"#);
+    check(
+        r#"JSON.stringify("😀x😀".split("\ude00x\ud83d")) === JSON.stringify(["\ud83d", "\ude00"])"#,
+    );
+    check(r#"JSON.stringify("😀😀".split("\ud83d", 2)) === JSON.stringify(["", "\ude00"])"#);
+    check(r#""😀x😀".split("x").join() === "😀,😀""#);
+    // replace and replaceAll
+    check(r#""😀".replace("\ud83d", "_") === "_\ude00""#);
+    check(r#""😀😀".replaceAll("\ude00", "_") === "\ud83d_\ud83d_""#);
+    check(r#""😀".replaceAll("", "_") === "_\ud83d_\ude00_""#);
+    check(r#""😀".replace("\ude00", "[$&][$\u0060][$']") === "\ud83d[\ude00][\ud83d][]""#);
+    check(r#""a😀😀".replaceAll("\ude00", (m, at) => at) === "a\ud83d2\ud83d4""#);
+    // Halves that meet in the result form the character again.
+    check(r#""😀".replaceAll("\ude00", "\ude01") === "😁""#);
+    check(r#""\ud83dx\ude00".replace("x", "") === "😀""#);
+    check(r#""\ud83dx\ude00".replaceAll("x", "") === "😀""#);
+}
+
+#[test]
 fn string_replace_all_spec_order() {
     // A non-global regexp searchValue is a TypeError.
     assert_eq!(
@@ -16252,6 +16470,45 @@ fn annexb_function_in_block_hoisting() {
     assert_eq!(
         run("(function() { return eval('let f = 1; if (true) function f() {} else function _f() {} f;'); }()).toString()"),
         "1"
+    );
+}
+
+#[test]
+fn annexb_block_function_updates_implicit_arguments_at_evaluation() {
+    assert_eq!(
+        run("(function() { let before = arguments;
+                { function arguments() { return 'called'; } }
+                return [typeof before, arguments()];
+             }()).join(',')"),
+        "object,called"
+    );
+    assert_eq!(
+        run("(function() { if (false) { function arguments() {} } return arguments[0]; }(17))"),
+        "17"
+    );
+    assert_eq!(
+        run("(function({arguments}) { { function arguments() {} } return arguments; }({arguments: 7}))"),
+        "7"
+    );
+    // An arrow can still see the enclosing arguments object before the declaration executes.
+    assert_eq!(
+        run("(function() { return (() => { let before = arguments[0];
+                { function arguments() { return 2; } }
+                return [before, arguments()].join(',');
+             })(); }(1))"),
+        "1,2"
+    );
+    // A parameter initializer can observe its own arguments binding. The block declaration
+    // creates no body binding at entry; once evaluated it writes to the body environment only.
+    assert_eq!(
+        run(
+            "(function(set = x => { arguments = x; }, get = () => arguments) {
+                set(3); let before = arguments;
+                { function arguments() { return 4; } }
+                return [before, arguments(), get()].join(',');
+             }())"
+        ),
+        "3,4,3"
     );
 }
 

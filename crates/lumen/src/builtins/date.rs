@@ -253,7 +253,6 @@ fn date_set_multi(
 /// Best-effort parse of the RFC-2822-ish / `toString`/`toUTCString`/`toDateString` formats (e.g.
 /// "Thu, 01 Jan 1970 00:00:00 GMT", "Wed Jul 28 1993 14:39:07 GMT-0600 (…)").
 fn parse_rfc(s: &str) -> f64 {
-    use std::num::IntErrorKind::{NegOverflow, PosOverflow};
     const MONTHS: [&str; 12] = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
@@ -291,13 +290,21 @@ fn parse_rfc(s: &str) -> f64 {
             month = Some(idx as i64);
         } else if tok.contains(':') && !got_time {
             let mut p = tok.split(':');
-            // A number that does not fit is not a time either.
-            let mut part = || match p.next().unwrap_or("0").parse::<i64>() {
-                Ok(n) => n,
-                Err(e) if matches!(e.kind(), PosOverflow | NegOverflow) => i64::MAX,
-                Err(_) => 0,
+            let field = |text: &str| {
+                text.bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| text.parse::<i64>().ok())
+                    .flatten()
             };
-            (hh, mm, ss) = (part(), part(), part());
+            let (Some(h), Some(m), Some(sec), None) = (
+                p.next().and_then(field),
+                p.next().and_then(field),
+                field(p.next().unwrap_or("0")),
+                p.next(),
+            ) else {
+                return f64::NAN;
+            };
+            (hh, mm, ss) = (h, m, sec);
             got_time = true;
         } else if let (Ok(n), true) = (
             tok.parse::<i64>(),
