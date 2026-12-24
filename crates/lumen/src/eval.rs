@@ -4462,11 +4462,15 @@ impl Interp {
                     self.create_global_var_binding(name);
                 }
             } else if is_func(name) {
-                var_env.borrow_mut().vars.insert(name.clone(), {
-                    let mut b = Binding::data(value, true, true);
-                    b.deletable = true;
-                    b
-                });
+                let mut scope = var_env.borrow_mut();
+                if let Some(binding) = scope.vars.get_mut(name.as_str()) {
+                    // SetMutableBinding preserves the existing binding's attributes.
+                    binding.value = value;
+                } else {
+                    let mut binding = Binding::data(value, true, true);
+                    binding.deletable = true;
+                    scope.vars.insert(name.clone(), binding);
+                }
             } else if !var_env.borrow().vars.contains_key(name.as_str()) {
                 var_env.borrow_mut().vars.insert(name.clone(), {
                     let mut b = Binding::data(Value::Undefined, true, true);
