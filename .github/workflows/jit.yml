@@ -44,10 +44,9 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - lucid-macos-arm64
-          - lucid-macos-x64
           - windows-latest
           - windows-11-arm
-    # The ARM64 and x64 pools provision a disposable macOS VM per job.
+    # The ARM64 pool provisions a disposable macOS VM per job.
     runs-on: ${{ matrix.os }}
     env:
       # x64 benefits from faster runtime helpers; ARM tests are already quick,
