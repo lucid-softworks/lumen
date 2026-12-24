@@ -35,7 +35,12 @@ fn currency_placement_and_minimum_grouping() {
 
         // Latin American Spanish keeps the symbol first and groups four digits.
         same(format('es-MX', 5, eur).startsWith('€'), true);
-        same(format('es-MX', 1234) === '1234', false);
+        for (const locale of ['es-MX', 'es-419', 'es-ES']) {
+            const code = format(locale, 1234, {...eur, currencyDisplay: 'code'});
+            same(code.startsWith('EUR'), locale !== 'es-ES');
+            same(code.endsWith('EUR'), locale === 'es-ES');
+            same(format(locale, 1234) === '1234', locale === 'es-ES');
+        }
 
         // A currency code after the amount has no trailing space.
         for (const locale of ['es', 'it', 'de'])

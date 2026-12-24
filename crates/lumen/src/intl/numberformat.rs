@@ -1218,7 +1218,10 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         let mut lp = loc.split('-');
         let lang = lp.next().unwrap_or("en");
         let region = lp
-            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+            .find(|p| {
+                (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                    || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            })
             .unwrap_or("");
         (
             crate::intl::data::nan_symbol(lang, region).to_string(),
@@ -1285,7 +1288,10 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     let mut lparts = locale.split('-');
     let lang = lparts.next().unwrap_or("en");
     let region = lparts
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
@@ -1749,7 +1755,10 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     let cldr_loc = match (lang, region) {
         ("zh", "TW" | "HK" | "MO") => "zh-Hant",
@@ -1818,7 +1827,10 @@ fn loc_seps(o: &Gc) -> (char, char) {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     let (dec, grp, _) = number_symbols(o, lang, region);
     (
@@ -1833,7 +1845,10 @@ fn loc_nan(o: &Gc) -> &'static str {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     crate::intl::data::nan_symbol(lang, region)
 }
