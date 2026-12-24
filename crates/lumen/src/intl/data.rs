@@ -209,6 +209,43 @@ pub fn plural_categories(lang: &str) -> &'static [&'static str] {
     }
 }
 
+/// Regular CLDR territories plus the world default. Unknown region overrides must not
+/// displace the locale's own region.
+/// Source: unicode-org/cldr@release-48-2 (common/validity/region.xml).
+fn is_territory_or_world(region: &str) -> bool {
+    const REGIONS: &[&str] = &[
+        "001", "AC", "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AU",
+        "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN",
+        "BO", "BQ", "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH",
+        "CI", "CK", "CL", "CM", "CN", "CO", "CP", "CQ", "CR", "CU", "CV", "CW", "CX", "CY", "CZ",
+        "DE", "DG", "DJ", "DK", "DM", "DO", "DZ", "EA", "EC", "EE", "EG", "EH", "ER", "ES", "ET",
+        "FI", "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI", "GL",
+        "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT",
+        "HU", "IC", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS", "IT", "JE", "JM", "JO",
+        "JP", "KE", "KG", "KH", "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC",
+        "LI", "LK", "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH",
+        "MK", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY",
+        "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR", "NU", "NZ", "OM", "PA",
+        "PE", "PF", "PG", "PH", "PK", "PL", "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE",
+        "RO", "RS", "RU", "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL",
+        "SM", "SN", "SO", "SR", "SS", "ST", "SV", "SX", "SY", "SZ", "TA", "TC", "TD", "TF", "TG",
+        "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV", "TW", "TZ", "UA", "UG", "UM",
+        "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI", "VN", "VU", "WF", "WS", "XK", "YE", "YT",
+        "ZA", "ZM", "ZW",
+    ];
+    REGIONS.binary_search(&region).is_ok()
+}
+
+/// Week and time data also use the CLDR world defaults for recognized macroregions.
+fn is_week_or_time_region(region: &str) -> bool {
+    const MACROREGIONS: &[&str] = &[
+        "002", "003", "005", "009", "011", "013", "014", "015", "017", "018", "019", "021", "029",
+        "030", "034", "035", "039", "053", "054", "057", "061", "142", "143", "145", "150", "151",
+        "154", "155", "202", "419", "EU", "EZ", "QO", "UN",
+    ];
+    is_territory_or_world(region) || MACROREGIONS.binary_search(&region).is_ok()
+}
+
 /// CLDR 48.2.0 calendarPreferenceData, in order, limited to the engine's available
 /// calendar types. Regular territories without a specific row inherit 001; unassigned
 /// region overrides have no data and must not displace the locale's original region.
@@ -218,24 +255,6 @@ pub fn plural_categories(lang: &str) -> &'static [&'static str] {
 pub(super) fn regional_calendars(region: &str) -> Option<&'static [&'static str]> {
     Some(match region {
         "TH" => &["buddhist", "gregory"],
-        "001" | "AC" | "AD" | "AG" | "AI" | "AM" | "AO" | "AQ" | "AR" | "AS" | "AT" | "AU"
-        | "AW" | "AX" | "BA" | "BB" | "BE" | "BF" | "BG" | "BI" | "BJ" | "BL" | "BM" | "BN"
-        | "BO" | "BQ" | "BR" | "BS" | "BT" | "BV" | "BW" | "BY" | "BZ" | "CA" | "CC" | "CD"
-        | "CF" | "CG" | "CH" | "CI" | "CK" | "CL" | "CM" | "CO" | "CP" | "CQ" | "CR" | "CU"
-        | "CV" | "CW" | "CY" | "CZ" | "DE" | "DG" | "DK" | "DM" | "DO" | "EA" | "EC" | "EE"
-        | "ES" | "FI" | "FJ" | "FK" | "FM" | "FO" | "FR" | "GA" | "GB" | "GD" | "GE" | "GF"
-        | "GG" | "GH" | "GI" | "GL" | "GM" | "GN" | "GP" | "GQ" | "GR" | "GS" | "GT" | "GU"
-        | "GW" | "GY" | "HM" | "HN" | "HR" | "HT" | "HU" | "IC" | "IE" | "IM" | "IO" | "IS"
-        | "IT" | "JE" | "JM" | "KE" | "KG" | "KH" | "KI" | "KN" | "KP" | "KY" | "KZ" | "LA"
-        | "LC" | "LI" | "LK" | "LR" | "LS" | "LT" | "LU" | "LV" | "MC" | "MD" | "ME" | "MF"
-        | "MG" | "MH" | "MK" | "ML" | "MM" | "MN" | "MP" | "MQ" | "MS" | "MT" | "MU" | "MW"
-        | "MX" | "MZ" | "NA" | "NC" | "NF" | "NG" | "NI" | "NL" | "NO" | "NP" | "NR" | "NU"
-        | "NZ" | "PA" | "PE" | "PF" | "PG" | "PH" | "PL" | "PM" | "PN" | "PR" | "PT" | "PW"
-        | "PY" | "RE" | "RO" | "RS" | "RU" | "RW" | "SB" | "SC" | "SE" | "SH" | "SI" | "SJ"
-        | "SK" | "SL" | "SM" | "SN" | "SO" | "SR" | "SS" | "ST" | "SV" | "SX" | "SZ" | "TA"
-        | "TC" | "TF" | "TG" | "TK" | "TL" | "TO" | "TT" | "TV" | "TZ" | "UA" | "UG" | "UM"
-        | "US" | "UY" | "VA" | "VC" | "VE" | "VG" | "VI" | "VN" | "VU" | "WF" | "WS" | "YT"
-        | "ZA" | "ZM" | "ZW" => &["gregory"],
         "CN" | "CX" | "HK" | "MO" | "SG" => &["gregory", "chinese"],
         "EG" => &["gregory", "coptic", "islamic-civil", "islamic-tbla"],
         "KR" => &["gregory", "dangi"],
@@ -257,6 +276,89 @@ pub(super) fn regional_calendars(region: &str) -> Option<&'static [&'static str]
         "JP" => &["gregory", "japanese"],
         "TW" => &["gregory", "roc", "chinese"],
         "AF" | "IR" => &["persian", "gregory", "islamic-civil", "islamic-tbla"],
+        _ if is_territory_or_world(region) => &["gregory"],
         _ => return None,
     })
+}
+
+/// CLDR 48.2.0 timeData (supplemental/timeData.json). Prefer the language-region row
+/// over the region row. Use the preferred hour format first, followed by the distinct
+/// cycles in the allowed formats; day-period modifiers (b/B) do not change the cycle.
+/// See LICENSES/Unicode-3.0.txt.
+pub(super) fn regional_hour_cycles(
+    language: &str,
+    region: &str,
+) -> Option<&'static [&'static str]> {
+    match (language, region) {
+        ("ar", "001")
+        | ("en", "001")
+        | ("en", "HK")
+        | ("en", "MY")
+        | ("gu", "IN")
+        | ("hi", "IN")
+        | ("kn", "IN")
+        | ("ml", "IN")
+        | ("mr", "IN")
+        | ("pa", "IN")
+        | ("ta", "IN")
+        | ("te", "IN") => return Some(&["h12", "h23"]),
+        ("af", "ZA")
+        | ("ca", "ES")
+        | ("en", "IL")
+        | ("es", "BR")
+        | ("es", "ES")
+        | ("es", "GQ")
+        | ("fr", "CA")
+        | ("gl", "ES")
+        | ("it", "CH")
+        | ("it", "IT")
+        | ("ku", "SY")
+        | ("zu", "ZA") => return Some(&["h23", "h12"]),
+        _ => {}
+    }
+    Some(match region {
+        "419" | "AE" | "AG" | "AL" | "AR" | "AS" | "AU" | "BB" | "BD" | "BH" | "BM" | "BN"
+        | "BO" | "BS" | "BT" | "CA" | "CL" | "CO" | "CR" | "CU" | "CY" | "DJ" | "DM" | "DO"
+        | "DZ" | "EC" | "EG" | "EH" | "ER" | "ET" | "FJ" | "FM" | "GD" | "GH" | "GM" | "GR"
+        | "GT" | "GU" | "GY" | "HK" | "HN" | "IN" | "IQ" | "JM" | "JO" | "KH" | "KI" | "KN"
+        | "KP" | "KR" | "KW" | "KY" | "LB" | "LC" | "LR" | "LS" | "LY" | "MH" | "MO" | "MP"
+        | "MR" | "MW" | "MX" | "MY" | "NA" | "NI" | "NZ" | "OM" | "PA" | "PE" | "PG" | "PH"
+        | "PK" | "PR" | "PS" | "PW" | "PY" | "QA" | "SA" | "SB" | "SD" | "SG" | "SL" | "SO"
+        | "SS" | "SV" | "SY" | "SZ" | "TC" | "TD" | "TN" | "TO" | "TT" | "TW" | "UM" | "US"
+        | "UY" | "VC" | "VE" | "VG" | "VI" | "VU" | "WS" | "YE" | "ZM" => &["h12", "h23"],
+        "AX" | "BQ" | "CP" | "CZ" | "DK" | "FI" | "ID" | "IS" | "ML" | "NE" | "RU" | "SE"
+        | "SJ" | "SK" => &["h23"],
+        "JP" => &["h23", "h11", "h12"],
+        _ if is_week_or_time_region(region) => &["h23", "h12"],
+        _ => return None,
+    })
+}
+
+/// CLDR 48.2.0 weekData (supplemental/weekData.json), defaulting missing firstDay,
+/// weekendStart and weekendEnd entries to 001. Days are numbered Mon=1 to Sun=7.
+/// See LICENSES/Unicode-3.0.txt.
+pub(super) fn regional_week_info(region: &str) -> Option<(u8, &'static [u8])> {
+    if !is_week_or_time_region(region) {
+        return None;
+    }
+    let first_day = match region {
+        "MV" => 5,
+        "AF" | "BH" | "DJ" | "DZ" | "EG" | "IQ" | "IR" | "JO" | "KW" | "LY" | "OM" | "QA"
+        | "SD" | "SY" => 6,
+        "AG" | "AS" | "BD" | "BR" | "BS" | "BT" | "BW" | "BZ" | "CA" | "CO" | "DM" | "DO"
+        | "ET" | "GT" | "GU" | "HK" | "HN" | "ID" | "IL" | "IN" | "IS" | "JM" | "JP" | "KE"
+        | "KH" | "KR" | "LA" | "MH" | "MM" | "MO" | "MT" | "MX" | "MZ" | "NI" | "NP" | "PA"
+        | "PE" | "PH" | "PK" | "PR" | "PT" | "PY" | "SA" | "SG" | "SV" | "TH" | "TT" | "TW"
+        | "UM" | "US" | "VE" | "VI" | "WS" | "YE" | "ZA" | "ZW" => 7,
+        _ => 1,
+    };
+    let weekend: &[u8] = match region {
+        "AF" => &[4, 5],
+        "IR" => &[5],
+        "BH" | "DZ" | "EG" | "IL" | "IQ" | "JO" | "KW" | "LY" | "OM" | "QA" | "SA" | "SD"
+        | "SY" | "YE" => &[5, 6],
+        "IN" | "UG" => &[7],
+        _ => &[6, 7],
+    };
+    Some((first_day, weekend))
 }
