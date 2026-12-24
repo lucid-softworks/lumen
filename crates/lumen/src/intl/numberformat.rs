@@ -854,6 +854,11 @@ fn round_up_decision(
     }
 }
 
+/// RelativeTimeFormat uses NumberFormat's default fraction rounding.
+pub(super) fn relative_time_digits(n: f64) -> String {
+    round_fraction_dec(&ExactDec::from_f64(n), false, 0, 3, 1, "halfExpand")
+}
+
 /// Round `x` to at most `max_frac` fraction digits, snapping to `increment`, per `mode`; pad to
 /// `min_frac`.
 fn round_fraction_dec(
