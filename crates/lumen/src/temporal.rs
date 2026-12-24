@@ -1666,7 +1666,7 @@ fn cal_uses_era(cal: &str) -> bool {
         || cal == "persian"
 }
 
-/// Whether `era` (already lowercased) is an era this calendar defines.
+/// Era identifiers and their aliases are matched case-sensitively.
 fn valid_era(cal: &str, era: &str) -> bool {
     match cal {
         "gregory" => matches!(
@@ -1876,27 +1876,32 @@ fn time_display_opts(i: &mut Interp, opts: &Value) -> Result<(Option<i64>, i128,
         }
     })
 }
-/// The `[u-ca=iso8601]` calendar annotation per the `calendarName` option.
+/// Append FormatCalendarAnnotation's result; the calendar is the internal identifier,
+/// not a possibly shadowed `calendarId` property on the JavaScript object.
+fn append_cal_suffix(out: &mut String, cal: &str, show: &str) {
+    if show == "never" || (show == "auto" && cal == "iso8601") {
+        return;
+    }
+    out.push_str(if show == "critical" {
+        "[!u-ca="
+    } else {
+        "[u-ca="
+    });
+    out.push_str(cal);
+    out.push(']');
+}
+
 fn cal_suffix(i: &mut Interp, opts: &Value, cal: &str) -> Result<String, Value> {
-    match opt_enum(
+    let show = opt_enum(
         i,
         opts,
         "calendarName",
         &["auto", "always", "never", "critical"],
         "auto",
-    )?
-    .as_str()
-    {
-        "never" => Ok(String::new()),
-        "always" => Ok(format!("[u-ca={cal}]")),
-        "critical" => Ok(format!("[!u-ca={cal}]")),
-        // "auto": show the annotation only for a non-ISO calendar.
-        _ => Ok(if cal == "iso8601" {
-            String::new()
-        } else {
-            format!("[u-ca={cal}]")
-        }),
-    }
+    )?;
+    let mut suffix = String::new();
+    append_cal_suffix(&mut suffix, cal, &show);
+    Ok(suffix)
 }
 
 /// TemporalDurationToString. `prec` is None for `auto` (trim trailing zeros) or a fixed count of
@@ -2881,7 +2886,9 @@ fn install_plain_date(it: &mut Interp, ns: &Gc) {
         )))
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
-        Ok(Value::str(fmt_date(as_date(i, &t)?)))
+        let mut out = fmt_date(as_date(i, &t)?);
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -2935,7 +2942,7 @@ fn install_plain_date(it: &mut Interp, ns: &Gc) {
                 Value::Undefined => None,
                 _ => {
                     any = true;
-                    Some(i.to_string(&ev).map_err(unab)?.to_lowercase())
+                    Some(i.to_string(&ev).map_err(unab)?.to_string())
                 }
             };
             let eyv = getm(i, &f, "eraYear")?;
@@ -3850,7 +3857,7 @@ fn read_date_raw_cal(
         let e = getm(i, v, "era")?;
         let e = match e {
             Value::Undefined => None,
-            _ => Some(i.to_string(&e).map_err(unab)?.to_lowercase()),
+            _ => Some(i.to_string(&e).map_err(unab)?.to_string()),
         };
         let ey = getm(i, v, "eraYear")?;
         let ey = match ey {
@@ -3883,8 +3890,11 @@ fn read_date_raw_cal(
         _ => Some(to_int(i, &year_f)?),
     };
 
-    // An `era` that isn't one this calendar defines is a RangeError (raised before the required-field
-    // TypeErrors of the resolution below).
+    // Check that the era fields occur together before validating the identifier. Even an
+    // empty era string is present, not an omitted field.
+    if era.is_some() != era_year.is_some() {
+        return Err(i.make_error("TypeError", "era and eraYear must be provided together"));
+    }
     if let Some(e) = &era {
         if !valid_era(cal, e) {
             return Err(i.make_error(
@@ -4120,17 +4130,11 @@ fn read_date_raw_cal(
     // Reconcile year / era+eraYear BEFORE month (a missing year is a TypeError that the spec raises
     // before a month/monthCode conflict). An era, when present, must be valid for the calendar even
     // if a `year` field also supplies the value.
-    let era_iso = if uses_era {
-        match (&era, era_year) {
-            (Some(e), Some(ey)) => Some(
-                cal_era_to_iso(cal, e, ey)
-                    .ok_or_else(|| i.make_error("RangeError", format!("invalid era: {e}")))?,
-            ),
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(i.make_error("TypeError", "era and eraYear must be provided together"))
-            }
-            (None, None) => None,
-        }
+    let era_iso = if let (Some(e), Some(ey)) = (&era, era_year) {
+        Some(
+            cal_era_to_iso(cal, e, ey)
+                .ok_or_else(|| i.make_error("RangeError", format!("invalid era: {e}")))?,
+        )
     } else {
         None
     };
@@ -4748,7 +4752,9 @@ fn install_plain_datetime(it: &mut Interp, ns: &Gc) {
     });
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (d, tm) = as_datetime(i, &t)?;
-        Ok(Value::str(format!("{}T{}", fmt_date(d), fmt_time(tm))))
+        let mut out = format!("{}T{}", fmt_date(d), fmt_time(tm));
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "valueOf", 0, |i, _t, _| {
         Err(i.make_error(
@@ -4909,7 +4915,7 @@ fn install_plain_datetime(it: &mut Interp, ns: &Gc) {
                 Value::Undefined => None,
                 _ => {
                     any = true;
-                    Some(i.to_string(&ev).map_err(unab)?.to_lowercase())
+                    Some(i.to_string(&ev).map_err(unab)?.to_string())
                 }
             };
             let ey = read_int(i, "eraYear", &mut any)?;
@@ -5386,7 +5392,7 @@ fn install_year_month(it: &mut Interp, ns: &Gc) {
                 Value::Undefined => None,
                 _ => {
                     any = true;
-                    Some(i.to_string(&ev).map_err(unab)?.to_lowercase())
+                    Some(i.to_string(&ev).map_err(unab)?.to_string())
                 }
             };
             let eyv = getm(i, &f, "eraYear")?;
@@ -5748,7 +5754,7 @@ fn install_month_day(it: &mut Interp, ns: &Gc) {
                 Value::Undefined => None,
                 _ => {
                     any = true;
-                    Some(i.to_string(&ev).map_err(unab)?.to_lowercase())
+                    Some(i.to_string(&ev).map_err(unab)?.to_string())
                 }
             };
             let eyv = getm(i, &f, "eraYear")?;
@@ -5898,7 +5904,7 @@ fn install_month_day(it: &mut Interp, ns: &Gc) {
             let ev = getm(i, &f, "era")?;
             let era = match ev {
                 Value::Undefined => None,
-                _ => Some(i.to_string(&ev).map_err(unab)?.to_lowercase()),
+                _ => Some(i.to_string(&ev).map_err(unab)?.to_string()),
             };
             let eyv = getm(i, &f, "eraYear")?;
             let ey = match eyv {
@@ -6370,7 +6376,7 @@ fn to_monthday_cal(
                 let ev = getm(i, v, "era")?;
                 if !matches!(ev, Value::Undefined) {
                     has_year = true;
-                    let e2 = i.to_string(&ev).map_err(unab)?.to_lowercase();
+                    let e2 = i.to_string(&ev).map_err(unab)?.to_string();
                     setm(&snap, "era", Value::str(e2.as_str()));
                 }
                 let eyv = getm(i, v, "eraYear")?;
@@ -6788,7 +6794,7 @@ fn read_relative_to2(i: &mut Interp, opts: &Value) -> Result<Option<RelTo>, Valu
                 let e = getm(i, &v, "era")?;
                 let e = match e {
                     Value::Undefined => None,
-                    _ => Some(i.to_string(&e).map_err(unab)?.to_lowercase()),
+                    _ => Some(i.to_string(&e).map_err(unab)?.to_string()),
                 };
                 let ey = getm(i, &v, "eraYear")?;
                 let ey = match ey {
@@ -9134,7 +9140,7 @@ fn read_dt_bag(
         let e = getm(i, v, "era")?;
         let e = match e {
             Value::Undefined => None,
-            _ => Some(i.to_string(&e).map_err(unab)?.to_lowercase()),
+            _ => Some(i.to_string(&e).map_err(unab)?.to_string()),
         };
         let ey = read_int(i, "eraYear")?;
         (e, ey)
@@ -9936,13 +9942,9 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
     it.def_method(&proto, "toJSON", 0, |i, t, _| {
         let (e, o, tz) = as_zoned(i, &t)?;
         let (d, tm) = zoned_local(e, o);
-        Ok(Value::str(format!(
-            "{}T{}{}[{}]",
-            fmt_date(d),
-            fmt_time(tm),
-            offset_string(o),
-            tz
-        )))
+        let mut out = format!("{}T{}{}[{tz}]", fmt_date(d), fmt_time(tm), offset_string(o));
+        append_cal_suffix(&mut out, &cal_of(i, &t), "auto");
+        Ok(Value::str(out))
     });
     it.def_method(&proto, "toString", 0, |i, t, a| {
         let (e, o, tz) = as_zoned(i, &t)?;
@@ -10001,30 +10003,15 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
                 Some(n) => (Some(n as i64), "nanosecond", 10i128.pow(9 - n as u32)),
             }
         };
-        // Round the wall-clock time, carry into the next day, and re-resolve the instant
-        // preferring the current offset.
-        let (e, o) = if unit != "nanosecond" || incr != 1 {
-            let (d, tm) = zoned_local(e, o);
-            let day_time = time_to_ns(tm) as i128;
-            let rounded = round_ns(day_time, unit_ns(unit).unwrap_or(1) * incr, &mode);
-            let day_delta = rounded.div_euclid(NS_PER_DAY);
-            let new_time = ns_to_time(rounded.rem_euclid(NS_PER_DAY));
-            let new_date = civil_of(epoch_days(d) + day_delta as i64);
-            let local = dt_ns(new_date, new_time);
-            let epoch = zdt_interpret(
-                i,
-                &tz,
-                new_date,
-                local,
-                OffBehaviour::Option(o, true),
-                "prefer",
-                "compatible",
-            )?;
-            (epoch, zone_offset(&tz, epoch))
+        // Round the instant first. A valid endpoint can fall on a local date
+        // outside the UTC day range, and rounding can cross an offset transition.
+        let rounded = round_ns_as_positive(e, unit_ns(unit).unwrap_or(1) * incr, &mode);
+        let o = if rounded == e {
+            o
         } else {
-            (e, o)
+            zone_offset(&tz, rounded)
         };
-        let (d, tm) = zoned_local(e, o);
+        let (d, tm) = zoned_local(rounded, o);
         let time_str = fmt_time_prec(tm, prec);
         let mut out = format!("{}T{}", fmt_date(d), time_str);
         if show_offset != "never" {
@@ -10038,16 +10025,7 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
             "critical" => out.push_str(&format!("[!{tz}]")),
             _ => out.push_str(&format!("[{tz}]")),
         }
-        match cal_name.as_str() {
-            "never" => {}
-            "always" => out.push_str(&format!("[u-ca={cal}]")),
-            "critical" => out.push_str(&format!("[!u-ca={cal}]")),
-            _ => {
-                if &*cal != "iso8601" {
-                    out.push_str(&format!("[u-ca={cal}]"));
-                }
-            }
-        }
+        append_cal_suffix(&mut out, &cal, &cal_name);
         Ok(Value::str(out))
     });
     it.def_method(&proto, "add", 1, |i, t, a| {
@@ -10132,7 +10110,7 @@ fn install_zoned(it: &mut Interp, ns: &Gc) {
                 Value::Undefined => None,
                 _ => {
                     any = true;
-                    Some(i.to_string(&ev).map_err(unab)?.to_lowercase())
+                    Some(i.to_string(&ev).map_err(unab)?.to_string())
                 }
             };
             let ey = read_int(i, "eraYear", &mut any)?;
