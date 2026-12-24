@@ -115,7 +115,13 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         info_list(i, &this, "__locale_ca", &["gregory"])
     });
     it.def_method(&proto, "getCollations", 0, |i, this, _| {
-        info_list(i, &this, "__locale_co", &["default"])
+        let language = slot(i, &this, "__locale_language")?;
+        let defaults: &[&str] = if super::service::collation_language(&language) {
+            &["default"]
+        } else {
+            &["emoji", "eor"]
+        };
+        info_list(i, &this, "__locale_co", defaults)
     });
     it.def_method(&proto, "getHourCycles", 0, |i, this, _| {
         info_list(i, &this, "__locale_hc", &["h23"])
