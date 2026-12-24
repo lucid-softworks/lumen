@@ -19,15 +19,13 @@ fn request_signal_must_be_an_abort_signal() {
             const rejected = await fetch(url, { signal: {} }).then(() => false, (e) => e instanceof TypeError);
             if (!rejected) throw Error("fetch accepted an invalid signal");
 
-            if (request.signal !== signal) throw Error("signal lost");
-            if (new Request(request).signal !== signal) throw Error("signal not inherited");
-            if (new Request(request, { signal: undefined }).signal !== signal) throw Error("undefined");
-            // null drops the signal of the source request.
-            if (new Request(request, { signal: null }).signal === signal) throw Error("null");
-
-            // Every way to create a signal is accepted.
-            for (const valid of [AbortSignal.abort(), AbortSignal.timeout(1), AbortSignal.any([signal])]) {
-                if (new Request(url, { signal: valid }).signal !== valid) throw Error("valid signal");
+            // Accept branded signals from each factory, preserving initial abort state and reason.
+            for (const valid of [signal, AbortSignal.abort(), AbortSignal.timeout(1), AbortSignal.any([signal])]) {
+                const following = new Request(url, { signal: valid }).signal;
+                if (!(following instanceof AbortSignal) || following === valid ||
+                    following.aborted !== valid.aborted || following.reason !== valid.reason) {
+                    throw Error("valid signal not followed");
+                }
             }
             "#,
             "request_signal_validation.mjs",

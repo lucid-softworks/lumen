@@ -115,8 +115,8 @@ fn make_abstract_module_source(it: &mut Interp) -> Value {
         "constructor",
         Property::data(Value::Obj(ctor.clone()), true, false, true),
     );
-    // `.prototype` is non-writable, non-enumerable, non-configurable — and the prototype of every
-    // source-phase ModuleSource object (see Interp::module_source_of).
+    // `.prototype` is non-writable, non-enumerable, non-configurable — and the parent of the
+    // concrete source-phase ModuleSource prototype (see Interp::module_source_of).
     it.extra_protos
         .insert("%AbstractModuleSourceProto%", proto.clone());
     ctor.borrow_mut().props.insert(

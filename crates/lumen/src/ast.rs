@@ -26,6 +26,51 @@ pub type P<T> = AstBox<T>;
 #[cfg(not(target_pointer_width = "64"))]
 pub type P<T> = Box<T>;
 
+/// Locations are optional so snapshots and in-memory eval need no source table.
+#[derive(Clone)]
+pub struct Block {
+    pub(crate) statements: Vec<Stmt>,
+    pub(crate) locations: Option<Rc<crate::diagnostics::Locations>>,
+}
+
+impl From<Vec<Stmt>> for Block {
+    fn from(statements: Vec<Stmt>) -> Self {
+        Self {
+            statements,
+            locations: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Block {
+    type Target = Vec<Stmt>;
+    fn deref(&self) -> &Self::Target {
+        &self.statements
+    }
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.statements.fmt(f)
+    }
+}
+
+impl<'a> IntoIterator for &'a Block {
+    type Item = &'a Stmt;
+    type IntoIter = std::slice::Iter<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Block {
+    type Item = &'a mut Stmt;
+    type IntoIter = std::slice::IterMut<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.statements.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Expr(Expr),
@@ -41,7 +86,7 @@ pub enum Stmt {
         cons: P<Stmt>,
         alt: Option<P<Stmt>>,
     },
-    Block(Vec<Stmt>),
+    Block(Block),
     While {
         test: Expr,
         body: P<Stmt>,
@@ -70,9 +115,9 @@ pub enum Stmt {
     Continue(Option<String>),
     Throw(Expr),
     Try {
-        block: Vec<Stmt>,
-        handler: Option<P<(Option<Pattern>, Vec<Stmt>)>>,
-        finalizer: Option<Vec<Stmt>>,
+        block: Block,
+        handler: Option<P<(Option<Pattern>, Block)>>,
+        finalizer: Option<Block>,
     },
     Switch {
         disc: Expr,
@@ -320,11 +365,13 @@ pub enum Expr {
         args: Box<[ArrayElem]>,
     },
     Member {
+        offset: u32,
         obj: P<Expr>,
         prop: Box<str>,
         optional: bool,
     },
     Index {
+        offset: u32,
         obj: P<Expr>,
         index: P<Expr>,
         optional: bool,
@@ -483,11 +530,11 @@ pub const SCAN_DONE: u8 = 1;
 pub const SCAN_ARGUMENTS: u8 = 2;
 pub const SCAN_NEW_TARGET: u8 = 4;
 pub const SCAN_THIS: u8 = 8;
-/// The body itself contains a loop statement (not counting nested functions): the bytecode tier
-/// compiles such functions on their *first* call — a single call can run a million iterations
-/// (a benchmark driver's `while (elapsed < 1000)`), so waiting for a call-count threshold leaves
-/// the hottest code on the tree-walker.
+/// The body itself contains a loop statement.
 pub const SCAN_HAS_LOOP: u8 = 16;
+/// A loop with unknown or substantial trip count can justify compilation
+/// even if its enclosing function is only called once.
+pub(crate) const SCAN_EAGER_LOOP: u8 = 64;
 /// A method or one of its arrows may need the method's [[HomeObject]].
 pub(crate) const SCAN_HOME: u8 = 32;
 
@@ -514,8 +561,13 @@ impl Function {
     }
 }
 
-const SCAN_ALL: u8 =
-    SCAN_DONE | SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS | SCAN_HAS_LOOP | SCAN_HOME;
+const SCAN_ALL: u8 = SCAN_DONE
+    | SCAN_ARGUMENTS
+    | SCAN_NEW_TARGET
+    | SCAN_THIS
+    | SCAN_HAS_LOOP
+    | SCAN_HOME
+    | SCAN_EAGER_LOOP;
 
 fn scan_stmts(body: &[Stmt], flags: &mut u8) {
     for s in body {
@@ -524,6 +576,34 @@ fn scan_stmts(body: &[Stmt], flags: &mut u8) {
             return;
         }
     }
+}
+
+// A tiering hint only. A body can still modify the counter, so execution
+// always uses the original condition and update.
+fn short_counted_loop(init: Option<&ForInit>, test: Option<&Expr>, update: Option<&Expr>) -> bool {
+    let (
+        Some(ForInit::VarDecl { decls, .. }),
+        Some(Expr::Binary { op, left, right }),
+        Some(Expr::Update { op: step, arg, .. }),
+    ) = (init, test, update)
+    else {
+        return false;
+    };
+    let [(Pattern::Ident(name), Some(Expr::Num(start)))] = decls.as_slice() else {
+        return false;
+    };
+    let (Expr::Ident(counter), Expr::Num(limit), Expr::Ident(changed)) =
+        (&**left, &**right, &**arg)
+    else {
+        return false;
+    };
+    counter.as_str() == name
+        && changed.as_str() == name
+        && **op == "<"
+        && **step == "++"
+        && *start == *start as u32 as f64
+        && *limit == *limit as u32 as f64
+        && limit - start <= 8.
 }
 
 fn scan_stmt(s: &Stmt, flags: &mut u8) {
@@ -553,7 +633,7 @@ fn scan_stmt(s: &Stmt, flags: &mut u8) {
         }
         Stmt::Block(b) => scan_stmts(b, flags),
         Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
-            *flags |= SCAN_HAS_LOOP;
+            *flags |= SCAN_HAS_LOOP | SCAN_EAGER_LOOP;
             scan_expr(test, flags);
             scan_stmt(body, flags);
         }
@@ -564,6 +644,9 @@ fn scan_stmt(s: &Stmt, flags: &mut u8) {
             body,
         } => {
             *flags |= SCAN_HAS_LOOP;
+            if !short_counted_loop(init.as_deref(), test.as_deref(), update.as_deref()) {
+                *flags |= SCAN_EAGER_LOOP;
+            }
             match init.as_deref() {
                 Some(ForInit::VarDecl { kind: _, decls }) => {
                     for (pat, e) in decls {
@@ -592,7 +675,7 @@ fn scan_stmt(s: &Stmt, flags: &mut u8) {
             is_await: _,
             body,
         } => {
-            *flags |= SCAN_HAS_LOOP;
+            *flags |= SCAN_HAS_LOOP | SCAN_EAGER_LOOP;
             scan_pattern(left, flags);
             scan_expr(right, flags);
             scan_stmt(body, flags);
@@ -748,16 +831,8 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
                 }
             }
         }
-        Expr::Member {
-            obj,
-            prop: _,
-            optional: _,
-        } => scan_expr(obj, flags),
-        Expr::Index {
-            obj,
-            index,
-            optional: _,
-        } => {
+        Expr::Member { obj, .. } => scan_expr(obj, flags),
+        Expr::Index { obj, index, .. } => {
             scan_expr(obj, flags);
             scan_expr(index, flags);
         }

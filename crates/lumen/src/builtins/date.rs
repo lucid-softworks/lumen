@@ -619,20 +619,22 @@ pub(super) fn install_date(it: &mut Interp) {
         Ok(Value::Num(if y.is_nan() { f64::NAN } else { y - 1900.0 }))
     });
     it.def_method(&proto, "setYear", 1, |i, this, a| {
-        let y = ab(i.to_number(&arg(a, 0)))?;
-        let full = if y.is_nan() {
-            f64::NAN
+        // Annex B takes its month, day and time of day from before ToNumber(year).
+        let t = date_ms(i, &this)?;
+        let base = if t.is_nan() { 0.0 } else { t };
+        let year = ab(i.to_number(&arg(a, 0)))?.trunc();
+        let full_year = if (0.0..=99.0).contains(&year) {
+            1900.0 + year
         } else {
-            let yi = y.trunc() as i64;
-            if (0..=99).contains(&yi) {
-                1900.0 + yi as f64
-            } else {
-                y
-            }
+            year
         };
-        date_set_multi(i, &this, 0, &[Value::Num(full)], 1)?;
-        // TimeClip: setYear reports the stored (possibly NaN) time value.
-        date_ms(i, &this).map(Value::Num)
+        let (_, month, day, ..) = ms_to_parts(base);
+        let date = make_day(full_year, month as f64, day as f64);
+        let ms = time_clip(make_date(date, base.rem_euclid(86_400_000.0)));
+        if let Value::Obj(o) = &this {
+            set_internal(o, "__date_ms", Value::Num(ms));
+        }
+        Ok(Value::Num(ms))
     });
     it.def_method(&proto, "setMonth", 2, |i, this, a| {
         date_set_multi(i, &this, 1, a, 2)
