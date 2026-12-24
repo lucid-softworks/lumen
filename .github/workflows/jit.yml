@@ -43,16 +43,16 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - pulsar-macos
-          - quasar-macos
+          - lucid-macos-arm64
+          - lucid-macos-x64
           - windows-latest
           - windows-11-arm
-    # Pulsar (ARM) and Quasar (Intel) provision a disposable macOS VM per job.
+    # The ARM64 and x64 pools provision a disposable macOS VM per job.
     runs-on: ${{ matrix.os }}
     env:
       # x64 benefits from faster runtime helpers; ARM tests are already quick,
       # so avoid the larger cold-build cost of optimizing the ARM JIT backend.
-      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'pulsar-macos') && '0' || '1' }}
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'lucid-macos-arm64') && '0' || '1' }}
       # Split code generation into smaller units without cross-unit LTO work.
       CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
       CARGO_PROFILE_TEST_LTO: 'off'
