@@ -9777,7 +9777,7 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "concat", 1, nf_string_concat);
     it.def_method(&sp, "repeat", 1, |i, this, args| {
         let s = this_string(i, &this)?;
-        let n = ab(i.to_number(&arg(args, 0)))?;
+        let n = ab(i.to_number(&arg(args, 0)))?.trunc();
         if n < 0.0 || n.is_infinite() {
             return Err(i.make_error("RangeError", "invalid count value"));
         }
