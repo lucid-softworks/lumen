@@ -843,7 +843,13 @@ fn round_up_decision(
 
 /// Round `x` to at most `max_frac` fraction digits, snapping to `increment`, per `mode`; pad to
 /// `min_frac`.
-fn round_fraction_dec(x: f64, min_frac: u32, max_frac: u32, increment: u32, mode: &str) -> String {
+pub(crate) fn round_fraction_dec(
+    x: f64,
+    min_frac: u32,
+    max_frac: u32,
+    increment: u32,
+    mode: &str,
+) -> String {
     let (int_str, frac_str) = decimal_digits(x);
     let negative = x.is_sign_negative();
     let mut s = round_decimal(

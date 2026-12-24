@@ -14,7 +14,7 @@ fn relative_time_follows_the_locale() {
         const auto = (locale, value, unit) => format(locale, value, unit, {numeric: 'auto'});
 
         const german = new Intl.RelativeTimeFormat('de');
-        for (const [n, expected] of [[0.9999, 'in 1 Tag'], [1.9999, 'in 2 Tagen']]) {
+        for (const [n, expected] of [[0.9999, 'in 1 Tag'], [1.9999, 'in 2 Tagen'], [1.0005, 'in 1,001 Tagen']]) {
             same(german.format(n, 'day'), expected);
             same(german.formatToParts(n, 'day').map(p => p.value).join(''), expected);
         }
