@@ -314,14 +314,19 @@ operations! {
             }
         };
         match phase {
-            // A Source Text Module Record's GetModuleSource always throws a SyntaxError, so
-            // `import.source(x)` rejects once the specifier has been coerced.
+            // Source Text Module Records still have no module source. Resolve the same
+            // host-defined module source that static source imports already support.
             ImportPhase::Source => {
                 let p = self.new_promise();
-                let reason = crate::interpreter::abrupt_value(
-                    self.throw("SyntaxError", "source phase import is not available"),
-                );
-                self.reject_promise(&p, reason);
+                if &*s == "<module source>" {
+                    let source = self.module_source_of(&s);
+                    self.resolve_promise(&p, source);
+                } else {
+                    let reason = crate::interpreter::abrupt_value(
+                        self.throw("SyntaxError", "source phase import is not available"),
+                    );
+                    self.reject_promise(&p, reason);
+                }
                 Ok(p)
             }
             // `import.defer(x)` defers evaluation of the module; for specifier handling it
