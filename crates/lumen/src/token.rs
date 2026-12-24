@@ -125,7 +125,10 @@ pub enum TplPart {
         cooked: Option<String>,
         raw: String,
     },
-    Sub(String),
+    Sub {
+        source: String,
+        offset: u32,
+    },
 }
 
 /// The *always-reserved* words. The lexer hands these back as `Keyword` tokens so `var`/`function`/

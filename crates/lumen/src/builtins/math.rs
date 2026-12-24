@@ -204,11 +204,7 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "asin", 1, nf_math_asin);
     it.def_method(&math, "acos", 1, nf_math_acos);
     it.def_method(&math, "pow", 2, nf_math_pow);
-    it.def_method(&math, "atan2", 2, |i, _t, a| {
-        Ok(Value::Num(
-            ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
-        ))
-    });
+    it.def_method(&math, "atan2", 2, nf_math_atan2);
     it.def_method(&math, "max", 2, nf_math_max);
     it.def_method(&math, "min", 2, |i, _t, a| {
         let mut nums = Vec::with_capacity(a.len());
@@ -279,6 +275,12 @@ fn fsum_exact(values: &[f64]) -> f64 {
         }
     }
     hi
+}
+
+pub(crate) fn nf_math_atan2(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(
+        ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
+    ))
 }
 
 pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -394,8 +396,8 @@ scalar_methods! {
     pub(crate) nf_math_abs => abs,
     nf_math_ceil => ceil,
     nf_math_trunc => trunc,
-    nf_math_sin => sin,
-    nf_math_cos => cos,
+    pub(crate) nf_math_sin => sin,
+    pub(crate) nf_math_cos => cos,
     nf_math_tan => tan,
     nf_math_atan => atan,
     nf_math_asin => asin,

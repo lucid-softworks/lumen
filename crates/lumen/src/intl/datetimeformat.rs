@@ -977,6 +977,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             }
             ("de", "short") => ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
             ("de", "narrow") => ["S", "M", "D", "M", "D", "F", "S"],
+            ("en", "narrow") => ["S", "M", "T", "W", "T", "F", "S"],
             ("ku", "long") => [
                 "yekşem",
                 "duşem",

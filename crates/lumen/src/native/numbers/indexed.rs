@@ -76,6 +76,7 @@ impl Numbers {
             obj,
             index,
             optional: false,
+            ..
         } = e
         else {
             return None;
@@ -102,6 +103,7 @@ impl Numbers {
             obj,
             prop,
             optional: false,
+            ..
         } = callee
         else {
             return None;
