@@ -199,6 +199,66 @@ async function work(name) {
   for await (const value of values()) assert.equal(value, name);
 }
 
+{
+  const companion = new AsyncLocalStorage();
+  companion.enterWith("keep");
+  for (let i = 0; i < 100; i++) {
+    const fresh = new AsyncLocalStorage();
+    fresh.run(i, () => {
+      assert.equal(fresh.getStore(), i);
+      companion.enterWith("keep-" + i);
+    });
+    assert.equal(fresh.getStore(), undefined);
+    assert.equal(companion.getStore(), "keep-" + i);
+  }
+  try {
+    new AsyncLocalStorage().run("throw", () => { throw new Error("fresh"); });
+  } catch (error) {
+    assert.equal(error.message, "fresh");
+  }
+  assert.equal(companion.getStore(), "keep-99");
+}
+
+{
+  const explicit = new AsyncLocalStorage({ defaultValue: "def" });
+  explicit.enterWith(undefined);
+  assert.equal(explicit.getStore(), undefined);
+  explicit.run("value", () => assert.equal(explicit.getStore(), "value"));
+  assert.equal(explicit.getStore(), undefined, "explicit undefined must be restored");
+  explicit.disable();
+  assert.equal(explicit.getStore(), "def");
+  explicit.run("value", () => {});
+  assert.equal(explicit.getStore(), "def", "absent binding must not become defaultValue");
+}
+
+{
+  const local = new AsyncLocalStorage();
+  const companion = new AsyncLocalStorage();
+  local.run("outer", () => {
+    companion.enterWith("c1");
+    local.exit(() => {
+      companion.enterWith("c2");
+      local.run("inner", () => companion.enterWith("c3"));
+      assert.equal(local.getStore(), undefined);
+      assert.equal(companion.getStore(), "c3");
+    });
+    assert.equal(local.getStore(), "outer");
+    assert.equal(companion.getStore(), "c3");
+  });
+  assert.equal(local.getStore(), undefined);
+  assert.equal(companion.getStore(), "c3");
+}
+
+{
+  const local = new AsyncLocalStorage();
+  const store = {};
+  local.run(store, () => {
+    local.run(store, () => local.enterWith("changed"));
+    assert.equal(local.getStore(), "changed");
+  });
+  assert.equal(local.getStore(), undefined);
+}
+
 const first = storage.run("first", () => other.run("one", () => work("first")));
 const second = storage.run("second", () => other.run("two", () => work("second")));
 Promise.all([first, second]).then(() => {

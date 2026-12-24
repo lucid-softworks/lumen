@@ -43,6 +43,56 @@ fn async_local_storage_matches_node_without_promise_hooks() {
 }
 
 #[test]
+fn async_local_storage_run_does_not_retain_fresh_bindings() {
+    let (mut runtime, output, errors) = test_runtime();
+    runtime
+        .engine()
+        .define_global("capture", 0, |ctx, _, _| Ok(ctx.capture_async_context()));
+    runtime
+        .engine()
+        .define_global("exchange", 1, |ctx, _, args| {
+            Ok(ctx.exchange_async_context(args.first().cloned().unwrap_or(Value::Undefined)))
+        });
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { AsyncLocalStorage } = require('node:async_hooks');
+        const companion = new AsyncLocalStorage();
+        companion.enterWith('keep');
+        const initial = capture();
+        const initialSize = initial instanceof Map ? initial.size : 0;
+        for (let i = 0; i < 100; i++) {
+            const fresh = new AsyncLocalStorage();
+            fresh.run(i, () => companion.enterWith('keep-' + i));
+            const current = capture();
+            if (!(current instanceof Map) || current.size !== initialSize) {
+                throw new Error('fresh ALS retained in context map: ' + (current && current.size));
+            }
+            if (current.has(fresh)) throw new Error('fresh ALS key remained bound');
+            if (companion.getStore() !== 'keep-' + i) throw new Error('independent store lost');
+        }
+        try {
+            new AsyncLocalStorage().run('throw', () => { throw new Error('fresh'); });
+        } catch (error) {
+            if (error.message !== 'fresh') throw error;
+        }
+        const afterThrow = capture();
+        if (!(afterThrow instanceof Map) || afterThrow.size !== initialSize) {
+            throw new Error('throwing run retained a fresh ALS binding');
+        }
+        const explicit = new AsyncLocalStorage({ defaultValue: 'def' });
+        explicit.enterWith(undefined);
+        explicit.run('value', () => {});
+        if (explicit.getStore() !== undefined) throw new Error('explicit undefined was not restored');
+        if (!capture().has(explicit)) throw new Error('explicit undefined binding was deleted');
+        console.log(JSON.stringify({ size: afterThrow.size, companion: companion.getStore() }));
+        "#,
+    );
+    assert_eq!(output.lines(), [r#"{"size":1,"companion":"keep-99"}"#]);
+    assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
 fn async_resources_and_hooks_match_node() {
     assert_matches_node(
         r#"

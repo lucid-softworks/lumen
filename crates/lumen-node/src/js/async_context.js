@@ -476,12 +476,20 @@ const __asyncContext = (() => {
     run(store, callback, ...args) {
       checkFunction(callback, "callback");
       if (Object.is(this.getStore(), store)) return Reflect.apply(callback, null, args);
-      const prior = this.getStore();
+      // Capture presence separately from getStore(): an absent binding is not the same as an
+      // explicit undefined value or defaultValue, and restoring with enterWith() would retain
+      // every fresh instance in the active context map.
+      const entered = currentStores();
+      const hadBinding = entered !== undefined && entered.has(this);
+      const prior = hadBinding ? entered.get(this) : undefined;
       this.enterWith(store);
       try {
         return Reflect.apply(callback, null, args);
       } finally {
-        this.enterWith(prior);
+        const next = new Map(currentStores());
+        if (hadBinding) next.set(this, prior);
+        else next.delete(this);
+        ops.exchange(next);
       }
     }
 
