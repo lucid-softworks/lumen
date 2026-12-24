@@ -139,9 +139,10 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         }
     });
     it.def_method(&proto, "getTextInfo", 0, |i, this, _| {
-        let _ = slot(i, &this, "__locale_tag")?;
+        let tag = slot(i, &this, "__locale_tag")?;
+        let direction = text_direction(&tag).map_or(Value::Undefined, Value::str);
         let o = i.new_object();
-        set_data(&o, "direction", Value::str("ltr"));
+        set_data(&o, "direction", direction);
         Ok(Value::Obj(o))
     });
     it.def_method(&proto, "getWeekInfo", 0, |i, this, _| {
@@ -534,6 +535,18 @@ fn add_likely(lang: &str, script: &str, region: &str) -> Option<(String, String,
         }
     }
     None
+}
+
+/// TextDirectionOfLocale: the direction of the tag's script, or of its likely script when the tag
+/// names none.
+fn text_direction(tag: &str) -> Option<&'static str> {
+    let t = super::tags::parse(tag)?;
+    let script = if t.script.is_empty() {
+        add_likely(&t.language, "", &t.region)?.1
+    } else {
+        t.script
+    };
+    super::data::script_direction(&script)
 }
 
 /// Remove Likely Subtags (UTS #35): the shortest identifier that maximizes back to the same tag.
