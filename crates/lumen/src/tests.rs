@@ -11756,6 +11756,23 @@ fn sort_rechecks_typed_array_indices_when_deleting_holes() {
 }
 
 #[test]
+fn assembled_strings_join_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    check(r#"String.raw({raw: ["a", "\ud83d", "\ude00", "b"]}) === "a😀b""#);
+    check(r#"String.raw({raw: ["\ud83d", ""]}, "\ude00") === "😀""#);
+    check(r#"String.raw({raw: ["\ude00", "\ud83d"]}) === "\ude00\ud83d""#);
+    check(r#"JSON.stringify([[1]], null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud8001""#);
+    check(
+        r#"JSON.stringify({a: {b: 1}}, null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud800\"b\": 1""#,
+    );
+    // The gap keeps ten code units, not ten characters.
+    check(r#"JSON.stringify([1], null, "😀".repeat(6)).split("\n")[1] === "😀".repeat(5) + "1""#);
+    check(
+        r#"JSON.stringify([1], null, "a" + "😀".repeat(6)).split("\n")[1] === "a" + "😀".repeat(4) + "\ud83d1""#,
+    );
+}
+
+#[test]
 fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll(/a/g,'b')"), "bbb");
     assert_eq!(run("'a1b2c3'.replaceAll(/\\d/g,'_')"), "a_b_c_");
@@ -13416,6 +13433,57 @@ fn array_integrity_preserves_holes_and_accessors() {
 }
 
 #[test]
+fn integrity_levels_ignore_fields_inherited_from_object_prototype() {
+    for target in [
+        "{get x(){throw 1}}",
+        "new Proxy({get x(){throw 1}},{})",
+        "{x:1}",
+        "new Proxy({x:1},{})",
+    ] {
+        for field in ["writable", "get", "value", "enumerable"] {
+            assert_eq!(
+                run(&format!(
+                    "Object.defineProperty(Object.prototype,'{field}',{{configurable:true,get(){{throw 2}}}});
+                     var o=Object.freeze({target}),s=Object.seal({target});
+                     delete Object.prototype.{field};
+                     [Object.isFrozen(o),Object.isSealed(s)].join()"
+                )),
+                "true,true",
+                "{target} with an inherited {field}"
+            );
+        }
+    }
+}
+#[test]
+fn integrity_levels_read_proxy_descriptors_only_to_freeze() {
+    let log = |call: &str| {
+        run(&format!(
+            "var log=[],t={{a:1,b:2}},p=new Proxy(t,{{
+                 getOwnPropertyDescriptor(t,k){{log.push('get '+k);return Reflect.getOwnPropertyDescriptor(t,k)}},
+                 defineProperty(t,k,d){{log.push('define '+k+' '+Object.keys(d).join('+'));return Reflect.defineProperty(t,k,d)}}
+             }});
+             {call}; log.join()"
+        ))
+    };
+    assert_eq!(
+        log("Object.freeze(p)"),
+        "get a,define a writable+configurable,get b,define b writable+configurable"
+    );
+    assert_eq!(
+        log("Object.seal(p)"),
+        "define a configurable,define b configurable"
+    );
+    // A property that is gone by the time it is read is left alone.
+    assert_eq!(
+        run("var log=[],t={a:1,b:2},p=new Proxy(t,{
+                 getOwnPropertyDescriptor(t,k){log.push('get '+k);if(k==='a')delete t.b;return Reflect.getOwnPropertyDescriptor(t,k)},
+                 defineProperty(t,k,d){log.push('define '+k);return Reflect.defineProperty(t,k,d)}
+             });
+             Object.freeze(p); log.join()"),
+        "get a,define a,get b"
+    );
+}
+#[test]
 fn object_freeze_seal_integrity() {
     assert_eq!(
         run("var o=Object.freeze({a:1}); [Object.isFrozen(o), Object.isExtensible(o)].join(',')"),
@@ -13456,6 +13524,38 @@ fn object_define_properties_spec() {
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
         "false"
+    );
+}
+
+#[test]
+fn define_properties_converts_each_descriptor_when_read() {
+    for define in [
+        "Object.create(null, props)",
+        "Object.defineProperties({}, props)",
+        "Object.defineProperties(new Proxy({}, {}), props)",
+    ] {
+        let define = |props: &str, result: &str| {
+            run(&format!(
+                "const attrs = {{ value: 9 }}; const props = {props}; const o = {define}; {result}"
+            ))
+        };
+        // The getter for y doesn't change the descriptor already read for x.
+        assert_eq!(
+            define(
+                "{ x: attrs, get y() { attrs.value = 3; attrs.writable = true; return attrs; } }",
+                "[o.x, o.y, Object.getOwnPropertyDescriptor(o, 'x').writable, \
+                 Object.getOwnPropertyDescriptor(o, 'y').writable].join()"
+            ),
+            "9,3,false,true"
+        );
+    }
+    // An invalid descriptor throws before the next key is read.
+    assert_eq!(
+        run(
+            "let read = false; try { Object.create({}, { a: 1, get b() { read = true; } }); } \
+             catch (e) { e.name + read; }"
+        ),
+        "TypeErrorfalse"
     );
 }
 
@@ -15015,6 +15115,29 @@ fn function_bind_length_and_tostring() {
         run("try{Function.prototype.toString.call({});'no'}catch(e){e.constructor.name}"),
         "TypeError"
     );
+}
+
+#[test]
+fn literal_string_search_matches_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    // split
+    check(r#"JSON.stringify("😀".split("\ud83d")) === JSON.stringify(["", "\ude00"])"#);
+    check(r#"JSON.stringify("😀".split("\ude00")) === JSON.stringify(["\ud83d", ""])"#);
+    check(
+        r#"JSON.stringify("😀x😀".split("\ude00x\ud83d")) === JSON.stringify(["\ud83d", "\ude00"])"#,
+    );
+    check(r#"JSON.stringify("😀😀".split("\ud83d", 2)) === JSON.stringify(["", "\ude00"])"#);
+    check(r#""😀x😀".split("x").join() === "😀,😀""#);
+    // replace and replaceAll
+    check(r#""😀".replace("\ud83d", "_") === "_\ude00""#);
+    check(r#""😀😀".replaceAll("\ude00", "_") === "\ud83d_\ud83d_""#);
+    check(r#""😀".replaceAll("", "_") === "_\ud83d_\ude00_""#);
+    check(r#""😀".replace("\ude00", "[$&][$\u0060][$']") === "\ud83d[\ude00][\ud83d][]""#);
+    check(r#""a😀😀".replaceAll("\ude00", (m, at) => at) === "a\ud83d2\ud83d4""#);
+    // Halves that meet in the result form the character again.
+    check(r#""😀".replaceAll("\ude00", "\ude01") === "😁""#);
+    check(r#""\ud83dx\ude00".replace("x", "") === "😀""#);
+    check(r#""\ud83dx\ude00".replaceAll("x", "") === "😀""#);
 }
 
 #[test]

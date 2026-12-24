@@ -36,54 +36,115 @@ pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     }
 }
 
-/// The four list patterns (two, start, middle, end) for a (language, type, style). Falls back to
-/// English when the language is unknown. `{0}`/`{1}` are the placeholders.
+/// The four list patterns (two, start, middle, end) for a (language, type, style), from CLDR 48.2
+/// listPatterns.json. `lang` is a language subtag, `zh-Hant` or `pt-PT`. `{0}`/`{1}` are the
+/// placeholders.
 pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
-    const COMMA: [&str; 4] = ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"];
-    const SPACE: [&str; 4] = ["{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"];
-    // Most unit lists here use a space for narrow and a comma for short/long.
-    if kind == "unit" {
-        return match (lang, style) {
+    /// Items joined by one separator throughout.
+    macro_rules! every {
+        ($sep:literal) => {
+            [concat!("{0}", $sep, "{1}"); 4]
+        };
+    }
+    /// Commas, with a separator of its own before the last item.
+    macro_rules! last {
+        ($sep:literal) => {
+            last!($sep, $sep)
+        };
+        ($pair:literal, $end:literal) => {
+            [
+                concat!("{0}", $pair, "{1}"),
+                "{0}, {1}",
+                "{0}, {1}",
+                concat!("{0}", $end, "{1}"),
+            ]
+        };
+    }
+    const COMMA: [&str; 4] = every!(", ");
+    const SPACE: [&str; 4] = every!(" ");
+    const JOINED: [&str; 4] = every!("");
+    match kind {
+        "conjunction" => match (lang, style) {
+            ("fr" | "nl" | "pt" | "pt-PT" | "ru" | "sv" | "tr", "narrow") => COMMA,
+            ("de", _) => last!(" und "),
+            ("fr", _) => last!(" et "),
+            ("es", _) => last!(" y "),
+            ("it" | "pt" | "pt-PT", _) => last!(" e "),
+            ("nl", "long") => last!(" en "),
+            ("nl", _) => last!(" & "),
+            ("ru" | "sr", _) => last!(" и "),
+            ("sv", _) => last!(" och "),
+            ("tr", _) => last!(" ve "),
+            ("pl", _) => last!(" i "),
+            ("sl", _) => last!(" in "),
+            ("ko", _) => last!(" 및 "),
+            ("he", _) => last!(" ו"),
+            ("ar", _) => every!(" و"),
+            ("hi", "long") => last!(" और ", ", और "),
+            ("hi", _) => last!(" और "),
+            ("si", _) => last!(" සහ ", ", සහ "),
+            ("th", _) => ["{0}และ{1}", "{0} {1}", "{0} {1}", "{0} และ{1}"],
+            ("ja", _) | ("zh", "narrow") => every!("、"),
+            ("zh-Hant", "narrow") => ["{0}、{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
+            ("zh" | "zh-Hant", _) => ["{0}和{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
+            ("gv" | "ln", _) => COMMA,
+            // English, and the default for any language without list data.
+            (_, "long") => last!(" and ", ", and "),
+            (_, "short") => last!(" & ", ", & "),
+            _ => COMMA,
+        },
+        "disjunction" => match (lang, style) {
+            ("de", _) => last!(" oder "),
+            ("fr" | "pt" | "pt-PT", _) => last!(" ou "),
+            ("es" | "it", _) => last!(" o "),
+            ("nl", _) => last!(" of "),
+            ("ru" | "sr", _) => last!(" или "),
+            ("sv", _) => last!(" eller "),
+            ("tr", _) => last!(" veya "),
+            ("pl", _) => last!(" lub "),
+            ("sl", _) => last!(" ali "),
+            ("ko", _) => last!(" 또는 "),
+            ("he", _) => last!(" או "),
+            ("ar", _) => every!(" أو "),
+            ("hi", _) => last!(" या "),
+            ("si", _) => last!(" හෝ ", ", හෝ "),
+            ("th", "long") => last!(" หรือ "),
+            ("th", _) => last!("หรือ", " หรือ "),
+            ("ja", _) => ["{0}または{1}", "{0}、{1}", "{0}、{1}", "{0}、または{1}"],
+            ("zh" | "zh-Hant", _) => ["{0}或{1}", "{0}、{1}", "{0}、{1}", "{0}或{1}"],
+            _ => last!(" or ", ", or "),
+        },
+        // Unit lists.
+        _ => match (lang, style) {
             // Arabic long and short unit lists add a comma only for three or more items.
             ("ar", "long" | "short") => ["{0} و{1}", "{0}، و{1}", "{0}، و{1}", "{0}، و{1}"],
-            ("ar", "narrow") => ["{0} و{1}"; 4],
-            ("ja", "narrow") => ["{0}{1}"; 4],
-            ("ja", "short" | "long") => SPACE,
+            ("ar", _) => every!(" و"),
+            ("ja", "narrow") | ("zh-Hant", "narrow") | ("zh", _) => JOINED,
+            ("ja" | "zh-Hant" | "ko" | "ru" | "tr", _) => SPACE,
+            ("de", _) => last!(", ", " und "),
+            ("pl", _) => last!(" i "),
+            ("sl", _) => last!(" in "),
+            ("sr", _) => last!(" и "),
+            ("pt-PT", _) => last!(" e "),
+            ("si", _) => last!(" සහ ", ", සහ "),
+            ("nl", "long") => last!(" en "),
+            ("nl" | "gv" | "ln", _) => COMMA,
+            ("hi", "narrow") => ["{0} {1}", "{0}, {1}", "{0}, {1}", "{0} {1}"],
             (_, "narrow") => SPACE,
+            ("fr", _) => last!(" et "),
+            ("it" | "pt", _) => last!(" e "),
+            ("hi", "long") => last!(" और ", ", और "),
+            ("th", "long") => ["{0} และ {1}", "{0} {1}", "{0} {1}", "{0} และ {1}"],
+            ("th", _) => ["{0} {1}", "{0} {1}", "{0} {1}", "{0} และ {1}"],
             // Spanish unit lists: the 2-item form uses "y", but 3+ item lists are comma-joined in
             // short (only `long` keeps "y" before the final item).
-            ("es", "long") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
+            ("es", "long") => last!(" y "),
+            ("es", _) => last!(" y ", ", "),
             // CLDR uses a literal vav-dash in the Hebrew long-unit end pattern, even
             // before Hebrew text; unlike the conjunction, this pattern is not contextual.
-            ("he", "long") => ["{0}, {1}", "{0}, {1}", "{0}, {1}", "{0} ו-{1}"],
-            ("es", "short") => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"],
+            ("he", "long") => last!(", ", " ו-"),
             _ => COMMA,
-        };
-    }
-    if lang == "es" {
-        // Spanish always joins the final item with "y"/"o", in every width.
-        return match kind {
-            "conjunction" => ["{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}"],
-            "disjunction" => ["{0} o {1}", "{0}, {1}", "{0}, {1}", "{0} o {1}"],
-            _ => COMMA,
-        };
-    }
-    if lang == "he" {
-        return match kind {
-            "conjunction" => ["{0} ו{1}", "{0}, {1}", "{0}, {1}", "{0} ו{1}"],
-            "disjunction" => ["{0} או {1}", "{0}, {1}", "{0}, {1}", "{0} או {1}"],
-            _ => COMMA,
-        };
-    }
-    // English (and the default for any language we do not yet ship list data for).
-    match (kind, style) {
-        ("conjunction", "long") => ["{0} and {1}", "{0}, {1}", "{0}, {1}", "{0}, and {1}"],
-        ("conjunction", "short") => ["{0} & {1}", "{0}, {1}", "{0}, {1}", "{0}, & {1}"],
-        ("conjunction", "narrow") => SPACE,
-        ("disjunction", "long") => ["{0} or {1}", "{0}, {1}", "{0}, {1}", "{0}, or {1}"],
-        ("disjunction", "short") => ["{0} or {1}", "{0}, {1}", "{0}, {1}", "{0}, or {1}"],
-        ("disjunction", "narrow") => ["{0} or {1}", "{0}, {1}", "{0}, {1}", "{0}, or {1}"],
-        (_, _) => COMMA,
+        },
     }
 }
 
