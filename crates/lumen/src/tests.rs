@@ -18231,6 +18231,87 @@ fn numberformat_exact_decimal_inputs() {
 }
 #[cfg(feature = "intl")]
 #[test]
+fn numberformat_compact_cldr_patterns() {
+    // Regression (issue #998): compact notation appended English suffixes ("1 thousand") for
+    // locales without a hand-written tier table, and could not show a pattern without digits.
+    let compact = |loc: &str, display: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'{display}'}})\
+             .format({x})"
+        ))
+    };
+    let parts = |loc: &str, display: &str, x: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'{display}'}})\
+             .formatToParts({x}).map(p => p.type + ':' + p.value).join()"
+        ))
+    };
+    assert_eq!(compact("it", "long", "1000"), "mille");
+    assert_eq!(compact("it", "long", "2000"), "2 mila");
+    assert_eq!(compact("it", "long", "1500"), "1,5 mila");
+    assert_eq!(compact("it", "long", "-1000"), "-mille");
+    assert_eq!(compact("it", "long", "2e6"), "2 milioni");
+    assert_eq!(compact("it", "short", "1e6"), "1\u{a0}Mln");
+    assert_eq!(parts("it", "long", "1000"), "compact:mille");
+    // French has an explicit pattern for exactly one thousand, and plural forms otherwise.
+    assert_eq!(compact("fr", "long", "1000"), "mille");
+    assert_eq!(compact("fr", "long", "1500"), "1,5 millier");
+    assert_eq!(compact("fr", "long", "2000"), "2 mille");
+    assert_eq!(compact("fr", "long", "-1000"), "-1 millier");
+    assert_eq!(compact("de", "long", "1000"), "1 Tausend");
+    assert_eq!(compact("de", "short", "1000"), "1000");
+    assert_eq!(compact("es", "long", "1e6"), "1 millón");
+    assert_eq!(compact("ja", "short", "12345"), "1.2万");
+    for display in ["short", "long"] {
+        assert_eq!(compact("ja", display, "1e15"), "1000兆");
+        assert_eq!(compact("ja", display, "1e16"), "1京");
+    }
+    assert_eq!(compact("sl", "long", "2e6"), "2 milijona");
+    assert_eq!(compact("sl", "long", "3e6"), "3 milijoni");
+    assert_eq!(compact("sl", "long", "5e6"), "5 milijonov");
+    // Chinese picks Traditional data by script, or by region when no script is given.
+    assert_eq!(compact("zh-Hant", "short", "1e12"), "1兆");
+    assert_eq!(compact("zh-Hant", "short", "12000"), "1.2萬");
+    assert_eq!(compact("zh-Hant-CN", "long", "1.5e8"), "1.5億");
+    assert_eq!(compact("zh-TW", "short", "12000"), "1.2萬");
+    assert_eq!(compact("zh", "short", "1e12"), "1万亿");
+    assert_eq!(compact("zh-Hans-TW", "short", "12000"), "1.2万");
+    assert_eq!(compact("zh-Hans-HK", "short", "1e12"), "1万亿");
+    // A rounding carry moves to the next pattern (ECMA-402 ComputeExponent).
+    assert_eq!(compact("en", "short", "999999"), "1M");
+    assert_eq!(compact("en", "short", "999.9"), "1K");
+    // Currency has only short compact patterns (de long 999 rounds to 1000, which stays whole).
+    let currency = |loc: &str, x: &str, options: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('{loc}',{{notation:'compact',compactDisplay:'long',\
+             style:'currency',currency:'USD'{options}}}).format({x})"
+        ))
+    };
+    assert_eq!(
+        currency("de", "999", ",maximumSignificantDigits:2"),
+        "1000\u{a0}$"
+    );
+    assert_eq!(currency("de", "1e6", ""), "1\u{a0}Mio.\u{a0}$");
+    assert_eq!(currency("en", "1234", ""), "$1.2K");
+    // Sinhala places the compact word before the number.
+    assert_eq!(compact("si", "short", "1500"), "ද1.5");
+    assert_eq!(compact("si", "long", "-1500"), "-දහස 1.5");
+    assert_eq!(
+        parts("si", "long", "-1500"),
+        "minusSign:-,compact:දහස,literal: ,integer:1,decimal:.,fraction:5"
+    );
+    // The space before a compact word is a literal, not a group separator.
+    assert_eq!(
+        parts("pl", "short", "1000"),
+        "integer:1,literal:\u{a0},compact:tys."
+    );
+    assert_eq!(
+        parts("en-IN", "long", "1e6"),
+        "integer:10,literal:\u{202f},compact:lakh"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
 fn dtf_chinese_calendar_year_parts() {
     assert_eq!(
         run("JSON.stringify(new Intl.DateTimeFormat('zh-u-ca-chinese',{year:'numeric'})
