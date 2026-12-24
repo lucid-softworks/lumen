@@ -1075,9 +1075,9 @@ impl<'a> Lexer<'a> {
                 self.push(Tok::BigInt(n));
                 return Ok(());
             }
-            let n = u64::from_str_radix(&digits, radix)
-                .map_err(|_| self.err("invalid numeric literal"))?;
-            self.push(Tok::Num(n as f64));
+            let n =
+                integer_value(&digits, radix).ok_or_else(|| self.err("invalid numeric literal"))?;
+            self.push(Tok::Num(n));
             return Ok(());
         }
         // Decimal: integer . fraction e exponent
@@ -1096,8 +1096,9 @@ impl<'a> Lexer<'a> {
             }
             let text = &self.src[start..self.pos];
             if text.chars().all(|c| ('0'..='7').contains(&c)) {
-                let n = i64::from_str_radix(text, 8).unwrap_or(0);
-                self.push(Tok::Num(n as f64));
+                let n =
+                    integer_value(text, 8).ok_or_else(|| self.err("invalid numeric literal"))?;
+                self.push(Tok::Num(n));
                 self.mark_legacy_octal();
                 return Ok(());
             } else if text.chars().all(|c| c.is_ascii_digit()) {
@@ -1230,6 +1231,15 @@ fn regex_allowed_after(last: Option<char>) -> bool {
         None => true,
         Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}')),
     }
+}
+
+/// The Number closest to an integer literal's digits, for radix 2, 8 or 16. `None` when there are no
+/// digits or one is invalid.
+fn integer_value(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    Some(crate::eval::parse_power_of_two_radix(digits, radix))
 }
 
 fn is_line_terminator(c: char) -> bool {
