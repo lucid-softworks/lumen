@@ -102,7 +102,7 @@ fn pattern_locale(locale: &str) -> &str {
 /// digits). The languages listed here have patterns for categories that `plural_cardinal`, which
 /// also selects from tables with only "one" and "other", does not tell apart.
 fn plural_category(lang: &str, n: f64) -> &'static str {
-    let digits = super::numberformat::round_fraction_dec(n, 0, 3, 1, "halfExpand");
+    let digits = super::numberformat::relative_time_digits(n);
     let (int, frac) = digits.split_once('.').unwrap_or((digits.as_str(), ""));
     // The last digits are all that the rules look at in a number too large for u64.
     let i: u64 = int[int.len().saturating_sub(18)..].parse().unwrap_or(0);
