@@ -2334,16 +2334,27 @@ mod tests {
 
     #[test]
     fn roundtrip_real_web_glue() {
-        // The actual runtime glue — the thing the build-time snapshot will encode.
-        // Archived test binaries can run on a different worker from the build.
+        // Embed the fixtures so archived tests work without the original checkout.
+        // Cover each script assembled by lumen-web/build.rs.
         for src in [
+            include_str!("../../lumen-web/src/js/preamble.js"),
             include_str!("../../lumen-web/src/js/events.js"),
+            include_str!("../../lumen-web/src/js/messaging.js"),
             include_str!("../../lumen-web/src/js/encoding.js"),
+            include_str!("../../lumen-web/src/js/serialize.js"),
             include_str!("../../lumen-web/src/js/url.js"),
+            include_str!("../../lumen-web/src/js/urlpattern.js"),
             include_str!("../../lumen-web/src/js/streams.js"),
+            include_str!("../../lumen-web/src/js/writable.js"),
+            include_str!("../../lumen-web/src/js/compression.js"),
+            include_str!("../../lumen-web/src/js/blob.js"),
             include_str!("../../lumen-web/src/js/fetch.js"),
+            include_str!("../../lumen-web/src/js/websocket.js"),
+            include_str!("../../lumen-web/src/js/eventsource.js"),
             include_str!("../../lumen-web/src/js/server.js"),
             include_str!("../../lumen-web/src/js/crypto.js"),
+            include_str!("../../lumen-web/src/js/platform.js"),
+            include_str!("../../lumen-web/src/js/wasm.js"),
         ] {
             assert_roundtrips(src);
         }
