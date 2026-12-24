@@ -175,10 +175,14 @@ fn whitebox_runtime() -> (crate::Runtime, super::Captured, super::Captured) {
     let mut runtime = crate::Runtime::new_without_node_glue();
     let out = super::Captured::default();
     let err = super::Captured::default();
-    runtime.engine().ctx().op_state().put(crate::console::ConsoleOut {
-        out: Box::new(out.clone()),
-        err: Box::new(err.clone()),
-    });
+    runtime
+        .engine()
+        .ctx()
+        .op_state()
+        .put(crate::console::ConsoleOut {
+            out: Box::new(out.clone()),
+            err: Box::new(err.clone()),
+        });
     (runtime, out, err)
 }
 
@@ -253,7 +257,11 @@ fn promise_hook_bookkeeping_does_not_grow_across_completed_batches() {
         }
         "#,
     );
-    assert!(public_errors.lines().is_empty(), "{:?}", public_errors.lines());
+    assert!(
+        public_errors.lines().is_empty(),
+        "{:?}",
+        public_errors.lines()
+    );
 
     let (mut runtime, output, errors) = whitebox_runtime();
     install_whitebox_async_context(&mut runtime);
@@ -986,28 +994,33 @@ fn stores_do_not_enable_hooks_and_removing_hooks_restores_the_fast_path() {
 
 #[test]
 fn ordinary_resources_are_destroyed_after_collection_without_js_in_gc() {
-    let (mut runtime, output, errors) = test_runtime();
-    eval_ok(
-        &mut runtime,
-        r#"
+    for track in ["", "trackPromises: false,"] {
+        let (mut runtime, output, errors) = test_runtime();
+        eval_ok(
+            &mut runtime,
+            r#"
         const { AsyncResource, createHook } = require('node:async_hooks');
         let resourceId;
         createHook({
+            TRACK
             init(id, type) { if (type === 'Collectible') resourceId = id; },
             destroy(id) { if (id === resourceId) console.log('resource destroyed'); },
         }).enable();
         var resource = new AsyncResource('Collectible');
-    "#,
-    );
-    runtime
-        .engine()
-        .eval("resource = undefined; 0", false)
-        .unwrap();
-    runtime.engine().ctx().collect_garbage_for_host();
-    assert!(output.lines().is_empty());
-    eval_ok(&mut runtime, "0");
-    assert_eq!(output.lines(), ["resource destroyed"]);
-    assert!(errors.lines().is_empty());
+    "#
+            .replace("TRACK", track)
+            .as_str(),
+        );
+        runtime
+            .engine()
+            .eval("resource = undefined; 0", false)
+            .unwrap();
+        runtime.engine().ctx().collect_garbage_for_host();
+        assert!(output.lines().is_empty());
+        eval_ok(&mut runtime, "0");
+        assert_eq!(output.lines(), ["resource destroyed"]);
+        assert!(errors.lines().is_empty());
+    }
 }
 
 #[test]

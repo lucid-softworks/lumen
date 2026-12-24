@@ -142,7 +142,8 @@ const __asyncContext = (() => {
       ops.setPromiseData(promise, info);
       if (hasDestroyHook()) {
         trackedDestroy.add(info.id);
-        ops.trackPromise(promise, info.id);
+        // Both resource kinds share a destruction queue. Async IDs are positive.
+        ops.trackPromise(promise, -info.id);
       }
       if (emitInit) emitPromiseEvent("init", info.id, "PROMISE", info.trigger, promise);
     }
@@ -303,8 +304,10 @@ const __asyncContext = (() => {
     if (deliveringDestroy) return;
     deliveringDestroy = true;
     try {
-      for (const id of ops.takeDestroyed()) {
-        if (trackedDestroy.delete(id)) emitPromiseEvent("destroy", id);
+      for (const token of ops.takeDestroyed()) {
+        const promise = token < 0;
+        const id = promise ? -token : token;
+        if (trackedDestroy.delete(id)) dispatchHook(promise, "destroy", [id]);
       }
       while (pendingDestroy.length) {
         const batch = pendingDestroy.splice(0);
