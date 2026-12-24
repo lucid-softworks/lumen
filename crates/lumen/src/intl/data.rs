@@ -205,3 +205,55 @@ pub fn plural_categories(lang: &str) -> &'static [&'static str] {
         _ => &["one", "other"],
     }
 }
+
+/// CLDR 48.2.0 calendarPreferenceData, in order, limited to the engine's available
+/// calendar types. Regular territories without a specific row inherit 001; unassigned
+/// region overrides have no data and must not displace the locale's original region.
+/// CLDR region validity data © 1991–2024 Unicode, Inc.
+/// Sources: unicode-org/cldr-json@48.2.0 (supplemental/calendarPreferenceData.json)
+/// and unicode-org/cldr@release-48-2 (common/validity/region.xml). See LICENSES/Unicode-3.0.txt.
+pub(super) fn regional_calendars(region: &str) -> Option<&'static [&'static str]> {
+    Some(match region {
+        "TH" => &["buddhist", "gregory"],
+        "001" | "AC" | "AD" | "AG" | "AI" | "AM" | "AO" | "AQ" | "AR" | "AS" | "AT" | "AU"
+        | "AW" | "AX" | "BA" | "BB" | "BE" | "BF" | "BG" | "BI" | "BJ" | "BL" | "BM" | "BN"
+        | "BO" | "BQ" | "BR" | "BS" | "BT" | "BV" | "BW" | "BY" | "BZ" | "CA" | "CC" | "CD"
+        | "CF" | "CG" | "CH" | "CI" | "CK" | "CL" | "CM" | "CO" | "CP" | "CQ" | "CR" | "CU"
+        | "CV" | "CW" | "CY" | "CZ" | "DE" | "DG" | "DK" | "DM" | "DO" | "EA" | "EC" | "EE"
+        | "ES" | "FI" | "FJ" | "FK" | "FM" | "FO" | "FR" | "GA" | "GB" | "GD" | "GE" | "GF"
+        | "GG" | "GH" | "GI" | "GL" | "GM" | "GN" | "GP" | "GQ" | "GR" | "GS" | "GT" | "GU"
+        | "GW" | "GY" | "HM" | "HN" | "HR" | "HT" | "HU" | "IC" | "IE" | "IM" | "IO" | "IS"
+        | "IT" | "JE" | "JM" | "KE" | "KG" | "KH" | "KI" | "KN" | "KP" | "KY" | "KZ" | "LA"
+        | "LC" | "LI" | "LK" | "LR" | "LS" | "LT" | "LU" | "LV" | "MC" | "MD" | "ME" | "MF"
+        | "MG" | "MH" | "MK" | "ML" | "MM" | "MN" | "MP" | "MQ" | "MS" | "MT" | "MU" | "MW"
+        | "MX" | "MZ" | "NA" | "NC" | "NF" | "NG" | "NI" | "NL" | "NO" | "NP" | "NR" | "NU"
+        | "NZ" | "PA" | "PE" | "PF" | "PG" | "PH" | "PL" | "PM" | "PN" | "PR" | "PT" | "PW"
+        | "PY" | "RE" | "RO" | "RS" | "RU" | "RW" | "SB" | "SC" | "SE" | "SH" | "SI" | "SJ"
+        | "SK" | "SL" | "SM" | "SN" | "SO" | "SR" | "SS" | "ST" | "SV" | "SX" | "SZ" | "TA"
+        | "TC" | "TF" | "TG" | "TK" | "TL" | "TO" | "TT" | "TV" | "TZ" | "UA" | "UG" | "UM"
+        | "US" | "UY" | "VA" | "VC" | "VE" | "VG" | "VI" | "VN" | "VU" | "WF" | "WS" | "YT"
+        | "ZA" | "ZM" | "ZW" => &["gregory"],
+        "CN" | "CX" | "HK" | "MO" | "SG" => &["gregory", "chinese"],
+        "EG" => &["gregory", "coptic", "islamic-civil", "islamic-tbla"],
+        "KR" => &["gregory", "dangi"],
+        "ET" => &["gregory", "ethiopic"],
+        "IL" => &["gregory", "hebrew", "islamic-civil", "islamic-tbla"],
+        "IN" => &["gregory", "indian"],
+        "AL" | "AZ" | "BD" | "DJ" | "DZ" | "EH" | "ER" | "ID" | "IQ" | "JO" | "KM" | "LB"
+        | "LY" | "MA" | "MR" | "MV" | "MY" | "NE" | "OM" | "PK" | "PS" | "SD" | "SY" | "TD"
+        | "TJ" | "TM" | "TN" | "TR" | "UZ" | "XK" | "YE" => {
+            &["gregory", "islamic-civil", "islamic-tbla"]
+        }
+        "SA" => &["gregory", "islamic-umalqura"],
+        "AE" | "BH" | "KW" | "QA" => &[
+            "gregory",
+            "islamic-umalqura",
+            "islamic-civil",
+            "islamic-tbla",
+        ],
+        "JP" => &["gregory", "japanese"],
+        "TW" => &["gregory", "roc", "chinese"],
+        "AF" | "IR" => &["persian", "gregory", "islamic-civil", "islamic-tbla"],
+        _ => return None,
+    })
+}
