@@ -5849,7 +5849,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(ap, "at", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
-        let len = ab(i.checked_array_len(&o))? as i64;
+        // Relative indexing only reads one property, even when length exceeds host storage.
+        let len = ab(i.to_length_number(&o))? as i64;
         let mut idx = ab(i.to_number(&arg(args, 0)))? as i64;
         if idx < 0 {
             idx += len;
