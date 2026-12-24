@@ -17070,6 +17070,41 @@ fn uint8array_base64_hex_spec() {
 
 #[cfg(feature = "intl")]
 #[test]
+fn listformat_spanish_contextual_separators() {
+    assert_eq!(
+        run(r#"
+            const f = new Intl.ListFormat("es");
+            const o = new Intl.ListFormat("es", {type: "disjunction"});
+            const u = new Intl.ListFormat("es", {type: "unit", style: "short"});
+            const literal = (fmt, items) => fmt.formatToParts(items).filter(p => p.type === "literal").map(p => p.value).join("");
+            [f.format(["agua","iglesia"]), literal(f, ["a","i","HIJO"]),
+             literal(f, ["a","hielo"]), literal(f, ["a","Hiato"]),
+             ["ocho","HORA","80","11","11 horas","110"].map(s => literal(o, ["a",s])).join("|"),
+             literal(u, ["a","i"]), literal(u, ["a","b","i"])].join(";")
+        "#),
+        "agua e iglesia;,  e ; y ; y ; u | u | u | u | u | o ; e ;, , "
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn listformat_hebrew_contextual_separators() {
+    assert_eq!(
+        run(r#"
+            const f = new Intl.ListFormat("he-IL");
+            const u = new Intl.ListFormat("he", {type: "unit"});
+            [f.resolvedOptions().locale, Intl.ListFormat.supportedLocalesOf(["iw"]).join(),
+             f.format(["שלום","abc"]), f.format(["א","ב","ג"]), f.format(["א",""]),
+             f.formatToParts(["א","1"]).map(p => p.type + ":" + p.value).join("|"),
+             u.format(["א","abc"]), u.format(["א","ב","abc"]),
+             u.format(["א","ב","ג"]), u.format(["א","ב",""])].join(";")
+        "#),
+        "he-IL;he;שלום ו-abc;א, ב וג;א ו;element:א|literal: ו-|element:1;א, abc;א, ב ו-abc;א, ב ו-ג;א, ב ו-"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
 fn listformat_to_parts_and_temporal_removed_methods() {
     assert_eq!(
         run(
