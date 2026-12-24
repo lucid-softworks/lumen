@@ -855,6 +855,8 @@ pub enum Exotic {
     Arguments,
     ArrayBuffer,
     Proxy(Box<ProxySlots>),
+    /// Internal slots of an iterator helper or an `Iterator.from` wrapper.
+    IteratorHelper(Box<Props>),
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
@@ -924,6 +926,21 @@ pub struct Object {
 }
 
 impl Object {
+    pub(crate) fn iterator_helper(proto: Option<Gc>) -> Gc {
+        Self::new_with_parts(
+            proto,
+            Props::default(),
+            Exotic::IteratorHelper(Box::default()),
+        )
+    }
+
+    pub(crate) fn helper_slots(&self) -> Option<&Props> {
+        match &self.exotic {
+            Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
     pub(crate) fn gc_marked(&self) -> bool {
         self.gc_mark.get() == GcMark::Marked
     }
@@ -1032,20 +1049,29 @@ impl Drop for Object {
         // A deeply nested acyclic object/array graph can own its entire chain through `props`.
         // Drain those owners iteratively so dropping deep trees never overflows the native stack.
         if self.props.has_drop_children() {
-            let props = std::mem::take(&mut self.props);
-            if let Some(queue) = state.dropping_props.borrow_mut().as_mut() {
-                queue.push(props);
-                return;
-            }
-            state.dropping_props.replace(Some(Vec::new()));
-            drop(props);
-            loop {
-                let next = state.dropping_props.borrow_mut().as_mut().unwrap().pop();
-                let Some(next) = next else { break };
-                drop(next);
-            }
-            state.dropping_props.take();
+            state.drop_props(std::mem::take(&mut self.props));
         }
+        // Chained iterator helpers own each other through their slots.
+        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
+            state.drop_props(std::mem::take(&mut **slots));
+        }
+    }
+}
+
+impl GcState {
+    fn drop_props(&self, props: Props) {
+        if let Some(queue) = self.dropping_props.borrow_mut().as_mut() {
+            queue.push(props);
+            return;
+        }
+        self.dropping_props.replace(Some(Vec::new()));
+        drop(props);
+        loop {
+            let next = self.dropping_props.borrow_mut().as_mut().unwrap().pop();
+            let Some(next) = next else { break };
+            drop(next);
+        }
+        self.dropping_props.take();
     }
 }
 

@@ -300,6 +300,48 @@ pub fn has_lone_surrogate(s: &str) -> bool {
     false
 }
 
+/// The bytes `units` add when appended after the unit `prev` and stored by [`from_units`].
+pub fn stored_len_after(mut prev: Option<u16>, units: &[u16]) -> usize {
+    let mut len = 0;
+    for &unit in units {
+        len += match unit {
+            0..0x80 => 1,
+            0x80..0x800 => 2,
+            // A high half is stored in four bytes, and so is the character a low half completes.
+            // Characters in the smuggle range (high halves from 0xDBFE) keep both halves.
+            0xDC00..0xE000 if matches!(prev, Some(0xD800..0xDBFE)) => 0,
+            0xD800..0xE000 => 4,
+            _ => 3,
+        };
+        prev = Some(unit);
+    }
+    len
+}
+
+/// Whether a literal search for `needle` can match only one half of a surrogate pair in `s`. A
+/// byte search misses those matches, because a paired character is stored as one scalar. An empty
+/// needle also matches between the two halves.
+pub fn search_can_split_pair(s: &str, needle: &str) -> bool {
+    let splits = match (needle.chars().next(), needle.chars().next_back()) {
+        (Some(first), Some(last)) => smuggled_low(first).is_some() || smuggled_high(last).is_some(),
+        _ => true,
+    };
+    // Four-byte scalars, the only ones that need a pair, start at the lead byte 0xF0.
+    splits && s.bytes().any(|b| b >= 0xF0)
+}
+
+/// The start of every non-overlapping match of `needle` in `text`, left to right. An empty needle
+/// matches at every position, including the end.
+pub fn unit_matches<'a>(text: &'a [u16], needle: &'a [u16]) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = (from..=text.len().checked_sub(needle.len())?)
+            .find(|&at| text[at..].starts_with(needle))?;
+        from = at + needle.len().max(1);
+        Some(at)
+    })
+}
+
 /// If `a` and `b` are a smuggled high+low pair, the real character they encode.
 pub fn paired_char(a: char, b: char) -> Option<char> {
     let hi = smuggled_high(a)?;

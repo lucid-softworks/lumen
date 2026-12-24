@@ -482,7 +482,9 @@ class Request {
     ) {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
-    this.signal = abortSignals.has(sourceSignal) ? followAbortSignal(sourceSignal) : sourceSignal ?? null;
+    this.signal = abortSignals.has(sourceSignal)
+      ? followAbortSignal(sourceSignal)
+      : new AbortSignal(kSignalCreate);
     this[kConsumed] = false;
     const source = input instanceof Request ? input : init instanceof Request ? init : null;
     const conn = source && serverConnections.get(source);

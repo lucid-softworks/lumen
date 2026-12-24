@@ -725,6 +725,15 @@ pub(crate) fn has_own_property_trapped(
 /// `[[GetOwnProperty]]` as a descriptor object (or undefined), through the exotic behavior of
 /// mapped arguments, typed arrays, proxies, and module namespaces.
 fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, Value> {
+    Ok(match own_property_record(i, o, key)? {
+        Some(prop) => descriptor_from_prop(i, prop),
+        None => Value::Undefined,
+    })
+}
+
+/// `[[GetOwnProperty]]` as a complete descriptor record, for internal checks that must not read
+/// the fields back through an observable object.
+fn own_property_record(i: &mut Interp, o: &Gc, key: &str) -> Result<Option<Property>, Value> {
     // A mapped arguments index reports the live parameter value.
     if let Some(v) = i.mapped_arg_value(Rc::as_ptr(o) as usize, key) {
         if let Some(p) = o.borrow_mut().props.get_mut(key) {
@@ -740,26 +749,23 @@ fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, V
                 TaIndex::Element(idx) => {
                     let val = i.ta_read(&info, idx);
                     let mutable = !i.immutable_buffers.contains(&info.buffer);
-                    descriptor_from_prop(i, Property::data(val, mutable, true, mutable))
+                    Some(Property::data(val, mutable, true, mutable))
                 }
-                _ => Value::Undefined,
+                _ => None,
             });
         }
     }
     if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-        return proxy_gopd_value(i, &target, &handler, key);
+        return proxy_gopd_record(i, &target, &handler, key);
     }
     let ptr = Rc::as_ptr(o) as usize;
     if i.is_namespace(ptr) {
         if let Some(res) = i.namespace_own_property(ptr, key) {
-            return Ok(descriptor_from_prop(i, ab(res)?));
+            return ab(res).map(Some);
         }
     }
     let prop = o.borrow().props.get(key).cloned();
-    match prop {
-        None => Ok(Value::Undefined),
-        Some(p) => Ok(descriptor_from_prop(i, p)),
-    }
+    Ok(prop)
 }
 
 pub(crate) fn proxy_gopd_value(
@@ -768,15 +774,27 @@ pub(crate) fn proxy_gopd_value(
     handler: &Value,
     key: &str,
 ) -> Result<Value, Value> {
+    Ok(match proxy_gopd_record(i, target, handler, key)? {
+        Some(prop) => descriptor_from_prop(i, prop),
+        None => Value::Undefined,
+    })
+}
+
+fn proxy_gopd_record(
+    i: &mut Interp,
+    target: &Value,
+    handler: &Value,
+    key: &str,
+) -> Result<Option<Property>, Value> {
     if matches!(handler, Value::Null) {
         return Err(i.make_error("TypeError", "proxy is revoked"));
     }
     let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
+    let Value::Obj(t) = target else {
+        return Ok(None);
+    };
     if matches!(trap, Value::Undefined | Value::Null) {
-        return match target {
-            Value::Obj(t) => own_property_descriptor(i, t, key),
-            _ => Ok(Value::Undefined),
-        };
+        return own_property_record(i, t, key);
     }
     if !trap.is_callable() {
         return Err(i.make_error(
@@ -786,137 +804,129 @@ pub(crate) fn proxy_gopd_value(
     }
     let key_val = i.sym_from_key(key).unwrap_or_else(|| Value::str(key));
     let res = ab(i.call(trap, handler.clone(), &[target.clone(), key_val]))?;
-    if matches!(res, Value::Undefined) {
-        // The trap may report a property absent only if the target permits it.
-        if let Value::Obj(t) = target {
-            let tprop = t.borrow().props.get(key).cloned();
-            if let Some(p) = tprop {
-                if !p.configurable() {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported undefined for a non-configurable property",
-                    ));
-                }
-                if !t.borrow().extensible {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported undefined for a non-extensible target's property",
-                    ));
-                }
-            }
-        }
-        return Ok(Value::Undefined);
-    }
-    if !matches!(res, Value::Obj(_)) {
+    if !matches!(res, Value::Undefined | Value::Obj(_)) {
         return Err(i.make_error(
             "TypeError",
             "getOwnPropertyDescriptor trap must return an object or undefined",
         ));
     }
-    let pd = ab(build_partial(i, &res))?;
-    // A descriptor may be reported for a property the target lacks only on an extensible target.
-    if let Value::Obj(t) = target {
-        if !t.borrow().props.contains(key) && !t.borrow().extensible {
+    let target_prop = own_property_record(i, t, key)?;
+    if matches!(res, Value::Undefined) {
+        // The trap may report a property absent only if the target permits it.
+        if let Some(p) = target_prop {
+            if !p.configurable() {
+                return Err(i.make_error(
+                    "TypeError",
+                    "gOPD trap reported undefined for a non-configurable property",
+                ));
+            }
+            if !js_is_extensible(i, target)? {
+                return Err(i.make_error(
+                    "TypeError",
+                    "gOPD trap reported undefined for a non-extensible target's property",
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    // The target is observed before the trap result: converting the result can run getters that
+    // change the target.
+    let extensible = js_is_extensible(i, target)?;
+    // Absent fields count as their defaults, so an empty result is non-configurable.
+    let reported = complete_descriptor(ab(build_partial(i, &res))?);
+    let Some(p) = target_prop else {
+        // A property the target lacks may be reported only on an extensible target, and only as
+        // configurable.
+        if !extensible {
             return Err(i.make_error(
                 "TypeError",
                 "gOPD trap reported a property missing from a non-extensible target",
             ));
         }
+        if !reported.configurable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported a non-configurable descriptor the target lacks",
+            ));
+        }
+        return Ok(Some(reported));
+    };
+    if p.configurable() {
+        if !reported.configurable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported non-configurable for a configurable target property",
+            ));
+        }
+        return Ok(Some(reported));
     }
     // A non-configurable target property pins the reported descriptor: configurability,
     // enumerability and the data/accessor shape must all match (IsCompatiblePropertyDescriptor).
-    if let Value::Obj(t) = target {
-        if let Some(p) = t.borrow().props.get(key) {
-            if !p.configurable() {
-                if !matches!(pd.configurable, Some(false)) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report an existing non-configurable property '{key}' as configurable"),
-                    ));
-                }
-                if let Some(e) = pd.enumerable {
-                    if e != p.enumerable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy can't report a different 'enumerable' for '{key}' when the target property is not configurable"),
-                        ));
-                    }
-                }
-                let reported_accessor = pd.get.is_some() || pd.set.is_some();
-                let reported_data = pd.value.is_some() || pd.writable.is_some();
-                if (reported_accessor && !p.accessor()) || (reported_data && p.accessor()) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report a differently-shaped descriptor for the non-configurable property '{key}'"),
-                    ));
-                }
-                if !p.accessor() && !p.writable() && matches!(pd.writable, Some(true)) {
-                    return Err(i.make_error(
-                        "TypeError",
-                        format!("proxy can't report a non-configurable, non-writable property '{key}' as writable"),
-                    ));
-                }
-                if !p.accessor() && !p.writable() {
-                    if let Some(v) = &pd.value {
-                        if !same_value(v, &p.value()) {
-                            return Err(i.make_error(
-                                "TypeError",
-                                format!("proxy must report the same value for the non-writable, non-configurable property '{key}'"),
-                            ));
-                        }
-                    }
-                }
-                if p.accessor() {
-                    let same_fn = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
-                        (Some(x), Some(y)) => same_value(x, y),
-                        (None, None) => true,
-                        (Some(x), None) | (None, Some(x)) => matches!(x, Value::Undefined),
-                    };
-                    if pd.get.is_some() && !same_fn(&pd.get, &p.getter().cloned()) {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy must report the same getter for the non-configurable property '{key}'"),
-                        ));
-                    }
-                    if pd.set.is_some() && !same_fn(&pd.set, &p.setter().cloned()) {
-                        return Err(i.make_error(
-                            "TypeError",
-                            format!("proxy must report the same setter for the non-configurable property '{key}'"),
-                        ));
-                    }
-                }
-            }
+    if reported.configurable() {
+        return Err(i.make_error(
+            "TypeError",
+            format!(
+                "proxy can't report an existing non-configurable property '{key}' as configurable"
+            ),
+        ));
+    }
+    if reported.enumerable() != p.enumerable() {
+        return Err(i.make_error(
+            "TypeError",
+            format!("proxy can't report a different 'enumerable' for '{key}' when the target property is not configurable"),
+        ));
+    }
+    if reported.accessor() != p.accessor() {
+        return Err(i.make_error(
+            "TypeError",
+            format!("proxy can't report a differently-shaped descriptor for the non-configurable property '{key}'"),
+        ));
+    }
+    if p.accessor() {
+        let same_fn = |a: Option<&Value>, b: Option<&Value>| {
+            same_value(
+                a.unwrap_or(&Value::Undefined),
+                b.unwrap_or(&Value::Undefined),
+            )
+        };
+        if !same_fn(reported.getter(), p.getter()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!(
+                    "proxy must report the same getter for the non-configurable property '{key}'"
+                ),
+            ));
+        }
+        if !same_fn(reported.setter(), p.setter()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!(
+                    "proxy must report the same setter for the non-configurable property '{key}'"
+                ),
+            ));
+        }
+    } else if p.writable() {
+        if !reported.writable() {
+            return Err(i.make_error(
+                "TypeError",
+                "gOPD trap reported non-writable for a writable target property",
+            ));
+        }
+    } else {
+        if reported.writable() {
+            return Err(i.make_error(
+                "TypeError",
+                format!("proxy can't report a non-configurable, non-writable property '{key}' as writable"),
+            ));
+        }
+        if !same_value(&reported.value(), &p.value()) {
+            return Err(i.make_error(
+                "TypeError",
+                format!("proxy must report the same value for the non-writable, non-configurable property '{key}'"),
+            ));
         }
     }
-    // A reported non-configurable descriptor must be backed by the target.
-    if matches!(pd.configurable, Some(false)) {
-        if let Value::Obj(t) = target {
-            let tprop = t.borrow().props.get(key).cloned();
-            match tprop {
-                None => {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "gOPD trap reported a non-configurable descriptor the target lacks",
-                    ));
-                }
-                Some(p) => {
-                    if p.configurable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            "gOPD trap reported non-configurable for a configurable target property",
-                        ));
-                    }
-                    if matches!(pd.writable, Some(false)) && !p.accessor() && p.writable() {
-                        return Err(i.make_error(
-                            "TypeError",
-                            "gOPD trap reported non-writable for a writable target property",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(descriptor_from_prop(i, complete_descriptor(pd)))
+    Ok(Some(reported))
 }
 
 fn proxy_key_enumerable(
@@ -925,32 +935,7 @@ fn proxy_key_enumerable(
     handler: &Value,
     key: &str,
 ) -> Result<bool, Value> {
-    let trap = ab(i.get_member(handler, "getOwnPropertyDescriptor"))?;
-    if trap.is_callable() {
-        let kv = i.sym_from_key(key).unwrap_or_else(|| Value::str(key));
-        let res = ab(i.call(trap, handler.clone(), &[target.clone(), kv]))?;
-        if matches!(res, Value::Undefined) {
-            return Ok(false);
-        }
-        let enum_v = ab(i.get_member(&res, "enumerable"))?;
-        Ok(i.to_boolean(&enum_v))
-    } else if let Some((t2, h2)) = proxy_pair(i, target) {
-        // Absent gOPD trap over a proxy target: forward to the target's [[GetOwnProperty]].
-        proxy_key_enumerable(i, &t2, &h2, key)
-    } else if let Value::Obj(t) = target {
-        if let Some(info) = ta_info(i, t) {
-            if i.canonical_numeric_index(key).is_some() {
-                return Ok(matches!(i.ta_index_kind(&info, key), TaIndex::Element(_)));
-            }
-        }
-        Ok(t.borrow()
-            .props
-            .get(key)
-            .map(|p| p.enumerable())
-            .unwrap_or(false))
-    } else {
-        Ok(false)
-    }
+    Ok(proxy_gopd_record(i, target, handler, key)?.is_some_and(|p| p.enumerable()))
 }
 
 fn proxy_define_property(
@@ -1757,31 +1742,40 @@ fn set_integrity_level(i: &mut Interp, obj: &Value, freeze: bool) -> Result<bool
             .collect()
     };
     for key in keys {
-        let is_accessor = if let Some((t, h)) = &proxy {
-            let d = proxy_gopd_value(i, t, h, &key)?;
-            matches!(&d, Value::Obj(o) if o.borrow().props.contains("get") || o.borrow().props.contains("set"))
-        } else {
-            obj.as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.accessor())
-                .unwrap_or(false)
-        };
-        let desc = i.new_object();
-        set_data(&desc, "configurable", Value::Bool(false));
-        if freeze && !is_accessor {
-            set_data(&desc, "writable", Value::Bool(false));
+        // Only freezing reads the current descriptor, and a key a trap reports as absent is skipped.
+        let mut writable = None;
+        if freeze {
+            let is_accessor = if let Some((t, h)) = &proxy {
+                match proxy_gopd_value(i, t, h, &key)? {
+                    Value::Obj(d) => d.borrow().props.contains("get"),
+                    _ => continue,
+                }
+            } else {
+                obj.as_obj()
+                    .unwrap()
+                    .borrow()
+                    .props
+                    .get(&key)
+                    .is_some_and(|p| p.accessor())
+            };
+            writable = (!is_accessor).then_some(false);
         }
+        // An internal record: a descriptor object would also pick up fields inherited from
+        // Object.prototype.
+        let desc = PartialDesc {
+            writable,
+            configurable: Some(false),
+            ..PartialDesc::default()
+        };
+        let input = DescriptorInput::Internal(&desc);
         let ok = if let Some((t, h)) = &proxy {
-            ab(proxy_define_property(i, t, h, &key, &Value::Obj(desc)))?
+            ab(proxy_define_property_input(i, t, h, &key, input))?
         } else {
-            ab(define_own_property(
+            ab(define_own_property_input(
                 i,
                 obj.as_obj().unwrap(),
                 &key,
-                &Value::Obj(desc),
+                input,
             ))?
         };
         if !ok {
@@ -1860,8 +1854,9 @@ fn object_define_properties(
             .map(|k| k.to_string())
             .collect()
     };
-    // Collect descriptor objects for enumerable own keys first (so all Gets precede any Defines).
-    let mut descs: Vec<(String, Value)> = Vec::new();
+    // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
+    // earlier one. All of this precedes any define.
+    let mut descs: Vec<(String, PartialDesc)> = Vec::new();
     for key in keys {
         let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
@@ -1884,14 +1879,15 @@ fn object_define_properties(
         };
         if enumerable {
             let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, desc_obj));
+            descs.push((key, ab(build_partial(i, &desc_obj))?));
         }
     }
-    for (key, desc_obj) in descs {
+    for (key, desc) in &descs {
+        let desc = DescriptorInput::Internal(desc);
         let ok = if let Some((t, h)) = proxy_pair(i, o) {
-            ab(proxy_define_property(i, &t, &h, &key, &desc_obj))?
+            ab(proxy_define_property_input(i, &t, &h, key, desc))?
         } else {
-            ab(define_own_property(i, o.as_obj().unwrap(), &key, &desc_obj))?
+            ab(define_own_property_input(i, o.as_obj().unwrap(), key, desc))?
         };
         if !ok {
             return Err(i.make_error("TypeError", "cannot define property"));
@@ -4613,7 +4609,12 @@ fn to_precision(n: f64, p: usize) -> String {
     }
     let neg = n < 0.0;
     // `p` significant digits via scientific notation (`d.ddde±E`, the mantissa has exactly `p` digits).
-    let sci = format!("{:.*e}", p - 1, n.abs());
+    // `format!` rounds an exact tie to even instead of up. A tie has a 5 as its one further digit.
+    let sci = if format!("{:.*e}", p, n.abs()).contains("5e") {
+        to_exponential(n.abs(), p - 1, false)
+    } else {
+        format!("{:.*e}", p - 1, n.abs())
+    };
     let (mantissa, exp_str) = sci.split_once('e').unwrap();
     let e: i32 = exp_str.parse().unwrap();
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
@@ -6944,18 +6945,18 @@ fn install_iterator(it: &mut Interp) {
         fn wrap_slot(this: &Value, key: &str) -> Option<Value> {
             // [[Iterated]] internal-slot access: read own properties directly (no observable get).
             let o = this.as_obj()?;
-            let v = o.borrow().props.get(key).map(|p| p.value());
+            let v = o.borrow().helper_slots()?.get(key).map(|p| p.value());
             v.filter(|v| !matches!(v, Value::Undefined))
         }
         it.def_method(&wrap_proto, "next", 0, |i, this, _a| {
-            let Some(iter) = wrap_slot(&this, "__wrap_iter") else {
+            let Some(iter) = wrap_slot(&this, "wrap_iter") else {
                 return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
             };
-            let nx = wrap_slot(&this, "__wrap_next").unwrap_or(Value::Undefined);
+            let nx = wrap_slot(&this, "wrap_next").unwrap_or(Value::Undefined);
             ab(i.call(nx, iter, &[]))
         });
         it.def_method(&wrap_proto, "return", 0, |i, this, _a| {
-            let Some(iter) = wrap_slot(&this, "__wrap_iter") else {
+            let Some(iter) = wrap_slot(&this, "wrap_iter") else {
                 return Err(i.make_error("TypeError", "return called on an incompatible receiver"));
             };
             // GetMethod(iterator, "return"); its result is returned as-is.
@@ -7039,13 +7040,13 @@ fn install_iterator(it: &mut Interp) {
             return Ok(iter);
         }
         // Wrap: a %WrapForValidIteratorPrototype% object forwarding next/return to `iter`.
-        let obj = Object::new(
+        let obj = Object::iterator_helper(
             i.extra_protos
                 .get("%WrapForValidIteratorPrototype%")
                 .cloned(),
         );
-        set_builtin(&obj, "__wrap_iter", iter);
-        set_builtin(&obj, "__wrap_next", next);
+        set_helper_slot(&obj, "wrap_iter", iter);
+        set_helper_slot(&obj, "wrap_next", next);
         Ok(Value::Obj(obj))
     });
     it.def_method(&ctor, "zip", 1, |i, _t, a| iterator_zip(i, a, false));
@@ -7070,15 +7071,15 @@ fn install_iterator(it: &mut Interp) {
             items.push(v.clone());
             methods.push(m);
         }
-        let obj = Object::new(i.extra_protos.get("%IteratorHelperPrototype%").cloned());
-        set_builtin(&obj, "__cc_items", i.make_array(items));
-        set_builtin(&obj, "__cc_methods", i.make_array(methods));
-        set_builtin(&obj, "__cc_idx", Value::Num(0.0));
-        set_builtin(&obj, "__ih_kind", Value::str("concat"));
-        set_builtin(&obj, "__ih_done", Value::Bool(false));
+        let obj = Object::iterator_helper(i.extra_protos.get("%IteratorHelperPrototype%").cloned());
+        set_helper_slot(&obj, "cc_items", i.make_array(items));
+        set_helper_slot(&obj, "cc_methods", i.make_array(methods));
+        set_helper_slot(&obj, "cc_idx", Value::Num(0.0));
+        set_helper_slot(&obj, "ih_kind", Value::str("concat"));
+        set_helper_slot(&obj, "ih_done", Value::Bool(false));
         // The active source is opened lazily and replaced as each input finishes.
-        set_builtin(&obj, "__ih_src", Value::Undefined);
-        set_builtin(&obj, "__ih_next", Value::Undefined);
+        set_helper_slot(&obj, "ih_src", Value::Undefined);
+        set_helper_slot(&obj, "ih_next", Value::Undefined);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -7698,54 +7699,57 @@ fn make_iter_helper(
         .get("%IteratorHelperPrototype%")
         .or_else(|| i.extra_protos.get("%IteratorPrototype%"))
         .cloned();
-    let obj = Object::new(proto);
+    let obj = Object::iterator_helper(proto);
     // GetIteratorDirect: read the source's `next` method exactly once, now.
     let next = ab(i.get_member(&source, "next"))?;
-    set_builtin(&obj, "__ih_next", next);
-    set_builtin(&obj, "__ih_src", source);
-    set_builtin(&obj, "__ih_kind", Value::str(kind));
-    set_builtin(&obj, "__ih_fn", f.clone());
+    set_helper_slot(&obj, "ih_next", next);
+    set_helper_slot(&obj, "ih_src", source);
+    set_helper_slot(&obj, "ih_kind", Value::str(kind));
+    set_helper_slot(&obj, "ih_fn", f.clone());
     if kind == "windows" {
-        set_internal(&obj, "__ih_partial", Value::Bool(allow_partial));
-        set_internal(&obj, "__ih_tail", Value::Undefined);
+        set_helper_slot(&obj, "ih_partial", Value::Bool(allow_partial));
+        set_helper_slot(&obj, "ih_tail", Value::Undefined);
     }
     if let Some(n) = limit {
-        set_builtin(&obj, "__ih_n", Value::Num(n));
-        set_builtin(&obj, "__ih_started", Value::Bool(false));
+        set_helper_slot(&obj, "ih_n", Value::Num(n));
+        set_helper_slot(&obj, "ih_started", Value::Bool(false));
     }
-    set_builtin(&obj, "__ih_count", Value::Num(0.0));
-    set_builtin(&obj, "__ih_done", Value::Bool(false));
+    set_helper_slot(&obj, "ih_count", Value::Num(0.0));
+    set_helper_slot(&obj, "ih_done", Value::Bool(false));
     Ok(Value::Obj(obj))
 }
 
 /// %IteratorHelperPrototype%.return: closes the underlying iterator once.
 fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("__ih_kind")) {
+    if has_helper_slot(&this, "zip_iters") {
+        return zip_return(i, this);
+    }
+    if !has_helper_slot(&this, "ih_kind") {
         return Err(i.make_error("TypeError", "return called on an incompatible receiver"));
     }
-    let running = ab(i.get_member(&this, "__ih_running"))?;
+    let running = helper_slot(&this, "ih_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "iterator helper is already running"));
     }
-    let done = ab(i.get_member(&this, "__ih_done"))?;
+    let done = helper_slot(&this, "ih_done");
     if !i.to_boolean(&done) {
         let o = this.as_obj().unwrap().clone();
-        let started = ab(i.get_member(&this, "__ih_gstarted"))?;
+        let started = helper_slot(&this, "ih_gstarted");
         let started = i.to_boolean(&started);
         if started {
             // Suspended at a yield: the close runs in the executing state.
-            set_internal(&o, "__ih_running", Value::Bool(true));
+            set_helper_slot(&o, "ih_running", Value::Bool(true));
         } else {
             // Suspended-start: the generator completes before the close.
-            set_internal(&o, "__ih_done", Value::Bool(true));
+            set_helper_slot(&o, "ih_done", Value::Bool(true));
         }
         let res = (|i: &mut Interp| -> Result<(), Value> {
             // A helper suspended inside a flatMap inner iterator closes it first.
-            let inner = ab(i.get_member(&this, "__ih_inner"))?;
+            let inner = helper_slot(&this, "ih_inner");
             if matches!(inner, Value::Obj(_)) {
                 ab(i.iterator_close_normal(&inner))?;
             }
-            let src = ab(i.get_member(&this, "__ih_src"))?;
+            let src = helper_slot(&this, "ih_src");
             // A concat helper returned before its first next() has no open source.
             if !matches!(src, Value::Undefined) {
                 ab(i.iterator_close_normal(&src))?;
@@ -7753,8 +7757,8 @@ fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value
             Ok(())
         })(i);
         if started {
-            set_internal(&o, "__ih_running", Value::Bool(false));
-            set_internal(&o, "__ih_done", Value::Bool(true));
+            set_helper_slot(&o, "ih_running", Value::Bool(false));
+            set_helper_slot(&o, "ih_done", Value::Bool(true));
         }
         res?;
     }
@@ -7785,6 +7789,25 @@ fn iterator_proto_weird_set(
             Ok(Value::Undefined)
         }
         _ => Err(i.make_error("TypeError", "cannot create property on a primitive")),
+    }
+}
+
+/// Read an iterator helper's internal slot, or undefined. Slots are kept apart from the object's
+/// properties, so no property key can reach them.
+fn helper_slot(this: &Value, key: &str) -> Value {
+    this.as_obj()
+        .and_then(|o| o.borrow().helper_slots()?.get(key).map(|p| p.value()))
+        .unwrap_or(Value::Undefined)
+}
+
+fn has_helper_slot(this: &Value, key: &str) -> bool {
+    this.as_obj()
+        .is_some_and(|o| o.borrow().helper_slots().is_some_and(|s| s.contains(key)))
+}
+
+fn set_helper_slot(obj: &Gc, key: &str, v: Value) {
+    if let Exotic::IteratorHelper(slots) = &mut obj.borrow_mut().exotic {
+        slots.insert(key, Property::data(v, true, false, false));
     }
 }
 
@@ -7970,62 +7993,25 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
         }
     }
 
-    let obj = Object::new(
+    let obj = Object::iterator_helper(
         i.extra_protos
             .get("%IteratorHelperPrototype%")
             .or_else(|| i.extra_protos.get("%IteratorPrototype%"))
             .cloned(),
     );
-    set_builtin(&obj, "__zip_iters", i.make_array(iters));
-    set_builtin(&obj, "__zip_nexts", i.make_array(nexts));
-    set_builtin(
+    set_helper_slot(&obj, "zip_iters", i.make_array(iters));
+    set_helper_slot(&obj, "zip_nexts", i.make_array(nexts));
+    set_helper_slot(
         &obj,
-        "__zip_state",
+        "zip_state",
         i.make_array(vec![Value::Bool(false); n_iters]),
     );
-    set_builtin(&obj, "__zip_mode", Value::from_string(mode.clone()));
-    set_builtin(&obj, "__zip_pad", i.make_array(padding));
-    set_builtin(&obj, "__zip_finished", Value::Bool(false));
+    set_helper_slot(&obj, "zip_mode", Value::from_string(mode.clone()));
+    set_helper_slot(&obj, "zip_pad", i.make_array(padding));
+    set_helper_slot(&obj, "zip_finished", Value::Bool(false));
     if keyed {
         let karr = i.make_array(keys.into_iter().map(Value::from_string).collect());
-        set_builtin(&obj, "__zip_keys", karr);
-    }
-    i.def_method(&obj, "next", 0, zip_next);
-    // return(): close every still-open input in reverse order; the close runs in the executing
-    // state, and the first close error wins (later ones are swallowed).
-    i.def_method(&obj, "return", 0, |i, this, _a| {
-        let finished = ab(i.get_member(&this, "__zip_finished"))?;
-        if i.to_boolean(&finished) {
-            return Ok(iter_result(i, Value::Undefined, true));
-        }
-        let running = ab(i.get_member(&this, "__zip_running"))?;
-        if i.to_boolean(&running) {
-            return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
-        }
-        let o = this.as_obj().unwrap().clone();
-        let started = ab(i.get_member(&this, "__zip_started"))?;
-        let res = if i.to_boolean(&started) {
-            // Suspended at a yield: the close runs in the executing state and the
-            // generator completes afterwards.
-            set_internal(&o, "__zip_running", Value::Bool(true));
-            let res = zip_close_open(i, &this, None);
-            set_internal(&o, "__zip_running", Value::Bool(false));
-            set_internal(&o, "__zip_finished", Value::Bool(true));
-            res
-        } else {
-            // Suspended-start: the generator completes first, then the inputs close
-            // (reentrant next/return during the close see the completed state).
-            set_internal(&o, "__zip_finished", Value::Bool(true));
-            zip_close_open(i, &this, None)
-        };
-        res?;
-        Ok(iter_result(i, Value::Undefined, true))
-    });
-    if let Some(sym) = i.iterator_sym.clone() {
-        let itf = i.make_native("[Symbol.iterator]", 0, return_this);
-        obj.borrow_mut()
-            .props
-            .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(itf)));
+        set_helper_slot(&obj, "zip_keys", karr);
     }
     Ok(Value::Obj(obj))
 }
@@ -8081,8 +8067,8 @@ fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
 /// error (`err`) all close errors are swallowed and the pending error is returned; on a normal
 /// completion the first close error wins (later closes still run but are swallowed).
 fn zip_close_open(i: &mut Interp, this: &Value, err: Option<Value>) -> Result<(), Value> {
-    let iters = ab(i.get_member(this, "__zip_iters"))?;
-    let state = ab(i.get_member(this, "__zip_state"))?;
+    let iters = helper_slot(this, "zip_iters");
+    let state = helper_slot(this, "zip_state");
     let n = match &iters {
         Value::Obj(o) => i.array_length(o),
         _ => 0,
@@ -8107,23 +8093,54 @@ fn zip_close_open(i: &mut Interp, this: &Value, err: Option<Value>) -> Result<()
     }
 }
 
-fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    // GeneratorValidate: re-entering the running zip iterator throws.
-    let running = ab(i.get_member(&this, "__zip_running"))?;
+/// %IteratorHelperPrototype%.return for zip: close every still-open input in reverse order. The
+/// close runs in the executing state, and the first close error wins (later ones are swallowed).
+fn zip_return(i: &mut Interp, this: Value) -> Result<Value, Value> {
+    let finished = helper_slot(&this, "zip_finished");
+    if i.to_boolean(&finished) {
+        return Ok(iter_result(i, Value::Undefined, true));
+    }
+    let running = helper_slot(&this, "zip_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
     }
-    let finished = ab(i.get_member(&this, "__zip_finished"))?;
+    let o = this.as_obj().unwrap().clone();
+    let started = helper_slot(&this, "zip_started");
+    let res = if i.to_boolean(&started) {
+        // Suspended at a yield: the close runs in the executing state and the
+        // generator completes afterwards.
+        set_helper_slot(&o, "zip_running", Value::Bool(true));
+        let res = zip_close_open(i, &this, None);
+        set_helper_slot(&o, "zip_running", Value::Bool(false));
+        set_helper_slot(&o, "zip_finished", Value::Bool(true));
+        res
+    } else {
+        // Suspended-start: the generator completes first, then the inputs close
+        // (reentrant next/return during the close see the completed state).
+        set_helper_slot(&o, "zip_finished", Value::Bool(true));
+        zip_close_open(i, &this, None)
+    };
+    res?;
+    Ok(iter_result(i, Value::Undefined, true))
+}
+
+fn zip_next(i: &mut Interp, this: Value) -> Result<Value, Value> {
+    // GeneratorValidate: re-entering the running zip iterator throws.
+    let running = helper_slot(&this, "zip_running");
+    if i.to_boolean(&running) {
+        return Err(i.make_error("TypeError", "Iterator.zip iterator is already running"));
+    }
+    let finished = helper_slot(&this, "zip_finished");
     if i.to_boolean(&finished) {
         return Ok(iter_result(i, Value::Undefined, true));
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     };
-    set_internal(&o, "__zip_started", Value::Bool(true));
-    set_internal(&o, "__zip_running", Value::Bool(true));
+    set_helper_slot(&o, "zip_started", Value::Bool(true));
+    set_helper_slot(&o, "zip_running", Value::Bool(true));
     let res = zip_step(i, this);
-    set_internal(&o, "__zip_running", Value::Bool(false));
+    set_helper_slot(&o, "zip_running", Value::Bool(false));
     let done = match &res {
         Err(_) => true,
         Ok(r) => matches!(r, Value::Obj(ro) if matches!(
@@ -8132,18 +8149,18 @@ fn zip_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
         )),
     };
     if done {
-        set_internal(&o, "__zip_finished", Value::Bool(true));
+        set_helper_slot(&o, "zip_finished", Value::Bool(true));
     }
     res
 }
 
 /// One lockstep round of the zip closure.
 fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let iters = ab(i.get_member(&this, "__zip_iters"))?;
-    let nexts = ab(i.get_member(&this, "__zip_nexts"))?;
-    let state = ab(i.get_member(&this, "__zip_state"))?;
-    let pad = ab(i.get_member(&this, "__zip_pad"))?;
-    let mode_v = ab(i.get_member(&this, "__zip_mode"))?;
+    let iters = helper_slot(&this, "zip_iters");
+    let nexts = helper_slot(&this, "zip_nexts");
+    let state = helper_slot(&this, "zip_state");
+    let pad = helper_slot(&this, "zip_pad");
+    let mode_v = helper_slot(&this, "zip_mode");
     let mode = ab(i.to_string(&mode_v))?.to_string();
     let n = match &iters {
         Value::Obj(o) => i.array_length(o),
@@ -8245,7 +8262,7 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
         }
     }
     // finishResults: zip yields an Array; zipKeyed a null-prototype object keyed like the input.
-    let keys = ab(i.get_member(&this, "__zip_keys"))?;
+    let keys = helper_slot(&this, "zip_keys");
     let result = if matches!(keys, Value::Obj(_)) {
         let o = Object::new(None);
         for (j, v) in values.into_iter().enumerate() {
@@ -8268,12 +8285,12 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 /// `Iterator.concat`'s iterator: opens each captured iterable in order and yields its values.
 fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     loop {
-        let cur = ab(i.get_member(&this, "__ih_src"))?;
+        let cur = helper_slot(&this, "ih_src");
         if matches!(cur, Value::Undefined) {
             // Open the next item's iterator (or finish).
-            let idx = ab(i.get_member(&this, "__cc_idx"))?;
+            let idx = helper_slot(&this, "cc_idx");
             let idx = ab(i.to_number(&idx))? as usize;
-            let methods = ab(i.get_member(&this, "__cc_methods"))?;
+            let methods = helper_slot(&this, "cc_methods");
             let mlen = match &methods {
                 Value::Obj(o) => i.array_length(o),
                 _ => 0,
@@ -8281,7 +8298,7 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             if idx >= mlen {
                 return Ok(iter_result(i, Value::Undefined, true));
             }
-            let items = ab(i.get_member(&this, "__cc_items"))?;
+            let items = helper_slot(&this, "cc_items");
             let item = ab(i.get_member(&items, &idx.to_string()))?;
             let method = ab(i.get_member(&methods, &idx.to_string()))?;
             let iter = ab(i.call(method, item, &[]))?;
@@ -8289,19 +8306,19 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 return Err(i.make_error("TypeError", "@@iterator did not return an object"));
             }
             let next = ab(i.get_member(&iter, "next"))?;
-            set_internal(this.as_obj().unwrap(), "__ih_src", iter);
-            set_internal(this.as_obj().unwrap(), "__ih_next", next);
-            set_internal(
+            set_helper_slot(this.as_obj().unwrap(), "ih_src", iter);
+            set_helper_slot(this.as_obj().unwrap(), "ih_next", next);
+            set_helper_slot(
                 this.as_obj().unwrap(),
-                "__cc_idx",
+                "cc_idx",
                 Value::Num((idx + 1) as f64),
             );
         }
-        let cur = ab(i.get_member(&this, "__ih_src"))?;
-        let next = ab(i.get_member(&this, "__ih_next"))?;
+        let cur = helper_slot(&this, "ih_src");
+        let next = helper_slot(&this, "ih_next");
         match step_iter_with(i, &cur, &next)? {
             Some(v) => return Ok(iter_result(i, v, false)),
-            None => set_internal(this.as_obj().unwrap(), "__ih_src", Value::Undefined),
+            None => set_helper_slot(this.as_obj().unwrap(), "ih_src", Value::Undefined),
         }
     }
 }
@@ -8338,27 +8355,29 @@ fn get_iterator_flattenable(
 fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     // Brand check: only real iterator-helper objects carry the [[UnderlyingIterator]] slots (a
     // generator also inherits from %IteratorPrototype% but must be rejected here).
-    if !matches!(&this, Value::Obj(o) if o.borrow().props.contains("__ih_kind") || o.borrow().props.contains("__zip_iters"))
-    {
+    if has_helper_slot(&this, "zip_iters") {
+        return zip_next(i, this);
+    }
+    if !has_helper_slot(&this, "ih_kind") {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     }
     // GeneratorValidate: re-entering a running helper throws.
-    let running = ab(i.get_member(&this, "__ih_running"))?;
+    let running = helper_slot(&this, "ih_running");
     if i.to_boolean(&running) {
         return Err(i.make_error("TypeError", "iterator helper is already running"));
     }
     // A helper that has already finished stays done (and never re-touches the source).
-    let done = ab(i.get_member(&this, "__ih_done"))?;
+    let done = helper_slot(&this, "ih_done");
     if i.to_boolean(&done) {
         return Ok(iter_result(i, Value::Undefined, true));
     }
     let Some(o) = this.as_obj().cloned() else {
         return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
     };
-    set_internal(&o, "__ih_gstarted", Value::Bool(true));
-    set_internal(&o, "__ih_running", Value::Bool(true));
+    set_helper_slot(&o, "ih_gstarted", Value::Bool(true));
+    set_helper_slot(&o, "ih_running", Value::Bool(true));
     let res = iter_helper_step(i, this);
-    set_internal(&o, "__ih_running", Value::Bool(false));
+    set_helper_slot(&o, "ih_running", Value::Bool(false));
     // Any completion — a done result or a throw — moves the helper to the completed state.
     let finished = match &res {
         Err(_) => true,
@@ -8368,21 +8387,21 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         )),
     };
     if finished {
-        set_internal(&o, "__ih_done", Value::Bool(true));
+        set_helper_slot(&o, "ih_done", Value::Bool(true));
     }
     res
 }
 
 fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let kind_v = ab(i.get_member(&this, "__ih_kind"))?;
+    let kind_v = helper_slot(&this, "ih_kind");
     let kind = ab(i.to_string(&kind_v))?;
     if &*kind == "concat" {
         return concat_step(i, this);
     }
-    let src = ab(i.get_member(&this, "__ih_src"))?;
-    let inext = ab(i.get_member(&this, "__ih_next"))?;
-    let f = ab(i.get_member(&this, "__ih_fn"))?;
-    let count_v = ab(i.get_member(&this, "__ih_count"))?;
+    let src = helper_slot(&this, "ih_src");
+    let inext = helper_slot(&this, "ih_next");
+    let f = helper_slot(&this, "ih_fn");
+    let count_v = helper_slot(&this, "ih_count");
     let count = ab(i.to_number(&count_v))?;
     match &*kind {
         "map" => match step_iter_with(i, &src, &inext)? {
@@ -8395,9 +8414,9 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         return Err(crate::interpreter::abrupt_value(e));
                     }
                 };
-                set_internal(
+                set_helper_slot(
                     this.as_obj().unwrap(),
-                    "__ih_count",
+                    "ih_count",
                     Value::Num(count + 1.0),
                 );
                 Ok(iter_result(i, mv, false))
@@ -8422,7 +8441,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         };
                         k += 1.0;
                         if i.to_boolean(&r) {
-                            set_internal(this.as_obj().unwrap(), "__ih_count", Value::Num(k));
+                            set_helper_slot(this.as_obj().unwrap(), "ih_count", Value::Num(k));
                             return Ok(iter_result(i, v, false));
                         }
                     }
@@ -8430,16 +8449,16 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             }
         }
         "take" => {
-            let nv = ab(i.get_member(&this, "__ih_n"))?;
+            let nv = helper_slot(&this, "ih_n");
             let n = ab(i.to_number(&nv))?;
             if count >= n {
-                set_internal(this.as_obj().unwrap(), "__ih_done", Value::Bool(true));
+                set_helper_slot(this.as_obj().unwrap(), "ih_done", Value::Bool(true));
                 ab(i.iterator_close_normal(&src))?;
                 return Ok(iter_result(i, Value::Undefined, true));
             }
-            set_internal(
+            set_helper_slot(
                 this.as_obj().unwrap(),
-                "__ih_count",
+                "ih_count",
                 Value::Num(count + 1.0),
             );
             match step_iter_with(i, &src, &inext)? {
@@ -8455,19 +8474,19 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             let mut group = Vec::new();
             let mut partial = !windows;
             if windows {
-                let tail = ab(i.get_member(&this, "__ih_tail"))?;
+                let tail = helper_slot(&this, "ih_tail");
                 if let Value::Obj(_) = tail {
-                    set_internal(obj, "__ih_tail", Value::Undefined);
+                    set_helper_slot(obj, "ih_tail", Value::Undefined);
                     group = create_list_from_array_like(i, &tail)?;
                 } else {
                     // Only a source shorter than the first window can yield a partial.
-                    partial = matches!(ab(i.get_member(&this, "__ih_partial"))?, Value::Bool(true));
+                    partial = matches!(helper_slot(&this, "ih_partial"), Value::Bool(true));
                 }
             }
             // Grow as values arrive, even for sizes up to 2^32 - 1.
             while group.len() < size {
                 let Some(value) = step_iter_with(i, &src, &inext)? else {
-                    set_internal(obj, "__ih_done", Value::Bool(true));
+                    set_helper_slot(obj, "ih_done", Value::Bool(true));
                     if !partial || group.is_empty() {
                         return Ok(iter_result(i, Value::Undefined, true));
                     }
@@ -8476,28 +8495,28 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 group.push(value);
             }
             if windows && group.len() == size && size > 1 {
-                set_internal(obj, "__ih_tail", i.make_array(group[1..].to_vec()));
+                set_helper_slot(obj, "ih_tail", i.make_array(group[1..].to_vec()));
             }
             let array = i.make_array(group);
             Ok(iter_result(i, array, false))
         }
         "drop" => {
-            let started_v = ab(i.get_member(&this, "__ih_started"))?;
+            let started_v = helper_slot(&this, "ih_started");
             let started = i.to_boolean(&started_v);
             if !started {
-                let nv = ab(i.get_member(&this, "__ih_n"))?;
+                let nv = helper_slot(&this, "ih_n");
                 let n = ab(i.to_number(&nv))? as usize;
                 for _ in 0..n {
                     if step_result_with(i, &src, &inext)?.is_none() {
                         // Exhausted while skipping: the helper completes here — no further
                         // step of the underlying iterator.
                         let o = this.as_obj().unwrap();
-                        set_internal(o, "__ih_started", Value::Bool(true));
-                        set_internal(o, "__ih_done", Value::Bool(true));
+                        set_helper_slot(o, "ih_started", Value::Bool(true));
+                        set_helper_slot(o, "ih_done", Value::Bool(true));
                         return Ok(iter_result(i, Value::Undefined, true));
                     }
                 }
-                set_internal(this.as_obj().unwrap(), "__ih_started", Value::Bool(true));
+                set_helper_slot(this.as_obj().unwrap(), "ih_started", Value::Bool(true));
             }
             match step_iter_with(i, &src, &inext)? {
                 None => Ok(iter_result(i, Value::Undefined, true)),
@@ -8508,13 +8527,13 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
             let mut c = count;
             loop {
                 // Drain the active inner iterator first (lazily — it may be infinite).
-                let inner = ab(i.get_member(&this, "__ih_inner"))?;
+                let inner = helper_slot(&this, "ih_inner");
                 if matches!(inner, Value::Obj(_)) {
-                    let inext = ab(i.get_member(&this, "__ih_inner_next"))?;
+                    let inext = helper_slot(&this, "ih_inner_next");
                     match step_iter_with(i, &inner, &inext) {
                         Ok(Some(v)) => return Ok(iter_result(i, v, false)),
                         Ok(None) => {
-                            set_internal(this.as_obj().unwrap(), "__ih_inner", Value::Undefined);
+                            set_helper_slot(this.as_obj().unwrap(), "ih_inner", Value::Undefined);
                             continue;
                         }
                         Err(e) => {
@@ -8537,7 +8556,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                             }
                         };
                         c += 1.0;
-                        set_internal(this.as_obj().unwrap(), "__ih_count", Value::Num(c));
+                        set_helper_slot(this.as_obj().unwrap(), "ih_count", Value::Num(c));
                         // GetIteratorFlattenable (reject primitives), fetching `next` once.
                         let opened = (|i: &mut Interp| -> Result<(Value, Value), Value> {
                             let it = get_iterator_flattenable(i, &mapped, false)?;
@@ -8546,8 +8565,8 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                         })(i);
                         match opened {
                             Ok((it, n)) => {
-                                set_internal(this.as_obj().unwrap(), "__ih_inner", it);
-                                set_internal(this.as_obj().unwrap(), "__ih_inner_next", n);
+                                set_helper_slot(this.as_obj().unwrap(), "ih_inner", it);
+                                set_helper_slot(this.as_obj().unwrap(), "ih_inner_next", n);
                             }
                             Err(e) => {
                                 i.iterator_close(&src);
@@ -9269,12 +9288,15 @@ pub(crate) fn nf_string_replace(
     let s = this_string(i, &this)?;
     let pat = ab(i.to_string(&arg(args, 0)))?;
     let repl = prep_repl(i, &arg(args, 1))?;
+    if crate::jstr::search_can_split_pair(&s, &pat) {
+        return replace_units(i, &repl, &pat, &s, false, MAX_STR_LEN);
+    }
     match s.find(pat.as_ref()) {
         None => Ok(Value::Str(s)),
         Some(pos) => {
             let matched = &s[pos..pos + pat.len()];
-            let rep = string_replacement(i, &repl, matched, &s, pos)?;
-            Ok(Value::from_string(format!(
+            let rep = string_replacement(i, &repl, matched, &s, MatchAt::Byte(pos))?;
+            Ok(joined_string(format!(
                 "{}{}{}",
                 &s[..pos],
                 rep,
@@ -9418,6 +9440,20 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     .into_iter()
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
                     .collect()
+            } else if crate::jstr::search_can_split_pair(&s, &sep) {
+                let (text, needle) = (crate::jstr::units(&s), crate::jstr::units(&sep));
+                let piece = |units: &[u16]| Value::from_string(crate::jstr::from_units(units));
+                let mut parts = Vec::new();
+                let mut last = 0;
+                for at in crate::jstr::unit_matches(&text, &needle) {
+                    parts.push(piece(&text[last..at]));
+                    last = at + needle.len();
+                    if parts.len() >= limit {
+                        break;
+                    }
+                }
+                parts.push(piece(&text[last..]));
+                parts
             } else {
                 s.split(sep.as_ref()).map(Value::str).collect()
             };
@@ -9949,17 +9985,20 @@ fn install_string(it: &mut Interp) {
         let pat = ab(i.to_string(&arg(args, 0)))?;
         // ToString(replaceValue) happens exactly once, before any matching.
         let repl = prep_repl(i, &arg(args, 1))?;
+        if crate::jstr::search_can_split_pair(&s, &pat) {
+            return replace_units(i, &repl, &pat, &s, true, MAX_STR_LEN);
+        }
         if pat.is_empty() {
             // An empty search matches at every position: insert the replacement between each char.
             let mut out = String::new();
             let mut byte = 0usize;
             for ch in s.chars() {
-                out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
+                out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
                 out.push(ch);
                 byte += ch.len_utf8();
             }
-            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-            return Ok(Value::from_string(out));
+            out.push_str(&string_replacement(i, &repl, "", &s, MatchAt::Byte(byte))?);
+            return Ok(joined_string(out));
         }
         let mut out = String::new();
         let mut rest = s.as_str();
@@ -9969,7 +10008,7 @@ fn install_string(it: &mut Interp) {
         let mut base = 0usize;
         loop {
             out.push_str(&rest[..pos]);
-            let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
+            let rep = string_replacement(i, &repl, pat.as_ref(), &s, MatchAt::Byte(base + pos))?;
             out.push_str(&rep);
             rest = &rest[pos + pat.len()..];
             base += pos + pat.len();
@@ -9979,7 +10018,7 @@ fn install_string(it: &mut Interp) {
             }
         }
         out.push_str(rest);
-        Ok(Value::from_string(out))
+        Ok(joined_string(out))
     });
 
     let ctor = it.make_native("String", 1, nf_string_ctor);
@@ -10007,7 +10046,10 @@ fn install_string(it: &mut Interp) {
                 }
             }
         }
-        Ok(Value::from_string(out))
+        // A high surrogate ending one part and a low one starting the next form a character.
+        Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ))
     });
     it.def_method(&ctor, "fromCodePoint", 1, |i, _this, args| {
         let mut s = String::new();
@@ -10154,10 +10196,18 @@ fn string_pad(i: &mut Interp, this: Value, args: &[Value], at_start: bool) -> Re
     if pad.is_empty() {
         return Ok(Value::from_string(s));
     }
+    // The limit is in bytes, and a string takes at least one for each unit. This bounds what the
+    // filler can take before it is built. Its exact size is checked after that.
+    if target > MAX_STR_LEN {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
     let need = target - cur;
     let pad_units = crate::jstr::units(&pad);
     let fill_units: Vec<u16> = pad_units.iter().copied().cycle().take(need).collect();
     let fill = crate::jstr::from_units(&fill_units);
+    if fill.len() + s.len() > MAX_STR_LEN {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
     Ok(Value::from_string(if at_start {
         format!("{fill}{s}")
     } else {
@@ -10194,16 +10244,65 @@ fn prep_repl(i: &mut Interp, v: &Value) -> Result<Repl, Value> {
     }
 }
 
+/// A string assembled from pieces, where a trailing high surrogate can meet a leading low one.
+fn joined_string(out: String) -> Value {
+    Value::from_string(crate::jstr::canonicalize(&out).unwrap_or(out))
+}
+
+/// Where a literal search matched: a byte offset, or a code-unit offset for a match that can
+/// start or end inside a surrogate pair.
+#[derive(Clone, Copy)]
+enum MatchAt<'a> {
+    Byte(usize),
+    Unit(&'a [u16], usize),
+}
+
+/// String.prototype.replace/replaceAll over code units, for searches that can split a pair. A
+/// result over `max_len` stored bytes is a RangeError, raised before the buffer grows past it.
+fn replace_units(
+    i: &mut Interp,
+    repl: &Repl,
+    search: &str,
+    whole: &crate::lstr::LStr,
+    all: bool,
+    max_len: usize,
+) -> Result<Value, Value> {
+    let (text, needle) = (crate::jstr::units(whole), crate::jstr::units(search));
+    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let mut stored = 0usize;
+    let mut push = |i: &mut Interp, piece: &[u16]| {
+        stored += crate::jstr::stored_len_after(out.last().copied(), piece);
+        if stored > max_len {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        out.extend_from_slice(piece);
+        Ok(())
+    };
+    let mut last = 0;
+    let count = if all { usize::MAX } else { 1 };
+    for at in crate::jstr::unit_matches(&text, &needle).take(count) {
+        push(i, &text[last..at])?;
+        let rep = string_replacement(i, repl, search, whole, MatchAt::Unit(&text, at))?;
+        push(i, &crate::jstr::units(&rep))?;
+        last = at + needle.len();
+    }
+    push(i, &text[last..])?;
+    Ok(Value::from_string(crate::jstr::from_units(&out)))
+}
+
 fn string_replacement(
     i: &mut Interp,
     repl: &Repl,
     matched: &str,
     whole: &crate::lstr::LStr,
-    pos: usize,
+    at: MatchAt<'_>,
 ) -> Result<String, Value> {
     if let Repl::Fn(f) = repl {
         // The callback's position argument counts UTF-16 code units, not bytes.
-        let unit_pos = crate::jstr::unit_len(&whole[..pos.min(whole.len())]);
+        let unit_pos = match at {
+            MatchAt::Byte(pos) => crate::jstr::unit_len(&whole[..pos.min(whole.len())]),
+            MatchAt::Unit(_, pos) => pos,
+        };
         let r = ab(i.call(
             f.clone(),
             Value::Undefined,
@@ -10223,8 +10322,6 @@ fn string_replacement(
         // GetSubstitution for a string match: $$ → $, $& → match, $` → preceding, $' → following.
         // (No captures, so $n and $<name> stay literal.) Growth past the engine's string
         // ceiling dies as a RangeError, not an OOM.
-        let before = &whole[..pos.min(whole.len())];
-        let after = whole.get(pos + matched.len()..).unwrap_or("");
         let tchars: Vec<char> = template.chars().collect();
         let mut out = String::new();
         let mut k = 0;
@@ -10242,12 +10339,25 @@ fn string_replacement(
                         continue;
                     }
                     '`' => {
-                        out.push_str(before);
+                        match at {
+                            MatchAt::Byte(pos) => out.push_str(&whole[..pos.min(whole.len())]),
+                            MatchAt::Unit(text, pos) => {
+                                crate::jstr::append_units(&mut out, &text[..pos])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
                     '\'' => {
-                        out.push_str(after);
+                        match at {
+                            MatchAt::Byte(pos) => {
+                                out.push_str(whole.get(pos + matched.len()..).unwrap_or(""))
+                            }
+                            MatchAt::Unit(text, pos) => {
+                                let end = pos + crate::jstr::unit_len(matched);
+                                crate::jstr::append_units(&mut out, &text[end..])
+                            }
+                        }
                         k += 2;
                         continue;
                     }
@@ -10380,4 +10490,34 @@ fn array_copy_observes_species_holes_and_accessors() {
         keys["4294967294"]=4;
         if(keys.length!==4294967295)throw 8;
     "#,false).unwrap();
+}
+
+#[cfg(test)]
+mod replace_units_tests {
+    use super::{replace_units, Repl, Value};
+    use crate::interpreter::Interp;
+
+    #[test]
+    fn combined_replacements_stop_at_the_string_limit() {
+        let mut i = Interp::new();
+        let realm = Value::Obj(i.global.clone());
+        let Ok(callback) = i.eval_in_realm(&realm, "(() => 'abc')") else {
+            panic!("callback did not evaluate");
+        };
+        let whole = crate::lstr::LStr::from("😀😀😀");
+        // Each low half becomes "abc": three stored high halves (4 bytes) and three "abc".
+        for repl in [Repl::Text("abc".into()), Repl::Fn(callback)] {
+            let mut run = |max| replace_units(&mut i, &repl, "\u{10fe00}", &whole, true, max);
+            match run(21) {
+                Ok(Value::Str(s)) => assert_eq!(s.len(), 21),
+                _ => panic!("a result at the limit must fit"),
+            }
+            assert!(run(20).is_err());
+        }
+        // Halves that join take one character's four bytes, not eight.
+        let joined = Repl::Text("\u{10fe01}".into());
+        let mut run = |max| replace_units(&mut i, &joined, "\u{10fe00}", &whole, true, max);
+        assert!(matches!(run(12), Ok(Value::Str(s)) if s.as_str() == "😁😁😁"));
+        assert!(run(11).is_err());
+    }
 }
