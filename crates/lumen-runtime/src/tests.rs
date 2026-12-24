@@ -1146,6 +1146,303 @@ fn bun_sqlite_attach_honors_readonly_uri() {
     assert_eq!(out.lines(), ["42", "true"]);
 }
 
+// POSIX expectations: `%5C` decodes to a backslash here, and Windows refuses it. The Windows
+// side is covered by `node_url_file_path_round_trips_windows_drive_paths` below.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_round_trips_special_characters() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a ", "/tmp/a\\b"]) {
+            const url = pathToFileURL(p);
+            console.log(fileURLToPath(url) === p && fileURLToPath(url.href) === p);
+        }
+        console.log(pathToFileURL("/tmp/a#b").href);
+        console.log(pathToFileURL("/tmp/a ").href);
+        console.log(pathToFileURL("/tmp/a\\b").href);
+        console.log(fileURLToPath("file:///tmp/a%5Cb"));
+        console.log(fileURLToPath("file:///tmp/a%20b"));
+        console.log(fileURLToPath("file:///tmp/a%252Fb"));
+        console.log(fileURLToPath("file:///tmp/a?q#f"));
+        for (const bad of ["file:///tmp/a%2Fb", "file:///tmp/a%2fb"]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        console.log(fileURLToPath("file://localhost/tmp/a"));
+        console.log(fileURLToPath(new URL("file://localhost/tmp/a")));
+        for (const bad of ["file://server/tmp/a", new URL("file://server/tmp/a")]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true", "true", "true", "true", "true", "true", "true", "true", "true",
+            "file:///tmp/a%23b", "file:///tmp/a%20", "file:///tmp/a%5Cb", "/tmp/a\\b",
+            "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
+            "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
+            "/tmp/a", "/tmp/a",
+            "ERR_INVALID_FILE_URL_HOST", "ERR_INVALID_FILE_URL_HOST",
+        ]
+    );
+}
+
+/// A relative path must map to the same absolute file that `path.resolve` names, not to a URL
+/// whose first segment becomes the host (`dir/a b.mjs` used to give host `dir`).
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_resolves_relative_paths() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const path = require("node:path");
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["dir/a b.mjs", "./dir/a b.mjs", "a#b?c%20d"]) {
+            console.log(fileURLToPath(pathToFileURL(p)) === path.resolve(p));
+            console.log(fileURLToPath(pathToFileURL(p).href) === path.resolve(p));
+        }
+        "#,
+    );
+    assert_eq!(out.lines(), ["true"; 6]);
+}
+
+/// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
+/// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
+#[test]
+fn node_url_file_path_imports_escaped_module_names() {
+    use std::fs;
+    let dir = TempDir::new("escaped-import");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("a%20b.mjs"),
+        "export default 'literal'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const space = await import(pathToFileURL({space:?}).href);
+            const literal = await import(pathToFileURL({literal:?}).href);
+            const again = await import(literal.url);
+            console.log(space.default, literal.default, literal.url.endsWith("/a%2520b.mjs"), again === literal);
+            "#,
+            space = root.join("a b.mjs").to_string_lossy(),
+            literal = root.join("a%20b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["space literal true true"]);
+}
+
+#[test]
+fn node_url_file_path_worker_round_trip() {
+    let dir = TempDir::new("url-worker-drive");
+    let file = dir.0.join("with space.cjs");
+    std::fs::write(&file, "require('node:worker_threads').parentPort.postMessage('ok');").unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.eval(&format!(r#"
+        const {{ Worker }} = require("node:worker_threads");
+        const url = require("node:url").pathToFileURL({:?});
+        new Worker(url).on("message", msg => console.log(msg));
+    "#, file.to_string_lossy())).unwrap();
+    assert_eq!(out.lines(), ["ok"]);
+}
+
+/// On Windows, `pathToFileURL` must turn `C:\\dir\\a b.mjs` into `file:///C:/dir/a%20b.mjs`,
+/// `fileURLToPath` must invert it, and the generated URL must import the real file.
+#[cfg(windows)]
+#[test]
+fn node_url_file_path_round_trips_windows_drive_paths() {
+    use std::fs;
+    let dir = TempDir::new("windows-drive-url");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("w.mjs"),
+        "import { parentPort } from \"node:worker_threads\"; parentPort.postMessage('worker ok');",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL, fileURLToPath }} from "node:url";
+            import {{ Worker }} from "node:worker_threads";
+            const p = {path:?};
+            const url = pathToFileURL(p);
+            console.log(url.href.startsWith("file:///"), fileURLToPath(url) === p, fileURLToPath(url.href) === p);
+            const m = await import(url.href);
+            console.log(m.default);
+            // The worker_threads Worker must decode the same drive-letter URL and load the real file.
+            const w = new Worker(pathToFileURL({worker:?}).href);
+            w.on("message", (msg) => console.log(msg));
+            "#,
+            path = root.join("a b.mjs").to_string_lossy(),
+            worker = root.join("w.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["true true true", "space", "worker ok"]);
+}
+
+/// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
+/// file `a%2Fb.mjs` and must still load it.
+// Windows rejects the tab-named fixture at `fs::write`, so this test is Unix-only.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_refuses_encoded_separator_modules() {
+    use std::fs;
+    let dir = TempDir::new("encoded-slash-import");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export default 'slash';").unwrap();
+    fs::write(root.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
+    fs::write(root.join("a%ZZ.mjs"), "export default 'zz';").unwrap();
+    // A file whose name contains a tab: `%+9` must not select it (from_str_radix takes a leading `+`).
+    fs::write(root.join("a\tb.mjs"), "export default 'tab';").unwrap();
+    // A literal backslash-escape name: `%255C` must name `a%5Cb.mjs`, not a backslash.
+    fs::write(root.join("a%5Cb.mjs"), "export default 'bs';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            const base = "file://" + {root:?};
+            const outcomes = [];
+            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs", "/a%ZZ.mjs", "/a%+9b.mjs"]) {{
+                try {{ await import(base + s); outcomes.push("loaded"); }}
+                catch (e) {{ outcomes.push("refused"); }}
+            }}
+            const literal = await import(base + "/a%252Fb.mjs");
+            const zz = await import(base + "/a%25ZZ.mjs");
+            const tab = await import(base + "/a%09b.mjs");
+            const bs = await import(base + "/a%255Cb.mjs");
+            console.log(outcomes.join(" "), literal.default, zz.default, tab.default, bs.default);
+            "#,
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab bs"]);
+}
+
+#[test]
+fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
+    // `file://…/w%20b.mjs` is the space file; `%2520` is the literal `w%20b.mjs` file.
+    let mut lines = worker_drive(
+        &[
+            ("w b.mjs", "postMessage('space'); close();"),
+            ("w%20b.mjs", "postMessage('literal'); close();"),
+        ],
+        r#"
+        const a = new Worker("file://{DIR}/w%20b.mjs", { type: "module" });
+        const b = new Worker("file://{DIR}/w%2520b.mjs", { type: "module" });
+        a.onmessage = (e) => console.log("a", e.data);
+        b.onmessage = (e) => console.log("b", e.data);
+        "#,
+    );
+    lines.sort();
+    assert_eq!(lines, ["a space", "b literal"]);
+}
+
+/// The global `new Worker(...)` must refuse `%2F`/`%2f` before decoding, so it never loads
+/// `a/b.mjs` for `a%2Fb.mjs`; `%252F` names the literal file and still loads.
+#[test]
+fn global_worker_refuses_encoded_separator_paths() {
+    use std::fs;
+    let dir = TempDir::new("worker-encoded-slash");
+    fs::create_dir_all(dir.0.join("a")).unwrap();
+    fs::write(dir.0.join("a").join("b.mjs"), "postMessage('slash'); close();").unwrap();
+    fs::write(dir.0.join("a%2Fb.mjs"), "postMessage('literal'); close();").unwrap();
+    // On Windows a backslash is a separator, so an encoded %5C is refused like %2F.
+    // %255C decodes once to a literal %5C and stays a file name on every platform.
+    let mut refused = vec!["/a%2Fb.mjs", "/a%2fb.mjs"];
+    // Each literal success is (path, message) so a control that loads the wrong file is visible.
+    let mut literal = vec![("/a%252Fb.mjs", "literal")];
+    if cfg!(windows) {
+        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('percent-5c'); close();").unwrap();
+        refused.extend(["/a%5Cb.mjs", "/a%5cb.mjs"]);
+        literal.push(("/a%255Cb.mjs", "percent-5c"));
+    }
+    let (mut rt, out, _err) = test_runtime();
+    let list = refused.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let literal_list = literal.iter().map(|(p, _)| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let src = r#"
+        const base = require("node:url").pathToFileURL({ROOT}).href;
+        for (const s of [{LIST}]) {
+            try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
+            catch (e) { console.log(e.code); }
+        }
+        // Start the literal controls one after another so the output order is fixed.
+        let chain = Promise.resolve();
+        for (const s of [{LITERAL}]) {
+            chain = chain.then(() => new Promise((done) => {
+                const w = new Worker(base + s, { type: "module" });
+                w.onmessage = (e) => { console.log("literal", e.data); done(); };
+            }));
+        }
+    "#
+    .replace("{ROOT}", &format!("{:?}", dir.0.to_string_lossy()))
+    .replace("{LIST}", &list)
+    .replace("{LITERAL}", &literal_list);
+    rt.eval(&src).expect("worker main parses and runs to quiescence");
+    let mut expected: Vec<String> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH".to_string()).collect();
+    expected.extend(literal.iter().map(|(_, msg)| format!("literal {msg}")));
+    assert_eq!(out.lines(), expected);
+}
+
+/// On POSIX `a\\b.mjs` is one file name next to `a/b.mjs`. Its module URL must escape the
+/// backslash as `%5C` so that `new URL(import.meta.url)` resolves back to the same module.
+#[cfg(unix)]
+#[test]
+fn module_url_round_trips_posix_backslash_names() {
+    use std::fs;
+    let dir = TempDir::new("posix-backslash-module");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export const kind = 'slash';").unwrap();
+    fs::write(
+        root.join("a\\b.mjs"),
+        "export const kind = 'backslash'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const backslash = await import(pathToFileURL({backslash:?}).href);
+            const again = await import(new URL(backslash.url).href);
+            const slash = await import(pathToFileURL({slash:?}).href);
+            console.log(backslash.kind, again === backslash, backslash.url.endsWith("/a%5Cb.mjs"), slash.kind);
+            "#,
+            backslash = root.join("a\\b.mjs").to_string_lossy(),
+            slash = root.join("a").join("b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["backslash true true slash"]);
+}
+
 #[test]
 fn bun_sqlite_file_control_reaches_native_sqlite() {
     let dir = TempDir::new("sqlite-file-control");

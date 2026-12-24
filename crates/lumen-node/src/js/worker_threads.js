@@ -149,7 +149,19 @@
         let p = filename;
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
-        if (p.startsWith("file://")) p = p.slice(7);
+        if (p.startsWith("file://")) {
+          // Refuse encoded separators before the single decode, as fileURLToPath does.
+          // On Windows an encoded backslash is a separator too.
+          const encodedSep = pathMod.sep === "\\" ? /%2f|%5c/i : /%2f/i;
+          if (encodedSep.test(p.slice(7))) {
+            const e = new TypeError("File URL path must not include encoded / characters");
+            e.code = "ERR_INVALID_FILE_URL_PATH";
+            throw e;
+          }
+          p = decodeURIComponent(p.slice(7));
+          // Windows: "file:///C:/x" leaves "/C:/x"; drop the leading slash so win32Root sees a drive.
+          if (pathMod.sep === "\\" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+        }
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
         if (!relative && !pathMod.isAbsolute(p)) {

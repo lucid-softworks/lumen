@@ -454,6 +454,8 @@
   // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
   // mapping step that matters in practice.
   const punycode = __builtins.get("punycode");
+  // Read at call time: the process data properties are installed after this shim runs.
+  const isWinPlatform = () => typeof process !== "undefined" && process !== null && process.platform === "win32";
 
   __builtins.set("url", {
     parse: legacyParse,
@@ -466,8 +468,45 @@
     Url: function Url() {},
     domainToASCII: (d) => punycode.toASCII(String(d).toLowerCase()),
     domainToUnicode: (d) => punycode.toUnicode(String(d).toLowerCase()),
-    fileURLToPath: (u) => (typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, ""),
-    pathToFileURL: (p) => new URL("file://" + p),
+    // The URL parser reads "#", "?", and trailing spaces as URL syntax and drops ASCII tab, CR and LF,
+    // so those are escaped before parsing. fileURLToPath reads only the pathname and decodes it once.
+    fileURLToPath: (u) => {
+      const url = typeof u === "string" ? new URL(u) : u;
+      if (url.protocol !== "file:") {
+        const e = new TypeError("The URL must be of scheme file");
+        e.code = "ERR_INVALID_URL_SCHEME";
+        throw e;
+      }
+      if (url.hostname !== "") {
+        // The WHATWG parser already maps file://localhost/ to an empty host, so any host left here is nonlocal.
+        const e = new TypeError('File URL host must be "localhost" or empty on linux');
+        e.code = "ERR_INVALID_FILE_URL_HOST";
+        throw e;
+      }
+      if (/%2f/i.test(url.pathname) || (isWinPlatform() && /%5c/i.test(url.pathname))) {
+        const e = new TypeError("File URL path must not include encoded / characters");
+        e.code = "ERR_INVALID_FILE_URL_PATH";
+        throw e;
+      }
+      const decoded = decodeURIComponent(url.pathname);
+      if (!isWinPlatform()) return decoded;
+      // Windows: "/C:/dir/x" becomes "C:\dir\x"; the leading slash goes only before a drive letter.
+      const drive = /^\/[A-Za-z]:/.test(decoded) ? decoded.slice(1) : decoded;
+      return drive.replace(/\//g, "\\");
+    },
+    pathToFileURL: (p) => {
+      let s = String(p);
+      // Like Node, a relative path is resolved against process.cwd() first, so the URL names the absolute location.
+      const pathMod = __builtins.get("path");
+      if (!pathMod.isAbsolute(s)) s = pathMod.resolve(s);
+      if (isWinPlatform()) {
+        // Native separators become "/" before escaping, and a drive prefix gets the leading "/" a file URL needs.
+        s = s.replace(/\\/g, "/");
+        if (/^[A-Za-z]:\//.test(s)) s = "/" + s;
+      }
+      const escape = isWinPlatform() ? /[%#?\t\n\r ]/g : /[%#?\\\t\n\r ]/g;
+      return new URL("file://" + s.replace(escape, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")));
+    },
   });
 }
 

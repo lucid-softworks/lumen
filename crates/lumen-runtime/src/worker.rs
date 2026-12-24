@@ -856,7 +856,20 @@ const WORKER_JS: &str = r#"
       options = options && typeof options === "object" ? options : {};
       const isModule = options.type === "module";
       let path = String(scriptURL);
-      if (path.startsWith("file://")) path = path.slice(7);
+      if (path.startsWith("file://")) {
+        // Refuse encoded separators before the single decode, as fileURLToPath and the module loader do.
+        // On Windows a backslash is a separator too, so %5C must be refused as well.
+        const encodedSep = process.platform === "win32" ? /%2f|%5c/i : /%2f/i;
+        if (encodedSep.test(path.slice(7))) {
+          const e = new TypeError("File URL path must not include encoded / characters");
+          e.code = "ERR_INVALID_FILE_URL_PATH";
+          throw e;
+        }
+        path = decodeURIComponent(path.slice(7));
+        // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it as the
+        // ESM resolver does (esm.rs file_url_to_path), so the read gets `C:/x`.
+        if (process.platform === "win32" && /^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+      }
       const name = options.name;
       const value = options.preload;
       const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];
