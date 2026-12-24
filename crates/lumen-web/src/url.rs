@@ -1,8 +1,7 @@
 //! A pragmatic WHATWG-URL subset: absolute parsing, relative resolution, special-scheme
-//! default ports, path normalization. Deliberately NOT implemented yet (each is a visible
-//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected),
-//! percent-encode sets outside the path and for `file:` paths (existing escapes pass through
-//! untouched), file-URL windows drive quirks.
+//! default ports, path normalization. Not yet implemented: IDNA/punycode hosts
+//! (non-ASCII hosts are rejected), file path percent-encoding (existing escapes pass
+//! through untouched), and some file-URL Windows drive quirks.
 
 /// Parsed components. `port` is `None` when absent or the scheme default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +102,8 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
         }
         return Ok(url);
     }
+    url.username = encode_userinfo(url.username);
+    url.password = encode_userinfo(url.password);
     url.path = encode_path(url.path, url.opaque_path);
     url.query = encode_suffix(&url.query, true, is_special(&url.scheme));
     url.fragment = encode_suffix(&url.fragment, false, false);
@@ -338,19 +339,38 @@ fn normalize_path(path: &str) -> String {
 /// Opaque paths escape only C0 controls and bytes above ASCII '~'.
 /// Hierarchical paths additionally escape punctuation from the path percent-encode set.
 fn encode_path(path: String, opaque: bool) -> String {
-    let needs_escape = |byte: u8| {
-        !(0x20..=0x7e).contains(&byte)
-            || (!opaque
-                && matches!(
-                    byte,
-                    b' ' | b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
-                ))
-    };
-    if !path.bytes().any(needs_escape) {
-        return path;
+    percent_encode(path, |byte| {
+        if opaque {
+            !(0x20..=0x7e).contains(&byte)
+        } else {
+            path_byte_needs_escape(byte)
+        }
+    })
+}
+
+fn path_byte_needs_escape(byte: u8) -> bool {
+    !(0x21..=0x7e).contains(&byte)
+        || matches!(
+            byte,
+            b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
+        )
+}
+
+/// The URL Standard's userinfo percent-encode set extends the path set. The authority
+/// has already been split at its last '@' and the first ':' within the credentials.
+fn encode_userinfo(value: String) -> String {
+    percent_encode(value, |byte| {
+        path_byte_needs_escape(byte)
+            || matches!(byte, b'/' | b':' | b';' | b'=' | b'@' | b'['..=b']' | b'|')
+    })
+}
+
+fn percent_encode(value: String, needs_escape: impl Fn(u8) -> bool + Copy) -> String {
+    if !value.bytes().any(needs_escape) {
+        return value;
     }
-    let mut out = String::with_capacity(path.len());
-    for byte in path.bytes() {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
         if needs_escape(byte) {
             out.push_str(&format!("%{byte:02X}"));
         } else {

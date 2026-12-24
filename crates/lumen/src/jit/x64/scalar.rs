@@ -119,6 +119,21 @@ fn end(source: &Source<'_>, start: usize, allow_calls: bool, copies: bool) -> Op
                     read = Some(pc);
                 }
             }
+            Op::GetProp(..) if pc > start && matches!(ops[pc - 1], Op::LoadName(..)) => {
+                floor = names.pop()?.0;
+                depth += 1;
+                operators += 1;
+            }
+            Op::SetPropDrop(..)
+                if names.len() == 1
+                    && !names[0].1
+                    && floor == 0
+                    && depth == 1
+                    && calls == 0
+                    && source.site(pc).cache != 0 =>
+            {
+                return Some(pc)
+            }
             Op::SetElem | Op::SetElemDrop
                 if names.len() == 1 && !names[0].1 && floor == 0 && depth == 2 && calls == 0 =>
             {
@@ -144,6 +159,28 @@ pub(super) fn owner(a: &mut Asm, binding: usize, borrow: usize, miss: usize) {
     a.bytes(&[0xff, 0xd0, 0x48, 0x85, 0xc0]);
     a.jcc(0x84, miss);
     a.bytes(&[0x49, 0x89, 0xc2]);
+}
+
+// Reuse the binding, never the field value. Stores can alias other
+// receivers, but only replace numbers and cannot change an object binding.
+// The numeric call convention takes xmm6 and xmm7 back at each call.
+fn field_owner(
+    a: &mut Asm,
+    roots: &mut [Option<u32>; 2],
+    name: u32,
+    binding: usize,
+    borrow: usize,
+    miss: usize,
+) {
+    if let Some(i) = roots.iter().position(|r| *r == Some(name)) {
+        a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xc2 | (6 + i as u8) << 3]); // r10 = root
+        return;
+    }
+    owner(a, binding, borrow, miss);
+    if let Some(i) = roots.iter().position(Option::is_none) {
+        roots[i] = Some(name);
+        a.bytes(&[0x66, 0x49, 0x0f, 0x6e, 0xc2 | (6 + i as u8) << 3]);
+    }
 }
 
 pub(super) fn read(
@@ -190,7 +227,7 @@ fn store_index(ops: &[Op], start: usize, last: usize) -> Option<usize> {
     for pos in (start + 1..last).rev() {
         match ops[pos] {
             Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..) => needed -= 1,
-            Op::Neg => {}
+            Op::Neg | Op::GetProp(..) => {}
             // A binary operator or GetElem consumes two inputs.
             _ => needed += 1,
         }
@@ -249,6 +286,8 @@ pub(super) fn emit(
     let ops = source.jit_ops();
     let mut start = pc;
     let mut view = None;
+    let mut roots = [None; 2];
+    let offsets = super::prop_probe_offsets(layout)?;
     let mut known = region.map(|r| r.views.clone()).unwrap_or_default();
     let mut numeric = region.map(|r| r.numbers.clone()).unwrap_or_default();
     let mut previous = None;
@@ -270,7 +309,10 @@ pub(super) fn emit(
         ) else {
             break;
         };
-        if last + 1 >= pcs.len() {
+        if last + 1 >= pcs.len()
+            || (matches!(ops[last], Op::SetPropDrop(..))
+                && layout.entry_writable != layout.entry_accessor)
+        {
             break;
         }
         if region.is_some()
@@ -308,6 +350,7 @@ pub(super) fn emit(
                     names.push((name, site))
                 }
                 Op::CallWithThis(1, _) => {
+                    roots = [None; 2];
                     let (name, site) = names.pop().unwrap();
                     let cached = region.is_some_and(|r| r.callee == Some(name));
                     if !cached {
@@ -321,6 +364,23 @@ pub(super) fn emit(
                     }
                     stack[depth as usize - 1] = 0;
                     view = None;
+                }
+                Op::GetProp(..) => {
+                    let (name, site) = names.pop().unwrap();
+                    field_owner(a, &mut roots, name, site.cache, borrow, miss);
+                    view = None;
+                    a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = borrowed receiver
+                    super::numeric_call::field(
+                        a,
+                        layout,
+                        offsets,
+                        source.site(pos).cache,
+                        None,
+                        depth,
+                        miss,
+                    );
+                    stack[depth as usize] = 0;
+                    depth += 1;
                 }
                 Op::GetElem => {
                     let (name, site) = names.pop().unwrap();
@@ -405,7 +465,7 @@ pub(super) fn emit(
                     stack[0] = 32;
                     break;
                 }
-                Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop => break,
+                Op::StoreLocal(_) | Op::SetElem | Op::SetElemDrop | Op::SetPropDrop(..) => break,
                 Op::LoadLocal(slot) => {
                     stack[depth as usize] = widths.get(slot as usize).copied().unwrap_or(0);
                     let off = i32::from(slot) * 16;
@@ -626,6 +686,20 @@ pub(super) fn emit(
                 a.store_pair_r13(0);
                 a.add_sp(16);
             }
+            Op::SetPropDrop(..) => {
+                let (name, site) = names.pop().unwrap();
+                field_owner(a, &mut roots, name, site.cache, borrow, miss);
+                view = None;
+                super::numeric_store::destination(
+                    a,
+                    layout,
+                    offsets,
+                    source.site(last).cache,
+                    miss,
+                );
+                super::array_loop::canonicalize(a, 0);
+                a.mem(&[0x49, 0x89], 0x90, offsets[9]);
+            }
             Op::SetElem | Op::SetElemDrop => {
                 let (name, site) = names.pop().unwrap();
                 let binding = site.cache;
@@ -674,7 +748,11 @@ pub(super) fn emit(
         start = last + 1;
         if !matches!(
             ops[last],
-            Op::StoreLocal(_) | Op::SetElemDrop | Op::JumpIfFalse(_)
+            Op::StoreLocal(_)
+                | Op::SetElemDrop
+                | Op::SetPropDrop(..)
+                | Op::JumpIfFalse(_)
+                | Op::GetElem
         ) {
             break;
         }
@@ -845,5 +923,51 @@ mod tests {
             }
         };
         assert_eq!(run(Tier::Jit), run(Tier::Interp));
+    }
+}
+
+#[test]
+fn named_fields_and_element_runs_exit_at_the_failing_expression() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let script = r#"
+        let a = new Float32Array(4), p = {x:1,y:2}, t = {x:3,y:4};
+        function copy(i) {
+            p.x = p.x * 2 + t.x;
+            p.y = p.y + t.x;
+            a[i] = p.x;
+            a[i+1] = p.y;
+            return pair(a[i], a[i+1]);
+        }
+        function pair(x,y){ return x + "," + y; }
+        for (let j=0; j<400; j++) {
+            p.x=1; p.y=2;
+            if (copy(1)!=="5,5") throw "warm";
+        }
+        t = p;
+        if (copy(0)!=="15,20") throw "alias";
+        const old = a;
+        let reads = 0;
+        Object.defineProperty(p,"y",{
+            get(){ reads++; a = new Float32Array([11,12]); return 7; },
+            set(v){ if (v!==52) throw v; }
+        });
+        if (copy(0)!=="11,12" || reads!==2 || old[1]!==20) throw "rebind";
+        let log = [];
+        p = {x:1,y:2}; t = {x:3};
+        a = new Proxy({}, {
+            set(o,k,v){ log.push(k,v); o[k]=v; return true; },
+            get(o,k){ log.push(k); return o[k]; }
+        });
+        copy(2);
+        log.join()
+    "#;
+    for tier in [Tier::Interp, Tier::Jit] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(8);
+        match e.eval(script, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "2,5,3,5,2,3"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
     }
 }
