@@ -2,7 +2,7 @@
 //! options, roundingMode, roundingPriority and trailingZeroDisplay round the number first,
 //! roundingIncrement is read but not applied).
 
-use super::numberformat::{round_fraction_dec, round_priority, round_significant_dec};
+use super::numberformat::{round_fraction_dec, round_priority, round_significant_dec, ExactDec};
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
     resolve_locale,
@@ -214,13 +214,18 @@ fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
 /// NumberFormat does, and trailingZeroDisplay "stripIfInteger" drops the fraction digits of a
 /// rounded whole number. The rules' `type` picks the cardinal or ordinal rules.
 fn resolve_plural(o: &Gc, input: Input) -> &'static str {
-    let x = match &input {
-        Input::Number(n) => *n,
-        Input::Integer(s) => s.parse().unwrap_or(f64::INFINITY),
+    let integer = matches!(input, Input::Integer(_));
+    let (x, negative) = match input {
+        Input::Number(n) if !n.is_finite() => return "other",
+        Input::Number(n) => (ExactDec::from_f64(n), n.is_sign_negative()),
+        Input::Integer(s) => (
+            ExactDec {
+                int: s.trim_start_matches('-').to_owned(),
+                frac: String::new(),
+            },
+            s.starts_with('-'),
+        ),
     };
-    if matches!(input, Input::Number(_)) && !x.is_finite() {
-        return "other";
-    }
     let get = |k: &str| o.borrow().props.get(k).map(|p| p.value());
     let num = |k: &str| match get(k) {
         Some(Value::Num(n)) => Some(n as u32),
@@ -237,29 +242,20 @@ fn resolve_plural(o: &Gc, input: Input) -> &'static str {
     let min_frac = num("__pr_minfrac").unwrap_or(0);
     let max_frac = num("__pr_maxfrac").unwrap_or(3);
     let priority = text("__pr_roundingpriority");
-    let integer = match &input {
-        Input::Integer(s) => Some(s.trim_start_matches('-')),
-        _ => None,
+    let mut digits = match (num("__pr_minsig"), num("__pr_maxsig")) {
+        (Some(min_sig), Some(max_sig))
+            if priority == "morePrecision" || priority == "lessPrecision" =>
+        {
+            let more = priority == "morePrecision";
+            round_priority(
+                &x, negative, min_sig, max_sig, min_frac, max_frac, 1, &mode, more,
+            )
+        }
+        (Some(min_sig), Some(max_sig)) => {
+            round_significant_dec(&x, negative, max_sig, min_sig, &mode)
+        }
+        _ => round_fraction_dec(&x, negative, min_frac, max_frac, 1, &mode),
     };
-    let mut digits =
-        if let Some(int) = integer.filter(|_| !x.is_finite() || num("__pr_maxsig").is_none()) {
-            if min_frac == 0 {
-                int.to_owned()
-            } else {
-                format!("{int}.{}", "0".repeat(min_frac as usize))
-            }
-        } else {
-            match (num("__pr_minsig"), num("__pr_maxsig")) {
-                (Some(min_sig), Some(max_sig))
-                    if priority == "morePrecision" || priority == "lessPrecision" =>
-                {
-                    let more = priority == "morePrecision";
-                    round_priority(x, min_sig, max_sig, min_frac, max_frac, 1, &mode, more)
-                }
-                (Some(min_sig), Some(max_sig)) => round_significant_dec(x, max_sig, min_sig, &mode),
-                _ => round_fraction_dec(x, min_frac, max_frac, 1, &mode),
-            }
-        };
     if text("__pr_trailingzero") == "stripIfInteger" {
         if let Some((int, frac)) = digits.split_once('.') {
             if frac.bytes().all(|c| c == b'0') {
@@ -269,7 +265,7 @@ fn resolve_plural(o: &Gc, input: Input) -> &'static str {
     }
     let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
     let mut operands = data::PluralOperands::from_digits(int, frac, 0);
-    if integer.is_some() {
+    if integer {
         // Retain the low decimal digits exactly for modulo rules on large integers.
         let tail = &int[int.len().saturating_sub(18)..];
         operands.i = tail.parse::<u64>().unwrap_or(0)
