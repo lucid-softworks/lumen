@@ -51,13 +51,34 @@ fn iterator_helpers_hide_their_state() {
             same(name + drain(make()), name + expected);
             for (const key of ['__ih_done', '__ih_running', '__zip_finished', '__zip_running']) delete Iterator.prototype[key];
 
+            // No property key reaches the state, whatever it contains.
+            const defined = make();
+            for (const slot of ['ih_done', 'ih_kind', 'ih_next', 'ih_src', 'ih_count', 'ih_running', 'cc_idx',
+                                'zip_finished', 'zip_iters', 'zip_running', 'wrap_iter', 'wrap_next']) {
+                for (const key of [slot, '__' + slot, '#' + slot, '#' + String.fromCharCode(0) + slot]) {
+                    Object.defineProperty(defined, key, { value: true });
+                    same(defined[key], true);
+                }
+            }
+            same(name + drain(defined), name + expected);
+
             // Freezing an iterator does not stop it.
             const frozen = Object.freeze(make());
             same(Object.isFrozen(frozen), true);
             same(name + drain(frozen), name + expected);
             same(Object.isFrozen(Object.preventExtensions(make())), true);
         }
-        same(Reflect.ownKeys(Iterator.from(plain)).length, 0);
+        const wrapped = Iterator.from(plain);
+        same(Reflect.ownKeys(wrapped).length, 0);
+        for (const slot of ['wrap_iter', 'wrap_next']) {
+            Object.defineProperty(wrapped, '#' + String.fromCharCode(0) + slot, { value: true });
+        }
+        same(wrapped.next().value, 1);
+
+        // A long chain of helpers is released without recursion.
+        let chain = list();
+        for (let k = 0; k < 100000; k++) chain = chain.take(1);
+        chain = null;
 
         // Every helper runs the shared prototype methods, which still reject other receivers.
         const proto = Object.getPrototypeOf(list().map(x => x));
