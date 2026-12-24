@@ -439,6 +439,12 @@ for measured build times, memory costs, validation limits, and reproduction comm
 
 ## Conformance
 
+The `test262-runner` requires a Unix host, even though the engine and CLI also
+run on native Windows. It uses Unix process IDs to track worker lifetimes and
+starts workers through `/bin/sh` to set their address-space limit where supported.
+On Windows, run the commands below inside a Linux distribution under WSL with
+a Linux Rust toolchain, not a Windows Rust toolchain from Git Bash.
+
 ```sh
 scripts/test262-clone.sh    # one-time: clone the suite into ./test262
 scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
