@@ -49,6 +49,15 @@ fn currency_placement_and_minimum_grouping() {
         same(new Intl.NumberFormat('es', eur).formatToParts(-1234.5)
             .map(p => p.type).join(),
             'minusSign,integer,decimal,fraction,literal,currency');
+
+        // Compact amounts place the currency by region in both the text and the parts.
+        for (const locale of ['es-ES', 'it', 'es-MX', 'es-419']) {
+            const compact = new Intl.NumberFormat(locale, {...eur, notation: 'compact'});
+            const parts = compact.formatToParts(1500000);
+            const after = locale === 'es-ES' || locale === 'it';
+            same(parts.at(after ? -1 : 0).type, 'currency');
+            same(parts.map(p => p.value).join(''), compact.format(1500000));
+        }
         'ok'
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
