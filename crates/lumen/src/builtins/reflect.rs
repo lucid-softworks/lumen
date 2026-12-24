@@ -87,20 +87,14 @@ pub(super) fn install_reflect(it: &mut Interp) {
         Ok(Value::Bool(ab(i.js_has_property(&target, &key))?))
     });
     it.def_method(&r, "getOwnPropertyDescriptor", 2, |i, _t, a| {
-        let o = match arg(a, 0) {
-            Value::Obj(o) => {
-                let key = ab(i.to_property_key(&arg(a, 1)))?;
-                ab(i.defer_trigger(&o, Some(&key)))?;
-                o
-            }
-            _ => {
-                return Err(i.make_error(
-                    "TypeError",
-                    "Reflect.getOwnPropertyDescriptor on non-object",
-                ));
-            }
+        let Value::Obj(o) = arg(a, 0) else {
+            return Err(i.make_error(
+                "TypeError",
+                "Reflect.getOwnPropertyDescriptor on non-object",
+            ));
         };
         let key = ab(i.to_property_key(&arg(a, 1)))?;
+        ab(i.defer_trigger(&o, Some(&key)))?;
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
         }
