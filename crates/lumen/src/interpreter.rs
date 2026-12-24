@@ -359,6 +359,21 @@ pub struct Scope {
     pub lexical_names: ScopeNames,
 }
 
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let mut next = self.parent.take();
+        while let Some(env) = next {
+            match Rc::try_unwrap(env) {
+                Ok(cell) => {
+                    let mut scope = cell.into_inner();
+                    next = scope.parent.take();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// Lexical-name bookkeeping is only populated by direct eval, but every call allocates a scope.
 /// Keep the common empty case to one nullable pointer and materialize the Vec on first use.
 #[derive(Default)]
