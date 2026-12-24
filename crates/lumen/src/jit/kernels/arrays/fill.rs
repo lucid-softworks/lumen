@@ -318,7 +318,7 @@ fn split(start: usize, end: usize, f: impl Fn(usize, usize) + Sync) {
         for _ in 1..workers {
             if std::thread::Builder::new()
                 .stack_size(128 * 1024)
-                .spawn_scoped(scope, &run)
+                .spawn_scoped(scope, run)
                 .is_err()
             {
                 break;

@@ -12,7 +12,7 @@
 //! armed per listener. Its completion re-arms the listener before dispatching to JS.
 //!
 //! ## Limitations
-//! - **Keep-alive**: every response is `Connection: close`; one request per connection.
+//! - **Keep-alive**: requires explicit negotiation and unambiguous body framing.
 //! - **Streaming**: request and response bodies are fully buffered (no chunked *response*
 //!   output, no backpressure) — same limitation the fetch client / body streams have today.
 //! - **No HTTP/2, no `Expect: 100-continue`, no trailers on responses, no `Date` header**
@@ -20,7 +20,7 @@
 //!   STOP-AND-FLAG as the client: TLS can't be built on std alone).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,6 +62,7 @@ struct TrackedSocket {
     sockets: Arc<Mutex<LiveSockets>>,
     server: u64,
     id: u64,
+    pending: Option<Vec<u8>>,
 }
 
 impl TrackedSocket {
@@ -79,6 +80,7 @@ impl TrackedSocket {
             sockets: Arc::clone(sockets),
             server,
             id,
+            pending: None,
         })
     }
 }
@@ -151,6 +153,10 @@ struct AcceptTaskResult {
     outcome: AcceptOutcome,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Pass the accepted request inline without an allocation per connection"
+)]
 enum AcceptOutcome {
     /// A parsed request plus the still-open socket to answer on.
     Request(Accepted),
@@ -278,7 +284,10 @@ pub(crate) fn op_server_respond(
         .expect("server registry")
         .dispatched
         .remove(&conn_id);
-    let bytes = build_response(status, &status_text, &headers, &body);
+    let reusable = tracked.as_ref().is_some_and(|t| t.pending.is_some())
+        && status >= 200
+        && allows_reuse(&headers, body.len());
+    let bytes = build_response(status, &status_text, &headers, &body, reusable);
 
     let id = ctx
         .host_mut::<TaskRegistry>()
@@ -297,8 +306,14 @@ pub(crate) fn op_server_respond(
         .writers
         .get_or_insert_with(|| spawn.worker_pool(2));
     writers.spawn_blocking(id, move || {
-        let _tracked = tracked;
-        Box::new(write_all_and_close(stream, &bytes))
+        Box::new(write_response(&stream, &bytes).map(|()| {
+            if reusable {
+                tracked.map(|tracked| (stream, tracked))
+            } else {
+                let _ = stream.shutdown(Shutdown::Both);
+                None
+            }
+        }))
     });
 
     Ok(Value::Undefined)
@@ -444,6 +459,14 @@ fn decode_accept(
         arm_accept(ctx, server_id, listener, closed, local_addr, dispatch);
     }
 
+    dispatch_request(ctx, server_id, accepted)
+}
+
+fn dispatch_request(
+    ctx: &mut Ctx,
+    server_id: u64,
+    accepted: Accepted,
+) -> Result<Vec<Value>, Value> {
     if accepted.tracked.was_closed() {
         // A force-close happened after parsing but before JS dispatch.
         return Ok(vec![Value::Num(server_id as f64), Value::Num(-2.0)]);
@@ -489,15 +512,83 @@ fn decode_write(
     payload: Box<dyn std::any::Any + Send>,
 ) -> Result<Vec<Value>, Value> {
     match *payload
-        .downcast::<Result<(), String>>()
+        .downcast::<Result<Option<(TcpStream, TrackedSocket)>, String>>()
         .expect("write payload")
     {
-        Ok(()) => Ok(vec![]),
+        Ok(socket) => {
+            if let Some((stream, tracked)) = socket {
+                arm_next_request(ctx, stream, tracked);
+            }
+            Ok(vec![])
+        }
         Err(message) => Err(ctx.make_error("Error", message)),
     }
 }
 
 // ---- helpers ----------------------------------------------------------------------------------
+
+// Wait off the writer pool so idle connections cannot stall unrelated responses.
+// The listener already has a pending accept. This completion only dispatches.
+fn arm_next_request(ctx: &mut Ctx, stream: TcpStream, mut tracked: TrackedSocket) {
+    let server_id = tracked.server;
+    let Some(server) = ctx
+        .host_mut::<ServerRegistry>()
+        .and_then(|reg| reg.servers.get(&server_id))
+    else {
+        return;
+    };
+    if server.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    let dispatch = server.dispatch.clone();
+    let host = server.local_addr.to_string();
+    let tasks = ctx.host_mut::<TaskRegistry>().expect("task registry");
+    let id = tasks.register(dispatch, None, decode_next_request);
+    tasks.set_unref(id);
+    let spawn = ctx
+        .op_state()
+        .get::<CompletionSender>()
+        .expect("completion sender")
+        .clone();
+    spawn.run_blocking(id, move || {
+        let accepted = (|| {
+            let peer = stream.peer_addr().ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let (method, url, headers, body, head) =
+                read_request(&stream, &host, &mut tracked).ok()?;
+            Some(Accepted {
+                stream,
+                tracked,
+                peer,
+                method,
+                url,
+                headers,
+                body,
+                head,
+            })
+        })();
+        Box::new((server_id, accepted))
+    });
+}
+
+fn decode_next_request(
+    ctx: &mut Ctx,
+    payload: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    let (id, request) = *payload
+        .downcast::<(u64, Option<Accepted>)>()
+        .expect("next request");
+    if let Some(request) = request {
+        if ctx
+            .host_mut::<ServerRegistry>()
+            .and_then(|reg| reg.servers.get(&id))
+            .is_some_and(|server| !server.closed.load(Ordering::SeqCst))
+        {
+            return dispatch_request(ctx, id, request);
+        }
+    }
+    Ok(vec![Value::Num(id as f64), Value::Num(-2.0)])
+}
 
 /// Register a fresh accept task (its `on_ok` is `dispatch`) and spawn it off the loop thread.
 fn arm_accept(
@@ -555,14 +646,14 @@ fn accept_one(
             Ok(pair) => pair,
             Err(_) => return AcceptOutcome::Closed,
         };
-        let Ok(tracked) = TrackedSocket::new(sockets, server_id, &stream) else {
+        let Ok(mut tracked) = TrackedSocket::new(sockets, server_id, &stream) else {
             continue;
         };
         if closed.load(Ordering::SeqCst) {
             return AcceptOutcome::Closed; // woken by close()'s throwaway connection
         }
         stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-        match read_request(&stream, fallback_host) {
+        match read_request(&stream, fallback_host, &mut tracked) {
             Ok((method, url, headers, body, head)) => {
                 return AcceptOutcome::Request(Accepted {
                     stream,
@@ -605,8 +696,10 @@ const INVALID_HEADER_TOKEN: &str = "Invalid header token";
 fn read_request(
     stream: &TcpStream,
     fallback_host: &str,
+    tracked: &mut TrackedSocket,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>, Vec<u8>), String> {
-    let mut reader = BufReader::new(stream);
+    let prefix = tracked.pending.take().unwrap_or_default();
+    let mut reader = BufReader::new(prefix.as_slice().chain(stream));
 
     let mut request_line = String::new();
     let n = reader
@@ -657,7 +750,10 @@ fn read_request(
         if value.contains(['\0', '\r']) {
             return Err(INVALID_HEADER_TOKEN.into());
         }
-        headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
+        headers.push((
+            name.to_string(),
+            value.trim_matches([' ', '\t']).to_string(),
+        ));
     }
 
     let host = match header(&headers, "host") {
@@ -678,6 +774,20 @@ fn read_request(
     };
 
     let body = read_request_body(&mut reader, &headers, &method)?;
+    // Bound concurrent readers per server. A response beyond the limit closes normally.
+    if version == "HTTP/1.1"
+        && method != "CONNECT"
+        && allows_reuse(&headers, body.len())
+        && tracked
+            .sockets
+            .lock()
+            .expect("socket registry")
+            .by_server
+            .get(&tracked.server)
+            .is_some_and(|sockets| sockets.len() <= 64)
+    {
+        tracked.pending = Some(reader.buffer().to_vec());
+    }
     // Preserve any bytes already read past the upgrade headers for the new protocol.
     Ok((
         method.to_ascii_uppercase(),
@@ -710,6 +820,30 @@ fn read_request_body(
     }
 }
 
+// Reusing a socket with unconsumed body bytes would parse them as another request.
+fn allows_reuse(headers: &[(String, String)], len: usize) -> bool {
+    let mut keep_alive = false;
+    let mut length = None;
+    for (key, value) in headers {
+        if key.eq_ignore_ascii_case("connection") {
+            if !value.eq_ignore_ascii_case("keep-alive") {
+                return false;
+            }
+            keep_alive = true;
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("upgrade")
+        {
+            return false;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || value.parse::<usize>() != Ok(len) {
+                return false;
+            }
+            length = Some(len);
+        }
+    }
+    keep_alive
+}
+
 /// Serialize a response. We own `Connection`/`Transfer-Encoding` and add `Content-Length` and a
 /// `Server` header when the handler didn't set them; everything else the handler chose passes
 /// through verbatim.
@@ -718,6 +852,7 @@ fn build_response(
     status_text: &str,
     headers: &[(String, String)],
     body: &[u8],
+    reusable: bool,
 ) -> Vec<u8> {
     let reason = if status_text.is_empty() {
         reason_phrase(status)
@@ -744,7 +879,11 @@ fn build_response(
             concat!("Server: lumen/", env!("CARGO_PKG_VERSION"), "\r\n").as_bytes(),
         );
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if reusable {
+        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
     out.extend_from_slice(body);
     out
 }
@@ -763,16 +902,14 @@ fn write_simple(stream: &TcpStream, status: u16, reason: &str, body: &[u8]) -> s
     Ok(())
 }
 
-fn write_all_and_close(stream: TcpStream, bytes: &[u8]) -> Result<(), String> {
+fn write_response(stream: &TcpStream, bytes: &[u8]) -> Result<(), String> {
     stream
         .set_write_timeout(Some(READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    let mut s = &stream;
+    let mut s = stream;
     s.write_all(bytes)
         .map_err(|e| format!("response write: {e}"))?;
-    s.flush().ok();
-    let _ = stream.shutdown(Shutdown::Both);
-    Ok(())
+    s.flush().map_err(|e| e.to_string())
 }
 
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {

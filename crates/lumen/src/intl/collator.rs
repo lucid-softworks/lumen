@@ -1,8 +1,8 @@
 //! `Intl.Collator` (a locale-independent case-aware comparison; option surface complete).
 
 use super::service::{
-    brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
-    resolve_locale,
+    brand_slot, collation_language, get_option, install_matching_locales, instance_proto,
+    read_locale_matcher, resolve_matching,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
@@ -10,7 +10,7 @@ use crate::value::{set_builtin, set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "Collator", 0, construct);
-    install_supported_locales(it, &ctor);
+    install_matching_locales(it, &ctor, collation_language);
     it.def_method(&proto, "resolvedOptions", 0, resolved_options);
     install_compare_getter(it, &proto);
 }
@@ -40,7 +40,13 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let options = coerce_options(i, &arg(a, 1))?;
     let usage = get_option(i, &options, "usage", &["sort", "search"], Some("sort"))?.unwrap();
     read_locale_matcher(i, &options)?;
-    let collation_opt = get_option(i, &options, "collation", &[], None)?;
+    let mut collation_opt = get_option(i, &options, "collation", &[], None)?;
+    if let Some(c) = &mut collation_opt {
+        if !super::locale::valid_type(c) {
+            return Err(i.make_error("RangeError", format!("invalid collation: {c}")));
+        }
+        c.make_ascii_lowercase();
+    }
     let numeric = {
         let v = ab(i.get_member(&options, "numeric"))?;
         if matches!(v, Value::Undefined) {
@@ -66,7 +72,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
             Some(i.to_boolean(&v))
         }
     };
-    let resolved = resolve_locale(i, &requested, &["co", "kn", "kf"]);
+    let resolved = resolve_matching(&requested, &["co", "kn", "kf"], collation_language);
     // ignorePunctuation defaults per locale: the dictionary-ordered locales (Thai) default to true.
     let ignore_punct =
         ignore_punct_opt.unwrap_or_else(|| resolved.locale.split('-').next() == Some("th"));
@@ -188,6 +194,7 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
     let opts = CollateOpts {
+        kurdish: get("__co_locale").split('-').next() == Some("ku"),
         sensitivity: get("__co_sensitivity"),
         numeric: getb("__co_numeric"),
         ignore_punct: getb("__co_ignorepunct"),
@@ -208,6 +215,7 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
 }
 
 struct CollateOpts {
+    kurdish: bool,
     sensitivity: String,
     numeric: bool,
     ignore_punct: bool,
@@ -267,6 +275,25 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
             marks: Vec::new(),
             upper,
         });
+    }
+    if opts.kurdish {
+        // Kurdish treats ç, ê, î, ş and û as separate primary letters.
+        // Leave ASCII digit weights intact for numeric collation.
+        for el in &mut els {
+            if el.prim < 0x61 {
+                continue;
+            }
+            let mark = match el.prim {
+                0x63 | 0x73 => Some(0x327),
+                0x65 | 0x69 | 0x75 => Some(0x302),
+                _ => None,
+            };
+            el.prim *= 2;
+            if let Some(index) = el.marks.iter().position(|m| Some(*m) == mark) {
+                el.marks.remove(index);
+                el.prim += 1;
+            }
+        }
     }
     els
 }

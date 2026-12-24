@@ -98,6 +98,7 @@ impl Chunk {
             .find(|(index, _)| *index == target)
             .map(|(_, guard)| guard)
     }
+    #[cfg(any(test, lumen_arm64))]
     pub(crate) fn has_inline_closures(&self) -> bool {
         self.inline_frames
             .as_ref()
@@ -120,6 +121,7 @@ impl Chunk {
             .map_or(interp.strict, |frame| frame.strict)
     }
 
+    #[cfg(any(test, lumen_arm64))]
     pub(crate) fn has_inline_frames(&self) -> bool {
         self.inline_frames.is_some()
     }

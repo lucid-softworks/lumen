@@ -66,7 +66,8 @@ impl Engine {
         }
         let mut expressions = expressions.into_iter().peekable();
         let (body, tokens) =
-            parse_module_items(src, tokens, private, None, Some(&mut ranges)).map_err(error)?;
+            parse_module_items(src, tokens, private, None, Some(&mut ranges), None, false)
+                .map_err(error)?;
         let h = &helper;
         let mut deps = Vec::new();
         let mut lazy = Vec::new();

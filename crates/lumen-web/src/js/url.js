@@ -48,6 +48,7 @@ function searchParamsIterator(params, kind) {
 
 class URLSearchParams {
   constructor(init = "") {
+    uncloneableObjects.add(this);
     this._list = [];
     this._onchange = null;
     if (typeof init === "string") {
@@ -73,6 +74,9 @@ class URLSearchParams {
           this._list.push(tuple);
         }
       }
+    } else {
+      // The USVString branch uses ToString, which throws for Symbols.
+      this._list = formDecode(`${init}`);
     }
   }
   _changed() {
@@ -147,15 +151,38 @@ class URLSearchParams {
   }
 }
 
+// The schemes whose paths treat a backslash as a slash.
+const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
+
+// Object URLs are scoped to the creating realm. Revoking a URL only
+// removes the lookup, leaving responses already created from it intact.
+const objectURLs = new Map();
+function resolveBlobURL(id) {
+  return objectURLs.get(String(id).split("#", 1)[0]);
+}
+
 class URL {
+  static createObjectURL(blob) {
+    if (!(blob instanceof Blob) || !blob[kBlobBytes]) throw new TypeError("Expected a Blob");
+    const id = "blob:nodedata:" + __crypto.uuid();
+    objectURLs.set(id, blob);
+    return id;
+  }
+  static revokeObjectURL(id) {
+    objectURLs.delete(String(id));
+  }
+  static [Symbol.for("lumen.resolveObjectURL")](id) {
+    return resolveBlobURL(id);
+  }
   constructor(input, base) {
+    uncloneableObjects.add(this);
     this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
     this._searchParams = null;
   }
   _recompose(patch) {
     const c = { ...this._c, ...patch };
     let href = `${c.scheme}:`;
-    if (c.host !== "" || c.scheme === "file") {
+    if (c.host !== "" || c.scheme === "file" || c.path.startsWith("//")) {
       href += "//";
       if (c.username !== "" || c.password !== "") {
         href += c.username;
@@ -207,17 +234,26 @@ class URL {
     return this._c.path;
   }
   set pathname(v) {
-    this._recompose({ path: String(v) });
+    v = String(v);
+    const { scheme, host, path } = this._c;
+    // An opaque path (`mailto:a@b`) cannot be replaced.
+    if (host === "" && scheme !== "file" && !path.startsWith("/")) return;
+    v = v.toWellFormed().replace(/[\t\n\r]/g, "");
+    if (SPECIAL_SCHEMES.has(scheme)) v = v.replace(/\\/g, "/");
+    // The value is only ever a path, so whatever could end it early is encoded: `?`, `#`, and the spaces that parsing
+    // the new URL would trim. These are all the characters that a path can't hold. Existing escapes are kept.
+    v = v.replace(/[^!$-;=@-\]_a-z|~]/gu, encodeURIComponent);
+    this._recompose({ path: v === "" || v.startsWith("/") ? v : `/${v}` });
   }
   get search() {
-    return this._c.query;
+    return this._c.query.length > 1 ? this._c.query : "";
   }
   set search(v) {
     v = String(v);
     this._recompose({ query: v === "" || v.startsWith("?") ? v : `?${v}` });
   }
   get hash() {
-    return this._c.fragment;
+    return this._c.fragment.length > 1 ? this._c.fragment : "";
   }
   set hash(v) {
     v = String(v);

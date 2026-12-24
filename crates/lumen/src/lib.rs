@@ -28,6 +28,7 @@ mod builtins;
 pub mod bytecode;
 mod compile_cache;
 mod coroutine;
+mod diagnostics;
 mod eval;
 pub mod execution;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
@@ -46,6 +47,7 @@ mod jit;
 mod jit_ir;
 mod jstr;
 mod lexer;
+pub use lexer::is_qualified_name;
 mod lstr;
 mod modules;
 #[cfg(feature = "embed")]
@@ -189,8 +191,39 @@ impl Engine {
     /// Parse and run `src`. `strict` forces strict mode (used for the test262 strict variant); a
     /// `"use strict"` directive in the source also enables it.
     pub fn eval(&mut self, src: &str, strict: bool) -> Result<Completion, ParseError> {
-        let body = parser::parse_script(src, strict).map_err(|e| ParseError {
-            message: e.message,
+        self.eval_script(src, strict, None)
+    }
+
+    /// Enable CLI diagnostics for subsequently loaded modules and CommonJS files.
+    pub fn enable_file_diagnostics(&mut self) {
+        self.interp.file_diagnostics = true;
+    }
+
+    /// Run a script with source context in parse errors and uncaught completions.
+    pub fn eval_file(&mut self, src: &str, path: &str) -> Result<Completion, ParseError> {
+        let mut locations = diagnostics::Locations::new(path, src, 0, src.len());
+        self.eval_script(src, false, Some(&mut locations))
+    }
+
+    fn eval_script(
+        &mut self,
+        src: &str,
+        strict: bool,
+        mut locations: Option<&mut diagnostics::Locations>,
+    ) -> Result<Completion, ParseError> {
+        let body = parser::parse_script_with_locations(
+            src,
+            strict,
+            false,
+            false,
+            &[],
+            locations.as_deref_mut(),
+        )
+        .map_err(|e| ParseError {
+            message: match &locations {
+                Some(locations) => format!("{}{}", e.message, locations.syntax(&e)),
+                None => e.message,
+            },
             line: e.line,
             at_eof: e.at_eof,
         })?;
@@ -200,7 +233,7 @@ impl Engine {
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"
         );
         self.interp.strict = strict || directive_strict;
-        let result = self.interp.run_program(&body);
+        let result = self.interp.run_script(&body, None, locations.as_deref());
         // Run queued promise reactions (the microtask checkpoint after the script).
         if !self.interp.is_interrupted() {
             self.interp.finish_agent_turn();
@@ -365,13 +398,14 @@ impl Engine {
             }
             Ok(v) => self.render(&v),
         };
-        let message = match &thrown {
+        let mut message = match &thrown {
             Value::Obj(_) => match self.interp.get_member(&thrown, "message") {
                 Ok(Value::Undefined) | Err(_) => String::new(),
                 Ok(v) => self.render(&v),
             },
             other => self.render(other),
         };
+        self.interp.append_file_diagnostic(&thrown, &mut message);
         Completion::Throw { name, message }
     }
 }
@@ -391,7 +425,7 @@ pub mod embed {
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
     /// [`Ctx::new_native_fn`] when the host function must capture state (N-API callbacks).
-    pub use crate::value::{NativeClosure, NativeFn, Value, WeakObject};
+    pub use crate::value::{HostHandle, NativeClosure, NativeFn, Value, WeakObject};
 }
 
 /// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
@@ -481,14 +515,41 @@ impl Engine {
         args: &[embed::Value],
     ) -> Result<embed::Value, embed::Value> {
         self.interp
-            .call(func.clone(), this, args)
+            .call_callback(func, this, args)
             .map_err(interpreter::abrupt_value)
     }
 
-    /// Drain the microtask (promise-reaction) queue to quiescence.
+    /// The host's event loop settles `Atomics.waitAsync` through [`Engine::settle_async_waits`] and
+    /// [`Engine::next_async_wait_deadline`], so evaluating code does not block on a pending wait.
+    pub fn settle_async_waits_from_host(&mut self) {
+        self.interp.host_settles_async_waits = true;
+    }
+
+    /// When the next `Atomics.waitAsync` runs out of time.
+    pub fn next_async_wait_deadline(&self) -> Option<std::time::Instant> {
+        self.interp
+            .pending_async_waits
+            .iter()
+            .filter_map(|wait| wait.deadline)
+            .min()
+    }
+
+    /// Drain the microtask (promise-reaction) queue to quiescence, including the reactions of
+    /// every `Atomics.waitAsync` that completed.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.settle_async_waits();
         self.interp.kept_targets.borrow_mut().clear();
+    }
+
+    /// Resolve every `Atomics.waitAsync` that completed and run its reactions. `false` if none was.
+    pub fn settle_async_waits(&mut self) -> bool {
+        let mut settled = false;
+        while !self.interp.is_interrupted() && self.interp.settle_async_waits() {
+            settled = true;
+            self.interp.drain_microtasks();
+        }
+        settled
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask
@@ -509,6 +570,24 @@ impl Engine {
         }
         std::mem::take(&mut self.interp.unhandled_rejections)
             .into_values()
+            .map(|entry| (entry.promise, entry.reason))
+            .collect()
+    }
+
+    /// Preserve primitive throw sites when the CLI wraps rejection reasons
+    /// in an UnhandledPromiseRejection error for Node compatibility.
+    #[doc(hidden)]
+    pub fn take_cli_rejections(&mut self) -> Vec<(embed::Value, embed::Value, String)> {
+        if self.interp.unhandled_rejections.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.interp.unhandled_rejections)
+            .into_values()
+            .map(|entry| {
+                let mut suffix = String::new();
+                interpreter::Interp::write_frames(&mut suffix, &entry.primitive_frames, None);
+                (entry.promise, entry.reason, suffix)
+            })
             .collect()
     }
 

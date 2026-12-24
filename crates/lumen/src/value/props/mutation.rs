@@ -387,7 +387,19 @@ fn named_slots_survive_index_creation_and_reinsertion() {
         props.elems.index.get().unwrap().slots.len(),
         INDEX_THRESHOLD + 1
     );
+    assert!(props.get_keyed("field1").is_some());
+    assert_eq!(props.elems.index.get().unwrap().hint.get(), 1);
+    props
+        .get_keyed_mut("field1")
+        .unwrap()
+        .set_value(Value::Null);
+    assert!(matches!(props.get("field1").unwrap().value(), Value::Null));
     assert!(props.remove("field1"));
+    assert!(props.get_keyed_mut("field1").is_none());
+    assert!(matches!(
+        props.get("field2").unwrap().value(),
+        Value::Num(2.0)
+    ));
     assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
     props.insert("field1", Property::plain(Value::Bool(false)));
     assert_eq!(props.slot_of("field1"), Some(INDEX_THRESHOLD));

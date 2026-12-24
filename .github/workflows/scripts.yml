@@ -31,7 +31,7 @@ jobs:
             scripts
             .github/maintainer-skills
             crates/lumen/benches
-      - run: node --test scripts/rerun-ci.test.mjs
+      - run: node --test scripts/*.test.mjs
       - name: Run scripts/*.test.sh
         run: |
           shopt -s nullglob

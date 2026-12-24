@@ -18,15 +18,35 @@ If your application must execute untrusted scripts, enforce isolation outside Lu
 
 ## Install
 
-On macOS or Linux, install the nightly runtime with one command.
+Install the nightly runtime on Windows x64 from PowerShell or Command Prompt.
+
+```powershell
+powershell -NoProfile -c "irm https://lumenjs.org/install.ps1 | iex"
+```
+
+On macOS or Linux, run
 
 ```sh
 curl -fsSL https://lumenjs.org/install.sh | bash
 ```
 
-Open a new terminal and run `lumen` for an interactive shell.
+Both installers put `lumen` in `~/.lumen/bin` by default. Restart your terminal and run
+`lumen --version` to check the install or `lumen` to start the interactive shell.
+The Windows installer includes OpenSSL for HTTPS and other TLS features.
 
-On Windows x64, [download the standalone engine](https://github.com/lucid-softworks/lumen/releases/download/nightly/lumen-x86_64-pc-windows-msvc.exe). It runs JavaScript files without runtime APIs such as `Lumen.serve`.
+To install a specific version or roll back, choose a [release](https://github.com/lucid-softworks/lumen/releases)
+with a runtime for your platform. Replace the example version below with that release.
+
+```powershell
+iex "& {$(irm https://lumenjs.org/install.ps1)} -Version 1.2.3"
+```
+
+```sh
+curl -fsSL https://lumenjs.org/install.sh | LUMEN_RELEASE=v1.2.3 bash
+```
+
+Use `-Version nightly` or `LUMEN_RELEASE=nightly` to switch back. Older releases
+without a Windows runtime ZIP can't be installed through PowerShell.
 
 ## Manage npm and JSR packages
 
@@ -86,5 +106,7 @@ Open [localhost on port 3847](http://127.0.0.1:3847) to see the response.
 **We build Lumen from scratch.** From the parser and JIT to the runtime APIs, we implement features ourselves. We don’t accept PRs that add external dependencies. The PR check flags new packages in Cargo and npm manifests and lockfiles, including transitive dependencies.
 
 See the [development guide](docs/development.md) for build instructions, engine internals, conformance tests and benchmarks.
+
+> **Lumen has no official coin or token.** Lucid Softworks has not authorised anyone to launch one on the project’s behalf.
 
 [MIT license](LICENSE)

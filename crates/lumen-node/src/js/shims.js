@@ -9,6 +9,14 @@
 // fires, which is the honest behavior for a runtime that emits no such entries.
 {
   const perf = globalThis.performance;
+  const readMetrics = process[Symbol.for("lumen.loopMetrics")];
+  delete process[Symbol.for("lumen.loopMetrics")];
+  Object.defineProperty(perf, "nodeTiming", { value: {
+    get uvMetricsInfo() {
+      const [loopCount, events, eventsWaiting] = readMetrics();
+      return { loopCount, events, eventsWaiting };
+    },
+  }});
   const now = () => perf.now();
 
   const buffer = []; // all recorded PerformanceEntry objects
@@ -43,13 +51,25 @@
     }
   }
 
+  function missingArgument(name) {
+    const error = new TypeError(`The "${name}" argument must be specified`);
+    error.code = "ERR_MISSING_ARGS";
+    return error;
+  }
+
   class PerformanceObserverEntryList {
     constructor(entries) { this._entries = entries; }
     getEntries() { return this._entries.slice(); }
-    getEntriesByName(name, type) {
-      return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      return this._entries.filter((e) => e.name === name && (type == null || e.entryType === type));
     }
-    getEntriesByType(type) { return this._entries.filter((e) => e.entryType === type); }
+    getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return this._entries.filter((e) => e.entryType === type);
+    }
   }
 
   class PerformanceObserver {
@@ -131,9 +151,17 @@
       }
     };
     perf.getEntries = () => buffer.slice();
-    perf.getEntriesByName = (name, type) =>
-      buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-    perf.getEntriesByType = (type) => buffer.filter((e) => e.entryType === type);
+    perf.getEntriesByName = function getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      if (type !== undefined) type = `${type}`;
+      return buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    };
+    perf.getEntriesByType = function getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return buffer.filter((e) => e.entryType === type);
+    };
     perf.clearResourceTimings = () => {
       for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].entryType === "resource") buffer.splice(i, 1);
     };
@@ -723,16 +751,19 @@ __builtins.set("tty", {
     if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
     return {
       init,
-      enable() { if (init) initHooks.add(this); return this; },
-      disable() { initHooks.delete(this); return this; },
+      enable() { if (init) initHooks.add(this); updateTimerInit(); return this; },
+      disable() { initHooks.delete(this); updateTimerInit(); return this; },
     };
   }
   function notifyInit(id, type, trigger, resource) {
     for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
   }
-  notifyTimerInit = handle => {
-    if (initHooks.size) notifyInit(nextId++, "Timeout", current?._id ?? 0, handle);
-  };
+  function updateTimerInit() {
+    notifyTimerInit = initHooks.size
+      ? handle => notifyInit(nextId++, "Timeout", current?._id ?? 0, handle)
+      : undefined;
+    refreshTimerHooks();
+  }
   function bindContext(fn) {
     if (typeof fn !== "function") return fn;
     const captured = stores;
@@ -748,6 +779,7 @@ __builtins.set("tty", {
       return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
     };
     bindTimerContext = bindContext;
+    refreshTimerHooks();
   };
   const root = {};
   let current = null;
@@ -833,12 +865,19 @@ __builtins.set("tty", {
   };
 
   const toBuf = (input, enc) => (input instanceof Uint8Array ? input : Buffer.from(input, enc));
+  const dictionaryBytes = (options) => {
+    const dict = options?.dictionary;
+    if (dict === undefined) return;
+    if (dict instanceof ArrayBuffer) return new Uint8Array(dict);
+    if (ArrayBuffer.isView(dict)) return new Uint8Array(dict.buffer, dict.byteOffset, dict.byteLength);
+    throw new TypeError("dictionary must be an ArrayBuffer or view");
+  };
   const sync = (fn) => (input) => Buffer.from(fn(toBuf(input)));
   const asyncOf = (syncFn) => (input, opts, cb) => {
     if (typeof opts === "function") cb = opts;
     queueMicrotask(() => {
       try {
-        cb(null, syncFn(input));
+        cb(null, syncFn(input, opts));
       } catch (e) {
         cb(e);
       }
@@ -860,6 +899,7 @@ __builtins.set("tty", {
           constructor(options) {
             super(options);
             this._chunks = [];
+            this._codecOptions = options;
           }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
@@ -867,7 +907,7 @@ __builtins.set("tty", {
           }
           _flush(done) {
             try {
-              this.push(syncFn(Buffer.concat(this._chunks)));
+              this.push(syncFn(Buffer.concat(this._chunks), this._codecOptions));
               done();
             } catch (e) {
               done(e);
@@ -887,7 +927,7 @@ __builtins.set("tty", {
 
   for (const [name, fn] of Object.entries(codecs)) {
     const cap = name[0].toUpperCase() + name.slice(1);
-    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf);
+    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf, dictionaryBytes);
     zlib[`${name}Sync`] = syncFn;
     zlib[name] = asyncOf(syncFn);
     // Gzip / Gunzip / Deflate / Inflate / DeflateRaw / InflateRaw (+ their create* factories).

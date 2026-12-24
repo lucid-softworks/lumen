@@ -11,8 +11,6 @@ fn dv_info(i: &mut Interp, this: &Value) -> Result<(usize, usize, usize, bool), 
         .ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))
 }
 
-/// The DataView's current byte length, or `None` when its buffer is detached or (over a resizable
-/// buffer) the view is now out of bounds.
 /// Read `n` raw bytes of a (possibly shared) buffer.
 fn dv_bytes(i: &Interp, buf: usize, start: usize, n: usize) -> Option<Vec<u8>> {
     if let Some(&id) = i.shared_buffers.get(&buf) {
@@ -44,6 +42,7 @@ fn dv_put(i: &mut Interp, buf: usize, start: usize, bytes: &[u8]) {
     }
 }
 
+/// A valid empty view retains its offset. Only detached or out-of-bounds views return `None`.
 fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> Option<usize> {
     let blen = i.array_buffers.get(&buf)?.len();
     if track {
@@ -64,23 +63,13 @@ fn dv_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Val
 }
 fn dv_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let (buf, off, len, track) = dv_info(i, &this)?;
-    match dv_view_len(i, buf, off, len, track) {
-        Some(l) => Ok(Value::Num(l as f64)),
-        None => Err(i.make_error(
-            "TypeError",
-            "DataView's buffer is detached or out of bounds",
-        )),
-    }
+    let length = dv_view_len(i, buf, off, len, track).unwrap_or(0);
+    Ok(Value::Num(length as f64))
 }
 fn dv_byteoffset_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let (buf, off, len, track) = dv_info(i, &this)?;
-    if dv_view_len(i, buf, off, len, track).is_none() {
-        return Err(i.make_error(
-            "TypeError",
-            "DataView's buffer is detached or out of bounds",
-        ));
-    }
-    Ok(Value::Num(off as f64))
+    let offset = dv_view_len(i, buf, off, len, track).map_or(0, |_| off);
+    Ok(Value::Num(offset as f64))
 }
 
 fn dv_get(i: &mut Interp, this: &Value, args: &[Value], kind: TaKind) -> Result<Value, Value> {
@@ -215,8 +204,7 @@ fn dv_set_big(i: &mut Interp, this: &Value, args: &[Value]) -> Result<Value, Val
 pub(super) fn install_dataview(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("DataView", proto.clone());
-    // buffer / byteLength / byteOffset are brand-checked accessor getters; byteLength/byteOffset
-    // additionally throw if the backing buffer has been detached.
+    // All three accessors require a DataView receiver.
     for (name, getter) in [
         (
             "buffer",

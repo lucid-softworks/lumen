@@ -1,6 +1,6 @@
 //! Single-file application bundles. Resolve modules once by their canonical path.
 //! No application code runs during discovery or emission.
-use crate::{describe_error, esm, esm::js_string_literal as quote, jsx, Engine, Value};
+use crate::{describe_error, esm, esm::js_string_literal as quote, Engine, Value};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ impl Graph {
             source.drain(..source.find(['\n', '\r']).unwrap_or(source.len()));
         }
         if matches!(ext, "jsx" | "tsx") {
-            source = jsx::transform(&source)?;
+            source = esm::transform_jsx(path, &source)?;
         }
         let parse = |src: &str| {
             let cjs = || {

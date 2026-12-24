@@ -32,11 +32,14 @@ pub(crate) fn proto_epoch_ptr() -> *const u32 {
 
 /// Invalidate every property-creation inline cache (see [`PROTO_EPOCH`]).
 pub(crate) fn bump_proto_epoch() {
-    let _ = PROTO_EPOCH.fetch_update(
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-        |v| Some(v.saturating_add(1)),
-    );
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut current = proto_epoch();
+    while current < u32::MAX {
+        match PROTO_EPOCH.compare_exchange_weak(current, current + 1, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// The object-shape (hidden-class) transition tree. A shape id encodes an *ordered sequence of

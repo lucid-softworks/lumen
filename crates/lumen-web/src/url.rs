@@ -1,8 +1,7 @@
 //! A pragmatic WHATWG-URL subset: absolute parsing, relative resolution, special-scheme
-//! default ports, path normalization. Deliberately NOT implemented yet (each is a visible
-//! error, not a wrong answer): IDNA/punycode hosts (non-ASCII hosts are rejected), full
-//! percent-encode sets (existing escapes pass through untouched), file-URL windows drive
-//! quirks.
+//! default ports, path normalization. Not yet implemented: IDNA/punycode hosts
+//! (non-ASCII hosts are rejected), file path percent-encoding (existing escapes pass
+//! through untouched), and some file-URL Windows drive quirks.
 
 /// Parsed components. `port` is `None` when absent or the scheme default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +12,7 @@ pub(crate) struct Url {
     pub host: String,
     pub port: Option<u16>,
     pub path: String,
+    opaque_path: bool,
     pub query: String,    // includes leading '?' when non-empty
     pub fragment: String, // includes leading '#' when non-empty
 }
@@ -41,7 +41,8 @@ impl Url {
 
     pub fn href(&self) -> String {
         let mut out = format!("{}:", self.scheme);
-        if !self.host.is_empty() || self.scheme == "file" {
+        // With no host, a path that starts with `//` would otherwise be read back as one.
+        if !self.host.is_empty() || self.scheme == "file" || self.path.starts_with("//") {
             out.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
                 out.push_str(&self.username);
@@ -70,9 +71,95 @@ impl Url {
     }
 }
 
+// The URL parser trims leading and trailing C0 control or space, not Unicode whitespace.
+fn trim_url_input(input: &str) -> &str {
+    input.trim_matches(|c| c <= ' ')
+}
+
 /// `input` parsed on its own, or resolved against `base` when relative.
 pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
-    let input = input.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+    let input = trim_url_input(input);
+    let base = base.map(trim_url_input);
+    // Tabs and newlines are dropped anywhere in a URL, before `.` and `..` are recognised.
+    let strip = |s: &str| s.replace(['\t', '\n', '\r'], "");
+    let mut url = parse_trimmed(&strip(input), base.map(strip).as_deref())?;
+    if url.scheme == "file" {
+        // `pathToFileURL` puts a path here as it is, and `fileURLToPath`, workers and the
+        // module loader read it back the same way, so it stays unescaped and complete.
+        url = match parse_trimmed(input, base) {
+            Ok(raw) if raw.scheme == "file" => raw,
+            _ => url,
+        };
+        let bytes = url.path.as_bytes();
+        if bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(2) == Some(&b'|')
+            && matches!(bytes.get(3), None | Some(b'/'))
+        {
+            url.path.replace_range(2..3, ":");
+        }
+        if url.host == "localhost" {
+            url.host.clear();
+        }
+        return Ok(url);
+    }
+    url.username = encode_userinfo(url.username);
+    url.password = encode_userinfo(url.password);
+    url.path = encode_path(url.path, url.opaque_path);
+    url.query = encode_suffix(&url.query, true, is_special(&url.scheme));
+    url.fragment = encode_suffix(&url.fragment, false, false);
+    Ok(url)
+}
+
+fn encode_suffix(input: &str, query: bool, special: bool) -> String {
+    let mut out = String::new();
+    for byte in input.bytes() {
+        if !(0x21..=0x7e).contains(&byte)
+            || matches!(byte, b'"' | b'<' | b'>')
+            || (!query && byte == b'`')
+            || (special && byte == 39)
+        {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
+    // Special schemes treat backslashes as separators before the query.
+    let explicit = input
+        .split_once(':')
+        .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    let scheme = explicit
+        .map(|(s, _)| s)
+        .or_else(|| base?.split_once(':').map(|(s, _)| s))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if is_special(&scheme) && scheme != "file" {
+        let end = input.find(['?', '#']).unwrap_or(input.len());
+        if input[..end].contains('\\') {
+            return parse_trimmed(
+                &format!("{}{}", input[..end].replace('\\', "/"), &input[end..]),
+                base,
+            );
+        }
+        if let Some((_, rest)) = explicit {
+            if !rest.starts_with("//") {
+                if let Some(base) = base {
+                    if let Some(parsed) = try_parse_absolute(base)? {
+                        if parsed.scheme == scheme {
+                            return resolve(rest, parsed);
+                        }
+                    }
+                }
+                return parse_trimmed(
+                    &format!("{scheme}://{}", rest.trim_start_matches('/')),
+                    None,
+                );
+            }
+        }
+    }
     if let Some(url) = try_parse_absolute(input)? {
         return Ok(url);
     }
@@ -81,8 +168,7 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
             "invalid URL '{input}' (relative, and no base given)"
         ));
     };
-    let base =
-        try_parse_absolute(base.trim())?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
+    let base = try_parse_absolute(base)?.ok_or_else(|| format!("invalid base URL '{base}'"))?;
     resolve(input, base)
 }
 
@@ -107,6 +193,13 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     let rest = &input[colon + 1..];
 
     if let Some(rest) = rest.strip_prefix("//") {
+        // A special URL other than `file:` cannot have an empty host, so any further slashes
+        // before the authority are skipped: `http:///x/y` is `http://x/y`.
+        let rest = if is_special(&scheme) && scheme != "file" {
+            rest.trim_start_matches('/')
+        } else {
+            rest
+        };
         let (authority_and_path, query, fragment) = split_query_fragment(rest);
         let (authority, path) = match authority_and_path.find('/') {
             Some(i) => (&authority_and_path[..i], &authority_and_path[i..]),
@@ -136,6 +229,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             host,
             port,
             path,
+            opaque_path: false,
             query: query.to_string(),
             fragment: fragment.to_string(),
         }))
@@ -143,12 +237,10 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
         Err(format!("invalid URL '{input}': special scheme without //"))
     } else {
         let (path, query, fragment) = split_query_fragment(rest);
+        let opaque_path = !path.starts_with('/');
         let mut path = path.to_owned();
         // In an opaque path, only the space immediately before '?' or '#' is escaped.
-        if !path.starts_with('/')
-            && path.ends_with(' ')
-            && (!query.is_empty() || !fragment.is_empty())
-        {
+        if opaque_path && path.ends_with(' ') && (!query.is_empty() || !fragment.is_empty()) {
             path.pop();
             path.push_str("%20");
         }
@@ -159,6 +251,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             host: String::new(),
             port: None,
             path,
+            opaque_path,
             query: query.to_string(),
             fragment: fragment.to_string(),
         }))
@@ -172,14 +265,23 @@ fn parse_hostport(hostport: &str, scheme: &str) -> Result<(String, Option<u16>),
             return Err(format!("invalid host '{hostport}'"));
         };
         let after = &rest[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err("invalid IPv6 suffix".into());
+        }
         let port = after.strip_prefix(':').unwrap_or("");
-        (format!("[{}]", &rest[..end]), port)
+        let addr = rest[..end]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address")?;
+        (format!("[{addr}]"), port)
     } else {
         match hostport.find(':') {
             Some(i) => (hostport[..i].to_string(), &hostport[i + 1..]),
             None => (hostport.to_string(), ""),
         }
     };
+    if !host.starts_with('[') && host.contains([' ', '<', '>', '[', ']', '^', '|', '\0']) {
+        return Err("invalid host".into());
+    }
     if !host.is_ascii() {
         return Err(format!(
             "non-ASCII host '{host}' (IDNA is not implemented yet)"
@@ -209,32 +311,84 @@ fn split_query_fragment(s: &str) -> (&str, &str, &str) {
     (path, query, fragment)
 }
 
-/// Resolve `.`/`..` segments; preserves a trailing slash.
+/// Resolve `.`/`..` segments. Empty segments are significant (`/a//b` is not `/a/b`), and a
+/// trailing `.` or `..` leaves a trailing slash.
 fn normalize_path(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                out.pop();
+    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let last = segments.peek().is_none();
+        match segment {
+            "." | ".." => {
+                if segment == ".." {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
             }
             s => out.push(s),
         }
     }
-    let mut s = String::from("/");
-    s.push_str(&out.join("/"));
-    if trailing_slash && s.len() > 1 {
-        s.push('/');
-    }
-    s
+    format!("/{}", out.join("/"))
 }
 
-/// RFC 3986-style relative resolution against an already-parsed base.
+/// Opaque paths escape only C0 controls and bytes above ASCII '~'.
+/// Hierarchical paths additionally escape punctuation from the path percent-encode set.
+fn encode_path(path: String, opaque: bool) -> String {
+    percent_encode(path, |byte| {
+        if opaque {
+            !(0x20..=0x7e).contains(&byte)
+        } else {
+            path_byte_needs_escape(byte)
+        }
+    })
+}
+
+fn path_byte_needs_escape(byte: u8) -> bool {
+    !(0x21..=0x7e).contains(&byte)
+        || matches!(
+            byte,
+            b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}'
+        )
+}
+
+/// The URL Standard's userinfo percent-encode set extends the path set. The authority
+/// has already been split at its last '@' and the first ':' within the credentials.
+fn encode_userinfo(value: String) -> String {
+    percent_encode(value, |byte| {
+        path_byte_needs_escape(byte)
+            || matches!(byte, b'/' | b':' | b';' | b'=' | b'@' | b'['..=b']' | b'|')
+    })
+}
+
+fn percent_encode(value: String, needs_escape: impl Fn(u8) -> bool + Copy) -> String {
+    if !value.bytes().any(needs_escape) {
+        return value;
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if needs_escape(byte) {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+/// Resolve a relative reference against an already-parsed base.
 fn resolve(input: &str, base: Url) -> Result<Url, String> {
+    // An opaque base has no directory or authority for a relative reference.
+    // Only a fragment can replace the base's fragment without changing its path.
+    if base.opaque_path && !input.starts_with('#') {
+        return Err(format!(
+            "invalid URL '{input}' (relative to an opaque base)"
+        ));
+    }
     if let Some(rest) = input.strip_prefix("//") {
         // Protocol-relative: keep the scheme, reparse the rest as authority.
         return try_parse_absolute(&format!("{}://{}", base.scheme, rest))?
@@ -272,6 +426,24 @@ mod tests {
 
     fn p(s: &str) -> Url {
         parse(s, None).unwrap()
+    }
+
+    #[test]
+    fn special_references_and_drive_letters() {
+        let base = Some("http://example.org/foo/bar");
+        for (input, expected) in [
+            ("http:foo.com", "http://example.org/foo/foo.com"),
+            ("https://example.org/a b", "https://example.org/a%20b"),
+            ("file:///C|/test", "file:///C:/test"),
+            ("https:host/path", "https://host/path"),
+            (
+                r"foo\bar?q a#b c",
+                "http://example.org/foo/foo/bar?q%20a#b%20c",
+            ),
+        ] {
+            assert_eq!(parse(input, base).unwrap().href(), expected);
+        }
+        assert!(parse("http://[::1]extra", None).is_err());
     }
 
     #[test]
@@ -318,6 +490,58 @@ mod tests {
         assert_eq!(p("http://x.com/a/b/../c/./d").path, "/a/c/d");
         assert_eq!(p("http://x.com/a/..").path, "/");
         assert_eq!(p("http://x.com/a/b/").path, "/a/b/");
+        assert_eq!(p("http://x.com/a/b/..").path, "/a/");
+        assert_eq!(p("http://x.com/a/.").path, "/a/");
+    }
+
+    #[test]
+    fn paths_are_percent_encoded() {
+        assert_eq!(
+            p("http://x.com/a^b?c^d#e^f").href(),
+            "http://x.com/a%5Eb?c^d#e^f"
+        );
+        assert_eq!(
+            p("http://x.com/a \"<>`{}é/|~'[]").path,
+            "/a%20%22%3C%3E%60%7B%7D%C3%A9/|~'[]"
+        );
+        assert_eq!(p("http://x.com/%5e%zz/a\t\nb\x01c").path, "/%5e%zz/ab%01c");
+        assert_eq!(p("foo:/a^b").href(), "foo:/a%5Eb");
+        assert_eq!(p("foo:a^b").href(), "foo:a^b");
+        let resolved = parse("c^d", Some("http://x.com/a^b/")).unwrap();
+        assert_eq!(resolved.path, "/a%5Eb/c%5Ed");
+        let dotted = [
+            p("https://example.org/a/.\t./b"),
+            parse(".\t./b", Some("https://example.org/a/")).unwrap(),
+        ];
+        for url in dotted {
+            assert_eq!(url.path, "/b");
+            assert_eq!(p(&url.href()).href(), url.href());
+        }
+    }
+
+    #[test]
+    fn empty_path_segments_are_kept() {
+        assert_eq!(p("http://x.com//a//b//").path, "//a//b//");
+        assert_eq!(p("http://x.com/a//../b").path, "/a/b");
+        assert_eq!(p("file:////a").href(), "file:////a");
+        assert_eq!(p("foo:////a").href(), "foo:////a");
+        assert_eq!(
+            parse("c//d", Some("http://x.com/a//b")).unwrap().path,
+            "/a//c//d"
+        );
+    }
+
+    #[test]
+    fn extra_slashes_before_a_special_host_are_skipped() {
+        assert_eq!(p("http:///x.com/a").href(), "http://x.com/a");
+        let base = Some("http://example.org/a/b");
+        assert_eq!(parse("///y.com", base).unwrap().href(), "http://y.com/");
+        assert_eq!(parse("////y.com/z", base).unwrap().href(), "http://y.com/z");
+        assert!(parse("///", base).is_err());
+        assert_eq!(
+            parse("///a/b", Some("file:///x")).unwrap().href(),
+            "file:///a/b"
+        );
     }
 
     #[test]

@@ -115,10 +115,16 @@ pub(in crate::value) struct NamedIndex {
     pub(super) strings: OnceCell<Box<[OnceCell<crate::lstr::LStr>]>>,
 }
 
+#[allow(
+    clippy::box_collection,
+    reason = "Keep the optional packed buffer pointer-sized"
+)]
+type PackedProperties = Box<Vec<Property>>;
+
 #[derive(Clone, Default)]
 pub(in crate::value) struct DenseBuffers {
     pub(in crate::value) index: OnceCell<Box<NamedIndex>>,
-    pub(in crate::value) packed: Option<Box<Vec<Property>>>,
+    pub(in crate::value) packed: Option<PackedProperties>,
     pub(super) inline_packed: InlinePacked,
     pub(in crate::value) elems: Vec<u32>,
     pub(in crate::value) mirror: Vec<f64>,
@@ -286,7 +292,7 @@ impl DenseStorage {
             d.index.take();
         }
     }
-    pub(in crate::value) fn set_packed(&mut self, packed: Option<Box<Vec<Property>>>) {
+    pub(in crate::value) fn set_packed(&mut self, packed: Option<PackedProperties>) {
         if packed.is_some() {
             let dense = self.buffers_mut();
             dense.inline_packed = InlinePacked::default();

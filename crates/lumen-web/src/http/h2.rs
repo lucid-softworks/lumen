@@ -322,16 +322,16 @@ impl Origin {
         let at = samples.1 % 32;
         samples.0[at] = ms;
         samples.1 += 1;
-        if samples.1 % 8 == 0 {
+        if samples.1.is_multiple_of(8) {
             let mut sorted = samples.0;
             let recent = &mut sorted[..samples.1.min(32)];
             recent.sort_unstable();
             self.p90.store(recent[(recent.len() - 1) * 9 / 10], Relaxed);
         }
         let count = self.completed.fetch_add(1, Relaxed) + 1;
-        if count % 48 == 0 {
+        if count.is_multiple_of(48) {
             self.reserve.store(1, Relaxed);
-        } else if count % 24 == 0 {
+        } else if count.is_multiple_of(24) {
             self.credits.store(1, Relaxed);
         }
     }

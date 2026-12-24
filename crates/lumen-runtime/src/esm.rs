@@ -18,10 +18,11 @@
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
 
+use crate::jsx;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export const …`),
+/// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export let …`),
 /// generated from the enumerable export names captured during builtin installation.
 // A disabled core name must never fall through to a package of the same name.
 pub struct BuiltinModules(pub HashMap<String, Option<String>>);
@@ -32,10 +33,8 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
     } else {
         "__m"
     };
-    let mut source = format!(
-        "const __m = globalThis.__esmBuiltin({});\nexport default {default};\n",
-        js_string_literal(name)
-    );
+    let mut source = String::new();
+    let mut refresh = String::new();
     for key in keys {
         // Match the bridge's existing ASCII IdentifierName filter. Only accepted names
         // enter the generated source; punctuation and quotes cannot inject a statement.
@@ -47,12 +46,13 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
         if !valid || key == "default" {
             continue;
         }
-        source.push_str("export const ");
-        source.push_str(&key);
-        source.push_str(" = __m[\"");
-        source.push_str(&key);
-        source.push_str("\"];\n");
+        source.push_str(&format!("export let {key};\n"));
+        refresh.push_str(&format!("{key} = __m[\"{key}\"];\n"));
     }
+    source.push_str(&format!(
+        "const __m = globalThis.__esmBuiltin({}, __m => {{\n{refresh}}});\nexport default {default};\n",
+        js_string_literal(name)
+    ));
     source
 }
 
@@ -77,6 +77,10 @@ pub(crate) fn require_esm(
         return Ok(Value::Undefined);
     };
     let path = Path::new(filename.as_str());
+    if let Some(Value::Str(source)) = args.get(1) {
+        let key = module_key(path);
+        return ctx.require_module(&key, source.to_string());
+    }
     if !file_is_esm(path) {
         return Ok(Value::Undefined);
     }
@@ -226,12 +230,7 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
 /// Exact paths entries are local aliases, even when their keys look like URLs.
 /// Do not apply the application's tsconfig to imports inside dependencies.
 pub(super) fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
-    let from = std::path::absolute(from).ok()?;
-    let root = from
-        .ancestors()
-        .take_while(|dir| !dir.ends_with("node_modules"))
-        .find(|dir| dir.join("tsconfig.json").is_file())?;
-    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    let (root, config) = read_tsconfig(from)?;
     let options = json_field(&config, "compilerOptions")?;
     let paths = json_field(options, "paths")?;
     let mut targets = json_field(paths, specifier)?.strip_prefix('[')?;
@@ -243,6 +242,43 @@ pub(super) fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<Path
         }
         targets = rest.trim_start().strip_prefix(',')?;
     }
+}
+
+/// The nearest tsconfig.json at or above `from`, with its directory.
+fn read_tsconfig(from: &Path) -> Option<(PathBuf, String)> {
+    let from = std::path::absolute(from).ok()?;
+    let root = from
+        .ancestors()
+        .take_while(|dir| !dir.ends_with("node_modules"))
+        .find(|dir| dir.join("tsconfig.json").is_file())?;
+    let config = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
+    Some((root.to_path_buf(), config))
+}
+
+/// Lower the JSX of `file` with the factories its tsconfig names, or React's.
+pub(crate) fn transform_jsx(file: &Path, source: &str) -> Result<String, String> {
+    let config = std::path::absolute(file)
+        .ok()
+        .and_then(|file| read_tsconfig(file.parent()?));
+    let options = config
+        .as_ref()
+        .and_then(|(_, text)| json_field(text, "compilerOptions"));
+    let factory = |name| {
+        let Some(raw) = options.and_then(|opts| json_field(opts, name)) else {
+            return Ok(None);
+        };
+        parse_string(raw)
+            .filter(|value| lumen_host::is_qualified_name(value))
+            .map(Some)
+            .ok_or_else(|| format!("invalid {name} in tsconfig.json: expected a qualified name"))
+    };
+    jsx::transform(
+        source,
+        factory("jsxFactory")?.as_deref().unwrap_or(jsx::FACTORY),
+        factory("jsxFragmentFactory")?
+            .as_deref()
+            .unwrap_or(jsx::FRAGMENT),
+    )
 }
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
@@ -360,11 +396,15 @@ fn package_is_esm(pkg_dir: &Path) -> bool {
 }
 
 /// Resolve the canonical key and source. CommonJS dependencies get a wrapper.
-fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
-    let key = std::fs::canonicalize(file)
+fn module_key(file: &Path) -> String {
+    std::fs::canonicalize(file)
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
-        .into_owned();
+        .into_owned()
+}
+
+fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
+    let key = module_key(file);
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
     let source = match ext {
         "json" => {
@@ -379,7 +419,17 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,
         "jsx" => {
             let text = std::fs::read_to_string(file).ok()?;
-            crate::jsx::transform(&text).unwrap_or(text)
+            // The loader returns source or None (module not found). Surface the
+            // transform error through module evaluation, as for malformed Wasm.
+            transform_jsx(file, &text).unwrap_or_else(|error| {
+                let message =
+                    js_string_literal(&format!("JSX transform failed for {key}: {error}"));
+                // Keep export declarations so linking a named or default import
+                // cannot mask the configuration error with a missing export.
+                let declarations =
+                    jsx::transform(&text, jsx::FACTORY, jsx::FRAGMENT).unwrap_or_default();
+                format!("throw new SyntaxError({message});\n{declarations}")
+            })
         }
         "cjs" | "cts" => cjs_wrapper(&key, source_of(file)),
         _ if cjs_default => cjs_wrapper(&key, source_of(file)),
@@ -1111,6 +1161,14 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        assert_eq!(source, "const __m = globalThis.__esmBuiltin(\"a\\\"b\");\nexport default __m;\nexport const readFileSync = __m[\"readFileSync\"];\nexport const _x = __m[\"_x\"];\nexport const $x = __m[\"$x\"];\n");
+        assert_eq!(
+            source,
+            concat!(
+                "export let readFileSync;\nexport let _x;\nexport let $x;\n",
+                "const __m = globalThis.__esmBuiltin(\"a\\\"b\", __m => {\n",
+                "readFileSync = __m[\"readFileSync\"];\n_x = __m[\"_x\"];\n$x = __m[\"$x\"];\n",
+                "});\nexport default __m;\n"
+            )
+        );
     }
 }

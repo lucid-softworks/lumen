@@ -7,6 +7,7 @@ use crate::token::{keyword, punctuator, Tok, Token, TplPart};
 pub struct LexError {
     pub message: String,
     pub line: u32,
+    pub offset: u32,
     /// The lexer ran out of input mid-construct (unterminated template/comment/...). A REPL uses
     /// this to keep reading lines instead of reporting a SyntaxError.
     pub at_eof: bool,
@@ -111,6 +112,7 @@ impl<'a> Lexer<'a> {
         LexError {
             message: message.into(),
             line: self.line,
+            offset: self.tok_start as u32,
             at_eof: self.pos >= self.src.len(),
         }
     }
@@ -610,7 +612,10 @@ impl<'a> Lexer<'a> {
                     cooked.clear();
                     self.bump(); // '$'
                     self.bump(); // '{'
-                    parts.push(TplPart::Sub(self.read_template_sub()?));
+                    parts.push(TplPart::Sub {
+                        offset: self.pos as u32,
+                        source: self.read_template_sub()?,
+                    });
                     raw_start = self.pos;
                 }
                 Some('\\') => {
@@ -1097,9 +1102,9 @@ impl<'a> Lexer<'a> {
                 self.push(Tok::BigInt(n));
                 return Ok(());
             }
-            let n = u64::from_str_radix(&digits, radix)
-                .map_err(|_| self.err("invalid numeric literal"))?;
-            self.push(Tok::Num(n as f64));
+            let n =
+                integer_value(&digits, radix).ok_or_else(|| self.err("invalid numeric literal"))?;
+            self.push(Tok::Num(n));
             return Ok(());
         }
         // Decimal: integer . fraction e exponent
@@ -1118,8 +1123,9 @@ impl<'a> Lexer<'a> {
             }
             let text = &self.src[start..self.pos];
             if text.chars().all(|c| ('0'..='7').contains(&c)) {
-                let n = i64::from_str_radix(&text, 8).unwrap_or(0);
-                self.push(Tok::Num(n as f64));
+                let n =
+                    integer_value(text, 8).ok_or_else(|| self.err("invalid numeric literal"))?;
+                self.push(Tok::Num(n));
                 self.mark_legacy_octal();
                 return Ok(());
             } else if text.chars().all(|c| c.is_ascii_digit()) {
@@ -1259,6 +1265,15 @@ fn regex_allowed_after(last: Option<char>) -> bool {
     }
 }
 
+/// The Number closest to an integer literal's digits, for radix 2, 8 or 16. `None` when there are no
+/// digits or one is invalid.
+fn integer_value(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    Some(crate::eval::parse_power_of_two_radix(digits, radix))
+}
+
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
@@ -1281,6 +1296,20 @@ fn prop_has(name: &str, c: char) -> bool {
         })
         .unwrap_or(false)
 }
+/// An unescaped identifier reference in module code, optionally followed by
+/// dot-separated property names. Only the first segment excludes reserved words.
+pub fn is_qualified_name(name: &str) -> bool {
+    name.split('.').enumerate().all(|(index, part)| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(is_ident_start)
+            && chars.all(is_ident_part)
+            && (index != 0
+                || (keyword(part).is_none()
+                    && !crate::parser::is_strict_reserved_word(part)
+                    && part != "await"))
+    })
+}
+
 fn is_ident_start(c: char) -> bool {
     // IdentifierStart = ID_Start ∪ {$, _} (plus `\u` escapes, handled by the caller).
     if c.is_ascii() {
@@ -1303,14 +1332,11 @@ mod byte_offset_tests {
         for padding in [0, 70000] {
             let prefix = format!("tag`{}\\uD800\\u{{\n}}`;\n", "a".repeat(padding));
             let lex_source = format!("{prefix}~\0");
-            let error = super::tokenize(&lex_source)
-                .err()
-                .expect("invalid character accepted");
+            let error = super::tokenize(&lex_source).expect_err("invalid character accepted");
             assert_eq!(error.line, 3);
             let parse_source = format!("{prefix}const =;");
             let error = crate::parser::parse_script(&parse_source, false)
-                .err()
-                .expect("invalid declaration accepted");
+                .expect_err("invalid declaration accepted");
             assert_eq!(error.line, 3);
         }
     }

@@ -117,8 +117,7 @@ fn fs_read_apis_reject_oversized_and_out_of_range_lengths() {
 
 #[test]
 fn fs_read_apis_use_view_byte_bounds_and_preserve_position() {
-    let path =
-        std::env::temp_dir().join(format!("lumen-fs-read-view-{}.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("lumen-fs-read-view-{}.txt", std::process::id()));
     std::fs::write(&path, "ABCDWXYZ").unwrap();
 
     let source = r#"

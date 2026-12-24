@@ -9,6 +9,7 @@ use lumen_host::{ops, CallbackQueue, CompletionSender, Ctx, OpDecl, TaskRegistry
 pub const TLS_OPS: &[OpDecl] = ops![
     "connect" (7) => op_connect,
     "upgrade" (6) => op_upgrade,
+    "ticket" (1) => op_ticket,
     "read" (3) => op_read,
     "write" (4) => op_write,
     "close" (1) => op_close,
@@ -24,7 +25,6 @@ fn op_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .to_string();
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -127,7 +127,6 @@ fn op_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
         .to_string();
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(3).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -240,7 +239,6 @@ fn op_listen(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         .ok_or_else(|| ctx.make_error("TypeError", "TLS server private key must be bytes"))?;
     let alpn: Vec<String> = ctx
         .coerce_string(args.get(4).unwrap_or(&Value::Undefined))?
-        .to_string()
         .split(',')
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -372,6 +370,18 @@ fn op_close_server(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
     }
     Ok(Value::Undefined)
+}
+
+fn op_ticket(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u64;
+    let ticket = ctx
+        .host_mut::<TlsRegistry>()
+        .and_then(|registry| registry.sockets.get(&id))
+        .and_then(|entry| entry.stream.lock().unwrap().session_ticket());
+    match ticket {
+        Some(bytes) => ctx.make_uint8array(&bytes),
+        None => Ok(Value::Undefined),
+    }
 }
 
 fn op_read(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {

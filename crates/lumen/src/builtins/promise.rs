@@ -8,6 +8,25 @@ fn intrinsic(i: &Interp, value: &Value, key: &str) -> bool {
         .is_some_and(|o| Rc::ptr_eq(o, &i.extra_protos[key]))
 }
 
+fn promise_resolve(i: &mut Interp, ctor: &Value, v: Value) -> Result<Value, Value> {
+    // A promise whose `constructor` matches the requested constructor is returned unchanged.
+    if i.is_promise_value(&v) {
+        let c = ab(i.get_member(&v, "constructor"))?;
+        if same_value(&c, ctor) {
+            return Ok(v);
+        }
+    }
+    if intrinsic(i, ctor, "%PromiseCtor%") {
+        let promise = i.new_promise();
+        i.resolve_promise(&promise, v);
+        return Ok(promise);
+    }
+    // NewPromiseCapability(C): resolution goes through the capability's own resolve.
+    let (promise, resolve_fn, _reject_fn) = new_promise_capability_full(i, ctor)?;
+    ab(i.call(resolve_fn, Value::Undefined, &[v]))?;
+    Ok(promise)
+}
+
 // Check only own descriptors on known ordinary objects. A miss must leave
 // every observable read (including accessor calls) to the general path.
 fn has_default_constructor(i: &Interp, value: &Value) -> bool {
@@ -50,26 +69,46 @@ pub(crate) fn default_then(i: &Interp, item: &Value) -> bool {
         && has_default_species(i)
 }
 
+/// A fresh promise resolved with a primitive cannot escape before the
+/// intrinsic then call if all four property reads are ordinary data reads
+/// and the species getter is still the intrinsic one.
+pub(crate) fn resolved_then_prototype(i: &Interp, ctor: &Value) -> Option<Gc> {
+    let [original, resolve, prototype, then, species] = &i.promise_intrinsics;
+    let ctor = ctor.as_obj()?;
+    if Rc::as_ptr(ctor) != original.as_ptr() || i.multi_realm() {
+        return None;
+    }
+    let proto = prototype.upgrade()?;
+    let key = well_known_key(i, "species")?;
+    let ctor = ctor.borrow();
+    let own = |p: Option<&Property>, expected| {
+        p.is_some_and(|p| {
+            !p.accessor()
+                && p.value()
+                    .as_obj()
+                    .is_some_and(|o| Rc::as_ptr(o) == expected)
+        })
+    };
+    let valid = {
+        let props = &proto.borrow().props;
+        own(ctor.props.get("resolve"), resolve.as_ptr())
+            && own(props.get("constructor"), original.as_ptr())
+            && own(props.get("then"), then.as_ptr())
+            && ctor
+                .props
+                .get(&key)
+                .filter(|p| p.accessor())
+                .and_then(|p| p.getter())
+                .and_then(Value::as_obj)
+                .is_some_and(|getter| Rc::as_ptr(getter) == species.as_ptr())
+    };
+    valid.then_some(proto)
+}
+
 /// No method or species lookup on a fresh intrinsic promise may run JS.
 #[cfg(lumen_jit)]
 pub(crate) fn can_collect_mapped(i: &Interp, ctor: &Value, all: &Value) -> bool {
-    let own = |obj: &Gc, name: &str, key: &str| {
-        obj.borrow()
-            .props
-            .get(name)
-            .is_some_and(|p| !p.accessor() && intrinsic(i, &p.value(), key))
-    };
-    let proto = &i.extra_protos["Promise"];
-    intrinsic(i, ctor, "%PromiseCtor%")
-        && intrinsic(i, all, "%PromiseAll%")
-        && own(
-            &i.extra_protos["%PromiseCtor%"],
-            "resolve",
-            "%PromiseResolve%",
-        )
-        && own(proto, "constructor", "%PromiseCtor%")
-        && own(proto, "then", "%PromiseThen%")
-        && has_default_species(i)
+    intrinsic(i, all, "%PromiseAll%") && resolved_then_prototype(i, ctor).is_some()
 }
 
 /// start_loop has proved the original Array values/next protocol. If every
@@ -266,23 +305,7 @@ pub(super) fn install_promise(it: &mut Interp) {
         if !matches!(t, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.resolve called on a non-object"));
         }
-        let v = arg(a, 0);
-        // A promise whose own `constructor` is `this` is returned unchanged.
-        if i.is_promise_value(&v) {
-            let c = ab(i.get_member(&v, "constructor"))?;
-            if same_value(&c, &t) {
-                return Ok(v);
-            }
-        }
-        if intrinsic(i, &t, "%PromiseCtor%") {
-            let promise = i.new_promise();
-            i.resolve_promise(&promise, v);
-            return Ok(promise);
-        }
-        // NewPromiseCapability(C): resolution goes through the capability's own resolve.
-        let (promise, resolve_fn, _reject_fn) = new_promise_capability_full(i, &t)?;
-        ab(i.call(resolve_fn, Value::Undefined, &[v]))?;
-        Ok(promise)
+        promise_resolve(i, &t, arg(a, 0))
     });
     it.def_method(&ctor, "reject", 1, |i, t, a| {
         if !matches!(t, Value::Obj(_)) {
@@ -709,19 +732,19 @@ pub(super) fn install_promise(it: &mut Interp) {
         promise_keyed_combinator(i, t, arg(a, 0), true)
     });
     it.def_method(&ctor, "try", 1, |i, t, a| {
-        // Promise.try(fn, ...args): NewPromiseCapability(this), call fn synchronously, and settle
-        // through the capability.
         if !matches!(t, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.try called on a non-object"));
         }
-        let (promise, resolve_fn, reject_fn) = new_promise_capability_full(i, &t)?;
-        let func = arg(a, 0);
-        let rest: Vec<Value> = a.iter().skip(1).cloned().collect();
-        match ab(i.call(func, Value::Undefined, &rest)) {
-            Ok(v) => ab(i.call(resolve_fn, Value::Undefined, &[v]))?,
-            Err(e) => ab(i.call(reject_fn, Value::Undefined, &[e]))?,
-        };
-        Ok(promise)
+        // Run the callback before constructing a capability. PromiseResolve can
+        // reuse a matching promise without invoking the constructor at all.
+        match ab(i.call(arg(a, 0), Value::Undefined, a.get(1..).unwrap_or_default())) {
+            Ok(v) => promise_resolve(i, &t, v),
+            Err(e) => {
+                let (promise, _, reject) = new_promise_capability_full(i, &t)?;
+                ab(i.call(reject, Value::Undefined, &[e]))?;
+                Ok(promise)
+            }
+        }
     });
     install_species(it, &ctor);
     #[cfg(lumen_jit)]
@@ -746,6 +769,12 @@ pub(super) fn install_promise(it: &mut Interp) {
     it.promise_intrinsics = [
         Rc::downgrade(&ctor),
         Rc::downgrade(resolve.as_obj().unwrap()),
+        Rc::downgrade(&proto),
+        Rc::downgrade(then.as_obj().unwrap()),
+        it.extra_protos
+            .get("%PromiseSpeciesGetter%")
+            .map(Rc::downgrade)
+            .unwrap_or_default(),
     ];
     set_builtin(&it.global, "Promise", Value::Obj(ctor));
 }

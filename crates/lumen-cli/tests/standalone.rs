@@ -1332,3 +1332,24 @@ fn bundle_allows_named_reexports_through_a_cycle() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
 }
+
+#[test]
+fn bundle_rebuilds_statement_ranges_when_undefined_is_a_binding() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            "import { result } from './dep.mjs'; console.log(result);",
+        ),
+        (
+            "dep.mjs",
+            "const undefined = 42; export const result = undefined;",
+        ),
+    ]);
+    let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+    assert!(build.status.success(), "{build:?}");
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}
