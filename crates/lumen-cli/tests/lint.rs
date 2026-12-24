@@ -1,0 +1,482 @@
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Project(PathBuf);
+impl Project {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "lumen-lint-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn put(&self, file: &str, content: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    fn run(&self, args: &[&str], code: i32) -> String {
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+            .current_dir(&self.0)
+            .arg("lint")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(code),
+            "{args:?} stderr: {} stdout: {}",
+            String::from_utf8_lossy(&stderr),
+            String::from_utf8_lossy(&stdout)
+        );
+        String::from_utf8(stdout).unwrap()
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn cli_reports_diagnostics_without_running_project_code() {
+    let p = Project::new();
+    p.put("src/a.ts", "export const x = (n: number) => n === NaN;");
+    p.put("src/b.js", "throw new Error('do not run this');\n");
+    p.put(
+        "src/more/c.jsx",
+        "export const V = () => <div>debugger; // text</div>;",
+    );
+    p.put(
+        "src/more/d.tsx",
+        "export const el = <img title='debugger;' />;",
+    );
+    p.put("src/node_modules/dep/file.js", "debugger;");
+    p.put("src/.gitignore", "dist/\n");
+    p.put("src/dist/test.js", "debugger;");
+    let first = p.run(&["--threads", "1", "src"], 0);
+    assert_eq!(first, p.run(&["--threads", "3", "src"], 0));
+    assert!(
+        first.contains("use-isnan") && first.contains("Linted 4 files"),
+        "{first}"
+    );
+    assert!(!first.contains("no-debugger"));
+    let json = p.run(&["-f", "json", "-D", "use-isnan", "src/**/*.ts"], 1);
+    assert!(
+        json.contains("\"code\":\"eslint(use-isnan)\"") && json.contains("\"number_of_files\":1")
+    );
+    p.run(&["--max-warnings=0", "src"], 1);
+    p.run(&["-A", "all", "--max-warnings=0", "src"], 0);
+    p.run(&["--bad-flag"], 2);
+    p.run(&["missing.js"], 2);
+}
+#[test]
+fn lexical_context_and_inline_controls() {
+    let p = Project::new();
+    p.put(
+        "a.js",
+        r#"
+// oxlint-disable-next-line no-debugger
+debugger;
+export const re = /debugger;[{}]/;
+export const str = "debugger;";
+export const tpl = `as text: debugger; ${(() => { debugger; return 0; })()}`;
+export const obj = {debugger: true};
+obj.debugger;
+debugger; // eslint-disable-line no-debugger
+"#,
+    );
+    let output = p.run(&["a.js"], 0);
+    assert_eq!(output.matches("no-debugger").count(), 1, "{output}");
+    assert_eq!(
+        p.run(&["--no-inline-config", "a.js"], 0)
+            .matches("no-debugger")
+            .count(),
+        3
+    );
+}
+#[test]
+fn js_typescript_scopes_and_fixes() {
+    let p = Project::new();
+    p.put("a.ts","export function f(x: number) { let a = x; let b = a; function set(){b = 2;} set(); return b; }");
+    let out = p.run(&["--fix", "-W", "prefer-const", "a.ts"], 0);
+    assert!(!out.contains("no-unused-vars"), "{out}");
+    let result = fs::read_to_string(p.0.join("a.ts")).unwrap();
+    assert!(result.contains("const a = x; let b = a;"), "{result}");
+    p.run(&["--fix", "-W", "prefer-const", "a.ts"], 0);
+    assert_eq!(result, fs::read_to_string(p.0.join("a.ts")).unwrap());
+    p.put("bad.js", "const x = ;");
+    p.run(&["--fix", "bad.js"], 1);
+    assert_eq!(
+        fs::read_to_string(p.0.join("bad.js")).unwrap(),
+        "const x = ;"
+    );
+}
+#[test]
+fn typed_control_flow_and_object_diagnostics() {
+    let p = Project::new();
+    p.put("c.ts","export function f(n: number) { for (let i=0;i<n;i--) { debugger; } const x = {a:1, a:2}; return x; throw n; }");
+    let out = p.run(&["c.ts"], 0);
+    for id in [
+        "no-dupe-keys",
+        "for-direction",
+        "no-debugger",
+        "no-unreachable",
+    ] {
+        assert!(out.contains(id), "{out}")
+    }
+}
+#[test]
+fn plugin_alias_context_report_selector_and_unicode_fixes() {
+    let p = Project::new();
+    p.put("tools/rule.mjs",r#"export default {
+      meta: { name: "eslint-plugin-tools" }, rules: {rename: {
+        meta: {fixable:"code",messages:{bad:"Use {{replacement}}."}},
+        create(context) { return {
+          'Identifier[name="obsolete"]'(node) {
+            if (context.sourceCode.getText(node)!=="obsolete") throw new Error("text mismatch");
+            const replacement=context.options[0];
+            context.report({node,messageId:"bad",data:{replacement},fix(f){return f.replaceText(node,replacement)}});
+          }
+        }}
+      }}
+    };"#);
+    p.put("tools/.oxlintrc.json",r#"{"jsPlugins":[{"name":"team","specifier":"./rule.mjs"}],"rules":{"team/rename":["error","fresh"]}}"#);
+    p.put(
+        "src/input.js",
+        "/*🌍*/ export const obsolete = 1;\nexport const x = obsolete;\n",
+    );
+    let args = ["-c", "tools/.oxlintrc.json", "-f", "json", "src"];
+    let result = p.run(&args, 1);
+    assert_eq!(result.matches("Use fresh.").count(), 2, "{result}");
+    assert!(result.contains("\"offset\":22"), "{result}");
+    p.run(&["-c", "tools/.oxlintrc.json", "--fix", "src"], 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("src/input.js")).unwrap(),
+        "/*🌍*/ export const fresh = 1;\nexport const x = fresh;\n"
+    );
+}
+#[test]
+fn commonjs_package_plugin_and_exit_visitors() {
+    let p = Project::new();
+    p.put(
+        "node_modules/eslint-plugin-guard/package.json",
+        r#"{"name":"eslint-plugin-guard","main":"index.cjs"}"#,
+    );
+    p.put(
+        "node_modules/eslint-plugin-guard/index.cjs",
+        r#"module.exports={meta:{name:"eslint-plugin-guard"},rules:{guard:{create(ctx){
+        let count = 0;
+        return { 'CallExpression[callee.name="unsafe"]'(){count++}, 'Program:exit'(node){
+            if(count)ctx.report({node,message:"unsafe calls: "+count})
+        }}
+    }}}}"#,
+    );
+    p.put(
+        ".oxlintrc.json",
+        r#"{"jsPlugins":["eslint-plugin-guard"],"rules":{"guard/guard":"warn"}}"#,
+    );
+    p.put("src/a.js", "unsafe();unsafe(1);");
+    p.put("src/b.js", "safe();");
+    let out = p.run(&["src"], 0);
+    assert_eq!(out.matches("unsafe calls: 2").count(), 1, "{out}");
+    assert_eq!(out.matches("guard/guard").count(), 1, "{out}");
+}
+#[test]
+fn invalid_plugin_edits_never_modify_the_source() {
+    let p = Project::new();
+    p.put("rule.mjs",r#"export default {meta:{name:"bad"},rules:{range:{create(c){return { Program(node){c.report({node,message:"bad",fix:f=>f.removeRange([0,90000])})} }}}}}"#);
+    p.put(
+        ".oxlintrc.json",
+        r#"{"jsPlugins":["./rule.mjs"],"rules":{"bad/range":"error"}}"#,
+    );
+    p.put("a.js", "export const x=1;");
+    p.run(&["--fix", "a.js"], 2);
+    assert_eq!(
+        fs::read_to_string(p.0.join("a.js")).unwrap(),
+        "export const x=1;"
+    );
+}
+
+#[test]
+fn once_hooks_can_skip_files_and_read_the_current_context() {
+    let p = Project::new();
+    p.put(
+        "once.mjs",
+        r#"export default {meta:{name:"team"},rules:{"calls":{createOnce(ctx) {
+        let n=0;
+        return {
+            before(){ n=0; return !ctx.filename.endsWith("skip.js") },
+            CallExpression(node){n++;},
+            after(){ if(n)ctx.report({node:ctx.sourceCode.ast,message:"Calls: "+n}) }
+        };
+    }}}};"#,
+    );
+    p.put(
+        ".oxlintrc.json",
+        r#"{"jsPlugins":["./once.mjs"],"rules":{"team/calls":"warn"}}"#,
+    );
+    p.put("src/a.js", "f();g();");
+    p.put("src/b.js", "f();");
+    p.put("src/skip.js", "f();g();h();");
+    let out = p.run(&["src"], 0);
+    assert!(
+        out.contains("Calls: 2") && out.contains("Calls: 1") && !out.contains("Calls: 3"),
+        "{out}"
+    );
+}
+
+#[test]
+fn native_rules_distinguish_write_targets_from_property_reads() {
+    let p = Project::new();
+    p.put(
+        "src/valid.js",
+        r#"
+export function assign(map, src, index) {
+    const key = index;
+    let value;
+    [value] = src;
+    map[key] = value;
+    for (let i=0;i<index;i++) map[i]++;
+    return map;
+}
+"#,
+    );
+    p.run(&["--deny-warnings", "src"], 0);
+    p.put(
+        "src/invalid.js",
+        r#"
+export class Derived extends Parent {
+    constructor() {this.count=0;}
+    set bad(v){this.count=v; return v;}
+    method() {}
+    method() {}
+}
+export function breakage(x){
+    x.matchAll(/notGlobal/);
+    fetch("/", {method:"GET", body:x});
+    return x === {};
+}
+"#,
+    );
+    let out = p.run(&["--deny-warnings", "src"], 1);
+    for id in [
+        "no-this-before-super",
+        "constructor-super",
+        "no-setter-return",
+        "no-dupe-class-members",
+        "bad-match-all-arg",
+        "no-invalid-fetch-options",
+        "bad-object-literal-comparison",
+    ] {
+        assert!(out.contains(id), "{out}");
+    }
+}
+#[test]
+fn regression_safe_fixes_and_diagnostics() {
+    let p = Project::new();
+    let code = "export function f(src) { let a = 0; [a] = src; return a; }";
+    p.put("edit.js", code);
+    p.run(&["--fix", "-W", "prefer-const", "edit.js"], 0);
+    assert_eq!(fs::read_to_string(p.0.join("edit.js")).unwrap(), code);
+    p.put(
+        "test.ts",
+        "export enum T { One = 1, Other = 1 }\nexport const v = 1 as 1;\n",
+    );
+    let out = p.run(&["test.ts"], 0);
+    assert!(
+        out.contains("no-duplicate-enum-values") && out.contains("prefer-as-const"),
+        "{out}"
+    );
+    p.run(&["--fix", "test.ts"], 0);
+    assert!(fs::read_to_string(p.0.join("test.ts"))
+        .unwrap()
+        .contains("1 as const"));
+}
+
+#[test]
+fn config_inheritance_file_filters_and_cli_precedence() {
+    let p = Project::new();
+    p.put("config/base.json", r#"{"rules":{"no-debugger":"error"}}"#);
+    p.put(
+        "config/one.json",
+        r#"{"extends":["./base.json"],"rules":{"no-debugger":"warn"}}"#,
+    );
+    p.put(".oxlintrc.json",r#"{
+      // The application allows debugger statements, tests do not.
+      "extends":["./config/one.json"],
+      "rules":{"no-debugger":"off"},
+      "overrides":[{"files":["**/*.test.{js,ts}"],"excludeFiles":["**/fixture/**"],"rules":{"no-debugger":"error"}}]
+    }"#);
+    p.put(".gitignore", "src/build/\n");
+    for name in [
+        "src/app.js",
+        "src/app.test.js",
+        "src/test/app.test.ts",
+        "src/fixture/a.test.js",
+        "src/build/bad.test.js",
+    ] {
+        p.put(name, "debugger;")
+    }
+    let out = p.run(&["src"], 1);
+    assert!(
+        out.contains("Linted 4 files, 2 errors, 0 warnings"),
+        "{out}"
+    );
+    assert!(out.contains("src/app.test.js") && out.contains("src/test/app.test.ts"));
+    assert!(!out.contains("fixture") && !out.contains("bad.test.js"));
+    p.run(&["-A", "no-debugger", "./src"], 0);
+    assert!(p
+        .run(&["--no-ignore", "src"], 1)
+        .contains("Linted 5 files, 3 errors"));
+    p.put("config/base.json", r#"{"extends":["./one.json"]}"#);
+    p.run(&["src"], 2);
+    p.run(&["--no-config-lookup", "src"], 0);
+}
+#[test]
+fn plugin_overrides_and_nested_relative_modules() {
+    let p = Project::new();
+    p.put("cfg/check.mjs",r#"export default {meta:{name:"team"},rules:{test:{create(c){
+        return {Identifier(node){if(node.name==="forbid")c.report({node,message:c.settings.message})}}
+    }}}}"#);
+    p.put(
+        "cfg/base.json",
+        r#"{"jsPlugins":["./check.mjs"],"rules":{"team/test":"off"}}"#,
+    );
+    p.put(".oxlintrc.json",r#"{"extends":["cfg/base.json"],"settings":{"message":"Use another name"},"overrides":[{"files":["**/*.test.js"],"rules":{"team/test":"error"}}]}"#);
+    p.put("src/a.test.js", "export const forbid = 1;");
+    p.put("src/a.js", "export const forbid = 2;");
+    let out = p.run(&["src"], 1);
+    assert!(
+        out.contains("src/a.test.js")
+            && !out.contains("src/a.js")
+            && out.matches("Use another name").count() == 1,
+        "{out}"
+    );
+    p.run(&["src", "-A", "team/test"], 0);
+}
+
+#[test]
+fn import_selectors_comment_offsets_and_chained_members() {
+    let p = Project::new();
+    p.put("rules.mjs",r#"export default {meta:{name:"team"},rules:{guard:{create(c){
+        return {
+            'ImportDeclaration[source.value="legacy"]'(node) {
+                const comments=c.sourceCode.getCommentsBefore(node);
+                if (comments.length===1 && comments[0].value.trim()==="🚀" && node.specifiers[0].local.name==="renamed")
+                    c.report({node:node.source,message:"legacy import"});
+            },
+            'MemberExpression[property.name="bad"]'(node){
+                if(node.object.property.name==="deep" && node.parent.type==="CallExpression")
+                    c.report({node,message:"deep access"});
+            }
+        }
+    }}}}"#);
+    p.put(
+        ".oxlintrc.json",
+        r#"{"jsPlugins":["./rules.mjs"],"rules":{"team/guard":"warn"}}"#,
+    );
+    p.put(
+        "a.js",
+        "// 🚀\r\nimport {old as renamed} from 'legacy';\r\nrenamed.deep.bad();",
+    );
+    let out = p.run(&["a.js"], 0);
+    assert!(
+        out.contains("legacy import") && out.contains("deep access"),
+        "{out}"
+    );
+}
+
+#[test]
+fn default_rules_on_positive_and_negative_samples() {
+    let p = Project::new();
+    p.put(
+        "bad.ts",
+        r#"/// <reference path="defs.ts" />
+export module M {}
+export class D {constructor(public x: string) {this.x=x;}}
+export interface D {new(): D;}
+export {};
+"#,
+    );
+    p.put("bad.cjs",r#"console.log("\8", /[😄]/, /(a)|(b)\1/);
+label: for (;;) {break;}
+function rec(x) { return rec(x); }
+console.log(rec, new Array(4).map(() => 4), /^abc/.test(x), x < 5 && x > 10, x.length > 0 && x.some(Boolean));
+async function go(){return Promise.all([await f(),g()])}
+go();
+"#);
+    let out = p.run(&["bad.cjs", "bad.ts"], 0);
+    for rule in [
+        "triple-slash-reference",
+        "prefer-namespace-keyword",
+        "no-misused-new",
+        "no-unnecessary-parameter-property-assignment",
+        "no-unsafe-declaration-merging",
+        "no-useless-empty-export",
+        "no-nonoctal-decimal-escape",
+        "no-misleading-character-class",
+        "no-useless-backreference",
+        "no-unused-labels",
+        "only-used-in-recursion",
+        "uninvoked-array-callback",
+        "prefer-string-starts-ends-with",
+        "const-comparisons",
+        "no-useless-length-check",
+        "no-await-in-promise-methods",
+    ] {
+        assert!(out.contains(rule), "missing {rule}: {out}");
+    }
+    p.put(
+        "ok.js",
+        r#"export function f(x) {
+        outer: for (const y of x) { if (y) break outer; }
+        return [/(a)\1/, /[😄]/u, /abc/.test(x), x < 5 && x > 1, x.length > 0 && x.every(Boolean)];
+    }"#,
+    );
+    p.run(&["ok.js", "--deny-warnings"], 0);
+    p.run(&["--oxlint"], 2);
+}
+
+#[test]
+fn single_large_input_preserves_syntax_errors_and_determinism() {
+    let p = Project::new();
+    let code = "/* valid padding */\n".repeat(8000);
+    for tail in ["debugger;", "debugger; const = ;"] {
+        p.put("input.js", &format!("{code}{tail}"));
+        let exit = if tail.contains("const") { 1 } else { 0 };
+        let sequential = p.run(&["--threads", "1", "input.js"], exit);
+        assert_eq!(sequential, p.run(&["--threads", "2", "input.js"], exit));
+        assert_eq!(sequential.contains("no-debugger"), exit == 0);
+    }
+}
+
+#[test]
+fn parenthesized_base_conditional_spread_and_iterable_method() {
+    let p = Project::new();
+    p.put(
+        "src/input.js",
+        r#"
+export class Widget extends (environment.Widget ?? Object) {}
+export function combine(x, xs) {
+    for(const entry of [...xs].sort()) consume(entry);
+    return {...(typeof x === "string" ? {text:x} : x || {})};
+}"#,
+    );
+    p.run(&["--deny-warnings", "src"], 0);
+    p.put("src/pattern.js", r#"export const hit = /^a\*b/.test(s);"#);
+    assert!(p
+        .run(&["src"], 0)
+        .contains("prefer-string-starts-ends-with"));
+}

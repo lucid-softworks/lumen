@@ -1,0 +1,2162 @@
+{
+  "host": "Apple M5 Pro, arm64, macOS 27.2.1",
+  "rustc": "1.100.0",
+  "node": "26.13.1",
+  "base": "7b875803908e2060504d9da274f61da686140e23",
+  "verification": {
+    "binary_sha256": "2fe9851a6df946790812b164146f13954a010a92c335c45490d3ec040e2383fd",
+    "registered": 127,
+    "oxlint_total": 889,
+    "default_non_type_aware": 96,
+    "default_id_sets_equal": true,
+    "coverage": {
+      "default": {
+        "default_ids_with_diagnostics": [
+          "eslint/constructor-super",
+          "eslint/for-direction",
+          "eslint/getter-return",
+          "eslint/no-async-promise-executor",
+          "eslint/no-caller",
+          "eslint/no-class-assign",
+          "eslint/no-compare-neg-zero",
+          "eslint/no-cond-assign",
+          "eslint/no-const-assign",
+          "eslint/no-constant-binary-expression",
+          "eslint/no-constant-condition",
+          "eslint/no-control-regex",
+          "eslint/no-debugger",
+          "eslint/no-delete-var",
+          "eslint/no-dupe-class-members",
+          "eslint/no-dupe-else-if",
+          "eslint/no-dupe-keys",
+          "eslint/no-duplicate-case",
+          "eslint/no-empty-character-class",
+          "eslint/no-empty-pattern",
+          "eslint/no-empty-static-block",
+          "eslint/no-eval",
+          "eslint/no-ex-assign",
+          "eslint/no-extra-boolean-cast",
+          "eslint/no-func-assign",
+          "eslint/no-global-assign",
+          "eslint/no-import-assign",
+          "eslint/no-invalid-regexp",
+          "eslint/no-irregular-whitespace",
+          "eslint/no-iterator",
+          "eslint/no-loss-of-precision",
+          "eslint/no-misleading-character-class",
+          "eslint/no-new-native-nonconstructor",
+          "eslint/no-nonoctal-decimal-escape",
+          "eslint/no-obj-calls",
+          "eslint/no-self-assign",
+          "eslint/no-setter-return",
+          "eslint/no-shadow-restricted-names",
+          "eslint/no-sparse-arrays",
+          "eslint/no-this-before-super",
+          "eslint/no-unassigned-vars",
+          "eslint/no-unreachable",
+          "eslint/no-unsafe-finally",
+          "eslint/no-unsafe-negation",
+          "eslint/no-unsafe-optional-chaining",
+          "eslint/no-unused-expressions",
+          "eslint/no-unused-labels",
+          "eslint/no-unused-private-class-members",
+          "eslint/no-unused-vars",
+          "eslint/no-useless-backreference",
+          "eslint/no-useless-catch",
+          "eslint/no-useless-escape",
+          "eslint/no-useless-rename",
+          "eslint/no-with",
+          "eslint/require-yield",
+          "eslint/use-isnan",
+          "eslint/valid-typeof",
+          "oxc/bad-array-method-on-arguments",
+          "oxc/bad-char-at-comparison",
+          "oxc/bad-comparison-sequence",
+          "oxc/bad-match-all-arg",
+          "oxc/bad-min-max-func",
+          "oxc/bad-object-literal-comparison",
+          "oxc/bad-replace-all-arg",
+          "oxc/const-comparisons",
+          "oxc/double-comparisons",
+          "oxc/erasing-op",
+          "oxc/missing-throw",
+          "oxc/number-arg-out-of-range",
+          "oxc/only-used-in-recursion",
+          "oxc/uninvoked-array-callback",
+          "typescript/no-duplicate-enum-values",
+          "typescript/no-extra-non-null-assertion",
+          "typescript/no-misused-new",
+          "typescript/no-non-null-asserted-optional-chain",
+          "typescript/no-this-alias",
+          "typescript/no-unnecessary-parameter-property-assignment",
+          "typescript/no-unsafe-declaration-merging",
+          "typescript/no-useless-empty-export",
+          "typescript/no-wrapper-object-types",
+          "typescript/prefer-as-const",
+          "typescript/prefer-namespace-keyword",
+          "typescript/triple-slash-reference",
+          "unicorn/no-await-in-promise-methods",
+          "unicorn/no-empty-file",
+          "unicorn/no-invalid-fetch-options",
+          "unicorn/no-invalid-remove-event-listener",
+          "unicorn/no-new-array",
+          "unicorn/no-single-promise-in-promise-methods",
+          "unicorn/no-thenable",
+          "unicorn/no-unnecessary-await",
+          "unicorn/no-useless-fallback-in-spread",
+          "unicorn/no-useless-length-check",
+          "unicorn/no-useless-spread",
+          "unicorn/prefer-set-size",
+          "unicorn/prefer-string-starts-ends-with"
+        ],
+        "default_ids_without_diagnostics": []
+      },
+      "ox-config": {
+        "default_ids_with_diagnostics": [
+          "eslint/constructor-super",
+          "eslint/for-direction",
+          "eslint/getter-return",
+          "eslint/no-async-promise-executor",
+          "eslint/no-caller",
+          "eslint/no-class-assign",
+          "eslint/no-compare-neg-zero",
+          "eslint/no-cond-assign",
+          "eslint/no-const-assign",
+          "eslint/no-constant-binary-expression",
+          "eslint/no-constant-condition",
+          "eslint/no-control-regex",
+          "eslint/no-debugger",
+          "eslint/no-delete-var",
+          "eslint/no-dupe-class-members",
+          "eslint/no-dupe-else-if",
+          "eslint/no-dupe-keys",
+          "eslint/no-duplicate-case",
+          "eslint/no-empty-character-class",
+          "eslint/no-empty-pattern",
+          "eslint/no-empty-static-block",
+          "eslint/no-eval",
+          "eslint/no-ex-assign",
+          "eslint/no-extra-boolean-cast",
+          "eslint/no-func-assign",
+          "eslint/no-global-assign",
+          "eslint/no-import-assign",
+          "eslint/no-invalid-regexp",
+          "eslint/no-irregular-whitespace",
+          "eslint/no-iterator",
+          "eslint/no-loss-of-precision",
+          "eslint/no-misleading-character-class",
+          "eslint/no-new-native-nonconstructor",
+          "eslint/no-nonoctal-decimal-escape",
+          "eslint/no-obj-calls",
+          "eslint/no-self-assign",
+          "eslint/no-setter-return",
+          "eslint/no-shadow-restricted-names",
+          "eslint/no-sparse-arrays",
+          "eslint/no-this-before-super",
+          "eslint/no-unassigned-vars",
+          "eslint/no-unreachable",
+          "eslint/no-unsafe-finally",
+          "eslint/no-unsafe-negation",
+          "eslint/no-unsafe-optional-chaining",
+          "eslint/no-unused-expressions",
+          "eslint/no-unused-labels",
+          "eslint/no-unused-private-class-members",
+          "eslint/no-unused-vars",
+          "eslint/no-useless-backreference",
+          "eslint/no-useless-catch",
+          "eslint/no-useless-escape",
+          "eslint/no-useless-rename",
+          "eslint/no-with",
+          "eslint/require-yield",
+          "eslint/use-isnan",
+          "eslint/valid-typeof",
+          "oxc/bad-array-method-on-arguments",
+          "oxc/bad-char-at-comparison",
+          "oxc/bad-comparison-sequence",
+          "oxc/bad-match-all-arg",
+          "oxc/bad-min-max-func",
+          "oxc/bad-object-literal-comparison",
+          "oxc/bad-replace-all-arg",
+          "oxc/const-comparisons",
+          "oxc/double-comparisons",
+          "oxc/erasing-op",
+          "oxc/missing-throw",
+          "oxc/number-arg-out-of-range",
+          "oxc/only-used-in-recursion",
+          "oxc/uninvoked-array-callback",
+          "typescript/no-duplicate-enum-values",
+          "typescript/no-extra-non-null-assertion",
+          "typescript/no-misused-new",
+          "typescript/no-non-null-asserted-optional-chain",
+          "typescript/no-this-alias",
+          "typescript/no-unnecessary-parameter-property-assignment",
+          "typescript/no-unsafe-declaration-merging",
+          "typescript/no-useless-empty-export",
+          "typescript/no-wrapper-object-types",
+          "typescript/prefer-as-const",
+          "typescript/prefer-namespace-keyword",
+          "typescript/triple-slash-reference",
+          "unicorn/no-await-in-promise-methods",
+          "unicorn/no-empty-file",
+          "unicorn/no-invalid-fetch-options",
+          "unicorn/no-invalid-remove-event-listener",
+          "unicorn/no-new-array",
+          "unicorn/no-single-promise-in-promise-methods",
+          "unicorn/no-thenable",
+          "unicorn/no-unnecessary-await",
+          "unicorn/no-useless-fallback-in-spread",
+          "unicorn/no-useless-length-check",
+          "unicorn/no-useless-spread",
+          "unicorn/prefer-set-size",
+          "unicorn/prefer-string-starts-ends-with"
+        ],
+        "default_ids_without_diagnostics": []
+      }
+    },
+    "plugin": "eslint-plugin-no-only-tests",
+    "plugin_version": "3.3.0",
+    "plugin_diagnostics_equal": true,
+    "plugin_fixes_equal": true
+  },
+  "profiles": {
+    "default": {
+      "rounds": 15,
+      "ox_config": false,
+      "versions": {
+        "lumen": "lumen 0.1.13",
+        "oxlint": "Version: 1.99.0",
+        "bun": "1.5.0"
+      },
+      "cases": {
+        "single": {
+          "files": 1,
+          "size": 96,
+          "sha256": "80875f1559e65b4bbf4535a2e97628eb39f5ff23a737a20246f66267f14c187e",
+          "times_ms": {
+            "lumen": [
+              3.686042,
+              3.317833,
+              3.479667,
+              3.872667,
+              3.482375,
+              3.711209,
+              3.748,
+              3.334958,
+              3.614166,
+              3.795167,
+              3.362833,
+              3.420542,
+              3.887416,
+              3.464875,
+              3.373917
+            ],
+            "oxlint": [
+              32.996,
+              32.550125,
+              34.235,
+              32.44675,
+              34.107125,
+              34.116875,
+              33.068917,
+              33.199625,
+              33.244541,
+              35.778375,
+              33.123291,
+              34.087417,
+              35.182416,
+              34.534167,
+              33.421833
+            ],
+            "bun": [
+              8.183708,
+              8.343792,
+              7.428792,
+              8.09575,
+              8.25,
+              7.636958,
+              8.256458,
+              8.311334,
+              7.823292,
+              8.177292,
+              8.248459,
+              8.220417,
+              8.495917,
+              8.523917,
+              7.539833
+            ]
+          },
+          "medians_ms": {
+            "lumen": 3.482375,
+            "oxlint": 33.421833,
+            "bun": 8.220417
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "small-js": {
+          "files": 100,
+          "size": 39090,
+          "sha256": "525907ea5c5fd4ce0e7b39cb36e0f009709fbfb74636cfe3342043d09831d824",
+          "times_ms": {
+            "lumen": [
+              4.775458,
+              4.840292,
+              4.316167,
+              4.938333,
+              4.858084,
+              4.689916,
+              4.818166,
+              4.733666,
+              5.118959,
+              5.175792,
+              5.003875,
+              4.937125,
+              5.06225,
+              4.707416,
+              4.665584
+            ],
+            "oxlint": [
+              34.516417,
+              35.723583,
+              35.011709,
+              38.78275,
+              36.659417,
+              35.64825,
+              35.415834,
+              36.959125,
+              37.140916,
+              36.86225,
+              35.258459,
+              35.888083,
+              36.518166,
+              36.531584,
+              34.77775
+            ],
+            "bun": [
+              10.721583,
+              11.304208,
+              10.029208,
+              11.552584,
+              10.908917,
+              11.250334,
+              11.562292,
+              11.2155,
+              10.886791,
+              11.5835,
+              10.875875,
+              10.739333,
+              11.415459,
+              11.147375,
+              10.886292
+            ]
+          },
+          "medians_ms": {
+            "lumen": 4.840292,
+            "oxlint": 35.888083,
+            "bun": 11.147375
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "many-js": {
+          "files": 1000,
+          "size": 1188890,
+          "sha256": "f0228450154afbf685d25a1e9bdc7fcbccdac53e64362cb99963ec24d296c735",
+          "times_ms": {
+            "lumen": [
+              11.918541,
+              11.563583,
+              11.164166,
+              11.282,
+              11.265416,
+              11.08,
+              11.376875,
+              11.101041,
+              11.228041,
+              11.158375,
+              11.61675,
+              11.343583,
+              11.414916,
+              11.365709,
+              11.215333
+            ],
+            "oxlint": [
+              42.374833,
+              40.78975,
+              41.416833,
+              44.113625,
+              42.960709,
+              40.602834,
+              41.065458,
+              43.583792,
+              40.616708,
+              40.358333,
+              40.012333,
+              42.272958,
+              41.208,
+              41.336333,
+              41.511917
+            ],
+            "bun": [
+              19.753625,
+              19.32525,
+              19.464458,
+              19.333625,
+              18.554459,
+              18.676458,
+              19.191042,
+              19.33375,
+              18.904041,
+              18.762875,
+              19.467541,
+              18.78525,
+              19.494584,
+              19.391917,
+              18.786125
+            ]
+          },
+          "medians_ms": {
+            "lumen": 11.282,
+            "oxlint": 41.336333,
+            "bun": 19.32525
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "large-js": {
+          "files": 1,
+          "size": 345390,
+          "sha256": "e20dc0c0d07b2cb0a2bf64eacca52c112e65acaa88f7c8c2422dc2180d843fdd",
+          "times_ms": {
+            "lumen": [
+              8.845292,
+              9.034208,
+              8.558333,
+              9.258,
+              8.965542,
+              9.646,
+              9.101041,
+              9.166375,
+              8.60275,
+              9.194541,
+              8.819125,
+              9.057416,
+              9.281791,
+              8.961125,
+              8.746333
+            ],
+            "oxlint": [
+              38.473167,
+              38.375292,
+              39.242625,
+              38.293708,
+              41.256709,
+              40.450958,
+              40.392375,
+              39.066292,
+              40.269,
+              38.036875,
+              39.807375,
+              41.314875,
+              39.896292,
+              37.294084,
+              40.140125
+            ],
+            "bun": [
+              13.071625,
+              12.585917,
+              12.678042,
+              12.806959,
+              13.022708,
+              12.186125,
+              12.995166,
+              12.688291,
+              12.382667,
+              12.914458,
+              13.066833,
+              12.938833,
+              12.947125,
+              12.655583,
+              12.41225
+            ]
+          },
+          "medians_ms": {
+            "lumen": 9.034208,
+            "oxlint": 39.807375,
+            "bun": 12.806959
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "many-ts": {
+          "files": 1000,
+          "size": 1152890,
+          "sha256": "6fcdf83068a4c11c96056678019eaf66115b5a2b0887d1a0441b308055e27d28",
+          "times_ms": {
+            "lumen": [
+              10.071042,
+              10.284125,
+              10.155375,
+              9.917958,
+              10.573917,
+              10.074042,
+              10.337167,
+              9.809584,
+              10.222084,
+              10.289334,
+              10.33475,
+              9.977333,
+              10.282417,
+              10.141917,
+              10.046458
+            ],
+            "oxlint": [
+              44.28625,
+              41.392791,
+              41.040042,
+              43.637875,
+              43.938375,
+              40.746083,
+              40.806292,
+              41.779834,
+              43.140541,
+              41.3025,
+              41.567667,
+              42.03825,
+              40.003042,
+              42.182334,
+              41.576208
+            ],
+            "bun": [
+              19.588625,
+              19.444917,
+              18.902042,
+              18.857584,
+              19.546583,
+              19.243167,
+              19.036041,
+              18.91625,
+              18.956875,
+              18.919458,
+              19.179083,
+              19.179959,
+              18.787542,
+              19.110208,
+              18.952208
+            ]
+          },
+          "medians_ms": {
+            "lumen": 10.155375,
+            "oxlint": 41.576208,
+            "bun": 19.036041
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "components": {
+          "files": 256,
+          "size": 92074,
+          "sha256": "570f53344641018aa7d68bfa6169f5cf2e514e853fe2c1393b16453fe26b9e2d",
+          "times_ms": {
+            "lumen": [
+              5.301,
+              5.2415,
+              5.507417,
+              5.48525,
+              6.054083,
+              5.730166,
+              5.60025,
+              5.415125,
+              5.189417,
+              5.694,
+              5.332292,
+              5.478542,
+              5.987167,
+              5.460541,
+              5.118875
+            ],
+            "oxlint": [
+              36.012917,
+              36.073958,
+              35.984166,
+              35.689792,
+              35.432834,
+              37.047208,
+              35.499292,
+              35.909416,
+              36.600792,
+              36.323208,
+              37.410916,
+              35.754708,
+              35.790458,
+              35.221292,
+              37.708417
+            ],
+            "bun": [
+              12.710958,
+              12.02825,
+              11.750125,
+              12.26425,
+              12.845625,
+              13.645458,
+              12.323875,
+              12.300708,
+              11.570583,
+              12.13375,
+              12.755167,
+              11.653583,
+              11.938541,
+              12.600833,
+              11.666625
+            ]
+          },
+          "medians_ms": {
+            "lumen": 5.478542,
+            "oxlint": 35.984166,
+            "bun": 12.26425
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "diagnostics": {
+          "files": 100,
+          "size": 23290,
+          "sha256": "323f508f2e91ca1ac6ecff83293d86ddd4d7be8c47ace214f3d9b27868596755",
+          "times_ms": {
+            "lumen": [
+              5.312708,
+              5.102625,
+              5.017292,
+              5.274875,
+              5.269334,
+              4.714791,
+              5.203208,
+              4.893958,
+              4.969709,
+              5.003083,
+              5.202708,
+              4.754542,
+              5.519667,
+              5.040333,
+              5.057875
+            ],
+            "oxlint": [
+              36.997417,
+              37.102625,
+              36.180584,
+              36.539208,
+              37.870917,
+              36.804791,
+              39.937958,
+              36.347292,
+              36.285959,
+              37.326292,
+              36.273708,
+              37.86375,
+              38.620708,
+              40.699,
+              38.6115
+            ],
+            "bun": [
+              13.201833,
+              11.188875,
+              11.524458,
+              11.584166,
+              11.405875,
+              10.978042,
+              11.408167,
+              11.376375,
+              11.011791,
+              11.3255,
+              11.318666,
+              10.8975,
+              12.03725,
+              12.114125,
+              11.51025
+            ]
+          },
+          "medians_ms": {
+            "lumen": 5.057875,
+            "oxlint": 37.102625,
+            "bun": 11.405875
+          },
+          "diagnostics": {
+            "lumen": 900,
+            "oxlint": 900,
+            "bun": 900
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 600,
+              "extra": 600
+            }
+          }
+        },
+        "defaults": {
+          "files": 13,
+          "size": 3987,
+          "sha256": "e7ec7e01633e21502d6254a48e30d90849d7e9da7426e3626162e663c827cfe5",
+          "times_ms": {
+            "lumen": [
+              4.260791,
+              4.135125,
+              4.425709,
+              4.790375,
+              4.301958,
+              4.259,
+              4.168333,
+              4.384458,
+              4.305125,
+              4.775375,
+              4.574375,
+              3.907416,
+              4.473833,
+              4.170375,
+              4.379416
+            ],
+            "oxlint": [
+              36.388166,
+              37.631,
+              36.452792,
+              33.989291,
+              35.964125,
+              35.886833,
+              37.527792,
+              36.853209,
+              36.163125,
+              35.132167,
+              37.555584,
+              35.923667,
+              37.895708,
+              35.819167,
+              36.226917
+            ],
+            "bun": [
+              10.737292,
+              10.035167,
+              10.314875,
+              10.54225,
+              10.2035,
+              9.537083,
+              10.08775,
+              10.510833,
+              9.777625,
+              12.615042,
+              10.240666,
+              9.754167,
+              10.338458,
+              10.265959,
+              9.548
+            ]
+          },
+          "medians_ms": {
+            "lumen": 4.305125,
+            "oxlint": 36.226917,
+            "bun": 10.240666
+          },
+          "diagnostics": {
+            "lumen": 108,
+            "oxlint": 108,
+            "bun": 90
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 73,
+              "extra": 91
+            }
+          }
+        },
+        "flow": {
+          "files": 2,
+          "size": 1157,
+          "sha256": "194638723fa1228e1d18a1e0bfdfd715942fcde652496d019f0ddb07ca59c200",
+          "times_ms": {
+            "lumen": [
+              3.805958,
+              4.004709,
+              4.078958,
+              3.9925,
+              4.083459,
+              3.574083,
+              4.071917,
+              3.371083,
+              3.486291,
+              3.901792,
+              3.649084,
+              4.125958,
+              3.967208,
+              3.99625,
+              3.512625
+            ],
+            "oxlint": [
+              36.601,
+              35.181084,
+              33.675416,
+              34.5085,
+              35.550875,
+              34.223292,
+              33.445958,
+              35.153333,
+              34.804833,
+              34.694917,
+              35.608917,
+              34.072917,
+              33.9235,
+              35.2305,
+              34.975167
+            ],
+            "bun": [
+              8.983542,
+              9.114875,
+              9.284958,
+              8.801708,
+              9.230666,
+              8.191666,
+              9.104125,
+              8.953583,
+              8.1065,
+              9.063542,
+              8.949709,
+              8.3265,
+              8.885833,
+              8.958375,
+              8.460042
+            ]
+          },
+          "medians_ms": {
+            "lumen": 3.967208,
+            "oxlint": 34.804833,
+            "bun": 8.953583
+          },
+          "diagnostics": {
+            "lumen": 48,
+            "oxlint": 48,
+            "bun": 23
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 16,
+              "extra": 41
+            }
+          }
+        },
+        "runtime": {
+          "files": 49,
+          "size": 952223,
+          "sha256": "2ff49e7a9bc0ba12974c090390015f3d29b8cf3760bc48980c4aa5ffc2088a21",
+          "times_ms": {
+            "lumen": [
+              9.2735,
+              8.719208,
+              8.862959,
+              9.023209,
+              9.314834,
+              8.839375,
+              9.104375,
+              8.8645,
+              8.817583,
+              9.28625,
+              9.215375,
+              9.298584,
+              8.990708,
+              9.263875,
+              8.988125
+            ],
+            "oxlint": [
+              38.023583,
+              38.186583,
+              37.747,
+              38.677917,
+              37.322792,
+              38.889167,
+              36.590416,
+              38.197708,
+              38.552125,
+              37.191125,
+              38.124792,
+              38.834458,
+              37.983333,
+              37.940125,
+              39.127333
+            ],
+            "bun": [
+              12.153166,
+              15.633417,
+              12.380208,
+              12.429542,
+              12.281167,
+              12.623375,
+              12.42125,
+              12.309084,
+              12.539584,
+              12.481708,
+              13.016542,
+              12.30475,
+              12.866417,
+              12.4425,
+              12.4165
+            ]
+          },
+          "medians_ms": {
+            "lumen": 9.023209,
+            "oxlint": 38.124792,
+            "bun": 12.429542
+          },
+          "diagnostics": {
+            "lumen": 75,
+            "oxlint": 75,
+            "bun": 547
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 514,
+              "extra": 42
+            }
+          }
+        },
+        "web": {
+          "files": 65,
+          "size": 327723,
+          "sha256": "48f6179d209d01ed0d5cc08ac1850855f69e3b3d60ae0b62bde8ab2d827c1836",
+          "times_ms": {
+            "lumen": [
+              6.00525,
+              5.401708,
+              6.400041,
+              6.338292,
+              6.056292,
+              6.345792,
+              6.215042,
+              6.218292,
+              6.082959,
+              6.275208,
+              6.133792,
+              6.12425,
+              6.214667,
+              6.626125,
+              5.938917
+            ],
+            "oxlint": [
+              36.3085,
+              37.382042,
+              37.687458,
+              37.707958,
+              37.155666,
+              35.95725,
+              37.217041,
+              36.119125,
+              36.846542,
+              37.208458,
+              36.186167,
+              37.45175,
+              38.47625,
+              36.796417,
+              35.946667
+            ],
+            "bun": [
+              11.48425,
+              11.334583,
+              10.842083,
+              11.110167,
+              11.228208,
+              11.801042,
+              11.910541,
+              11.141083,
+              11.864208,
+              11.610875,
+              11.657041,
+              11.281959,
+              11.743708,
+              10.978542,
+              11.508375
+            ]
+          },
+          "medians_ms": {
+            "lumen": 6.214667,
+            "oxlint": 37.155666,
+            "bun": 11.48425
+          },
+          "diagnostics": {
+            "lumen": 19,
+            "oxlint": 19,
+            "bun": 105
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 102,
+              "extra": 16
+            }
+          }
+        },
+        "plugin": {
+          "files": 10,
+          "size": 490,
+          "sha256": "cb04e5c516f5ebc4194978a9778065c66ed2feaea3db3a98ba62c547e6f26cd2",
+          "times_ms": {
+            "lumen": [
+              12.454375,
+              12.669583,
+              12.694542,
+              14.245666,
+              12.650125,
+              12.080084,
+              14.350375,
+              12.734166,
+              14.406833,
+              13.506042,
+              13.255583,
+              14.146833,
+              14.692833,
+              12.401375,
+              12.31525
+            ],
+            "oxlint": [
+              73.652583,
+              74.50325,
+              80.95925,
+              78.555333,
+              77.454292,
+              82.297541,
+              74.171542,
+              74.796917,
+              80.588625,
+              78.535542,
+              77.869333,
+              80.03475,
+              78.837959,
+              78.76975,
+              76.670708
+            ],
+            "bun": [
+              16.001084,
+              15.757958,
+              16.078792,
+              17.174417,
+              16.345417,
+              15.657541,
+              15.7355,
+              16.445666,
+              17.860667,
+              17.971958,
+              18.298,
+              18.083583,
+              16.628292,
+              17.300417,
+              15.668333
+            ]
+          },
+          "medians_ms": {
+            "lumen": 12.734166,
+            "oxlint": 78.535542,
+            "bun": 16.445666
+          },
+          "diagnostics": {
+            "lumen": 20,
+            "oxlint": 20,
+            "bun": 20
+          },
+          "status": {
+            "lumen": 1,
+            "oxlint": 1,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        }
+      }
+    },
+    "ox-config": {
+      "rounds": 15,
+      "ox_config": true,
+      "versions": {
+        "lumen": "lumen 0.1.13",
+        "oxlint": "Version: 1.99.0",
+        "bun": "1.5.0"
+      },
+      "cases": {
+        "single": {
+          "files": 1,
+          "size": 96,
+          "sha256": "80875f1559e65b4bbf4535a2e97628eb39f5ff23a737a20246f66267f14c187e",
+          "times_ms": {
+            "lumen": [
+              3.761083,
+              3.516958,
+              3.724875,
+              4.089375,
+              3.483667,
+              3.369041,
+              3.86875,
+              3.647708,
+              3.485625,
+              3.671541,
+              3.970583,
+              3.951916,
+              4.265708,
+              3.786417,
+              3.418125
+            ],
+            "oxlint": [
+              37.533,
+              34.524667,
+              34.841417,
+              36.259416,
+              34.591542,
+              36.198416,
+              33.809584,
+              34.139167,
+              34.831708,
+              36.1635,
+              36.172292,
+              36.768625,
+              34.132958,
+              35.832084,
+              34.484875
+            ],
+            "bun": [
+              9.09625,
+              8.4465,
+              7.9925,
+              8.991208,
+              8.689167,
+              8.060458,
+              8.384292,
+              8.74975,
+              7.561167,
+              9.597583,
+              9.523041,
+              8.388209,
+              9.286709,
+              9.309083,
+              8.630125
+            ]
+          },
+          "medians_ms": {
+            "lumen": 3.724875,
+            "oxlint": 34.841417,
+            "bun": 8.689167
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "small-js": {
+          "files": 100,
+          "size": 39090,
+          "sha256": "525907ea5c5fd4ce0e7b39cb36e0f009709fbfb74636cfe3342043d09831d824",
+          "times_ms": {
+            "lumen": [
+              4.987917,
+              5.0815,
+              4.545292,
+              5.698833,
+              4.872625,
+              4.917666,
+              5.593542,
+              5.445208,
+              4.736916,
+              8.431125,
+              4.955333,
+              5.186375,
+              4.815583,
+              4.996541,
+              4.99475
+            ],
+            "oxlint": [
+              36.437792,
+              35.252542,
+              50.059917,
+              38.283708,
+              36.937708,
+              38.519416,
+              36.807417,
+              36.20625,
+              38.086834,
+              46.153375,
+              36.306042,
+              35.501709,
+              35.752084,
+              36.076417,
+              36.432
+            ],
+            "bun": [
+              11.358,
+              11.094916,
+              9.764083,
+              11.767667,
+              10.829333,
+              9.626916,
+              10.885958,
+              11.32875,
+              11.067,
+              14.145709,
+              11.596792,
+              10.2,
+              10.091958,
+              11.501333,
+              10.96425
+            ]
+          },
+          "medians_ms": {
+            "lumen": 4.99475,
+            "oxlint": 36.437792,
+            "bun": 11.067
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "many-js": {
+          "files": 1000,
+          "size": 1188890,
+          "sha256": "f0228450154afbf685d25a1e9bdc7fcbccdac53e64362cb99963ec24d296c735",
+          "times_ms": {
+            "lumen": [
+              11.886042,
+              11.363583,
+              11.96175,
+              11.373042,
+              11.311708,
+              11.151875,
+              11.073083,
+              11.467334,
+              11.255375,
+              10.90025,
+              10.98825,
+              10.904541,
+              11.542167,
+              11.197334,
+              10.937625
+            ],
+            "oxlint": [
+              44.539208,
+              42.300125,
+              43.25375,
+              42.848334,
+              40.819167,
+              42.326791,
+              41.646959,
+              40.349333,
+              41.288292,
+              43.236333,
+              45.674708,
+              39.726583,
+              40.401417,
+              41.257917,
+              39.457333
+            ],
+            "bun": [
+              18.7985,
+              18.949834,
+              18.542625,
+              18.186,
+              18.283083,
+              18.182042,
+              18.578333,
+              18.192834,
+              17.936209,
+              18.070125,
+              18.342625,
+              18.6425,
+              17.988209,
+              17.919167,
+              17.9535
+            ]
+          },
+          "medians_ms": {
+            "lumen": 11.255375,
+            "oxlint": 41.646959,
+            "bun": 18.192834
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "large-js": {
+          "files": 1,
+          "size": 345390,
+          "sha256": "e20dc0c0d07b2cb0a2bf64eacca52c112e65acaa88f7c8c2422dc2180d843fdd",
+          "times_ms": {
+            "lumen": [
+              9.114791,
+              9.439792,
+              8.776625,
+              9.246458,
+              8.737708,
+              9.126292,
+              8.965166,
+              8.992875,
+              9.139125,
+              9.131166,
+              9.193458,
+              9.219334,
+              9.705709,
+              9.4895,
+              9.238834
+            ],
+            "oxlint": [
+              40.409,
+              37.292125,
+              37.852625,
+              39.263125,
+              37.8985,
+              38.746875,
+              38.400458,
+              39.453334,
+              39.880833,
+              38.507041,
+              39.789958,
+              38.079375,
+              37.897792,
+              39.221416,
+              38.723417
+            ],
+            "bun": [
+              11.463667,
+              11.639167,
+              11.226625,
+              11.387,
+              12.065416,
+              11.357292,
+              12.037792,
+              11.909667,
+              11.812792,
+              12.242625,
+              12.642667,
+              11.970958,
+              12.162083,
+              12.142416,
+              12.300959
+            ]
+          },
+          "medians_ms": {
+            "lumen": 9.139125,
+            "oxlint": 38.723417,
+            "bun": 11.970958
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "many-ts": {
+          "files": 1000,
+          "size": 1152890,
+          "sha256": "6fcdf83068a4c11c96056678019eaf66115b5a2b0887d1a0441b308055e27d28",
+          "times_ms": {
+            "lumen": [
+              10.327959,
+              10.601583,
+              9.975041,
+              10.046125,
+              10.416833,
+              10.231,
+              10.101208,
+              10.510792,
+              10.316042,
+              10.304292,
+              10.578291,
+              10.669417,
+              10.162375,
+              10.220334,
+              10.036375
+            ],
+            "oxlint": [
+              43.19425,
+              43.8665,
+              42.736625,
+              41.43575,
+              41.334083,
+              41.816292,
+              40.545458,
+              42.041916,
+              42.503375,
+              41.482167,
+              44.2565,
+              41.994917,
+              41.724417,
+              41.175042,
+              39.86175
+            ],
+            "bun": [
+              18.294334,
+              19.211959,
+              18.680958,
+              19.065625,
+              18.245458,
+              18.35975,
+              18.8505,
+              18.433792,
+              19.037292,
+              18.0145,
+              18.115084,
+              19.193708,
+              18.519333,
+              18.686916,
+              17.678625
+            ]
+          },
+          "medians_ms": {
+            "lumen": 10.304292,
+            "oxlint": 41.816292,
+            "bun": 18.519333
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "components": {
+          "files": 256,
+          "size": 92074,
+          "sha256": "570f53344641018aa7d68bfa6169f5cf2e514e853fe2c1393b16453fe26b9e2d",
+          "times_ms": {
+            "lumen": [
+              5.659834,
+              5.781458,
+              5.18775,
+              5.51275,
+              5.813542,
+              5.706709,
+              5.831833,
+              5.098375,
+              5.533958,
+              5.728125,
+              5.269,
+              5.784208,
+              5.525125,
+              5.244834,
+              5.371333
+            ],
+            "oxlint": [
+              36.377209,
+              36.395917,
+              36.168,
+              39.181083,
+              34.925291,
+              37.84575,
+              34.395584,
+              36.3315,
+              35.623666,
+              36.249459,
+              36.091667,
+              35.578459,
+              35.206916,
+              37.216208,
+              36.841375
+            ],
+            "bun": [
+              11.872,
+              12.071833,
+              11.375666,
+              11.696167,
+              11.858583,
+              11.82875,
+              12.44025,
+              11.8895,
+              12.5085,
+              12.325958,
+              11.489833,
+              11.415708,
+              11.874,
+              11.899417,
+              11.048334
+            ]
+          },
+          "medians_ms": {
+            "lumen": 5.533958,
+            "oxlint": 36.249459,
+            "bun": 11.872
+          },
+          "diagnostics": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "diagnostics": {
+          "files": 100,
+          "size": 23290,
+          "sha256": "323f508f2e91ca1ac6ecff83293d86ddd4d7be8c47ace214f3d9b27868596755",
+          "times_ms": {
+            "lumen": [
+              4.887333,
+              5.681,
+              4.900458,
+              5.575125,
+              5.040542,
+              5.526208,
+              5.271417,
+              4.984,
+              5.407709,
+              5.737584,
+              5.079041,
+              5.44275,
+              5.137542,
+              5.123584,
+              5.349166
+            ],
+            "oxlint": [
+              35.945625,
+              39.461666,
+              38.295167,
+              35.768,
+              36.342459,
+              36.4365,
+              36.798792,
+              35.461584,
+              39.559125,
+              39.086875,
+              36.413125,
+              36.31175,
+              36.217292,
+              37.50925,
+              36.429542
+            ],
+            "bun": [
+              11.348166,
+              11.165458,
+              10.718167,
+              11.198,
+              11.705167,
+              10.319292,
+              11.7605,
+              11.096,
+              11.150833,
+              11.48775,
+              11.487041,
+              11.038667,
+              12.22375,
+              11.979042,
+              11.583041
+            ]
+          },
+          "medians_ms": {
+            "lumen": 5.271417,
+            "oxlint": 36.429542,
+            "bun": 11.348166
+          },
+          "diagnostics": {
+            "lumen": 900,
+            "oxlint": 900,
+            "bun": 900
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        },
+        "defaults": {
+          "files": 13,
+          "size": 3987,
+          "sha256": "e7ec7e01633e21502d6254a48e30d90849d7e9da7426e3626162e663c827cfe5",
+          "times_ms": {
+            "lumen": [
+              4.731792,
+              4.573042,
+              4.478333,
+              4.879667,
+              4.631708,
+              4.801625,
+              4.551042,
+              4.625709,
+              4.8555,
+              4.620708,
+              4.719708,
+              4.309333,
+              4.494084,
+              4.486792,
+              4.6715
+            ],
+            "oxlint": [
+              38.664959,
+              38.301125,
+              37.154916,
+              36.890625,
+              37.570959,
+              36.25375,
+              36.401208,
+              36.51425,
+              36.324084,
+              36.739625,
+              37.071125,
+              36.382791,
+              36.456625,
+              36.433042,
+              34.909208
+            ],
+            "bun": [
+              10.652083,
+              10.61325,
+              10.540709,
+              10.094167,
+              10.564875,
+              10.103916,
+              10.200042,
+              11.966541,
+              10.139166,
+              10.481875,
+              10.63775,
+              10.50675,
+              10.911,
+              10.59775,
+              10.134167
+            ]
+          },
+          "medians_ms": {
+            "lumen": 4.625709,
+            "oxlint": 36.51425,
+            "bun": 10.540709
+          },
+          "diagnostics": {
+            "lumen": 108,
+            "oxlint": 108,
+            "bun": 110
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 6,
+              "extra": 4
+            }
+          }
+        },
+        "flow": {
+          "files": 2,
+          "size": 1157,
+          "sha256": "194638723fa1228e1d18a1e0bfdfd715942fcde652496d019f0ddb07ca59c200",
+          "times_ms": {
+            "lumen": [
+              4.114958,
+              4.005083,
+              3.5535,
+              4.260709,
+              3.692542,
+              3.71125,
+              4.041959,
+              4.397666,
+              3.658208,
+              4.191625,
+              3.714042,
+              3.619583,
+              3.97675,
+              3.847959,
+              3.92275
+            ],
+            "oxlint": [
+              35.572125,
+              35.472042,
+              37.030875,
+              34.818667,
+              35.977209,
+              36.16875,
+              35.235834,
+              36.470084,
+              34.805042,
+              35.300708,
+              33.5895,
+              34.783125,
+              35.886666,
+              35.128666,
+              35.805416
+            ],
+            "bun": [
+              9.351334,
+              9.760875,
+              8.537208,
+              9.756083,
+              8.793334,
+              8.321459,
+              9.227416,
+              9.389583,
+              8.448458,
+              9.242708,
+              9.313958,
+              7.846834,
+              9.387959,
+              8.94775,
+              8.97225
+            ]
+          },
+          "medians_ms": {
+            "lumen": 3.92275,
+            "oxlint": 35.472042,
+            "bun": 9.227416
+          },
+          "diagnostics": {
+            "lumen": 48,
+            "oxlint": 48,
+            "bun": 59
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 14,
+              "extra": 3
+            }
+          }
+        },
+        "runtime": {
+          "files": 49,
+          "size": 952223,
+          "sha256": "2ff49e7a9bc0ba12974c090390015f3d29b8cf3760bc48980c4aa5ffc2088a21",
+          "times_ms": {
+            "lumen": [
+              8.952709,
+              9.419209,
+              8.659833,
+              9.705125,
+              9.165042,
+              8.877334,
+              9.109125,
+              8.985291,
+              9.32675,
+              9.279791,
+              9.385208,
+              8.968042,
+              9.143875,
+              9.077125,
+              8.741583
+            ],
+            "oxlint": [
+              38.278041,
+              37.906166,
+              39.21725,
+              38.39475,
+              38.275541,
+              37.7055,
+              38.498459,
+              37.579125,
+              37.387375,
+              38.844583,
+              37.7825,
+              38.250875,
+              38.427,
+              39.054042,
+              37.737375
+            ],
+            "bun": [
+              11.893417,
+              11.422,
+              11.594833,
+              11.403208,
+              12.259583,
+              11.441625,
+              12.290833,
+              11.717583,
+              12.046666,
+              11.665958,
+              11.732333,
+              11.488041,
+              11.839417,
+              11.482833,
+              11.934208
+            ]
+          },
+          "medians_ms": {
+            "lumen": 9.109125,
+            "oxlint": 38.275541,
+            "bun": 11.717583
+          },
+          "diagnostics": {
+            "lumen": 75,
+            "oxlint": 75,
+            "bun": 75
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 1,
+              "extra": 1
+            }
+          }
+        },
+        "web": {
+          "files": 65,
+          "size": 327723,
+          "sha256": "48f6179d209d01ed0d5cc08ac1850855f69e3b3d60ae0b62bde8ab2d827c1836",
+          "times_ms": {
+            "lumen": [
+              5.613833,
+              5.415541,
+              6.115458,
+              5.876958,
+              6.46775,
+              6.3575,
+              5.914084,
+              5.995958,
+              6.605709,
+              6.103125,
+              5.637791,
+              6.341291,
+              6.52575,
+              6.648209,
+              6.764667
+            ],
+            "oxlint": [
+              35.59875,
+              36.537667,
+              35.684875,
+              35.148042,
+              36.123292,
+              36.931291,
+              36.816,
+              39.365583,
+              38.996375,
+              36.092875,
+              37.274916,
+              37.301916,
+              36.651584,
+              40.363417,
+              39.109166
+            ],
+            "bun": [
+              11.365167,
+              10.304916,
+              10.667375,
+              10.702,
+              11.498,
+              11.433583,
+              10.479625,
+              11.171875,
+              10.91375,
+              10.857542,
+              10.754875,
+              10.830583,
+              11.913208,
+              11.752083,
+              12.000708
+            ]
+          },
+          "medians_ms": {
+            "lumen": 6.115458,
+            "oxlint": 36.816,
+            "bun": 10.91375
+          },
+          "diagnostics": {
+            "lumen": 19,
+            "oxlint": 19,
+            "bun": 20
+          },
+          "status": {
+            "lumen": 0,
+            "oxlint": 0,
+            "bun": 0
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": false
+          },
+          "differences": {
+            "bun": {
+              "missing": 1,
+              "extra": 0
+            }
+          }
+        },
+        "plugin": {
+          "files": 10,
+          "size": 490,
+          "sha256": "cb04e5c516f5ebc4194978a9778065c66ed2feaea3db3a98ba62c547e6f26cd2",
+          "times_ms": {
+            "lumen": [
+              12.766667,
+              12.908375,
+              12.4795,
+              13.306708,
+              13.247583,
+              12.626041,
+              12.855042,
+              12.807125,
+              12.14425,
+              12.795375,
+              12.425375,
+              11.923875,
+              12.141833,
+              12.139958,
+              12.199666
+            ],
+            "oxlint": [
+              76.650625,
+              75.179583,
+              76.99825,
+              74.896583,
+              76.480834,
+              76.586209,
+              78.461542,
+              74.254875,
+              72.6225,
+              73.474709,
+              73.375,
+              71.547416,
+              72.203334,
+              74.311834,
+              71.530666
+            ],
+            "bun": [
+              16.916708,
+              16.834084,
+              16.448791,
+              16.805125,
+              16.493959,
+              16.460292,
+              15.819583,
+              15.798083,
+              16.065666,
+              15.641375,
+              15.214917,
+              14.868958,
+              15.97775,
+              15.570041,
+              14.179125
+            ]
+          },
+          "medians_ms": {
+            "lumen": 12.626041,
+            "oxlint": 74.311834,
+            "bun": 15.97775
+          },
+          "diagnostics": {
+            "lumen": 20,
+            "oxlint": 20,
+            "bun": 20
+          },
+          "status": {
+            "lumen": 1,
+            "oxlint": 1,
+            "bun": 1
+          },
+          "matches": {
+            "oxlint": true,
+            "bun": true
+          },
+          "differences": {}
+        }
+      }
+    }
+  }
+}

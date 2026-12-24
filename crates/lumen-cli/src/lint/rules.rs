@@ -1,0 +1,1058 @@
+//! Each check has a canonical rule ID, default severity and diagnostic.
+use super::{
+    scan::{File, Kind},
+    Finding, Options,
+};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+macro_rules! rules {
+    ($($id:ident $name:literal $ox:literal $message:literal;)*) => {
+        #[derive(Copy,Clone,PartialEq,Eq,Debug)]
+        pub(super) enum Rule {$($id,)*}
+        pub(super) const RULES:&[(Rule,&str,u8,&str)] = &[$((Rule::$id,$name,$ox,$message),)*];
+    };
+}
+rules! {
+    DecimalEscape "no-nonoctal-decimal-escape" 1 "Non-octal decimal escape.";
+    MisleadingClass "no-misleading-character-class" 1 "Unexpected character in character class.";
+    BackReference "no-useless-backreference" 1 "Backreference will be ignored.";
+    UnusedLabel "no-unused-labels" 1 "Unused label.";
+    ConstComparisons "oxc/const-comparisons" 1 "Unexpected constant comparison";
+    Recursive "oxc/only-used-in-recursion" 1 "Parameter is only used in recursive calls.";
+    Uninvoked "oxc/uninvoked-array-callback" 1 "Uninvoked array callback";
+    MisusedNew "typescript/no-misused-new" 1 "Interfaces cannot be constructed, only classes.";
+    ParameterProperty "typescript/no-unnecessary-parameter-property-assignment" 1 "Assignment of parameter property is unnecessary";
+    Merging "typescript/no-unsafe-declaration-merging" 1 "Unsafe declaration merging between classes and interfaces.";
+    EmptyExport "typescript/no-useless-empty-export" 1 "Empty exports do nothing in module files";
+    Namespace "typescript/prefer-namespace-keyword" 1 "Use `namespace` instead of `module` to declare custom TypeScript modules.";
+    TripleSlash "typescript/triple-slash-reference" 1 "Use an import instead of a triple slash reference.";
+    AwaitPromise "unicorn/no-await-in-promise-methods" 1 "Promise should not be awaited.";
+    UselessLength "unicorn/no-useless-length-check" 1 "Found a useless array length check";
+    StartsEnds "unicorn/prefer-string-starts-ends-with" 1 "Use startsWith or endsWith.";
+    Debugger "no-debugger" 1 "`debugger` statement is not allowed";
+    Console "no-console" 0 "Unexpected console statement.";
+    Alert "no-alert" 0 "Unexpected alert.";
+    Eval "no-eval" 1 "eval can be harmful.";
+    Empty "no-empty" 0 "Empty block statement.";
+    Any "typescript/no-explicit-any" 0 "Unexpected any. Specify a different type.";
+    Unused "no-unused-vars" 1 "Unused binding.";
+    PreferConst "prefer-const" 0 "Use 'const' instead.";
+    Var "no-var" 0 "Unexpected var, use let or const instead.";
+    ConstAssign "no-const-assign" 1 "Assignment to constant variable.";
+    FnAssign "no-func-assign" 1 "Do not reassign functions.";
+    ClassAssign "no-class-assign" 1 "Do not reassign classes.";
+    ImportAssign "no-import-assign" 1 "Do not assign to imported bindings";
+    Shadow "no-shadow-restricted-names" 1 "Shadowing of a restricted name.";
+    SelfAssign "no-self-assign" 1 "this expression is assigned to itself";
+    SelfCompare "no-self-compare" 0 "Comparing to itself is potentially pointless.";
+    Eq "eqeqeq" 0 "Expected strict equality.";
+    Nan "use-isnan" 1 "Checking equality with NaN will always return false";
+    NegZero "no-compare-neg-zero" 1 "Do not compare against -0.";
+    Typeof "valid-typeof" 1 "Invalid `typeof` comparison value.";
+    Condition "no-constant-condition" 1 "Unexpected constant condition";
+    CondAssign "no-cond-assign" 1 "Expected a conditional expression and instead saw an assignment";
+    Direction "for-direction" 1 "The update clause in this loop moves the variable in the wrong direction";
+    DupeKeys "no-dupe-keys" 1 "Duplicate key.";
+    DupeCase "no-duplicate-case" 1 "Duplicate case label.";
+    DupeElse "no-dupe-else-if" 1 "Duplicate conditions in if-else-if chain";
+    Sparse "no-sparse-arrays" 1 "Unexpected comma in middle of array";
+    Unreachable "no-unreachable" 1 "Unreachable code.";
+    AsyncExecutor "no-async-promise-executor" 1 "Promise executor functions should not be `async`.";
+    NewObject "no-new-object" 0 "Use an object literal instead.";
+    ArrayConstructor "no-array-constructor" 0 "The array literal notation [] is preferable.";
+    Wrapper "no-new-wrappers" 0 "Do not use primitive wrapper constructors.";
+    FunctionConstructor "no-new-func" 0 "The Function constructor is eval.";
+    NewSymbol "no-new-native-nonconstructor" 1 "This built-in is not a constructor.";
+    ObjCalls "no-obj-calls" 1 "This built-in is not callable.";
+    Caller "no-caller" 1 "Avoid using arguments.caller or arguments.callee.";
+    Iterator "no-iterator" 1 "Reserved name `__iterator__`";
+    Proto "no-proto" 0 "The '__proto__' property is deprecated.";
+    DeleteVar "no-delete-var" 1 "Variables should not be deleted";
+    UnsafeNegation "no-unsafe-negation" 1 "Unexpected negating the left operand of a relational operator.";
+    With "no-with" 1 "Unexpected use of `with` statement.";
+    EmptyPattern "no-empty-pattern" 1 "Empty object binding pattern";
+    EmptyStatic "no-empty-static-block" 1 "Unexpected empty static blocks";
+    EmptyClass "no-empty-character-class" 1 "Empty character class will not match anything";
+    ControlRegex "no-control-regex" 1 "Unexpected control character in regular expression.";
+    UnneededEscape "no-useless-escape" 1 "Unnecessary escape character.";
+    RegExp "no-invalid-regexp" 1 "Invalid regular expression flags.";
+    RequireYield "require-yield" 1 "This generator function does not have `yield`";
+    ThrowLiteral "no-throw-literal" 0 "Expected an error object to be thrown.";
+    UselessCatch "no-useless-catch" 1 "Unnecessary try/catch wrapper";
+    ExtraBool "no-extra-boolean-cast" 1 "Redundant double negation";
+    RedundantRename "no-useless-rename" 1 "Do not rename import, export, or destructured assignments to the same name";
+    EmptyFile "unicorn/no-empty-file" 1 "Empty files are not allowed.";
+    CtorSuper "constructor-super" 1 "Expected to call `super()`.";
+    SuperOrder "no-this-before-super" 1 "Expected to always call `super()` before `this`/`super` property access.";
+    ClassDuplicate "no-dupe-class-members" 1 "Duplicate class member.";
+    UnusedField "no-unused-private-class-members" 1 "Unused private member.";
+    CatchAssign "no-ex-assign" 1 "Do not assign to the exception parameter.";
+    GlobalAssign "no-global-assign" 1 "Read-only global.";
+    ConstantBinary "no-constant-binary-expression" 1 "Unexpected comparison to newly constructed object";
+    Precision "no-loss-of-precision" 1 "This number literal will lose precision at runtime.";
+    Setter "no-setter-return" 1 "Setter cannot return a value";
+    Unassigned "no-unassigned-vars" 1 "Unassigned variable.";
+    Finally "no-unsafe-finally" 1 "Unsafe `finally` block.";
+    Optional "no-unsafe-optional-chaining" 1 "Unsafe usage of optional chaining";
+    UnusedExpression "no-unused-expressions" 1 "Expected expression to be used";
+    Irregular "no-irregular-whitespace" 1 "Unexpected irregular whitespace";
+    ArrayArguments "oxc/bad-array-method-on-arguments" 1 "Bad array method on `arguments`.";
+    ObjectComparison "oxc/bad-object-literal-comparison" 1 "Unexpected object literal comparison.";
+    CharAt "oxc/bad-char-at-comparison" 1 "Invalid character comparison";
+    Sequence "oxc/bad-comparison-sequence" 1 "Bad comparison sequence";
+    ReplaceAll "oxc/bad-replace-all-arg" 1 "Missing global flag.";
+    MatchAll "oxc/bad-match-all-arg" 1 "Missing global flag.";
+    MinMax "oxc/bad-min-max-func" 1 "Math.min and Math.max combination leads to constant result";
+    PrecisionArg "oxc/number-arg-out-of-range" 1 "Radix or precision arguments of number-related functions should not exceed the limit";
+    InvalidFetch "unicorn/no-invalid-fetch-options" 1 "Invalid fetch options.";
+    InvalidRemove "unicorn/no-invalid-remove-event-listener" 1 "Invalid `removeEventListener` call.";
+    UnnecessaryAwait "unicorn/no-unnecessary-await" 1 "Unexpected `await` on a non-Promise value";
+    SinglePromise "unicorn/no-single-promise-in-promise-methods" 1 "Redundant single-element promise wrapper.";
+    SetSize "unicorn/prefer-set-size" 1 "Use `Set#size` instead of converting a `Set` to an array and using its `length` property.";
+    EnumDup "typescript/no-duplicate-enum-values" 1 "Duplicate enum value.";
+    AsConst "typescript/prefer-as-const" 1 "Expected a `const` instead of a literal type assertion.";
+    AssertChain "typescript/no-non-null-asserted-optional-chain" 1 "Optional chain expressions can return undefined by design: using a non-null assertion is unsafe and wrong.";
+    GetterReturn "getter-return" 1 "Expected to always return a value in getter.";
+    Thenable "unicorn/no-thenable" 1 "Do not add `then` to a class.";
+    FallbackSpread "unicorn/no-useless-fallback-in-spread" 1 "Empty fallbacks in spreads are unnecessary";
+    UselessSpread "unicorn/no-useless-spread" 1 "Using a spread operator here creates a new array unnecessarily.";
+    NewArray "unicorn/no-new-array" 1 "Do not use `new Array(singleArgument)`.";
+    NotNull "typescript/no-non-null-assertion" 0 "Forbidden non-null assertion.";
+    DoubleBang "typescript/no-extra-non-null-assertion" 1 "extra non-null assertion";
+    ThisAlias "typescript/no-this-alias" 1 "Unexpected aliasing of 'this' to local variable.";
+    WrapperType "typescript/no-wrapper-object-types" 1 "Use the primitive type instead of its wrapper object.";
+    TsComment "typescript/ban-ts-comment" 0 "Use '@ts-expect-error' instead of '@ts-ignore'.";
+    DupAttr "react/jsx-no-duplicate-props" 0 "No duplicate props allowed.";
+    ReactKey "react/jsx-key" 0 "Missing key prop for element in iterator.";
+    TestOnly "jest/no-focused-tests" 0 "Unexpected focused test.";
+    SkipTest "jest/no-disabled-tests" 0 "Disabled test.";
+    StringTemplate "no-template-curly-in-string" 0 "Unexpected template string expression.";
+    DoubleComp "oxc/double-comparisons" 1 "Unexpected double comparisons.";
+    Erasing "oxc/erasing-op" 1 "Unexpected erasing operation. This expression will always evaluate to zero.";
+    MissingThrow "oxc/missing-throw" 1 "Missing throw";
+    Fallthrough "no-fallthrough" 0 "Expected a break before this case.";
+    NoVoid "no-void" 0 "Expected 'undefined' instead of 'void'.";
+    Increment "no-plusplus" 0 "Unary increment or decrement operator used.";
+    Bitwise "no-bitwise" 0 "Unexpected use of bitwise operator.";
+    Ternary "no-ternary" 0 "Unexpected use of ternary operator.";
+    Undefined "no-undefined" 0 "Unexpected use of undefined.";
+    ReturnAssign "no-return-assign" 0 "Return statement should not contain assignment.";
+    ParameterAssign "no-param-reassign" 0 "Assignment to function parameter.";
+    NoLabels "no-labels" 0 "Unexpected labeled statement.";
+    ExtraSemi "no-extra-semi" 0 "Unnecessary semicolon.";
+}
+use Rule::*;
+impl Rule {
+    pub fn name(self) -> &'static str {
+        RULES[self as usize].1
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.strip_prefix("eslint/").unwrap_or(name);
+        let normalized = name.replace("@typescript-eslint/", "typescript/");
+        RULES
+            .iter()
+            .find(|r| {
+                r.1 == normalized
+                    || (matches!(r.0, Unused | ArrayConstructor)
+                        && normalized.strip_prefix("typescript/") == Some(r.1))
+            })
+            .map(|r| r.0)
+    }
+}
+pub(super) struct Checks<'a, 'b> {
+    pub f: &'a File<'b>,
+    pub opts: &'a Options,
+    pub out: Vec<Finding>,
+    pub disabled: Vec<(Range<usize>, Option<String>)>,
+}
+impl Checks<'_, '_> {
+    pub fn level(&self, r: Rule) -> u8 {
+        if let Some(level) = self.opts.levels[r as usize] {
+            return level;
+        }
+        RULES[r as usize].2
+    }
+    pub fn emit(
+        &mut self,
+        rule: Rule,
+        range: Range<usize>,
+        message: impl Into<Cow<'static, str>>,
+        fix: Option<(Range<usize>, &'static str)>,
+    ) {
+        let level = self.level(rule);
+        if level == 0
+            || self.disabled.iter().any(|(span, r)| {
+                span.contains(&range.start) && r.as_deref().is_none_or(|r| r == rule.name())
+            })
+        {
+            return;
+        }
+        self.out.push(Finding {
+            secondary: None,
+            rule: Some(rule.name().into()),
+            level,
+            range,
+            message: message.into(),
+            fix: fix.map(|(span, text)| (span, text.into())),
+        })
+    }
+    pub fn pair(
+        &mut self,
+        rule: Rule,
+        first: Range<usize>,
+        second: Range<usize>,
+        message: impl Into<Cow<'static, str>>,
+    ) {
+        let n = self.out.len();
+        self.emit(rule, first, message, None);
+        if self.out.len() > n {
+            self.out[n].secondary = Some(second)
+        }
+    }
+    pub fn warn(&mut self, r: Rule, range: Range<usize>) {
+        self.emit(r, range, RULES[r as usize].3, None)
+    }
+    pub(super) fn one(&mut self, r: Rule, i: usize) {
+        self.warn(r, self.f.t[i].range())
+    }
+    pub fn directives(&mut self) {
+        let f = self.f;
+        for range in &f.comments {
+            let text = f.src[range.clone()]
+                .trim_start_matches('/')
+                .trim_matches('*')
+                .trim_end_matches("*/")
+                .trim();
+            if f.ts && f.src[range.clone()].starts_with("///") {
+                self.reference(range.clone(), text)
+            }
+            if f.ts && text.starts_with("@ts-ignore") {
+                self.warn(TsComment, range.clone())
+            }
+            if self.opts.no_inline {
+                continue;
+            }
+            let Some(cmd) = text
+                .strip_prefix("eslint-")
+                .or_else(|| text.strip_prefix("oxlint-"))
+            else {
+                continue;
+            };
+            let (action, names) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+            let names = names.split("--").next().unwrap().trim();
+            let line = || f.src[..range.start].rfind('\n').map_or(0, |p| p + 1);
+            let eol = |n: usize| f.src[n..].find('\n').map_or(f.src.len(), |p| p + n);
+            let span = match action {
+                "disable-line" => line()..eol(range.end),
+                "disable-next-line" => {
+                    let n = (eol(range.end) + 1).min(f.src.len());
+                    n..eol(n)
+                }
+                "disable" => range.end..usize::MAX,
+                "enable" => {
+                    for (r, rule) in &mut self.disabled {
+                        if r.end == usize::MAX
+                            && (names.is_empty()
+                                || names.split(',').any(|x| Some(canonical(x.trim())) == *rule))
+                        {
+                            r.end = range.start
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if names.is_empty() {
+                self.disabled.push((span, None))
+            } else {
+                for name in names.split(',') {
+                    self.disabled
+                        .push((span.clone(), Some(canonical(name.trim()))))
+                }
+            }
+        }
+    }
+    pub fn visit(&mut self) {
+        let f = self.f;
+        if f.t.is_empty() {
+            self.warn(EmptyFile, 0..0)
+        }
+        let mut has_declarations = false;
+        for (i, t) in f.t.iter().enumerate() {
+            let s = f.at(i);
+            let a = f.at(i + 1);
+            let b = f.at(i + 2);
+            let p = f.prev(i);
+            if f.ts
+                && (matches!(s, "interface" | "class" | "module")
+                    || s == "export" && a == "{" && b == "}")
+            {
+                has_declarations = true
+            }
+            self.additional(i, s, a, b, p);
+            match t.kind {
+                Kind::Regex => {
+                    self.regex(i);
+                    continue;
+                }
+                Kind::String => {
+                    if s.contains("\\8") || s.contains("\\9") {
+                        self.decimal_escape(i)
+                    }
+                    if s.contains("\u{24}{") {
+                        self.one(StringTemplate, i)
+                    }
+                    if s.contains("\\!") || s.contains("\\#") || s.contains("\\?") {
+                        self.one(UnneededEscape, i)
+                    }
+                    continue;
+                }
+                Kind::Tag | Kind::Text | Kind::Number => continue,
+                _ => {}
+            }
+            if s == "then" {
+                if p == "." && a == "=" && i >= 2 {
+                    let mut start = i - 2;
+                    while start > 1 && f.prev(start) == "." {
+                        start -= 2
+                    }
+                    self.warn(Thenable, f.span(start, i + 1))
+                } else if matches!(p, "{" | "}" | "," | ";" | "static" | "async")
+                    && (a == ":" || a == "(" && f.at(f.after(i + 1)) == "{")
+                {
+                    self.one(Thenable, i)
+                }
+            }
+            if t.kind == Kind::Name && f.property(i) {
+                continue;
+            }
+            match s {
+                "debugger" if a != "(" => {
+                    self.warn(Debugger, f.span(i, i + 1 + usize::from(a == ";")))
+                }
+                "console" if matches!(a, "." | "?.") => self.warn(Console, f.span(i, i + 3)),
+                "eval" if !matches!(p, "function" | "let" | "const" | "var") => self.one(Eval, i),
+                "..." => self.spread(i),
+                "get" if f.name(i + 1) && b == "(" && f.at(i + 3) == ")" && f.at(i + 4) == "{" => {
+                    if !Self::returns(f, i + 4) {
+                        self.warn(GetterReturn, f.span(i + 2, f.after(i + 4)))
+                    }
+                }
+                "alert" | "confirm" | "prompt" if a == "(" => self.one(Alert, i),
+                "var" => self.one(Var, i),
+                "void" if !f.ts || p != ":" => self.one(NoVoid, i),
+                "undefined" => self.one(Undefined, i),
+                "++" | "--" => self.one(Increment, i),
+                "&" | "|" | "^" | "~" | "<<" | ">>" | ">>>" if !f.ts => {
+                    self.one(Bitwise, i);
+                    if s == "&" && a == "0" && matches!(b, ")" | ";" | "," | "}" | "") {
+                        self.warn(Erasing, f.span(i.saturating_sub(1), i + 2))
+                    }
+                }
+                "?" if !f.ts => self.one(Ternary, i),
+                "with" if a == "(" => self.one(With, i),
+                "throw"
+                    if f.t
+                        .get(i + 1)
+                        .is_some_and(|x| matches!(x.kind, Kind::String | Kind::Number)) =>
+                {
+                    self.one(ThrowLiteral, i + 1)
+                }
+                "this"
+                    if f.ts
+                        && p == "="
+                        && i >= 3
+                        && matches!(f.at(i - 3), "let" | "const" | "var") =>
+                {
+                    self.one(ThisAlias, i - 2)
+                }
+                "any"
+                    if f.ts
+                        && matches!(
+                            p,
+                            ":" | "as" | "=" | "<" | "|" | "&" | "," | "extends" | "=>"
+                        ) =>
+                {
+                    self.one(Any, i)
+                }
+                "Number" | "String" | "Boolean" | "Object" | "Symbol" | "BigInt"
+                    if f.ts && matches!(p, ":" | "as" | "extends" | "<" | "|") =>
+                {
+                    let primitive = match s {
+                        "Number" => "number",
+                        "String" => "string",
+                        "Boolean" => "boolean",
+                        "Symbol" => "symbol",
+                        "BigInt" => "bigint",
+                        _ => "object",
+                    };
+                    self.emit(
+                        WrapperType,
+                        t.range(),
+                        "Do not use wrapper object types.",
+                        Some((t.range(), primitive)),
+                    )
+                }
+                "new" => match a {
+                    "Promise" if b == "(" && f.at(i + 3) == "async" => {
+                        self.one(AsyncExecutor, i + 3)
+                    }
+                    "Object" => self.one(NewObject, i + 1),
+                    "Function" => self.one(FunctionConstructor, i + 1),
+                    "String" | "Number" | "Boolean" => self.one(Wrapper, i + 1),
+                    "Symbol" | "BigInt" => self.emit(
+                        NewSymbol,
+                        t.range(),
+                        format!("`{a}` cannot be called as a constructor."),
+                        None,
+                    ),
+                    "Error" | "TypeError" | "RangeError"
+                        if matches!(p, "" | "{" | ";" | "}")
+                            && b == "("
+                            && f.at(f.after(i + 2)) == ";" =>
+                    {
+                        self.warn(MissingThrow, f.span(i, f.after(i + 2)))
+                    }
+                    _ => {}
+                },
+                "Array" if a == "(" => {
+                    let end = f.t[i + 1].pair;
+                    if end == i + 2 || f.until(i + 2, end, &[","]) < end {
+                        self.one(ArrayConstructor, i)
+                    } else if p == "new" {
+                        self.warn(NewArray, f.span(i - 1, end + 1));
+                        if end == i + 3
+                            && f.t[i + 2].kind == Kind::Number
+                            && f.at(end + 1) == "."
+                            && f.at(end + 3) == "("
+                        {
+                            let arg = end + 4;
+                            if f.at(arg) == "function" || f.at(f.after(arg)) == "=>" {
+                                self.pair(
+                                    Uninvoked,
+                                    f.t[end + 2].range(),
+                                    f.span(i - 1, end + 1),
+                                    RULES[Uninvoked as usize].3,
+                                );
+                            }
+                        }
+                    }
+                }
+                "Math" | "JSON" | "Reflect" | "Atomics" | "Intl" if a == "(" => self.emit(
+                    ObjCalls,
+                    f.span(i, f.after(i + 1)),
+                    format!("`{s}` is not a function and cannot be called"),
+                    None,
+                ),
+                "arguments" if a == "." && matches!(b, "caller" | "callee") => self.emit(
+                    Caller,
+                    f.t[i + 2].range(),
+                    format!("Do not use `arguments.{b}`."),
+                    None,
+                ),
+                "." | "?." if a == "__iterator__" => {
+                    self.warn(Iterator, f.span(i.saturating_sub(1), i + 2))
+                }
+                "." | "?." if a == "__proto__" => self.one(Proto, i + 1),
+                "delete" if f.name(i + 1) && !matches!(b, "." | "[" | "?." | "(") => {
+                    self.warn(DeleteVar, f.span(i, i + 2))
+                }
+                "!" if matches!(b, "in" | "instanceof") => self.emit(
+                    UnsafeNegation,
+                    f.span(i, i + 2),
+                    format!("Unexpected negation of the left operand of '{b}' operator."),
+                    None,
+                ),
+                "!" if f.ts && i > 0 && f.name(i - 1) && !f.newline(i) => {
+                    if a == "!" {
+                        self.emit(
+                            DoubleBang,
+                            t.range(),
+                            RULES[DoubleBang as usize].3,
+                            Some((t.range(), "")),
+                        )
+                    }
+                    if matches!(a, "." | "[" | ";" | "," | ")" | "!" | "") {
+                        self.one(NotNull, i)
+                    }
+                }
+                "as" if a == p && f.name(i + 1) && matches!(b, "," | "}") => {
+                    self.one(RedundantRename, i + 1)
+                }
+                "test" | "it" | "describe"
+                    if a == "." && matches!(b, "only" | "skip") && f.at(i + 3) == "(" =>
+                {
+                    self.one(if b == "only" { TestOnly } else { SkipTest }, i + 2)
+                }
+                "RegExp" if a == "(" => self.regexp_constructor(i + 2),
+                "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" if i > 0 && !a.is_empty() => {
+                    self.compare(i)
+                }
+                "=" if i > 0
+                    && p == a
+                    && f.name(i + 1)
+                    && !matches!(
+                        f.at(i.wrapping_sub(2)),
+                        "." | "#" | "?." | "let" | "var" | "const"
+                    )
+                    && matches!(b, ";" | "," | ")" | "}" | "") =>
+                {
+                    self.emit(
+                        SelfAssign,
+                        f.t[i + 1].range(),
+                        RULES[SelfAssign as usize].3,
+                        None,
+                    )
+                }
+                "if" | "while" | "for" | "switch" if a == "(" => self.control(i),
+                "{" => {
+                    if a == "}" {
+                        if matches!(p, "let" | "const" | "var") {
+                            self.warn(EmptyPattern, f.span(i, i + 2))
+                        }
+                        if f.src[t.end..f.t[i + 1].start].trim().is_empty() {
+                            if p == "static" {
+                                self.warn(EmptyStatic, f.span(i - 1, i + 2))
+                            }
+                            if matches!(p, "try" | "else" | "finally" | "do")
+                                || p == ")"
+                                    && matches!(
+                                        f.prev(f.t[i - 1].pair),
+                                        "for" | "if" | "while" | "catch" | "switch"
+                                    )
+                            {
+                                self.warn(Empty, f.span(i, i + 2))
+                            }
+                        }
+                    } else if matches!(p, "=" | "(" | "," | "return" | "[" | ":" | "default") {
+                        self.object(i)
+                    }
+                }
+                "[" if matches!(p, "=" | "(" | "," | "return" | "[" | ":" | "=>" | "" | ";") => {
+                    let after = t.pair + 1;
+                    if f.at(after) == "="
+                        || f.at(after) == ")" && f.at(after + 1) == "=>"
+                        || p == "(" && f.at(i.wrapping_sub(2)) == "function"
+                    {
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < t.pair {
+                        if f.at(j) == "," && matches!(f.prev(j), "[" | ",") {
+                            self.warn(Sparse, f.t[j].start..f.t[j].start)
+                        }
+                        j = f.after(j)
+                    }
+                }
+                "[" if a == "]" && matches!(p, "var" | "const" | "let") => self.emit(
+                    EmptyPattern,
+                    f.span(i, i + 2),
+                    "Empty array binding pattern",
+                    None,
+                ),
+                "return" | "break" | "continue" | "throw" => self.jump(i),
+                "catch"
+                    if a == "("
+                        && f.at(i + 3) == ")"
+                        && f.at(i + 4) == "{"
+                        && f.at(i + 5) == "throw"
+                        && f.at(i + 6) == b
+                        && matches!(f.at(i + 7), ";" | "}")
+                        && f.t[i + 4].pair <= i + 8 =>
+                {
+                    self.pair(
+                        UselessCatch,
+                        f.t[i + 2].range(),
+                        f.span(i + 5, f.t[i + 4].pair),
+                        RULES[UselessCatch as usize].3,
+                    )
+                }
+                "function" if a == "*" => {
+                    let j = i + 2 + usize::from(f.name(i + 2));
+                    let body = f.after(j);
+                    if f.at(body) == "{"
+                        && f.t[body].pair > body + 1
+                        && !(body + 1..f.t[body].pair).any(|k| f.at(k) == "yield")
+                    {
+                        self.warn(RequireYield, f.span(i, j))
+                    }
+                }
+                "*" | "&" if a == "0" && matches!(b, ")" | ";" | "," | "}" | "") => {
+                    self.warn(Erasing, f.span(i.saturating_sub(1), i + 2))
+                }
+                ";" if p == ";" && f.at(i.wrapping_sub(2)) != "(" => self.one(ExtraSemi, i),
+                ":" if i > 0 && f.name(i - 1) => self.label(i),
+                _ => {}
+            }
+        }
+        if has_declarations {
+            self.declarations()
+        }
+        if f.jsx {
+            self.jsx()
+        }
+    }
+    fn regex(&mut self, i: usize) {
+        let f = self.f;
+        let s = f.at(i);
+        let base = f.t[i].start;
+        let end = s.rfind('/').unwrap_or(s.len());
+        self.pattern(i, &s[1..end], &s[end..]);
+        let mut class = false;
+        let mut k = 1;
+        let mut controls = Vec::new();
+        while k < end {
+            let from = k;
+            let c = s[k..].chars().next().unwrap();
+            k += c.len_utf8();
+            let is_control = match c {
+                '[' if !class => {
+                    class = true;
+                    if s.as_bytes().get(k) == Some(&b']') {
+                        self.warn(EmptyClass, base + from..base + k + 1)
+                    }
+                    false
+                }
+                ']' => {
+                    class = false;
+                    false
+                }
+                '\\' if k < end => {
+                    let ch = s[k..].chars().next().unwrap();
+                    k += ch.len_utf8();
+                    if class && matches!(ch, '[' | '/') && !s[end..].contains('v') {
+                        let r = base + from..base + k;
+                        self.emit(
+                            UnneededEscape,
+                            r.clone(),
+                            format!("Unnecessary escape character '{ch}'"),
+                            Some((r.start..r.start + 1, "")),
+                        )
+                    }
+                    let n = match ch {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 0,
+                    };
+                    if n != 0
+                        && s.get(k..k + n)
+                            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        k += n;
+                        u32::from_str_radix(&s[k - n..k], 16).is_ok_and(|v| v < 32)
+                    } else {
+                        ch.is_control() && ch.is_ascii()
+                    }
+                }
+                _ => c.is_control() && c.is_ascii(),
+            };
+            if is_control {
+                controls.push(base + from..base + k)
+            }
+        }
+        if let Some(span) = controls.first() {
+            if controls.len() > 1 {
+                self.pair(
+                    ControlRegex,
+                    span.clone(),
+                    controls[1].clone(),
+                    "Unexpected control characters",
+                )
+            } else {
+                self.emit(
+                    ControlRegex,
+                    span.clone(),
+                    "Unexpected control character",
+                    None,
+                )
+            }
+        }
+    }
+
+    fn spread(&mut self, i: usize) {
+        let f = self.f;
+        if f.at(i + 1) == "(" {
+            let end = f.t[i + 1].pair;
+            if end >= i + 6
+                && matches!(f.at(end - 3), "||" | "??")
+                && f.until(i + 2, end - 3, &["?", ",", "=>", "="]) == end - 3
+                && f.at(end - 2) == "{"
+                && f.at(end - 1) == "}"
+                && matches!(f.prev(i), "{" | ",")
+            {
+                self.warn(FallbackSpread, f.span(i, end + 1))
+            }
+        }
+        if f.prev(i) == "["
+            && f.at(i.wrapping_sub(2)) == "("
+            && matches!(
+                f.at(i.wrapping_sub(3)),
+                "Set" | "Map" | "WeakSet" | "WeakMap"
+            )
+            && f.at(i.wrapping_sub(4)) == "new"
+        {
+            let end = f.t[i - 1].pair;
+            if f.at(end + 1) == ")" && f.until(i + 1, end, &[","]) + 1 >= end {
+                self.emit(UselessSpread,f.t[i].range(),format!("`{}` accepts an iterable, so it's unnecessary to convert the iterable to an array.",f.at(i-3)),None)
+            }
+        }
+        if f.prev(i) == "[" && f.at(i.wrapping_sub(2)) == "of" {
+            let end = f.t[i - 1].pair;
+            if f.at(end + 1) == ")" && f.until(i + 1, end, &[","]) == end {
+                self.one(UselessSpread, i)
+            }
+        }
+    }
+
+    // True when a block cannot reach its end without a value or throw.
+    fn returns(f: &File<'_>, open: usize) -> bool {
+        let end = f.t[open].pair;
+        let mut j = open + 1;
+        while j < end {
+            match f.at(j) {
+                "return" | "throw" if !matches!(f.prev(j), ")" | "else") => {
+                    return !matches!(f.at(j + 1), ";" | "}") && !f.newline(j + 1)
+                }
+                "if" if f.at(j + 1) == "(" => {
+                    let yes = f.after(j + 1);
+                    let no = f.after(yes) + 1;
+                    if f.at(yes) == "{"
+                        && f.at(no - 1) == "else"
+                        && f.at(no) == "{"
+                        && Self::returns(f, yes)
+                        && Self::returns(f, no)
+                    {
+                        return true;
+                    }
+                }
+                "try" if f.at(j + 1) == "{" => {
+                    let next = f.after(j + 1);
+                    let catch = if f.at(next + 1) == "(" {
+                        f.after(next + 1)
+                    } else {
+                        next + 1
+                    };
+                    if Self::returns(f, j + 1)
+                        && (f.at(next) != "catch" || f.at(catch) == "{" && Self::returns(f, catch))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            j = f.after(j)
+        }
+        false
+    }
+
+    fn compare(&mut self, i: usize) {
+        let f = self.f;
+        let op = f.at(i);
+        let l = f.prev(i);
+        let r = f.at(i + 1);
+        let left = i - 1;
+        let right = i + 1;
+        if matches!(op, "==" | "!=") {
+            let want = if op == "==" { "===" } else { "!==" };
+            let safe = f.prev(left) == "typeof" && f.t[right].kind == Kind::String
+                || f.t[left].kind == f.t[right].kind
+                    && matches!(f.t[left].kind, Kind::String | Kind::Number);
+            self.emit(
+                Eq,
+                f.t[i].range(),
+                format!("Expected '{want}' and instead saw '{op}'."),
+                safe.then_some((f.t[i].range(), want)),
+            );
+        }
+        if l == "NaN" || r == "NaN" || r == "Number" && f.at(i + 2) == "." && f.at(i + 3) == "NaN" {
+            let end = if r == "Number" && f.at(i + 3) == "NaN" {
+                i + 4
+            } else {
+                i + 2
+            };
+            self.warn(Nan, f.t[if l == "NaN" { left } else { end - 1 }].range())
+        }
+        if l == "0" && f.prev(left) == "-" || r == "-" && f.at(i + 2) == "0" {
+            self.emit(
+                NegZero,
+                f.span(
+                    if r == "-" {
+                        left
+                    } else {
+                        left.saturating_sub(1)
+                    },
+                    i + 2 + usize::from(r == "-"),
+                ),
+                format!("Do not use the {op} operator to compare against -0."),
+                None,
+            )
+        }
+        if l == r && f.name(left) && f.prev(left) != "." && !matches!(f.at(i + 2), "." | "(" | "[")
+        {
+            self.one(SelfCompare, i)
+        }
+        if matches!(op, "===" | "!==" | "==" | "!=") {
+            let tested = if f.prev(left) == "typeof" {
+                Some(right)
+            } else if r == "typeof" {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(k) = tested {
+                let s = f.at(k);
+                if s == "undefined"
+                    || f.t[k].kind == Kind::String
+                        && !matches!(
+                            &s[1..s.len() - 1],
+                            "undefined"
+                                | "boolean"
+                                | "number"
+                                | "bigint"
+                                | "string"
+                                | "symbol"
+                                | "function"
+                                | "object"
+                        )
+                {
+                    self.one(Typeof, k)
+                }
+            }
+        }
+        if f.at(i + 2) == "||"
+            && f.at(i + 3) == l
+            && f.at(i + 5) == r
+            && matches!(
+                (op, f.at(i + 4)),
+                ("<", "===") | (">", "===") | ("<", ">") | (">", "<")
+            )
+        {
+            self.warn(DoubleComp, f.span(i - 1, i + 6))
+        }
+    }
+    fn object(&mut self, i: usize) {
+        let f = self.f;
+        let end = f.t[i].pair;
+        let mut keys = HashMap::new();
+        let mut j = i + 1;
+        while j < end {
+            if matches!(f.at(j + 1), ":" | "," | "}" | "(")
+                && matches!(f.t[j].kind, Kind::Name | Kind::Number | Kind::String)
+            {
+                let name = f.at(j).trim_matches(['\'', '"']);
+                if let Some(first) = keys.insert(name, f.t[j].range()) {
+                    self.pair(
+                        DupeKeys,
+                        first,
+                        f.t[j].range(),
+                        format!("Duplicate key '{name}'"),
+                    )
+                }
+            }
+            j = f.until(j, end, &[","]) + 1
+        }
+    }
+    fn control(&mut self, i: usize) {
+        let f = self.f;
+        let end = f.t[i + 1].pair;
+        let n = i + 2;
+        match f.at(i) {
+            "switch" if f.at(end + 1) == "{" => {
+                let mut cases = HashMap::new();
+                let mut j = end + 2;
+                let mut body = None;
+                while j < f.t[end + 1].pair {
+                    if matches!(f.at(j), "case" | "default") {
+                        if f.at(j) == "case" && f.at(j + 2) == ":" {
+                            if let Some(first) = cases.insert(f.at(j + 1), f.t[j + 1].range()) {
+                                self.pair(
+                                    DupeCase,
+                                    first,
+                                    f.t[j + 1].range(),
+                                    "Duplicate case label",
+                                )
+                            }
+                        }
+                        if let Some(from) = body {
+                            if j > from
+                                && !(from..j).any(|k| {
+                                    matches!(f.at(k), "return" | "break" | "throw" | "continue")
+                                })
+                                && !f.src[f.t[j - 1].end..f.t[j].start].contains("fall")
+                            {
+                                self.one(Fallthrough, j)
+                            }
+                        }
+                        body = Some(f.until(j, f.t[end + 1].pair, &[":"]) + 1);
+                    }
+                    j = f.after(j)
+                }
+            }
+            "for" => {
+                let cond = f.until(n, end, &[";"]) + 1;
+                let step = f.until(cond, end, &[";"]) + 1;
+                if step >= end {
+                    return;
+                }
+                let (v, dir) = if matches!(f.at(step), "++" | "--") {
+                    (f.at(step + 1), f.at(step))
+                } else {
+                    (f.at(step), f.at(step + 1))
+                };
+                if matches!(dir, "+=" | "-=")
+                    && !f
+                        .t
+                        .get(step + 2 + usize::from(f.at(step + 2) == "-"))
+                        .is_some_and(|tok| tok.kind == Kind::Number)
+                {
+                    return;
+                }
+                let sign = match dir {
+                    "++" | "+=" => 1,
+                    "--" | "-=" => -1,
+                    _ => 0,
+                } * if f.at(step + 2) == "-" { -1 } else { 1 };
+                let comparison = match f.at(cond + 1) {
+                    "<" | "<=" => 1,
+                    ">" | ">=" => -1,
+                    _ => 0,
+                };
+                if comparison != 0
+                    && ((v == f.at(cond) && comparison == -sign)
+                        || (v == f.at(cond + 2) && comparison == sign))
+                {
+                    self.pair(
+                        Direction,
+                        f.span(cond, step - 1),
+                        f.span(step, end),
+                        RULES[Direction as usize].3,
+                    )
+                }
+            }
+            "if" | "while" if n < end => {
+                if f.at(n) == "!" && f.at(n + 1) == "!" {
+                    self.warn(ExtraBool, f.span(n, f.after(n + 2)))
+                }
+                let assign = f.until(n, end, &["="]);
+                if assign < end {
+                    self.one(CondAssign, assign)
+                }
+                let k = if assign < end { assign + 1 } else { n };
+                if k + 1 == end
+                    && (matches!(f.at(k), "true" | "false" | "null")
+                        || matches!(f.t[k].kind, Kind::Number | Kind::String))
+                    && !(f.at(i) == "while" && f.at(k) == "true")
+                {
+                    self.warn(Condition, f.span(n, end))
+                }
+                if f.prev(i) == "else" && f.at(i.wrapping_sub(2)) == "}" {
+                    let open = f.t[i - 2].pair;
+                    if f.prev(open) == ")" {
+                        let prev = f.t[open - 1].pair;
+                        if f.prev(prev) == "if"
+                            && f.src[f.span(prev, open)] == f.src[f.span(i + 1, end + 1)]
+                        {
+                            self.pair(
+                                DupeElse,
+                                f.span(prev + 1, open - 1),
+                                f.span(n, end),
+                                RULES[DupeElse as usize].3,
+                            )
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn jump(&mut self, i: usize) {
+        let f = self.f;
+        if f.at(i) == "return" && f.at(i + 2) == "=" {
+            self.one(ReturnAssign, i + 2)
+        }
+        if f.prev(i) == ")" || f.prev(i) == "else" {
+            return;
+        }
+        let stop = f.until(i + 1, f.t.len(), &[";", "}"]);
+        if f.at(stop) != ";" {
+            return;
+        }
+        let mut next = stop + 1;
+        // A direct jump out of a finally block also terminates its enclosing
+        // try statement, regardless of how the try or catch block completed.
+        let parent = f.t[i].parent as usize;
+        if f.at(next) == "}" && f.at(parent) == "{" && f.prev(parent) == "finally" {
+            next += 1;
+        }
+        while !matches!(
+            f.at(next),
+            "" | "}" | "case" | "default" | "catch" | "finally" | "else"
+        ) {
+            let at = f.at(next);
+            if at == ";" {
+                next += 1;
+                continue;
+            }
+            if matches!(
+                at,
+                "function" | "class" | "async" | "try" | "do" | "switch" | "{" | "export"
+            ) {
+                break;
+            }
+            let last = f.until(next, f.t.len(), &[";", "}", "case", "default", "{"]);
+            if f.at(last) == "{" {
+                break;
+            }
+            let end = last + usize::from(f.at(last) == ";");
+            if end <= next {
+                break;
+            }
+            if at != "var" || f.until(next, end, &["="]) < end {
+                self.warn(Unreachable, f.span(next, end))
+            }
+            if matches!(at, "return" | "throw" | "break" | "continue") {
+                break;
+            }
+            // A conditional that always transfers control starts a new flow region.
+            if at == "if"
+                && f.at(next + 1) == "("
+                && f.at(next + 2) == "true"
+                && matches!(f.at(next + 3), ")" | "||")
+                && matches!(
+                    f.at(f.after(next + 1)),
+                    "return" | "throw" | "break" | "continue"
+                )
+            {
+                break;
+            }
+            next = end;
+        }
+    }
+    fn jsx(&mut self) {
+        let f = self.f;
+        for i in 0..f.t.len() {
+            if f.t[i].kind != Kind::Text || f.at(i) != "<" {
+                continue;
+            }
+            let mut props = HashSet::new();
+            let mut j = i + 2;
+            while j < f.t.len() && f.at(j) != ">" {
+                if f.t[j].kind == Kind::Tag && !props.insert(f.at(j)) {
+                    self.one(DupAttr, j)
+                }
+                j = f.after(j)
+            }
+            if f.prev(i) == "=>" && !props.contains("key") && f.src[..f.t[i].start].ends_with("=> ")
+            {
+                self.one(ReactKey, i)
+            }
+        }
+    }
+}
+
+fn canonical(name: &str) -> String {
+    Rule::parse(name).map_or_else(|| name.to_owned(), |r| r.name().to_owned())
+}

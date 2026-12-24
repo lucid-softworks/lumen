@@ -67,6 +67,12 @@ Lumen hard-links content-addressed files into shared dependency trees.
 Projects with identical resolutions can reuse a tree through symlinks. See the [package manager guide](docs/package-manager.md)
 for store configuration and current limitations.
 
+## Lint JavaScript and TypeScript
+
+Run `lumen lint src` to check a project or `lumen lint --rules` to see the available checks.
+The [experimental linter](docs/lint.md) reads `.oxlintrc.json` and runs configured JavaScript plugins inside Lumen.
+Only enable plugins you trust. Use `lumen lint --no-config-lookup src` to skip project configuration.
+
 ## Start a server
 
 Save this as `server.mjs`.

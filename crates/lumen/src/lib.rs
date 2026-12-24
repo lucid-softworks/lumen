@@ -117,6 +117,20 @@ pub fn compile_snapshot(src: &str) -> Result<Vec<u8>, String> {
     Ok(snapshot::encode(&body))
 }
 
+/// Parse JavaScript without creating a realm or executing user code.
+pub fn check_syntax(source: &str, module: bool) -> Result<(), ParseError> {
+    let result = if module {
+        parser::parse_module(source)
+    } else {
+        parser::parse_script(source, false)
+    };
+    result.map(|_| ()).map_err(|e| ParseError {
+        message: e.message,
+        line: e.line,
+        at_eof: e.at_eof,
+    })
+}
+
 /// A parse-phase failure. test262 reports these as a `SyntaxError` thrown during parsing.
 #[derive(Debug)]
 pub struct ParseError {

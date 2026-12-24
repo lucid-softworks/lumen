@@ -1,0 +1,55 @@
+# Lint
+
+`lumen lint` checks source files without executing them. Native checks use Lumen's parser, a source-preserving token index and lexical binding analysis. They run in Rust and require no JavaScript engine startup. The command shares the CLI's JSON reader and adds no Cargo or npm dependencies.
+
+```sh
+lumen lint src
+lumen lint -f json --max-warnings 0 src tests
+lumen lint -D no-debugger -W no-console 'src/**/*.{js,ts}'
+lumen lint --stdin-filename example.ts - < example.ts
+lumen lint --fix src
+lumen lint --rules
+```
+
+With no paths, scanning starts in the working directory. Supported extensions are `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`, `.cts`, `.mts` and `.tsx`. The walker skips dependency directories, version control metadata and symlinks. It supports a subset of ignore patterns from `.gitignore` and `.eslintignore`, including wildcards and negation. Use `--threads N` to cap parallel file checks.
+
+A successful check exits with 0. Errors or more than `--max-warnings N` warnings give 1. CLI, configuration, file or plugin failures give 2. `--fix` applies supported non-overlapping edits once and checks the edited text again before writing. Review resulting changes, especially in typed files. Standard input is read-only.
+
+## Project configuration
+
+Lumen reads `.oxlintrc.json` in the working directory. Use `-c path/to/config.json` to select a different file or `--no-config-lookup` to skip automatic loading. There is one lint command. The defaults target Oxlint's ordinary, non-type-aware checks.
+
+```json
+{
+  "ignorePatterns": ["build/**"],
+  "rules": { "no-debugger": "error", "no-unused-vars": "warn" },
+  "overrides": [
+    { "files": ["**/*.test.ts"], "rules": { "no-debugger": "off" } }
+  ]
+}
+```
+
+JSON comments, relative `extends` arrays, `overrides` with `files` and `excludeFiles`, native rule levels, `jsPlugins`, plugin options and settings are supported. Patterns are relative to the working directory. Command-line levels (`-A`, `-W`, `-D`) take precedence. Use `--no-inline-config` to ignore suppression comments.
+
+## JavaScript plugins
+
+**Plugins execute with the permissions of the Lumen process.** Inspect the config and plugins before linting an unfamiliar checkout. For trusted projects, keep using installed plugin packages or relative modules. For example, a project that already has `eslint-plugin-no-only-tests` installed can use this configuration.
+
+```json
+{
+  "jsPlugins": ["eslint-plugin-no-only-tests"],
+  "rules": { "no-only-tests/no-only-tests": ["error", { "fix": true }] }
+}
+```
+
+The host resolves ES modules and CommonJS through Lumen. It starts the interpreter only when a configured plugin rule is active and reuses a realm across files with the same overrides. Plugin files run serially. The bridge supports `create`, `createOnce`, `before`, `after`, basic selectors and exit visitors, source text, locations, tokens, comments, reports and range-based edits. It translates JavaScript UTF-16 offsets to byte ranges and rejects malformed edits.
+
+## Current limits
+
+This is experimental. The 127 native checks include the 96 default non-type-aware rule IDs reported by Oxlint 1.99.0. Matching names do not establish identical behavior. Oxlint lists 889 rules in that release. Type-aware analysis, many optional rules, native rule options and fixes, nested config discovery, TypeScript config modules and some project settings such as globals and environments remain unsupported. Some settings are ignored. Unsupported native rule names or options can produce configuration errors.
+
+Plain JavaScript uses Lumen's syntax parser. TypeScript and JSX use structural checks with limited syntax validation. Scope, control-flow and regex analysis are approximate. False positives and missed diagnostics are possible.
+
+The [Oxlint plugin API](https://oxc.rs/docs/guide/usage/linter/js-plugins) is only partially implemented. The bridge constructs a limited ESTree representation for programs, identifiers, literals, imports, declarations, simple calls and member access. Complex expressions and parent links can differ. Plugins that require full scope analysis, parser services or unsupported visitors may fail. A configuration group can load plugins from one config directory. Check results on your own project before using the command in CI.
+
+See the [benchmark procedure](benchmarks/lint.md) for reproduction and comparison criteria.

@@ -27,7 +27,7 @@ pub use lumen::embed::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
 pub use lumen::native;
-pub use lumen::{is_qualified_name, Completion, EmbeddedIndex, Engine, ParseError};
+pub use lumen::{check_syntax, is_qualified_name, Completion, EmbeddedIndex, Engine, ParseError};
 
 /// DEFLATE/zlib/gzip codec (std-only), shared by web CompressionStream and node:zlib.
 pub mod deflate;
