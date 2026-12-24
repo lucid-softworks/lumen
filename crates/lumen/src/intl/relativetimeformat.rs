@@ -1,4 +1,4 @@
-//! `Intl.RelativeTimeFormat` (English data; `numeric: "always"` and a small `"auto"` subset).
+//! `Intl.RelativeTimeFormat`, with the CLDR patterns of each supported language.
 
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
@@ -80,97 +80,89 @@ fn singular(unit: &str) -> Option<&'static str> {
     }
 }
 
-/// The English unit word for a relative-time unit under a given style. `long` uses the full singular
-/// or plural form; `short`/`narrow` use the CLDR abbreviations.
-fn unit_word_en(sing: &str, plural: bool, style: &str) -> String {
-    if style == "long" {
-        return if plural {
-            format!("{sing}s")
-        } else {
-            sing.to_string()
-        };
-    }
-    // short & narrow share these English abbreviations; quarter and day take a plural form.
-    match sing {
-        "second" => "sec.".to_string(),
-        "minute" => "min.".to_string(),
-        "hour" => "hr.".to_string(),
-        "week" => "wk.".to_string(),
-        "month" => "mo.".to_string(),
-        "quarter" => if plural { "qtrs." } else { "qtr." }.to_string(),
-        "year" => "yr.".to_string(),
-        _ => {
-            if plural {
-                format!("{sing}s")
-            } else {
-                sing.to_string()
-            }
+/// The CLDR locale whose patterns a formatter locale uses: Chinese splits by script (or by region
+/// when no script is given), and European Portuguese has patterns of its own.
+fn pattern_locale(locale: &str) -> &str {
+    let mut subtags = locale.split('-').take_while(|p| p.len() > 1);
+    let lang = subtags.next().unwrap_or("en");
+    let rest: Vec<&str> = subtags.collect();
+    match lang {
+        "zh" if rest.contains(&"Hant")
+            || (!rest.contains(&"Hans")
+                && rest.iter().any(|p| matches!(*p, "TW" | "HK" | "MO"))) =>
+        {
+            "zh-Hant"
         }
+        "pt" if rest.contains(&"PT") => "pt-PT",
+        _ => lang,
     }
 }
 
-/// The Polish relative-time unit word for a plural category (one/few/many/other) and style.
-fn unit_word_pl(sing: &str, cat: &str, style: &str) -> String {
-    // (one, few, many, other) per CLDR.
-    let (one, few, many, other) = match (style, sing) {
-        ("long", "second") => ("sekundę", "sekundy", "sekund", "sekundy"),
-        ("long", "minute") => ("minutę", "minuty", "minut", "minuty"),
-        ("long", "hour") => ("godzinę", "godziny", "godzin", "godziny"),
-        ("long", "day") => ("dzień", "dni", "dni", "dnia"),
-        ("long", "week") => ("tydzień", "tygodnie", "tygodni", "tygodnia"),
-        ("long", "month") => ("miesiąc", "miesiące", "miesięcy", "miesiąca"),
-        ("long", "quarter") => ("kwartał", "kwartały", "kwartałów", "kwartału"),
-        ("long", "year") => ("rok", "lata", "lat", "roku"),
-        ("short", "second") => ("sek.", "sek.", "sek.", "sek."),
-        ("short", "minute") => ("min", "min", "min", "min"),
-        ("short", "hour") => ("godz.", "godz.", "godz.", "godz."),
-        ("short", "day") => ("dzień", "dni", "dni", "dnia"),
-        ("short", "week") => ("tydz.", "tyg.", "tyg.", "tyg."),
-        ("short", "month") => ("mies.", "mies.", "mies.", "mies."),
-        ("short", "quarter") => ("kw.", "kw.", "kw.", "kw."),
-        ("short", "year") => ("rok", "lata", "lat", "roku"),
-        ("narrow", "second") => ("s", "s", "s", "s"),
-        ("narrow", "minute") => ("min", "min", "min", "min"),
-        ("narrow", "hour") => ("g.", "g.", "g.", "g."),
-        ("narrow", "day") => ("dzień", "dni", "dni", "dnia"),
-        ("narrow", "week") => ("tydz.", "tyg.", "tyg.", "tyg."),
-        ("narrow", "month") => ("mies.", "mies.", "mies.", "mies."),
-        ("narrow", "quarter") => ("kw.", "kw.", "kw.", "kw."),
-        ("narrow", "year") => ("rok", "lata", "lat", "roku"),
-        _ => ("", "", "", ""),
+/// The CLDR plural category of a non-negative number as it is displayed (at most three fraction
+/// digits). The languages listed here have patterns for categories that `plural_cardinal`, which
+/// also selects from tables with only "one" and "other", does not tell apart.
+fn plural_category(lang: &str, n: f64) -> &'static str {
+    let digits = format!("{n:.3}");
+    let digits = digits.trim_end_matches('0').trim_end_matches('.');
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    // The last digits are all that the rules look at in a number too large for u64.
+    let i: u64 = int[int.len().saturating_sub(18)..].parse().unwrap_or(0);
+    let small = int.len() <= 18;
+    let f: u64 = frac.parse().unwrap_or(0);
+    let whole = frac.is_empty();
+    let one = |k: u64| k % 10 == 1 && k % 100 != 11;
+    let few = |k: u64| matches!(k % 10, 2..=4) && !matches!(k % 100, 12..=14);
+    match lang {
+        "ar" => match i % 100 {
+            _ if !whole => "other",
+            0 if i == 0 && small => "zero",
+            1 if i == 1 && small => "one",
+            2 if i == 2 && small => "two",
+            3..=10 => "few",
+            11..=99 => "many",
+            _ => "other",
+        },
+        "ru" if !whole => "other",
+        "ru" if one(i) => "one",
+        "ru" if few(i) => "few",
+        "ru" => "many",
+        "sr" if (whole && one(i)) || one(f) => "one",
+        "sr" if (whole && few(i)) || few(f) => "few",
+        "sr" => "other",
+        "hi" if small && (i == 0 || (i == 1 && whole)) => "one",
+        "si" if small && ((whole && i <= 1) || (i == 0 && f == 1)) => "one",
+        "pt" if small && i <= 1 => "one",
+        "hi" | "si" | "pt" => "other",
+        _ => crate::intl::data::plural_cardinal(
+            lang.split('-').next().unwrap_or("en"),
+            n.trunc() as u64,
+            !whole,
+            0,
+        ),
+    }
+}
+
+/// The CLDR pattern for a unit and style. Rows that repeat the "other" count or a longer style are
+/// left out of the table (see scripts/gen-cldr-relative.py), so look for those next.
+fn relative_pattern(
+    loc: &str,
+    unit: &str,
+    style: &str,
+    kind: &str,
+    count: &str,
+) -> Option<&'static str> {
+    let styles: &[&str] = match style {
+        "narrow" => &["narrow", "short", "long"],
+        "short" => &["short", "long"],
+        _ => &["long"],
     };
-    match cat {
-        "one" => one,
-        "few" => few,
-        "many" => many,
-        _ => other,
-    }
-    .to_string()
-}
-
-/// The English "auto" phrasing for the common near values, if any.
-fn auto_phrase(unit: &str, v: f64) -> Option<&'static str> {
-    match (unit, v as i64) {
-        ("day", 0) => Some("today"),
-        ("day", 1) => Some("tomorrow"),
-        ("day", -1) => Some("yesterday"),
-        ("week", 0) => Some("this week"),
-        ("week", 1) => Some("next week"),
-        ("week", -1) => Some("last week"),
-        ("month", 0) => Some("this month"),
-        ("month", 1) => Some("next month"),
-        ("month", -1) => Some("last month"),
-        ("year", 0) => Some("this year"),
-        ("year", 1) => Some("next year"),
-        ("year", -1) => Some("last year"),
-        ("quarter", 0) => Some("this quarter"),
-        ("quarter", 1) => Some("next quarter"),
-        ("quarter", -1) => Some("last quarter"),
-        ("hour", 0) => Some("this hour"),
-        ("minute", 0) => Some("this minute"),
-        ("second", 0) => Some("now"),
-        _ => None,
-    }
+    styles.iter().find_map(|style| {
+        crate::cldr::relative_pattern(loc, unit, style, kind, count).or_else(|| {
+            (!count.is_empty())
+                .then(|| crate::cldr::relative_pattern(loc, unit, style, kind, "other"))
+                .flatten()
+        })
+    })
 }
 
 fn format(
@@ -193,22 +185,6 @@ fn format(
     let sing = singular(&unit_s)
         .ok_or_else(|| i.make_error("RangeError", format!("invalid unit: {unit_s}")))?;
 
-    if numeric == "auto" {
-        if let Some(phrase) = auto_phrase(sing, v) {
-            if to_parts {
-                let ob = i.new_object();
-                set_data(&ob, "type", Value::str("literal"));
-                set_data(&ob, "value", Value::str(phrase));
-                return Ok(i.make_array(vec![Value::Obj(ob)]));
-            }
-            return Ok(Value::str(phrase));
-        }
-    }
-
-    // Numeric phrasing. English: "in <n> <unit>[s]" / "<n> <unit>[s] ago"; Polish: "za <n> <unit>" /
-    // "<n> <unit> temu", with the unit word chosen by CLDR plural category.
-    let past = v < 0.0 || (v == 0.0 && v.is_sign_negative());
-    let n = v.abs();
     let style = match o.borrow().props.get("__rtf_style").map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => "long".to_string(),
@@ -218,13 +194,35 @@ fn format(
         _ => "en".to_string(),
     };
     let lang = locale.split('-').next().unwrap_or("en");
-    // (unit word, future prefix/suffix, past prefix/suffix) around the "<n> <unit>" core.
-    let (unit_word, fut_pre, fut_post, past_pre, past_post) = if lang == "pl" {
-        let cat = crate::intl::data::plural_cardinal("pl", n.trunc() as u64, n.fract() != 0.0, 0);
-        (unit_word_pl(sing, cat, &style), "za ", "", "", " temu")
-    } else {
-        (unit_word_en(sing, n != 1.0, &style), "in ", "", "", " ago")
+    let loc = pattern_locale(&locale);
+    let literal = |i: &mut Interp, text: &str| {
+        let ob = i.new_object();
+        set_data(&ob, "type", Value::str("literal"));
+        set_data(&ob, "value", Value::from_string(text.to_string()));
+        Value::Obj(ob)
     };
+
+    let past = v < 0.0 || (v == 0.0 && v.is_sign_negative());
+    let n = v.abs();
+    let phrase = if numeric == "auto" && v.fract() == 0.0 && n <= 9.0 {
+        relative_pattern(loc, sing, &style, &(v as i64).to_string(), "")
+    } else {
+        None
+    };
+    let pattern = phrase.or_else(|| {
+        let kind = if past { "past" } else { "future" };
+        relative_pattern(loc, sing, &style, kind, plural_category(loc, n))
+    });
+    let pattern = pattern.unwrap_or("{0}");
+    // A phrase, or a pattern whose words already say the number (ar "قبل شهرين").
+    let Some((before, after)) = pattern.split_once("{0}") else {
+        if to_parts {
+            let part = literal(i, pattern);
+            return Ok(i.make_array(vec![part]));
+        }
+        return Ok(Value::str(pattern));
+    };
+
     // Format the number through NumberFormat so grouping and the numbering system apply. Polish uses
     // minimumGroupingDigits=2 ("min2" grouping): 1000 stays "1000", 123456 groups as "123 456".
     let numbering = match o.borrow().props.get("__rtf_nu").map(|p| p.value()) {
@@ -244,15 +242,9 @@ fn format(
     };
     if to_parts {
         let mut arr: Vec<Value> = Vec::new();
-        let push_lit = |i: &mut Interp, arr: &mut Vec<Value>, s: &str| {
-            if s.is_empty() {
-                return;
-            }
-            let ob = i.new_object();
-            set_data(&ob, "type", Value::str("literal"));
-            set_data(&ob, "value", Value::from_string(s.to_string()));
-            arr.push(Value::Obj(ob));
-        };
+        if !before.is_empty() {
+            arr.push(literal(i, before));
+        }
         // The number expands into its NumberFormat parts, each tagged with the relative-time unit.
         let ntp = ab(i.get_member(&nf, "formatToParts"))?;
         let nparts = ab(i.call(ntp, nf, &[Value::Num(n)]))?;
@@ -260,36 +252,22 @@ fn format(
             Value::Num(x) => x as usize,
             _ => 0,
         };
-        let push_num = |i: &mut Interp, arr: &mut Vec<Value>| -> Result<(), Value> {
-            for k in 0..nlen {
-                let el = ab(i.get_member(&nparts, &k.to_string()))?;
-                let ty = ab(i.get_member(&el, "type"))?;
-                let va = ab(i.get_member(&el, "value"))?;
-                let ob = i.new_object();
-                set_data(&ob, "type", ty);
-                set_data(&ob, "value", va);
-                set_data(&ob, "unit", Value::from_string(sing.to_string()));
-                arr.push(Value::Obj(ob));
-            }
-            Ok(())
-        };
-        if past {
-            push_lit(i, &mut arr, past_pre);
-            push_num(i, &mut arr)?;
-            push_lit(i, &mut arr, &format!(" {unit_word}{past_post}"));
-        } else {
-            push_lit(i, &mut arr, fut_pre);
-            push_num(i, &mut arr)?;
-            push_lit(i, &mut arr, &format!(" {unit_word}{fut_post}"));
+        for k in 0..nlen {
+            let el = ab(i.get_member(&nparts, &k.to_string()))?;
+            let ty = ab(i.get_member(&el, "type"))?;
+            let va = ab(i.get_member(&el, "value"))?;
+            let ob = i.new_object();
+            set_data(&ob, "type", ty);
+            set_data(&ob, "value", va);
+            set_data(&ob, "unit", Value::from_string(sing.to_string()));
+            arr.push(Value::Obj(ob));
+        }
+        if !after.is_empty() {
+            arr.push(literal(i, after));
         }
         return Ok(i.make_array(arr));
     }
-    let out = if past {
-        format!("{past_pre}{num_str} {unit_word}{past_post}")
-    } else {
-        format!("{fut_pre}{num_str} {unit_word}{fut_post}")
-    };
-    Ok(Value::from_string(out))
+    Ok(Value::from_string(format!("{before}{num_str}{after}")))
 }
 
 /// Construct `new Intl.<service>(locale, options)`.
