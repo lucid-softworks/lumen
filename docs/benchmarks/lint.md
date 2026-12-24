@@ -10,49 +10,51 @@ The harness verifies file counts and stable output on every run. Matching Oxlint
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 3.65 | 34.34 | 8.26 | 0 / 0 / 0 | yes |
-| small-js | 100 | 4.88 | 35.41 | 10.83 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 11.54 | 41.44 | 19.18 | 0 / 0 / 0 | yes |
-| large-js | 1 | 9.48 | 40.35 | 13.43 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 10.73 | 42.77 | 19.62 | 0 / 0 / 0 | yes |
-| components | 256 | 5.99 | 37.97 | 12.72 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 5.60 | 38.93 | 12.05 | 900 / 900 / 900 | no |
-| defaults | 13 | 5.09 | 39.98 | 11.72 | 108 / 108 / 90 | no |
-| flow | 2 | 4.58 | 38.62 | 10.73 | 48 / 48 / 23 | no |
-| runtime | 49 | 10.16 | 41.00 | 13.71 | 75 / 75 / 547 | no |
-| web | 65 | 6.78 | 40.31 | 12.81 | 19 / 19 / 105 | no |
-| plugin | 10 | 14.17 | 82.12 | 18.54 | 20 / 20 / 20 | yes |
+| single | 1 | 3.89 | 35.52 | 8.72 | 0 / 0 / 0 | yes |
+| small-js | 100 | 4.98 | 36.34 | 11.33 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.78 | 42.38 | 19.89 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.66 | 40.70 | 13.46 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.99 | 43.61 | 20.37 | 0 / 0 / 0 | yes |
+| components | 256 | 6.10 | 38.24 | 13.13 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.65 | 39.06 | 12.15 | 900 / 900 / 900 | no |
+| defaults | 13 | 4.76 | 37.20 | 10.57 | 108 / 108 / 90 | no |
+| flow | 2 | 4.37 | 36.80 | 9.84 | 48 / 48 / 23 | no |
+| runtime | 49 | 9.61 | 39.16 | 12.92 | 75 / 75 / 547 | no |
+| web | 65 | 6.55 | 38.82 | 12.14 | 19 / 19 / 105 | no |
+| plugin | 10 | 12.64 | 74.19 | 16.48 | 20 / 20 / 20 | yes |
 
 ## Shared Oxlint configuration
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 4.27 | 38.44 | 9.68 | 0 / 0 / 0 | yes |
-| small-js | 100 | 5.44 | 37.26 | 11.47 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 12.57 | 45.24 | 20.32 | 0 / 0 / 0 | yes |
-| large-js | 1 | 10.29 | 43.04 | 13.43 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 11.25 | 44.79 | 19.70 | 0 / 0 / 0 | yes |
-| components | 256 | 6.48 | 40.58 | 14.05 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 6.22 | 38.97 | 12.28 | 900 / 900 / 900 | yes |
-| defaults | 13 | 4.73 | 37.33 | 10.37 | 108 / 108 / 110 | no |
-| flow | 2 | 4.09 | 35.80 | 9.30 | 48 / 48 / 59 | no |
-| runtime | 49 | 9.48 | 38.30 | 12.02 | 75 / 75 / 75 | no |
-| web | 65 | 6.13 | 36.83 | 10.89 | 19 / 19 / 20 | no |
-| plugin | 10 | 12.43 | 74.12 | 16.35 | 20 / 20 / 20 | yes |
+| single | 1 | 3.73 | 33.93 | 8.18 | 0 / 0 / 0 | yes |
+| small-js | 100 | 4.86 | 34.90 | 10.13 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.84 | 42.61 | 19.09 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.23 | 39.60 | 11.85 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.68 | 41.64 | 18.47 | 0 / 0 / 0 | yes |
+| components | 256 | 5.60 | 35.85 | 11.84 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.18 | 36.11 | 10.91 | 900 / 900 / 900 | yes |
+| defaults | 13 | 4.23 | 35.38 | 9.61 | 108 / 108 / 110 | no |
+| flow | 2 | 4.13 | 35.48 | 9.40 | 48 / 48 / 59 | no |
+| runtime | 49 | 9.37 | 37.98 | 11.67 | 75 / 75 / 75 | no |
+| web | 65 | 5.95 | 36.09 | 10.41 | 19 / 19 / 20 | no |
+| plugin | 10 | 12.22 | 72.49 | 15.93 | 20 / 20 / 20 | yes |
 
 The second run adds an empty `.oxlintrc.json` to each project except the plugin project. Both runs use the same explicit rule and module in that project. Bun can differ even with a shared configuration. See the [raw samples, hashes and match flags](lint-samples.json).
 
 ## Optional rules
 
-Each project has 100 generated TypeScript files and its own explicit rules in `.oxlintrc.json`. The default correctness category is disabled. The workloads exercise diagnostics with no edits. The samples include the configs. Each case repeats a short example, so these numbers measure CLI latency on these projects only.
+Each project has 100 generated TypeScript or TSX files and its own explicit rules in `.oxlintrc.json`. The default correctness category is disabled. The workloads exercise diagnostics with no edits. The samples include the configs. Each case repeats a short example, so these numbers measure CLI latency on these projects only.
 
 | Scope | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Oxlint matches | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|:---:|
-| import | 100 | 5.90 | 39.57 | 11.80 | 1000 / 1000 / 1000 | yes | yes |
-| node | 100 | 5.85 | 39.54 | 12.41 | 400 / 400 / 400 | yes | yes |
-| promise | 100 | 5.49 | 38.47 | 11.41 | 300 / 300 / 200 | yes | no |
-| jest | 100 | 5.54 | 38.55 | 11.98 | 400 / 400 / 400 | yes | yes |
-| vitest | 100 | 5.68 | 39.38 | 11.95 | 400 / 400 / 400 | yes | yes |
+| import | 100 | 5.15 | 36.95 | 10.51 | 1000 / 1000 / 1000 | yes | yes |
+| node | 100 | 5.01 | 35.84 | 10.76 | 400 / 400 / 400 | yes | yes |
+| promise | 100 | 4.88 | 35.98 | 10.28 | 300 / 300 / 200 | yes | no |
+| jest | 100 | 4.72 | 35.41 | 10.18 | 400 / 400 / 400 | yes | yes |
+| react_perf | 100 | 5.00 | 35.29 | 10.43 | 400 / 400 / 400 | yes | yes |
+| nextjs | 100 | 5.09 | 36.07 | 10.60 | 400 / 400 / 400 | yes | yes |
+| vitest | 100 | 4.96 | 35.38 | 10.37 | 400 / 400 / 400 | yes | yes |
 
 ## Coverage and limitations
 

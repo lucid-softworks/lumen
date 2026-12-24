@@ -679,6 +679,12 @@ impl Checks<'_, '_> {
         {
             self.file_rules(&ix)?
         }
+        if self.opts.levels[PropJsx as usize..=SyncScript as usize]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.frameworks(&ix)
+        }
         if self.level(Shorthand) > 0 {
             self.check_objects()?
         }

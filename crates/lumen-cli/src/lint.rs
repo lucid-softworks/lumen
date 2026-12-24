@@ -6,6 +6,7 @@ mod defaults;
 mod expressions;
 mod file_rules;
 mod imports;
+mod jsx_rules;
 mod node;
 mod optional;
 mod oxc;
@@ -33,6 +34,8 @@ pub const USAGE: &str = "lumen-cli lint [--fix] [--format json] [paths...]";
 const HELP: &str = "Check JavaScript, TypeScript, JSX and TSX without running the code.
   --rules                  List implemented checks
   --import-plugin          Enable import and export rules
+  --react-perf-plugin      Check JSX prop allocations
+  --nextjs-plugin          Enable Next.js rules
   --node-plugin            Enable Node rules
   --promise-plugin         Enable Promise rules
   --jest-plugin            Enable Jest rules
@@ -155,6 +158,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             "--react-plugin" => opt.extra_plugins.push("react".into()),
             "--promise-plugin" => opt.extra_plugins.push("promise".into()),
             "--import-plugin" => opt.extra_plugins.push("import".into()),
+            "--react-perf-plugin" => opt.extra_plugins.push("react_perf".into()),
+            "--nextjs-plugin" => opt.extra_plugins.push("nextjs".into()),
             "--node-plugin" => opt.extra_plugins.push("node".into()),
             "--vitest-plugin" => opt.extra_plugins.push("vitest".into()),
             "--jest-plugin" => opt.extra_plugins.push("jest".into()),

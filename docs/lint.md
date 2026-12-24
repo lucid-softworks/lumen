@@ -11,6 +11,8 @@ lumen lint --fix src
 lumen lint --import-plugin -D import/no-duplicates -D import/no-mutable-exports src
 lumen lint --node-plugin --promise-plugin -D node/no-sync -D promise/always-return src
 lumen lint --vitest-plugin -D vitest/prefer-strict-equal tests
+lumen lint --react-perf-plugin -D react_perf/jsx-no-new-array-as-prop src
+lumen lint --nextjs-plugin -D nextjs/no-typos pages
 lumen lint --jest-plugin -D jest/no-focused-tests tests
 lumen lint --rules
 ```
@@ -41,6 +43,8 @@ The import plugin checks static module declarations, re-exports, dynamic imports
 
 Use `--fix-suggestions` to include supported suggestions such as removing a debugger statement or replacing a run of spaces in a regex with a quantifier. Use `--fix-dangerously` only if you intend to review edits that may change behavior, such as strict equality conversions. The default `--fix` keeps those edits separate.
 
+The React performance rules check JSX props for arrays, objects, functions and JSX values created inside a component. Use `nativeAllowList` to exempt selected native element attributes. The Next.js rules use file paths such as `app/`, `pages/api/` and `pages/_document.js` when checking components, imports and page exports. For example, `--fix-suggestions` enables corrections for misspelled Next.js data export names. Project routing and component analysis are approximate.
+
 ## JavaScript plugins
 
 **Plugins execute with the permissions of the Lumen process.** Inspect the config and plugins before linting an unfamiliar checkout. For trusted projects, keep using installed plugin packages or relative modules. For example, a project that already has `eslint-plugin-no-only-tests` installed can use this configuration.
@@ -56,7 +60,7 @@ The host resolves ES modules and CommonJS through Lumen. It starts the interpret
 
 ## Current limits
 
-This is experimental. The 263 native checks include 262 Oxlint 1.99.0 rule IDs and a legacy `no-extra-semi` check. All 96 default non-type-aware Oxlint IDs are present. Matching names do not establish identical behavior. Oxlint lists 889 rules in that release. Type-aware analysis, many optional rules, many native rule options and fixes, TypeScript config modules and some project settings remain unsupported. Some settings are ignored. Unsupported native rule names or options can produce configuration errors.
+This is experimental. The 288 native checks include 287 Oxlint 1.99.0 rule IDs and a legacy `no-extra-semi` check. All 96 default non-type-aware Oxlint IDs are present. Matching names do not establish identical behavior. Oxlint lists 889 rules in that release. Type-aware analysis, many optional rules, many native rule options and fixes, TypeScript config modules and some project settings remain unsupported. Some settings are ignored. Unsupported native rule names or options can produce configuration errors.
 
 Plain JavaScript uses Lumen's syntax parser. TypeScript and JSX use structural checks with limited syntax validation. Scope, control-flow and regex analysis are approximate. False positives and missed diagnostics are possible.
 

@@ -87,15 +87,20 @@ pub(super) fn format(
             let (line, column) = loc.loc(d.range.start);
             let name = d.rule.as_deref().unwrap_or("syntax");
             let severity = if d.level == 2 { "error" } else { "warning" };
+            let (scope, short) = name.rsplit_once('/').unwrap_or(("eslint", name));
+            let scope = match scope {
+                "nextjs" => "next",
+                "react_perf" => "react-perf",
+                _ => scope,
+            };
             if opt.json {
                 if count > 0 {
                     out.push(',')
                 }
                 out.push_str("{\"message\":");
                 quote(&mut out, &d.message);
-                let (plugin, short) = name.rsplit_once('/').unwrap_or(("eslint", name));
                 out.push_str(",\"code\":");
-                quote(&mut out, &format!("{plugin}({short})"));
+                quote(&mut out, &format!("{scope}({short})"));
                 write!(out, ",\"severity\":\"{severity}\",\"filename\":").unwrap();
                 quote(&mut out, &path);
                 out.push_str(",\"labels\":[");
@@ -108,7 +113,6 @@ pub(super) fn format(
                 }
                 out.push_str("]}");
             } else if matches!(opt.format.as_str(), "github" | "stylish" | "unix") {
-                let (scope, short) = name.rsplit_once('/').unwrap_or(("eslint", name));
                 let code = format!("{scope}({short})");
                 match opt.format.as_str() {
                     "github" => {

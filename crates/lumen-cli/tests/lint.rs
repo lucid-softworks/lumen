@@ -1236,3 +1236,147 @@ fn getter_descriptors_and_eval_aliases_resolve_lexically() {
     assert_eq!(out.matches("eslint(getter-return)").count(), 1, "{out}");
     assert_eq!(out.matches("eslint(no-implied-eval)").count(), 1, "{out}");
 }
+
+#[test]
+fn react_performance_tracks_typed_bindings_and_jsx_in_props() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["react-perf"],"categories":{"correctness":"off"},"rules":{
+        "react-perf/jsx-no-new-array-as-prop":"error",
+        "react-perf/jsx-no-new-function-as-prop":"error",
+        "react-perf/jsx-no-new-object-as-prop":["error",{"nativeAllowList":["style"]}],
+        "react-perf/jsx-no-jsx-as-prop":"error"
+    }}"#,
+    );
+    p.put("app.tsx",r#"
+const shared = [];
+function View(){
+    const config: Config = {} satisfies Config;
+    return <Card icon={<Logo colors={[]} />} items={shared} settings={config} onClick={() => render()}>
+      <div style={{color:"red"}} />
+    </Card>
+}"#);
+    let out = p.run(&["-f", "json", "app.tsx"], 1);
+    for id in ["jsx", "new-array", "new-function", "new-object"] {
+        assert_eq!(
+            out.matches(&format!("react-perf(jsx-no-{id}-as-prop)"))
+                .count(),
+            1,
+            "{out}"
+        );
+    }
+    assert_eq!(out.matches("\"span\"").count(), 6, "{out}");
+}
+
+#[test]
+fn next_page_export_suggestions_skip_api_and_non_pages() {
+    let p = Project::new();
+    let source = "export const getStaticpaths = async () => {};";
+    let files = ["pages/index.tsx", "pages/api/index.tsx", "app/page.tsx"];
+    for file in files {
+        p.put(file, source);
+    }
+    let args = [
+        "--nextjs-plugin",
+        "-A",
+        "all",
+        "-D",
+        "nextjs/no-typos",
+        "-f",
+        "json",
+        ".",
+    ];
+    let out = p.run(&args, 1);
+    assert_eq!(out.matches("next(no-typos)").count(), 1);
+    p.run(&[&["--fix-suggestions"][..], &args[..]].concat(), 0);
+    for (i, file) in files.iter().enumerate() {
+        let text = fs::read_to_string(p.0.join(file)).unwrap();
+        if i == 0 {
+            assert_eq!(text, source.replace("getStaticpaths", "getStaticPaths"))
+        } else {
+            assert_eq!(text, source)
+        }
+    }
+}
+
+#[test]
+fn next_document_import_aliases_and_font_placement() {
+    let p = Project::new();
+    p.put("pages/_document.js",r#"
+import Document, {Head as PageHead} from 'next/document';
+class Page extends Document {
+    render(){return <PageHead><link href="https://fonts.googleapis.com/css?family=Open&display=swap" /><title>Title</title></PageHead>}
+}
+export default Page;"#);
+    p.put(
+        "pages/index.jsx",
+        r#"export default () => <link href="https://fonts.googleapis.com/css?family=Open" />"#,
+    );
+    let out = p.run(
+        &[
+            "--nextjs-plugin",
+            "-A",
+            "all",
+            "-D",
+            "nextjs/no-page-custom-font",
+            "-D",
+            "nextjs/no-document-import-in-page",
+            "-D",
+            "nextjs/no-title-in-document-head",
+            "-D",
+            "nextjs/google-font-display",
+            "-f",
+            "json",
+            "pages",
+        ],
+        1,
+    );
+    for id in [
+        "no-page-custom-font",
+        "no-title-in-document-head",
+        "google-font-display",
+    ] {
+        assert_eq!(out.matches(&format!("next({id})")).count(), 1, "{out}");
+    }
+    assert_eq!(out.matches("\"code\"").count(), 3, "{out}");
+}
+
+#[test]
+fn next_scripts_distinguish_deferred_and_duplicate_features() {
+    let p = Project::new();
+    p.put("app/layout.jsx",r#"import Loader from 'next/script';
+export default function App(){return <>
+  <script defer src="/bundle.js" />
+  <script src="/other.js" />
+  <Loader src="https://polyfill-fastly.net/v3/polyfill.js?features=Promise%2CWeakMap,custom" strategy="beforeInteractive"/>
+  <Loader id="settings">{'settings()'}</Loader>
+  <Loader>{'setup()'}</Loader>
+</>}"#);
+    let out = p.run(
+        &[
+            "--nextjs-plugin",
+            "-A",
+            "all",
+            "-D",
+            "nextjs/no-sync-scripts",
+            "-D",
+            "nextjs/inline-script-id",
+            "-D",
+            "nextjs/no-before-interactive-script-outside-document",
+            "-D",
+            "nextjs/no-unwanted-polyfillio",
+            "-f",
+            "json",
+            "app",
+        ],
+        1,
+    );
+    assert!(
+        out.contains("Promise, WeakMap are already shipped"),
+        "{out}"
+    );
+    assert_eq!(out.matches("next(no-sync-scripts)").count(), 1, "{out}");
+    assert_eq!(out.matches("next(inline-script-id)").count(), 1, "{out}");
+    assert_eq!(out.matches("\"code\"").count(), 3, "{out}");
+}

@@ -195,27 +195,6 @@
     "jsx_a11y/role-supports-aria-props",
     "jsx_a11y/scope",
     "jsx_a11y/tabindex-no-positive",
-    "nextjs/google-font-display",
-    "nextjs/google-font-preconnect",
-    "nextjs/inline-script-id",
-    "nextjs/next-script-for-ga",
-    "nextjs/no-assign-module-variable",
-    "nextjs/no-async-client-component",
-    "nextjs/no-before-interactive-script-outside-document",
-    "nextjs/no-css-tags",
-    "nextjs/no-document-import-in-page",
-    "nextjs/no-duplicate-head",
-    "nextjs/no-head-element",
-    "nextjs/no-head-import-in-document",
-    "nextjs/no-html-link-for-pages",
-    "nextjs/no-img-element",
-    "nextjs/no-page-custom-font",
-    "nextjs/no-script-component-in-head",
-    "nextjs/no-styled-jsx-in-document",
-    "nextjs/no-sync-scripts",
-    "nextjs/no-title-in-document-head",
-    "nextjs/no-typos",
-    "nextjs/no-unwanted-polyfillio",
     "oxc/branches-sharing-code",
     "oxc/no-accumulating-spread",
     "oxc/no-async-endpoint-handlers",
@@ -304,10 +283,6 @@
     "react/use-memo",
     "react/void-dom-elements-no-children",
     "react/void-use-memo",
-    "react_perf/jsx-no-jsx-as-prop",
-    "react_perf/jsx-no-new-array-as-prop",
-    "react_perf/jsx-no-new-function-as-prop",
-    "react_perf/jsx-no-new-object-as-prop",
     "typescript/adjacent-overload-signatures",
     "typescript/array-type",
     "typescript/await-thenable",
@@ -1313,6 +1288,70 @@
     "jest/require-to-throw-message": {
       "diagnostic_equal": 19
     },
+    "nextjs/google-font-display": {
+      "diagnostic_equal": 7
+    },
+    "nextjs/google-font-preconnect": {
+      "diagnostic_equal": 3
+    },
+    "nextjs/inline-script-id": {
+      "diagnostic_equal": 12
+    },
+    "nextjs/next-script-for-ga": {
+      "diagnostic_equal": 9
+    },
+    "nextjs/no-assign-module-variable": {
+      "diagnostic_equal": 2
+    },
+    "nextjs/no-async-client-component": {
+      "diagnostic_equal": 10
+    },
+    "nextjs/no-before-interactive-script-outside-document": {
+      "diagnostic_equal": 15
+    },
+    "nextjs/no-css-tags": {
+      "diagnostic_equal": 6
+    },
+    "nextjs/no-document-import-in-page": {
+      "diagnostic_equal": 11
+    },
+    "nextjs/no-duplicate-head": {
+      "diagnostic_equal": 4
+    },
+    "nextjs/no-head-element": {
+      "diagnostic_equal": 7
+    },
+    "nextjs/no-head-import-in-document": {
+      "diagnostic_equal": 7
+    },
+    "nextjs/no-html-link-for-pages": {
+      "diagnostic_equal": 27
+    },
+    "nextjs/no-img-element": {
+      "diagnostic_equal": 6
+    },
+    "nextjs/no-page-custom-font": {
+      "diagnostic_equal": 9
+    },
+    "nextjs/no-script-component-in-head": {
+      "diagnostic_equal": 2
+    },
+    "nextjs/no-styled-jsx-in-document": {
+      "diagnostic_equal": 4
+    },
+    "nextjs/no-sync-scripts": {
+      "diagnostic_equal": 4
+    },
+    "nextjs/no-title-in-document-head": {
+      "diagnostic_equal": 3
+    },
+    "nextjs/no-typos": {
+      "diagnostic_equal": 13,
+      "fix_equal": 4
+    },
+    "nextjs/no-unwanted-polyfillio": {
+      "diagnostic_equal": 7
+    },
     "node/callback-return": {
       "diagnostic_equal": 80
     },
@@ -1498,6 +1537,18 @@
     "react/jsx-no-duplicate-props": {
       "diagnostic_different": 9,
       "diagnostic_equal": 12
+    },
+    "react_perf/jsx-no-jsx-as-prop": {
+      "diagnostic_equal": 16
+    },
+    "react_perf/jsx-no-new-array-as-prop": {
+      "diagnostic_equal": 25
+    },
+    "react_perf/jsx-no-new-function-as-prop": {
+      "diagnostic_equal": 37
+    },
+    "react_perf/jsx-no-new-object-as-prop": {
+      "diagnostic_equal": 31
     },
     "typescript/ban-ts-comment": {
       "diagnostic_different": 10,
@@ -1746,20 +1797,20 @@
   },
   "totals": {
     "diagnostic_different": 2584,
-    "diagnostic_equal": 12374,
+    "diagnostic_equal": 12651,
     "failed_to_run": 698,
     "fix_different": 803,
-    "fix_equal": 1669,
+    "fix_equal": 1673,
     "skipped_dynamic_or_configured": 262,
     "skipped_reference_parse_or_other": 111
   },
   "vector_totals": {
     "fail_different": 2011,
-    "fail_equal": 5332,
+    "fail_equal": 5453,
     "fix_different": 1062,
-    "fix_equal": 1413,
+    "fix_equal": 1417,
     "pass_different": 332,
-    "pass_equal": 7391
+    "pass_equal": 7547
   },
   "vectors": {
     "eslint/constructor-super": {
@@ -2571,6 +2622,91 @@
       "fail_equal": 3,
       "pass_equal": 16
     },
+    "nextjs/google-font-display": {
+      "fail_equal": 4,
+      "pass_equal": 3
+    },
+    "nextjs/google-font-preconnect": {
+      "fail_equal": 2,
+      "pass_equal": 1
+    },
+    "nextjs/inline-script-id": {
+      "fail_equal": 4,
+      "pass_equal": 8
+    },
+    "nextjs/next-script-for-ga": {
+      "fail_equal": 5,
+      "pass_equal": 4
+    },
+    "nextjs/no-assign-module-variable": {
+      "fail_equal": 1,
+      "pass_equal": 1
+    },
+    "nextjs/no-async-client-component": {
+      "fail_equal": 5,
+      "pass_equal": 5
+    },
+    "nextjs/no-before-interactive-script-outside-document": {
+      "fail_equal": 8,
+      "pass_equal": 7
+    },
+    "nextjs/no-css-tags": {
+      "fail_equal": 2,
+      "pass_equal": 4
+    },
+    "nextjs/no-document-import-in-page": {
+      "fail_equal": 4,
+      "pass_equal": 7
+    },
+    "nextjs/no-duplicate-head": {
+      "fail_equal": 2,
+      "pass_equal": 2
+    },
+    "nextjs/no-head-element": {
+      "fail_equal": 3,
+      "pass_equal": 4
+    },
+    "nextjs/no-head-import-in-document": {
+      "fail_equal": 5,
+      "pass_equal": 2
+    },
+    "nextjs/no-html-link-for-pages": {
+      "fail_equal": 6,
+      "pass_equal": 21
+    },
+    "nextjs/no-img-element": {
+      "fail_equal": 3,
+      "pass_equal": 3
+    },
+    "nextjs/no-page-custom-font": {
+      "fail_equal": 2,
+      "pass_equal": 7
+    },
+    "nextjs/no-script-component-in-head": {
+      "fail_equal": 1,
+      "pass_equal": 1
+    },
+    "nextjs/no-styled-jsx-in-document": {
+      "fail_equal": 1,
+      "pass_equal": 3
+    },
+    "nextjs/no-sync-scripts": {
+      "fail_equal": 2,
+      "pass_equal": 2
+    },
+    "nextjs/no-title-in-document-head": {
+      "fail_equal": 1,
+      "pass_equal": 2
+    },
+    "nextjs/no-typos": {
+      "fail_equal": 4,
+      "fix_equal": 4,
+      "pass_equal": 9
+    },
+    "nextjs/no-unwanted-polyfillio": {
+      "fail_equal": 4,
+      "pass_equal": 3
+    },
     "node/callback-return": {
       "fail_equal": 30,
       "pass_equal": 50
@@ -2804,6 +2940,22 @@
     "react/jsx-no-duplicate-props": {
       "fail_equal": 9,
       "pass_equal": 12
+    },
+    "react_perf/jsx-no-jsx-as-prop": {
+      "fail_equal": 7,
+      "pass_equal": 9
+    },
+    "react_perf/jsx-no-new-array-as-prop": {
+      "fail_equal": 13,
+      "pass_equal": 12
+    },
+    "react_perf/jsx-no-new-function-as-prop": {
+      "fail_equal": 15,
+      "pass_equal": 22
+    },
+    "react_perf/jsx-no-new-object-as-prop": {
+      "fail_equal": 17,
+      "pass_equal": 14
     },
     "typescript/ban-ts-comment": {
       "fail_different": 3,

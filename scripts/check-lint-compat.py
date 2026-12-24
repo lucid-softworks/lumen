@@ -47,12 +47,25 @@ JSON_HELPER = re.compile(
     r"(Some\s*\(\s*(?:serde_json::)?json!\s*\([^;]*?\)\s*\))\s*\}")
 
 
+def fixture_name(raw):
+    # Reconstruct project-relative names in a fresh case directory. Never
+    # access the literal path, including absolute macOS and Windows examples.
+    parts = raw.replace("\\", "/").split("/")
+    start = next((i for i, v in enumerate(parts) if v in ("pages", "app", "components")), len(parts)-1)
+    suffix = parts[start:]
+    if (len(suffix) > 10 or not re.fullmatch(r"[\w.-]+\.(?:js|jsx|tsx|ts)", suffix[-1])
+            or not all(re.fullmatch(r"[\w-][\w.-]{0,80}", v) for v in suffix)):
+        raise ValueError("unsupported fixture name")
+    return "/".join(suffix)
+
+
 def options(rest, helpers):
     """Allow literal rule arguments and environment settings only.
 
     Never evaluate Rust, follow fixture paths, or load JS plugins.
     """
     fields = []
+    fixture = None
     pos = 0
     while pos < len(rest):
         if rest[pos] != ",":
@@ -60,6 +73,11 @@ def options(rest, helpers):
         pos += 1
         if pos == len(rest):
             break
+        if len(fields) == 2 and rest[pos] == "filename" and "filename" in helpers:
+            end = pos + 1
+            if rest[end:end + 4] == [".", "clone", "(", ")"]:
+                end += 4
+            rest = rest[:pos] + helpers["filename"] + rest[end:]
         if rest[pos] == "None":
             fields.append(None)
             pos += 1
@@ -69,6 +87,16 @@ def options(rest, helpers):
         if rest[pos:pos + 2] != ["Some", "("]:
             raise ValueError("dynamic fixture")
         pos += 2
+        if len(fields) == 2 and rest[pos:pos + 5] == ["PathBuf", ":", ":", "from", "("]:
+            fixture = fixture_name(literal(rest[pos + 5]))
+            pos += 6
+            if rest[pos] == ",":
+                pos += 1
+            if rest[pos:pos + 2] != [")", ")"]:
+                raise ValueError("dynamic path")
+            pos += 2
+            fields.append(None)
+            continue
         if rest[pos:pos + 3] == ["serde_json", ":", ":"]:
             pos += 3
         if rest[pos:pos + 3] != ["json", "!", "("]:
@@ -90,6 +118,8 @@ def options(rest, helpers):
         raise ValueError("unsupported options")
     if config is not None and (not isinstance(config, dict) or set(config) - {"globals", "env"}):
         raise ValueError("unsupported project config")
+    if fixture:
+        config = {**(config or {}), "_fixture_path": fixture}
     return args or [], config or {}
 
 
@@ -97,6 +127,10 @@ def cases(path):
     text = path.read_text()
     helpers = {m[1]: [t.group() for t in TOKEN.finditer(m[2]) if t.lastgroup != "space"]
                for m in JSON_HELPER.finditer(text)}
+    if path.parent.name == "nextjs":
+        names = re.findall(r'let filename = (Some\(PathBuf::from\("[^"]+"\)\));', text)
+        if len(names) == 1:
+            helpers["filename"] = [t.group() for t in TOKEN.finditer(names[0]) if t.lastgroup != "space"]
     for vec in START.finditer(text):
         stack, item = [], []
         for tok in TOKEN.finditer(text, vec.end()):
@@ -134,6 +168,8 @@ def cases(path):
                                 if not mode:
                                     raise ValueError("unrecognized fix level")
                                 rest = rest[:-5]
+                        if kind == "fix" and rest[0:6] == [",", "None", ",", "Some", "(", "PathBuf"]:
+                            rest = [",", "None", *rest]
                         args, settings = options(rest, helpers)
                         src = code
                     except (IndexError, ValueError):
@@ -172,7 +208,13 @@ def run(command, cwd, key, fixing, files):
     for d in report["diagnostics"]:
         spans = tuple((s["span"]["offset"], s["span"]["length"],
                        s["span"]["line"], s["span"]["column"]) for s in d["labels"])
-        rows[Path(d["filename"]).name].append(
+        filename = Path(d["filename"])
+        if filename.is_absolute():
+            filename = filename.relative_to(cwd.resolve())
+        name = filename.relative_to("src").as_posix()
+        if name not in files:
+            raise ValueError(f"unrecognized diagnostic path {name}")
+        rows[name].append(
             (d.get("code", ""), d["severity"], d["message"], spans))
     return {f: (sorted(rows[f]), (cwd / "src" / f).read_bytes() if fixing else None) for f in files}
 
@@ -196,9 +238,12 @@ def compare(rule_root, key, commands, examples, vectors, conflicts):
             if source is None:
                 stats["skipped_dynamic_or_configured"] += 1
             else:
+                fixture = settings.pop("_fixture_path", None)
                 batch = kind == "fix", json.dumps([args, settings, mode], sort_keys=True)
                 group = groups[batch]
                 filename = f"case{len(group)}.{ext}"
+                if fixture:
+                    filename = f"case{len(group)}/{fixture}"
                 group[filename] = source
                 expected[batch][filename] = kind, fixed
     for (fixing, serialized), files in groups.items():
@@ -213,6 +258,8 @@ def compare(rule_root, key, commands, examples, vectors, conflicts):
                           "categories": {"correctness": "off"},
                           "rules": {key: ["error", *args]}}
                 (cwd / ".oxlintrc.json").write_text(json.dumps(config))
+            for filename in files:
+                (cwd / "src" / filename).parent.mkdir(exist_ok=True, parents=True)
             reports = []
             try:
                 for command in commands:
@@ -237,7 +284,8 @@ def compare(rule_root, key, commands, examples, vectors, conflicts):
                     vectors["fix_failed_to_run"] += len(files)
             for filename, code in files.items():
                 reference, actual = (r[filename] for r in reports)
-                wanted = f"{scope}({name})"
+                plugin = {"react_perf": "react-perf", "nextjs": "next"}.get(scope, scope)
+                wanted = f"{plugin}({name})"
                 kind, fixed = expected[fixing, serialized][filename]
                 if not fixing:
                     correct = (bool(actual[0]) == (kind == "fail")

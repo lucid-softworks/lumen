@@ -80,6 +80,20 @@ export const failed = new Promise.reject('failed');
   test('has values', () => expect(queue).toEqual(['one']));
 });
 """),
+    "react_perf": (
+        "jsx-no-jsx-as-prop jsx-no-new-array-as-prop jsx-no-new-function-as-prop jsx-no-new-object-as-prop",
+        """export function View() {
+  const size: Size = { width: 10 };
+  return <Card icon={<Logo />} items={[]} onClick={() => activate()} size={size} />;
+}
+"""),
+    "nextjs": (
+        "no-img-element no-sync-scripts google-font-preconnect no-head-element",
+        """export function Layout() {
+  return <html><head><link href="https://fonts.gstatic.com" /></head>
+    <body><img src="/logo.png" /><script src="/bundle.js" /></body></html>;
+}
+"""),
     "vitest": (
         "no-focused-tests no-disabled-tests prefer-strict-equal prefer-to-have-length",
         """import {describe, it, test, expect} from 'vitest';
@@ -99,6 +113,8 @@ def optional_project(cwd, scope, count):
     src = cwd / "src"
     src.mkdir()
     ext = "test.ts" if scope in ("jest", "vitest") else "ts"
+    if scope in ("nextjs", "react_perf"):
+        ext = "tsx"
     for i in range(count):
         (src / f"case{i}.{ext}").write_text(source)
     return sorted(src.iterdir())
@@ -382,7 +398,7 @@ def main():
     parser.add_argument("--bun", type=Path)
     parser.add_argument("--rounds", default=9, type=int)
     parser.add_argument("--ox-config",action="store_true",help="Use an empty .oxlintrc.json for all non-plugin projects")
-    parser.add_argument("--optional", action="store_true", help="Measure the five configured plugin projects separately")
+    parser.add_argument("--optional", action="store_true", help="Measure the configured plugin projects separately")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     tools = {"lumen":[str(args.lumen.absolute()), "lint"], "oxlint":[str(args.oxlint.absolute())]}

@@ -279,6 +279,31 @@ rules! {
     ImpliedEval "no-implied-eval" 0 "Implied eval. Consider passing a function instead of a string.";
     ExtendNative "no-extend-native" 0 "Native prototype is read-only.";
     NumericLiterals "prefer-numeric-literals" 0 "Prefer numeric literals.";
+    PropJsx "react_perf/jsx-no-jsx-as-prop" 0 "JSX attribute values should not contain other JSX.";
+    PropArray "react_perf/jsx-no-new-array-as-prop" 0 "JSX attribute values should not contain Arrays created in the same scope.";
+    PropFunc "react_perf/jsx-no-new-function-as-prop" 0 "JSX attribute values should not contain functions created in the same scope.";
+    PropObject "react_perf/jsx-no-new-object-as-prop" 0 "JSX attribute values should not contain objects created in the same scope.";
+    FontDisplay "nextjs/google-font-display" 0 "A font-display parameter is missing (adding `&display=optional` is recommended).";
+    Preconnect "nextjs/google-font-preconnect" 0 "`rel=\"preconnect\"` is missing from Google Font.";
+    InlineScript "nextjs/inline-script-id" 0 "`next/script` components with inline content must specify an `id` attribute.";
+    Analytics "nextjs/next-script-for-ga" 0 "Prefer `next/script` component when using the inline script for Google Analytics.";
+    ModuleVar "nextjs/no-assign-module-variable" 0 "Do not assign to the variable `module`.";
+    ClientAsync "nextjs/no-async-client-component" 0 "Prevent client components from being async functions.";
+    Interactive "nextjs/no-before-interactive-script-outside-document" 0 "next/script's `beforeInteractive` strategy should not be used outside of `pages/_document.js`";
+    CssTag "nextjs/no-css-tags" 0 "Do not include stylesheets manually.";
+    DocumentImport "nextjs/no-document-import-in-page" 0 "`<Document />` from `next/document` should not be imported outside of `pages/_document.js`. See: https://nextjs.org/docs/messages/no-document-import-in-page";
+    MultiHead "nextjs/no-duplicate-head" 0 "Do not include multiple instances of `<Head/>`";
+    HeadElement "nextjs/no-head-element" 0 "Do not use `<head>` element. Use `<Head />` from `next/head` instead.";
+    HeadImport "nextjs/no-head-import-in-document" 0 "Prevent usage of `next/head` in `pages/_document.js`.";
+    HtmlLink "nextjs/no-html-link-for-pages" 0 "Do not use `<a>` elements to navigate between Next.js pages.";
+    ImgElement "nextjs/no-img-element" 0 "Using `<img>` could result in slower LCP and higher bandwidth.";
+    CustomFont "nextjs/no-page-custom-font" 0 "Custom fonts not added in `pages/_document.js` will only load for a single page. This is discouraged.";
+    ScriptHead "nextjs/no-script-component-in-head" 0 "Prevent usage of `next/script` in `next/head` component.";
+    StyledJsx "nextjs/no-styled-jsx-in-document" 0 "`styled-jsx` should not be used in `pages/_document.js`";
+    TitleHead "nextjs/no-title-in-document-head" 0 "Prevent usage of `<title>` with `Head` component from `next/document`.";
+    NextTypo "nextjs/no-typos" 0 "Misspelled Next.js data function.";
+    Polyfill "nextjs/no-unwanted-polyfillio" 0 "Using polyfill.io is a security risk due to a supply chain attack in 2024.";
+    SyncScript "nextjs/no-sync-scripts" 0 "Prevent synchronous scripts.";
 }
 use Rule::*;
 impl Rule {
@@ -301,7 +326,11 @@ impl Rule {
             | GetterReturn | Thenable | FallbackSpread | UselessSpread | NewArray | DoubleBang
             | ThisAlias | WrapperType | DupAttr | ReactKey | TestOnly | SkipTest | DoubleComp
             | Erasing | MissingThrow | NoCallbackInPromise | NewStatics | ValidParams
-            | JThrowMessage | VThrowMessage | VDisabled | VFocused | VWarnTodo => "correctness",
+            | JThrowMessage | VThrowMessage | VDisabled | VFocused | VWarnTodo | FontDisplay
+            | Preconnect | InlineScript | Analytics | ModuleVar | ClientAsync | Interactive
+            | CssTag | DocumentImport | MultiHead | HeadElement | HeadImport | HtmlLink
+            | ImgElement | CustomFont | ScriptHead | StyledJsx | TitleHead | NextTypo
+            | Polyfill | SyncScript => "correctness",
             Console | Alert | Empty | Any | Var | Proto | NotNull | NoVoid | Increment
             | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn
             | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
@@ -331,12 +360,13 @@ impl Rule {
             | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis | JCommentTest
             | VCommentTest | AbsolutePath | EmptyNamed | UnassignedImport | ImpliedEval
             | ExtendNative => "suspicious",
+            PropJsx | PropArray | PropFunc | PropObject => "perf",
         }
     }
     pub fn fix_kind(self) -> &'static str {
         match self {
             DuplicateModules | EmptyNamed | NewlineImport => "conditional_fix",
-            Increment | Typeof | UnsafeNegation => "conditional_suggestion",
+            NextTypo | Increment | Typeof | UnsafeNegation => "conditional_suggestion",
             Bom => "fixable_fix",
             RegexSpaces => "fixable_suggestion",
             NumericLiterals => "conditional_fix",
@@ -372,7 +402,10 @@ impl Rule {
         if name == "no-new-object" {
             return Some(NewObject);
         }
-        let normalized = name.replace("@typescript-eslint/", "typescript/");
+        let normalized = name
+            .replace("@typescript-eslint/", "typescript/")
+            .replace("react-perf/", "react_perf/")
+            .replace("@next/next/", "nextjs/");
         RULES
             .iter()
             .find(|r| {

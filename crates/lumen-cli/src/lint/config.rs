@@ -34,6 +34,7 @@ pub(super) struct Native {
     pub typeof_string: bool,
     pub empty_params: bool,
     pub implicit_return: bool,
+    pub native_props: [Vec<String>; 4],
     pub shorthand: ShorthandOptions,
     pub imports: ImportOptions,
     pub promise: PromiseOptions,
@@ -192,6 +193,15 @@ impl Native {
             _ => Err(invalid()),
         };
         match (rule, args) {
+            (Rule::PropJsx | Rule::PropArray | Rule::PropFunc | Rule::PropObject, [o]) => {
+                keys(o, &["nativeAllowList"])?;
+                self.native_props[rule as usize - Rule::PropJsx as usize] =
+                    match o.get("nativeAllowList") {
+                        Some(Value::String(s)) if s == "all" => vec!["*".into()],
+                        _ => strings(o, "nativeAllowList")?,
+                    }
+            }
+
             (Rule::MaxClasses, [v @ Value::Literal(_)]) => {
                 self.max_classes = Some(number(v)?);
                 self.skip_expr = false
@@ -879,7 +889,12 @@ impl Options {
                 _ => return Err(format!("invalid environment setting for {k}")),
             }
         }
-        let names = strings(config, "plugins")?;
+        let mut names = strings(config, "plugins")?;
+        for name in &mut names {
+            if name == "react-perf" {
+                *name = "react_perf".into()
+            }
+        }
         if config.get("plugins").is_some() {
             self.extra_plugins.extend(names.iter().cloned());
             for (id, name, _, _) in RULES {
