@@ -52,19 +52,36 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             .as_obj()
             .cloned()
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))?;
-        let growable = ab(i.get_member(&this, "growable"))?;
-        if !i.to_boolean(&growable) {
+        require_shared_buffer(i, &this)?;
+        // Read the same internal slots as the prototype getters, ignoring own overrides.
+        let slot = |name: &str| o.borrow().props.get(name).map(|p| p.value());
+        if !matches!(slot("__abResizable"), Some(Value::Bool(true))) {
             return Err(i.make_error("TypeError", "SharedArrayBuffer is not growable"));
         }
-        let mv = ab(i.get_member(&this, "maxByteLength"))?;
-        let max = ab(i.to_number(&mv))? as usize;
+        let Some(Value::Num(max)) = slot("__abMaxByteLength") else {
+            return Err(i.make_error("TypeError", "not a SharedArrayBuffer"));
+        };
+        let max = max as usize;
         let new_len = ab(i.to_number(&arg(a, 0)))?;
         let ptr = Rc::as_ptr(&o) as usize;
         let cur = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0);
         if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        i.array_buffers.resize(ptr, new_len as usize);
+        let new_len = new_len as usize;
+        i.array_buffers.resize(ptr, new_len);
+        // Element access goes through the shared block, so grow it too. The local buffer only
+        // records the length.
+        let block = i
+            .shared_buffers
+            .get(&ptr)
+            .and_then(|&id| crate::interpreter::shared_mem_get(id));
+        if let Some(block) = block {
+            let mut bytes = block.lock().unwrap();
+            if bytes.len() < new_len {
+                bytes.resize(new_len, 0);
+            }
+        }
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
