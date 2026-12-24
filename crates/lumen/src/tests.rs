@@ -13457,6 +13457,38 @@ fn object_define_properties_spec() {
 }
 
 #[test]
+fn define_properties_converts_each_descriptor_when_read() {
+    for define in [
+        "Object.create(null, props)",
+        "Object.defineProperties({}, props)",
+        "Object.defineProperties(new Proxy({}, {}), props)",
+    ] {
+        let define = |props: &str, result: &str| {
+            run(&format!(
+                "const attrs = {{ value: 9 }}; const props = {props}; const o = {define}; {result}"
+            ))
+        };
+        // The getter for y doesn't change the descriptor already read for x.
+        assert_eq!(
+            define(
+                "{ x: attrs, get y() { attrs.value = 3; attrs.writable = true; return attrs; } }",
+                "[o.x, o.y, Object.getOwnPropertyDescriptor(o, 'x').writable, \
+                 Object.getOwnPropertyDescriptor(o, 'y').writable].join()"
+            ),
+            "9,3,false,true"
+        );
+    }
+    // An invalid descriptor throws before the next key is read.
+    assert_eq!(
+        run(
+            "let read = false; try { Object.create({}, { a: 1, get b() { read = true; } }); } \
+             catch (e) { e.name + read; }"
+        ),
+        "TypeErrorfalse"
+    );
+}
+
+#[test]
 fn get_prototype_of_and_error_subclassing() {
     // getPrototypeOf coerces all primitive types.
     assert_eq!(
