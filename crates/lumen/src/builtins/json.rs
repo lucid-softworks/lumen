@@ -65,7 +65,9 @@ pub(super) fn install_json(it: &mut Interp) {
                 let n = if n.is_nan() { 0.0 } else { n.trunc() };
                 " ".repeat(n.clamp(0.0, 10.0) as usize)
             }
-            Value::Str(s) => s.chars().take(10).collect(),
+            Value::Str(s) => crate::jstr::from_units(
+                &crate::jstr::UnitIter::new(&s).take(10).collect::<Vec<_>>(),
+            ),
             _ => String::new(),
         };
         let mut out = String::new();
@@ -83,7 +85,10 @@ pub(super) fn install_json(it: &mut Interp) {
         let wrapper = i.new_object();
         set_data(&wrapper, "", value);
         if json_stringify_iter(i, &Value::Obj(wrapper), &opts, &gap, &mut out)? {
-            Ok(Value::from_string(out))
+            // Repeated gaps can join a high surrogate with the low one that starts the next copy.
+            Ok(Value::from_string(
+                crate::jstr::canonicalize(&out).unwrap_or(out),
+            ))
         } else {
             Ok(Value::Undefined)
         }

@@ -454,7 +454,7 @@
   // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
   // mapping step that matters in practice.
   const punycode = __builtins.get("punycode");
-  const isWin = typeof process !== "undefined" && process !== null && process.platform === "win32";
+  const isWin = __builtins.get("path").sep === "\\";
 
   __builtins.set("url", {
     parse: legacyParse,

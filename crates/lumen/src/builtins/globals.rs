@@ -173,6 +173,17 @@ fn parse_int(s: &str, mut radix: u32) -> f64 {
         let value = body[..end].parse::<f64>().unwrap_or(f64::NAN);
         return if neg { -value } else { value };
     }
+    // The same applies to a radix that is a power of two.
+    if radix.is_power_of_two() && body.len() > 10 {
+        let end = body
+            .bytes()
+            .take_while(|b| (*b as char).is_digit(radix))
+            .count();
+        if end > 0 {
+            let value = crate::eval::parse_power_of_two_radix(&body[..end], radix);
+            return if neg { -value } else { value };
+        }
+    }
     let mut acc = 0.0;
     let mut any = false;
     for c in body.chars() {

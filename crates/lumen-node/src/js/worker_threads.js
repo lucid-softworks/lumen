@@ -159,6 +159,7 @@
             throw e;
           }
           p = decodeURIComponent(p.slice(7));
+          if (pathMod.sep === "\\" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
         }
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));

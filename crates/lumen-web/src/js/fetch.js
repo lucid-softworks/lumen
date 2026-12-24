@@ -418,6 +418,7 @@ class Request {
     uncloneableObjects.add(this);
     init = init && typeof init === "object" ? init : {};
     const { signal } = init;
+    let sourceSignal = signal;
     if (signal !== undefined && signal !== null && !abortSignals.has(signal)) {
       throw new TypeError("Request signal must be an AbortSignal");
     }
@@ -432,13 +433,12 @@ class Request {
         this._bodyBytes = input._bodyBytes;
         this[kSourceStream] = input[kSourceStream];
       }
-      this.signal = (signal === undefined ? input.signal : signal) ?? null;
+      if (signal === undefined) sourceSignal = input.signal;
     } else {
       this.url = new URL(String(input)).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
-      this.signal = signal ?? null;
     }
     const integrity = init.integrity;
     this[kIntegrity] = integrity === undefined
@@ -482,6 +482,9 @@ class Request {
     ) {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
+    this.signal = abortSignals.has(sourceSignal)
+      ? followAbortSignal(sourceSignal)
+      : new AbortSignal(kSignalCreate);
     this[kConsumed] = false;
     const source = input instanceof Request ? input : init instanceof Request ? init : null;
     const conn = source && serverConnections.get(source);

@@ -8,6 +8,7 @@ on:
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
+      - 'scripts/install*.ps1'
       - '.github/workflows/windows-runtime.yml'
   workflow_dispatch:
 
@@ -58,3 +59,8 @@ jobs:
       - run: cargo test --locked -p lumen-tls
       - run: cargo test --locked -p lumen-runtime --test embedding --test tls_server --test http2_secure_client
       - run: cargo test --locked -p lumen-runtime --lib node_url_file_path
+      - run: cargo build --locked -p lumen-cli --bin lumen-cli
+      - run: ./scripts/install.test.ps1
+        shell: powershell
+      - run: ./scripts/install.test.ps1
+        shell: pwsh

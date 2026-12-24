@@ -1650,15 +1650,14 @@ fn emit_call_stub(
         if argc == 1 || argc == 2 {
             fast_paths::math(a, argc, strong, ilayout, method, done);
         }
-        if argc == 1 {
-            if method
-                && ilayout.valid
-                && i32::try_from(ilayout.depth).is_ok()
-                && i32::try_from(ilayout.gc_tick).is_ok()
-            {
-                let stub = *code_unit_stub.get_or_insert_with(|| a.label());
-                fast_paths::code_unit(a, stub, done);
-            }
+        if argc == 1
+            && method
+            && ilayout.valid
+            && i32::try_from(ilayout.depth).is_ok()
+            && i32::try_from(ilayout.gc_tick).is_ok()
+        {
+            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+            fast_paths::code_unit(a, stub, done);
         }
     }
     if method {
@@ -1842,6 +1841,17 @@ fn emit_code(
                 a.jcc(0x88, interrupt); // negative: stopped before commit
                 a.jcc(0x85, pcs[end]);
             }
+        }
+        if let Some(end) = back_edges[pc]
+            .filter(|_| !ilayout.interruptible)
+            .and_then(|jump| trace::counted::candidate(ops, pc, jump))
+        {
+            a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+            a.bytes(&(pc as u32).to_le_bytes());
+            a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+            a.bytes(&(trace::counted::enter as *const () as usize).to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+            a.jcc(0x85, pcs[end]);
         }
         if output_head == Some(pc) {
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
@@ -2692,7 +2702,7 @@ fn emit_code(
             }
             Op::ReturnUndef => a.jmp(ret_ok),
             Op::PushHandler(target) => {
-                a.call_helper_ptr(H_PUSH_HANDLER, *target as u32);
+                a.call_helper_ptr(H_PUSH_HANDLER, *target);
                 a.bytes(&[0x49, 0x89, 0xc5]);
             }
             Op::PopHandler => {
@@ -3174,7 +3184,7 @@ mod branch_tests {
         assert_eq!(pcs, [0, 6, 11, 704]);
         assert_eq!(entries, [11, 704]);
         assert_eq!(code.len(), 704);
-        for (i, pair) in code.chunks_exact(11).enumerate() {
+        for (i, pair) in code.as_chunks::<11>().0.iter().enumerate() {
             let start = i as i32 * 11;
             let forward = i32::from_le_bytes(pair[2..6].try_into().unwrap());
             let back = i32::from_le_bytes(pair[7..11].try_into().unwrap());

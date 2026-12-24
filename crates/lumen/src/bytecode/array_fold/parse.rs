@@ -42,6 +42,7 @@ fn member<'a>(e: &'a Expr, name: &str) -> Option<&'a Expr> {
         obj,
         prop,
         optional: false,
+        ..
     } = bare(e)
     else {
         return None;
@@ -104,7 +105,7 @@ fn block(s: &Stmt) -> &[Stmt] {
     }
 }
 fn indexed(e: &Expr, n: &str, index: &str) -> bool {
-    matches!(bare(e),Expr::Index{obj,index:i,optional:false} if named(obj,n)&&named(i,index))
+    matches!(bare(e),Expr::Index{obj,index:i,optional:false,..} if named(obj,n)&&named(i,index))
 }
 fn loop_counter<'a>(
     init: &'a ForInit,
@@ -343,6 +344,7 @@ impl Plan {
                 obj,
                 index,
                 optional: false,
+                ..
             } = bare(l)
             else {
                 return None;
@@ -351,6 +353,7 @@ impl Plan {
                 obj: other,
                 index: j,
                 optional: false,
+                ..
             } = bare(r)
             else {
                 return None;

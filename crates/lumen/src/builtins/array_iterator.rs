@@ -134,6 +134,9 @@ fn next<const FAST: bool>(i: &mut Interp, this: Value, _args: &[Value]) -> Resul
     } else {
         ab(i.set_member(&this, "__ai_index", Value::Num((idx + 1) as f64)))?;
     }
+    if kind == 1 {
+        return Ok(i.iter_result_obj(Value::Num(idx as f64), false));
+    }
     // The pending index write can invoke JS and change the target. Probe only afterward;
     // an own-data miss always falls through to the existing observable property read.
     let own = if FAST {
@@ -150,10 +153,10 @@ fn next<const FAST: bool>(i: &mut Interp, this: Value, _args: &[Value]) -> Resul
         Some(value) => value,
         None => ab(i.get_member(&target, &idx.to_string()))?,
     };
-    let value = match kind {
-        1 => Value::Num(idx as f64),
-        2 => i.make_array(vec![Value::Num(idx as f64), elem]),
-        _ => elem,
+    let value = if kind == 2 {
+        i.make_array(vec![Value::Num(idx as f64), elem])
+    } else {
+        elem
     };
     Ok(i.iter_result_obj(value, false))
 }
@@ -234,7 +237,7 @@ mod tests {
             assert(it.next().done);assert(it.next().done);
             var log='';var target=new Proxy({0:5,length:1},{get:function(t,k){log+=k+',';return t[k];}});
             var fake={__ai_target:target,__ai_kind:1,__ai_index:0};
-            assert(next.call(fake).value===0&&log==='length,0,');
+            assert(next.call(fake).value===0&&log==='length,');
         "#,
             (5, 3, 0),
         );
@@ -292,7 +295,7 @@ mod tests {
             });
             assert(next.call(fake).value===8&&log==='IS1G');
             var sentinel={};target={length:1,get 0(){throw sentinel;}};
-            fake={__ai_target:target,__ai_kind:1,__ai_index:0};
+            fake={__ai_target:target,__ai_kind:0,__ai_index:0};
             var threw=false;try{next.call(fake);}catch(e){threw=e===sentinel;}
             assert(threw&&fake.__ai_index===1);
         "#,
