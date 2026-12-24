@@ -10,6 +10,19 @@ use std::{
 
 #[derive(Clone, Default)]
 pub(super) struct Native {
+    pub promise: PromiseOptions,
+    pub spread_message: String,
+    pub rest_message: String,
+    pub callbacks: Option<Vec<String>>,
+    pub err_name: Option<String>,
+    pub exports_short: bool,
+    pub batch_assign: bool,
+    pub grouping: bool,
+    pub allow_call: bool,
+    pub ignored_sync: Vec<String>,
+    pub root_sync: bool,
+    pub allowed_env: Vec<String>,
+    pub ignore_bin: bool,
     pub console_allow: Vec<String>,
     pub unused: UnusedOptions,
     pub globals: std::collections::BTreeMap<String, bool>,
@@ -17,6 +30,13 @@ pub(super) struct Native {
     pub typeof_undef: bool,
     pub smart_eq: bool,
     pub max_params: Option<usize>,
+    pub skip_nan_switch: bool,
+    pub nan_index: bool,
+    pub loop_checks: Option<bool>,
+    pub all_assignments: bool,
+    pub no_compound: bool,
+    pub no_default_assignment: bool,
+    pub allow_empty: Vec<String>,
     pub inner_bool: bool,
     pub null_eq: String,
     pub ignore_export: bool,
@@ -31,6 +51,24 @@ pub(super) struct UnusedOptions {
     pub local: bool,
     pub args: String,
     pub skip_catch: bool,
+}
+#[derive(Clone, Default)]
+pub(super) struct PromiseOptions {
+    pub strict: bool,
+    pub allow_reject: bool,
+    pub exempt_declarations: bool,
+    pub ignore_last: bool,
+    pub ignore_assignment: Option<Vec<String>>,
+    pub allow_then: bool,
+    pub allow_then_strict: bool,
+    pub allow_finally: bool,
+    pub terminators: Option<Vec<String>>,
+    pub allowed_methods: Vec<String>,
+    pub resolve: Option<String>,
+    pub reject: Option<String>,
+    pub timeouts: bool,
+    pub exceptions: Vec<String>,
+    pub callbacks: Option<Vec<String>>,
 }
 impl UnusedOptions {
     fn parse(value: &Value) -> Result<Self> {
@@ -81,7 +119,148 @@ impl Native {
                 Err(invalid())
             }
         };
+        let flag = |obj: &Value, key: &str| match obj.get(key) {
+            None => Ok(false),
+            Some(Value::Literal(v)) if v == "true" || v == "false" => Ok(v == "true"),
+            _ => Err(invalid()),
+        };
+        let promise = &mut self.promise;
         match (rule, args) {
+            (Rule::NoChaining, [o]) => {
+                keys(o, &["message"])?;
+                // Custom help text is not part of the diagnostic message.
+                if let Some(v) = o.get("message") {
+                    v.text().map_err(|_| invalid())?;
+                }
+            }
+            (Rule::RestProperties, [o]) => {
+                keys(o, &["objectRestMessage", "objectSpreadMessage"])?;
+                let text = |k| {
+                    o.get(k)
+                        .map(|v| v.text().map(str::to_owned).map_err(|_| invalid()))
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                };
+                self.spread_message = text("objectSpreadMessage")?;
+                self.rest_message = text("objectRestMessage")?
+            }
+            (Rule::AwaitThen, [o]) => {
+                keys(o, &["strict"])?;
+                promise.strict = flag(o, "strict")?
+            }
+            (Rule::SpecOnly, [o]) => {
+                keys(o, &["allowedMethods"])?;
+                promise.allowed_methods = strings(o, "allowedMethods")?
+            }
+            (Rule::ReturnWrap, [o]) => {
+                keys(o, &["allowReject"])?;
+                promise.allow_reject = flag(o, "allowReject")?
+            }
+            (Rule::PromiseInCallback, [o]) => {
+                keys(o, &["exemptDeclarations"])?;
+                promise.exempt_declarations = flag(o, "exemptDeclarations")?
+            }
+            (Rule::AlwaysReturn, [o]) => {
+                keys(o, &["ignoreLastCallback", "ignoreAssignmentVariable"])?;
+                promise.ignore_last = flag(o, "ignoreLastCallback")?;
+                promise.ignore_assignment = o
+                    .get("ignoreAssignmentVariable")
+                    .map(|_| strings(o, "ignoreAssignmentVariable"))
+                    .transpose()?
+            }
+            (Rule::ParamNames, [o]) => {
+                keys(o, &["resolvePattern", "rejectPattern"])?;
+                for (key, slot) in [
+                    ("resolvePattern", &mut promise.resolve),
+                    ("rejectPattern", &mut promise.reject),
+                ] {
+                    *slot = match o.get(key) {
+                        Some(Value::String(s)) => {
+                            lumen_host::TextPattern::new(s)?;
+                            Some(s.clone())
+                        }
+                        None => None,
+                        _ => return Err(invalid()),
+                    }
+                }
+            }
+            (Rule::CatchOrReturn, [o]) => {
+                keys(
+                    o,
+                    &[
+                        "allowThen",
+                        "allowThenStrict",
+                        "allowFinally",
+                        "terminationMethod",
+                    ],
+                )?;
+                promise.allow_then = flag(o, "allowThen")?;
+                promise.allow_then_strict = flag(o, "allowThenStrict")?;
+                promise.allow_finally = flag(o, "allowFinally")?;
+                promise.terminators = match o.get("terminationMethod") {
+                    None => None,
+                    Some(Value::String(s)) => Some(vec![s.clone()]),
+                    _ => Some(strings(o, "terminationMethod")?),
+                }
+            }
+            (Rule::NoCallbackInPromise, [o]) => {
+                keys(o, &["timeoutsErr", "exceptions", "callbacks"])?;
+                promise.timeouts = flag(o, "timeoutsErr")?;
+                promise.exceptions = strings(o, "exceptions")?;
+                promise.callbacks = o
+                    .get("callbacks")
+                    .map(|_| strings(o, "callbacks"))
+                    .transpose()?
+            }
+            (Rule::CallbackReturn, [Value::Array(items)]) => {
+                self.callbacks = Some(
+                    items
+                        .iter()
+                        .map(|v| v.text().map(str::to_owned).map_err(|_| invalid()))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            (Rule::HandleErr, [Value::String(name)]) => {
+                if name.starts_with('^') {
+                    lumen_host::TextPattern::new(name)?;
+                }
+                self.err_name = Some(name.clone())
+            }
+            (Rule::ExportsStyle, [Value::String(mode), rest @ ..])
+                if matches!(mode.as_str(), "exports" | "module.exports") && rest.len() <= 1 =>
+            {
+                self.exports_short = mode == "exports";
+                self.batch_assign = if let [o] = rest {
+                    keys(o, &["allowBatchAssign"])?;
+                    flag(o, "allowBatchAssign")?
+                } else {
+                    false
+                }
+            }
+            (Rule::MixedRequires, [Value::Literal(v)])
+                if matches!(v.as_str(), "true" | "false") =>
+            {
+                self.grouping = v == "true";
+                self.allow_call = false
+            }
+            (Rule::MixedRequires, [o]) => {
+                keys(o, &["grouping", "allowCall"])?;
+                self.grouping = flag(o, "grouping")?;
+                self.allow_call = flag(o, "allowCall")?
+            }
+            (Rule::SyncMethod, [o]) => {
+                keys(o, &["allowAtRootLevel", "ignores"])?;
+                self.root_sync = flag(o, "allowAtRootLevel")?;
+                self.ignored_sync = strings(o, "ignores")?
+            }
+            (Rule::ProcessEnv, [o]) => {
+                keys(o, &["allowedVariables"])?;
+                self.allowed_env = strings(o, "allowedVariables")?
+            }
+            (Rule::TopAwait, [o]) => {
+                keys(o, &["ignoreBin"])?;
+                self.ignore_bin = flag(o, "ignoreBin")?
+            }
             (Rule::MaxParams, [value]) => {
                 let v = if let Value::Object(_) = value {
                     keys(value, &["max", "maximum"])?;
@@ -103,14 +282,60 @@ impl Native {
                 keys(value, &["typeof"])?;
                 self.typeof_undef = value["typeof"] == Value::Literal("true".into())
             }
-            (Rule::ExtraBool, [options]) => {
-                keys(options, &["enforceForInnerExpressions"])?;
-                self.inner_bool = match options.get("enforceForInnerExpressions") {
-                    None => false,
-                    Some(Value::Literal(v)) if v == "true" || v == "false" => v == "true",
-                    _ => return Err(invalid()),
-                };
+            (Rule::ExtraBool, [o]) => {
+                keys(
+                    o,
+                    &["enforceForInnerExpressions", "enforceForLogicalOperands"],
+                )?;
+                self.inner_bool =
+                    flag(o, "enforceForInnerExpressions")? || flag(o, "enforceForLogicalOperands")?;
             }
+            (Rule::Nan, [o]) => {
+                keys(o, &["enforceForSwitchCase", "enforceForIndexOf"])?;
+                self.skip_nan_switch =
+                    o.get("enforceForSwitchCase").is_some() && !flag(o, "enforceForSwitchCase")?;
+                self.nan_index = flag(o, "enforceForIndexOf")?;
+            }
+            (Rule::NoEmptyFn, [o]) => {
+                keys(o, &["allow"])?;
+                self.allow_empty = strings(o, "allow")?
+                    .into_iter()
+                    .map(|name| {
+                        let mut key = name.to_lowercase().replace('-', "");
+                        if !key.ends_with('s') {
+                            key.push('s')
+                        }
+                        key
+                    })
+                    .collect()
+            }
+            (Rule::AssignmentOp, [Value::String(mode)])
+                if matches!(mode.as_str(), "always" | "never") =>
+            {
+                self.no_compound = mode == "never"
+            }
+            (Rule::CondAssign, [Value::String(mode)])
+                if matches!(mode.as_str(), "always" | "except-parens") =>
+            {
+                self.all_assignments = mode == "always"
+            }
+            (Rule::Condition, [o]) => {
+                keys(o, &["checkLoops"])?;
+                self.loop_checks = match o.get("checkLoops") {
+                    None => None,
+                    Some(Value::String(s)) if s == "allExceptWhileTrue" => None,
+                    Some(Value::String(s)) if s == "all" || s == "none" => Some(s == "all"),
+                    _ => Some(flag(o, "checkLoops")?),
+                }
+            }
+            (Rule::NoBoolTernary, [o]) => {
+                keys(o, &["defaultAssignment"])?;
+                self.no_default_assignment =
+                    o.get("defaultAssignment").is_some() && !flag(o, "defaultAssignment")?;
+            }
+            // Oxlint accepts both names for compatibility and always requires the radix.
+            (Rule::Radix, [Value::String(mode)])
+                if matches!(mode.as_str(), "always" | "as-needed") => {}
             (Rule::Console, [options]) => {
                 keys(options, &["allow"])?;
                 self.console_allow = strings(options, "allow")?;

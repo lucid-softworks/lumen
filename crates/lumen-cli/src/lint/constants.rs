@@ -37,6 +37,21 @@ fn boundary(op: &str) -> bool {
                 | ":"
                 | "?"
                 | "="
+                | "+="
+                | "-="
+                | "*="
+                | "/="
+                | "%="
+                | "**="
+                | "&&="
+                | "||="
+                | "??="
+                | "&="
+                | "|="
+                | "^="
+                | ">>="
+                | "<<="
+                | ">>>="
                 | "=>"
                 | "||"
                 | "&&"
@@ -51,7 +66,7 @@ fn boundary(op: &str) -> bool {
                 | "of"
         )
 }
-fn before(f: &File<'_>, i: usize) -> usize {
+pub(super) fn before(f: &File<'_>, i: usize) -> usize {
     let mut start = i;
     for _ in 0..64 {
         if start == 0 {
@@ -275,9 +290,67 @@ impl Checks<'_, '_> {
 
     pub(super) fn condition(&mut self, start: usize, end: usize, loop_test: bool) {
         let f = self.f;
-        if !(loop_test && end == start + 1 && f.at(start) == "true")
-            && classify(f, start, end, 0).fixed()
+        let strict = self.opts.native.all_assignments;
+        let mut root = start;
+        let mut stop = end;
+        if strict || f.at(end) == "?" {
+            while f.at(root) == "(" && f.after(root) == stop {
+                root += 1;
+                stop -= 1
+            }
+        }
+        let mut j = root;
+        while j < stop {
+            if matches!(
+                f.at(j),
+                "=" | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "**="
+                    | "&&="
+                    | "||="
+                    | "??="
+                    | "&="
+                    | "|="
+                    | "^="
+                    | ">>="
+                    | "<<="
+                    | ">>>="
+            ) {
+                // In always mode Oxlint reports the root expression and
+                // separately visits assignments nested in the test.
+                if !(f.at(end) == "?"
+                    && root > 0
+                    && matches!(f.prev(root), "(")
+                    && root >= 2
+                    && matches!(f.at(root - 2), "&&" | "||" | "??"))
+                    && f.t[j].parent == f.t[root].parent
+                    && f.until(root, j, &["?", ",", "="]) == j
+                {
+                    self.one(CondAssign, j)
+                }
+                if !strict {
+                    break;
+                }
+                self.one(CondAssign, j)
+            }
+            if matches!(f.at(j), "=>" | "function") {
+                break;
+            }
+            j = if strict { j + 1 } else { f.after(j) }
+        }
+        if loop_test
+            && !self.opts.native.loop_checks.unwrap_or_else(|| {
+                !(end == start + 1
+                    && f.at(start) == "true"
+                    && f.at(start.wrapping_sub(2)) == "while")
+            })
         {
+            return;
+        }
+        if classify(f, start, end, 0).fixed() {
             self.warn(Condition, f.span(start, end));
         }
     }
@@ -424,5 +497,189 @@ impl Checks<'_, '_> {
             }
         };
         self.out[count].fix = Some((edit, text))
+    }
+}
+
+impl Checks<'_, '_> {
+    pub(super) fn nan_use(&mut self, i: usize) {
+        let f = self.f;
+        let mut start = i;
+        let mut end = i + 1;
+        if self.opts.native.globals.get(f.at(i)) == Some(&false) {
+            return;
+        }
+        if f.at(i) == "Number" {
+            let Some(("NaN", after)) = f.member(end) else {
+                return;
+            };
+            end = after
+        }
+        let operand = f.span(i, end);
+        while f.at(end) == ")" {
+            let open = f.t[end].pair;
+            if open != 0
+                && (f.name(open - 1)
+                    && !matches!(f.prev(open), "return" | "case" | "yield" | "throw")
+                    || matches!(f.prev(open), "]" | ")" | "?."))
+            {
+                break;
+            }
+            if start != open + 1 && f.prev(start) != "," {
+                break;
+            }
+            start = open;
+            end += 1
+        }
+        let cfg = &self.opts.native;
+        if !cfg.skip_nan_switch {
+            if f.prev(start) == "case" && f.at(end) == ":" {
+                self.emit(
+                    Nan,
+                    f.span(start, end),
+                    "Checking for NaN in `case` clause will never match",
+                    None,
+                );
+                return;
+            }
+            if start >= 2 && f.at(start - 2) == "switch" && f.prev(start) == "(" && f.at(end) == ")"
+            {
+                self.emit(
+                    Nan,
+                    f.span(start, end),
+                    "Checking `switch` discriminant against NaN will never match",
+                    None,
+                );
+                return;
+            }
+        }
+        if cfg.nan_index && start >= 2 && f.prev(start) == "(" && matches!(f.at(end), "," | ")") {
+            let open = start - 1;
+            let mut k = open - 1;
+            if f.at(k) == "?." && k > 0 {
+                k -= 1
+            }
+            if f.at(k) == ")" && k > 0 {
+                k -= 1
+            }
+            if f.prev(f.chain_start(k)) == "new" {
+                return;
+            }
+            if f.at(k) == "]" {
+                k = f.t[k].pair + 1;
+                if !matches!(f.t[k].kind, Kind::String | Kind::Text) {
+                    return;
+                }
+            }
+            let method = f.at(k).trim_matches(['\'', '"', '`']);
+            let last = f.t[open].pair;
+            if matches!(method, "indexOf" | "lastIndexOf")
+                && matches!(f.prev(k), "." | "?." | "[")
+                && (end == last || f.until(end + 1, last, &[","]) + 1 >= last)
+            {
+                self.emit(
+                    Nan,
+                    operand,
+                    format!("NaN values will never be found by `Array.prototype.{method}`"),
+                    None,
+                );
+                return;
+            }
+        }
+        let compare = |op| matches!(op, "==" | "===" | "!=" | "!==" | "<" | ">" | "<=" | ">=");
+        let op = if compare(f.prev(start)) && (compare(f.at(end)) || boundary(f.at(end))) {
+            f.prev(start)
+        } else if compare(f.at(end)) && (boundary(f.prev(start)) || compare(f.prev(start))) {
+            f.at(end)
+        } else {
+            return;
+        };
+        let msg = match op {
+            "==" | "===" => "Checking equality with NaN will always return false",
+            "!=" | "!==" => "Checking inequality with NaN will always return true",
+            _ => "Comparison with NaN will always return false",
+        };
+        self.emit(Nan, f.span(start, end), msg, None)
+    }
+
+    pub(super) fn radix(&mut self, i: usize, ix: &super::scope::Index<'_>) {
+        let f = self.f;
+        let mut start = i;
+        let mut open = i + 1;
+        if self.opts.native.globals.get(f.at(i)) == Some(&false) {
+            return;
+        }
+        if f.at(i) == "Number" {
+            if !matches!(f.at(open), "." | "?.") || f.at(open + 1) != "parseInt" {
+                return;
+            }
+            open += 2
+        }
+        while f.prev(start) == "("
+            && f.at(open) == ")"
+            && f.t[open].pair == start - 1
+            && !f.name(start.wrapping_sub(2))
+        {
+            start -= 1;
+            open += 1
+        }
+        open += usize::from(f.at(open) == "?.");
+        if f.at(open) != "(" || f.prev(start) == "new" {
+            return;
+        }
+        let close = f.t[open].pair;
+        let call = f.span(start, close + 1);
+        let comma = f.until(open + 1, close, &[","]);
+        if open + 1 == close {
+            self.emit(Radix, call, "Missing parameters.", None);
+            return;
+        }
+        if f.at(open + 1) == "..." || f.at(comma + 1) == "..." {
+            return;
+        }
+        if comma + 1 >= close {
+            let at = f.t[close].start;
+            let insert = if comma == close { ", 10" } else { " 10," };
+            self.emit(
+                Radix,
+                call,
+                "Missing radix parameter.",
+                self.opts.dangerous.then_some((at..at, insert)),
+            );
+            return;
+        }
+        let mut start = comma + 1;
+        let mut end = f.until(start, close, &[","]);
+        let span = f.span(start, end);
+        while f.at(start) == "(" && f.after(start) == end {
+            start += 1;
+            end -= 1
+        }
+        let arg = start + usize::from(matches!(f.at(start), "-" | "+"));
+        if arg + 1 != end {
+            return;
+        }
+        let invalid = if f.t[arg].kind == Kind::Number {
+            let value = f.at(arg).replace('_', "");
+            let num = value.parse::<f64>().ok().or_else(|| {
+                value
+                    .strip_prefix("0x")
+                    .and_then(|v| u32::from_str_radix(v, 16).ok())
+                    .map(f64::from)
+            });
+            f.at(start) == "-" || num.is_none_or(|n| n.fract() != 0.0 || !(2.0..=36.0).contains(&n))
+        } else {
+            arg == start
+                && (matches!(f.at(arg), "true" | "false" | "null")
+                    || matches!(f.t[arg].kind, Kind::String | Kind::Regex)
+                    || f.at(arg) == "undefined" && ix.global(arg, "undefined"))
+        };
+        if invalid {
+            self.emit(
+                Radix,
+                span,
+                "Invalid radix parameter, must be an integer between 2 and 36.",
+                None,
+            )
+        }
     }
 }

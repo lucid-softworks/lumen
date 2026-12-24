@@ -36,7 +36,7 @@ struct Scope {
     function: bool,
     end: usize,
 }
-struct Index<'a> {
+pub(super) struct Index<'a> {
     map: HashMap<(usize, &'a str), usize>,
     defs: Vec<Decl>,
     marked: Vec<bool>,
@@ -68,6 +68,24 @@ impl<'a> Index<'a> {
             recursive_reads: 0,
             writes: 0,
         });
+    }
+    pub(super) fn definition(&self, i: usize, name: &str) -> Option<usize> {
+        self.lookup(self.owner[i], name)
+            .map(|id| self.defs[id].name)
+    }
+    pub(super) fn global(&self, i: usize, name: &str) -> bool {
+        !self.marked[i] && self.lookup(self.owner[i], name).is_none()
+    }
+    pub(super) fn function_end(&self, i: usize) -> Option<usize> {
+        let mut scope = self.owner[i];
+        while scope != 0 {
+            let s = &self.scopes[scope];
+            if s.function {
+                return Some(s.end);
+            }
+            scope = s.parent
+        }
+        None
     }
     fn lookup(&self, mut scope: usize, name: &str) -> Option<usize> {
         loop {
@@ -381,6 +399,12 @@ impl Checks<'_, '_> {
                     let end = if f.at(i + 1) == "(" { i + 3 } else { i + 1 };
                     self.warn(NewObject, f.span(start, end))
                 }
+                if matches!(name, "NaN" | "Number") {
+                    self.nan_use(i)
+                }
+                if self.level(Radix) > 0 && matches!(name, "parseInt" | "Number") {
+                    self.radix(i, &ix)
+                }
                 if name == "Boolean" {
                     self.boolean_cast(i)
                 }
@@ -528,6 +552,46 @@ impl Checks<'_, '_> {
                 }
                 d.reads += 1
             }
+        }
+        if self.opts.levels[CallbackReturn as usize..=TopAwait as usize]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.node_checks(&ix);
+            if self.level(HandleErr) != 0 {
+                let pattern = self.opts.native.err_name.as_deref().unwrap_or("err");
+                let regex = pattern
+                    .starts_with('^')
+                    .then(|| lumen_host::TextPattern::new(pattern))
+                    .transpose()?;
+                for d in &ix.defs {
+                    if d.kind != Binding::Parameter
+                        || d.reads + d.writes != 0
+                        || !(f.prev(d.name) == "(" || f.at(d.name + 1) == "=>")
+                    {
+                        continue;
+                    }
+                    let name = f.at(d.name);
+                    if match &regex {
+                        Some(r) => r.is_match(name)?,
+                        None => name == pattern,
+                    } {
+                        self.one(HandleErr, d.name)
+                    }
+                }
+            }
+        }
+        if self.opts.levels[AlwaysReturn as usize..=ValidParams as usize]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.promise_checks(&ix)?;
+        }
+        if self.opts.levels[ApproxConstant as usize..=ExportThis as usize]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.oxc_checks(&ix)
         }
         let cfg = &self.opts.native.unused;
         let compile =

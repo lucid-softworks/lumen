@@ -8,6 +8,7 @@ lumen lint -f json --max-warnings 0 src tests
 lumen lint -D no-debugger -W no-console 'src/**/*.{js,ts}'
 lumen lint --stdin-filename example.ts - < example.ts
 lumen lint --fix src
+lumen lint --node-plugin --promise-plugin -D node/no-sync -D promise/always-return src
 lumen lint --rules
 ```
 
@@ -50,7 +51,7 @@ The host resolves ES modules and CommonJS through Lumen. It starts the interpret
 
 ## Current limits
 
-This is experimental. The 150 native checks include 149 Oxlint 1.99.0 rule IDs and a legacy `no-extra-semi` check. All 96 default non-type-aware Oxlint IDs are present. Matching names do not establish identical behavior. Oxlint lists 889 rules in that release. Type-aware analysis, many optional rules, many native rule options and fixes, TypeScript config modules and some project settings remain unsupported. Some settings are ignored. Unsupported native rule names or options can produce configuration errors.
+This is experimental. The 185 native checks include 184 Oxlint 1.99.0 rule IDs and a legacy `no-extra-semi` check. All 96 default non-type-aware Oxlint IDs are present. Matching names do not establish identical behavior. Oxlint lists 889 rules in that release. Type-aware analysis, many optional rules, many native rule options and fixes, TypeScript config modules and some project settings remain unsupported. Some settings are ignored. Unsupported native rule names or options can produce configuration errors.
 
 Plain JavaScript uses Lumen's syntax parser. TypeScript and JSX use structural checks with limited syntax validation. Scope, control-flow and regex analysis are approximate. False positives and missed diagnostics are possible.
 

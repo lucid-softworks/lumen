@@ -35,6 +35,14 @@ impl Checks<'_, '_> {
                 continue;
             }
             match s {
+                "=>" if i > 0
+                    && f.name(i - 1)
+                    && a == "{"
+                    && b == "}"
+                    && f.src[f.t[i + 1].end..f.t[i + 2].start].trim().is_empty() =>
+                {
+                    self.empty_function(i - 1, i + 1, true)
+                }
                 "continue" if a != ":" => self.one(NoContinue, i),
                 "==" | "!=" if i > 0 && (p == "null" || a == "null") => {
                     self.warn(NoEqNull, f.span(i - 1, i + 2))
@@ -104,8 +112,12 @@ impl Checks<'_, '_> {
                 ) =>
                 {
                     let end = t.pair;
-                    let arrow = f.at(end + 1) == "=>";
-                    let body = end + 1 + usize::from(arrow);
+                    let mut next = end + 1;
+                    if f.ts && f.at(next) == ":" && (f.name(i.wrapping_sub(1)) || p == "=") {
+                        next = f.until(next + 1, f.t.len(), &["{", "=>", ";", ",", "}", ")"])
+                    }
+                    let arrow = f.at(next) == "=>";
+                    let body = next + usize::from(arrow);
                     if !arrow && f.at(body) != "{" {
                         continue;
                     }
@@ -123,12 +135,7 @@ impl Checks<'_, '_> {
                         && f.at(body + 1) == "}"
                         && f.src[f.t[body].end..f.t[body + 1].start].trim().is_empty()
                     {
-                        let message = if name.is_empty() {
-                            "Unexpected empty function".to_owned()
-                        } else {
-                            format!("Unexpected empty function `{name}`")
-                        };
-                        self.emit(NoEmptyFn, f.span(body, body + 2), message, None)
+                        self.empty_function(i, body, arrow)
                     }
                     let mut j = i + 1;
                     let mut count = 0;
@@ -210,7 +217,8 @@ impl Checks<'_, '_> {
                         let end = f.until(i + 3, f.t.len(), &[";", ",", ")", "}", "]"]);
                         self.warn(NoMultiAssign, f.span(i + 1, end))
                     }
-                    if p == a
+                    if !self.opts.native.no_compound
+                        && p == a
                         && f.name(i - 1)
                         && matches!(
                             b,
@@ -257,16 +265,60 @@ impl Checks<'_, '_> {
                         (!f.src[edit.clone()].contains('/')).then_some((edit, "")),
                     )
                 }
-                "?" if !f.ts && i > 0 => {
+                "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+                | ">>>="
+                    if i > 0 && self.opts.native.no_compound =>
+                {
+                    let start = f.chain_start(i - 1);
+                    let end = f.until(i + 1, f.t.len(), &[";", ",", ")", "}", "]"]);
+                    self.emit(
+                        AssignmentOp,
+                        f.span(start, end),
+                        format!("Unexpected operator assignment ({s}) shorthand."),
+                        None,
+                    )
+                }
+                "?" if i > 0 && !matches!(a, ":" | "," | ")") => {
                     let stop = f.until(i + 1, f.t.len(), &[";", ",", ")", "}", "]"]);
                     if f.until(i + 1, stop, &["?"]) < stop {
                         self.warn(NoNested, f.span(i - 1, stop))
+                    }
+                    if self.opts.native.no_default_assignment {
+                        let start = super::constants::before(f, i);
+                        let mut test = start;
+                        let mut then = i + 1;
+                        let mut left = i;
+                        let mut right = f.until(then, stop, &[":"]);
+                        while f.at(test) == "(" && f.after(test) == left {
+                            test += 1;
+                            left -= 1
+                        }
+                        while f.at(then) == "(" && f.after(then) == right {
+                            then += 1;
+                            right -= 1
+                        }
+                        if test + 1 == left
+                            && then + 1 == right
+                            && f.name(test)
+                            && f.at(test) == f.at(then)
+                            && !f.property(test)
+                        {
+                            self.emit(
+                                NoBoolTernary,
+                                f.span(start, stop),
+                                "Unnecessary use of conditional expression for default assignment",
+                                None,
+                            )
+                        }
                     }
                     if matches!(a, "true" | "false")
                         && b == ":"
                         && matches!(f.at(i + 3), "true" | "false")
                     {
-                        self.warn(NoBoolTernary, f.span(i - 1, i + 4))
+                        let start = super::constants::before(f, i);
+                        if start < i {
+                            self.warn(NoBoolTernary, f.span(start, i + 4))
+                        }
                     }
                 }
                 "Math" if a == "." && b == "pow" && f.at(i + 3) == "(" => {
@@ -275,13 +327,6 @@ impl Checks<'_, '_> {
                     if comma + 1 < end && f.until(comma + 1, end, &[","]) == end {
                         self.warn(Exponent, f.span(i, end + 1))
                     }
-                }
-                "parseInt"
-                    if a == "("
-                        && f.t[i + 1].pair > i + 2
-                        && f.until(i + 2, f.t[i + 1].pair, &[","]) == f.t[i + 1].pair =>
-                {
-                    self.warn(Radix, f.span(i, f.after(i + 1)))
                 }
                 "." if i > 0
                     && matches!(
@@ -300,5 +345,114 @@ impl Checks<'_, '_> {
                 _ => {}
             }
         }
+    }
+}
+
+impl Checks<'_, '_> {
+    fn empty_function(&mut self, open: usize, body: usize, arrow: bool) {
+        if self.level(NoEmptyFn) == 0 {
+            return;
+        }
+        let f = self.f;
+        let allow = |key: &str| self.opts.native.allow_empty.iter().any(|a| a == key);
+        let mut start = open;
+        let mut name = "";
+        let mut kind = "function";
+        let parent = f.t[open].parent as usize;
+        let class = f.at(parent) == "{"
+            && (f.prev(parent) == "class"
+                || f.at(parent.wrapping_sub(2)) == "class"
+                || f.at(parent.wrapping_sub(2)) == "extends");
+        if !arrow && f.prev(start) != "function" && f.prev(start) != "*" && start > 0 {
+            start -= 1;
+            name = f.at(start).trim_matches(['\'', '"']);
+            if f.at(start) == "]" {
+                start = f.t[start].pair;
+                name = f.at(start + 1).trim_matches(['\'', '"'])
+            }
+            if f.prev(start) == "#" {
+                start -= 1;
+                name = &f.src[f.span(start, open)]
+            }
+        }
+        let generator = f.prev(start) == "*";
+        if generator {
+            start -= 1
+        }
+        let regular = f.prev(start) == "function";
+        if regular {
+            start -= 1
+        }
+        let asynchronous = f.prev(start) == "async";
+        if asynchronous {
+            start -= 1
+        }
+        if arrow || regular {
+            if arrow && allow("arrowfunctions")
+                || asynchronous && allow("asyncfunctions")
+                || generator && allow("generatorfunctions")
+                || regular && !generator && !asynchronous && allow("functions")
+            {
+                return;
+            }
+            if name.is_empty() {
+                if f.prev(start) == "="
+                    && start >= 2
+                    && (class || matches!(f.at(start.wrapping_sub(3)), "let" | "var" | "const"))
+                {
+                    name = f.at(start - 2)
+                }
+            } else if asynchronous {
+                kind = "async function"
+            } else if generator {
+                kind = "generator function"
+            }
+        } else {
+            let modifier = f.prev(start);
+            let (category, label) = match (modifier, name) {
+                ("get", _) => ("getters", "getter"),
+                ("set", _) => ("setters", "setter"),
+                (_, "constructor") if class => ("constructors", "constructor"),
+                ("static", _) => ("methods", "static method"),
+                _ => ("methods", "method"),
+            };
+            if allow(category)
+                || generator && allow("generatormethods")
+                || asynchronous && allow("asyncmethods")
+                || modifier == "override" && allow("overridemethods")
+                || modifier == "private" && name == "constructor" && allow("privateconstructors")
+                || modifier == "protected"
+                    && name == "constructor"
+                    && allow("protectedconstructors")
+                || name == "constructor"
+                    && (open + 1..f.t[open].pair)
+                        .any(|i| matches!(f.at(i), "private" | "public" | "readonly" | "protected"))
+                || allow("decoratedfunctions")
+                    && (start.saturating_sub(6)..start)
+                        .rev()
+                        .take_while(|j| !matches!(f.at(*j), ";" | "}" | "{"))
+                        .any(|j| f.at(j) == "@")
+            {
+                return;
+            }
+            if class {
+                kind = label
+            } else {
+                name = ""
+            }
+        }
+        let msg = if name.is_empty() {
+            "Unexpected empty function".to_string()
+        } else {
+            format!("Unexpected empty {kind} `{name}`")
+        };
+        self.emit(
+            NoEmptyFn,
+            f.span(body, body + 2),
+            msg,
+            self.opts
+                .suggest
+                .then_some((f.t[body].end..f.t[body + 1].start, " /* empty */ ")),
+        )
     }
 }

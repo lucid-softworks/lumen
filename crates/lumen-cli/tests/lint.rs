@@ -632,3 +632,153 @@ fn nested_project_config_resolves_locally_and_respects_lookup_flags() {
     p.run(&["packages/ui/src/main.js"], 1);
     p.run(&["packages", "-A", "no-debugger"], 0);
 }
+
+#[test]
+fn node_rules_use_lexical_bindings_and_fix_only_global_exports() {
+    let p = Project::new();
+    p.put("main.js","function local(exports, process, require) { exports = {}; require('fs'); return process.env; }\nexports = {};\nprocess.env.USER;\n");
+    let result = p.run(
+        &[
+            "--node-plugin",
+            "-A",
+            "all",
+            "-D",
+            "node/no-exports-assign",
+            "-D",
+            "node/no-process-env",
+            "-D",
+            "node/global-require",
+            "--fix",
+            "-f",
+            "json",
+            "main.js",
+        ],
+        1,
+    );
+    assert_eq!(result.matches("node(").count(), 1, "{result}");
+    assert!(result.contains("node(no-process-env)"));
+    assert_eq!(fs::read_to_string(p.0.join("main.js")).unwrap(),"function local(exports, process, require) { exports = {}; require('fs'); return process.env; }\nmodule.exports = {};\nprocess.env.USER;\n")
+}
+
+#[test]
+fn node_callback_options_and_process_allowlist() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["node"],"categories":{"correctness":"off"},"rules":{
+        "node/handle-callback-err":["error","^(error|err)$"],
+        "node/callback-return":["error",["finish"]],
+        "node/no-process-env":["error",{"allowedVariables":["USER"]}],
+        "node/no-sync":["error",{"allowAtRootLevel":true}]
+    }}"#,
+    );
+    p.put("a.js","process.env.USER; fs.readFileSync(); function read(error){ if (ready) { finish(); } fs.readFileSync(); }");
+    let out = p.run(&["-f", "json", "a.js"], 1);
+    assert_eq!(out.matches("node(").count(), 3, "{out}");
+    for rule in ["handle-callback-err", "callback-return", "no-sync"] {
+        assert!(out.contains(rule), "{out}")
+    }
+}
+
+#[test]
+fn promise_fixes_respect_suggestion_level_and_shadowing() {
+    let p = Project::new();
+    p.put("a.js","new Promise.resolve(1).then(null, fail);\nfunction wrap(Promise){return new Promise.reject(2);}");
+    let flags = [
+        "--promise-plugin",
+        "-A",
+        "all",
+        "-D",
+        "promise/no-new-statics",
+        "-D",
+        "promise/prefer-catch",
+        "a.js",
+    ];
+    let mut args = flags.to_vec();
+    args.push("--fix");
+    let out = p.run(&args, 1);
+    assert!(out.contains("prefer-catch"), "{out}");
+    assert!(fs::read_to_string(p.0.join("a.js"))
+        .unwrap()
+        .starts_with("Promise.resolve(1).then(null, fail)"));
+    args.pop();
+    args.push("--fix-suggestions");
+    p.run(&args, 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("a.js")).unwrap(),
+        "Promise.resolve(1).catch(fail);\nfunction wrap(Promise){return new Promise.reject(2);}"
+    )
+}
+
+#[test]
+fn promise_executor_distinguishes_conditional_and_exclusive_paths() {
+    let p = Project::new();
+    p.put(
+        "a.ts",
+        r#"new Promise((yes, no) => {
+        if (failed) { no(reason); } else { yes(value); }
+    });
+    new Promise((yes, no) => {
+        if (failed) { no(reason); }
+        yes(value);
+    });"#,
+    );
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["promise"],"categories":{"correctness":"off"},"rules":{
+        "promise/param-names":["error",{"resolvePattern":"^yes$","rejectPattern":"^no$"}],
+        "promise/no-multiple-resolved":"error"
+    }}"#,
+    );
+    let out = p.run(&["-f", "json", "a.ts"], 1);
+    assert_eq!(out.matches("promise(").count(), 1, "{out}");
+    assert!(out.contains("potentially resolved on line 5."), "{out}")
+}
+
+#[test]
+fn optional_oxc_checks_and_comment_preserving_fixes() {
+    let p = Project::new();
+    p.put("src.ts","const enum X { A }\nconst /* keep */ enum Y { B }\nexport function read(){ return this?.[name]! }\nconst p = 3.14159;");
+    let output = p.run(
+        &[
+            "-A",
+            "all",
+            "-D",
+            "oxc/no-const-enum",
+            "-D",
+            "oxc/no-this-in-exported-function",
+            "-D",
+            "oxc/no-optional-chaining",
+            "-D",
+            "oxc/approx-constant",
+            "--fix",
+            "-f",
+            "json",
+            "src.ts",
+        ],
+        1,
+    );
+    assert_eq!(output.matches("oxc(").count(), 4, "{output}");
+    assert!(fs::read_to_string(p.0.join("src.ts"))
+        .unwrap()
+        .starts_with("enum X { A }\nconst /* keep */ enum Y"));
+}
+
+#[test]
+fn global_checks_and_condition_options_preserve_expression_boundaries() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"categories":{"correctness":"off"},"rules":{
+        "no-cond-assign":"error","use-isnan":["error",{"enforceForIndexOf":true}],
+        "no-empty-function":["error",{"allow":["getters"]}],"radix":"error"
+    }}"#,
+    );
+    p.put("a.ts","let sum=0; sum += x ? 1 : 2; class A {get x(): number {}} function test(Number,NaN){ Number.parseInt(x); a.indexOf(NaN); } a.indexOf(Number.NaN); parseInt(x, 37);");
+    let output = p.run(&["-f", "json", "a.ts"], 1);
+    assert_eq!(output.matches("eslint(").count(), 2, "{output}");
+    assert!(
+        output.contains("use-isnan") && output.contains("radix"),
+        "{output}"
+    );
+}

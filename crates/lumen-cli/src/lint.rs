@@ -4,9 +4,12 @@ mod config;
 mod constants;
 mod defaults;
 mod expressions;
+mod node;
 mod optional;
+mod oxc;
 mod paths;
 mod plugin;
+mod promise;
 mod report;
 mod rules;
 mod scan;
@@ -24,6 +27,8 @@ use std::{
 pub const USAGE: &str = "lumen-cli lint [--fix] [--format json] [paths...]";
 const HELP: &str = "Check JavaScript, TypeScript, JSX and TSX without running the code.
   --rules                  List implemented checks
+  --node-plugin            Enable Node rules
+  --promise-plugin         Enable Promise rules
   --debug files            Print selected files without loading plugins
   --no-error-on-unmatched-pattern  Allow unmatched globs
   --ignore-path FILE       Use an alternate ignore file
@@ -140,6 +145,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             "--disable-typescript-plugin" => rules.push(("typescript/*".into(), 0)),
             "--disable-oxc-plugin" => rules.push(("oxc/*".into(), 0)),
             "--react-plugin" => opt.extra_plugins.push("react".into()),
+            "--promise-plugin" => opt.extra_plugins.push("promise".into()),
+            "--node-plugin" => opt.extra_plugins.push("node".into()),
             "--jest-plugin" => opt.extra_plugins.push("jest".into()),
             "--fix" | "--fix-suggestions" | "--fix-dangerously" => {
                 opt.fix = true;

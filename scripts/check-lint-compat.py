@@ -2,7 +2,7 @@
 """Compare literal upstream rule fixtures to a local Oxlint CLI.
 
 The upstream checkout and reference binary are test inputs, never build
-inputs. Only Rust string literals are read. Nothing in the checkout is run.
+inputs. Read literal fixtures and static JSON rule options only. Nothing in the checkout is run.
 The report distinguishes unsupported rules, skipped inputs and mismatches.
 """
 import argparse
@@ -31,6 +31,50 @@ def literal(token):
     raise ValueError("dynamic source")
 
 
+def options(rest):
+    """Allow literal rule arguments and environment settings only.
+
+    Never evaluate Rust, follow fixture paths, or load JS plugins.
+    """
+    fields = []
+    pos = 0
+    while pos < len(rest):
+        if rest[pos] != ",":
+            raise ValueError("unexpected fixture field")
+        pos += 1
+        if pos == len(rest):
+            break
+        if rest[pos] == "None":
+            fields.append(None)
+            pos += 1
+            continue
+        if rest[pos:pos + 2] != ["Some", "("]:
+            raise ValueError("dynamic fixture")
+        pos += 2
+        if rest[pos:pos + 3] == ["serde_json", ":", ":"]:
+            pos += 3
+        if rest[pos:pos + 3] != ["json", "!", "("]:
+            raise ValueError("dynamic JSON")
+        pos += 3
+        end = rest.index(")", pos)
+        tokens = [json.dumps(literal(v)) if v.startswith(('r"', 'r#', '"')) else v
+                  for i, v in enumerate(rest[pos:end], pos)
+                  if not (v == "," and rest[i + 1] in ("]", "}", ")"))]
+        fields.append(json.loads("".join(tokens)))
+        pos = end + 1
+        if rest[pos] == ",":
+            pos += 1
+        if rest[pos] != ")":
+            raise ValueError("expected end of options")
+        pos += 1
+    args, config, *extra = fields + [None, None]
+    if (args is not None and not isinstance(args, list)) or any(x is not None for x in extra):
+        raise ValueError("unsupported options")
+    if config is not None and (not isinstance(config, dict) or set(config) - {"globals", "env"}):
+        raise ValueError("unsupported project config")
+    return args or [], config or {}
+
+
 def cases(path):
     text = path.read_text()
     for vec in START.finditer(text):
@@ -41,8 +85,8 @@ def cases(path):
             t = tok.group()
             if not stack and t in (",", "]"):
                 if item:
-                    src = None
-                    kind = vec[1]
+                    src, args, settings = None, [], {}
+                    kind, fixed = vec[1], None
                     try:
                         if item[0] == "(" and item[-1] == ")":
                             item = item[1:-1]
@@ -51,13 +95,13 @@ def cases(path):
                         if kind == "fix":
                             if not rest or rest[0] != ",":
                                 raise ValueError("dynamic fix")
-                            literal(rest[1])
+                            fixed = literal(rest[1])
                             rest = rest[2:]
-                        if all(s in (",", "None") for s in rest):
-                            src = code
+                        args, settings = options(rest)
+                        src = code
                     except (IndexError, ValueError):
                         pass
-                    yield kind, src
+                    yield kind, src, args, settings, fixed
                 item = []
                 if t == "]":
                     break
@@ -73,9 +117,12 @@ def run(command, cwd, key, fixing, files):
     scope = key.split("/")[0]
     plugins = [f"--{scope.replace('_', '-')}-plugin"] if scope not in (
         "eslint", "unicorn", "typescript", "oxc") else []
-    args = [*command, *plugins, "-A", "all", "-D", key, "-f", "json"]
+    # CLI severity filters reset the arguments of a configured rule.
+    args = [*command, "-f", "json"]
+    if not (cwd / ".oxlintrc.json").is_file():
+        args.extend([*plugins, "-A", "all", "-D", key])
     if fixing:
-        args.append("--fix")
+        args.append("--fix-dangerously" if fixing == "all" else "--fix")
     result = subprocess.run([*args, "src"], cwd=cwd, capture_output=True, timeout=90)
     if result.returncode not in (0, 1):
         raise ValueError(f"exit {result.returncode} " + result.stderr.decode(errors="replace")[:200])
@@ -93,30 +140,40 @@ def run(command, cwd, key, fixing, files):
     return {f: (sorted(rows[f]), (cwd / "src" / f).read_bytes() if fixing else None) for f in files}
 
 
-def compare(rule_root, key, commands, examples):
+def compare(rule_root, key, commands, examples, vectors):
     scope, name = key.split("/")
     root = rule_root / scope / name.replace("-", "_")
     sources = root.rglob("*.rs") if root.is_dir() else [root.with_suffix(".rs")]
     stats = collections.Counter()
-    ext = "ts" if scope == "typescript" else "jsx" if scope in ("react", "jsx_a11y") else "js"
-    if name in ("no-delete-var", "no-with", "no-nonoctal-decimal-escape"):
-        ext = "cjs"
-    groups = {False: {}, True: {}}
+    groups = collections.defaultdict(dict)
+    expected = collections.defaultdict(dict)
     for path in sorted(sources):
         if not path.is_file():
             continue
-        for kind, source in cases(path):
+        # Tester::new uses TSX unless the test explicitly switches language.
+        extensions = set(re.findall(r'\.change_rule_path_extension\("\.?(\w+)"\)', path.read_text()))
+        ext = extensions.pop() if len(extensions) == 1 else "tsx"
+        for kind, source, args, settings, fixed in cases(path):
             if source is None:
                 stats["skipped_dynamic_or_configured"] += 1
             else:
-                group = groups[kind == "fix"]
-                group[f"case{len(group)}.{ext}"] = source
-    for fixing, files in groups.items():
+                batch = kind == "fix", json.dumps([args, settings], sort_keys=True)
+                group = groups[batch]
+                filename = f"case{len(group)}.{ext}"
+                group[filename] = source
+                expected[batch][filename] = kind, fixed
+    for (fixing, serialized), files in groups.items():
         if not files:
             continue
         with tempfile.TemporaryDirectory() as work:
             cwd = Path(work)
             (cwd / "src").mkdir()
+            args, settings = json.loads(serialized)
+            if args or settings:
+                config = {**settings, "plugins": [] if scope == "eslint" else [scope],
+                          "categories": {"correctness": "off"},
+                          "rules": {key: ["error", *args]}}
+                (cwd / ".oxlintrc.json").write_text(json.dumps(config))
             reports = []
             try:
                 for command in commands:
@@ -125,11 +182,31 @@ def compare(rule_root, key, commands, examples):
                     reports.append(run(command, cwd, key, fixing, files))
             except (ValueError, KeyError, subprocess.TimeoutExpired) as exc:
                 stats["failed_to_run"] += len(files)
-                examples.append(dict(rule=key, error=str(exc)))
+                if sum(e["rule"] == key for e in examples) < 8:
+                    examples.append(dict(rule=key, options=args, tool=command[0], error=str(exc)))
                 continue
+            # Separately check the actual Rust vectors. Two CLIs leaving
+            # suggestion-only input unchanged under --fix does not establish
+            # that Lumen can produce the expected edit.
+            edits = {}
+            if fixing:
+                try:
+                    for filename, code in files.items():
+                        (cwd / "src" / filename).write_text(code)
+                    edits = run(commands[1], cwd, key, "all", files)
+                except (ValueError, KeyError, subprocess.TimeoutExpired):
+                    vectors["fix_failed_to_run"] += len(files)
             for filename, code in files.items():
                 reference, actual = (r[filename] for r in reports)
                 wanted = f"{scope}({name})"
+                kind, fixed = expected[fixing, serialized][filename]
+                if not fixing:
+                    correct = (bool(actual[0]) == (kind == "fail")
+                               and all(row[0] == wanted for row in actual[0]))
+                    vectors[kind + ("_equal" if correct else "_different")] += 1
+                elif edits:
+                    correct = edits[filename][1] == fixed.encode()
+                    vectors["fix_equal" if correct else "fix_different"] += 1
                 if any(r[0] != wanted for r in reference[0]):
                     stats["skipped_reference_parse_or_other"] += 1
                     continue
@@ -139,7 +216,7 @@ def compare(rule_root, key, commands, examples):
                 else:
                     stats[label + "_different"] += 1
                     if sum(e["rule"] == key for e in examples) < 8:
-                        examples.append(dict(rule=key, source=code, kind=label,
+                        examples.append(dict(rule=key, source=code, kind=label, options=args, settings=settings,
                                              expected=reference[0], actual=actual[0],
                                              same_bytes=reference[1] == actual[1]))
     return dict(stats)
@@ -164,20 +241,26 @@ def main():
     report = dict(registered=len(keys), missing=sorted(keys - available),
                   oxlint=subprocess.check_output([*commands[0], "--version"], text=True).strip(),
                   lumen=subprocess.check_output([commands[1][0], "--version"], text=True).strip(),
-                  additional=sorted(available - keys), tested={}, examples=[])
+                  additional=sorted(available - keys), tested={}, vectors={}, examples=[])
     total = collections.Counter()
+    vector_total = collections.Counter()
     for key in sorted(target):
-        row = compare(root, key, commands, report["examples"])
+        vectors = collections.Counter()
+        row = compare(root, key, commands, report["examples"], vectors)
+        report["vectors"][key] = dict(vectors)
+        vector_total.update(vectors)
         report["tested"][key] = row
         total.update(row)
     report["totals"] = dict(total)
+    report["vector_totals"] = dict(vector_total)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"{len(keys & available)}/{len(keys)} rule IDs present, "
           f"{len(keys - available)} missing, {len(target)} inspected")
     print(dict(total))
+    print("Literal vector checks", dict(vector_total))
     # Even a successful run covers only extracted vectors, never the entire native suite.
     if (keys != target or any(not v for v in report["tested"].values())
-            or any(not k.endswith("_equal") for k in total)):
+            or any(not k.endswith("_equal") for k in total + vector_total)):
         raise SystemExit(1)
 
 

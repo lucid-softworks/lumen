@@ -138,7 +138,7 @@ rules! {
     NoVoid "no-void" 0 "Expected 'undefined' instead of 'void'.";
     Increment "no-plusplus" 0 "Unary increment or decrement operator used.";
     Bitwise "no-bitwise" 0 "Unexpected use of bitwise operator.";
-    Ternary "no-ternary" 0 "Unexpected use of ternary operator.";
+    Ternary "no-ternary" 0 "Unexpected use of ternary expression";
     Undefined "no-undefined" 0 "Unexpected use of `undefined`";
     ReturnAssign "no-return-assign" 0 "Return statement should not contain assignment.";
     ParameterAssign "no-param-reassign" 0 "Assignment to function parameter.";
@@ -166,6 +166,41 @@ rules! {
     Radix "radix" 0 "Missing radix parameter.";
     AssignmentOp "operator-assignment" 0 "Use an assignment operator.";
     NoElse "no-else-return" 0 "Unnecessary `else` after `return`.";
+    CallbackReturn "node/callback-return" 0 "Expected return with your callback function.";
+    ExportsStyle "node/exports-style" 0 "Unexpected access to `exports`.";
+    GlobalRequire "node/global-require" 0 "Unexpected require().";
+    HandleErr "node/handle-callback-err" 0 "Expected error to be handled.";
+    ExportsAssign "node/no-exports-assign" 0 "Unexpected assignment to 'exports'.";
+    MixedRequires "node/no-mixed-requires" 0 "Do not mix 'require' and other declarations.";
+    NewRequire "node/no-new-require" 0 "Unexpected use of `new` operator with `require`";
+    PathConcat "node/no-path-concat" 0 "Use `path.join()` or `path.resolve()` instead of string concatenation";
+    ProcessEnv "node/no-process-env" 0 "Disallowed usage of `process.env`.";
+    SyncMethod "node/no-sync" 0 "Unexpected sync method.";
+    TopAwait "node/no-top-level-await" 0 "Top-level `await` prevents this module from being loaded with `require(esm)`.";
+    AlwaysReturn "promise/always-return" 0 "Each then() should return a value or throw";
+    AvoidNew "promise/avoid-new" 0 "Avoid creating new promises";
+    CatchOrReturn "promise/catch-or-return" 0 "Expected `catch` or `return`.";
+    NoCallbackInPromise "promise/no-callback-in-promise" 0 "Avoid calling back inside of a promise";
+    MultipleResolved "promise/no-multiple-resolved" 0 "Promise should not be resolved multiple times.";
+    NoNesting "promise/no-nesting" 0 "Avoid nesting promises.";
+    NewStatics "promise/no-new-statics" 0 "Do not use new on Promise statics.";
+    PromiseInCallback "promise/no-promise-in-callback" 0 "Avoid using promises inside of callbacks.";
+    ReturnFinally "promise/no-return-in-finally" 0 "Don't return in a finally callback";
+    ReturnWrap "promise/no-return-wrap" 0 "Avoid wrapping return values in Promise.resolve";
+    ParamNames "promise/param-names" 0 "Invalid Promise constructor parameter.";
+    AwaitCallbacks "promise/prefer-await-to-callbacks" 0 "Prefer `async`/`await` to the callback pattern";
+    AwaitThen "promise/prefer-await-to-then" 0 "Prefer await to then()/catch()/finally()";
+    PreferCatch "promise/prefer-catch" 0 "Prefer `catch` to `then(a, b)` or `then(null, b)`";
+    SpecOnly "promise/spec-only" 0 "Avoid using non-standard Promise methods.";
+    ValidParams "promise/valid-params" 0 "Incorrect number of Promise arguments.";
+    ApproxConstant "oxc/approx-constant" 0 "Approximate mathematical constant.";
+    BadBitwise "oxc/bad-bitwise-operator" 0 "Bad bitwise operator";
+    Misrefactored "oxc/misrefactored-assign-op" 0 "Misrefactored assign op. Variable appears on both sides of an assignment operation";
+    NoAsync "oxc/no-async-await" 0 "async is not allowed";
+    ConstEnum "oxc/no-const-enum" 0 "Unexpected const enum";
+    NoChaining "oxc/no-optional-chaining" 0 "Optional chaining is not allowed.";
+    RestProperties "oxc/no-rest-spread-properties" 0 "Object rest or spread properties are not allowed.";
+    ExportThis "oxc/no-this-in-exported-function" 0 "`this` should not be used in exported functions";
 }
 use Rule::*;
 impl Rule {
@@ -187,30 +222,43 @@ impl Rule {
             | UnnecessaryAwait | SinglePromise | SetSize | EnumDup | AsConst | AssertChain
             | GetterReturn | Thenable | FallbackSpread | UselessSpread | NewArray | DoubleBang
             | ThisAlias | WrapperType | DupAttr | ReactKey | TestOnly | SkipTest | DoubleComp
-            | Erasing | MissingThrow => "correctness",
+            | Erasing | MissingThrow | NoCallbackInPromise | NewStatics | ValidParams => {
+                "correctness"
+            }
             Console | Alert | Empty | Any | Var | Proto | NotNull | NoVoid | Increment
-            | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn => {
+            | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn
+            | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
+            | SpecOnly | BadBitwise | NoAsync | ConstEnum | NoChaining | RestProperties => {
                 "restriction"
             }
             PreferConst | FunctionConstructor | StringTemplate | Ternary | ReturnAssign
             | NoLabels | ExtraSemi | NoContinue | NoScriptUrl | NoMultiAssign | NoNested
             | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
-            | Exponent | AssignmentOp => "style",
+            | Exponent | AssignmentOp | CallbackReturn | ExportsStyle | GlobalRequire
+            | MixedRequires | SyncMethod | AvoidNew | NoNesting | ReturnWrap | ParamNames
+            | AwaitCallbacks | AwaitThen | PreferCatch => "style",
             SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
             | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
             | NoElse => "pedantic",
-            Undef => "nursery",
-            NoNew | NoConcat | NoBoolTernary => "suspicious",
+            Undef | ReturnFinally => "nursery",
+            NoNew | NoConcat | NoBoolTernary | ExportsAssign | AlwaysReturn | MultipleResolved
+            | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis => "suspicious",
         }
     }
     pub fn fix_kind(self) -> &'static str {
         match self {
             Debugger => "fixable_suggestion",
+            ExportsAssign | NewStatics => "fixable_fix",
+            BadBitwise | Misrefactored | ApproxConstant | PreferCatch | NoEmptyFn => {
+                "conditional_suggestion"
+            }
             Console => "conditional_suggestion",
             ExtraBool => "conditional_safe_fix_or_suggestion",
-            Eq => "conditional_dangerous_fix",
-            RedundantRename | Namespace | EmptyExport | UnneededEscape | WrapperType
-            | DoubleBang | AsConst | PreferConst | NoReturn | Shorthand => "conditional_fix",
+            Eq | Radix => "conditional_dangerous_fix",
+            ConstEnum | RedundantRename | Namespace | EmptyExport | UnneededEscape
+            | WrapperType | DoubleBang | AsConst | PreferConst | NoReturn | Shorthand => {
+                "conditional_fix"
+            }
             _ => "none",
         }
     }
@@ -424,7 +472,21 @@ impl Checks<'_, '_> {
                         self.warn(Erasing, f.span(i.saturating_sub(1), i + 2))
                     }
                 }
-                "?" if !f.ts => self.one(Ternary, i),
+                "?" if i > 0 && !matches!(a, ":" | "," | ")" | ";" | "." | "") => {
+                    let start = super::constants::before(f, i);
+                    if start < i {
+                        if self.level(Ternary) != 0 {
+                            self.warn(
+                                Ternary,
+                                f.span(
+                                    start,
+                                    f.until(i + 1, f.t.len(), &[";", ",", "}", ")", "]"]),
+                                ),
+                            );
+                        }
+                        self.condition(start, i, false)
+                    }
+                }
                 "with" if a == "(" => self.one(With, i),
                 "throw"
                     if f.t
@@ -659,7 +721,7 @@ impl Checks<'_, '_> {
                 _ => {}
             }
         }
-        if self.opts.levels[NoContinue as usize..]
+        if self.opts.levels[NoContinue as usize..=NoElse as usize]
             .iter()
             .any(|v| matches!(v, Some(1 | 2)))
         {
@@ -836,14 +898,6 @@ impl Checks<'_, '_> {
             self.constant_comparison(i);
             self.equal_operator(i)
         }
-        if l == "NaN" || r == "NaN" || r == "Number" && f.at(i + 2) == "." && f.at(i + 3) == "NaN" {
-            let end = if r == "Number" && f.at(i + 3) == "NaN" {
-                i + 4
-            } else {
-                i + 2
-            };
-            self.warn(Nan, f.t[if l == "NaN" { left } else { end - 1 }].range())
-        }
         if l == "0" && f.prev(left) == "-" || r == "-" && f.at(i + 2) == "0" {
             self.emit(
                 NegZero,
@@ -963,6 +1017,9 @@ impl Checks<'_, '_> {
             "for" => {
                 let cond = f.until(n, end, &[";"]) + 1;
                 let step = f.until(cond, end, &[";"]) + 1;
+                if cond < step - 1 && step <= end {
+                    self.condition(cond, step - 1, true)
+                }
                 if step >= end {
                     return;
                 }
@@ -1002,10 +1059,6 @@ impl Checks<'_, '_> {
                 }
             }
             "if" | "while" if n < end => {
-                let assign = f.until(n, end, &["="]);
-                if assign < end {
-                    self.one(CondAssign, assign)
-                }
                 self.condition(n, end, f.at(i) == "while");
                 if f.prev(i) == "else" && f.at(i.wrapping_sub(2)) == "}" {
                     let open = f.t[i - 2].pair;

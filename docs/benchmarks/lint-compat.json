@@ -269,46 +269,11 @@
     "nextjs/no-title-in-document-head",
     "nextjs/no-typos",
     "nextjs/no-unwanted-polyfillio",
-    "node/callback-return",
-    "node/exports-style",
-    "node/global-require",
-    "node/handle-callback-err",
-    "node/no-exports-assign",
-    "node/no-mixed-requires",
-    "node/no-new-require",
-    "node/no-path-concat",
-    "node/no-process-env",
-    "node/no-sync",
-    "node/no-top-level-await",
-    "oxc/approx-constant",
-    "oxc/bad-bitwise-operator",
     "oxc/branches-sharing-code",
-    "oxc/misrefactored-assign-op",
     "oxc/no-accumulating-spread",
-    "oxc/no-async-await",
     "oxc/no-async-endpoint-handlers",
     "oxc/no-barrel-file",
-    "oxc/no-const-enum",
     "oxc/no-map-spread",
-    "oxc/no-optional-chaining",
-    "oxc/no-rest-spread-properties",
-    "oxc/no-this-in-exported-function",
-    "promise/always-return",
-    "promise/avoid-new",
-    "promise/catch-or-return",
-    "promise/no-callback-in-promise",
-    "promise/no-multiple-resolved",
-    "promise/no-nesting",
-    "promise/no-new-statics",
-    "promise/no-promise-in-callback",
-    "promise/no-return-in-finally",
-    "promise/no-return-wrap",
-    "promise/param-names",
-    "promise/prefer-await-to-callbacks",
-    "promise/prefer-await-to-then",
-    "promise/prefer-catch",
-    "promise/spec-only",
-    "promise/valid-params",
     "react/button-has-type",
     "react/capitalized-calls",
     "react/checked-requires-onchange-or-readonly",
@@ -756,20 +721,20 @@
     "eslint/default-case": {
       "diagnostic_different": 9,
       "diagnostic_equal": 7,
-      "skipped_dynamic_or_configured": 8
+      "failed_to_run": 8
     },
     "eslint/default-case-last": {
       "diagnostic_equal": 37
     },
     "eslint/default-param-last": {
-      "diagnostic_equal": 36,
-      "skipped_reference_parse_or_other": 58
+      "diagnostic_different": 6,
+      "diagnostic_equal": 84,
+      "skipped_reference_parse_or_other": 4
     },
     "eslint/eqeqeq": {
-      "diagnostic_equal": 10,
+      "diagnostic_equal": 39,
       "fix_different": 1,
-      "fix_equal": 6,
-      "skipped_dynamic_or_configured": 29
+      "fix_equal": 6
     },
     "eslint/for-direction": {
       "diagnostic_different": 7,
@@ -780,34 +745,31 @@
     "eslint/getter-return": {
       "diagnostic_different": 17,
       "diagnostic_equal": 55,
-      "skipped_dynamic_or_configured": 23,
+      "failed_to_run": 23,
       "skipped_reference_parse_or_other": 1
     },
     "eslint/max-params": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 17,
-      "skipped_dynamic_or_configured": 46,
-      "skipped_reference_parse_or_other": 10
+      "diagnostic_different": 18,
+      "diagnostic_equal": 39,
+      "failed_to_run": 18
     },
     "eslint/no-alert": {
       "diagnostic_different": 30,
       "diagnostic_equal": 9
     },
     "eslint/no-array-constructor": {
-      "diagnostic_different": 32,
-      "diagnostic_equal": 26,
-      "skipped_dynamic_or_configured": 30,
-      "skipped_reference_parse_or_other": 6
+      "diagnostic_different": 33,
+      "diagnostic_equal": 31,
+      "skipped_dynamic_or_configured": 30
     },
     "eslint/no-async-promise-executor": {
-      "diagnostic_different": 5,
-      "diagnostic_equal": 7,
-      "skipped_reference_parse_or_other": 2
+      "diagnostic_different": 6,
+      "diagnostic_equal": 8
     },
     "eslint/no-bitwise": {
       "diagnostic_different": 14,
       "diagnostic_equal": 10,
-      "skipped_dynamic_or_configured": 4
+      "failed_to_run": 4
     },
     "eslint/no-caller": {
       "diagnostic_equal": 6
@@ -817,62 +779,56 @@
       "diagnostic_equal": 23
     },
     "eslint/no-compare-neg-zero": {
-      "diagnostic_different": 4,
-      "diagnostic_equal": 64,
-      "fix_different": 23,
-      "fix_equal": 3,
-      "skipped_reference_parse_or_other": 5
+      "diagnostic_different": 5,
+      "diagnostic_equal": 65,
+      "fix_different": 26,
+      "fix_equal": 3
     },
     "eslint/no-cond-assign": {
-      "diagnostic_different": 3,
-      "diagnostic_equal": 21,
-      "skipped_dynamic_or_configured": 35
+      "diagnostic_equal": 59
     },
     "eslint/no-console": {
-      "diagnostic_different": 4,
-      "diagnostic_equal": 12,
-      "fix_equal": 34,
-      "skipped_dynamic_or_configured": 24
+      "diagnostic_different": 7,
+      "diagnostic_equal": 33,
+      "fix_equal": 34
     },
     "eslint/no-const-assign": {
       "diagnostic_different": 6,
-      "diagnostic_equal": 33,
-      "skipped_reference_parse_or_other": 8
+      "diagnostic_equal": 34,
+      "skipped_reference_parse_or_other": 7
     },
     "eslint/no-constant-binary-expression": {
       "diagnostic_different": 22,
       "diagnostic_equal": 240
     },
     "eslint/no-constant-condition": {
-      "diagnostic_different": 99,
-      "diagnostic_equal": 181,
-      "skipped_dynamic_or_configured": 26
+      "diagnostic_different": 92,
+      "diagnostic_equal": 214
     },
     "eslint/no-constructor-return": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 18
+      "diagnostic_different": 1,
+      "diagnostic_equal": 19
     },
     "eslint/no-continue": {
       "diagnostic_equal": 6
     },
     "eslint/no-control-regex": {
-      "diagnostic_different": 47,
+      "diagnostic_different": 48,
       "diagnostic_equal": 70,
-      "skipped_dynamic_or_configured": 14,
-      "skipped_reference_parse_or_other": 1
+      "skipped_dynamic_or_configured": 14
     },
     "eslint/no-debugger": {
       "diagnostic_equal": 2,
-      "fix_equal": 9
+      "fix_equal": 8,
+      "skipped_reference_parse_or_other": 1
     },
     "eslint/no-delete-var": {
       "diagnostic_different": 2,
       "diagnostic_equal": 3
     },
     "eslint/no-dupe-class-members": {
-      "diagnostic_different": 33,
-      "diagnostic_equal": 46,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_equal": 39,
+      "skipped_reference_parse_or_other": 41
     },
     "eslint/no-dupe-else-if": {
       "diagnostic_different": 41,
@@ -887,40 +843,37 @@
       "diagnostic_equal": 17
     },
     "eslint/no-duplicate-imports": {
-      "diagnostic_different": 9,
-      "diagnostic_equal": 14,
-      "skipped_dynamic_or_configured": 77,
-      "skipped_reference_parse_or_other": 17
+      "diagnostic_different": 16,
+      "diagnostic_equal": 24,
+      "failed_to_run": 77
     },
     "eslint/no-else-return": {
-      "diagnostic_different": 20,
-      "diagnostic_equal": 63,
+      "diagnostic_different": 18,
+      "diagnostic_equal": 65,
+      "failed_to_run": 13,
       "fix_different": 38,
       "fix_equal": 3,
-      "skipped_dynamic_or_configured": 15
+      "skipped_dynamic_or_configured": 2
     },
     "eslint/no-empty": {
       "diagnostic_different": 9,
       "diagnostic_equal": 20,
+      "failed_to_run": 8,
       "fix_different": 24,
-      "skipped_dynamic_or_configured": 9
+      "skipped_dynamic_or_configured": 1
     },
     "eslint/no-empty-character-class": {
       "diagnostic_different": 8,
       "diagnostic_equal": 33
     },
     "eslint/no-empty-function": {
-      "diagnostic_different": 8,
-      "diagnostic_equal": 10,
-      "fix_different": 13,
-      "fix_equal": 3,
-      "skipped_dynamic_or_configured": 136,
-      "skipped_reference_parse_or_other": 98
+      "diagnostic_equal": 249,
+      "fix_equal": 19
     },
     "eslint/no-empty-pattern": {
       "diagnostic_different": 14,
       "diagnostic_equal": 12,
-      "skipped_dynamic_or_configured": 16
+      "failed_to_run": 16
     },
     "eslint/no-empty-static-block": {
       "diagnostic_equal": 8,
@@ -931,51 +884,47 @@
       "fix_equal": 3
     },
     "eslint/no-eval": {
-      "diagnostic_different": 1,
+      "diagnostic_different": 3,
       "diagnostic_equal": 34,
-      "skipped_dynamic_or_configured": 79,
-      "skipped_reference_parse_or_other": 2
+      "skipped_dynamic_or_configured": 79
     },
     "eslint/no-ex-assign": {
       "diagnostic_different": 1,
       "diagnostic_equal": 7
     },
     "eslint/no-extra-boolean-cast": {
-      "diagnostic_different": 13,
-      "diagnostic_equal": 225,
-      "fix_different": 32,
-      "fix_equal": 170,
-      "skipped_dynamic_or_configured": 444,
-      "skipped_reference_parse_or_other": 2
+      "diagnostic_different": 52,
+      "diagnostic_equal": 447,
+      "fix_different": 77,
+      "fix_equal": 310
     },
     "eslint/no-fallthrough": {
       "diagnostic_different": 43,
-      "diagnostic_equal": 42,
-      "skipped_dynamic_or_configured": 20,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_equal": 43,
+      "failed_to_run": 20
     },
     "eslint/no-func-assign": {
       "diagnostic_equal": 16
     },
     "eslint/no-global-assign": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 8,
-      "skipped_dynamic_or_configured": 6
+      "diagnostic_different": 5,
+      "diagnostic_equal": 10,
+      "failed_to_run": 1
     },
     "eslint/no-import-assign": {
       "diagnostic_different": 35,
       "diagnostic_equal": 86
     },
     "eslint/no-invalid-regexp": {
-      "diagnostic_different": 25,
-      "diagnostic_equal": 68,
-      "skipped_dynamic_or_configured": 33,
-      "skipped_reference_parse_or_other": 3
+      "diagnostic_different": 27,
+      "diagnostic_equal": 69,
+      "failed_to_run": 33
     },
     "eslint/no-irregular-whitespace": {
       "diagnostic_different": 18,
       "diagnostic_equal": 130,
-      "skipped_dynamic_or_configured": 73
+      "failed_to_run": 44,
+      "skipped_dynamic_or_configured": 29
     },
     "eslint/no-iterator": {
       "diagnostic_different": 5,
@@ -986,7 +935,7 @@
     "eslint/no-labels": {
       "diagnostic_different": 9,
       "diagnostic_equal": 4,
-      "skipped_dynamic_or_configured": 16
+      "failed_to_run": 16
     },
     "eslint/no-loss-of-precision": {
       "diagnostic_equal": 159
@@ -994,21 +943,18 @@
     "eslint/no-misleading-character-class": {
       "diagnostic_different": 138,
       "diagnostic_equal": 59,
-      "fix_different": 35,
-      "fix_equal": 6,
-      "skipped_dynamic_or_configured": 24,
-      "skipped_reference_parse_or_other": 1
+      "failed_to_run": 24,
+      "fix_different": 36,
+      "fix_equal": 6
     },
     "eslint/no-multi-assign": {
-      "diagnostic_different": 5,
+      "diagnostic_different": 6,
       "diagnostic_equal": 22,
-      "skipped_dynamic_or_configured": 7,
-      "skipped_reference_parse_or_other": 1
+      "failed_to_run": 7
     },
     "eslint/no-nested-ternary": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 13,
-      "skipped_reference_parse_or_other": 8
+      "diagnostic_different": 6,
+      "diagnostic_equal": 17
     },
     "eslint/no-new": {
       "diagnostic_different": 2,
@@ -1033,26 +979,25 @@
       "skipped_reference_parse_or_other": 1
     },
     "eslint/no-obj-calls": {
-      "diagnostic_different": 23,
+      "diagnostic_different": 24,
       "diagnostic_equal": 62,
-      "skipped_dynamic_or_configured": 4
+      "skipped_dynamic_or_configured": 3
     },
     "eslint/no-object-constructor": {
-      "diagnostic_different": 1,
-      "diagnostic_equal": 47,
-      "skipped_dynamic_or_configured": 1
+      "diagnostic_different": 2,
+      "diagnostic_equal": 46,
+      "skipped_reference_parse_or_other": 1
     },
     "eslint/no-param-reassign": {
       "diagnostic_different": 33,
       "diagnostic_equal": 15,
-      "skipped_dynamic_or_configured": 62
+      "failed_to_run": 62
     },
     "eslint/no-plusplus": {
       "diagnostic_different": 6,
       "diagnostic_equal": 3,
-      "fix_different": 15,
-      "skipped_dynamic_or_configured": 26,
-      "skipped_reference_parse_or_other": 1
+      "failed_to_run": 26,
+      "fix_different": 16
     },
     "eslint/no-proto": {
       "diagnostic_different": 4,
@@ -1065,7 +1010,7 @@
     "eslint/no-return-assign": {
       "diagnostic_different": 11,
       "diagnostic_equal": 9,
-      "skipped_dynamic_or_configured": 15
+      "failed_to_run": 15
     },
     "eslint/no-script-url": {
       "diagnostic_different": 2,
@@ -1074,7 +1019,7 @@
     "eslint/no-self-assign": {
       "diagnostic_different": 38,
       "diagnostic_equal": 42,
-      "skipped_dynamic_or_configured": 22
+      "failed_to_run": 22
     },
     "eslint/no-self-compare": {
       "diagnostic_different": 18,
@@ -1082,14 +1027,12 @@
     },
     "eslint/no-setter-return": {
       "diagnostic_different": 47,
-      "diagnostic_equal": 131,
-      "skipped_dynamic_or_configured": 2
+      "diagnostic_equal": 133
     },
     "eslint/no-shadow-restricted-names": {
       "diagnostic_different": 21,
-      "diagnostic_equal": 18,
-      "skipped_dynamic_or_configured": 3,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_equal": 19,
+      "failed_to_run": 3
     },
     "eslint/no-sparse-arrays": {
       "diagnostic_different": 5,
@@ -1100,45 +1043,37 @@
       "diagnostic_equal": 15
     },
     "eslint/no-ternary": {
-      "diagnostic_different": 3,
-      "diagnostic_equal": 4
+      "diagnostic_equal": 7
     },
     "eslint/no-this-before-super": {
       "diagnostic_different": 21,
       "diagnostic_equal": 44
     },
     "eslint/no-throw-literal": {
-      "diagnostic_different": 19,
-      "diagnostic_equal": 33,
-      "fix_different": 2,
-      "skipped_reference_parse_or_other": 18
+      "diagnostic_different": 21,
+      "diagnostic_equal": 48,
+      "fix_different": 3
     },
     "eslint/no-unassigned-vars": {
-      "diagnostic_different": 1,
-      "diagnostic_equal": 19,
-      "skipped_reference_parse_or_other": 14
+      "diagnostic_different": 4,
+      "diagnostic_equal": 25,
+      "skipped_reference_parse_or_other": 5
     },
     "eslint/no-undef": {
-      "diagnostic_different": 35,
-      "diagnostic_equal": 49,
-      "skipped_dynamic_or_configured": 19,
-      "skipped_reference_parse_or_other": 8
+      "diagnostic_different": 37,
+      "diagnostic_equal": 74
     },
     "eslint/no-undefined": {
       "diagnostic_different": 10,
       "diagnostic_equal": 43
     },
     "eslint/no-unneeded-ternary": {
-      "diagnostic_different": 12,
-      "diagnostic_equal": 15,
-      "fix_different": 15,
-      "fix_equal": 2,
-      "skipped_dynamic_or_configured": 38,
-      "skipped_reference_parse_or_other": 3
+      "diagnostic_equal": 48,
+      "fix_equal": 37
     },
     "eslint/no-unreachable": {
-      "diagnostic_different": 15,
-      "diagnostic_equal": 60
+      "diagnostic_different": 14,
+      "diagnostic_equal": 61
     },
     "eslint/no-unsafe-finally": {
       "diagnostic_different": 7,
@@ -1147,23 +1082,21 @@
     },
     "eslint/no-unsafe-negation": {
       "diagnostic_different": 2,
-      "diagnostic_equal": 18,
+      "diagnostic_equal": 19,
+      "failed_to_run": 17,
       "fix_different": 3,
-      "fix_equal": 7,
-      "skipped_dynamic_or_configured": 17,
-      "skipped_reference_parse_or_other": 1
+      "fix_equal": 7
     },
     "eslint/no-unsafe-optional-chaining": {
-      "diagnostic_different": 16,
-      "diagnostic_equal": 59,
-      "skipped_dynamic_or_configured": 3,
-      "skipped_reference_parse_or_other": 4
+      "diagnostic_different": 14,
+      "diagnostic_equal": 63,
+      "failed_to_run": 3,
+      "skipped_reference_parse_or_other": 2
     },
     "eslint/no-unused-expressions": {
-      "diagnostic_different": 37,
-      "diagnostic_equal": 34,
-      "skipped_dynamic_or_configured": 31,
-      "skipped_reference_parse_or_other": 14
+      "diagnostic_different": 44,
+      "diagnostic_equal": 41,
+      "failed_to_run": 31
     },
     "eslint/no-unused-labels": {
       "diagnostic_different": 15,
@@ -1172,16 +1105,15 @@
     },
     "eslint/no-unused-private-class-members": {
       "diagnostic_different": 18,
-      "diagnostic_equal": 64,
-      "skipped_reference_parse_or_other": 10
+      "diagnostic_equal": 74
     },
     "eslint/no-unused-vars": {
-      "diagnostic_different": 221,
-      "diagnostic_equal": 381,
-      "fix_different": 1,
+      "diagnostic_different": 317,
+      "diagnostic_equal": 666,
+      "failed_to_run": 106,
       "fix_equal": 23,
-      "skipped_dynamic_or_configured": 386,
-      "skipped_reference_parse_or_other": 283
+      "skipped_dynamic_or_configured": 167,
+      "skipped_reference_parse_or_other": 16
     },
     "eslint/no-useless-backreference": {
       "diagnostic_different": 56,
@@ -1198,81 +1130,79 @@
     "eslint/no-useless-escape": {
       "diagnostic_different": 85,
       "diagnostic_equal": 159,
-      "skipped_dynamic_or_configured": 53
+      "failed_to_run": 53
     },
     "eslint/no-useless-rename": {
       "diagnostic_different": 26,
-      "diagnostic_equal": 126,
+      "diagnostic_equal": 138,
       "fix_different": 22,
-      "fix_equal": 77,
-      "skipped_dynamic_or_configured": 12,
-      "skipped_reference_parse_or_other": 1
+      "fix_equal": 78
     },
     "eslint/no-useless-return": {
-      "diagnostic_different": 24,
-      "diagnostic_equal": 49
+      "diagnostic_different": 23,
+      "diagnostic_equal": 49,
+      "skipped_reference_parse_or_other": 1
     },
     "eslint/no-var": {
-      "diagnostic_equal": 44,
-      "fix_different": 10,
-      "fix_equal": 80,
-      "skipped_reference_parse_or_other": 6
+      "diagnostic_different": 3,
+      "diagnostic_equal": 43,
+      "fix_different": 34,
+      "fix_equal": 57,
+      "skipped_reference_parse_or_other": 3
     },
     "eslint/no-void": {
       "diagnostic_different": 4,
       "diagnostic_equal": 4,
-      "fix_different": 7,
-      "skipped_dynamic_or_configured": 9
+      "failed_to_run": 9,
+      "fix_different": 7
     },
     "eslint/no-with": {
       "diagnostic_different": 1,
-      "diagnostic_equal": 11
+      "diagnostic_equal": 10,
+      "skipped_reference_parse_or_other": 1
     },
     "eslint/object-shorthand": {
       "diagnostic_different": 46,
       "diagnostic_equal": 63,
+      "failed_to_run": 246,
       "fix_different": 29,
-      "fix_equal": 8,
-      "skipped_dynamic_or_configured": 246
+      "fix_equal": 8
     },
     "eslint/operator-assignment": {
-      "diagnostic_different": 16,
-      "diagnostic_equal": 48,
-      "fix_different": 18,
-      "skipped_dynamic_or_configured": 91
+      "diagnostic_different": 21,
+      "diagnostic_equal": 101,
+      "fix_different": 23,
+      "fix_equal": 28
     },
     "eslint/prefer-const": {
-      "diagnostic_different": 59,
-      "diagnostic_equal": 90,
-      "fix_different": 25,
+      "diagnostic_different": 65,
+      "diagnostic_equal": 104,
+      "failed_to_run": 69,
+      "fix_different": 29,
       "fix_equal": 13,
-      "skipped_dynamic_or_configured": 73,
-      "skipped_reference_parse_or_other": 28
+      "skipped_reference_parse_or_other": 8
     },
     "eslint/prefer-exponentiation-operator": {
       "diagnostic_different": 8,
-      "diagnostic_equal": 33,
-      "fix_different": 59,
-      "skipped_reference_parse_or_other": 12
+      "diagnostic_equal": 39,
+      "fix_different": 65
     },
     "eslint/radix": {
-      "diagnostic_different": 27,
-      "diagnostic_equal": 36,
-      "skipped_dynamic_or_configured": 30
+      "diagnostic_equal": 78,
+      "fix_equal": 15
     },
     "eslint/require-yield": {
       "diagnostic_different": 7,
       "diagnostic_equal": 19
     },
     "eslint/use-isnan": {
-      "diagnostic_different": 43,
-      "diagnostic_equal": 43,
-      "skipped_dynamic_or_configured": 138
+      "diagnostic_equal": 224
     },
     "eslint/valid-typeof": {
       "diagnostic_different": 12,
       "diagnostic_equal": 46,
-      "skipped_dynamic_or_configured": 18
+      "failed_to_run": 16,
+      "skipped_dynamic_or_configured": 2
     },
     "jest/no-disabled-tests": {
       "diagnostic_different": 4,
@@ -1283,24 +1213,65 @@
       "diagnostic_equal": 31,
       "skipped_dynamic_or_configured": 3
     },
+    "node/callback-return": {
+      "diagnostic_equal": 80
+    },
+    "node/exports-style": {
+      "diagnostic_equal": 48
+    },
+    "node/global-require": {
+      "diagnostic_equal": 25
+    },
+    "node/handle-callback-err": {
+      "diagnostic_equal": 45
+    },
+    "node/no-exports-assign": {
+      "diagnostic_equal": 7,
+      "fix_equal": 1
+    },
+    "node/no-mixed-requires": {
+      "diagnostic_equal": 27
+    },
+    "node/no-new-require": {
+      "diagnostic_equal": 6
+    },
+    "node/no-path-concat": {
+      "diagnostic_equal": 27
+    },
+    "node/no-process-env": {
+      "diagnostic_equal": 20
+    },
+    "node/no-sync": {
+      "diagnostic_equal": 23
+    },
+    "node/no-top-level-await": {
+      "diagnostic_equal": 24
+    },
+    "oxc/approx-constant": {
+      "diagnostic_equal": 25,
+      "fix_equal": 12
+    },
     "oxc/bad-array-method-on-arguments": {
-      "diagnostic_different": 40,
-      "diagnostic_equal": 41,
-      "skipped_reference_parse_or_other": 3
+      "diagnostic_different": 43,
+      "diagnostic_equal": 41
+    },
+    "oxc/bad-bitwise-operator": {
+      "diagnostic_different": 3,
+      "diagnostic_equal": 48,
+      "fix_different": 3,
+      "fix_equal": 41
     },
     "oxc/bad-char-at-comparison": {
-      "diagnostic_different": 12,
-      "diagnostic_equal": 16,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_different": 13,
+      "diagnostic_equal": 16
     },
     "oxc/bad-comparison-sequence": {
-      "diagnostic_different": 19,
-      "diagnostic_equal": 50
+      "diagnostic_different": 35,
+      "diagnostic_equal": 34
     },
     "oxc/bad-match-all-arg": {
-      "diagnostic_different": 19,
-      "diagnostic_equal": 25,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_different": 20,
+      "diagnostic_equal": 25
     },
     "oxc/bad-min-max-func": {
       "diagnostic_different": 6,
@@ -1315,9 +1286,8 @@
       "diagnostic_equal": 18
     },
     "oxc/const-comparisons": {
-      "diagnostic_different": 36,
-      "diagnostic_equal": 33,
-      "skipped_reference_parse_or_other": 2
+      "diagnostic_different": 38,
+      "diagnostic_equal": 33
     },
     "oxc/double-comparisons": {
       "diagnostic_different": 16,
@@ -1326,21 +1296,39 @@
       "fix_equal": 5
     },
     "oxc/erasing-op": {
-      "diagnostic_different": 8,
-      "diagnostic_equal": 17,
+      "diagnostic_different": 12,
+      "diagnostic_equal": 18,
       "fix_different": 3,
-      "fix_equal": 2,
-      "skipped_reference_parse_or_other": 5
+      "fix_equal": 2
+    },
+    "oxc/misrefactored-assign-op": {
+      "diagnostic_equal": 24,
+      "fix_equal": 11
     },
     "oxc/missing-throw": {
       "diagnostic_different": 2,
       "diagnostic_equal": 3,
       "fix_different": 2
     },
+    "oxc/no-async-await": {
+      "diagnostic_equal": 21
+    },
+    "oxc/no-const-enum": {
+      "diagnostic_equal": 2,
+      "fix_equal": 3
+    },
+    "oxc/no-optional-chaining": {
+      "diagnostic_equal": 16
+    },
+    "oxc/no-rest-spread-properties": {
+      "diagnostic_equal": 12
+    },
+    "oxc/no-this-in-exported-function": {
+      "diagnostic_equal": 45
+    },
     "oxc/number-arg-out-of-range": {
       "diagnostic_different": 7,
-      "diagnostic_equal": 13,
-      "skipped_reference_parse_or_other": 1
+      "diagnostic_equal": 14
     },
     "oxc/only-used-in-recursion": {
       "diagnostic_different": 10,
@@ -1353,11 +1341,61 @@
       "diagnostic_different": 1,
       "diagnostic_equal": 8
     },
+    "promise/always-return": {
+      "diagnostic_equal": 74
+    },
+    "promise/avoid-new": {
+      "diagnostic_equal": 11
+    },
+    "promise/catch-or-return": {
+      "diagnostic_equal": 95
+    },
+    "promise/no-callback-in-promise": {
+      "diagnostic_equal": 40
+    },
+    "promise/no-multiple-resolved": {
+      "diagnostic_equal": 38
+    },
+    "promise/no-nesting": {
+      "diagnostic_equal": 42
+    },
+    "promise/no-new-statics": {
+      "diagnostic_equal": 15,
+      "fix_equal": 6
+    },
+    "promise/no-promise-in-callback": {
+      "diagnostic_equal": 30
+    },
+    "promise/no-return-in-finally": {
+      "diagnostic_equal": 9
+    },
+    "promise/no-return-wrap": {
+      "diagnostic_equal": 72
+    },
+    "promise/param-names": {
+      "diagnostic_equal": 16
+    },
+    "promise/prefer-await-to-callbacks": {
+      "diagnostic_equal": 35
+    },
+    "promise/prefer-await-to-then": {
+      "diagnostic_equal": 30
+    },
+    "promise/prefer-catch": {
+      "diagnostic_equal": 35,
+      "fix_equal": 18
+    },
+    "promise/spec-only": {
+      "diagnostic_equal": 20
+    },
+    "promise/valid-params": {
+      "diagnostic_equal": 59
+    },
     "react/jsx-key": {
       "diagnostic_different": 31,
-      "diagnostic_equal": 31,
-      "skipped_dynamic_or_configured": 20,
-      "skipped_reference_parse_or_other": 3
+      "diagnostic_equal": 34,
+      "failed_to_run": 15,
+      "skipped_dynamic_or_configured": 5
     },
     "react/jsx-no-duplicate-props": {
       "diagnostic_different": 9,
@@ -1366,8 +1404,8 @@
     "typescript/ban-ts-comment": {
       "diagnostic_different": 13,
       "diagnostic_equal": 16,
-      "fix_different": 5,
-      "skipped_dynamic_or_configured": 76
+      "failed_to_run": 76,
+      "fix_different": 5
     },
     "typescript/no-duplicate-enum-values": {
       "diagnostic_different": 8,
@@ -1377,8 +1415,8 @@
     "typescript/no-explicit-any": {
       "diagnostic_different": 38,
       "diagnostic_equal": 31,
-      "fix_different": 1,
-      "skipped_dynamic_or_configured": 46
+      "failed_to_run": 46,
+      "fix_different": 1
     },
     "typescript/no-extra-non-null-assertion": {
       "diagnostic_different": 7,
@@ -1387,8 +1425,8 @@
       "fix_equal": 2
     },
     "typescript/no-misused-new": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 12,
+      "diagnostic_different": 4,
+      "diagnostic_equal": 10,
       "skipped_reference_parse_or_other": 5
     },
     "typescript/no-non-null-asserted-optional-chain": {
@@ -1405,7 +1443,8 @@
     "typescript/no-this-alias": {
       "diagnostic_different": 4,
       "diagnostic_equal": 9,
-      "skipped_dynamic_or_configured": 12
+      "failed_to_run": 8,
+      "skipped_dynamic_or_configured": 4
     },
     "typescript/no-unnecessary-parameter-property-assignment": {
       "diagnostic_different": 35,
@@ -1442,22 +1481,21 @@
     "typescript/triple-slash-reference": {
       "diagnostic_different": 8,
       "diagnostic_equal": 3,
-      "skipped_dynamic_or_configured": 21
+      "failed_to_run": 21
     },
     "unicorn/no-await-in-promise-methods": {
-      "diagnostic_different": 31,
-      "diagnostic_equal": 45,
-      "fix_different": 6,
-      "fix_equal": 10
+      "diagnostic_different": 29,
+      "diagnostic_equal": 47,
+      "fix_different": 4,
+      "fix_equal": 12
     },
     "unicorn/no-empty-file": {
       "diagnostic_different": 22,
       "diagnostic_equal": 19
     },
     "unicorn/no-invalid-fetch-options": {
-      "diagnostic_different": 8,
-      "diagnostic_equal": 60,
-      "skipped_reference_parse_or_other": 14
+      "diagnostic_different": 12,
+      "diagnostic_equal": 70
     },
     "unicorn/no-invalid-remove-event-listener": {
       "diagnostic_different": 11,
@@ -1468,34 +1506,30 @@
     },
     "unicorn/no-single-promise-in-promise-methods": {
       "diagnostic_different": 37,
-      "diagnostic_equal": 47,
-      "fix_different": 9,
-      "fix_equal": 7,
-      "skipped_reference_parse_or_other": 6
+      "diagnostic_equal": 51,
+      "fix_different": 11,
+      "fix_equal": 7
     },
     "unicorn/no-thenable": {
       "diagnostic_different": 86,
       "diagnostic_equal": 81
     },
     "unicorn/no-unnecessary-await": {
-      "diagnostic_different": 17,
-      "diagnostic_equal": 30,
-      "fix_different": 7,
-      "fix_equal": 5
+      "diagnostic_different": 28,
+      "diagnostic_equal": 19,
+      "fix_different": 12
     },
     "unicorn/no-useless-fallback-in-spread": {
       "diagnostic_different": 5,
-      "diagnostic_equal": 38,
+      "diagnostic_equal": 40,
       "fix_different": 7,
-      "fix_equal": 3,
-      "skipped_reference_parse_or_other": 2
+      "fix_equal": 3
     },
     "unicorn/no-useless-length-check": {
       "diagnostic_different": 18,
-      "diagnostic_equal": 92,
-      "fix_different": 28,
-      "skipped_dynamic_or_configured": 1,
-      "skipped_reference_parse_or_other": 9
+      "diagnostic_equal": 94,
+      "fix_different": 35,
+      "skipped_dynamic_or_configured": 1
     },
     "unicorn/no-useless-spread": {
       "diagnostic_different": 96,
@@ -1506,23 +1540,1025 @@
     "unicorn/prefer-set-size": {
       "diagnostic_different": 12,
       "diagnostic_equal": 42,
-      "fix_different": 13,
-      "skipped_reference_parse_or_other": 3
+      "fix_different": 16
     },
     "unicorn/prefer-string-starts-ends-with": {
       "diagnostic_different": 5,
-      "diagnostic_equal": 74,
-      "fix_different": 16,
-      "fix_equal": 4,
-      "skipped_reference_parse_or_other": 3
+      "diagnostic_equal": 75,
+      "fix_different": 17,
+      "fix_equal": 5
     }
   },
   "totals": {
-    "diagnostic_different": 2728,
-    "diagnostic_equal": 6031,
-    "fix_different": 601,
-    "fix_equal": 567,
-    "skipped_dynamic_or_configured": 2737,
-    "skipped_reference_parse_or_other": 690
+    "diagnostic_different": 2843,
+    "diagnostic_equal": 8546,
+    "failed_to_run": 1156,
+    "fix_different": 681,
+    "fix_equal": 868,
+    "skipped_dynamic_or_configured": 405,
+    "skipped_reference_parse_or_other": 99
+  },
+  "vector_totals": {
+    "fail_different": 2229,
+    "fail_equal": 3498,
+    "fix_different": 879,
+    "fix_equal": 673,
+    "pass_different": 330,
+    "pass_equal": 5428
+  },
+  "vectors": {
+    "eslint/constructor-super": {
+      "fail_different": 35,
+      "fail_equal": 8,
+      "pass_equal": 44
+    },
+    "eslint/default-case": {
+      "fail_different": 1,
+      "fail_equal": 2,
+      "pass_different": 8,
+      "pass_equal": 5
+    },
+    "eslint/default-case-last": {
+      "fail_equal": 14,
+      "pass_equal": 23
+    },
+    "eslint/default-param-last": {
+      "fail_different": 3,
+      "fail_equal": 35,
+      "pass_different": 6,
+      "pass_equal": 50
+    },
+    "eslint/eqeqeq": {
+      "fail_equal": 10,
+      "fix_equal": 7,
+      "pass_equal": 29
+    },
+    "eslint/for-direction": {
+      "fail_different": 4,
+      "fail_equal": 19,
+      "fix_different": 14,
+      "pass_different": 3,
+      "pass_equal": 45
+    },
+    "eslint/getter-return": {
+      "fail_different": 16,
+      "fail_equal": 13,
+      "pass_different": 2,
+      "pass_equal": 42
+    },
+    "eslint/max-params": {
+      "fail_different": 3,
+      "fail_equal": 26,
+      "pass_different": 7,
+      "pass_equal": 21
+    },
+    "eslint/no-alert": {
+      "fail_different": 16,
+      "fail_equal": 6,
+      "pass_different": 8,
+      "pass_equal": 9
+    },
+    "eslint/no-array-constructor": {
+      "fail_different": 6,
+      "fail_equal": 26,
+      "pass_different": 1,
+      "pass_equal": 31
+    },
+    "eslint/no-async-promise-executor": {
+      "fail_different": 3,
+      "fail_equal": 3,
+      "pass_different": 3,
+      "pass_equal": 5
+    },
+    "eslint/no-bitwise": {
+      "fail_different": 14,
+      "pass_equal": 10
+    },
+    "eslint/no-caller": {
+      "fail_equal": 2,
+      "pass_equal": 4
+    },
+    "eslint/no-class-assign": {
+      "fail_equal": 8,
+      "pass_different": 2,
+      "pass_equal": 15
+    },
+    "eslint/no-compare-neg-zero": {
+      "fail_different": 2,
+      "fail_equal": 17,
+      "fix_different": 29,
+      "pass_equal": 51
+    },
+    "eslint/no-cond-assign": {
+      "fail_equal": 21,
+      "pass_equal": 38
+    },
+    "eslint/no-console": {
+      "fail_different": 2,
+      "fail_equal": 24,
+      "fix_different": 26,
+      "fix_equal": 8,
+      "pass_equal": 14
+    },
+    "eslint/no-const-assign": {
+      "fail_different": 11,
+      "fail_equal": 15,
+      "pass_equal": 21
+    },
+    "eslint/no-constant-binary-expression": {
+      "fail_different": 11,
+      "fail_equal": 213,
+      "pass_different": 11,
+      "pass_equal": 27
+    },
+    "eslint/no-constant-condition": {
+      "fail_different": 84,
+      "fail_equal": 67,
+      "pass_different": 8,
+      "pass_equal": 147
+    },
+    "eslint/no-constructor-return": {
+      "fail_different": 1,
+      "fail_equal": 1,
+      "pass_equal": 18
+    },
+    "eslint/no-continue": {
+      "fail_equal": 4,
+      "pass_equal": 2
+    },
+    "eslint/no-control-regex": {
+      "fail_different": 46,
+      "fail_equal": 19,
+      "pass_equal": 53
+    },
+    "eslint/no-debugger": {
+      "fail_equal": 1,
+      "fix_equal": 9,
+      "pass_equal": 1
+    },
+    "eslint/no-delete-var": {
+      "fail_different": 2,
+      "fail_equal": 1,
+      "pass_equal": 2
+    },
+    "eslint/no-dupe-class-members": {
+      "fail_different": 30,
+      "fail_equal": 11,
+      "pass_equal": 39
+    },
+    "eslint/no-dupe-else-if": {
+      "fail_different": 41,
+      "fail_equal": 14,
+      "pass_equal": 34
+    },
+    "eslint/no-dupe-keys": {
+      "fail_different": 29,
+      "fail_equal": 6,
+      "pass_different": 5,
+      "pass_equal": 30
+    },
+    "eslint/no-duplicate-case": {
+      "fail_different": 14,
+      "fail_equal": 5,
+      "pass_equal": 13
+    },
+    "eslint/no-duplicate-imports": {
+      "fail_different": 1,
+      "fail_equal": 15,
+      "pass_different": 11,
+      "pass_equal": 13
+    },
+    "eslint/no-else-return": {
+      "fail_different": 15,
+      "fail_equal": 58,
+      "fix_different": 38,
+      "fix_equal": 3,
+      "pass_different": 1,
+      "pass_equal": 9
+    },
+    "eslint/no-empty": {
+      "fail_different": 1,
+      "fail_equal": 8,
+      "fix_different": 17,
+      "fix_equal": 7,
+      "pass_equal": 20
+    },
+    "eslint/no-empty-character-class": {
+      "fail_different": 6,
+      "fail_equal": 13,
+      "pass_equal": 22
+    },
+    "eslint/no-empty-function": {
+      "fail_equal": 105,
+      "fix_equal": 19,
+      "pass_equal": 144
+    },
+    "eslint/no-empty-pattern": {
+      "fail_different": 14,
+      "fail_equal": 2,
+      "pass_equal": 10
+    },
+    "eslint/no-empty-static-block": {
+      "fail_equal": 4,
+      "fix_different": 5,
+      "pass_equal": 4
+    },
+    "eslint/no-eq-null": {
+      "fail_equal": 3,
+      "fix_different": 3,
+      "pass_equal": 2
+    },
+    "eslint/no-eval": {
+      "fail_equal": 8,
+      "pass_equal": 29
+    },
+    "eslint/no-ex-assign": {
+      "fail_different": 1,
+      "fail_equal": 4,
+      "pass_equal": 3
+    },
+    "eslint/no-extra-boolean-cast": {
+      "fail_different": 50,
+      "fail_equal": 391,
+      "fix_different": 128,
+      "fix_equal": 259,
+      "pass_different": 2,
+      "pass_equal": 56
+    },
+    "eslint/no-fallthrough": {
+      "fail_different": 12,
+      "fail_equal": 15,
+      "pass_different": 16,
+      "pass_equal": 43
+    },
+    "eslint/no-func-assign": {
+      "fail_equal": 9,
+      "pass_equal": 7
+    },
+    "eslint/no-global-assign": {
+      "fail_different": 5,
+      "fail_equal": 3,
+      "pass_equal": 7
+    },
+    "eslint/no-import-assign": {
+      "fail_different": 35,
+      "fail_equal": 28,
+      "pass_equal": 58
+    },
+    "eslint/no-invalid-regexp": {
+      "fail_different": 24,
+      "fail_equal": 7,
+      "pass_different": 3,
+      "pass_equal": 62
+    },
+    "eslint/no-irregular-whitespace": {
+      "fail_different": 17,
+      "fail_equal": 23,
+      "pass_equal": 108
+    },
+    "eslint/no-iterator": {
+      "fail_different": 4,
+      "fail_equal": 3,
+      "fix_different": 7,
+      "pass_equal": 5
+    },
+    "eslint/no-labels": {
+      "fail_different": 1,
+      "fail_equal": 8,
+      "pass_equal": 4
+    },
+    "eslint/no-loss-of-precision": {
+      "fail_equal": 62,
+      "pass_equal": 97
+    },
+    "eslint/no-misleading-character-class": {
+      "fail_different": 134,
+      "fail_equal": 18,
+      "fix_different": 41,
+      "fix_equal": 1,
+      "pass_different": 2,
+      "pass_equal": 43
+    },
+    "eslint/no-multi-assign": {
+      "fail_different": 5,
+      "fail_equal": 11,
+      "pass_equal": 12
+    },
+    "eslint/no-nested-ternary": {
+      "fail_different": 4,
+      "fail_equal": 6,
+      "pass_equal": 13
+    },
+    "eslint/no-new": {
+      "fail_different": 2,
+      "fail_equal": 2,
+      "pass_equal": 3
+    },
+    "eslint/no-new-func": {
+      "fail_different": 8,
+      "fail_equal": 2,
+      "pass_different": 2,
+      "pass_equal": 11
+    },
+    "eslint/no-new-native-nonconstructor": {
+      "fail_equal": 4,
+      "pass_different": 5,
+      "pass_equal": 6
+    },
+    "eslint/no-new-wrappers": {
+      "fail_equal": 5,
+      "pass_different": 3,
+      "pass_equal": 2
+    },
+    "eslint/no-nonoctal-decimal-escape": {
+      "fail_different": 1,
+      "fail_equal": 45,
+      "pass_equal": 40
+    },
+    "eslint/no-obj-calls": {
+      "fail_different": 23,
+      "fail_equal": 22,
+      "pass_different": 1,
+      "pass_equal": 40
+    },
+    "eslint/no-object-constructor": {
+      "fail_different": 1,
+      "fail_equal": 42,
+      "pass_different": 1,
+      "pass_equal": 5
+    },
+    "eslint/no-param-reassign": {
+      "fail_different": 8,
+      "fail_equal": 25,
+      "pass_equal": 15
+    },
+    "eslint/no-plusplus": {
+      "fail_equal": 6,
+      "fix_different": 16,
+      "pass_equal": 3
+    },
+    "eslint/no-proto": {
+      "fail_different": 3,
+      "fail_equal": 1,
+      "pass_equal": 5
+    },
+    "eslint/no-prototype-builtins": {
+      "fail_different": 10,
+      "fail_equal": 10,
+      "pass_equal": 27
+    },
+    "eslint/no-return-assign": {
+      "fail_different": 4,
+      "fail_equal": 7,
+      "pass_equal": 9
+    },
+    "eslint/no-script-url": {
+      "fail_different": 2,
+      "fail_equal": 4,
+      "pass_equal": 11
+    },
+    "eslint/no-self-assign": {
+      "fail_different": 38,
+      "fail_equal": 1,
+      "pass_equal": 41
+    },
+    "eslint/no-self-compare": {
+      "fail_different": 6,
+      "fail_equal": 12,
+      "pass_equal": 6
+    },
+    "eslint/no-setter-return": {
+      "fail_different": 41,
+      "fail_equal": 28,
+      "pass_different": 4,
+      "pass_equal": 107
+    },
+    "eslint/no-shadow-restricted-names": {
+      "fail_different": 11,
+      "fail_equal": 13,
+      "pass_different": 4,
+      "pass_equal": 12
+    },
+    "eslint/no-sparse-arrays": {
+      "fail_equal": 7,
+      "pass_equal": 2
+    },
+    "eslint/no-template-curly-in-string": {
+      "fail_equal": 11,
+      "pass_different": 3,
+      "pass_equal": 15
+    },
+    "eslint/no-ternary": {
+      "fail_equal": 3,
+      "pass_equal": 4
+    },
+    "eslint/no-this-before-super": {
+      "fail_different": 16,
+      "fail_equal": 10,
+      "pass_different": 4,
+      "pass_equal": 35
+    },
+    "eslint/no-throw-literal": {
+      "fail_different": 12,
+      "fail_equal": 7,
+      "fix_different": 3,
+      "pass_different": 2,
+      "pass_equal": 48
+    },
+    "eslint/no-unassigned-vars": {
+      "fail_equal": 14,
+      "pass_different": 8,
+      "pass_equal": 12
+    },
+    "eslint/no-undef": {
+      "fail_different": 37,
+      "pass_equal": 74
+    },
+    "eslint/no-undefined": {
+      "fail_different": 6,
+      "fail_equal": 28,
+      "pass_different": 4,
+      "pass_equal": 15
+    },
+    "eslint/no-unneeded-ternary": {
+      "fail_equal": 32,
+      "fix_different": 33,
+      "fix_equal": 4,
+      "pass_equal": 16
+    },
+    "eslint/no-unreachable": {
+      "fail_different": 13,
+      "fail_equal": 14,
+      "pass_equal": 48
+    },
+    "eslint/no-unsafe-finally": {
+      "fail_different": 3,
+      "fail_equal": 12,
+      "pass_different": 2,
+      "pass_equal": 11
+    },
+    "eslint/no-unsafe-negation": {
+      "fail_different": 2,
+      "fail_equal": 5,
+      "fix_different": 10,
+      "pass_equal": 14
+    },
+    "eslint/no-unsafe-optional-chaining": {
+      "fail_different": 13,
+      "fail_equal": 4,
+      "pass_different": 2,
+      "pass_equal": 60
+    },
+    "eslint/no-unused-expressions": {
+      "fail_different": 44,
+      "fail_equal": 2,
+      "pass_equal": 39
+    },
+    "eslint/no-unused-labels": {
+      "fail_different": 15,
+      "fail_equal": 8,
+      "fix_different": 18,
+      "fix_equal": 12,
+      "pass_equal": 10
+    },
+    "eslint/no-unused-private-class-members": {
+      "fail_different": 18,
+      "fail_equal": 7,
+      "pass_equal": 67
+    },
+    "eslint/no-unused-vars": {
+      "fail_different": 227,
+      "fail_equal": 206,
+      "fix_different": 24,
+      "pass_different": 60,
+      "pass_equal": 505
+    },
+    "eslint/no-useless-backreference": {
+      "fail_different": 39,
+      "fail_equal": 54,
+      "pass_different": 14,
+      "pass_equal": 88
+    },
+    "eslint/no-useless-catch": {
+      "fail_equal": 5,
+      "pass_equal": 11
+    },
+    "eslint/no-useless-concat": {
+      "fail_different": 9,
+      "fail_equal": 13,
+      "pass_equal": 27
+    },
+    "eslint/no-useless-escape": {
+      "fail_different": 83,
+      "fail_equal": 4,
+      "pass_equal": 157
+    },
+    "eslint/no-useless-rename": {
+      "fail_different": 26,
+      "fail_equal": 81,
+      "fix_different": 20,
+      "fix_equal": 80,
+      "pass_equal": 57
+    },
+    "eslint/no-useless-return": {
+      "fail_different": 24,
+      "fail_equal": 14,
+      "pass_equal": 35
+    },
+    "eslint/no-var": {
+      "fail_equal": 43,
+      "fix_different": 34,
+      "fix_equal": 58,
+      "pass_different": 3,
+      "pass_equal": 2
+    },
+    "eslint/no-void": {
+      "fail_equal": 4,
+      "fix_different": 4,
+      "fix_equal": 3,
+      "pass_equal": 4
+    },
+    "eslint/no-with": {
+      "fail_equal": 1,
+      "pass_different": 1,
+      "pass_equal": 10
+    },
+    "eslint/object-shorthand": {
+      "fail_different": 45,
+      "fail_equal": 11,
+      "fix_different": 29,
+      "fix_equal": 8,
+      "pass_equal": 53
+    },
+    "eslint/operator-assignment": {
+      "fail_different": 19,
+      "fail_equal": 52,
+      "fix_different": 51,
+      "pass_different": 2,
+      "pass_equal": 49
+    },
+    "eslint/prefer-const": {
+      "fail_different": 49,
+      "fail_equal": 17,
+      "fix_different": 16,
+      "fix_equal": 26,
+      "pass_different": 5,
+      "pass_equal": 106
+    },
+    "eslint/prefer-exponentiation-operator": {
+      "fail_different": 2,
+      "fail_equal": 24,
+      "fix_different": 65,
+      "pass_different": 6,
+      "pass_equal": 15
+    },
+    "eslint/radix": {
+      "fail_equal": 35,
+      "fix_equal": 15,
+      "pass_equal": 43
+    },
+    "eslint/require-yield": {
+      "fail_different": 4,
+      "fail_equal": 7,
+      "pass_equal": 15
+    },
+    "eslint/use-isnan": {
+      "fail_equal": 107,
+      "pass_equal": 117
+    },
+    "eslint/valid-typeof": {
+      "fail_different": 10,
+      "fail_equal": 19,
+      "pass_different": 2,
+      "pass_equal": 27
+    },
+    "jest/no-disabled-tests": {
+      "fail_different": 23,
+      "fail_equal": 3,
+      "pass_equal": 24
+    },
+    "jest/no-focused-tests": {
+      "fail_different": 15,
+      "fail_equal": 3,
+      "pass_equal": 16
+    },
+    "node/callback-return": {
+      "fail_equal": 30,
+      "pass_equal": 50
+    },
+    "node/exports-style": {
+      "fail_equal": 34,
+      "pass_equal": 14
+    },
+    "node/global-require": {
+      "fail_equal": 10,
+      "pass_equal": 15
+    },
+    "node/handle-callback-err": {
+      "fail_equal": 18,
+      "pass_equal": 27
+    },
+    "node/no-exports-assign": {
+      "fail_equal": 1,
+      "fix_equal": 1,
+      "pass_equal": 6
+    },
+    "node/no-mixed-requires": {
+      "fail_equal": 12,
+      "pass_equal": 15
+    },
+    "node/no-new-require": {
+      "fail_equal": 2,
+      "pass_equal": 4
+    },
+    "node/no-path-concat": {
+      "fail_equal": 16,
+      "pass_equal": 11
+    },
+    "node/no-process-env": {
+      "fail_equal": 12,
+      "pass_equal": 8
+    },
+    "node/no-sync": {
+      "fail_equal": 12,
+      "pass_equal": 11
+    },
+    "node/no-top-level-await": {
+      "fail_equal": 10,
+      "pass_equal": 14
+    },
+    "oxc/approx-constant": {
+      "fail_equal": 10,
+      "fix_equal": 12,
+      "pass_equal": 15
+    },
+    "oxc/bad-array-method-on-arguments": {
+      "fail_different": 31,
+      "fail_equal": 23,
+      "pass_different": 12,
+      "pass_equal": 18
+    },
+    "oxc/bad-bitwise-operator": {
+      "fail_different": 3,
+      "fail_equal": 12,
+      "fix_different": 3,
+      "fix_equal": 41,
+      "pass_equal": 36
+    },
+    "oxc/bad-char-at-comparison": {
+      "fail_different": 12,
+      "fail_equal": 6,
+      "pass_different": 1,
+      "pass_equal": 10
+    },
+    "oxc/bad-comparison-sequence": {
+      "fail_different": 35,
+      "pass_equal": 34
+    },
+    "oxc/bad-match-all-arg": {
+      "fail_different": 20,
+      "fail_equal": 2,
+      "pass_equal": 23
+    },
+    "oxc/bad-min-max-func": {
+      "fail_different": 6,
+      "fail_equal": 2,
+      "pass_equal": 6
+    },
+    "oxc/bad-object-literal-comparison": {
+      "fail_different": 4,
+      "fail_equal": 6,
+      "pass_equal": 10
+    },
+    "oxc/bad-replace-all-arg": {
+      "fail_different": 10,
+      "fail_equal": 2,
+      "pass_equal": 16
+    },
+    "oxc/const-comparisons": {
+      "fail_different": 38,
+      "fail_equal": 12,
+      "pass_equal": 21
+    },
+    "oxc/double-comparisons": {
+      "fail_different": 16,
+      "fail_equal": 4,
+      "fix_different": 21,
+      "pass_equal": 23
+    },
+    "oxc/erasing-op": {
+      "fail_different": 7,
+      "fail_equal": 8,
+      "fix_different": 5,
+      "pass_equal": 15
+    },
+    "oxc/misrefactored-assign-op": {
+      "fail_equal": 11,
+      "fix_different": 4,
+      "fix_equal": 7,
+      "pass_equal": 13
+    },
+    "oxc/missing-throw": {
+      "fail_different": 2,
+      "fix_different": 2,
+      "pass_equal": 3
+    },
+    "oxc/no-async-await": {
+      "fail_equal": 12,
+      "pass_equal": 9
+    },
+    "oxc/no-const-enum": {
+      "fail_equal": 1,
+      "fix_equal": 3,
+      "pass_equal": 1
+    },
+    "oxc/no-optional-chaining": {
+      "fail_equal": 13,
+      "pass_equal": 3
+    },
+    "oxc/no-rest-spread-properties": {
+      "fail_equal": 6,
+      "pass_equal": 6
+    },
+    "oxc/no-this-in-exported-function": {
+      "fail_equal": 24,
+      "pass_equal": 21
+    },
+    "oxc/number-arg-out-of-range": {
+      "fail_different": 5,
+      "fail_equal": 3,
+      "pass_different": 2,
+      "pass_equal": 11
+    },
+    "oxc/only-used-in-recursion": {
+      "fail_different": 6,
+      "fail_equal": 7,
+      "fix_different": 14,
+      "fix_equal": 3,
+      "pass_different": 4,
+      "pass_equal": 24
+    },
+    "oxc/uninvoked-array-callback": {
+      "fail_different": 1,
+      "fail_equal": 2,
+      "pass_equal": 6
+    },
+    "promise/always-return": {
+      "fail_equal": 27,
+      "pass_equal": 47
+    },
+    "promise/avoid-new": {
+      "fail_equal": 3,
+      "pass_equal": 8
+    },
+    "promise/catch-or-return": {
+      "fail_equal": 43,
+      "pass_equal": 52
+    },
+    "promise/no-callback-in-promise": {
+      "fail_equal": 19,
+      "pass_equal": 21
+    },
+    "promise/no-multiple-resolved": {
+      "fail_equal": 18,
+      "pass_equal": 20
+    },
+    "promise/no-nesting": {
+      "fail_equal": 13,
+      "pass_equal": 29
+    },
+    "promise/no-new-statics": {
+      "fail_equal": 7,
+      "fix_equal": 6,
+      "pass_equal": 8
+    },
+    "promise/no-promise-in-callback": {
+      "fail_equal": 11,
+      "pass_equal": 19
+    },
+    "promise/no-return-in-finally": {
+      "fail_equal": 4,
+      "pass_equal": 5
+    },
+    "promise/no-return-wrap": {
+      "fail_equal": 34,
+      "pass_equal": 38
+    },
+    "promise/param-names": {
+      "fail_equal": 5,
+      "pass_equal": 11
+    },
+    "promise/prefer-await-to-callbacks": {
+      "fail_equal": 14,
+      "pass_equal": 21
+    },
+    "promise/prefer-await-to-then": {
+      "fail_equal": 10,
+      "pass_equal": 20
+    },
+    "promise/prefer-catch": {
+      "fail_equal": 26,
+      "fix_different": 2,
+      "fix_equal": 16,
+      "pass_equal": 9
+    },
+    "promise/spec-only": {
+      "fail_equal": 9,
+      "pass_equal": 11
+    },
+    "promise/valid-params": {
+      "fail_equal": 24,
+      "pass_equal": 35
+    },
+    "react/jsx-key": {
+      "fail_different": 21,
+      "fail_equal": 4,
+      "pass_different": 6,
+      "pass_equal": 34
+    },
+    "react/jsx-no-duplicate-props": {
+      "fail_equal": 9,
+      "pass_equal": 12
+    },
+    "typescript/ban-ts-comment": {
+      "fail_different": 2,
+      "fail_equal": 4,
+      "fix_different": 5,
+      "pass_different": 3,
+      "pass_equal": 20
+    },
+    "typescript/no-duplicate-enum-values": {
+      "fail_different": 8,
+      "fail_equal": 3,
+      "pass_equal": 25
+    },
+    "typescript/no-explicit-any": {
+      "fail_different": 1,
+      "fail_equal": 37,
+      "fix_equal": 1,
+      "pass_equal": 31
+    },
+    "typescript/no-extra-non-null-assertion": {
+      "fail_different": 6,
+      "fail_equal": 3,
+      "fix_different": 6,
+      "fix_equal": 3,
+      "pass_equal": 5
+    },
+    "typescript/no-misused-new": {
+      "fail_different": 2,
+      "fail_equal": 4,
+      "pass_different": 2,
+      "pass_equal": 11
+    },
+    "typescript/no-non-null-asserted-optional-chain": {
+      "fail_different": 10,
+      "fail_equal": 5,
+      "fix_different": 13,
+      "pass_different": 3,
+      "pass_equal": 14
+    },
+    "typescript/no-non-null-assertion": {
+      "fail_different": 7,
+      "fail_equal": 15,
+      "pass_equal": 6
+    },
+    "typescript/no-this-alias": {
+      "fail_different": 3,
+      "fail_equal": 3,
+      "pass_different": 1,
+      "pass_equal": 6
+    },
+    "typescript/no-unnecessary-parameter-property-assignment": {
+      "fail_different": 13,
+      "fail_equal": 25,
+      "fix_different": 30,
+      "fix_equal": 3,
+      "pass_different": 21,
+      "pass_equal": 27
+    },
+    "typescript/no-unsafe-declaration-merging": {
+      "fail_equal": 5,
+      "pass_different": 1,
+      "pass_equal": 8
+    },
+    "typescript/no-useless-empty-export": {
+      "fail_equal": 12,
+      "fix_equal": 12,
+      "pass_different": 5,
+      "pass_equal": 12
+    },
+    "typescript/no-wrapper-object-types": {
+      "fail_different": 4,
+      "fail_equal": 11,
+      "fix_different": 4,
+      "fix_equal": 10,
+      "pass_different": 4,
+      "pass_equal": 45
+    },
+    "typescript/prefer-as-const": {
+      "fail_different": 23,
+      "fail_equal": 9,
+      "pass_equal": 47
+    },
+    "typescript/prefer-namespace-keyword": {
+      "fail_equal": 5,
+      "fix_equal": 7,
+      "pass_equal": 5
+    },
+    "typescript/triple-slash-reference": {
+      "fail_different": 5,
+      "fail_equal": 2,
+      "pass_different": 2,
+      "pass_equal": 2
+    },
+    "unicorn/no-await-in-promise-methods": {
+      "fail_different": 24,
+      "fail_equal": 17,
+      "fix_different": 14,
+      "fix_equal": 2,
+      "pass_different": 4,
+      "pass_equal": 31
+    },
+    "unicorn/no-empty-file": {
+      "fail_different": 11,
+      "fail_equal": 10,
+      "pass_different": 2,
+      "pass_equal": 18
+    },
+    "unicorn/no-invalid-fetch-options": {
+      "fail_different": 7,
+      "fail_equal": 15,
+      "pass_different": 5,
+      "pass_equal": 55
+    },
+    "unicorn/no-invalid-remove-event-listener": {
+      "fail_different": 4,
+      "fail_equal": 12,
+      "pass_different": 4,
+      "pass_equal": 18
+    },
+    "unicorn/no-new-array": {
+      "fail_equal": 61,
+      "pass_equal": 6
+    },
+    "unicorn/no-single-promise-in-promise-methods": {
+      "fail_different": 33,
+      "fail_equal": 35,
+      "fix_different": 11,
+      "fix_equal": 7,
+      "pass_different": 4,
+      "pass_equal": 16
+    },
+    "unicorn/no-thenable": {
+      "fail_different": 82,
+      "fail_equal": 5,
+      "pass_different": 2,
+      "pass_equal": 78
+    },
+    "unicorn/no-unnecessary-await": {
+      "fail_different": 28,
+      "fail_equal": 9,
+      "fix_different": 6,
+      "fix_equal": 6,
+      "pass_equal": 10
+    },
+    "unicorn/no-useless-fallback-in-spread": {
+      "fail_different": 3,
+      "fail_equal": 23,
+      "fix_different": 7,
+      "fix_equal": 3,
+      "pass_different": 2,
+      "pass_equal": 17
+    },
+    "unicorn/no-useless-length-check": {
+      "fail_different": 9,
+      "fail_equal": 16,
+      "fix_different": 30,
+      "fix_equal": 5,
+      "pass_different": 2,
+      "pass_equal": 85
+    },
+    "unicorn/no-useless-spread": {
+      "fail_different": 96,
+      "fail_equal": 13,
+      "fix_different": 38,
+      "fix_equal": 1,
+      "pass_equal": 91
+    },
+    "unicorn/prefer-set-size": {
+      "fail_different": 11,
+      "fail_equal": 5,
+      "fix_different": 16,
+      "pass_different": 1,
+      "pass_equal": 37
+    },
+    "unicorn/prefer-string-starts-ends-with": {
+      "fail_different": 5,
+      "fail_equal": 40,
+      "fix_different": 17,
+      "fix_equal": 5,
+      "pass_equal": 35
+    }
   }
 }
