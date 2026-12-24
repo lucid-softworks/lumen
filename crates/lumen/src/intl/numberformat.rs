@@ -1,16 +1,18 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
 use super::service::{
-    brand_slot, formatting_language, get_option, install_matching_locales, instance_proto,
+    brand_slot, get_option, install_matching_locales, instance_proto, number_format_language,
     read_locale_matcher,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
+use crate::bigint::JsBigInt;
+use crate::eval::Hint;
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "NumberFormat", 0, construct);
-    install_matching_locales(it, &ctor, formatting_language);
+    install_matching_locales(it, &ctor, number_format_language);
     it.def_method(&proto, "format", 1, |i, this, a| {
         // `format` is a bound-ish getter in the spec; here it's a plain method (sufficient for most
         // tests) — but many tests read `.format` then call it, so return a stable per-instance fn.
@@ -37,14 +39,14 @@ fn range_endpoints(
     this: &Value,
     x: &Value,
     y: &Value,
-) -> Result<(Gc, f64, f64), Value> {
+) -> Result<(Gc, IntlNumber, IntlNumber), Value> {
     let o = instance(i, this)?;
     if matches!(x, Value::Undefined) || matches!(y, Value::Undefined) {
         return Err(i.make_error("TypeError", "formatRange requires two arguments"));
     }
     let a = to_intl_number(i, x)?;
     let b = to_intl_number(i, y)?;
-    if a.is_nan() || b.is_nan() {
+    if a.value.is_nan() || b.value.is_nan() {
         return Err(i.make_error("RangeError", "formatRange arguments must not be NaN"));
     }
     Ok((o, a, b))
@@ -52,8 +54,8 @@ fn range_endpoints(
 
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
     let (o, a, b) = range_endpoints(i, this, x, y)?;
-    let sa = assemble_number_exact(i, &o, a, exact_of(x));
-    let sb = assemble_number_exact(i, &o, b, exact_of(y));
+    let sa = assemble_number_exact(i, &o, a.value, a.exact);
+    let sb = assemble_number_exact(i, &o, b.value, b.exact);
     // Endpoints that FORMAT identically collapse to a single approximate value.
     if sa == sb {
         return Ok(Value::from_string(format!("~{sa}")));
@@ -117,8 +119,8 @@ fn format_range_to_parts(
             out.push(Value::Obj(ob));
         }
     };
-    let sa = assemble_number_exact(i, &o, a, exact_of(x));
-    let sb = assemble_number_exact(i, &o, b, exact_of(y));
+    let sa = assemble_number_exact(i, &o, a.value, a.exact);
+    let sb = assemble_number_exact(i, &o, b.value, b.exact);
     if sa == sb {
         let approx = i.new_object();
         set_data(&approx, "type", Value::str("approximatelySign"));
@@ -210,8 +212,11 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {ns}")));
         }
     }
-    let (resolved_locale, numbering) =
-        super::service::resolve_matching_nu(&requested, numbering.as_deref(), formatting_language);
+    let (resolved_locale, numbering) = super::service::resolve_matching_nu(
+        &requested,
+        numbering.as_deref(),
+        number_format_language,
+    );
 
     let style = get_option(
         i,
@@ -669,8 +674,8 @@ fn get_num(o: &Gc, k: &str) -> Option<u32> {
     }
 }
 
-/// Produce (sign_is_negative, digit-string) for |x| per digit options.
-fn format_magnitude(x: f64, o: &Gc) -> String {
+/// The digit string for |x| per digit options. The sign only steers the directed rounding modes.
+fn format_magnitude(x: &ExactDec, negative: bool, o: &Gc) -> String {
     let min_int = get_num(o, "__nf_minint").unwrap_or(1);
     let min_frac = get_num(o, "__nf_minfrac").unwrap_or(0);
     let max_frac = get_num(o, "__nf_maxfrac").unwrap_or(0);
@@ -686,11 +691,16 @@ fn format_magnitude(x: f64, o: &Gc) -> String {
     };
     let rtype = get_str(o, "__nf_roundingtype");
     let mut s = match rtype.as_str() {
-        "significant" => {
-            round_significant_dec(x, max_sig.unwrap_or(21), min_sig.unwrap_or(1), &mode)
-        }
+        "significant" => round_significant_dec(
+            x,
+            negative,
+            max_sig.unwrap_or(21),
+            min_sig.unwrap_or(1),
+            &mode,
+        ),
         "morePrecision" | "lessPrecision" => round_priority(
             x,
+            negative,
             min_sig.unwrap_or(1),
             max_sig.unwrap_or(21),
             min_frac,
@@ -699,12 +709,12 @@ fn format_magnitude(x: f64, o: &Gc) -> String {
             &mode,
             rtype == "morePrecision",
         ),
-        "fraction" => round_fraction_dec(x, min_frac, max_frac, increment, &mode),
+        "fraction" => round_fraction_dec(x, negative, min_frac, max_frac, increment, &mode),
         // Fallback for formatters created without a stored rounding type.
         _ if max_sig.is_some() => {
-            round_significant_dec(x, max_sig.unwrap(), min_sig.unwrap_or(1), &mode)
+            round_significant_dec(x, negative, max_sig.unwrap(), min_sig.unwrap_or(1), &mode)
         }
-        _ => round_fraction_dec(x, min_frac, max_frac, increment, &mode),
+        _ => round_fraction_dec(x, negative, min_frac, max_frac, increment, &mode),
     };
     // Pad integer digits to min_int.
     {
@@ -727,16 +737,6 @@ fn format_magnitude(x: f64, o: &Gc) -> String {
         };
     }
     s
-}
-
-/// The shortest round-trip decimal digits of `|x|` as (integer_digits, fraction_digits). Rounding is
-/// performed on this decimal expansion (not the binary f64) so `1.015` rounds like the source `1.015`.
-fn decimal_digits(x: f64) -> (String, String) {
-    let s = format!("{}", x.abs());
-    match s.split_once('.') {
-        Some((a, b)) => (a.to_string(), b.to_string()),
-        None => (s, String::new()),
-    }
 }
 
 /// Round the decimal `int_str.frac_str` to `keep` fraction digits (may be negative, rounding integer
@@ -777,16 +777,29 @@ fn round_decimal(
     }
     let retained: String = digits[..cut].iter().map(|d| (d + b'0') as char).collect();
     let discarded = &digits[cut..];
-    // The discarded tail as a fraction of one retained unit (short string → exact enough to compare).
+    // The discarded tail as a fraction of one retained unit. Ten digits plus a marker for anything
+    // non-zero after them order it exactly against zero and one half.
     let frac = if discarded.is_empty() {
         0.0
     } else {
-        let s: String = discarded.iter().map(|d| (d + b'0') as char).collect();
-        format!("0.{s}").parse::<f64>().unwrap_or(0.0)
+        let (head, rest) = discarded.split_at(discarded.len().min(10));
+        let s: String = head.iter().map(|d| (d + b'0') as char).collect();
+        let more = u8::from(rest.iter().any(|&d| d != 0));
+        format!("0.{s}{more}").parse::<f64>().unwrap_or(0.0)
     };
     let Ok(c) = retained.parse::<u128>() else {
-        // Coefficient too large for exact arithmetic; emit unrounded (huge integers seldom round).
-        return place_decimal(&retained, keep);
+        if inc <= 1 && frac == 0.0 {
+            return place_decimal(&retained, keep);
+        }
+        let step = JsBigInt::from_u64(inc.max(1) as u64);
+        let c = JsBigInt::parse_dec(&retained).unwrap_or_else(JsBigInt::zero);
+        let rem = c.rem(&step).unwrap_or_else(JsBigInt::zero);
+        let base = c.sub(&rem);
+        // Only the parity of the quotient matters: an odd one leaves a remainder of one step.
+        let odd = base.rem(&step.add(&step)).is_some_and(|r| !r.is_zero());
+        let up = round_up_decision(mode, negative, rem.to_f64(), frac, inc, odd as u128);
+        let result = if up { base.add(&step) } else { base };
+        return place_decimal(&result.to_string_radix(10), keep);
     };
     let rem = (c % inc.max(1) as u128) as f64;
     let quotient = c / inc.max(1) as u128;
@@ -841,14 +854,24 @@ fn round_up_decision(
     }
 }
 
+/// RelativeTimeFormat uses NumberFormat's default fraction rounding.
+pub(super) fn relative_time_digits(n: f64) -> String {
+    round_fraction_dec(&ExactDec::from_f64(n), false, 0, 3, 1, "halfExpand")
+}
+
 /// Round `x` to at most `max_frac` fraction digits, snapping to `increment`, per `mode`; pad to
 /// `min_frac`.
-fn round_fraction_dec(x: f64, min_frac: u32, max_frac: u32, increment: u32, mode: &str) -> String {
-    let (int_str, frac_str) = decimal_digits(x);
-    let negative = x.is_sign_negative();
+fn round_fraction_dec(
+    x: &ExactDec,
+    negative: bool,
+    min_frac: u32,
+    max_frac: u32,
+    increment: u32,
+    mode: &str,
+) -> String {
     let mut s = round_decimal(
-        &int_str,
-        &frac_str,
+        &x.int,
+        &x.frac,
         max_frac as i32,
         increment.max(1),
         mode,
@@ -872,16 +895,15 @@ fn round_fraction_dec(x: f64, min_frac: u32, max_frac: u32, increment: u32, mode
 
 /// The base-10 exponent of the most-significant digit of `x` (0 for the ones place). Zero maps to 0,
 /// matching ToRawPrecision's handling.
-fn msd_exponent(x: f64) -> i32 {
-    if x == 0.0 {
+fn msd_exponent(x: &ExactDec) -> i32 {
+    if x.is_zero() {
         return 0;
     }
-    let (int_str, frac_str) = decimal_digits(x);
-    let int_trim = int_str.trim_start_matches('0');
-    if !int_trim.is_empty() {
-        int_trim.len() as i32 - 1
+    let int = x.int.trim_start_matches('0');
+    if !int.is_empty() {
+        int.len() as i32 - 1
     } else {
-        -(1 + frac_str.bytes().take_while(|&b| b == b'0').count() as i32)
+        -(1 + x.frac.bytes().take_while(|&b| b == b'0').count() as i32)
     }
 }
 
@@ -890,7 +912,8 @@ fn msd_exponent(x: f64) -> i32 {
 /// settings (ToRawPrecision: `e - maxSig + 1`; ToRawFixed: `-maxFrac`).
 #[allow(clippy::too_many_arguments)]
 fn round_priority(
-    x: f64,
+    x: &ExactDec,
+    negative: bool,
     min_sig: u32,
     max_sig: u32,
     min_frac: u32,
@@ -899,8 +922,8 @@ fn round_priority(
     mode: &str,
     more: bool,
 ) -> String {
-    let s_result = round_significant_dec(x, max_sig, min_sig, mode);
-    let f_result = round_fraction_dec(x, min_frac, max_frac, increment.max(1), mode);
+    let s_result = round_significant_dec(x, negative, max_sig, min_sig, mode);
+    let f_result = round_fraction_dec(x, negative, min_frac, max_frac, increment.max(1), mode);
     let s_mag = msd_exponent(x) - max_sig as i32 + 1;
     let f_mag = -(max_frac as i32);
     let fixed_is_more_precise = f_mag < s_mag;
@@ -912,25 +935,21 @@ fn round_priority(
 }
 
 /// Round `x` to `max_sig` significant digits (per `mode`), keeping at least `min_sig`.
-fn round_significant_dec(x: f64, max_sig: u32, min_sig: u32, mode: &str) -> String {
-    if x == 0.0 {
+fn round_significant_dec(
+    x: &ExactDec,
+    negative: bool,
+    max_sig: u32,
+    min_sig: u32,
+    mode: &str,
+) -> String {
+    if x.is_zero() {
         if min_sig > 1 {
             return format!("0.{}", "0".repeat((min_sig - 1) as usize));
         }
         return "0".to_string();
     }
-    let (int_str, frac_str) = decimal_digits(x);
-    let negative = x.is_sign_negative();
-    // Position of the most-significant digit (0 = ones place, positive = 10^k, negative = 10^-k).
-    let int_trim = int_str.trim_start_matches('0');
-    let msd: i32 = if !int_trim.is_empty() {
-        int_trim.len() as i32 - 1
-    } else {
-        // Leading zeros in the fraction push the first significant digit right.
-        -(1 + frac_str.bytes().take_while(|&b| b == b'0').count() as i32)
-    };
-    let keep = max_sig as i32 - 1 - msd; // fraction digits to retain
-    let mut s = round_decimal(&int_str, &frac_str, keep, 1, mode, negative);
+    let keep = max_sig as i32 - 1 - msd_exponent(x); // fraction digits to retain
+    let mut s = round_decimal(&x.int, &x.frac, keep, 1, mode, negative);
     // Trim trailing fractional zeros down to min_sig significant digits.
     if s.contains('.') {
         let significant = |t: &str| {
@@ -984,10 +1003,10 @@ fn group_integer(
     out
 }
 
-/// An exact decimal value (sign + integer/fraction digit strings) that must not round through
-/// f64: a BigInt, or a plain decimal string input (ToIntlMathematicalValue keeps exact digits).
+/// The integer and fraction digits of an unsigned decimal value. A BigInt or a plain decimal
+/// string input keeps all of its digits here instead of rounding through f64.
 #[derive(Clone)]
-pub(crate) struct ExactDec {
+struct ExactDec {
     pub int: String,
     pub frac: String,
 }
@@ -1017,175 +1036,74 @@ impl ExactDec {
             frac: frac.to_string(),
         })
     }
-}
 
-/// The exact value a format argument carries, when it has one.
-pub(crate) fn exact_of(x: &Value) -> Option<ExactDec> {
-    match x {
-        Value::BigInt(b) => Some(ExactDec {
-            int: b.to_string_radix(10).trim_start_matches('-').to_string(),
-            frac: String::new(),
-        }),
-        Value::Str(s) => ExactDec::parse(s),
-        _ => None,
-    }
-}
-
-/// Round-half-away-from-zero increment of a digit string (carries; may grow by one digit).
-fn digits_increment(head: &mut Vec<u8>) {
-    let mut k = head.len();
-    loop {
-        if k == 0 {
-            head.insert(0, b'1');
-            break;
-        }
-        k -= 1;
-        if head[k] == b'9' {
-            head[k] = b'0';
-        } else {
-            head[k] += 1;
-            break;
-        }
-    }
-}
-
-/// The unsigned digit string for an exact decimal magnitude in standard notation:
-/// significant-digit rounding (halfExpand, integer-only), fraction rounding (trunc/halfExpand),
-/// and minimum-fraction zero padding directly on the decimal digits. None falls back to the f64
-/// path (non-standard notation or an unsupported rounding shape).
-fn exact_magnitude(ed: &ExactDec, o: &Gc) -> Option<String> {
-    if get_str(o, "__nf_notation") != "standard" {
-        return None;
-    }
-    if get_num(o, "__nf_roundingincrement").unwrap_or(1) != 1 {
-        return None;
-    }
-    let rtype = get_str(o, "__nf_roundingtype");
-    if rtype.contains("Precision") {
-        return None;
-    }
-    let mut digits = ed.int.clone();
-    let mut frac = ed.frac.clone();
-    let has_sig =
-        o.borrow().props.contains("__nf_minsig") || o.borrow().props.contains("__nf_maxsig");
-    if has_sig {
-        // Significant-digit mode: integer-valued inputs only (a fractional exact string under
-        // sig rounding falls back to the f64 path).
-        if !frac.is_empty() {
-            return None;
-        }
-        let ms = get_num(o, "__nf_maxsig").unwrap_or(21).max(1) as usize;
-        if digits.len() > ms {
-            if get_str(o, "__nf_roundingmode") != "halfExpand" {
-                return None;
-            }
-            let bytes = digits.as_bytes();
-            let total = digits.len();
-            let round_up = bytes[ms] >= b'5';
-            let mut head: Vec<u8> = bytes[..ms].to_vec();
-            if round_up {
-                digits_increment(&mut head);
-            }
-            digits = String::from_utf8(head).unwrap();
-            for _ in 0..(total - ms) {
-                digits.push('0');
-            }
-        }
-        // minimumSignificantDigits padding shows up as fraction zeros.
-        let min_sig = get_num(o, "__nf_minsig").unwrap_or(1).max(1) as usize;
-        let shown = if digits.trim_start_matches('0').is_empty() {
-            1
-        } else {
-            digits.trim_start_matches('0').len()
+    /// The digits of a finite `|x|` as Number::toString prints them. Rounding is performed on this
+    /// decimal expansion (not the binary f64) so `1.015` rounds like the source `1.015`.
+    fn from_f64(x: f64) -> ExactDec {
+        let text = Interp::format_number(x.abs());
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut digits = ExactDec {
+            int: int.to_string(),
+            frac: frac.to_string(),
         };
-        for _ in shown..min_sig {
-            frac.push('0');
-        }
-        // minimumIntegerDigits zero padding.
-        let min_int = get_num(o, "__nf_minint").unwrap_or(1) as usize;
-        while digits.len() < min_int {
-            digits.insert(0, '0');
-        }
-        return if frac.is_empty() {
-            Some(digits)
-        } else {
-            Some(format!("{digits}.{frac}"))
-        };
+        digits.scale(exponent.parse().unwrap_or(0));
+        digits
     }
-    {
-        // Fraction rounding at maximumFractionDigits.
-        let max_frac =
-            get_num(o, "__nf_maxfrac").unwrap_or(if frac.is_empty() { 0 } else { 21 }) as usize;
-        if frac.len() > max_frac {
-            let mode = get_str(o, "__nf_roundingmode");
-            let round_up = match mode.as_str() {
-                "trunc" => false,
-                "halfExpand" | "" => frac.as_bytes()[max_frac] >= b'5',
-                _ => return None,
-            };
-            frac.truncate(max_frac);
-            if round_up {
-                let mut all: Vec<u8> = format!("{digits}{frac}").into_bytes();
-                digits_increment(&mut all);
-                let split = all.len() - max_frac;
-                frac = String::from_utf8(all.split_off(split)).unwrap();
-                digits = String::from_utf8(all).unwrap();
+
+    fn is_zero(&self) -> bool {
+        self.int.bytes().chain(self.frac.bytes()).all(|b| b == b'0')
+    }
+
+    /// Multiply by `10^places` by moving the decimal point.
+    fn scale(&mut self, places: i32) {
+        let count = places.unsigned_abs() as usize;
+        if places >= 0 {
+            while self.frac.len() < count {
+                self.frac.push('0');
             }
+            let rest = self.frac.split_off(count);
+            self.int.push_str(&self.frac);
+            self.frac = rest;
+        } else {
+            if self.int.len() <= count {
+                self.int = format!("{:0>width$}", self.int, width = count + 1);
+            }
+            let mut moved = self.int.split_off(self.int.len() - count);
+            moved.push_str(&self.frac);
+            self.frac = moved;
         }
-    }
-    // Trailing fraction zeros only survive up to minimumFractionDigits.
-    let min_frac = get_num(o, "__nf_minfrac").unwrap_or(0) as usize;
-    while frac.len() > min_frac && frac.ends_with('0') {
-        frac.pop();
-    }
-    while frac.len() < min_frac {
-        frac.push('0');
-    }
-    // minimumIntegerDigits zero padding.
-    let min_int = get_num(o, "__nf_minint").unwrap_or(1) as usize;
-    while digits.len() < min_int {
-        digits.insert(0, '0');
-    }
-    if frac.is_empty() {
-        Some(digits)
-    } else {
-        Some(format!("{digits}.{frac}"))
     }
 }
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
     let style = get_str(o, "__nf_style");
+    // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
+    // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
     let mut value = x;
-    let mut exact = exact;
+    let mut digits = exact.or_else(|| x.is_finite().then(|| ExactDec::from_f64(x)));
+    let finite = digits.is_some();
     if style == "percent" {
         value *= 100.0;
-        // Percent scaling of an exact value is not digit-preserved; fall back to f64.
-        exact = None;
+        if let Some(digits) = &mut digits {
+            digits.scale(2);
+        }
     }
     // Negative zero counts as negative for sign display (so -0 formats as "-0").
     let negative = value.is_sign_negative() && !value.is_nan();
     // scientific / engineering notation: mantissa in [1,10) or [1,1000), plus an exponent.
     let notation = get_str(o, "__nf_notation");
+    let exponent_step = match notation.as_str() {
+        "scientific" => 1,
+        "engineering" => 3,
+        _ => 0,
+    };
     let mut exponent: Option<i32> = None;
-    if (notation == "scientific" || notation == "engineering") && value != 0.0 && value.is_finite()
-    {
-        let mut e = value.abs().log10().floor() as i32;
-        if notation == "engineering" {
-            e -= e.rem_euclid(3);
-        }
-        value /= 10f64.powi(e);
-        // Guard against log10 rounding pushing the mantissa to 10.
-        if value.abs()
-            >= if notation == "engineering" {
-                1000.0
-            } else {
-                10.0
-            }
-        {
-            value /= 10.0;
-            e += 1;
-        }
+    if let Some(digits) = digits.as_mut().filter(|_| exponent_step > 0) {
+        let e = msd_exponent(digits);
+        let e = e - e.rem_euclid(exponent_step);
+        digits.scale(-e);
         exponent = Some(e);
     }
     // compact notation: scale by the CLDR compact pattern for the value's magnitude; the pattern
@@ -1199,21 +1117,55 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     } else {
         "short"
     };
-    let compacting = notation == "compact" && value.is_finite() && value != 0.0;
+    let compacting = notation == "compact" && digits.as_ref().is_some_and(|d| !d.is_zero());
     let compact_loc = &if compacting {
         compact_locale(&get_str(o, "__nf_locale"))
     } else {
         String::new()
     };
     let mut compact = None;
-    if compacting {
-        compact = compact_scale(compact_loc, compact_style, magnitude(value.abs()));
+    if let Some(digits) = digits.as_mut().filter(|_| compacting) {
+        compact = compact_scale(compact_loc, compact_style, msd_exponent(digits));
         if let Some((_, e)) = compact {
             value = unscaled / 10f64.powi(e);
-            exact = None;
+            digits.scale(-e);
         }
     }
-    let (int_part, frac_part) = if value.is_nan() {
+    let (int_part, frac_part) = if let Some(mut digits) = digits {
+        // Pass the sign so the sign-sensitive rounding modes (ceil/floor and their half-variants)
+        // see it; the returned magnitude is unsigned.
+        let mut mag = format_magnitude(&digits, negative, o);
+        if let Some(e) = &mut exponent {
+            // Rounding can carry the mantissa to 10 (or 1000), which belongs to the next exponent.
+            let int = mag.split('.').next().unwrap_or("");
+            if int.trim_start_matches('0').len() > exponent_step as usize {
+                digits.scale(-exponent_step);
+                *e += exponent_step;
+                mag = format_magnitude(&digits, negative, o);
+            }
+        }
+        // A rounding carry into the next power of ten picks the compact pattern again (ECMA-402
+        // ComputeExponent), so 999999 is "1M" rather than "1000K".
+        if compacting {
+            let int_digits = mag.split('.').next().unwrap_or("").trim_start_matches('0');
+            let shown = int_digits.len() as i32 - 1;
+            if shown > msd_exponent(&digits) {
+                let scale = compact.map_or(0, |(_, e)| e);
+                let next = compact_scale(compact_loc, compact_style, scale + shown);
+                let next_scale = next.map_or(0, |(_, e)| e);
+                if next_scale != scale {
+                    compact = next;
+                    value = unscaled / 10f64.powi(next_scale);
+                    digits.scale(scale - next_scale);
+                    mag = format_magnitude(&digits, negative, o);
+                }
+            }
+        }
+        match mag.split_once('.') {
+            Some((a, b)) => (a.to_string(), Some(b.to_string())),
+            None => (mag, None),
+        }
+    } else if value.is_nan() {
         let loc = get_str(o, "__nf_locale");
         let mut lp = loc.split('-');
         let lang = lp.next().unwrap_or("en");
@@ -1227,29 +1179,8 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
             crate::intl::data::nan_symbol(lang, region).to_string(),
             None,
         )
-    } else if value.is_infinite() {
-        ("\u{221e}".to_string(), None)
     } else {
-        let mut mag = round_for_notation(o, &notation, value, exact.as_ref());
-        // A rounding carry into the next power of ten picks the compact pattern again (ECMA-402
-        // ComputeExponent), so 999999 is "1M" rather than "1000K".
-        if compacting {
-            let scale = compact.map_or(0, |(_, e)| e);
-            let int_digits = mag.split('.').next().unwrap_or("").trim_start_matches('0');
-            let shown = scale + int_digits.len() as i32 - 1;
-            if shown > magnitude(unscaled.abs()) {
-                let next = compact_scale(compact_loc, compact_style, shown);
-                if next.map_or(0, |(_, e)| e) != scale {
-                    compact = next;
-                    value = unscaled / 10f64.powi(compact.map_or(0, |(_, e)| e));
-                    mag = round_for_notation(o, &notation, value, None);
-                }
-            }
-        }
-        match mag.split_once('.') {
-            Some((a, b)) => (a.to_string(), Some(b.to_string())),
-            None => (mag.clone(), None),
-        }
+        ("\u{221e}".to_string(), None)
     };
     // The compact pattern follows the plural category of the rounded, scaled number; CLDR's
     // explicit "1" pattern (fr "mille") applies when that number is exactly one.
@@ -1274,7 +1205,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     });
     // A value that rounds to zero (e.g. -0.0001 with the default 3 fraction digits) is "zero" for
     // the purpose of the `exceptZero`/`negative` sign rules, even though its sign bit is negative.
-    let rounded_zero = value.is_finite()
+    let rounded_zero = finite
         && int_part.chars().all(|c| c == '0')
         && frac_part.as_deref().unwrap_or("").chars().all(|c| c == '0');
     let grouping = o
@@ -1295,7 +1226,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         .unwrap_or("");
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
-    let grouped = if exponent.is_some() || !value.is_finite() {
+    let grouped = if exponent.is_some() || !finite {
         int_part.clone()
     } else {
         let min_digits = crate::intl::data::minimum_grouping_digits(lang, region);
@@ -1313,7 +1244,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
     let sign_display = get_str(o, "__nf_signdisplay");
     let zeroish = rounded_zero || value.is_nan();
-    let sign = match sign_display.as_str() {
+    let mut sign = match sign_display.as_str() {
         "never" => "",
         "always" => {
             if negative {
@@ -1347,11 +1278,20 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
     };
     if let Some(pattern) = compact_pattern {
-        let positive = pattern.split(';').next().unwrap_or(pattern);
-        num = match (positive.find('0'), positive.rfind('0')) {
-            (Some(a), Some(b)) => format!("{}{num}{}", &positive[..a], &positive[b + 1..]),
+        let (positive, negative_pattern) = pattern.split_once(';').unwrap_or((pattern, ""));
+        // An explicit negative subpattern (sw "elfu -0") puts the sign inside the pattern, and a
+        // displayed plus sign takes the same place; otherwise the sign precedes the pattern.
+        let sub = if !sign.is_empty() && negative_pattern.contains('-') {
+            let signed = negative_pattern.replacen('-', sign, 1);
+            sign = "";
+            signed
+        } else {
+            positive.to_string()
+        };
+        num = match (sub.find('0'), sub.rfind('0')) {
+            (Some(a), Some(b)) => format!("{}{num}{}", &sub[..a], &sub[b + 1..]),
             // A pattern without digits (it "mille") replaces the number.
-            _ => positive.to_string(),
+            _ => sub,
         };
     }
 
@@ -1399,7 +1339,12 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                 // A code carries the space that separates it from a number after it.
                 format!("{num}\u{a0}{}", sym.trim_end_matches('\u{a0}'))
             } else {
-                format!("{sym}{num}")
+                let space = if lang == "sw" && compacting && !sym.ends_with(is_space) {
+                    "\u{a0}"
+                } else {
+                    ""
+                };
+                format!("{sym}{space}{num}")
             };
             // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
             // locales (de) keep the minus sign.
@@ -1420,7 +1365,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                     let cat = crate::intl::data::plural_cardinal(
                         o_lang(o),
                         value.abs().trunc() as u64,
-                        value.fract() != 0.0,
+                        value.is_finite() && value.fract() != 0.0,
                         0,
                     );
                     format!("{sign}{}", unit_wrap(&num, &unit, &disp, cat != "one"))
@@ -1511,31 +1456,6 @@ fn compact_locale(locale: &str) -> String {
     }
 }
 
-/// Round a finite value for display: compact notation's default (2 significant digits or a whole
-/// number, whichever shows more fraction digits) unless significant digits were requested, else
-/// the exact digits of a BigInt or decimal-string input, else the formatter's rounding options.
-fn round_for_notation(o: &Gc, notation: &str, value: f64, exact: Option<&ExactDec>) -> String {
-    let has_sig = o.borrow().props.contains("__nf_minsig");
-    if notation == "compact" && !has_sig {
-        // roundingPriority "morePrecision" over (max 0 fraction) and (max 2 significant): pick
-        // whichever shows more fraction digits (ties keep the integer/fraction result).
-        let s_frac = round_fraction_dec(value.abs(), 0, 0, 1, "halfExpand");
-        let s_sig = round_significant_dec(value.abs(), 2, 1, "halfExpand");
-        let fd = |s: &str| s.split('.').nth(1).map(|f| f.len()).unwrap_or(0);
-        if fd(&s_sig) > fd(&s_frac) {
-            s_sig
-        } else {
-            s_frac
-        }
-    } else if let Some(mag) = exact.and_then(|ed| exact_magnitude(ed, o)) {
-        mag
-    } else {
-        // Pass the signed value so the sign-sensitive rounding modes (ceil/floor and their
-        // half-variants) see the true sign; the returned magnitude is unsigned.
-        format_magnitude(value, o)
-    }
-}
-
 /// The power-of-ten pattern key and the exponent a number of
 /// magnitude `mag` is scaled by in compact notation, or `None` when the locale leaves it whole
 /// (below 1000, or a "0" pattern such as ja 1000).
@@ -1577,17 +1497,6 @@ fn compact_scale(loc: &str, style: &str, mag: i32) -> Option<(&'static str, i32)
     // The pattern's zeros are the digits kept before scaling: "00K" shows 10^4 as "10K".
     let zeros = positive.bytes().filter(|&b| b == b'0').count().max(1) as i32;
     Some((typ, typ.len() as i32 - zeros))
-}
-
-/// The decimal magnitude of a positive finite `x`: the `e` with 10^e <= x < 10^(e+1).
-fn magnitude(x: f64) -> i32 {
-    let mut e = x.log10().floor() as i32;
-    if 10f64.powi(e) > x {
-        e -= 1;
-    } else if 10f64.powi(e + 1) <= x {
-        e += 1;
-    }
-    e
 }
 
 fn unit_wrap(num: &str, unit: &str, display: &str, plural: bool) -> String {
@@ -1640,8 +1549,8 @@ pub(crate) fn xlate_digits(s: &str, nu: &str) -> String {
 
 fn format_number(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Value> {
     let o = instance(i, this)?;
-    let n = to_intl_number(i, x)?;
-    let s = assemble_number_exact(i, &o, n, exact_of(x));
+    let IntlNumber { value, exact } = to_intl_number(i, x)?;
+    let s = assemble_number_exact(i, &o, value, exact);
     Ok(Value::from_string(xlate_digits(
         &s,
         &get_str(&o, "__nf_nu"),
@@ -1661,23 +1570,77 @@ fn suffix_type_of(o: &Gc) -> String {
     }
 }
 
-fn to_intl_number(i: &mut Interp, x: &Value) -> Result<f64, Value> {
-    // ToIntlMathematicalValue — we approximate with ToNumber (BigInt handled as its value).
-    match x {
-        Value::BigInt(b) => Ok(b.to_f64()),
-        _ => ab(i.to_number(x)),
+/// An intl mathematical value: the nearest Number, plus the digits when the input was a BigInt or a
+/// decimal string.
+struct IntlNumber {
+    value: f64,
+    exact: Option<ExactDec>,
+}
+
+/// ToIntlMathematicalValue. Objects convert to a primitive once, so `valueOf` can return a BigInt.
+fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Value> {
+    let primitive = ab(i.to_primitive(x, Hint::Number))?;
+    if let Value::BigInt(b) = &primitive {
+        return Ok(IntlNumber {
+            value: b.to_f64(),
+            exact: Some(ExactDec {
+                int: b.to_string_radix(10).trim_start_matches('-').to_string(),
+                frac: String::new(),
+            }),
+        });
     }
+    let value = ab(i.to_number(&primitive))?;
+    let exact = match &primitive {
+        Value::Str(s) if value.is_finite() => ExactDec::parse(s),
+        _ => None,
+    };
+    Ok(IntlNumber { value, exact })
 }
 
 fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Value> {
     let o = instance(i, this)?;
-    let n = to_intl_number(i, x)?;
-    let whole = assemble_number_exact(i, &o, n, exact_of(x));
+    let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
+    let finite = n.is_finite() || exact.is_some();
+    let whole = assemble_number_exact(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
     let (dec, grp) = loc_seps(&o);
-    // Unit style: rebuild from the CLDR pattern so a unit prefix/suffix (e.g. ko "시속 {0}킬로미터")
-    // is tagged as unit/literal around the number's own parts.
-    let parts = if get_str(&o, "__nf_style") == "unit" && n.is_finite() {
+    let style = get_str(&o, "__nf_style");
+    let locale = get_str(&o, "__nf_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
+    let parts = if style == "currency"
+        && get_str(&o, "__nf_notation") == "compact"
+        && finite
+        && !curr_symbol_after(lang)
+        && !whole.starts_with('(')
+    {
+        // Separate the currency before parsing compact prefixes with an internal sign.
+        let symbol = currency_symbol_loc(
+            lang,
+            &get_str(&o, "__nf_currency"),
+            &get_str(&o, "__nf_currencydisplay"),
+        );
+        let mut p = Vec::new();
+        let mut rest = whole.as_str();
+        if let Some(unsigned) = rest.strip_prefix(['-', '+']) {
+            let sign = &rest[..1];
+            p.push((
+                if sign == "-" { "minusSign" } else { "plusSign" },
+                sign.to_string(),
+            ));
+            rest = unsigned;
+        }
+        let currency = symbol.trim_end_matches(is_space);
+        if let Some(body) = rest.strip_prefix(currency) {
+            p.push(("currency", currency.to_string()));
+            rest = body.trim_start_matches(is_space);
+            if body.len() > rest.len() {
+                p.push(("literal", body[..body.len() - rest.len()].to_string()));
+            }
+        }
+        p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
+        p
+    } else if style == "unit" && finite {
+        // Rebuild the unit affixes around the number using the CLDR pattern.
         if let Some(pat) = unit_pattern_of(&o, n) {
             let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
             let num_only = whole
@@ -1764,12 +1727,14 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
         ("zh", "TW" | "HK" | "MO") => "zh-Hant",
         ("zh", _) => "zh-Hans",
         ("en", "IN") => "en-IN",
+        // No Swahili unit data yet: keep the English patterns sw used when it resolved to en.
+        ("sw", _) => "en",
         _ => lang,
     };
     let cat = crate::intl::data::plural_cardinal(
         o_lang(o),
         value.abs().trunc() as u64,
-        value.fract() != 0.0,
+        value.is_finite() && value.fract() != 0.0,
         0,
     );
     crate::cldr::unit_pattern(cldr_loc, &unit, style, cat)
@@ -1907,13 +1872,23 @@ fn decompose_parts(
     }
     if !prefix.is_empty() && suffix_type == "compact" {
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
-        // before the number is its own literal.
-        let word = prefix.trim_end_matches(is_space);
+        // before the number is its own literal, and a sign placed inside the pattern (sw
+        // "elfu -1") follows it.
+        let (body, sign) = match prefix.strip_suffix(['-', '+']) {
+            Some(body) => (body, &prefix[body.len()..]),
+            None => (prefix.as_str(), ""),
+        };
+        let word = body.trim_end_matches(is_space);
         if !word.is_empty() {
             parts.push(("compact", word.to_string()));
         }
-        if word.len() < prefix.len() {
-            parts.push(("literal", prefix[word.len()..].to_string()));
+        if word.len() < body.len() {
+            parts.push(("literal", body[word.len()..].to_string()));
+        }
+        match sign {
+            "-" => parts.push(("minusSign", "-".to_string())),
+            "+" => parts.push(("plusSign", "+".to_string())),
+            _ => {}
         }
     } else if !prefix.is_empty() {
         // A leading currency symbol vs. a stray literal — classify a $ / letters as currency.

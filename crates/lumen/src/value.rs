@@ -1032,47 +1032,48 @@ impl Drop for Object {
         // Drain those owners iteratively, without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
         {
-            let promise = std::mem::replace(&mut self.exotic, Exotic::None);
-            if let Some(queue) = state.dropping_promises.borrow_mut().as_mut() {
-                queue.push(promise);
-                return;
-            }
-            state.dropping_promises.replace(Some(Vec::new()));
-            drop(promise);
-            loop {
-                let next = state.dropping_promises.borrow_mut().as_mut().unwrap().pop();
-                let Some(next) = next else { break };
-                drop(next);
-            }
-            state.dropping_promises.take();
+            drain(
+                &state.dropping_promises,
+                std::mem::replace(&mut self.exotic, Exotic::None),
+            );
         }
         // A deeply nested acyclic object/array graph can own its entire chain through `props`.
         // Drain those owners iteratively so dropping deep trees never overflows the native stack.
         if self.props.has_drop_children() {
-            state.drop_props(std::mem::take(&mut self.props));
+            drain(&state.dropping_props, std::mem::take(&mut self.props));
+        }
+        // The same for a long prototype chain. The properties go first because they can hold the
+        // other reference to the prototype.
+        if self
+            .proto
+            .as_ref()
+            .is_some_and(|proto| Rc::strong_count(proto) == 1)
+        {
+            drain(&state.dropping_protos, self.proto.take());
         }
         // Chained iterator helpers own each other through their slots.
         if let Exotic::IteratorHelper(slots) = &mut self.exotic {
-            state.drop_props(std::mem::take(&mut **slots));
+            drain(&state.dropping_props, std::mem::take(&mut **slots));
         }
     }
 }
 
-impl GcState {
-    fn drop_props(&self, props: Props) {
-        if let Some(queue) = self.dropping_props.borrow_mut().as_mut() {
-            queue.push(props);
-            return;
-        }
-        self.dropping_props.replace(Some(Vec::new()));
-        drop(props);
-        loop {
-            let next = self.dropping_props.borrow_mut().as_mut().unwrap().pop();
-            let Some(next) = next else { break };
-            drop(next);
-        }
-        self.dropping_props.take();
+/// Drop `owner`. What the drops inside it hand to the same `queue` is dropped here in a loop, so a
+/// chain of owners takes no native stack for its length.
+fn drain<T>(queue: &RefCell<Option<Vec<T>>>, owner: T) {
+    if let Some(queue) = queue.borrow_mut().as_mut() {
+        queue.push(owner);
+        return;
     }
+    queue.replace(Some(Vec::new()));
+    drop(owner);
+    loop {
+        // No borrow is held across the drop.
+        let next = queue.borrow_mut().as_mut().unwrap().pop();
+        let Some(next) = next else { break };
+        drop(next);
+    }
+    queue.take();
 }
 
 // The GC is a refcount-based cycle collector (lumen has no tracing GC). Every heap object is
@@ -1088,6 +1089,7 @@ struct GcState {
     registry: RefCell<GcRegistry>,
     dropping_promises: RefCell<Option<Vec<Exotic>>>,
     dropping_props: RefCell<Option<Vec<Props>>>,
+    dropping_protos: RefCell<Option<Vec<Option<Gc>>>>,
     live: Cell<i64>,
     #[cfg(feature = "embed")]
     allocated: Cell<u64>,
@@ -1106,6 +1108,7 @@ thread_local! {
         allocated: Cell::new(0),
         dropping_promises: RefCell::new(None),
         dropping_props: RefCell::new(None),
+        dropping_protos: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

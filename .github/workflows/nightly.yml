@@ -52,7 +52,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: ''
-          - os: macos-15-intel
+          - os: lucid-macos-x64
             target: x86_64-apple-darwin
             ext: ''
           - os: windows-latest

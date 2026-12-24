@@ -1,3 +1,4 @@
 self-hosted-runner:
   labels:
-    - pulsar-macos
+    - lucid-macos-arm64
+    - lucid-macos-x64
