@@ -52,7 +52,7 @@ fn non_numeric(f: &File<'_>, mut i: usize, mut end: usize) -> bool {
             let next = f.until(f.after(part), end, &["+", "-"]);
             let string = (next == part + 1 && f.t[part].kind == Kind::String)
                 || f.at(part) == "typeof"
-                || f.at(part) == "(" && f.after(part) == next && non_numeric(f, part + 1, next);
+                || f.at(part) == "(" && f.after(part) == next && non_numeric(f, part, next);
             if part == i {
                 text = string
             } else if f.prev(part) == "+" {
@@ -291,10 +291,11 @@ impl Checks<'_, '_> {
                 ] {
                     if same {
                         let safe = self.opts.suggest
-                            && !(same_left && same_right)
+                            && (!same_left || edit.start == f.t[i + 1].start)
                             && f.name(start)
                             && start + 1 == i
-                            && !f.src[edit.clone()].contains('/');
+                            && !f.src[edit.clone()].contains("//")
+                            && !f.src[edit.clone()].contains("/*");
                         self.emit(
                             Misrefactored,
                             f.span(start, end),

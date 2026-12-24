@@ -782,3 +782,165 @@ fn global_checks_and_condition_options_preserve_expression_boundaries() {
         "{output}"
     );
 }
+
+#[test]
+fn test_runners_match_imported_aliases_and_ignore_shadowed_expect() {
+    let p = Project::new();
+    p.put("sample.test.ts","import {expect as check} from 'vitest'; check(value).toEqual(2); function inner(expect){ expect(x).toEqual(y); }");
+    p.put("production.js", "expect(value).toEqual(y);");
+    let out = p.run(
+        &[
+            "--vitest-plugin",
+            "-A",
+            "all",
+            "-D",
+            "vitest/prefer-strict-equal",
+            "-f",
+            "json",
+            ".",
+        ],
+        1,
+    );
+    assert_eq!(
+        out.matches("vitest(prefer-strict-equal)").count(),
+        1,
+        "{out}"
+    );
+    assert!(out.contains("sample.test.ts"), "{out}")
+}
+
+#[test]
+fn matcher_fixes_preserve_computed_names_comments_and_suggestion_levels() {
+    let p = Project::new();
+    p.put("sample.spec.js","expect(fn)['toBeCalledTimes'](/* keep, */1,); expect(arr.length).toBe(3); expect(x).toEqual(2);");
+    p.run(
+        &[
+            "--vitest-plugin",
+            "-A",
+            "all",
+            "-D",
+            "vitest/prefer-called-once",
+            "-D",
+            "vitest/prefer-to-have-length",
+            "-D",
+            "vitest/prefer-strict-equal",
+            "--fix",
+            "sample.spec.js",
+        ],
+        1,
+    );
+    assert_eq!(fs::read_to_string(p.0.join("sample.spec.js")).unwrap(),"expect(fn)['toBeCalledOnce'](/* keep, */); expect(arr).toHaveLength(3); expect(x).toEqual(2);");
+    p.run(
+        &[
+            "--vitest-plugin",
+            "-A",
+            "all",
+            "-D",
+            "vitest/prefer-called-times",
+            "--fix",
+            "sample.spec.js",
+        ],
+        1,
+    );
+    assert!(fs::read_to_string(p.0.join("sample.spec.js"))
+        .unwrap()
+        .contains("/* keep, */"));
+}
+
+#[test]
+fn jest_prefixes_hooks_and_test_filtering() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["jest"],"categories":{"correctness":"off"},"rules":{
+        "jest/no-hooks":["error",{"allow":["afterAll"]}],
+        "jest/no-test-prefixes":"error","jest/no-focused-tests":"warn"
+    }}"#,
+    );
+    p.put(
+        "a.test.js",
+        "beforeEach(setup); afterAll(cleanup); fit('x', testCase);",
+    );
+    let out = p.run(&["--fix", "-f", "json", "a.test.js"], 1);
+    assert_eq!(out.matches("jest(").count(), 2, "{out}");
+    assert!(
+        out.contains("jest(no-hooks)") && out.contains("jest(no-focused-tests)"),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("a.test.js")).unwrap(),
+        "beforeEach(setup); afterAll(cleanup); it.only('x', testCase);"
+    );
+}
+
+#[test]
+fn prefer_catch_preserves_parenthesized_second_argument() {
+    let p = Project::new();
+    p.put(
+        "p.js",
+        "task.then((null), (onError)); function run(undefined){task.then((undefined), fail)}",
+    );
+    p.run(
+        &[
+            "--promise-plugin",
+            "-A",
+            "all",
+            "-D",
+            "promise/prefer-catch",
+            "--fix-suggestions",
+            "p.js",
+        ],
+        1,
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("p.js")).unwrap(),
+        "task.catch((onError)); function run(undefined){task.then((undefined), fail)}"
+    );
+}
+
+#[test]
+fn matcher_identifier_escapes_and_computed_boolean_suggestions() {
+    let p = Project::new();
+    p.put(
+        "sample.test.ts",
+        r#"expect(fn).toBeCalled\u0054imes(1); expect(user)["toBeTruthy"]();"#,
+    );
+    p.run(
+        &[
+            "--vitest-plugin",
+            "-A",
+            "all",
+            "-D",
+            "vitest/prefer-called-once",
+            "-D",
+            "vitest/prefer-strict-boolean-matchers",
+            "--fix-suggestions",
+            "sample.test.ts",
+        ],
+        0,
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("sample.test.ts")).unwrap(),
+        r#"expect(fn).toBeCalledOnce(); expect(user)["toBe"](true);"#
+    )
+}
+
+#[test]
+fn mock_call_count_edit_keeps_explanatory_comments() {
+    let p = Project::new();
+    let src = "expect(fn.mock.calls).toHaveLength(/* keep this reason */ 1);";
+    p.put("a.test.js", src);
+    p.run(
+        &[
+            "--jest-plugin",
+            "-A",
+            "all",
+            "-D",
+            "jest/prefer-to-have-been-called-times",
+            "--fix",
+            "a.test.js",
+        ],
+        1,
+    );
+    assert_eq!(fs::read_to_string(p.0.join("a.test.js")).unwrap(), src)
+}

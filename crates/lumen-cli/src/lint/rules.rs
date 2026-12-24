@@ -201,6 +201,46 @@ rules! {
     NoChaining "oxc/no-optional-chaining" 0 "Optional chaining is not allowed.";
     RestProperties "oxc/no-rest-spread-properties" 0 "Object rest or spread properties are not allowed.";
     ExportThis "oxc/no-this-in-exported-function" 0 "`this` should not be used in exported functions";
+    JAlias "jest/no-alias-methods" 0 "no-alias-methods";
+    VAlias "vitest/no-alias-methods" 0 "no-alias-methods";
+    JStrictEqual "jest/prefer-strict-equal" 0 "prefer-strict-equal";
+    VStrictEqual "vitest/prefer-strict-equal" 0 "prefer-strict-equal";
+    JLength "jest/prefer-to-have-length" 0 "prefer-to-have-length";
+    VLength "vitest/prefer-to-have-length" 0 "prefer-to-have-length";
+    JContain "jest/prefer-to-contain" 0 "prefer-to-contain";
+    VContain "vitest/prefer-to-contain" 0 "prefer-to-contain";
+    JToBe "jest/prefer-to-be" 0 "prefer-to-be";
+    VToBe "vitest/prefer-to-be" 0 "prefer-to-be";
+    JCalledWith "jest/prefer-called-with" 0 "prefer-called-with";
+    VCalledWith "vitest/prefer-called-with" 0 "prefer-called-with";
+    JMockTimes "jest/prefer-to-have-been-called-times" 0 "prefer-to-have-been-called-times";
+    VMockTimes "vitest/prefer-to-have-been-called-times" 0 "prefer-to-have-been-called-times";
+    JThrowMessage "jest/require-to-throw-message" 0 "require-to-throw-message";
+    VThrowMessage "vitest/require-to-throw-message" 0 "require-to-throw-message";
+    JCommentTest "jest/no-commented-out-tests" 0 "no-commented-out-tests";
+    VCommentTest "vitest/no-commented-out-tests" 0 "no-commented-out-tests";
+    JHooks "jest/no-hooks" 0 "no-hooks";
+    VHooks "vitest/no-hooks" 0 "no-hooks";
+    JPrefix "jest/no-test-prefixes" 0 "no-test-prefixes";
+    VPrefix "vitest/no-test-prefixes" 0 "no-test-prefixes";
+    JTodo "jest/prefer-todo" 0 "prefer-todo";
+    VTodo "vitest/prefer-todo" 0 "prefer-todo";
+    JMocks "jest/no-mocks-import" 0 "no-mocks-import";
+    VMocks "vitest/no-mocks-import" 0 "no-mocks-import";
+    VDisabled "vitest/no-disabled-tests" 0 "no-disabled-tests";
+    VFocused "vitest/no-focused-tests" 0 "no-focused-tests";
+    JComparison "jest/prefer-comparison-matcher" 0 "prefer-comparison-matcher";
+    VComparison "vitest/prefer-comparison-matcher" 0 "prefer-comparison-matcher";
+    JEquality "jest/prefer-equality-matcher" 0 "prefer-equality-matcher";
+    VEquality "vitest/prefer-equality-matcher" 0 "prefer-equality-matcher";
+    VOnce "vitest/prefer-called-once" 0 "prefer-called-once";
+    VTimes "vitest/prefer-called-times" 0 "prefer-called-times";
+    VStrictBool "vitest/prefer-strict-boolean-matchers" 0 "prefer-strict-boolean-matchers";
+    VTruthy "vitest/prefer-to-be-truthy" 0 "prefer-to-be-truthy";
+    VFalsy "vitest/prefer-to-be-falsy" 0 "prefer-to-be-falsy";
+    VObjectTest "vitest/prefer-to-be-object" 0 "prefer-to-be-object";
+    VNodeTest "vitest/no-import-node-test" 0 "no-import-node-test";
+    VWarnTodo "vitest/warn-todo" 0 "warn-todo";
 }
 use Rule::*;
 impl Rule {
@@ -222,9 +262,8 @@ impl Rule {
             | UnnecessaryAwait | SinglePromise | SetSize | EnumDup | AsConst | AssertChain
             | GetterReturn | Thenable | FallbackSpread | UselessSpread | NewArray | DoubleBang
             | ThisAlias | WrapperType | DupAttr | ReactKey | TestOnly | SkipTest | DoubleComp
-            | Erasing | MissingThrow | NoCallbackInPromise | NewStatics | ValidParams => {
-                "correctness"
-            }
+            | Erasing | MissingThrow | NoCallbackInPromise | NewStatics | ValidParams
+            | JThrowMessage | VThrowMessage | VDisabled | VFocused | VWarnTodo => "correctness",
             Console | Alert | Empty | Any | Var | Proto | NotNull | NoVoid | Increment
             | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn
             | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
@@ -236,18 +275,31 @@ impl Rule {
             | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
             | Exponent | AssignmentOp | CallbackReturn | ExportsStyle | GlobalRequire
             | MixedRequires | SyncMethod | AvoidNew | NoNesting | ReturnWrap | ParamNames
-            | AwaitCallbacks | AwaitThen | PreferCatch => "style",
+            | AwaitCallbacks | AwaitThen | PreferCatch | JAlias | VAlias | JStrictEqual
+            | VStrictEqual | JLength | VLength | JContain | VContain | JToBe | VToBe
+            | JCalledWith | VCalledWith | JMockTimes | VMockTimes | JHooks | VHooks | JPrefix
+            | VPrefix | JTodo | VTodo | JMocks | VMocks | JComparison | VComparison | JEquality
+            | VEquality | VOnce | VTimes | VStrictBool | VTruthy | VFalsy | VObjectTest
+            | VNodeTest => "style",
             SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
             | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
             | NoElse => "pedantic",
             Undef | ReturnFinally => "nursery",
             NoNew | NoConcat | NoBoolTernary | ExportsAssign | AlwaysReturn | MultipleResolved
-            | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis => "suspicious",
+            | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis | JCommentTest
+            | VCommentTest => "suspicious",
         }
     }
     pub fn fix_kind(self) -> &'static str {
         match self {
             Debugger => "fixable_suggestion",
+            TestOnly | VFocused | JStrictEqual | VStrictEqual | JContain | VContain
+            | JCalledWith | VCalledWith | JToBe | VToBe | JEquality | VEquality | VNodeTest
+            | VStrictBool | VTruthy | VFalsy => "conditional_suggestion",
+            JAlias | VAlias | JLength | VLength | JMockTimes | VMockTimes | JComparison
+            | VComparison | JPrefix | VPrefix | VOnce | VTimes | JTodo | VTodo | VObjectTest => {
+                "conditional_fix"
+            }
             ExportsAssign | NewStatics => "fixable_fix",
             BadBitwise | Misrefactored | ApproxConstant | PreferCatch | NoEmptyFn => {
                 "conditional_suggestion"
@@ -284,6 +336,7 @@ impl Rule {
 }
 pub(super) struct Checks<'a, 'b> {
     pub f: &'a File<'b>,
+    pub path: &'a std::path::Path,
     pub opts: &'a Options,
     pub out: Vec<Finding>,
     pub disabled: Vec<(Range<usize>, Option<String>)>,
@@ -608,11 +661,6 @@ impl Checks<'_, '_> {
                     }
                 }
                 "as" if a == p => self.redundant_name(i),
-                "test" | "it" | "describe"
-                    if a == "." && matches!(b, "only" | "skip") && f.at(i + 3) == "(" =>
-                {
-                    self.one(if b == "only" { TestOnly } else { SkipTest }, i + 2)
-                }
                 "RegExp" if a == "(" => self.regexp_constructor(i + 2),
                 "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" if i > 0 && !a.is_empty() => {
                     self.compare(i)

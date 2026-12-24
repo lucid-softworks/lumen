@@ -383,11 +383,18 @@ impl Checks<'_, '_> {
                 if key == "then" && f.at(dot) != "[" && args.len() >= 2 {
                     let before = self.out.len();
                     self.one(PreferCatch, prop);
+                    let mut first = args[0].clone();
+                    while f.at(first.start) == "(" && f.after(first.start) == first.end {
+                        first.start += 1;
+                        first.end -= 1
+                    }
                     if self.opts.suggest
                         && self.out.len() > before
-                        && args[0].len() == 1
-                        && (f.at(i + 1) == "null"
-                            || f.at(i + 1) == "undefined" && ix.global(i + 1, "undefined"))
+                        && first.len() == 1
+                        && (f.at(first.start) == "null"
+                            || f.at(first.start) == "undefined"
+                                && ix.global(first.start, "undefined"))
+                        && !f.src[f.t[i + 1].start..f.t[args[1].start].start].contains('/')
                     {
                         let keep = &f.src[f.t[prop].end..f.t[i + 1].start];
                         self.out[before].fix = Some((

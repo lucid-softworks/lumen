@@ -67,6 +67,68 @@ impl<'a> File<'a> {
         i
     }
 }
+impl<'a> File<'a> {
+    /// Statically named access after an object, and the next token.
+    pub(super) fn member(&self, mut i: usize) -> Option<(&'a str, usize)> {
+        if self.at(i) == "?." && self.at(i + 1) == "[" {
+            i += 1
+        }
+        match self.at(i) {
+            "." | "?." if self.name(i + 1) => Some((self.at(i + 1), i + 2)),
+            "[" if self.at(i + 2) == "]"
+                && matches!(self.t[i + 1].kind, Kind::String | Kind::Text) =>
+            {
+                Some((self.at(i + 1).trim_matches(['\'', '"', '`']), i + 3))
+            }
+            _ => None,
+        }
+    }
+
+    /// Walk left over member accesses and calls, skipping argument lists.
+    pub(super) fn chain_start(&self, mut i: usize) -> usize {
+        loop {
+            if matches!(self.at(i), ")" | "]") {
+                i = self.t[i].pair;
+                if self.prev(i) == "?." {
+                    i -= 1
+                }
+                if i > 0
+                    && (self.name(i - 1)
+                        && !matches!(
+                            self.prev(i),
+                            "return" | "throw" | "await" | "void" | "yield" | "new"
+                        )
+                        || matches!(self.prev(i), ")" | "]"))
+                {
+                    i -= 1;
+                    continue;
+                }
+            }
+            if i >= 2 && matches!(self.prev(i), "." | "?.") {
+                i -= 2
+            } else {
+                return i;
+            }
+        }
+    }
+    pub(super) fn chain_end(&self, i: usize) -> usize {
+        let mut j = self.after(i);
+        loop {
+            if let Some((_, end)) = self.member(j) {
+                j = end
+            } else if matches!(self.at(j), "(" | "[") {
+                j = self.after(j)
+            } else if self.at(j) == "?." && matches!(self.at(j + 1), "(" | "[") {
+                j = self.after(j + 1)
+            } else if self.ts && self.at(j) == "!" && !self.newline(j) {
+                j += 1
+            } else {
+                return j;
+            }
+        }
+    }
+}
+
 type Error = (usize, &'static str);
 struct Scanner<'a> {
     f: File<'a>,
@@ -103,6 +165,39 @@ impl<'a> Scanner<'a> {
     }
     fn peek(&self, n: usize) -> u8 {
         self.b.get(self.i + n).copied().unwrap_or(0)
+    }
+    fn escape_length(&self) -> usize {
+        if self.peek(1) != b'u' {
+            return 0;
+        }
+        if self.peek(2) == b'{' {
+            let mut j = 3;
+            while j < 9 && self.peek(j).is_ascii_hexdigit() {
+                j += 1
+            }
+            if j > 3 && self.peek(j) == b'}' {
+                return j + 1;
+            }
+        } else if (2..6).all(|j| self.peek(j).is_ascii_hexdigit()) {
+            return 6;
+        }
+        0
+    }
+    fn identifier(&mut self) {
+        loop {
+            match self.peek(0) {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => self.i += 1,
+                b'\\' => {
+                    let n = self.escape_length();
+                    if n == 0 {
+                        break;
+                    }
+                    self.i += n
+                }
+                128..=255 if !self.rest().starts_with(char::is_whitespace) => self.take(),
+                _ => break,
+            }
+        }
     }
     fn take(&mut self) {
         self.i += self.rest().chars().next().map_or(0, char::len_utf8);
@@ -375,16 +470,12 @@ impl<'a> Scanner<'a> {
                     }
                     Kind::Number
                 }
+                b'\\' if self.escape_length() > 0 => {
+                    self.identifier();
+                    Kind::Name
+                }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 128..=255 => {
-                    loop {
-                        match self.peek(0) {
-                            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => self.i += 1,
-                            128..=255 if !self.rest().starts_with(char::is_whitespace) => {
-                                self.take()
-                            }
-                            _ => break,
-                        }
-                    }
+                    self.identifier();
                     Kind::Name
                 }
                 _ => {

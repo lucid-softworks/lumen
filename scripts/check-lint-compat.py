@@ -13,7 +13,16 @@ import re
 import subprocess
 import tempfile
 
-START = re.compile(r"\blet\s+(?:mut\s+)?(pass|fail|fix)\s*=\s*vec!\s*\[")
+START = re.compile(
+    r"\blet\s+(?:mut\s+)?(pass|fail|fix)(?:_jest|_vitest)?"
+    r"(?:\s*:\s*Vec<[^;=]+>)?\s*=\s*vec!\s*\["
+    r"|\b(pass|fail|fix)\.extend\(\s*(?:vec!\s*)?\[")
+FIX_MODES = {
+    "SafeFix": "--fix", "Fix": "--fix",
+    "Suggestion": "--fix-suggestions", "SafeFixOrSuggestion": "--fix-suggestions",
+    "DangerousFix": "--fix-dangerously", "DangerousSuggestion": "--fix-dangerously",
+    "All": "--fix-dangerously",
+}
 TOKEN = re.compile(
     r'(?P<space>\s+|//[^\n]*|/\*.*?\*/)'
     r'|(?P<raw>r(?P<hash>#{0,16})".*?"(?P=hash))'
@@ -86,10 +95,17 @@ def cases(path):
             if not stack and t in (",", "]"):
                 if item:
                     src, args, settings = None, [], {}
-                    kind, fixed = vec[1], None
+                    kind, fixed = vec[1] or vec[2], None
+                    mode = "--fix-dangerously"
                     try:
                         if item[0] == "(" and item[-1] == ")":
                             item = item[1:-1]
+                        # Strip literal string conversions without evaluating Rust.
+                        for j in range(len(item) - 5, -1, -1):
+                            if (item[j + 1:j + 5] in ([".", "into", "(", ")"],
+                                                      [".", "to_string", "(", ")"])
+                                    and item[j].startswith(('"', 'r"', 'r#'))):
+                                del item[j + 1:j + 5]
                         code = literal(item[0])
                         rest = item[1:]
                         if kind == "fix":
@@ -97,11 +113,18 @@ def cases(path):
                                 raise ValueError("dynamic fix")
                             fixed = literal(rest[1])
                             rest = rest[2:]
+                            if rest and rest[-1] == ",":
+                                rest.pop()
+                            if rest[-5:-1] == [",", "FixKind", ":", ":"]:
+                                mode = FIX_MODES.get(rest[-1])
+                                if not mode:
+                                    raise ValueError("unrecognized fix level")
+                                rest = rest[:-5]
                         args, settings = options(rest)
                         src = code
                     except (IndexError, ValueError):
                         pass
-                    yield kind, src, args, settings, fixed
+                    yield kind, src, args, settings, fixed, mode
                 item = []
                 if t == "]":
                     break
@@ -122,7 +145,7 @@ def run(command, cwd, key, fixing, files):
     if not (cwd / ".oxlintrc.json").is_file():
         args.extend([*plugins, "-A", "all", "-D", key])
     if fixing:
-        args.append("--fix-dangerously" if fixing == "all" else "--fix")
+        args.append("--fix" if fixing is True else fixing)
     result = subprocess.run([*args, "src"], cwd=cwd, capture_output=True, timeout=90)
     if result.returncode not in (0, 1):
         raise ValueError(f"exit {result.returncode} " + result.stderr.decode(errors="replace")[:200])
@@ -140,7 +163,7 @@ def run(command, cwd, key, fixing, files):
     return {f: (sorted(rows[f]), (cwd / "src" / f).read_bytes() if fixing else None) for f in files}
 
 
-def compare(rule_root, key, commands, examples, vectors):
+def compare(rule_root, key, commands, examples, vectors, conflicts):
     scope, name = key.split("/")
     root = rule_root / scope / name.replace("-", "_")
     sources = root.rglob("*.rs") if root.is_dir() else [root.with_suffix(".rs")]
@@ -153,11 +176,13 @@ def compare(rule_root, key, commands, examples, vectors):
         # Tester::new uses TSX unless the test explicitly switches language.
         extensions = set(re.findall(r'\.change_rule_path_extension\("\.?(\w+)"\)', path.read_text()))
         ext = extensions.pop() if len(extensions) == 1 else "tsx"
-        for kind, source, args, settings, fixed in cases(path):
+        if scope in ("jest", "vitest"):
+            ext = "test." + ext
+        for kind, source, args, settings, fixed, mode in cases(path):
             if source is None:
                 stats["skipped_dynamic_or_configured"] += 1
             else:
-                batch = kind == "fix", json.dumps([args, settings], sort_keys=True)
+                batch = kind == "fix", json.dumps([args, settings, mode], sort_keys=True)
                 group = groups[batch]
                 filename = f"case{len(group)}.{ext}"
                 group[filename] = source
@@ -168,7 +193,7 @@ def compare(rule_root, key, commands, examples, vectors):
         with tempfile.TemporaryDirectory() as work:
             cwd = Path(work)
             (cwd / "src").mkdir()
-            args, settings = json.loads(serialized)
+            args, settings, mode = json.loads(serialized)
             if args or settings:
                 config = {**settings, "plugins": [] if scope == "eslint" else [scope],
                           "categories": {"correctness": "off"},
@@ -193,7 +218,7 @@ def compare(rule_root, key, commands, examples, vectors):
                 try:
                     for filename, code in files.items():
                         (cwd / "src" / filename).write_text(code)
-                    edits = run(commands[1], cwd, key, "all", files)
+                    edits = run(commands[1], cwd, key, mode, files)
                 except (ValueError, KeyError, subprocess.TimeoutExpired):
                     vectors["fix_failed_to_run"] += len(files)
             for filename, code in files.items():
@@ -204,6 +229,8 @@ def compare(rule_root, key, commands, examples, vectors):
                     correct = (bool(actual[0]) == (kind == "fail")
                                and all(row[0] == wanted for row in actual[0]))
                     vectors[kind + ("_equal" if correct else "_different")] += 1
+                    if bool(reference[0]) != (kind == "fail") and all(r[0] == wanted for r in reference[0]):
+                        conflicts[key] += 1
                 elif edits:
                     correct = edits[filename][1] == fixed.encode()
                     vectors["fix_equal" if correct else "fix_different"] += 1
@@ -243,16 +270,18 @@ def main():
                   lumen=subprocess.check_output([commands[1][0], "--version"], text=True).strip(),
                   additional=sorted(available - keys), tested={}, vectors={}, examples=[])
     total = collections.Counter()
+    conflicts = collections.Counter()
     vector_total = collections.Counter()
     for key in sorted(target):
         vectors = collections.Counter()
-        row = compare(root, key, commands, report["examples"], vectors)
+        row = compare(root, key, commands, report["examples"], vectors, conflicts)
         report["vectors"][key] = dict(vectors)
         vector_total.update(vectors)
         report["tested"][key] = row
         total.update(row)
     report["totals"] = dict(total)
     report["vector_totals"] = dict(vector_total)
+    report["reference_label_conflicts"] = dict(conflicts)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"{len(keys & available)}/{len(keys)} rule IDs present, "
           f"{len(keys - available)} missing, {len(target)} inspected")

@@ -23,6 +23,7 @@ pub(super) struct Native {
     pub root_sync: bool,
     pub allowed_env: Vec<String>,
     pub ignore_bin: bool,
+    pub hooks: [Vec<String>; 2],
     pub console_allow: Vec<String>,
     pub unused: UnusedOptions,
     pub globals: std::collections::BTreeMap<String, bool>,
@@ -126,6 +127,10 @@ impl Native {
         };
         let promise = &mut self.promise;
         match (rule, args) {
+            (Rule::JHooks | Rule::VHooks, [o]) => {
+                keys(o, &["allow"])?;
+                self.hooks[usize::from(rule == Rule::VHooks)] = strings(o, "allow")?;
+            }
             (Rule::NoChaining, [o]) => {
                 keys(o, &["message"])?;
                 // Custom help text is not part of the diagnostic message.

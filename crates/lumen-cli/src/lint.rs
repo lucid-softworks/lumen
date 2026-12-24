@@ -14,6 +14,7 @@ mod report;
 mod rules;
 mod scan;
 mod scope;
+mod testsuites;
 use rules::{Checks, Rule, RULES};
 use std::{
     borrow::Cow,
@@ -29,6 +30,8 @@ const HELP: &str = "Check JavaScript, TypeScript, JSX and TSX without running th
   --rules                  List implemented checks
   --node-plugin            Enable Node rules
   --promise-plugin         Enable Promise rules
+  --jest-plugin            Enable Jest rules
+  --vitest-plugin          Enable Vitest rules
   --debug files            Print selected files without loading plugins
   --no-error-on-unmatched-pattern  Allow unmatched globs
   --ignore-path FILE       Use an alternate ignore file
@@ -147,6 +150,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             "--react-plugin" => opt.extra_plugins.push("react".into()),
             "--promise-plugin" => opt.extra_plugins.push("promise".into()),
             "--node-plugin" => opt.extra_plugins.push("node".into()),
+            "--vitest-plugin" => opt.extra_plugins.push("vitest".into()),
             "--jest-plugin" => opt.extra_plugins.push("jest".into()),
             "--fix" | "--fix-suggestions" | "--fix-dangerously" => {
                 opt.fix = true;
@@ -321,6 +325,7 @@ fn analyze(
         Err((pos, msg)) => return Ok(error(pos, msg)),
     };
     let mut checks = Checks {
+        path,
         f: &f,
         opts: opt,
         out: Vec::new(),

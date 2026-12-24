@@ -593,6 +593,14 @@ impl Checks<'_, '_> {
         {
             self.oxc_checks(&ix)
         }
+        if self.level(TestOnly) > 0
+            || self.level(SkipTest) > 0
+            || self.opts.levels[JAlias as usize..=VWarnTodo as usize]
+                .iter()
+                .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.test_suites(&ix)
+        }
         let cfg = &self.opts.native.unused;
         let compile =
             |s: &Option<String>| s.as_deref().map(lumen_host::TextPattern::new).transpose();
