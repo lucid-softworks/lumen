@@ -11753,6 +11753,23 @@ fn sort_rechecks_typed_array_indices_when_deleting_holes() {
 }
 
 #[test]
+fn assembled_strings_join_surrogate_halves() {
+    let check = |code: &str| assert_eq!(run(code), "true", "{code}");
+    check(r#"String.raw({raw: ["a", "\ud83d", "\ude00", "b"]}) === "a😀b""#);
+    check(r#"String.raw({raw: ["\ud83d", ""]}, "\ude00") === "😀""#);
+    check(r#"String.raw({raw: ["\ude00", "\ud83d"]}) === "\ude00\ud83d""#);
+    check(r#"JSON.stringify([[1]], null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud8001""#);
+    check(
+        r#"JSON.stringify({a: {b: 1}}, null, "\udc00\ud800").split("\n")[2] === "\udc00𐀀\ud800\"b\": 1""#,
+    );
+    // The gap keeps ten code units, not ten characters.
+    check(r#"JSON.stringify([1], null, "😀".repeat(6)).split("\n")[1] === "😀".repeat(5) + "1""#);
+    check(
+        r#"JSON.stringify([1], null, "a" + "😀".repeat(6)).split("\n")[1] === "a" + "😀".repeat(4) + "\ud83d1""#,
+    );
+}
+
+#[test]
 fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll(/a/g,'b')"), "bbb");
     assert_eq!(run("'a1b2c3'.replaceAll(/\\d/g,'_')"), "a_b_c_");
