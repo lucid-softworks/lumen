@@ -170,7 +170,14 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "hypot", 2, |i, _t, a| {
         // Coerce every argument (in order), then: any infinite operand yields +Infinity (even
         // alongside a NaN), otherwise any NaN yields NaN, otherwise the Euclidean norm.
+        // The squares of very large and very small numbers do not fit in a double, so those are
+        // summed apart, scaled by a power of two (Blue's algorithm, as in the BLAS nrm2).
+        let (large, large_scale) = (2f64.powi(486), 2f64.powi(-538));
+        let (small, small_scale) = (2f64.powi(-511), 2f64.powi(537));
         let mut sum = 0.0;
+        let mut large_sum = 0.0;
+        let mut large_lost = 0.0; // Kahan compensation: a rounded-up sum could overflow at the end.
+        let mut small_sum = 0.0;
         let mut any_inf = false;
         let mut any_nan = false;
         for v in a {
@@ -179,6 +186,13 @@ pub(super) fn install_math(it: &mut Interp) {
                 any_inf = true;
             } else if n.is_nan() {
                 any_nan = true;
+            } else if n.abs() > large {
+                let square = (n * large_scale) * (n * large_scale) - large_lost;
+                let total = large_sum + square;
+                large_lost = (total - large_sum) - square;
+                large_sum = total;
+            } else if n.abs() < small {
+                small_sum += (n * small_scale) * (n * small_scale);
             } else {
                 sum += n * n;
             }
@@ -187,8 +201,12 @@ pub(super) fn install_math(it: &mut Interp) {
             f64::INFINITY
         } else if any_nan {
             f64::NAN
+        } else if large_sum > 0.0 {
+            (large_sum + sum * large_scale * large_scale).sqrt() / large_scale
+        } else if sum > 0.0 {
+            (sum + small_sum / small_scale / small_scale).sqrt()
         } else {
-            sum.sqrt()
+            small_sum.sqrt() / small_scale
         }))
     });
     it.def_method(&math, "imul", 2, nf_math_imul);
