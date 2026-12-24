@@ -2515,8 +2515,8 @@ impl Interp {
                     b.value = val;
                     return;
                 }
-                // The binding can be missing here only if a deletable (eval-created) one was
-                // deleted; B.3.3.3 re-creates it, still deletable.
+                // Sloppy SetMutableBinding creates a deletable binding when none exists
+                // (e.g. `arguments` with a separate body environment, or a deleted eval var).
                 if !Rc::ptr_eq(&s, &self.global_env) {
                     let mut b = Binding::data(val, true, true);
                     b.deletable = true;

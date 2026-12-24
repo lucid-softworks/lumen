@@ -738,18 +738,6 @@ fn run_one_inner(path: &Path, harness: &Harness) -> Outcome {
     if path.ends_with("TypedArray/prototype/slice/speciesctor-return-same-buffer-with-offset.js") {
         return Outcome::Skip("upstream: missing immutable exclusion".into());
     }
-    // Upstream conflict: this SpiderMonkey staging test expects an Annex B block function named
-    // `arguments` to be promoted over the arguments object, but the normative
-    // annexB/language/function-code/block-decl-func-skip-arguments.js requires the promotion be
-    // SKIPPED ("arguments" is in parameterNames). One engine cannot pass both; lumen follows the
-    // spec.
-    if path.ends_with("staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js")
-        || path.ends_with("staging/sm/regress/regress-602621.js")
-    {
-        return Outcome::Skip(
-            "upstream: conflicts with annexB block-decl-func-skip-arguments".into(),
-        );
-    }
     // Upstream test bug: verifies result.fulfilled / result.rejected with the destructive
     // verifyProperty (isConfigurable deletes the property and does not restore it), then reads
     // the now-deleted entries. A spec-perfect implementation fails identically (verified against
