@@ -830,6 +830,9 @@ const WORKER_JS: &str = r#"
           throw e;
         }
         path = decodeURIComponent(path.slice(7));
+        // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it as the
+        // ESM resolver does (esm.rs file_url_to_path), so the read gets `C:/x`.
+        if (process.platform === "win32" && /^\/[A-Za-z]:/.test(path)) path = path.slice(1);
       }
       const name = options.name;
       const value = options.preload;
