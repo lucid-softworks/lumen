@@ -940,10 +940,7 @@ fn proxy_key_enumerable(
     } else if let Value::Obj(t) = target {
         if let Some(info) = ta_info(i, t) {
             if i.canonical_numeric_index(key).is_some() {
-                return Ok(matches!(
-                    i.ta_index_kind(&info, key),
-                    TaIndex::Element(_)
-                ));
+                return Ok(matches!(i.ta_index_kind(&info, key), TaIndex::Element(_)));
             }
         }
         Ok(t.borrow()
@@ -1155,6 +1152,32 @@ fn ta_info(i: &Interp, o: &Gc) -> Option<crate::value::TaInfo> {
     i.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied()
 }
 
+/// The own property keys of a non-proxy object in `[[OwnPropertyKeys]]` order. A TypedArray's
+/// integer indices live in its buffer rather than its property map, so they are listed first.
+pub(crate) fn own_property_keys(i: &Interp, o: &Gc) -> Vec<Rc<str>> {
+    let ordered = o.borrow().props.ordered_keys();
+    match ta_info(i, o).and_then(|info| i.ta_len(&info)) {
+        Some(len) => (0..len)
+            .map(|idx| Rc::from(idx.to_string()))
+            .chain(ordered)
+            .collect(),
+        None => ordered,
+    }
+}
+
+/// Whether a non-proxy object currently has `key` as an own enumerable property. Checked per key
+/// while copying, since a getter or setter can remove a property or shrink a TypedArray's buffer.
+pub(crate) fn own_property_enumerable(i: &Interp, o: &Gc, key: &str) -> bool {
+    if let Some(info) = ta_info(i, o) {
+        match i.ta_index_kind(&info, key) {
+            TaIndex::Element(_) => return true,
+            TaIndex::Exotic => return false,
+            TaIndex::Ordinary => {}
+        }
+    }
+    o.borrow().props.get(key).is_some_and(|p| p.enumerable())
+}
+
 /// ToObject for an `Object.*` argument: an object is returned as-is, a primitive is boxed to its
 /// wrapper object, and null/undefined throw a TypeError.
 fn to_object_arg(i: &mut Interp, v: Value, method: &str) -> Result<Gc, Value> {
@@ -1232,9 +1255,7 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
                     .props
                     .ordered_keys()
                     .into_iter()
-                    .filter(|k| {
-                        !Interp::is_sym_key(k) && k.parse::<usize>().is_err()
-                    })
+                    .filter(|k| !Interp::is_sym_key(k) && k.parse::<usize>().is_err())
                     .collect()
             })
             .unwrap_or_default();
@@ -4130,13 +4151,12 @@ fn install_object(it: &mut Interp) {
             }
             return Ok(Value::Obj(result));
         }
-        for key in o.borrow().props.ordered_keys() {
+        for key in own_property_keys(i, &o) {
             if Interp::is_private_key(&key) {
                 continue;
             }
-            let prop = o.borrow().props.get(&key).cloned();
-            if let Some(p) = prop {
-                let d = descriptor_from_prop(i, p);
+            let d = own_property_descriptor(i, &o, &key)?;
+            if !matches!(d, Value::Undefined) {
                 result
                     .borrow_mut()
                     .props
@@ -4190,9 +4210,8 @@ fn install_object(it: &mut Interp) {
             }
             let o = from.as_obj().unwrap();
             // Snapshot keys, not attributes: a getter or target setter can change a later key.
-            let keys = o.borrow().props.ordered_keys();
-            for k in keys {
-                if !o.borrow().props.get(&k).is_some_and(|p| p.enumerable()) {
+            for k in own_property_keys(i, o) {
+                if !own_property_enumerable(i, o, &k) {
                     continue;
                 }
                 let v = ab(i.get_member(&from, &k))?;
