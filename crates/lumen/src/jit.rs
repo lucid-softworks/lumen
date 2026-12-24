@@ -1928,6 +1928,12 @@ pub fn compile(
         }
         // Probe once on entry. A failed guard must resume the original loop
         // without retrying on each backedge after partial progress.
+        if polls[pc] && latches[pc].is_some() {
+            // Keep retry_labels pointing at the poll for controlled searches.
+            if kernels::search::emit(&mut a, &kernels::Source(chunk), pc) {
+                emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+            }
+        }
         if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
             let source = kernels::Source(chunk);
             retry_labels[pc] = a.new_label();
@@ -3149,14 +3155,18 @@ pub fn compile(
                     PropRecv::Slot(*s as u32 * 16),
                 );
             }
-            Op::UpdateProp(_, cache, kind)
+            Op::UpdateProp(_, cache, _) | Op::AppendProp(_, cache)
                 if fast & 65536 != 0 && rc_ok && set_prop_inlinable(layout) =>
             {
+                let update = match op {
+                    Op::UpdateProp(_, _, kind) => NumericWrite::Update(*kind),
+                    _ => NumericWrite::AddAssign,
+                };
                 emit_update_prop_inline(
                     &mut a,
                     layout,
                     chunk.jit_cache_ptr(*cache),
-                    *kind,
+                    update,
                     pc as u32,
                     l_unwind,
                 );
@@ -3778,8 +3788,8 @@ pub fn compile(
                             a.cbnz(1, false, l_unwind);
                             a.b(done);
 
-                            // Object.hasOwn(obj, string): the named intrinsic's implementation
-                            // is exactly an own-map lookup for this non-coercing argument shape.
+                            // Object.hasOwn(obj, string): this argument shape needs no coercion,
+                            // so the named intrinsic goes straight to the own-property lookup.
                             a.bind(has_own);
                             a.ldurb(9, 20, -32);
                             a.cmp_imm_w(9, 8);
@@ -4092,7 +4102,7 @@ pub(crate) fn compile_hot(
 ) -> Option<Option<JitCode>> {
     // The tree walker has no bytecode ICs. On a hot transition give
     // field reads one chance to collect a shape before lowering. Do not
-    // delay forced compilation or a cold function entered for its loop.
+    // delay forced compilation or small cold functions entered for a loop.
     #[cfg(lumen_x64)]
     if _allow_background
         && !chunk.field_warmup.replace(true)
@@ -4228,6 +4238,46 @@ enum PropRecv {
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
+fn emit_live_slot(a: &mut asm::Asm, cache_ptr: usize, holder: Option<u32>, slow: usize) {
+    use crate::bytecode::{
+        IcState, IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS,
+    };
+    // Input w14 = plain receiver shape. Only own data or the same
+    // immediate prototype shape as the caller's checked path can match.
+    // The slot and shape come from one live way. The caller still checks
+    // the actual holder, bounds and descriptor before accessing the value.
+    let probe = a.new_label();
+    let next = a.new_label();
+    let found = a.new_label();
+    a.mov_imm64(12, cache_ptr as u64);
+    a.movz(8, PROP_IC_WAYS as u32, 0);
+    a.bind(probe);
+    a.ldr_w_imm(9, 12, IC_OFF_RECV_SHAPE);
+    a.cmp_reg_w(9, 14);
+    a.b_cond(C_NE, next);
+    a.ldrb_imm(9, 12, IC_OFF_DEPTH);
+    a.cmp_imm_w(9, u32::from(holder.is_some()));
+    a.b_cond(C_NE, next);
+    if let Some(shape) = holder {
+        a.ldr_w_imm(9, 12, IC_OFF_HOLDER_SHAPE);
+        a.mov_imm64(16, shape as u64);
+        a.cmp_reg_w(9, 16);
+        a.b_cond(C_NE, next);
+    }
+    a.ldr_w_imm(13, 12, IC_OFF_SLOT);
+    a.b(found);
+    a.bind(next);
+    a.add_imm(12, 12, std::mem::size_of::<IcState>() as u32);
+    a.sub_imm(8, 8, 1);
+    a.cbnz(8, false, probe);
+    a.b(slow);
+    a.bind(found);
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 fn emit_prop_load_inline(
     a: &mut asm::Asm,
     layout: &crate::value::JitLayout,
@@ -4292,9 +4342,19 @@ fn emit_prop_load_inline(
         && name != "length"
         && name != "description"
         && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+    // A primitive string has an immutable own length. ASCII is the only
+    // case where the stored byte length proves the UTF-16 length directly.
+    let length = (!method && name == "length").then(|| a.new_label());
+    let check_string = |a: &mut asm::Asm| {
+        if let Some(label) = length {
+            a.cmp_imm_w(9, 6);
+            a.b_cond(C_EQ, label);
+        }
+    };
     match recv {
         PropRecv::Stack => {
             a.ldurb(9, 20, -16);
+            check_string(a);
             if str_ok {
                 let obj_recv = a.new_label();
                 let probe_go = a.new_label();
@@ -4323,12 +4383,14 @@ fn emit_prop_load_inline(
         PropRecv::This => {
             a.ldr_imm(14, 19, 48); // ctx.this_raw → the frame's `this` Value
             a.ldurb(9, 14, 0);
+            check_string(a);
             a.cmp_imm_w(9, 8);
             a.b_cond(C_NE, slow);
             a.ldur(10, 14, 8);
         }
         PropRecv::Slot(off) => {
             a.ldrb_imm(9, 22, off);
+            check_string(a);
             a.cmp_imm_w(9, 8);
             a.b_cond(C_NE, slow);
             a.ldr_imm(10, 22, off + 8);
@@ -4337,8 +4399,8 @@ fn emit_prop_load_inline(
     // After bytecode warmup, ordinary OO sites overwhelmingly have one stable depth/shape/slot.
     // Bake that state into a compact probe instead of embedding the full four-way/deep/exotic
     // state machine at every site. Every fact that made the cached slot authoritative is guarded
-    // live; a miss goes to the checked helper, which observes mutations and arbitrary alternate
-    // shapes exactly like the generic JIT miss path.
+    // live. Own and immediate-prototype sites can also use a matching live cache way
+    // before falling back to the checked helper.
     let compact = preferred.filter(|st| {
         st.depth <= 3
             && (st.depth < 2
@@ -4371,7 +4433,20 @@ fn emit_prop_load_inline(
         a.ldr_w_imm(14, 11, sh);
         a.mov_imm64(16, st.recv_shape as u64);
         a.cmp_reg_w(14, 16);
-        a.b_cond(C_NE, slow);
+        a.mov_imm64(13, st.slot as u64);
+        if st.depth <= 1 {
+            let accepted = a.new_label();
+            a.b_cond(C_EQ, accepted);
+            emit_live_slot(
+                a,
+                cache_ptr,
+                (st.depth == 1).then_some(st.holder_shape),
+                slow,
+            );
+            a.bind(accepted);
+        } else {
+            a.b_cond(C_NE, slow);
+        }
         if st.depth >= 1 {
             a.ldr_imm(17, 11, pr);
             a.cbz(17, true, slow);
@@ -4424,7 +4499,6 @@ fn emit_prop_load_inline(
             a.cmp_reg_w(14, 16);
             a.b_cond(C_NE, slow);
         }
-        a.mov_imm64(13, st.slot as u64);
         a.b(load);
     }
     // 2-5. probe every cache way (sites allocate PROP_IC_WAYS consecutive cells; the fill path
@@ -4828,6 +4902,34 @@ fn emit_prop_load_inline(
                 a.add_imm(20, 20, 16);
             }
         }
+        a.b(done);
+    }
+    if let Some(label) = length {
+        a.bind(label);
+        match recv {
+            PropRecv::Stack => a.ldur(10, 20, -8),
+            PropRecv::This => a.ldur(10, 14, 8),
+            PropRecv::Slot(off) => a.ldr_imm(10, 22, off + 8),
+        }
+        a.ldr_w_imm(9, 10, crate::lstr::CAP_OFF as u32);
+        a.lsr_imm(9, 9, 31);
+        a.cbz(9, false, slow);
+        a.ldr_w_imm(9, 10, crate::lstr::LEN_OFF as u32);
+        a.ucvtf_d_w(0, 9);
+        if matches!(recv, PropRecv::Stack) {
+            // Only a consumed stack operand needs a drop. Leave last-owner
+            // destruction and all non-ASCII strings to the checked helper.
+            a.ldur(9, 10, 0);
+            a.cmp_imm_x(9, 1);
+            a.b_cond(C_LS, slow);
+            a.sub_imm(9, 9, 1);
+            a.stur(9, 10, 0);
+        } else {
+            a.add_imm(20, 20, 16);
+        }
+        a.movz(9, 4, 0);
+        a.stur(9, 20, -16);
+        a.stur_d(0, 20, -8);
         a.b(done);
     }
     a.bind(slow);
@@ -5473,7 +5575,17 @@ fn set_prop_inlinable(layout: &crate::value::JitLayout) -> bool {
         && layout.entry_key + layout.str_len_word < 256
 }
 
-/// Inline `this.x++` / `--` (`UpdateProp`): the read and the write both target the cached own
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[derive(Clone, Copy)]
+enum NumericWrite {
+    Update(UpdKind),
+    AddAssign,
+}
+
+/// Inline numeric updates and discarded `obj.x += rhs` writes to a cached own
 /// data slot — exactly what a depth-0 IC hit on the VM path does (`get_prop_ic` then
 /// `set_prop_ic`) — so a shape-validated receiver whose slot holds a Num updates in place with
 /// one FP add. Anything else (accessor, non-writable, non-Num old value, shape/depth miss,
@@ -5487,11 +5599,10 @@ fn emit_update_prop_inline(
     a: &mut asm::Asm,
     layout: &crate::value::JitLayout,
     cache_ptr: usize,
-    kind: UpdKind,
+    update: NumericWrite,
     pc: u32,
     l_unwind: usize,
 ) {
-    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
     let strong = layout.rc_strong_off as i32;
     let rcv = layout.obj_from_rc as u32;
     let ex = layout.obj_exotic as u32;
@@ -5506,30 +5617,35 @@ fn emit_update_prop_inline(
     let plain = layout.obj_ic_plain as u32;
     let slow = a.new_label();
     let done = a.new_label();
-    // 1. stack: [obj @ -16] — receiver must be an Obj with refcount > 1
-    a.ldurb(9, 20, -16);
+    // Compound assignment leaves [receiver, original value, RHS] on
+    // the stack. Numeric inputs cannot invoke user code during addition.
+    let receiver = match update {
+        NumericWrite::Update(_) => -16,
+        NumericWrite::AddAssign => {
+            for offset in [-32, -16] {
+                a.ldurb(9, 20, offset);
+                a.cmp_imm_w(9, 4);
+                a.b_cond(C_NE, slow);
+            }
+            -48
+        }
+    };
+    a.ldurb(9, 20, receiver);
     a.cmp_imm_w(9, 8);
     a.b_cond(C_NE, slow);
-    a.ldur(10, 20, -8);
+    a.ldur(10, 20, receiver + 8);
     a.ldur(9, 10, strong);
     a.cmp_imm_x(9, 1);
     a.b_cond(C_LS, slow);
-    // 2. cache: depth 0, slot + shape
-    a.mov_imm64(12, cache_ptr as u64);
-    a.ldrb_imm(9, 12, IC_OFF_DEPTH);
-    a.cbnz(9, false, slow);
-    a.ldr_w_imm(13, 12, IC_OFF_SLOT);
-    a.ldr_w_imm(14, 12, IC_OFF_RECV_SHAPE);
-    // 3. ordinary receiver, shape match
+    // Require an ordinary receiver and a matching own-property cache way.
     a.add_imm(11, 10, rcv);
     a.ldrb_imm(9, 11, ex);
     a.cmp_imm_w(9, none_tag);
     a.b_cond(C_NE, slow);
     a.ldrb_imm(9, 11, plain);
     a.cbz(9, false, slow);
-    a.ldr_w_imm(9, 11, sh);
-    a.cmp_reg_w(9, 14);
-    a.b_cond(C_NE, slow);
+    a.ldr_w_imm(14, 11, sh);
+    emit_live_slot(a, cache_ptr, None, slow);
     // 4. bounds-check the cached slot, then entry: data property, writable, holding a Num
     a.ldr_imm(
         16,
@@ -5562,48 +5678,50 @@ fn emit_update_prop_inline(
         a.cmp_imm_w(9, 4);
         a.b_cond(C_NE, slow);
     }
-    // --- commit: d0 = old, d2 = old ± 1, written in place ---
-    a.ldur_d(
-        0,
-        15,
-        if layout.entry_accessor == layout.entry_value + 8 {
-            ev
-        } else {
-            ev + 8
-        },
-    );
-    a.fmov_one(1);
-    let dec = matches!(
-        kind,
-        UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard
-    );
-    a.f_arith(if dec { 1 } else { 0 }, 2, 0, 1);
-    a.stur_d(
-        2,
-        15,
-        if layout.entry_accessor == layout.entry_value + 8 {
-            ev
-        } else {
-            ev + 8
-        },
-    );
+    let payload = if layout.entry_accessor == layout.entry_value + 8 {
+        ev
+    } else {
+        ev + 8
+    };
+    match update {
+        NumericWrite::Update(kind) => {
+            a.ldur_d(0, 15, payload);
+            a.fmov_one(1);
+            let dec = matches!(
+                kind,
+                UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard
+            );
+            a.f_arith(if dec { 1 } else { 0 }, 2, 0, 1);
+        }
+        NumericWrite::AddAssign => {
+            // The RHS may have overwritten the slot. Its current value is
+            // only checked for drop safety. Add the saved LHS exactly once.
+            a.ldur_d(0, 20, -24);
+            a.ldur_d(1, 20, -8);
+            a.f_arith(0, 2, 0, 1);
+            a.fcmp(2, 2);
+            a.b_cond(C_VS, slow); // leave NaN boxing to the checked path
+        }
+    }
+    a.stur_d(2, 15, payload);
     // drop the receiver (strong was > 1)
     a.ldur(9, 10, strong);
     a.sub_imm(9, 9, 1);
     a.stur(9, 10, strong);
     // result per kind: Pre* push the new value, Post* the old, *Discard nothing.
-    match kind {
-        UpdKind::PreInc | UpdKind::PreDec => {
+    match update {
+        NumericWrite::Update(UpdKind::PreInc | UpdKind::PreDec) => {
             a.movz(9, 4, 0);
             a.stur(9, 20, -16);
             a.stur_d(2, 20, -8);
         }
-        UpdKind::PostInc | UpdKind::PostDec => {
+        NumericWrite::Update(UpdKind::PostInc | UpdKind::PostDec) => {
             a.movz(9, 4, 0);
             a.stur(9, 20, -16);
             a.stur_d(0, 20, -8);
         }
-        UpdKind::IncDiscard | UpdKind::DecDiscard => {
+        NumericWrite::AddAssign => a.sub_imm(20, 20, 48),
+        NumericWrite::Update(UpdKind::IncDiscard | UpdKind::DecDiscard) => {
             a.sub_imm(20, 20, 16);
         }
     }
@@ -22824,7 +22942,7 @@ pub(crate) unsafe fn run_moved_shared(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));
@@ -22998,7 +23116,7 @@ unsafe fn run_moved_inner(
         global_body: jit_global_body(i, code),
         genv: Rc::as_ptr(&i.global_env) as usize,
         env_parent_raw,
-        captured_base: chunk.jit_capture_base(&env),
+        captured_base: chunk.jit_capture_base(env),
         opstat_enabled: crate::bytecode::jit_opstat_enabled(),
         callstat_enabled: crate::bytecode::jit_callstat_enabled(),
         inline_recompile_at: crate::bytecode::inline_recompile_at(),
@@ -23074,7 +23192,7 @@ unsafe fn run_moved_inner(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));

@@ -1,6 +1,6 @@
 //! Optional source-validated parse cache. A miss or unreadable/corrupt entry always parses
 //! the original source. Entries contain ASTs, never executable machine code or live values.
-use crate::{ast::Stmt, parser::ParseError};
+use crate::{ast::Stmt, diagnostics::Locations, parser::ParseError};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -64,10 +64,19 @@ impl CompileCache {
             return Ok(body);
         }
         let body = parse(source, module)?;
-        self.write(&path, source, module, &body);
+        self.write(&path, source, module, &body, None);
         Ok(body)
     }
     fn read(&self, path: &Path, source: &str, module: bool) -> Option<Vec<Stmt>> {
+        self.read_entry(path, source, module, None)
+    }
+    fn read_entry(
+        &self,
+        path: &Path,
+        source: &str,
+        module: bool,
+        locations: Option<&mut Locations>,
+    ) -> Option<Vec<Stmt>> {
         let mut file = std::fs::File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || !private(&metadata) || metadata.len() > MAX_ENTRY as u64 {
@@ -75,7 +84,7 @@ impl CompileCache {
         }
         let mut header = [0; 25];
         file.read_exact(&mut header).ok()?;
-        if &header[..8] != MAGIC || header[8] != u8::from(module) {
+        if &header[..8] != MAGIC || header[8] != entry_kind(module, locations.is_some()) {
             return None;
         }
         let source_len = u64::from_le_bytes(header[9..17].try_into().ok()?);
@@ -102,14 +111,29 @@ impl CompileCache {
         if payload.len() != payload_len || hash(&payload[..]) != checksum {
             return None;
         }
-        crate::snapshot::decode_owned(payload).ok()
+        match locations {
+            Some(loc) => crate::snapshot::decode_file(payload, loc),
+            None => crate::snapshot::decode_owned(payload),
+        }
+        .ok()
     }
-    fn write(&self, path: &Path, source: &str, module: bool, body: &[Stmt]) {
+    fn write(
+        &self,
+        path: &Path,
+        source: &str,
+        module: bool,
+        body: &[Stmt],
+        locations: Option<&Locations>,
+    ) {
         if source.len() > MAX_ENTRY / 4 {
             return;
         }
-        let Some(payload) = crate::snapshot::encode_limited(body, MAX_ENTRY - 25 - source.len())
-        else {
+        let limit = MAX_ENTRY - 25 - source.len();
+        let payload = match locations {
+            Some(loc) => crate::snapshot::encode_file(body, limit, loc),
+            None => crate::snapshot::encode_limited(body, limit),
+        };
+        let Some(payload) = payload else {
             return;
         };
         // Exclusive private temp files plus rename avoid truncated entries and following a
@@ -120,7 +144,7 @@ impl CompileCache {
         let result = (|| -> std::io::Result<()> {
             let mut file = private_create(&temp)?;
             file.write_all(MAGIC)?;
-            file.write_all(&[u8::from(module)])?;
+            file.write_all(&[entry_kind(module, locations.is_some())])?;
             file.write_all(&(source.len() as u64).to_le_bytes())?;
             file.write_all(&hash(&payload[..]).to_le_bytes())?;
             file.write_all(source.as_bytes())?;
@@ -132,6 +156,50 @@ impl CompileCache {
             let _ = std::fs::remove_file(temp);
         }
     }
+}
+
+fn entry_kind(module: bool, located: bool) -> u8 {
+    u8::from(module) | (u8::from(located) << 1)
+}
+
+/// CommonJS wrappers use the script grammar. Modules also need the line
+/// numbers used by the JS-visible module stack.
+pub(crate) fn parse_file(
+    cache: Option<&CompileCache>,
+    source: &str,
+    locations: &mut Locations,
+    module_lines: Option<&mut Vec<u32>>,
+) -> Result<Vec<Stmt>, ParseError> {
+    let module = module_lines.is_some();
+    let entry = cache.map(|cache| (cache, cache.path(source, module).with_extension("file.ast")));
+    if let Some((cache, path)) = &entry {
+        if let Some(body) = cache.read_entry(path, source, module, Some(locations)) {
+            if let Some(lines) = module_lines {
+                lines.extend(
+                    locations
+                        .offsets
+                        .iter()
+                        .map(|&offset| locations.file.line(offset) as u32),
+                );
+            }
+            return Ok(body);
+        }
+    }
+    let body = match module_lines {
+        Some(lines) => crate::parser::parse_module_with_lines(source, Some(lines), Some(locations)),
+        None => crate::parser::parse_script_with_locations(
+            source,
+            false,
+            false,
+            false,
+            &[],
+            Some(locations),
+        ),
+    }?;
+    if let Some((cache, path)) = entry {
+        cache.write(&path, source, module, &body, Some(locations));
+    }
+    Ok(body)
 }
 
 fn unique() -> u64 {
@@ -223,6 +291,44 @@ mod tests {
         assert!(cache
             .read(&cache.path(source, false), "different source", false)
             .is_none());
+    }
+
+    #[test]
+    fn file_cache_hit_restores_deferred_bodies_and_rebinds_path() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source = "function f() {\n try { return (\n   missing.x[0]\n ); } catch (e) { throw e; } finally {}\n}\nf();";
+        let mut original = Locations::new("original.js", source, 0, source.len());
+        parse_file(Some(&cache), source, &mut original, None)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let mut loaded = Locations::new("loaded.js", source, 0, source.len());
+        let path = cache.path(source, false).with_extension("file.ast");
+        // Read directly so a fallback parse cannot mask a broken cache decoder.
+        let body = cache
+            .read_entry(&path, source, false, Some(&mut loaded))
+            .unwrap();
+        assert_eq!(loaded.offsets, original.offsets);
+        let Stmt::FuncDecl(f) = &body[0] else {
+            panic!()
+        };
+        assert!(!f.body.is_materialized());
+        let loc = f.body.locations.as_ref().unwrap();
+        assert!(std::rc::Rc::ptr_eq(&loc.file, &loaded.file));
+        let Stmt::Try { block, .. } = &f.body[0] else {
+            panic!()
+        };
+        assert_eq!(
+            block.locations.as_ref().unwrap().offsets[0] as usize,
+            source.find("return").unwrap()
+        );
+        let Stmt::Return(Some(expr)) = &block[0] else {
+            panic!()
+        };
+        assert_eq!(
+            expr.continuation() as usize,
+            source.find("missing").unwrap()
+        );
+        assert!(cache.read(&path, source, false).is_none());
     }
 
     #[test]

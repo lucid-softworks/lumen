@@ -2,16 +2,17 @@
 // (lumen-fs) plus the `__node` filesystem ops (real stat metadata, rm, rename, copy, …).
 // readFile returns a string with an encoding argument, else a Buffer.
 
-// Node's `Stats`. Built from the raw fields `__node.stat`/`lstat`/native fstat return.
-class Stats {
+// Node's `Stats` and, for `{ bigint: true }`, `BigIntStats`. Built from the raw fields
+// `__node.stat`/`lstat`/native fstat return.
+class StatsBase {
   constructor(raw) {
     this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
     this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
     this.blksize = raw.blksize; this.blocks = raw.blocks;
     this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
     this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
-    this.atime = new Date(raw.atimeMs); this.mtime = new Date(raw.mtimeMs);
-    this.ctime = new Date(raw.ctimeMs); this.birthtime = new Date(raw.birthtimeMs);
+    this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
+    this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
     this._kind = raw.kind;
   }
   isFile() { return this._kind === "file"; }
@@ -22,9 +23,17 @@ class Stats {
   isFIFO() { return false; }
   isSocket() { return false; }
 }
+class Stats extends StatsBase {}
+class BigIntStats extends StatsBase {
+  constructor(raw) {
+    super(raw);
+    this.atimeNs = raw.atimeNs; this.mtimeNs = raw.mtimeNs;
+    this.ctimeNs = raw.ctimeNs; this.birthtimeNs = raw.birthtimeNs;
+  }
+}
 
-function makeStats(raw) {
-  return new Stats(raw);
+function makeStats(raw, bigint = false) {
+  return bigint ? new BigIntStats(raw) : new Stats(raw);
 }
 
 // A Dirent (readdir withFileTypes).
@@ -49,6 +58,27 @@ function makeDirent(name, kind, parentPath) {
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
+
+// The mode of a file or directory to create, which may be an octal string. A bad one must
+// throw: ignoring it would create the file with the default, wider permissions.
+function parseMode(mode) {
+  if (mode === undefined || mode === null) return undefined;
+  if (typeof mode === "string") {
+    if (!/^[0-7]+$/.test(mode)) {
+      throw Object.assign(
+        new TypeError(`The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '${mode}'`),
+        { code: "ERR_INVALID_ARG_VALUE" }
+      );
+    }
+    mode = parseInt(mode, 8);
+  }
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 0xffffffff) throw outOfRange("mode", ">= 0 && <= 4294967295", mode);
+  return mode;
+}
 
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
@@ -266,21 +296,24 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(openPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag), parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(openPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a", parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    return __node.mkdir(toPath(path), !!(options && options.recursive));
+    // The second argument can be the mode itself.
+    const isMode = typeof options === "number" || typeof options === "string";
+    const mode = parseMode(isMode ? options : options?.mode);
+    return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
   },
   rmdirSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), false);
@@ -309,12 +342,14 @@ const nodeFs = {
     __node.link(toPath(existing), toPath(path));
   },
   statSync(path, options = undefined) {
-    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   lstatSync(path, options = undefined) {
-    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   readlinkSync(path) {
     return __node.readlink(toPath(path));
@@ -355,14 +390,14 @@ const nodeFs = {
 
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
-    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(openPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), parseMode(mode));
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
   },
-  fstatSync(fd) {
-    return makeStats(__fs_native.fstatSync(fd));
+  fstatSync(fd, options = undefined) {
+    const bigint = !!options?.bigint;
+    return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
     __fs_native.ftruncateSync(fd, Number(len) || 0);
@@ -479,6 +514,17 @@ function callbackify(syncFn) {
 
 const readFileCallback = callbackify(nodeFs.readFileSync);
 nodeFs.readFile = function (...args) {
+  // Ordinary path reads use the pool. Keep descriptor position, caller-owned
+  // buffers and intercepted low-level bindings on their existing paths.
+  if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
+      !args[0].startsWith("file://")) {
+    if (args.length === 2 && typeof args[1] === "function") {
+      return __node.readBytesAsync(args[0], args[1], Buffer.prototype);
+    }
+    if (args.length === 3 && args[1] == null && typeof args[2] === "function") {
+      return __node.readBytesAsync(args[0], args[2], Buffer.prototype);
+    }
+  }
   // Node rejects a malformed buffer immediately, not via the eventual callback.
   if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
   const [path, options] = args;
@@ -506,7 +552,7 @@ nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
-const lstatRequired = (path) => makeStats(__node.lstat(toPath(path)));
+const lstatRequired = (path, options) => nodeFs.lstatSync(path, { bigint: options?.bigint });
 nodeFs.lstat = callbackify(lstatRequired);
 nodeFs.fstat = callbackify(nodeFs.fstatSync);
 nodeFs.statfs = callbackify(nodeFs.statfsSync);
@@ -1193,7 +1239,7 @@ class FileHandle {
   }
   chmod(mode) { return promisedCall(() => nodeFs.fchmodSync(this.fd, mode)); }
   chown(uid, gid) { return promisedCall(() => nodeFs.fchownSync(this.fd, uid, gid)); }
-  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd)); }
+  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd, options)); }
   truncate(len) { return promisedCall(() => nodeFs.ftruncateSync(this.fd, len || 0)); }
   utimes(atime, mtime) { return promisedCall(() => nodeFs.futimesSync(this.fd, atime, mtime)); }
   sync() { return promisedCall(() => nodeFs.fsyncSync(this.fd)); }

@@ -1,7 +1,7 @@
-//! Shared packed-array construction from owned values.
+//! Shared array construction from owned values.
 use super::shapes::{fn_key, shape_transition, ARRAY_LENGTH_SHAPE, SHAPE_EMPTY};
 use super::storage::{DenseBuffers, DenseStorage, InlinePacked, INLINE_PACKED_CAPACITY};
-use super::{Props, NO_SLOT};
+use super::{f64_exact_i32, index_key, Props, MIRROR_ALL_I32, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT};
 use crate::value::{Property, Value};
 use std::cell::Cell;
 
@@ -50,7 +50,37 @@ impl Props {
             mirror: Vec::new(),
             column: None,
         })));
-        Self::from_packed(len, elems)
+        Self::array_with_length(len, elems, 1)
+    }
+
+    /// Build the ordinary dense slots and JIT mirror together. The fresh map
+    /// has only length at slot zero, so every element's slot is known up front.
+    pub(crate) fn dense_numeric_array(values: Vec<Value>) -> Props {
+        let len = values.len();
+        let mut props = Self::array_with_length(len, DenseStorage::default(), len + 1);
+        props.mirror_flags = MIRROR_OK | MIRROR_NO_HOLES | MIRROR_ALL_I32;
+        // Empty arrays can grow numeric elements later. Keep their initial
+        // flags without allocating any element storage.
+        if len == 0 {
+            return props;
+        }
+        let buffers = props.elems.buffers_mut();
+        buffers.elems.reserve_exact(len);
+        buffers.mirror.reserve_exact(len);
+        for (i, value) in values.into_iter().enumerate() {
+            assert!(matches!(value, Value::Num(_)));
+            let property = Property::plain(value);
+            // A packed number is its f64 bits with NaNs canonicalized. This
+            // also prevents a user-provided NaN from encoding a mirror hole.
+            let n = f64::from_bits(property.packed_bits());
+            props.entries.push((index_key(i), property));
+            buffers.elems.push((i + 1) as u32);
+            buffers.mirror.push(n);
+            if !f64_exact_i32(n) {
+                props.mirror_flags &= !MIRROR_ALL_I32;
+            }
+        }
+        props
     }
 
     /// A template has only primitive inline elements, never heap object
@@ -65,7 +95,7 @@ impl Props {
             .as_slice()
             .iter()
             .all(|p| !p.accessor() && !matches!(p.value(), Value::Obj(_))));
-        Self::from_packed(len, DenseStorage(self.elems.0.clone()))
+        Self::array_with_length(len, DenseStorage(self.elems.0.clone()), 1)
     }
 
     /// A fresh match array has only length in its named map. Replay the same
@@ -88,7 +118,7 @@ impl Props {
         self.shape = *shape;
     }
 
-    fn from_packed(len: usize, elems: DenseStorage) -> Props {
+    fn array_with_length(len: usize, elems: DenseStorage, capacity: usize) -> Props {
         let length_key = fn_key(0);
         let shape = ARRAY_LENGTH_SHAPE.with(|cached| {
             let shape = cached.get();
@@ -102,7 +132,7 @@ impl Props {
         });
         Props {
             entries: {
-                let mut entries = super::Entries::with_capacity(1);
+                let mut entries = super::Entries::with_capacity(capacity);
                 entries.push((
                     length_key,
                     Property::data(Value::Num(len as f64), true, false, false),
@@ -124,6 +154,7 @@ impl Props {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MIRROR_HOLE;
     use super::*;
     use crate::value::Object;
     use std::rc::Rc;
@@ -151,6 +182,66 @@ mod tests {
                 );
             }
             assert!(props.get_index(len as u32).is_none());
+        }
+    }
+
+    #[test]
+    fn empty_numeric_array_allocates_elements_only_on_growth() {
+        let mut props = Props::dense_numeric_array(Vec::new());
+        assert!(props.elems.0.is_none());
+        assert!(matches!(
+            props.length_property().unwrap().value(),
+            Value::Num(0.0)
+        ));
+        props.push_dense(Property::plain(Value::Num(42.0)));
+        assert_eq!(props.mirror_get(0), Some(42.0));
+        assert_eq!(
+            props.mirror_flags,
+            MIRROR_OK | MIRROR_NO_HOLES | MIRROR_ALL_I32
+        );
+    }
+
+    #[test]
+    fn numeric_builder_keeps_mirror_and_properties_in_sync() {
+        for len in [33, 64, 65, 257] {
+            let mut props = Props::dense_numeric_array(vec![Value::Num(1.0); len]);
+            assert_eq!(
+                props.mirror_flags,
+                MIRROR_OK | MIRROR_NO_HOLES | MIRROR_ALL_I32
+            );
+            let last = (len - 1) as u32;
+            assert!(props.set_index_value(last, Value::Num(-0.0)).is_ok());
+            assert_eq!(
+                props.mirror_get(last).unwrap().to_bits(),
+                (-0.0f64).to_bits()
+            );
+            assert_eq!(props.mirror_flags, MIRROR_OK | MIRROR_NO_HOLES);
+            assert!(props.set_index_value(last, Value::Null).is_ok());
+            assert!(props.mirror_get(0).is_none());
+            assert!(matches!(
+                props.get_index(last).unwrap().value(),
+                Value::Null
+            ));
+        }
+
+        for n in [
+            -0.0,
+            1.25,
+            f64::INFINITY,
+            f64::NAN,
+            f64::from_bits(MIRROR_HOLE),
+        ] {
+            let mut values = vec![Value::Num(1.0); 33];
+            values[1] = Value::Num(n);
+            let props = Props::dense_numeric_array(values);
+            let Value::Num(stored) = props.get_index(1).unwrap().value() else {
+                panic!("numeric property expected");
+            };
+            assert!(n.is_nan() && stored.is_nan() || stored.to_bits() == n.to_bits());
+            assert_eq!(props.mirror_flags, MIRROR_OK | MIRROR_NO_HOLES);
+            assert_ne!(stored.to_bits(), MIRROR_HOLE);
+            assert_eq!(props.mirror_get(1).unwrap().to_bits(), stored.to_bits());
+            assert_eq!(props.mirror_get(32), Some(1.0));
         }
     }
 

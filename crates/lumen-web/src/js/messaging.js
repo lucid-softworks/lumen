@@ -91,7 +91,6 @@ class MessagePort extends EventTarget {
     this._queue = [];
     this._started = false;
     this._closed = false;
-    this._pending = 0; // messages start() has scheduled but not dispatched yet
     this._closing = false; // the other port closed, but this one still has messages to deliver
   }
   postMessage(message, options) {
@@ -106,20 +105,27 @@ class MessagePort extends EventTarget {
     const data = transfer.length ? structuredClone(message, { transfer }) : structuredClone(message);
     const target = this._other;
     if (!target || target._closed) return;
-    setTimeout(() => target._deliver(data), 0);
+    // Synchronous readers and delivery tasks consume the same FIFO. A
+    // ticket distinguishes equal values when a reader wins the race.
+    const entry = { data, scheduled: false };
+    target._queue.push(entry);
+    if (target._started) target._schedule(entry);
   }
   start() {
     if (this._started || this._closed) return;
     this._started = true;
-    const queued = this._queue.splice(0);
-    this._pending = queued.length;
-    for (const data of queued) {
-      setTimeout(() => {
-        this._dispatch(data);
-        this._pending--;
-        if (this._closing && this._pending === 0) setTimeout(() => this._otherClosed(), 0);
-      }, 0);
-    }
+    for (const entry of this._queue) this._schedule(entry);
+  }
+  _schedule(entry) {
+    if (entry.scheduled) return;
+    entry.scheduled = true;
+    setTimeout(() => {
+      entry.scheduled = false;
+      if (this._closed || !this._started || this._queue[0] !== entry) return;
+      this._queue.shift();
+      this._dispatch(entry.data);
+      if (this._closing && !this._queue.length) this._otherClosed();
+    }, 0);
   }
   close() {
     if (this._closed) return;
@@ -135,18 +141,10 @@ class MessagePort extends EventTarget {
   }
   _otherClosed() {
     if (this._closed) return;
-    this._closing = this._queue.length > 0 || this._pending > 0;
+    this._closing = this._queue.length > 0;
     if (this._closing) return; // called again once the last message is delivered
     this._closed = true;
     this.dispatchEvent(new Event("close"));
-  }
-  _deliver(data) {
-    if (this._closed) return;
-    if (!this._started) {
-      this._queue.push(data);
-      return;
-    }
-    this._dispatch(data);
   }
   _dispatch(data) {
     if (this._closed) return;

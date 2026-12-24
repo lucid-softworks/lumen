@@ -393,6 +393,80 @@ class ServerHttp2Stream extends Duplex {
     return this;
   }
 
+  respondWithFD(fd, headers = {}, options = {}) {
+    const descriptor = typeof fd === "number" ? fd : fd?.fd;
+    if (!Number.isInteger(descriptor) || descriptor < 0) throw new TypeError("Invalid file descriptor");
+    this._respondFile(descriptor, headers, options, false);
+  }
+
+  respondWithFile(path, headers = {}, options = {}) {
+    this._respondFile(path, headers, options, true);
+  }
+
+  _respondFile(source, headers, options, own) {
+    if (this.headersSent || this._filePending) throw new Error("Response headers already sent");
+    const fs = __builtins.get("fs");
+    const {offset = 0, length, statCheck, onError} = options;
+    if (!Number.isSafeInteger(offset) || offset < 0 ||
+        (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
+      throw new RangeError("Invalid file range");
+    }
+    const fields = {...headers};
+    this._filePending = true;
+    queueMicrotask(() => {
+      let fd;
+      const release = () => {
+        if (own && fd !== undefined) {
+          const opened = fd;
+          fd = undefined;
+          fs.closeSync(opened);
+        }
+      };
+      const fail = error => {
+        this._filePending = false;
+        release();
+        if (own && !this.headersSent && typeof onError === "function") onError.call(this, error);
+        else this.destroy(error);
+      };
+      try {
+        this._filePending = false;
+        if (this.closed || this.destroyed) return;
+        fd = own ? fs.openSync(source, "r") : source;
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) throw new Error("Expected a regular file");
+        const range = {offset, length: length ?? Math.max(0, stat.size - offset)};
+        if (statCheck && statCheck.call(this, stat, fields, range) === false) {
+          release();
+          return;
+        }
+        let position = range.offset;
+        let remaining = Math.min(range.length, Math.max(0, stat.size - position));
+        if (!Number.isSafeInteger(position) || position < 0 || !Number.isSafeInteger(remaining) || remaining < 0)
+          throw new RangeError("Invalid file range");
+        fields["content-length"] = String(remaining);
+        this.respond(fields);
+        const next = error => {
+          if (error) return fail(error);
+          try {
+            if (this.closed || this.destroyed) return release();
+            if (!remaining || this.headers[":method"] === "HEAD") {
+              release();
+              this.end();
+              return;
+            }
+            const buffer = Buffer.alloc(Math.min(remaining, 16384));
+            const n = fs.readSync(fd, buffer, 0, buffer.length, position);
+            if (!n) throw new Error("Unexpected end of file");
+            position += n;
+            remaining -= n;
+            this.write(buffer.subarray(0, n), next);
+          } catch (err) { fail(err); }
+        };
+        next();
+      } catch (err) { fail(err); }
+    });
+  }
+
   additionalHeaders(headers) { this.session._sendHeaders(this.id, headers, false); }
 
   _write(chunk, encoding, callback) {

@@ -1,0 +1,43 @@
+name: Label new issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            // CLI and API submissions can reproduce the form without its labels.
+            const issue = context.payload.issue
+            const headings = (issue.body ?? '').split(/\r?\n/)
+              .map(line => line.trimEnd())
+              .filter(line => line.startsWith('### '))
+            const matches = (...fields) => fields.every((field, i) => headings[i] === '### ' + field)
+
+            let type
+            if (matches('Environment', 'Reproduction', 'Observed', 'Expected')) {
+              type = 'bug'
+            } else if (matches('Current limitation', 'Proposed improvement')) {
+              type = 'enhancement'
+            } else {
+              return
+            }
+
+            const existing = new Set(issue.labels.map(label => label.name))
+            if (existing.has(type === 'bug' ? 'enhancement' : 'bug')) return
+            const labels = [type, 'help wanted'].filter(label => !existing.has(label))
+            if (labels.length) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: issue.number,
+                labels
+              })
+            }

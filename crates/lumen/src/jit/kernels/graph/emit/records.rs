@@ -107,7 +107,7 @@ impl Emitter<'_> {
             return None;
         };
         let divisor = *d as i32;
-        if divisor < 1 || divisor > INT || (divisor & (divisor - 1)) != 0 || divisor as f64 != *d {
+        if !(1..=INT).contains(&divisor) || (divisor & (divisor - 1)) != 0 || divisor as f64 != *d {
             return None;
         }
         for op in body {

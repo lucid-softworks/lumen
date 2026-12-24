@@ -421,11 +421,7 @@ function transcode(source, fromEnc, toEnc) {
   return new Buffer(bytesFromString(stringFromBytes(bytes, fromEnc), toEnc));
 }
 
-// lumen has no URL.createObjectURL registry, so every blob: id is unknown — which is exactly the
-// value Node returns for an unregistered/expired id.
-function resolveObjectURL(_id) {
-  return undefined;
-}
+const resolveObjectURL = URL[Symbol.for("lumen.resolveObjectURL")];
 
 const kMaxLength = 9007199254740991;
 const kStringMaxLength = 536870888;

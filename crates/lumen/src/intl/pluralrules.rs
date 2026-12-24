@@ -7,6 +7,7 @@ use super::service::{
 use super::{
     ab, arg, canonicalize_locale_list, data, get_options_object as coerce_options, make_service,
 };
+use crate::eval::Hint;
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Value};
 
@@ -176,37 +177,68 @@ fn read_digits_opt(
     Ok(Some(n.floor() as u32))
 }
 
+/// The operands of a plural rule for one input value.
+struct Operands {
+    /// The integer part. A BigInt too large for `u64` keeps its last 18 digits and stays large,
+    /// which is all the rules look at.
+    int: u64,
+    has_fraction: bool,
+    /// The largest multiple of three not above the decimal exponent, used by compact notation.
+    exponent: i32,
+}
+
+/// ToIntlMathematicalValue, reduced to plural operands. NaN is `Err(true)` and an infinity is
+/// `Err(false)`.
+fn operands(i: &mut Interp, value: &Value) -> Result<Result<Operands, bool>, Value> {
+    let primitive = ab(i.to_primitive(value, Hint::Number))?;
+    if let Value::BigInt(b) = &primitive {
+        let text = b.to_string_radix(10);
+        let digits = text.trim_start_matches('-');
+        let int = digits.parse().unwrap_or_else(|_| {
+            const TAIL: usize = 18;
+            10u64.pow(TAIL as u32) + digits[digits.len() - TAIL..].parse::<u64>().unwrap_or(0)
+        });
+        return Ok(Ok(Operands {
+            int,
+            has_fraction: false,
+            exponent: (digits.len() as i32 - 1) / 3 * 3,
+        }));
+    }
+    let x = ab(i.to_number(&primitive))?.abs();
+    if !x.is_finite() {
+        return Ok(Err(x.is_nan()));
+    }
+    let mut exponent = 0;
+    let mut scaled = x;
+    while scaled >= 1000.0 {
+        scaled /= 1000.0;
+        exponent += 3;
+    }
+    Ok(Ok(Operands {
+        int: x.trunc() as u64,
+        has_fraction: x.fract() != 0.0,
+        exponent,
+    }))
+}
+
 fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
     let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => "en".to_string(),
     };
-    let x = ab(i.to_number(n))?;
+    let x = operands(i, n)?;
     let compact = matches!(
         o.borrow().props.get("__pr_notation").map(|p| p.value()),
         Some(Value::Str(s)) if &*s == "compact"
     );
     let lang = locale.split('-').next().unwrap_or("en");
-    let cat = if x.is_nan() || x.is_infinite() {
-        "other"
-    } else {
-        let ax = x.abs();
-        let int = ax.trunc() as u64;
-        let has_fraction = ax.fract() != 0.0;
-        // The compact exponent operand `e`: the largest 10^(3k) tier not exceeding the magnitude.
-        let e = if compact {
-            let mut v = ax;
-            let mut ex = 0i32;
-            while v >= 1000.0 {
-                v /= 1000.0;
-                ex += 3;
-            }
-            ex
-        } else {
-            0
-        };
-        data::plural_cardinal(lang, int, has_fraction, e)
+    let cat = match x {
+        Ok(x) => {
+            let e = if compact { x.exponent } else { 0 };
+            data::plural_cardinal(lang, x.int, x.has_fraction, e)
+        }
+        Err(_) => "other",
     };
     Ok(Value::str(cat))
 }
@@ -219,9 +251,9 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
         return Err(i.make_error("TypeError", "selectRange requires two numbers"));
     }
-    let x = ab(i.to_number(start))?;
-    let y = ab(i.to_number(end))?;
-    if x.is_nan() || y.is_nan() {
+    let x = operands(i, start)?;
+    let y = operands(i, end)?;
+    if matches!(x, Err(true)) || matches!(y, Err(true)) {
         return Err(i.make_error("RangeError", "selectRange arguments must not be NaN"));
     }
     let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
@@ -229,11 +261,9 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
         _ => "en".to_string(),
     };
     let lang = locale.split('-').next().unwrap_or("en");
-    let cat = if y.is_infinite() {
-        "other"
-    } else {
-        let ay = y.abs();
-        data::plural_cardinal(lang, ay.trunc() as u64, ay.fract() != 0.0, 0)
+    let cat = match y {
+        Ok(y) => data::plural_cardinal(lang, y.int, y.has_fraction, 0),
+        Err(_) => "other",
     };
     Ok(Value::str(cat))
 }

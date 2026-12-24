@@ -167,6 +167,7 @@ fn numeric(e: &mut Expr, names: &[String]) -> Option<()> {
                     obj,
                     prop,
                     optional: false,
+                    ..
                 } = &**callee
                 else {
                     return None;

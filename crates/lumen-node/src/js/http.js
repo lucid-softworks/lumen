@@ -133,9 +133,11 @@ class ServerResponse extends Writable {
   _final(cb) {
     this._implicitHeader();
     this.finished = true;
-    let total = 0;
-    for (const c of this._chunks) total += c.length;
-    const body = Buffer.concat(this._chunks, total);
+    // Snapshot caller-owned bytes before finish listeners can mutate them.
+    // A single write needs no iterator, length pass or concatenation.
+    const body = this._chunks.length === 1
+      ? Buffer.from(this._chunks[0])
+      : Buffer.concat(this._chunks);
     // Hand the collected response to the Lumen.serve bridge.
     this._output = {
       status: this.statusCode,
@@ -220,10 +222,17 @@ class Server extends __builtins.get("net").Server {
     const req = new IncomingMessage(socket);
     req.method = request.method;
     const u = new URL(request.url);
-    req.url = u.pathname + u.search; // origin-form, as a real server sees it
-    for (const [k, v] of request.headers) {
-      req.headers[k] = v;
-      req.rawHeaders.push(k, v);
+    // IncomingMessage exposes the request target, not the public URL.search getter.
+    req.url = u.pathname + u._c.query;
+    // The bridge owns this fresh Request. Copy its normalized headers in
+    // Headers.entries() order without a generator and pair array per header.
+    const headers = request.headers._map;
+    const names = [...headers.keys()].sort();
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const value = headers.get(name).value;
+      req.headers[name] = value;
+      req.rawHeaders.push(name, value);
     }
 
     if (info.takeUpgrade && this.listenerCount("upgrade") &&
@@ -251,7 +260,13 @@ class Server extends __builtins.get("net").Server {
       res.end();
     } else {
       scope(() => {
-        this.emit("request", req, res);
+        // The fetch bridge catches rejected handlers and turns them into
+        // HTTP 500s. Node listener throws belong to the uncaught-error path.
+        try {
+          this.emit("request", req, res);
+        } catch (error) {
+          queueMicrotask(() => { throw error; });
+        }
         if (bodyBuf && bodyBuf.length) req.push(bodyBuf);
         req.push(null);
         req.complete = true;
@@ -562,6 +577,7 @@ class ClientRequest extends OutgoingMessage {
         signal: this._controller.signal,
         redirect: "manual",
         [Symbol.for("lumen.http.connectAddress")]: address,
+        [Symbol.for("lumen.http.headerNames")]: Array.from(this._headers.values(), h => h.name),
       });
     } catch (err) {
       this._clearTimer();
@@ -711,11 +727,19 @@ const http = {
 
 __builtins.set("http", http);
 
-// node:https — express does `require('https')`; reuse the http server surface (TLS termination
-// isn't available: lumen has no TLS, same STOP-AND-FLAG as fetch/https).
+// The client supports TLS, but Lumen.serve has no TLS listener. Never
+// substitute a plaintext server for either HTTPS construction path.
+class HttpsServer {
+  constructor() {
+    const error = new Error("HTTPS servers are unavailable because Lumen lacks server-side TLS");
+    error.code = "ERR_HTTPS_SERVER_UNSUPPORTED";
+    throw error;
+  }
+}
+
 __builtins.set("https", {
-  Server,
-  createServer,
+  Server: HttpsServer,
+  createServer() { return new HttpsServer(); },
   request: httpsRequest,
   get: httpsGet,
   ClientRequest: HttpsClientRequest,

@@ -68,15 +68,16 @@ pub fn monotonic_now_ms() -> f64 {
 
 /// A futex-like wait table for `Atomics.wait`/`notify`, keyed by `(shared-memory id, byte index)`.
 /// Each blocked waiter registers an individual wake handle so `notify` can wake an exact count.
-pub type Waiter = Arc<(Mutex<bool>, Condvar)>;
+/// The handle holds its place in the order of all wakes once it is woken.
+pub type Waiter = Arc<(Mutex<Option<u64>>, Condvar)>;
 fn wait_table() -> &'static Mutex<HashMap<(u64, usize), Vec<Waiter>>> {
     static T: OnceLock<Mutex<HashMap<(u64, usize), Vec<Waiter>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(Default::default()))
 }
 /// Add a waiter to the list for `(id, index)` without blocking. `Atomics.waitAsync` registers
-/// synchronously (so a notify later in the same job sees it) and blocks on a helper thread.
+/// synchronously, so a notify later in the same job sees it.
 pub fn futex_register(id: u64, index: usize) -> Waiter {
-    let waiter: Waiter = Arc::new((Mutex::new(false), Condvar::new()));
+    let waiter: Waiter = Arc::new((Mutex::new(None), Condvar::new()));
     wait_table()
         .lock()
         .unwrap()
@@ -84,6 +85,49 @@ pub fn futex_register(id: u64, index: usize) -> Waiter {
         .or_default()
         .push(waiter.clone());
     waiter
+}
+/// Take a waiter back off the list. `false` when a notify already took it.
+fn futex_unregister(waiter: &Waiter, id: u64, index: usize) -> bool {
+    let mut table = wait_table().lock().unwrap();
+    let Some(list) = table.get_mut(&(id, index)) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|w| !Arc::ptr_eq(w, waiter));
+    list.len() < before
+}
+/// A pending `Atomics.waitAsync`. Dropping it leaves the wait list, so a later notify does not
+/// count a waiter whose agent is gone.
+pub(crate) struct AsyncWait {
+    pub(crate) promise: Value,
+    pub(crate) waiter: Waiter,
+    pub(crate) id: u64,
+    pub(crate) index: usize,
+    pub(crate) deadline: Option<std::time::Instant>,
+}
+/// How an `Atomics.waitAsync` ended. The order is the one the promises resolve in: notified waits
+/// as they were notified, then the others as they ran out of time.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AsyncWaitOutcome {
+    Notified(u64),
+    TimedOut(std::time::Instant),
+}
+impl AsyncWait {
+    /// How the wait ended, or `None` while still waiting.
+    pub(crate) fn outcome(&self, now: std::time::Instant) -> Option<AsyncWaitOutcome> {
+        if let Some(order) = *self.waiter.0.lock().unwrap() {
+            return Some(AsyncWaitOutcome::Notified(order));
+        }
+        let deadline = self.deadline.filter(|deadline| *deadline <= now)?;
+        // Off the list already: another thread's notify is about to set the order.
+        futex_unregister(&self.waiter, self.id, self.index)
+            .then_some(AsyncWaitOutcome::TimedOut(deadline))
+    }
+}
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        futex_unregister(&self.waiter, self.id, self.index);
+    }
 }
 /// Block on `(id, index)` until notified or `timeout` elapses. Returns `true` if notified (woken),
 /// `false` if it timed out.
@@ -104,7 +148,7 @@ pub fn futex_block(
         Some(dur) => {
             let deadline = std::time::Instant::now() + dur;
             loop {
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 let now = std::time::Instant::now();
@@ -113,7 +157,7 @@ pub fn futex_block(
                 }
                 let (g, res) = cvar.wait_timeout(woken, deadline - now).unwrap();
                 woken = g;
-                if *woken {
+                if woken.is_some() {
                     break true;
                 }
                 if res.timed_out() {
@@ -122,7 +166,7 @@ pub fn futex_block(
             }
         }
         None => loop {
-            if *woken {
+            if woken.is_some() {
                 break true;
             }
             woken = cvar.wait(woken).unwrap();
@@ -130,14 +174,13 @@ pub fn futex_block(
     };
     // On timeout, remove ourselves from the table (a notify may have already pulled us out).
     if !result {
-        if let Some(v) = wait_table().lock().unwrap().get_mut(&(id, index)) {
-            v.retain(|w| !Arc::ptr_eq(w, waiter));
-        }
+        futex_unregister(waiter, id, index);
     }
     result
 }
 /// Wake up to `max` (`<0` ⇒ all) waiters on `(id, index)`, returning how many were woken.
 pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let to_wake: Vec<Waiter> = {
         let mut t = wait_table().lock().unwrap();
         if let Some(v) = t.get_mut(&(id, index)) {
@@ -154,7 +197,7 @@ pub fn futex_notify(id: u64, index: usize, max: i64) -> u64 {
     let count = to_wake.len() as u64;
     for w in to_wake {
         let (lock, cvar) = &*w;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap() = Some(ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         cvar.notify_all();
     }
     count
@@ -185,7 +228,7 @@ impl Drop for FramePool {
     fn drop(&mut self) {
         for p in self.0.drain(..) {
             unsafe {
-                drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                     p.as_ptr() as *mut std::mem::MaybeUninit<Value>,
                     crate::jit::FRAME_BUF,
                 )));
@@ -320,6 +363,10 @@ pub struct Scope {
 /// Keep the common empty case to one nullable pointer and materialize the Vec on first use.
 #[derive(Default)]
 #[repr(transparent)]
+#[allow(
+    clippy::box_collection,
+    reason = "Keep empty scope names pointer-sized"
+)]
 pub struct ScopeNames(Option<Box<Vec<String>>>);
 
 impl ScopeNames {
@@ -1001,7 +1048,14 @@ struct AsyncFrame {
     parent: std::rc::Weak<AsyncFrame>,
 }
 
+#[cfg(feature = "embed")]
+type SampleHook = Box<dyn Fn(&Interp) + Send + Sync>;
+
 pub struct Interp {
+    #[cfg(feature = "embed")]
+    pub(crate) sample_hook: Option<SampleHook>,
+    #[cfg(feature = "embed")]
+    pub(crate) sample_tick: u8,
     pub(crate) execution_control: Option<crate::execution::ExecutionControl>,
     pub(crate) execution_tick: u32,
     active_async: Option<Rc<AsyncFrame>>,
@@ -1190,9 +1244,10 @@ pub struct Interp {
     /// Whether this agent may block in `Atomics.wait` (false for the main agent, true for the
     /// worker agents spawned by `$262.agent.start`).
     pub(crate) can_block: bool,
-    /// Pending `Atomics.waitAsync` operations: each carries the result promise and a channel that a
-    /// waiter thread sends "ok"/"timed-out" on. The event loop resolves them as they complete.
-    pub(crate) pending_async_waits: Vec<(Value, std::sync::mpsc::Receiver<&'static str>)>,
+    /// Pending `Atomics.waitAsync` operations. The event loop resolves them as they complete.
+    pub(crate) pending_async_waits: Vec<AsyncWait>,
+    /// The host's event loop settles `pending_async_waits`, so the engine must not block on them.
+    pub(crate) host_settles_async_waits: bool,
     /// Host timers from `$262.agent.setTimeout`: (callback, deadline).
     pub(crate) pending_timers: Vec<(Value, std::time::Instant)>,
     /// Agent-harness wiring (present only in spawned agents / a main with agents).
@@ -1255,16 +1310,15 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::fasthash::FastMap<&'static str, Value>>,
     pub(crate) realm_host_resources: crate::fasthash::FastMap<
         usize,
-        std::collections::HashMap<std::any::TypeId, Rc<dyn std::any::Any>>,
+        crate::fasthash::FastMap<std::any::TypeId, Rc<dyn std::any::Any>>,
     >,
-    /// Original Promise constructor and resolve method for direct-await guards.
-    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 2],
+    /// Original Promise constructor, resolve, prototype, then and species getter.
+    pub(crate) promise_intrinsics: [std::rc::Weak<RefCell<Object>>; 5],
     /// Rejected promises with no handler attached at rejection time (ptr -> reason). Removed when a
     /// handler is later attached; whatever remains after a microtask checkpoint is a genuine
     /// unhandled rejection the embedder can report (see [`Engine::take_unhandled_rejections`]).
-    /// Keyed by the promise object's pointer; holds `(promise, reason)` so the runtime can hand
-    /// both to a global `unhandledrejection` handler.
-    pub(crate) unhandled_rejections: crate::fasthash::FastMap<usize, (Value, Value)>,
+    pub(crate) unhandled_rejections:
+        crate::fasthash::FastMap<usize, crate::diagnostics::PendingRejection>,
     /// Temporal object internal slots, keyed by the object's pointer.
     pub(crate) temporal: crate::fasthash::FastMap<usize, crate::temporal::Temporal>,
     /// The calendar id of a Temporal date-bearing object (default "iso8601"), keyed by object ptr.
@@ -1293,6 +1347,8 @@ pub struct Interp {
     /// JIT calls compare live objects with `gc_next` exactly and use this only for sparse scope-
     /// registry maintenance.
     pub(crate) gc_tick: u32,
+    /// Addresses of the arrays being joined, outermost first. Each caller keeps its array alive.
+    pub(crate) joining: Vec<usize>,
     /// Prune the scope registry once its entry count passes this floating threshold.
     pub(crate) scope_gc_next: usize,
     /// True while a native constructor is being invoked via `new` (lets e.g. `Number`/`String`
@@ -1303,6 +1359,9 @@ pub struct Interp {
     /// clear it, so a stray `super()` (including one reached through a direct `eval`) is rejected
     /// instead of re-entering instance-field initialization unboundedly.
     pub(crate) super_call_ok: bool,
+    /// Retain statement locations for file-based CLI diagnostics.
+    pub(crate) file_diagnostics: bool,
+    pub(crate) primitive_trace: std::cell::RefCell<Option<crate::diagnostics::PrimitiveTrace>>,
     /// Live user-function activations, oldest first: (fn ptr, fn object, arguments object,
     /// strict). Backs the legacy SpiderMonkey `fn.caller` / `fn.arguments` reflection.
     pub(crate) fn_frames: Vec<FnFrame>,
@@ -1497,6 +1556,7 @@ pub const GC_TRIGGER: i64 = 100_000;
 pub(crate) const GC_CALL_POLL_MASK: u32 = 255;
 /// Direct calls compare object pressure exactly. This sparser cadence only maintains the scope
 /// weak registry, bounding dead-header slack without forcing frequent Rust transitions.
+#[cfg(any(test, lumen_arm64))]
 pub(crate) const GC_DIRECT_MAINT_MASK: u32 = 4095;
 /// Prune expired weak references in batches small enough for the allocator to
 /// reuse their scope headers. The threshold still grows with the live set.
@@ -1772,6 +1832,10 @@ impl Interp {
         Interp {
             execution_control: None,
             execution_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_tick: 0,
+            #[cfg(feature = "embed")]
+            sample_hook: None,
             global,
             global_env,
             object_proto,
@@ -1847,6 +1911,7 @@ impl Interp {
             immutable_buffers: std::collections::HashSet::new(),
             can_block: true,
             pending_async_waits: Vec::new(),
+            host_settles_async_waits: false,
             pending_timers: Vec::new(),
             agent: None,
             typed_arrays: Default::default(),
@@ -1883,9 +1948,12 @@ impl Interp {
             gc_next: GC_TRIGGER,
             gc_scratch: GcScratch::default(),
             gc_tick: 0,
+            joining: Vec::new(),
             scope_gc_next: SCOPE_GC_TRIGGER,
             constructing: false,
             super_call_ok: false,
+            file_diagnostics: false,
+            primitive_trace: Default::default(),
             fn_frames: Vec::new(),
             module_async_seq: 0,
             in_field_init_code: false,
@@ -2010,26 +2078,38 @@ impl Interp {
         Some(limit)
     }
 
-    /// Innermost frame first (Node order). We are a tree-walker without per-call source spans, so
-    /// frames carry the function name only (`<anonymous>` when unnamed); the `stack` getter adds
-    /// the `name: message` head. Bounded by the engine's own recursion guard (~128 frames).
+    fn frame_name(callee: &Gc) -> Option<Rc<str>> {
+        let object = callee.try_borrow().ok()?;
+        let Value::Str(name) = object.props.get("name")?.value() else {
+            return None;
+        };
+        if name.is_empty() {
+            return None;
+        }
+        match Self::method_class_name(callee, &object.call) {
+            Some(Value::Str(class)) if !class.is_empty() => {
+                Some(Rc::from(format!("{class}.{name}")))
+            }
+            _ => Some(Rc::from(&*name)),
+        }
+    }
+
+    pub(crate) fn current_frame_name(&self) -> Option<Rc<str>> {
+        match self.fn_frames.last() {
+            Some(frame) => Self::frame_name(&frame.callee()),
+            None => self
+                .resumed_async
+                .as_ref()
+                .map(|frame| Rc::from(frame.name.as_str())),
+        }
+    }
+
+    /// JS-visible names are captured at construction, innermost frame first.
     fn capture_stack(&self) -> Option<crate::value::ErrorFrames> {
         let limit = self.error_stack_limit()?;
         let mut names = Vec::new();
         for frame in self.reflected_frames().iter().rev().take(limit) {
-            let callee = frame.callee();
-            let b = callee.borrow();
-            names.push(match b.props.get("name").map(|p| p.value()) {
-                Some(Value::Str(s)) if !s.is_empty() => {
-                    match Self::method_class_name(&callee, &b.call) {
-                        Some(Value::Str(class)) if !class.is_empty() => {
-                            Some(Rc::from(format!("{class}.{s}")))
-                        }
-                        _ => Some(Rc::from(&*s)),
-                    }
-                }
-                _ => None,
-            });
+            names.push(Self::frame_name(&frame.callee()));
         }
         // After await, the original physical frames have unwound. Include
         // resumed callers in the same stackTraceLimit budget.
@@ -2395,6 +2475,18 @@ impl Interp {
             .map_err(abrupt_value)
     }
 
+    /// The target of a proxy, or `null` once it has been revoked. `None` for any other value.
+    /// Hosts need this to describe a proxy without running its traps, as Node's inspect does.
+    pub fn proxy_target_value(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        let (target, handler) = self.proxy_at(object)?;
+        Some(if matches!(handler, Value::Null) {
+            Value::Null
+        } else {
+            target
+        })
+    }
+
     /// Whether `v` has Proxy exotic behavior. Hosts need this for Node's
     /// `util.types.isProxy()`; exposing the predicate avoids leaking proxy targets or handlers.
     pub fn is_proxy_value(&self, v: &Value) -> bool {
@@ -2435,6 +2527,9 @@ impl Interp {
         }
     }
 
+    // Both keys are engine-controlled. Use the same fast hashing as the other
+    // realm registries and keep a single owner for replacement and retirement.
+    #[inline]
     pub fn realm_resource_for_host<T: 'static>(&self, global: &Value) -> Option<Rc<T>> {
         self.realm_host_resources
             .get(&self.object_addr(global)?)?
@@ -2499,8 +2594,8 @@ impl Interp {
     pub fn error_frames_for_host(&self, value: &Value) -> Option<Value> {
         let object = value.as_obj()?;
         match &object.borrow().exotic {
-            Exotic::Error(frames) => {
-                let names = frames.as_ref().as_ref()?;
+            Exotic::Error(data) => {
+                let names = data.frames.as_ref()?;
                 Some(
                     self.make_array(
                         names
@@ -2595,6 +2690,15 @@ impl Interp {
         Value::Obj(Object::new(proto.as_obj().cloned()))
     }
 
+    /// Check the internal brand without consulting user-controlled properties.
+    #[inline]
+    pub fn host_handle_id(&self, handle: &Value, kind: u8) -> Option<u64> {
+        match handle.as_obj()?.borrow().exotic {
+            Exotic::HostHandle { kind: actual, id } if actual == kind => Some(id),
+            _ => None,
+        }
+    }
+
     /// Mark a native function as a constructor and wire up its `prototype`/`constructor` link, so
     /// `new ctor()` is legal and instances inherit from `proto`. Both links are non-enumerable,
     /// as for a JS `class`.
@@ -2678,6 +2782,37 @@ impl Interp {
         }
         .or_else(|| Some(self.object_proto.clone()));
         Value::Obj(Object::new(proto))
+    }
+
+    /// Observe cooperative interpreter safepoints without sharing engine values across threads.
+    #[cfg(feature = "embed")]
+    pub fn set_sample_hook(&mut self, hook: impl Fn(&Self) + Send + Sync + 'static) {
+        self.sample_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn allocated_object_bytes(&self) -> u64 {
+        crate::value::allocated_object_bytes()
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn sample_stack(&self, depth: usize) -> Vec<String> {
+        self.reflected_frames()
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee
+                    .try_borrow()
+                    .ok()
+                    .and_then(|b| b.props.get("name").map(|p| p.value()));
+                match name {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                }
+            })
+            .collect()
     }
 
     /// Attach a shared interrupt flag checked at loop/call/Wasm safepoints.
@@ -3251,7 +3386,7 @@ impl Interp {
         if !matches!(b.exotic, Exotic::Array | Exotic::None) {
             return Err(v);
         }
-        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw get_index_mut).
+        // Mirror-coherent overwrite (does NOT invalidate the mirror like a raw mutable borrow).
         match b.props.set_index_value(n, v) {
             Ok(()) => return Ok(()),
             Err(back) => v = back,
@@ -3280,10 +3415,7 @@ impl Interp {
         // Sequential growth is the common case and `try_append_element` only needs to
         // validate the dense frontier. Keep the more general hole/padding machinery as
         // the fallback for out-of-order writes.
-        let prop = match b.props.try_append_element(n, Property::plain(v)) {
-            Ok(()) => None,
-            Err(prop) => Some(prop),
-        };
+        let prop = b.props.try_append_element(n, Property::plain(v)).err();
         let result = match prop {
             None => Ok(()),
             Some(prop) => b.props.try_define_dense_element(n, prop),
@@ -3385,7 +3517,11 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::StrWrap(_)) && b.ic_plain.get()
+        // Iterator helper slots are not properties, so those objects read like ordinary ones.
+        matches!(
+            b.exotic,
+            Exotic::None | Exotic::Array | Exotic::StrWrap(_) | Exotic::IteratorHelper(_)
+        ) && b.ic_plain.get()
     }
 
     #[inline]
@@ -3571,10 +3707,7 @@ impl Interp {
                         {
                             return None;
                         }
-                        match mb.proto.as_ref() {
-                            Some(p) => hp = Rc::as_ptr(p),
-                            None => return None,
-                        }
+                        hp = Rc::as_ptr(mb.proto.as_ref()?);
                     }
                     let hb = (*hp).borrow();
                     let holder_exotic_ok = matches!(hb.exotic, Exotic::None | Exotic::StrWrap(_))
@@ -4086,11 +4219,10 @@ impl Interp {
                     return Ok(Value::Num(self.str_len(&s) as f64));
                 }
                 if let Ok(i) = key.parse::<usize>() {
-                    let s = s.clone();
-                    return Ok(match self.unit_at(&s, i) {
-                        Some(u) => Value::Str(crate::jstr::unit_lstr(u)),
-                        None => Value::Undefined,
-                    });
+                    if let Some(u) = self.unit_at(s, i) {
+                        return Ok(Value::Str(crate::jstr::unit_lstr(u)));
+                    }
+                    // Out-of-range keys can still be inherited from String.prototype.
                 }
                 let proto = self.string_proto.clone();
                 self.get_from_chain(&proto, key, &receiver)
@@ -4257,6 +4389,17 @@ impl Interp {
                 )?;
                 self.proxy_get_invariant(&target, key, &res)?;
                 return Ok(res);
+            }
+            // A TypedArray on the prototype chain intercepts canonical numeric keys so
+            // invalid/out-of-bounds indices yield undefined instead of reaching its prototype.
+            if !self.typed_arrays.is_empty() {
+                if let Some(info) = self.typed_arrays.get(&(Rc::as_ptr(&obj) as usize)).copied() {
+                    match self.ta_index_kind(&info, key) {
+                        TaIndex::Element(idx) => return Ok(self.ta_read(&info, idx)),
+                        TaIndex::Exotic => return Ok(Value::Undefined),
+                        TaIndex::Ordinary => {}
+                    }
+                }
             }
             // Clone only the fields the branches read (value / accessor-get), not the whole
             // Property — data reads are the hot path and were paying for three Rc bumps.
@@ -4508,7 +4651,16 @@ impl Interp {
             // the write fails — a silent no-op in sloppy mode, a TypeError in strict mode.
             _ => {
                 let proto = match base {
-                    Value::Str(_) => Some(self.string_proto.clone()),
+                    Value::Str(s) => {
+                        // The string wrapper's own read-only properties shadow inherited setters.
+                        if key == "length"
+                            || crate::value::canonical_index(key)
+                                .is_some_and(|idx| (idx as usize) < self.str_len(s))
+                        {
+                            return Ok(false);
+                        }
+                        Some(self.string_proto.clone())
+                    }
                     Value::Num(_) => Some(self.number_proto.clone()),
                     Value::Bool(_) => Some(self.boolean_proto.clone()),
                     Value::Sym(_) => Some(self.symbol_proto.clone()),
@@ -4825,6 +4977,19 @@ impl Interp {
 
     fn array_set(&mut self, obj: &Gc, key: &str, value: Value) -> Result<bool, Abrupt> {
         if key == "length" {
+            if obj
+                .borrow()
+                .props
+                .get("length")
+                .is_some_and(|p| !p.writable())
+            {
+                if self.strict {
+                    return Err(
+                        self.throw("TypeError", "cannot assign to read-only property 'length'")
+                    );
+                }
+                return Ok(false);
+            }
             // ArraySetLength coerces twice (ToUint32 then ToNumber, both observable) and
             // RangeErrors on a mismatch before any writability check.
             let n1 = self.to_number(&value)?;
@@ -4842,15 +5007,20 @@ impl Interp {
             if !same {
                 return Err(self.throw("RangeError", "Invalid array length"));
             }
-            // A non-writable `length` (frozen/sealed array) rejects the change — re-read after
-            // the coercions, which may have frozen it.
+            // The initial OrdinarySet writability check already succeeded. Conversion may
+            // freeze length; defining the same length then succeeds without making it writable.
             let len_writable = obj
                 .borrow()
                 .props
                 .get("length")
                 .map(|p| p.writable())
                 .unwrap_or(true);
+            let new_len = n as usize;
+            let old_len = self.array_length(obj);
             if !len_writable {
+                if new_len == old_len {
+                    return Ok(true);
+                }
                 if self.strict {
                     return Err(
                         self.throw("TypeError", "cannot assign to read-only property 'length'")
@@ -4858,8 +5028,6 @@ impl Interp {
                 }
                 return Ok(false);
             }
-            let new_len = n as usize;
-            let old_len = self.array_length(obj);
             if new_len < old_len {
                 // ArraySetLength deletes out-of-range indices from the top down, stopping at a
                 // non-configurable one. Equivalent bulk form: everything above the *highest*
@@ -5029,12 +5197,17 @@ impl Interp {
     /// ToLength of an array-like's `length` property (coercing string/object lengths), clamped to
     /// the 2^53-1 spec maximum.
     pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<usize, Abrupt> {
+        Ok(self.to_length_number(obj)? as usize)
+    }
+
+    /// Keep the full ECMAScript length when addressing a property rather than host storage.
+    pub(crate) fn to_length_number(&mut self, obj: &Gc) -> Result<f64, Abrupt> {
         let v = self.get_member(&Value::Obj(obj.clone()), "length")?;
         let n = self.to_number(&v)?;
         Ok(if n.is_nan() || n <= 0.0 {
-            0
+            0.0
         } else {
-            n.trunc().min(9007199254740991.0) as usize
+            n.trunc().min(9007199254740991.0)
         })
     }
 
@@ -5851,7 +6024,70 @@ impl Interp {
 
     // ----- calling ----------------------------------------------------------------------------
 
-    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    /// Repeated host and promise callbacks with compiled synchronous bodies
+    /// can borrow the live closure and code directly. The ordinary entry
+    /// still handles tiering, proxies, bound functions and realm transitions.
+    pub(crate) fn call_callback(
+        &mut self,
+        callee: &Value,
+        this: Value,
+        args: &[Value],
+    ) -> Completion {
+        if self.tier == crate::bytecode::Tier::Jit
+            && !self.multi_realm()
+            && !self.constructing
+            && matches!(self.new_target, Value::Undefined)
+        {
+            if let Some(result) = self.try_compiled_callback(callee, &this, args) {
+                return result;
+            }
+        }
+        self.call(callee.clone(), this, args)
+    }
+
+    fn try_compiled_callback(
+        &mut self,
+        callee: &Value,
+        this: &Value,
+        args: &[Value],
+    ) -> Option<Completion> {
+        let obj = callee.as_obj()?;
+        let user = match &obj.borrow().call {
+            Callable::User(user) => user.clone(),
+            _ => return None,
+        };
+        let func = &user.func;
+        let chunk = func.code2.get().or_else(|| func.code.get())?.as_ref()?;
+        if func.is_generator
+            || func.is_async
+            || func.body.native.is_some()
+            || user.env.borrow().under_with
+            || self.class_info.contains_key(&(Rc::as_ptr(obj) as usize))
+        {
+            return None;
+        }
+        if let Err(e) = self.enter_call() {
+            return Some(Err(e));
+        }
+        self.fn_frames.push(FnFrame {
+            inline: std::ptr::null(),
+            fn_ptr: Rc::as_ptr(obj) as usize,
+            coro: self.cur_coro,
+            strict: func.is_strict,
+            extra: None,
+        });
+        let this = if chunk.uses_this() {
+            self.bind_compiled_this(func, chunk, this.clone(), false)
+        } else {
+            Value::Undefined
+        };
+        let result = self.run_compiled_chunk(func, chunk, &user.env, this, args, false);
+        self.fn_frames.pop();
+        Some(self.finish_call(result))
+    }
+
+    #[inline]
+    fn enter_call(&mut self) -> Result<(), Abrupt> {
         self.poll_execution()?;
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -5862,7 +6098,17 @@ impl Interp {
             self.depth -= 1;
             return Err(e);
         }
-        let mut r = self.call_inner(callee, this, args);
+        Ok(())
+    }
+
+    pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        self.enter_call()?;
+        let result = self.call_inner(callee, this, args);
+        self.finish_call(result)
+    }
+
+    #[inline]
+    fn finish_call(&mut self, mut r: Completion) -> Completion {
         // Trampoline: a proper tail call unwound out of the callee re-dispatches here, in the
         // same stack frame, so mutual tail recursion runs in constant stack space.
         while r.is_ok() {
@@ -6469,7 +6715,6 @@ impl Interp {
             let mut names: Vec<Option<String>> = func
                 .params
                 .iter()
-                .take(args.len())
                 .map(|p| match &p.pattern {
                     Pattern::Ident(n) => Some(n.clone()),
                     _ => None,
@@ -6485,6 +6730,7 @@ impl Interp {
                     }
                 }
             }
+            names.truncate(args.len());
             if names.iter().any(Option::is_some) {
                 self.gc_pin(&ao);
                 self.mapped_arguments
@@ -6494,7 +6740,7 @@ impl Interp {
         ao
     }
 
-    /// Materialize the dedicated arguments slot of a compiled parameterless function. The active
+    /// Materialize the dedicated arguments slot of a compiled function. The active
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
     pub(crate) fn make_compiled_arguments_object(&mut self, args: &[Value], scope: &Env) -> Gc {
@@ -6557,6 +6803,9 @@ impl Interp {
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
         if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+            if let Some(result) = chunk.try_resolved_then(self, closure, args) {
+                return Ok(result);
+            }
             if let Some(result) = chunk.try_text(self, closure, args) {
                 return Ok(result);
             }
@@ -6583,11 +6832,15 @@ impl Interp {
                 }
                 #[cfg(lumen_x64)]
                 chunk.seed_entry_fields(&this_val, args);
+                // Large loop bodies can cost more to lower than to execute
+                // once. Let the worker compile them during the bytecode run.
                 if let Some(code) = crate::jit::compile_hot(
                     chunk,
                     &layout,
                     &self.interp_layout.get(),
-                    self.tier_threshold != 0 && func.calls.get() > self.tier_threshold,
+                    self.tier_threshold != 0
+                        && (func.calls.get() > self.tier_threshold
+                            || (128..=8192).contains(&chunk.jit_ops().len())),
                 ) {
                     let _ = chunk.jit.set(code.map(Rc::new));
                 }
@@ -8167,9 +8420,15 @@ impl Interp {
             if func.code.get().is_none() {
                 let n = func.calls.get().saturating_add(1);
                 func.calls.set(n);
-                // A body with a loop compiles on its first call: one call can run a million
-                // iterations, so the call-count threshold would leave it on the tree-walker.
-                if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
+                // A single invocation can contain a long loop. Give small
+                // literal loops one interpreted call to avoid compiling
+                // helpers that are used just once.
+                let eager = if n == 1 {
+                    crate::ast::SCAN_EAGER_LOOP
+                } else {
+                    crate::ast::SCAN_HAS_LOOP
+                };
+                if n > self.tier_threshold || func.scan_flags() & eager != 0 {
                     let compiled = crate::bytecode::compile(func);
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let src = func.source.as_deref().unwrap_or("<no source>");
@@ -8601,10 +8860,23 @@ impl Interp {
                 } else {
                     Value::Undefined
                 };
-                let coro = crate::coroutine::Coroutine::Vm(
-                    crate::bytecode::VmCoro::new(self, chunk, scope.clone(), this_val, args)
-                        .with_strict(func.is_strict),
+                // The call has already built the arguments object in its scope.
+                let arguments = match chunk.jit_arguments_slot() {
+                    Some(slot) => Some((slot, self.get_var("arguments", scope)?)),
+                    None => None,
+                };
+                let mut coro = crate::bytecode::VmCoro::new(
+                    self,
+                    chunk,
+                    func.is_strict,
+                    scope.clone(),
+                    this_val,
+                    args,
                 );
+                if let Some((slot, value)) = arguments {
+                    coro.set_slot(slot, value);
+                }
+                let coro = crate::coroutine::Coroutine::Vm(coro);
                 let obj = self.make_generator(false, gen_proto);
                 return self.finish_generator(obj, coro);
             }
@@ -8732,6 +9004,7 @@ impl Interp {
             crate::coroutine::Coroutine::Vm(crate::bytecode::VmCoro::new(
                 self,
                 chunk,
+                func.is_strict,
                 scope.clone(),
                 this_val,
                 args,
@@ -9413,8 +9686,13 @@ impl Interp {
         if let Some(&(code, _)) = body.native {
             return code(self, env, body);
         }
-        for stmt in body {
-            self.exec_stmt(stmt, env)?;
+        for (index, stmt) in body.iter().enumerate() {
+            if let Err(abrupt) = self.exec_stmt(stmt, env) {
+                if let (Abrupt::Throw(error), Some(locations)) = (&abrupt, &body.locations) {
+                    self.add_file_frame(error, locations, index, true);
+                }
+                return Err(abrupt);
+            }
         }
         Ok(Value::Undefined)
     }
@@ -9427,6 +9705,15 @@ impl Interp {
         &mut self,
         body: &[Stmt],
         entry: Option<crate::snapshot::aot::Body>,
+    ) -> Result<Value, Value> {
+        self.run_script(body, entry, None)
+    }
+
+    pub(crate) fn run_script(
+        &mut self,
+        body: &[Stmt],
+        entry: Option<crate::snapshot::aot::Body>,
+        locations: Option<&crate::diagnostics::Locations>,
     ) -> Result<Value, Value> {
         // GlobalDeclarationInstantiation early checks, before any binding is created. A probe
         // hoist into a throwaway scope yields this script's VarDeclaredNames.
@@ -9481,7 +9768,7 @@ impl Interp {
                 .global
                 .borrow()
                 .props
-                .get(&**name)
+                .get(name)
                 .map(|p| (p.configurable(), p.accessor(), p.writable(), p.enumerable()));
             if !matches!(binding.value, Value::Undefined) {
                 // CanDeclareGlobalFunction.
@@ -9554,14 +9841,19 @@ impl Interp {
             return code(self, &env, body).map_err(abrupt_value);
         }
         let mut last = Value::Undefined;
-        for stmt in body {
+        for (index, stmt) in body.iter().enumerate() {
             match self.exec_stmt(stmt, &env) {
                 Ok(v) => {
                     if !matches!(v, Value::Empty) {
                         last = v;
                     }
                 }
-                Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Throw(v)) => {
+                    if let Some(locations) = locations {
+                        self.add_file_frame(&v, locations, index, false);
+                    }
+                    return Err(v);
+                }
                 Err(Abrupt::Terminate) if self.execution_cancelled() => {
                     return Err(Value::Undefined)
                 }
@@ -9585,69 +9877,79 @@ impl Interp {
     pub(crate) fn hoist_fn_body(&mut self, func: &Rc<Function>, scope: &Env) {
         let strict = self.strict;
         let make_plan = || {
-            // These names only affect sloppy Annex B promotion. Derive them once with the
-            // plan, not on every activation that replays it. "arguments" blocks promotion
-            // in ordinary functions, while arrows inherit their enclosing binding.
-            let mut blocked = Vec::new();
-            if !strict {
-                blocked = param_bound_names(&func.params);
-                if !func.is_arrow {
-                    blocked.push("arguments".to_string());
-                }
-            }
+            // Annex B tests the bound names of the formals, not the implicit arguments binding.
+            let blocked = if strict {
+                Vec::new()
+            } else {
+                param_bound_names(&func.params)
+            };
             collect_hoist_ops(&func.body, strict, &blocked)
         };
         let cached = func.hoist.get_or_init(|| (strict, Rc::new(make_plan())));
         if cached.0 == strict {
             let ops = cached.1.clone();
-            self.apply_hoist_ops(&ops, scope);
+            self.apply_fn_hoist_ops(&ops, scope);
         } else {
             // Strictness differs from the cached computation (shouldn't happen — a function's
             // strictness is fixed at parse) — fall back to an uncached walk.
             let ops = make_plan();
-            self.apply_hoist_ops(&ops, scope);
+            self.apply_fn_hoist_ops(&ops, scope);
         }
     }
 
     /// Replay a hoisting plan against `scope` (see [`HoistOp`] for the op semantics).
-    fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+    pub(crate) fn apply_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
         for op in ops {
-            match op {
-                HoistOp::Var(name) => {
-                    if !scope.borrow().vars.contains_key(name.as_str()) {
-                        scope
-                            .borrow_mut()
-                            .vars
-                            .insert(name.clone(), undef_var_binding());
-                    }
+            self.apply_hoist_op(op, scope, false);
+        }
+    }
+
+    fn apply_fn_hoist_ops(&mut self, ops: &[HoistOp], scope: &Env) {
+        for op in ops {
+            self.apply_hoist_op(op, scope, true);
+        }
+    }
+
+    fn apply_hoist_op(&mut self, op: &HoistOp, scope: &Env, in_function: bool) {
+        match op {
+            HoistOp::Var(name) => {
+                if !scope.borrow().vars.contains_key(name.as_str()) {
+                    scope
+                        .borrow_mut()
+                        .vars
+                        .insert(name.clone(), undef_var_binding());
                 }
-                HoistOp::Fn(name, func) => {
-                    let f = self.make_function(func.clone(), scope.clone());
-                    if name == "*default*" {
-                        self.set_fn_name(&f, "default");
-                    }
-                    scope.borrow_mut().vars.insert(
-                        name.clone(),
-                        Binding {
-                            value: f,
-                            mutable: true,
-                            strict_immutable: false,
-                            initialized: true,
-                            import_ref: None,
-                            deletable: false,
-                        },
-                    );
+            }
+            HoistOp::Fn(name, func) => {
+                let f = self.make_function(func.clone(), scope.clone());
+                if name == "*default*" {
+                    self.set_fn_name(&f, "default");
                 }
-                HoistOp::AnnexB(name, func) => {
-                    if !scope.borrow().vars.contains_key(name.as_str()) {
-                        scope
-                            .borrow_mut()
-                            .vars
-                            .insert(name.clone(), undef_var_binding());
-                    }
-                    self.annexb_fn_sync
-                        .insert(Rc::as_ptr(func) as usize, func.clone());
+                scope.borrow_mut().vars.insert(
+                    name.clone(),
+                    Binding {
+                        value: f,
+                        mutable: true,
+                        strict_immutable: false,
+                        initialized: true,
+                        import_ref: None,
+                        deletable: false,
+                    },
+                );
+            }
+            HoistOp::AnnexB(name, func) => {
+                // FunctionDeclarationInstantiation excludes `arguments` from var creation,
+                // but the declaration still assigns the function when execution reaches it.
+                if !(in_function && name == "arguments")
+                    && !scope.borrow().vars.contains_key(name.as_str())
+                {
+                    scope
+                        .borrow_mut()
+                        .vars
+                        .insert(name.clone(), undef_var_binding());
                 }
+                self.annexb_fn_sync
+                    .insert(Rc::as_ptr(func) as usize, func.clone());
             }
         }
     }
@@ -9976,9 +10278,97 @@ impl Default for Interp {
     }
 }
 
+#[test]
+fn small_counted_loops_get_one_cold_call() {
+    let mut engine = crate::Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Bytecode);
+    engine.set_tier_threshold(8);
+    engine
+        .eval(
+            r#"
+        function short() { let s=0; for (let j=1;j<4;j++) s+=j; return s; }
+        function dynamic(n) { for (let j=0;j<n;j++) {} }
+        function nested(n) { for (let j=0;j<2;j++) for (let k=0;k<n;k++) {} }
+        function long() { for (let j=0;j<100;j++) {} }
+        dynamic(1); nested(1); long(); short();
+    "#,
+            false,
+        )
+        .unwrap();
+    let compiled = |e: &crate::Engine, name: &str| {
+        let value = e.interp.global.borrow().props.get(name).unwrap().value();
+        let object = value.as_obj().unwrap().borrow();
+        let Callable::User(u) = &object.call else {
+            panic!()
+        };
+        u.func.code.get().is_some()
+    };
+    assert!(!compiled(&engine, "short"));
+    for name in ["dynamic", "nested", "long"] {
+        assert!(compiled(&engine, name), "{name}");
+    }
+    assert!(matches!(engine.eval("short()",false).unwrap(), crate::Completion::Value(v) if v=="6"));
+    assert!(compiled(&engine, "short"));
+}
+
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn host_resources_follow_explicit_globals_types_and_replacement() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let main = i.global_this();
+        let child = i.create_realm();
+        let original = Rc::new(1u32);
+        let weak = Rc::downgrade(&original);
+        i.set_realm_resource_for_host(&main, original);
+        assert_eq!(i.realm_resource_for_host::<u32>(&main).as_deref(), Some(&1));
+        assert!(i.realm_resource_for_host::<u32>(&child).is_none());
+        assert!(i.realm_resource_for_host::<i32>(&main).is_none());
+        assert!(i.realm_resource_for_host::<u32>(&Value::Null).is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(2u32));
+        assert!(weak.upgrade().is_none());
+        i.set_realm_resource_for_host(&main, Rc::new(3i32));
+        i.set_realm_resource_for_host(&child, Rc::new(4u32));
+
+        fn reader(i: &Interp) -> Value {
+            i.new_native_fn(
+                "read",
+                0,
+                Rc::new(|i, _, args| {
+                    let active = i.global_this();
+                    let global = args.first().unwrap_or(&active);
+                    let value = i.realm_resource_for_host::<u32>(global).unwrap();
+                    Ok(Value::Num(*value as f64))
+                }),
+            )
+        }
+        let parent = i.snapshot_realm();
+        let parent_reader = reader(i);
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        assert!(i.member_set(&child, "read", reader(i)).is_ok());
+        assert!(i.member_set(&child, "parentRead", parent_reader).is_ok());
+        assert!(i.member_set(&child, "parentGlobal", main.clone()).is_ok());
+        i.restore_realm(&parent);
+        let result = i.eval_in_realm(
+            &child,
+            "1000*read() + 100*parentRead() + 10*read(parentGlobal) + read()",
+        );
+        assert!(matches!(result, Ok(Value::Num(4224.0))));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&i.global_this())
+                .as_deref(),
+            Some(&2)
+        );
+        assert_eq!(i.realm_resource_for_host::<i32>(&main).as_deref(), Some(&3));
+        assert_eq!(
+            i.realm_resource_for_host::<u32>(&child).as_deref(),
+            Some(&4)
+        );
+    }
 
     #[test]
     fn escaped_function_retains_retired_realm_until_release() {
@@ -9993,6 +10383,10 @@ mod gc_tests {
             .ok()
             .unwrap();
         i.retire_realm_for_host(&child);
+        assert_eq!(
+            i.realm_resource_for_host::<i32>(&child).as_deref(),
+            Some(&42)
+        );
         drop(child);
         i.gc_collect();
         assert!(weak.upgrade().is_some());

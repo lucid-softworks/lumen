@@ -266,7 +266,7 @@ MCowBQYDK2VuAyEACwAhLK8q3ay66f9tHbdmuMqRoumN7fcqxx9lglsFfHU=
     assert_eq!(
         out.lines(),
         [
-            "rsa 2048 65537",
+            "rsa 2048 65537n",
             "true",
             "true",
             "true",

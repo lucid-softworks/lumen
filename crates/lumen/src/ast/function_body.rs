@@ -5,6 +5,7 @@ use std::ops::{Deref, DerefMut};
 
 #[derive(Clone, Default)]
 pub struct FunctionBody {
+    pub(crate) locations: Option<std::rc::Rc<crate::diagnostics::Locations>>,
     pub(crate) native: Option<&'static crate::snapshot::aot::Entry>,
     // Guarded code must never enter the ordinary call caches. Async bodies
     // specialize for direct awaits and synchronous bodies for local classes.
@@ -17,6 +18,7 @@ pub struct FunctionBody {
 impl FunctionBody {
     pub(crate) fn deferred(body: crate::snapshot::DeferredBody) -> Self {
         Self {
+            locations: None,
             native: None,
             guarded: OnceCell::new(),
             parsed: OnceCell::new(),
@@ -38,9 +40,18 @@ impl FunctionBody {
     }
 }
 
+impl From<super::Block> for FunctionBody {
+    fn from(block: super::Block) -> Self {
+        let mut body = Self::from(block.statements);
+        body.locations = block.locations;
+        body
+    }
+}
+
 impl From<Vec<Stmt>> for FunctionBody {
     fn from(body: Vec<Stmt>) -> Self {
         Self {
+            locations: None,
             native: None,
             guarded: OnceCell::new(),
             parsed: OnceCell::from(body),
@@ -64,6 +75,7 @@ impl Deref for FunctionBody {
 
 impl DerefMut for FunctionBody {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.locations = None;
         self.native = None;
         self.guarded.take();
         self.materialize();
