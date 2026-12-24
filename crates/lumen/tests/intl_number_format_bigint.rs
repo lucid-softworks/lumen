@@ -49,6 +49,24 @@ fn number_format_keeps_bigint_digits() {
         same(nf.formatRange(1n, big), '1\u2013' + group(digits));
         same(nf.formatRange(big, big + 1n), group(digits) + '\u2013' + group('1' + zeros(399) + '6'));
 
+        // Objects convert to a primitive once, with the number hint.
+        let calls = 0;
+        const counted = value => ({ valueOf() { calls++; return value; }, toString() { throw new Error('toString'); } });
+        const hinted = { [Symbol.toPrimitive](hint) { calls++; return hint === 'number' ? big : 0; } };
+        for (const value of [Object(big), counted(big), hinted]) {
+            same(nf.format(value), group(digits));
+            same(nf.formatToParts(value).map(part => part.value).join(''), group(digits));
+        }
+        same(calls, 4);
+        same(nf.format(counted('12345678901234567890.5')), '12,345,678,901,234,567,890.5');
+        same(calls, 5);
+        const order = [];
+        const end = (name, value) => ({ valueOf() { order.push(name); return value; } });
+        const range = '1\u2013' + group(digits);
+        same(nf.formatRange(end('a', 1n), end('b', big)), range);
+        same(nf.formatRangeToParts(end('c', 1n), end('d', big)).map(part => part.value).join(''), range);
+        same(order.join(), 'a,b,c,d');
+
         // Strings past the Number range still round to infinity.
         for (const infinite of [digits, '1e400', Infinity]) {
             same(nf.format(infinite), '\u221e');

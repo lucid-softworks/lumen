@@ -6,6 +6,7 @@ use super::service::{
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::bigint::JsBigInt;
+use crate::eval::Hint;
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Gc, Value};
 
@@ -38,14 +39,14 @@ fn range_endpoints(
     this: &Value,
     x: &Value,
     y: &Value,
-) -> Result<(Gc, f64, f64), Value> {
+) -> Result<(Gc, IntlNumber, IntlNumber), Value> {
     let o = instance(i, this)?;
     if matches!(x, Value::Undefined) || matches!(y, Value::Undefined) {
         return Err(i.make_error("TypeError", "formatRange requires two arguments"));
     }
     let a = to_intl_number(i, x)?;
     let b = to_intl_number(i, y)?;
-    if a.is_nan() || b.is_nan() {
+    if a.value.is_nan() || b.value.is_nan() {
         return Err(i.make_error("RangeError", "formatRange arguments must not be NaN"));
     }
     Ok((o, a, b))
@@ -53,8 +54,8 @@ fn range_endpoints(
 
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
     let (o, a, b) = range_endpoints(i, this, x, y)?;
-    let sa = assemble_number_exact(i, &o, a, exact_of(x, a));
-    let sb = assemble_number_exact(i, &o, b, exact_of(y, b));
+    let sa = assemble_number_exact(i, &o, a.value, a.exact);
+    let sb = assemble_number_exact(i, &o, b.value, b.exact);
     // Endpoints that FORMAT identically collapse to a single approximate value.
     if sa == sb {
         return Ok(Value::from_string(format!("~{sa}")));
@@ -118,8 +119,8 @@ fn format_range_to_parts(
             out.push(Value::Obj(ob));
         }
     };
-    let sa = assemble_number_exact(i, &o, a, exact_of(x, a));
-    let sb = assemble_number_exact(i, &o, b, exact_of(y, b));
+    let sa = assemble_number_exact(i, &o, a.value, a.exact);
+    let sb = assemble_number_exact(i, &o, b.value, b.exact);
     if sa == sb {
         let approx = i.new_object();
         set_data(&approx, "type", Value::str("approximatelySign"));
@@ -1056,19 +1057,6 @@ impl ExactDec {
     }
 }
 
-/// The exact value a format argument carries, when it has one. `n` is its Number value: a string
-/// that overflows to an infinity is one, but a BigInt keeps its mathematical value.
-fn exact_of(x: &Value, n: f64) -> Option<ExactDec> {
-    match x {
-        Value::BigInt(b) => Some(ExactDec {
-            int: b.to_string_radix(10).trim_start_matches('-').to_string(),
-            frac: String::new(),
-        }),
-        Value::Str(s) if n.is_finite() => ExactDec::parse(s),
-        _ => None,
-    }
-}
-
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
     let style = get_str(o, "__nf_style");
@@ -1528,8 +1516,8 @@ pub(crate) fn xlate_digits(s: &str, nu: &str) -> String {
 
 fn format_number(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Value> {
     let o = instance(i, this)?;
-    let n = to_intl_number(i, x)?;
-    let s = assemble_number_exact(i, &o, n, exact_of(x, n));
+    let IntlNumber { value, exact } = to_intl_number(i, x)?;
+    let s = assemble_number_exact(i, &o, value, exact);
     Ok(Value::from_string(xlate_digits(
         &s,
         &get_str(&o, "__nf_nu"),
@@ -1549,18 +1537,36 @@ fn suffix_type_of(o: &Gc) -> String {
     }
 }
 
-fn to_intl_number(i: &mut Interp, x: &Value) -> Result<f64, Value> {
-    // ToIntlMathematicalValue — we approximate with ToNumber (BigInt handled as its value).
-    match x {
-        Value::BigInt(b) => Ok(b.to_f64()),
-        _ => ab(i.to_number(x)),
+/// An intl mathematical value: the nearest Number, plus the digits when the input was a BigInt or a
+/// decimal string.
+struct IntlNumber {
+    value: f64,
+    exact: Option<ExactDec>,
+}
+
+/// ToIntlMathematicalValue. Objects convert to a primitive once, so `valueOf` can return a BigInt.
+fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Value> {
+    let primitive = ab(i.to_primitive(x, Hint::Number))?;
+    if let Value::BigInt(b) = &primitive {
+        return Ok(IntlNumber {
+            value: b.to_f64(),
+            exact: Some(ExactDec {
+                int: b.to_string_radix(10).trim_start_matches('-').to_string(),
+                frac: String::new(),
+            }),
+        });
     }
+    let value = ab(i.to_number(&primitive))?;
+    let exact = match &primitive {
+        Value::Str(s) if value.is_finite() => ExactDec::parse(s),
+        _ => None,
+    };
+    Ok(IntlNumber { value, exact })
 }
 
 fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Value> {
     let o = instance(i, this)?;
-    let n = to_intl_number(i, x)?;
-    let exact = exact_of(x, n);
+    let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
     let finite = n.is_finite() || exact.is_some();
     let whole = assemble_number_exact(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
