@@ -496,6 +496,9 @@
     },
     pathToFileURL: (p) => {
       let s = String(p);
+      // Like Node, a relative path is resolved against process.cwd() first, so the URL names the absolute location.
+      const pathMod = __builtins.get("path");
+      if (!pathMod.isAbsolute(s)) s = pathMod.resolve(s);
       if (isWinPlatform()) {
         // Native separators become "/" before escaping, and a drive prefix gets the leading "/" a file URL needs.
         s = s.replace(/\\/g, "/");

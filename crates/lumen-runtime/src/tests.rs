@@ -1192,6 +1192,26 @@ fn node_url_file_path_round_trips_special_characters() {
     );
 }
 
+/// A relative path must map to the same absolute file that `path.resolve` names, not to a URL
+/// whose first segment becomes the host (`dir/a b.mjs` used to give host `dir`).
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_resolves_relative_paths() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const path = require("node:path");
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["dir/a b.mjs", "./dir/a b.mjs", "a#b?c%20d"]) {
+            console.log(fileURLToPath(pathToFileURL(p)) === path.resolve(p));
+            console.log(fileURLToPath(pathToFileURL(p).href) === path.resolve(p));
+        }
+        "#,
+    );
+    assert_eq!(out.lines(), ["true"; 6]);
+}
+
 /// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
 /// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
 #[test]
