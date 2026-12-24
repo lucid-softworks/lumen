@@ -44,6 +44,9 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     // Most unit lists here use a space for narrow and a comma for short/long.
     if kind == "unit" {
         return match (lang, style) {
+            // Arabic long and short unit lists add a comma only for three or more items.
+            ("ar", "long" | "short") => ["{0} و{1}", "{0}، و{1}", "{0}، و{1}", "{0}، و{1}"],
+            ("ar", "narrow") => ["{0} و{1}"; 4],
             ("ja", "narrow") => ["{0}{1}"; 4],
             ("ja", "short" | "long") => SPACE,
             (_, "narrow") => SPACE,
