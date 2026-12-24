@@ -26,6 +26,27 @@ pub(super) fn math(
     let native = std::mem::offset_of!(bytecode::CallIc, native) as i32;
     a.mem(&[0x49, 0x8b], 0x80, native);
     if argc == 2 {
+        let imul = a.label();
+        a.bytes(&[0x48, 0xb9]);
+        a.bytes(&(crate::builtins::nf_math_max as *const () as usize).to_le_bytes());
+        a.bytes(&[0x48, 0x39, 0xc8]);
+        a.jcc(0x85, imul);
+        for (offset, reg) in [(-32i32, 0u8), (-16, 1)] {
+            a.cmp_byte_r13(offset, 4);
+            a.jcc(0x85, miss);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x85 | reg << 3, offset + 8);
+        }
+        let differ = a.label();
+        a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]); // ucomisd xmm0,xmm1
+        a.jcc(0x8a, miss); // NaN
+        a.jcc(0x85, differ);
+        // Equal operands differ only in the sign of zero, and +0 wins.
+        a.bytes(&[0x66, 0x0f, 0x54, 0xc1]); // andpd xmm0,xmm1
+        a.jmp(ready);
+        a.bind(differ);
+        a.bytes(&[0xf2, 0x0f, 0x5f, 0xc1]); // maxsd xmm0,xmm1
+        a.jmp(ready);
+        a.bind(imul);
         a.bytes(&[0x48, 0xb9]);
         a.bytes(&(crate::builtins::nf_math_imul as *const () as usize).to_le_bytes());
         a.bytes(&[0x48, 0x39, 0xc8]);
@@ -561,6 +582,7 @@ pub(super) fn builtin(a: &mut Asm, argc: u16, discard: bool, done: usize, unwind
             emit(INTRINSIC_ARRAY_PUSH, &[(-48, 8)]);
             emit(INTRINSIC_STRING_CONCAT, &[(-48, 6)]);
         }
+        2 => emit(INTRINSIC_STRING_SUBSTRING, &[(-64, 6), (-32, 4), (-16, 4)]),
         _ => {}
     }
     if (1..=8).contains(&argc) {

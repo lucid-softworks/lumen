@@ -1797,6 +1797,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut string_element_stub = None;
     let mut borrowed_element_stub = None;
     let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
     let mut primitive_edges = Vec::new();
@@ -2789,6 +2790,12 @@ fn emit_code(
                 }
                 a.bind(slow);
                 let helper = if method { H_EXEC } else { super::H_GET_ELEM };
+                if !method && ilayout.valid && i32::try_from(ilayout.latin1_units).is_ok() {
+                    let stub = *string_element_stub.get_or_insert_with(|| a.label());
+                    let miss = a.label();
+                    elements::read_string(&mut a, stub, slot, miss, done);
+                    a.bind(miss);
+                }
                 a.helper_spflag(helper, pc as u32, unwind);
                 a.bind(done);
             }
@@ -3093,6 +3100,9 @@ fn emit_code(
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout, Some(integer_entry.unwrap().0));
+    }
+    if let Some(stub) = string_element_stub {
+        elements::string_stub(&mut a, stub, ilayout.latin1_units as i32);
     }
     if let Some(stub) = borrowed_element_stub {
         elements::emit(&mut a, stub, layout, None);
