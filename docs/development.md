@@ -439,16 +439,21 @@ for measured build times, memory costs, validation limits, and reproduction comm
 
 ## Conformance
 
-The `test262-runner` requires a Unix host, even though the engine and CLI also
-run on native Windows. It uses Unix process IDs to track worker lifetimes and
-starts workers through `/bin/sh` to set their address-space limit where supported.
-On Windows, run the commands below inside a Linux distribution under WSL with
-a Linux Rust toolchain, not a Windows Rust toolchain from Git Bash.
-
 ```sh
 scripts/test262-clone.sh    # one-time: clone the suite into ./test262
 scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
 LUMEN_TIER=jit scripts/run-test262.sh    # same suite against the compiled tiers
+```
+
+On native Windows, use PowerShell and a Windows Rust toolchain. The runner starts
+worker executables directly, retaining its counting allocator and per-test timeout
+(the Unix shell's address-space limit is unavailable on Windows):
+
+```powershell
+git clone --depth 1 https://github.com/tc39/test262.git test262
+$env:TEST262 = (Resolve-Path test262).Path
+cargo build --release -p test262-runner
+.\target\release\test262-runner.exe built-ins/Math/abs
 ```
 
 The execution tiers are also held together by a differential fuzzer: every generated program
