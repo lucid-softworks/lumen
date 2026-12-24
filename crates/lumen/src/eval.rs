@@ -150,6 +150,7 @@ operations! {
                 self.throw("TypeError", "Cannot convert undefined or null to object")
             );
         }
+        let o = crate::builtins::box_primitive_pub(self, o);
         let with_env = crate::interpreter::new_with_scope(env.clone(), o);
         match self.exec_stmt(body, &with_env) {
             Ok(v) => Ok(crate::interpreter::update_empty(v)),
