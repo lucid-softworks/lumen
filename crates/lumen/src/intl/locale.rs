@@ -112,7 +112,8 @@ pub fn install(it: &mut Interp, ns: &Gc) {
     // Intl.Locale-info: getX() return the locale's preferred values (the keyword override, if any,
     // else a data default) as a fresh Array.
     it.def_method(&proto, "getCalendars", 0, |i, this, _| {
-        info_list(i, &this, "__locale_ca", &["gregory"])
+        let tag = slot(i, &this, "__locale_tag")?;
+        info_list(i, &this, "__locale_ca", calendar_preferences(&tag))
     });
     it.def_method(&proto, "getCollations", 0, |i, this, _| {
         let language = slot(i, &this, "__locale_language")?;
@@ -176,6 +177,47 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         );
         Ok(Value::Obj(o))
     });
+}
+
+/// Extract and canonicalize the region of a single Unicode subdivision identifier.
+fn subdivision_region(tag: &tags::LangTag, key: &str) -> Option<String> {
+    let (_, keywords) = tag.unicode.as_ref()?;
+    let (_, values) = keywords.iter().find(|(k, _)| k == key)?;
+    let [subdivision] = values.as_slice() else {
+        return None;
+    };
+    let n = if subdivision.as_bytes().first()?.is_ascii_digit() {
+        3
+    } else {
+        2
+    };
+    let region = subdivision.get(..n)?;
+    let suffix = subdivision.get(n..)?;
+    if !valid_region(region) || !(1..=4).contains(&suffix.len()) || !is_alnum(suffix) {
+        return None;
+    }
+    // CanonicalUnicodeSubdivision aliases the territory in isolation, as "und-REGION".
+    let canonical = tags::canonicalize_language_tag(&format!("und-{region}"))?;
+    Some(canonical.strip_prefix("und-")?.to_owned())
+}
+
+fn calendar_preferences(tag: &str) -> &'static [&'static str] {
+    use super::data::regional_calendars;
+    let Some(t) = tags::parse(tag) else {
+        return &["gregory"];
+    };
+    if let Some(prefs) = subdivision_region(&t, "rg")
+        .as_deref()
+        .and_then(regional_calendars)
+    {
+        return prefs;
+    }
+    let region = if !t.region.is_empty() {
+        Some(t.region)
+    } else {
+        subdivision_region(&t, "sd").or_else(|| add_likely(&t.language, &t.script, "").map(|v| v.2))
+    };
+    regional_calendars(region.as_deref().unwrap_or("001")).unwrap_or(&["gregory"])
 }
 
 /// The value list for a `getX` info method: `[keyword]` if the locale carries that keyword, else the
