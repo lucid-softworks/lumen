@@ -44,7 +44,7 @@ fn valid_variants(s: &str) -> bool {
     !s.is_empty() && s.split('-').all(valid_variant_subtag)
 }
 /// A Unicode keyword type: one or more "-"-joined 3..8 alnum subtags (used by ca/co/nu).
-fn valid_type(s: &str) -> bool {
+pub(super) fn valid_type(s: &str) -> bool {
     !s.is_empty()
         && s.split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && is_alnum(p))
@@ -121,7 +121,16 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         info_list(i, &this, "__locale_hc", &["h23"])
     });
     it.def_method(&proto, "getNumberingSystems", 0, |i, this, _| {
-        info_list(i, &this, "__locale_nu", &["latn"])
+        let language = slot(i, &this, "__locale_language")?;
+        let region = opt_slot(i, &this, "__locale_region")?;
+        // CLDR's locale preferences list the default first, then additional systems.
+        let defaults: &[&str] = match language.as_str() {
+            "ar" if matches!(region, Value::Str(s) if &*s == "SA") => &["arab"],
+            "ar" => &["latn", "arab"],
+            "hi" => &["latn", "deva"],
+            _ => &["latn"],
+        };
+        info_list(i, &this, "__locale_nu", defaults)
     });
     it.def_method(&proto, "getTimeZones", 0, |i, this, _| {
         // Defined only for a locale with a region; otherwise `undefined`.
@@ -139,9 +148,10 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         }
     });
     it.def_method(&proto, "getTextInfo", 0, |i, this, _| {
-        let _ = slot(i, &this, "__locale_tag")?;
+        let tag = slot(i, &this, "__locale_tag")?;
+        let direction = text_direction(&tag).map_or(Value::Undefined, Value::str);
         let o = i.new_object();
-        set_data(&o, "direction", Value::str("ltr"));
+        set_data(&o, "direction", direction);
         Ok(Value::Obj(o))
     });
     it.def_method(&proto, "getWeekInfo", 0, |i, this, _| {
@@ -177,7 +187,7 @@ fn info_list(
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
     let kw = match o.borrow().props.get(slot_name).map(|p| p.value()) {
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
+        Some(Value::Str(s)) => Some(s.to_string()),
         _ => None,
     };
     let items: Vec<Value> = match kw {
@@ -534,6 +544,18 @@ fn add_likely(lang: &str, script: &str, region: &str) -> Option<(String, String,
         }
     }
     None
+}
+
+/// TextDirectionOfLocale: the direction of the tag's script, or of its likely script when the tag
+/// names none.
+fn text_direction(tag: &str) -> Option<&'static str> {
+    let t = super::tags::parse(tag)?;
+    let script = if t.script.is_empty() {
+        add_likely(&t.language, "", &t.region)?.1
+    } else {
+        t.script
+    };
+    super::data::script_direction(&script)
 }
 
 /// Remove Likely Subtags (UTS #35): the shortest identifier that maximizes back to the same tag.

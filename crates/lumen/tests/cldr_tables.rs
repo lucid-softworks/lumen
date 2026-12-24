@@ -10,6 +10,9 @@ mod likely;
 #[rustfmt::skip]
 #[path = "../src/cldr_units.rs"]
 mod units;
+#[rustfmt::skip]
+#[path = "../src/cldr_compact.rs"]
+mod compact;
 #[path = "../src/cldr.rs"]
 mod packed;
 
@@ -31,6 +34,12 @@ fn packed_tables_preserve_all_generated_lookups() {
         assert_eq!(
             packed::unit_pattern(l, u, s, p),
             units::unit_pattern(l, u, s, p)
+        );
+    }
+    for &(l, s, t, c, _) in &compact::COMPACT_PATTERNS {
+        assert_eq!(
+            packed::compact_pattern(l, s, t, c),
+            compact::compact_pattern(l, s, t, c)
         );
     }
     assert_eq!(packed::likely("not-a-locale"), None);

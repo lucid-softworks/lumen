@@ -512,6 +512,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } => {
                 if self.linked && prop.starts_with('#') {
                     return Err("private field".into());
@@ -527,6 +528,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } => (
                 self.expr(obj)?,
                 format!("&{{let v={};key(c,v)?}}", self.expr(index)?),
@@ -586,6 +588,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } => format!(
                 "{{let base={};let index={};load_index(c,&base,index)?}}",
                 self.expr(obj)?,

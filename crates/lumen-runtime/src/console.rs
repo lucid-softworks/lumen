@@ -146,6 +146,12 @@ pub fn render_value(ctx: &mut Ctx, v: &Value) -> String {
 
 /// `"TypeError: boom"` for an Error object, else the rendered value — for uncaught reports.
 pub fn describe_error(ctx: &mut Ctx, error: &Value) -> String {
+    let mut text = error_summary(ctx, error);
+    ctx.append_file_diagnostic(error, &mut text);
+    text
+}
+
+fn error_summary(ctx: &mut Ctx, error: &Value) -> String {
     if error.as_obj().is_some() {
         let name = ctx
             .get_member(error, "name")

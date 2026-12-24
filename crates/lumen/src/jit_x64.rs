@@ -1842,6 +1842,17 @@ fn emit_code(
                 a.jcc(0x85, pcs[end]);
             }
         }
+        if let Some(end) = back_edges[pc]
+            .filter(|_| !ilayout.interruptible)
+            .and_then(|jump| trace::counted::candidate(ops, pc, jump))
+        {
+            a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+            a.bytes(&(pc as u32).to_le_bytes());
+            a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+            a.bytes(&(trace::counted::enter as *const () as usize).to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+            a.jcc(0x85, pcs[end]);
+        }
         if output_head == Some(pc) {
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
             a.bytes(&(pc as u32).to_le_bytes());

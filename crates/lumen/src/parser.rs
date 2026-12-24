@@ -2,13 +2,17 @@
 //! tree. Any failure is a [`ParseError`], which the engine reports as a SyntaxError (parse phase).
 
 use crate::ast::*;
+use crate::diagnostics::Locations;
 use crate::lexer::tokenize_for_parser;
 use crate::token::{Tok, Token, TplPart, KEYWORDS};
 use std::rc::Rc;
 
+pub(crate) const TOP_LEVEL_AWAIT: &str = "top-level await requires module mode";
+
 pub struct ParseError {
     pub message: String,
     pub line: u32,
+    pub offset: u32,
     /// The parse failed because the input ended too soon (error at the EOF token, or the lexer ran
     /// out mid-construct). A REPL uses this to keep reading lines instead of reporting the error.
     pub at_eof: bool,
@@ -29,18 +33,37 @@ pub fn parse_script_eval(
     allow_super: bool,
     private_names: &[String],
 ) -> Result<Vec<Stmt>, ParseError> {
+    parse_script_with_locations(
+        src,
+        strict,
+        allow_new_target,
+        allow_super,
+        private_names,
+        None,
+    )
+}
+
+pub(crate) fn parse_script_with_locations(
+    src: &str,
+    strict: bool,
+    allow_new_target: bool,
+    allow_super: bool,
+    private_names: &[String],
+    locations: Option<&mut Locations>,
+) -> Result<Vec<Stmt>, ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
     let (tokens, has_private_names) = tokenize_for_parser(src, true).map_err(|e| ParseError {
         message: e.message,
         line: e.line,
+        offset: e.offset,
         at_eof: e.at_eof,
     })?;
     let mut p = Parser {
         toks: tokens,
         has_private_names,
         pos: 0,
-        source: SourceText::new(src),
+        source: SourceText::new(src, locations.as_deref()),
         strict,
         depth: 0,
         in_generator: false,
@@ -74,28 +97,25 @@ pub fn parse_script_eval(
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
-    let body = p.parse_stmts_until_eof(None)?;
+    let body = p.parse_stmts_until_eof(None, locations)?;
     if p.has_private_names {
         // A direct eval sees the private names visible where it was called.
         let mut st = PrivateNames::default();
         if !private_names.is_empty() {
             st.scopes.push(private_names.to_vec());
         }
-        pn_stmts(&body, &mut st).map_err(|message| ParseError {
-            at_eof: false,
-            message,
-            line: 0,
+        pn_stmts(&body, &mut st).map_err(|message| {
+            p.error_at(
+                p.name_token(0, st.invalid.as_deref().unwrap_or("")),
+                message,
+            )
         })?;
     }
     // A super call is never valid in script/global code (only a derived constructor, or a direct
     // eval inside one, may contain it).
     if !allow_super {
         if let Some(message) = crate::eval::top_level_super_call_error(&body) {
-            return Err(ParseError {
-                at_eof: false,
-                message: message.into(),
-                line: 0,
-            });
+            return Err(p.error_at(p.name_token(0, "super"), message.into()));
         }
     }
     Ok(body)
@@ -104,12 +124,13 @@ pub fn parse_script_eval(
 /// Parse a module (always strict; `import`/`export` are allowed only here). Modules permit top-level
 /// `await`, so `await` is treated as a keyword at the module's top level.
 pub fn parse_module(src: &str) -> Result<Vec<Stmt>, ParseError> {
-    parse_module_with_lines(src, None)
+    parse_module_with_lines(src, None, None)
 }
 
 pub(crate) fn parse_module_with_lines(
     src: &str,
     lines: Option<&mut Vec<u32>>,
+    locations: Option<&mut Locations>,
 ) -> Result<Vec<Stmt>, ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
@@ -117,12 +138,13 @@ pub(crate) fn parse_module_with_lines(
         at_eof: e.at_eof,
         message: e.message,
         line: e.line,
+        offset: e.offset,
     })?;
     let mut p = Parser {
         toks: tokens,
         has_private_names,
         pos: 0,
-        source: SourceText::new(src),
+        source: SourceText::new(src, locations.as_deref()),
         strict: true,
         depth: 0,
         in_generator: false,
@@ -154,13 +176,15 @@ pub(crate) fn parse_module_with_lines(
         single_stmt: false,
         in_static_block: false,
     };
-    let body = p.parse_stmts_until_eof(lines)?;
-    validate_module(&body)?;
+    let body = p.parse_stmts_until_eof(lines, locations)?;
+    validate_module(&body, &p)?;
     if p.has_private_names {
-        validate_private_names(&body).map_err(|message| ParseError {
-            at_eof: false,
-            message,
-            line: 0,
+        let mut st = PrivateNames::default();
+        pn_stmts(&body, &mut st).map_err(|message| {
+            p.error_at(
+                p.name_token(0, st.invalid.as_deref().unwrap_or("")),
+                message,
+            )
         })?;
     }
     Ok(body)
@@ -168,13 +192,17 @@ pub(crate) fn parse_module_with_lines(
 
 /// Module-level early errors: ExportedNames must be unique, top-level lexical+import bindings must be
 /// unique (and disjoint from var names), and every `export { local }` must name a declared binding.
-fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
+fn validate_module(body: &[Stmt], parser: &Parser<'_>) -> Result<(), ParseError> {
     let mut exported: Vec<String> = Vec::new(); // ExportedNames
     let mut lexical: Vec<String> = Vec::new(); // let/const/class/function + imports
     let mut vars: Vec<String> = Vec::new();
-    let mut export_locals: Vec<String> = Vec::new(); // `export { local }` (no source) must be bound
+    let mut export_locals = Vec::new();
+    let mut export_tokens = parser.source.export_tokens.iter();
+    let mut exported_at = Vec::new();
+    let mut lexical_at = Vec::new();
+    let mut vars_at = Vec::new();
 
-    for stmt in body {
+    for (stmt, &start) in body.iter().zip(&parser.source.module_items) {
         match stmt {
             Stmt::Import(decl) => {
                 for spec in &decl.specs {
@@ -200,9 +228,11 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             } => exported.push(n.clone()),
             Stmt::ExportNamed { specs, source } => {
                 for s in specs {
+                    let &(local, exported_name) = export_tokens.next().unwrap();
+                    exported_at.push(exported_name);
                     exported.push(s.exported.clone());
                     if source.is_none() {
-                        export_locals.push(s.local.clone());
+                        export_locals.push((&s.local, local));
                     }
                 }
             }
@@ -216,38 +246,37 @@ fn validate_module(body: &[Stmt]) -> Result<(), ParseError> {
             }
             other => collect_top_decl(other, &mut lexical, &mut vars),
         }
+        exported_at.resize(exported.len(), start);
+        lexical_at.resize(lexical.len(), start);
+        vars_at.resize(vars.len(), start);
     }
 
-    if let Some(dup) = first_duplicate(&exported) {
-        return Err(ParseError {
-            at_eof: false,
-            message: format!("duplicate export name '{dup}'"),
-            line: 0,
-        });
+    if let Some(i) = first_duplicate(&exported) {
+        return Err(parser.error_at(
+            exported_at[i],
+            format!("duplicate export name '{}'", exported[i]),
+        ));
     }
-    if let Some(dup) = first_duplicate(&lexical) {
-        return Err(ParseError {
-            at_eof: false,
-            message: format!("Identifier '{dup}' has already been declared"),
-            line: 0,
-        });
+    if let Some(i) = first_duplicate(&lexical) {
+        return Err(parser.error_at(
+            lexical_at[i],
+            format!("Identifier '{}' has already been declared", lexical[i]),
+        ));
     }
-    for v in &vars {
-        if lexical.iter().any(|l| l == v) {
-            return Err(ParseError {
-                at_eof: false,
-                message: format!("Identifier '{v}' has already been declared"),
-                line: 0,
-            });
+    for (i, v) in vars.iter().enumerate() {
+        if let Some(j) = lexical.iter().position(|l| l == v) {
+            return Err(parser.error_at(
+                vars_at[i].max(lexical_at[j]),
+                format!("Identifier '{v}' has already been declared"),
+            ));
         }
     }
-    for local in &export_locals {
-        if !lexical.iter().any(|l| l == local) && !vars.iter().any(|v| v == local) {
-            return Err(ParseError {
-                at_eof: false,
-                message: format!("export '{local}' is not declared in the module"),
-                line: 0,
-            });
+    for (local, token) in export_locals {
+        if !lexical.contains(local) && !vars.contains(local) {
+            return Err(parser.error_at(
+                token,
+                format!("export '{local}' is not declared in the module"),
+            ));
         }
     }
     Ok(())
@@ -289,21 +318,21 @@ fn params_body_lexical_clash(params: &[Param], body: &[Stmt]) -> Option<String> 
     })
 }
 
-fn first_duplicate(names: &[String]) -> Option<String> {
+fn first_duplicate(names: &[String]) -> Option<usize> {
     // Most modules bind only a few names. Avoid allocating for those, but don't let a large
     // generated module compare every binding with every earlier one (quadratic in its size).
     if names.len() <= 16 {
         for (index, name) in names.iter().enumerate() {
             if names[..index].contains(name) {
-                return Some(name.clone());
+                return Some(index);
             }
         }
     } else {
         let mut seen =
             crate::fasthash::FastSet::with_capacity_and_hasher(names.len(), Default::default());
-        for name in names {
+        for (index, name) in names.iter().enumerate() {
             if !seen.insert(name.as_str()) {
-                return Some(name.clone());
+                return Some(index);
             }
         }
     }
@@ -354,12 +383,30 @@ const MAX_PARSE_DEPTH: u32 = 1200;
 struct SourceText<'a> {
     text: &'a str,
     shared: std::cell::OnceCell<SharedSource>,
+    file: Option<Rc<crate::diagnostics::SourceFile>>,
+    await_ident: Option<usize>,
+    statement_line: u32,
+    // Template substitutions have their own token stream relative to this byte.
+    file_base: u32,
+    module_items: Vec<usize>,
+    // Token indices of local and exported names for module early errors.
+    export_tokens: Vec<(usize, usize)>,
 }
 impl<'a> SourceText<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, locations: Option<&Locations>) -> Self {
+        let file = locations.map(|loc| loc.file.clone());
         Self {
             text,
-            shared: std::cell::OnceCell::new(),
+            shared: file
+                .as_ref()
+                .map(|f| f.source.clone().into())
+                .unwrap_or_default(),
+            file,
+            await_ident: None,
+            export_tokens: Vec::new(),
+            statement_line: 0,
+            file_base: 0,
+            module_items: Vec::new(),
         }
     }
     fn slice(&self, start: usize, end: usize) -> Option<&str> {
@@ -455,6 +502,37 @@ struct DeclScope {
 }
 
 impl<'a> Parser<'a> {
+    fn error_at(&self, index: usize, message: String) -> ParseError {
+        let token = &self.toks[index];
+        ParseError {
+            message,
+            line: token.line,
+            offset: token.start,
+            at_eof: false,
+        }
+    }
+
+    fn name_token(&self, start: usize, name: &str) -> usize {
+        self.toks[start..self.pos]
+            .iter()
+            .position(|t| self.source.slice(t.start as usize, t.end as usize) == Some(name))
+            .map_or(start, |i| start + i)
+    }
+
+    // Zero means the statement already identifies the source line. Only
+    // continuation expressions need an extra entry in the bytecode map.
+    fn continuation(&self) -> u32 {
+        if self.source.file.is_some() && self.line() > self.source.statement_line {
+            self.file_offset()
+        } else {
+            0
+        }
+    }
+
+    fn file_offset(&self) -> u32 {
+        self.source.file_base.saturating_add(self.cur_start())
+    }
+
     fn cur_start(&self) -> u32 {
         self.toks.get(self.pos).map(|t| t.start).unwrap_or(0)
     }
@@ -510,6 +588,7 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             message: msg.into(),
             line: self.line(),
+            offset: self.cur_start(),
             at_eof: self.at_eof(),
         })
     }
@@ -520,6 +599,7 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             message: msg.into(),
             line: self.line(),
+            offset: self.cur_start(),
             at_eof: false,
         })
     }
@@ -544,11 +624,36 @@ impl<'a> Parser<'a> {
             false
         }
     }
+    fn token_description(&self) -> String {
+        if self.at_eof()
+            || self
+                .source
+                .file
+                .as_ref()
+                .is_some_and(|f| self.cur_start() as usize >= f.end)
+        {
+            return "end of input".into();
+        }
+        let token = &self.toks[self.pos];
+        let text = self
+            .source
+            .slice(token.start as usize, token.end as usize)
+            .unwrap_or("");
+        format!("'{text}'")
+    }
+
+    fn expected<T>(&self, token: &str) -> Result<T, ParseError> {
+        self.err(format!(
+            "expected '{token}' before {}",
+            self.token_description()
+        ))
+    }
+
     fn expect_punct(&mut self, p: &str) -> Result<(), ParseError> {
         if self.eat_punct(p) {
             Ok(())
         } else {
-            self.err(format!("expected '{p}'"))
+            self.expected(p)
         }
     }
     fn eat_kw(&mut self, k: &str) -> bool {
@@ -722,13 +827,21 @@ impl<'a> Parser<'a> {
     fn parse_stmts_until_eof(
         &mut self,
         mut lines: Option<&mut Vec<u32>>,
+        mut locations: Option<&mut Locations>,
     ) -> Result<Vec<Stmt>, ParseError> {
         let mut out = Vec::new();
         while !self.at_eof() {
             self.top_level = true;
+            if self.module {
+                self.source.module_items.push(self.pos);
+            }
             if let Some(lines) = &mut lines {
                 lines.push(self.line());
             }
+            if let Some(locations) = &mut locations {
+                locations.offsets.push(self.file_offset());
+            }
+            self.source.statement_line = self.line();
             out.push(self.parse_stmt()?);
             // Any duplicate-__proto__ record not forgiven by a destructuring reinterpretation
             // inside this statement is a genuine object-literal early error.
@@ -818,6 +931,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Keyword("class") | Tok::Punct("@") => {
                 let line = self.line();
+                let offset = self.cur_start();
                 let c = self.parse_class()?;
                 // Only `export default` allows an anonymous class declaration (it has its own
                 // path in `parse_export`); in statement position the name is required.
@@ -826,6 +940,7 @@ impl<'a> Parser<'a> {
                         at_eof: false,
                         message: "class declaration requires a name".into(),
                         line,
+                        offset,
                     });
                 };
                 self.declare_lexical(n)?;
@@ -1028,28 +1143,44 @@ impl<'a> Parser<'a> {
     /// `using x` is a declaration when an identifier follows on the same line (no `[no LT]` break);
     /// otherwise `using` is just an identifier reference.
     fn starts_using_decl(&self) -> bool {
-        matches!(self.peek_kind(1), Tok::Ident(_) | Tok::OwnedIdent(_)) && !self.nl_at(1)
+        !self.cur_escaped()
+            && matches!(self.peek_kind(1), Tok::Ident(_) | Tok::OwnedIdent(_))
+            && !self.nl_at(1)
     }
     /// `await using x` (async context only): `using` then a binding identifier, all on one line.
     fn starts_await_using(&self) -> bool {
-        (self.peek_kind(1).ident() == Some("using"))
+        !self.cur_escaped()
+            && self
+                .toks
+                .get(self.pos + 1)
+                .is_some_and(|t| !t.escaped && t.kind.ident() == Some("using"))
             && matches!(self.peek_kind(2), Tok::Ident(_) | Tok::OwnedIdent(_))
             && !self.nl_at(1)
             && !self.nl_at(2)
     }
 
-    fn parse_block_body(&mut self) -> Result<Vec<Stmt>, ParseError> {
+    fn parse_block_body(&mut self) -> Result<Block, ParseError> {
+        let outer_line = self.source.statement_line;
+        let mut locations = self.source.file.as_ref().map(Locations::nested);
         self.push_decl_scope();
         let mut out = Vec::new();
         let r = (|| {
             while !self.is_punct("}") && !self.at_eof() {
+                if let Some(locations) = &mut locations {
+                    locations.offsets.push(self.file_offset());
+                }
+                self.source.statement_line = self.line();
                 out.push(self.parse_stmt()?);
             }
             self.expect_punct("}")
         })();
         self.pop_decl_scope();
+        self.source.statement_line = outer_line;
         r?;
-        Ok(out)
+        Ok(Block {
+            statements: out,
+            locations: locations.map(Rc::new),
+        })
     }
 
     /// A `using`/`await using` declaration is illegal at the top level of a script (or eval) and
@@ -1069,6 +1200,7 @@ impl<'a> Parser<'a> {
         if kind == DeclKind::AwaitUsing {
             self.advance(); // the `using` after `await`
         }
+        let binding_start = self.pos;
         let decls = self.parse_var_declarators()?;
         // A `const` declaration must have an initializer for each binding.
         if kind == DeclKind::Const && decls.iter().any(|(_, init)| init.is_none()) {
@@ -1096,9 +1228,10 @@ impl<'a> Parser<'a> {
         }
         for n in &names {
             match kind {
-                DeclKind::Var => self.declare_var(n, true)?,
-                _ => self.declare_lexical(n)?,
+                DeclKind::Var => self.declare_var(n, true),
+                _ => self.declare_lexical(n),
             }
+            .map_err(|e| self.error_at(self.name_token(binding_start, n), e.message))?;
         }
         self.consume_semicolon()?;
         Ok(Stmt::VarDecl { kind, decls })
@@ -1452,20 +1585,23 @@ impl<'a> Parser<'a> {
                 self.expect_punct(")")?;
                 let body = P::new(self.parse_loop_body()?);
                 let (pat, init) = decls.pop().unwrap();
-                return Ok(Stmt::Block(vec![
-                    Stmt::VarDecl {
-                        kind: DeclKind::Var,
-                        decls: vec![(pat.clone(), init)],
-                    },
-                    Stmt::ForInOf {
-                        decl: Some(DeclKind::Var),
-                        left: P::new(pat),
-                        right,
-                        of: false,
-                        is_await,
-                        body,
-                    },
-                ]));
+                return Ok(Stmt::Block(
+                    vec![
+                        Stmt::VarDecl {
+                            kind: DeclKind::Var,
+                            decls: vec![(pat.clone(), init)],
+                        },
+                        Stmt::ForInOf {
+                            decl: Some(DeclKind::Var),
+                            left: P::new(pat),
+                            right,
+                            of: false,
+                            is_await,
+                            body,
+                        },
+                    ]
+                    .into(),
+                ));
             }
             while self.eat_punct(",") {
                 let pat = self.parse_binding_pattern()?;
@@ -1541,6 +1677,7 @@ impl<'a> Parser<'a> {
                     at_eof: false,
                     message: "'async' as a for-of left side must be parenthesized".into(),
                     line: self.line(),
+                    offset: self.cur_start(),
                 });
             }
             let left = match &init_expr {
@@ -1553,6 +1690,7 @@ impl<'a> Parser<'a> {
                             at_eof: false,
                             message: "invalid for-in/of target".into(),
                             line: self.line(),
+                            offset: self.cur_start(),
                         });
                     }
                     // Reinterpreted as a pattern: forgive deferred literal-only errors
@@ -1571,6 +1709,7 @@ impl<'a> Parser<'a> {
                             at_eof: false,
                             message: "invalid for-in/of target".into(),
                             line: self.line(),
+                            offset: self.cur_start(),
                         })
                     }
                 },
@@ -1636,7 +1775,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(())
         } else {
-            self.err(format!("expected '{w}'"))
+            self.expected(w)
         }
     }
     fn parse_module_specifier(&mut self) -> Result<(Rc<str>, Option<String>), ParseError> {
@@ -1866,6 +2005,7 @@ impl<'a> Parser<'a> {
             // re-exported *source* name of an `export … from`).
             let mut string_locals: Vec<String> = Vec::new();
             while !self.is_punct("}") {
+                let local_token = self.pos;
                 let local_is_string = matches!(self.cur(), Tok::Str(_));
                 let local = self.parse_module_export_name()?;
                 if local_is_string {
@@ -1880,6 +2020,7 @@ impl<'a> Parser<'a> {
                 } else {
                     local.clone()
                 };
+                self.source.export_tokens.push((local_token, self.pos - 1));
                 specs.push(ExportSpec { local, exported });
                 if !self.eat_punct(",") {
                     break;
@@ -1929,9 +2070,19 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect_punct("{")?;
-            let body = self.parse_block_body()?;
+            // The extra scope collects the block's VarDeclaredNames, nested blocks included.
+            self.push_decl_scope();
+            let body = self.parse_block_body();
+            let var_names = self
+                .decl_scopes
+                .last()
+                .map(|s| s.var.clone())
+                .unwrap_or_default();
+            self.pop_decl_scope();
+            let body = body?;
             // A catch parameter name can't be re-declared by a lexical (`let`/`const`/`class`) in the
-            // catch block (a `var` of the same name is allowed — Annex B.3.4).
+            // catch block. A `var` of the same name is allowed only for a simple identifier
+            // parameter (Annex B.3.4), not for a destructuring one.
             if let Some(p) = &param {
                 let mut params = Vec::new();
                 pattern_names(p, &mut params);
@@ -1942,6 +2093,13 @@ impl<'a> Parser<'a> {
                 if let Some(name) = lexical.iter().find(|n| params.contains(n)) {
                     return self
                         .err_semantic(format!("Identifier '{name}' has already been declared"));
+                }
+                if !matches!(p, Pattern::Ident(_)) {
+                    if let Some(name) = var_names.iter().find(|n| params.contains(n)) {
+                        return self.err_semantic(format!(
+                            "Identifier '{name}' has already been declared"
+                        ));
+                    }
                 }
             }
             Some(P::new((param, body)))
@@ -2104,7 +2262,27 @@ impl<'a> Parser<'a> {
         if self.is_punct("}") || self.at_eof() || self.nl_before() {
             return Ok(()); // automatic semicolon insertion
         }
-        self.err("expected ';'")
+        // Only diagnose an actual identifier reference immediately followed by an
+        // operand. A property named `await` or a legal use like `await;` is unrelated.
+        if self.source.await_ident == Some(self.pos)
+            && matches!(
+                self.cur(),
+                Tok::Ident(_)
+                    | Tok::OwnedIdent(_)
+                    | Tok::Keyword("import" | "new" | "this")
+                    | Tok::Num(_)
+                    | Tok::Str(_)
+            )
+        {
+            let token = &self.toks[self.pos - 1];
+            return Err(ParseError {
+                message: TOP_LEVEL_AWAIT.into(),
+                line: token.line,
+                offset: token.start,
+                at_eof: false,
+            });
+        }
+        self.expected(";")
     }
 
     // ----- expressions -----------------------------------------------------------------------
@@ -2504,9 +2682,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_lhs(&mut self) -> Result<Expr, ParseError> {
+        let mut offset = self.continuation();
         let mut expr = self.parse_member_expr()?;
         let mut had_optional = false;
         loop {
+            if self.nl_before() {
+                offset = self.continuation();
+            }
             if self.is_punct("(") {
                 let args = self.parse_args()?;
                 expr = Expr::Call {
@@ -2521,6 +2703,7 @@ impl<'a> Parser<'a> {
                     return self.err("cannot access a private member through 'super'");
                 }
                 expr = Expr::Member {
+                    offset,
                     obj: P::new(expr),
                     prop: name.into_boxed_str(),
                     optional: false,
@@ -2529,6 +2712,7 @@ impl<'a> Parser<'a> {
                 let index = self.parse_expr_allow_in()?;
                 self.expect_punct("]")?;
                 expr = Expr::Index {
+                    offset,
                     obj: P::new(expr),
                     index: P::new(index),
                     optional: false,
@@ -2555,6 +2739,7 @@ impl<'a> Parser<'a> {
                     let index = self.parse_expr_allow_in()?;
                     self.expect_punct("]")?;
                     expr = Expr::Index {
+                        offset,
                         obj: P::new(expr),
                         index: P::new(index),
                         optional: true,
@@ -2562,6 +2747,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let name = self.parse_property_name_ident()?;
                     expr = Expr::Member {
+                        offset,
                         obj: P::new(expr),
                         prop: name.into_boxed_str(),
                         optional: true,
@@ -2580,6 +2766,7 @@ impl<'a> Parser<'a> {
 
     /// MemberExpression without trailing calls — handles `new` and `.`/`[]` member tails.
     fn parse_member_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut offset = self.continuation();
         let mut base = if self.is_kw("new") {
             let new_escaped = self.cur_escaped();
             if new_escaped {
@@ -2636,6 +2823,9 @@ impl<'a> Parser<'a> {
             self.parse_primary()?
         };
         loop {
+            if self.nl_before() {
+                offset = self.continuation();
+            }
             if self.eat_punct(".") {
                 let name = self.parse_property_name_ident()?;
                 // `super.#x` is an early SyntaxError.
@@ -2643,6 +2833,7 @@ impl<'a> Parser<'a> {
                     return self.err("cannot access a private member through 'super'");
                 }
                 base = Expr::Member {
+                    offset,
                     obj: P::new(base),
                     prop: name.into_boxed_str(),
                     optional: false,
@@ -2658,6 +2849,7 @@ impl<'a> Parser<'a> {
                 let index = self.parse_expr_allow_in()?;
                 self.expect_punct("]")?;
                 base = Expr::Index {
+                    offset,
                     obj: P::new(base),
                     index: P::new(index),
                     optional: false,
@@ -2706,6 +2898,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        let offset = self.continuation();
         self.last_paren = false;
         // Legacy octal numbers and octal/`\8`/`\9` string escapes are SyntaxErrors in strict mode.
         if self.strict && self.toks[self.pos].legacy_octal {
@@ -2859,6 +3052,17 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Func(Rc::new(f)))
             }
             Tok::Ident(_) | Tok::OwnedIdent(_) => {
+                if self.is_ident_word("await")
+                    && !self.cur_escaped()
+                    && !self.module
+                    && self
+                        .source
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| self.fn_depth == u32::from(file.prefix != 0))
+                {
+                    self.source.await_ident = Some(self.pos + 1);
+                }
                 let name = self.advance().into_ident().expect("identifier token");
                 // A strict-mode future-reserved word (yield, let, static, implements, …) cannot be
                 // used as an identifier reference — but eval/arguments are only restricted as
@@ -2882,7 +3086,7 @@ impl<'a> Parser<'a> {
                 }
                 match name.as_ref() {
                     "undefined" => Ok(Expr::Undefined),
-                    _ => Ok(Expr::Ident(name.into())),
+                    _ => Ok(Expr::Ident(IdentName::from(name).at(offset))),
                 }
             }
             Tok::Punct("(") => {
@@ -2910,8 +3114,75 @@ impl<'a> Parser<'a> {
                 self.last_paren = false;
                 e
             }
-            other => self.err(format!("unexpected token {other:?}")),
+            _ => {
+                let token = self.token_description();
+                if token == "end of input" {
+                    self.err("unexpected end of input")
+                } else {
+                    self.err(format!("unexpected token {token}"))
+                }
+            }
         }
+    }
+
+    // A substitution is parsed in its own token stream. Rebase its errors
+    // before the surrounding file renders the source excerpt.
+    fn template_expression(&mut self, src: &str, offset: u32) -> Result<Expr, ParseError> {
+        let (tokens, has_private_names) =
+            tokenize_for_parser(src, !self.module).map_err(|e| ParseError {
+                at_eof: false,
+                message: e.message,
+                line: e.line,
+                offset: offset.saturating_add(e.offset),
+            })?;
+        let mut sub = Parser {
+            toks: tokens,
+            has_private_names,
+            pos: 0,
+            source: SourceText::new(src, None),
+            strict: self.strict,
+            depth: self.depth,
+            in_generator: self.in_generator,
+            in_async: self.in_async,
+            in_params: self.in_params,
+            no_in: false,
+            last_for_await: false,
+            module: self.module,
+            fn_depth: self.fn_depth,
+            nonarrow_fn_depth: self.nonarrow_fn_depth,
+            iter_depth: self.iter_depth,
+            switch_depth: self.switch_depth,
+            labels: Vec::new(),
+            iter_labels: Vec::new(),
+            decl_scopes: vec![DeclScope {
+                fn_boundary: true,
+                ..Default::default()
+            }],
+            next_scope_is_fn_boundary: false,
+            allow_new_target: self.allow_new_target,
+            top_level: false,
+            super_prop_ok: self.super_prop_ok,
+            super_call_ok: self.super_call_ok,
+            in_derived_class: false,
+            in_case_clause: false,
+            no_arguments_refs: false,
+            proto_dups: Vec::new(),
+            last_paren: false,
+            single_stmt: false,
+            in_static_block: false,
+        };
+        sub.source.file = self.source.file.clone();
+        sub.source.file_base = self.source.file_base.saturating_add(offset);
+        let expr = sub.parse_expr().map_err(|mut error| {
+            error.offset = error.offset.saturating_add(offset);
+            error
+        })?;
+        self.has_private_names |= sub.has_private_names;
+        for error in &mut sub.proto_dups {
+            error.offset = error.offset.saturating_add(offset);
+        }
+        self.proto_dups.append(&mut sub.proto_dups);
+        Ok(expr)
     }
 
     /// Desugar a template literal into a string concatenation: cooked chunks become string
@@ -2928,53 +3199,9 @@ impl<'a> Parser<'a> {
                         return self.err("invalid escape sequence in template literal");
                     }
                 },
-                TplPart::Sub(src) => {
-                    let (tokens, has_private_names) = tokenize_for_parser(&src, !self.module)
-                        .map_err(|e| ParseError {
-                            at_eof: false,
-                            message: e.message,
-                            line: e.line,
-                        })?;
-                    let mut sub = Parser {
-                        toks: tokens,
-                        has_private_names,
-                        pos: 0,
-                        source: SourceText::new(&src),
-                        strict: self.strict,
-                        depth: self.depth,
-                        in_generator: self.in_generator,
-                        in_async: self.in_async,
-                        in_params: self.in_params,
-                        no_in: false,
-                        last_for_await: false,
-                        module: self.module,
-                        fn_depth: self.fn_depth,
-                        nonarrow_fn_depth: self.nonarrow_fn_depth,
-                        iter_depth: self.iter_depth,
-                        switch_depth: self.switch_depth,
-                        labels: Vec::new(),
-                        iter_labels: Vec::new(),
-                        decl_scopes: vec![DeclScope {
-                            fn_boundary: true,
-                            ..Default::default()
-                        }],
-                        next_scope_is_fn_boundary: false,
-                        allow_new_target: self.allow_new_target,
-                        top_level: false,
-                        super_prop_ok: self.super_prop_ok,
-                        super_call_ok: self.super_call_ok,
-                        in_derived_class: false,
-                        in_case_clause: false,
-                        no_arguments_refs: false,
-                        proto_dups: Vec::new(),
-                        last_paren: false,
-                        single_stmt: false,
-                        in_static_block: false,
-                    };
+                TplPart::Sub { source, offset } => {
                     // A substitution is ToString'd (string hint), not concatenated raw.
-                    let e = sub.parse_expr()?;
-                    self.has_private_names |= sub.has_private_names;
-                    self.proto_dups.append(&mut sub.proto_dups);
+                    let e = self.template_expression(&source, offset)?;
                     Expr::ToStr(P::new(e))
                 }
             };
@@ -3000,52 +3227,8 @@ impl<'a> Parser<'a> {
         for part in parts {
             match part {
                 TplPart::Str { cooked, raw } => quasis.push((cooked, raw)),
-                TplPart::Sub(src) => {
-                    let (tokens, has_private_names) = tokenize_for_parser(&src, !self.module)
-                        .map_err(|e| ParseError {
-                            at_eof: false,
-                            message: e.message,
-                            line: e.line,
-                        })?;
-                    let mut sub = Parser {
-                        toks: tokens,
-                        has_private_names,
-                        pos: 0,
-                        source: SourceText::new(&src),
-                        strict: self.strict,
-                        depth: self.depth,
-                        in_generator: self.in_generator,
-                        in_async: self.in_async,
-                        in_params: self.in_params,
-                        no_in: false,
-                        last_for_await: false,
-                        module: self.module,
-                        fn_depth: self.fn_depth,
-                        nonarrow_fn_depth: self.nonarrow_fn_depth,
-                        iter_depth: self.iter_depth,
-                        switch_depth: self.switch_depth,
-                        labels: Vec::new(),
-                        iter_labels: Vec::new(),
-                        decl_scopes: vec![DeclScope {
-                            fn_boundary: true,
-                            ..Default::default()
-                        }],
-                        next_scope_is_fn_boundary: false,
-                        allow_new_target: self.allow_new_target,
-                        top_level: false,
-                        super_prop_ok: self.super_prop_ok,
-                        super_call_ok: self.super_call_ok,
-                        in_derived_class: false,
-                        in_case_clause: false,
-                        no_arguments_refs: false,
-                        proto_dups: Vec::new(),
-                        last_paren: false,
-                        single_stmt: false,
-                        in_static_block: false,
-                    };
-                    let e = sub.parse_expr()?;
-                    self.has_private_names |= sub.has_private_names;
-                    self.proto_dups.append(&mut sub.proto_dups);
+                TplPart::Sub { source, offset } => {
+                    let e = self.template_expression(&source, offset)?;
                     subs.push(e);
                 }
             }
@@ -3201,6 +3384,7 @@ impl<'a> Parser<'a> {
                             at_eof: false,
                             message: "duplicate __proto__ property in object literal".into(),
                             line: self.line(),
+                            offset: self.cur_start(),
                         });
                     }
                     proto_seen = true;
@@ -3228,6 +3412,7 @@ impl<'a> Parser<'a> {
                                 at_eof: false,
                                 message: "invalid shorthand property initializer".into(),
                                 line: self.line(),
+                                offset: self.cur_start(),
                             });
                             let default = self.parse_assign()?;
                             let value = Expr::Assign {
@@ -3386,7 +3571,7 @@ impl<'a> Parser<'a> {
             fn_maps: std::cell::OnceCell::new(),
             name,
             params,
-            body: body.into(),
+            body,
             is_arrow: false,
             is_strict: strict,
             expr_body: false,
@@ -3440,6 +3625,7 @@ impl<'a> Parser<'a> {
         while self.eat_punct(".") {
             let prop = self.parse_property_name_ident()?;
             expr = Expr::Member {
+                offset: 0,
                 obj: P::new(expr),
                 prop: prop.into_boxed_str(),
                 optional: false,
@@ -3510,6 +3696,7 @@ impl<'a> Parser<'a> {
             at_eof: false,
             message: m,
             line: self.line(),
+            offset: self.cur_start(),
         })?;
         Ok(Class {
             name,
@@ -3602,7 +3789,7 @@ impl<'a> Parser<'a> {
         // `accessor x = init;` (auto-accessor): desugar to a private backing field plus a getter and
         // setter that read/write it, reusing the ordinary class-element machinery.
         if self.is_ident_word("accessor") && !self.next_is_member_terminator(1) && !self.nl_at(1) {
-            self.advance(); // `accessor`
+            self.expect_keyword_word("accessor")?;
             let key = self.parse_prop_key()?;
             let init = if self.eat_punct("=") {
                 Some(self.parse_assign()?)
@@ -3658,6 +3845,7 @@ impl<'a> Parser<'a> {
                     at_eof: false,
                     message: m,
                     line: self.line(),
+                    offset: self.cur_start(),
                 })?;
             }
             let kind = if kind == MemberKind::Method && !is_static && key_is(&key, "constructor") {
@@ -3757,7 +3945,7 @@ impl<'a> Parser<'a> {
             fn_maps: std::cell::OnceCell::new(),
             name: None,
             params,
-            body: body.into(),
+            body,
             is_arrow: false,
             is_strict: is_strict || self.strict,
             expr_body: false,
@@ -3779,6 +3967,7 @@ impl<'a> Parser<'a> {
             at_eof: false,
             message: m,
             line: self.line(),
+            offset: self.cur_start(),
         })?;
         // A "use strict" body subjects the parameter names to the strict binding rules.
         if f.is_strict && !self.strict {
@@ -3838,7 +4027,7 @@ impl<'a> Parser<'a> {
         &mut self,
         params_simple: bool,
         is_arrow: bool,
-    ) -> Result<(Vec<Stmt>, bool), ParseError> {
+    ) -> Result<(FunctionBody, bool), ParseError> {
         self.expect_punct("{")?;
         let saved_strict = self.strict;
         let inner_strict = self.prologue_has_use_strict(self.pos);
@@ -3876,7 +4065,7 @@ impl<'a> Parser<'a> {
         self.switch_depth = sswitch;
         self.labels = slabels;
         self.in_params = saved_in_params;
-        let body = body?;
+        let body = FunctionBody::from(body?);
         let result_strict = self.strict;
         self.strict = saved_strict;
         Ok((body, result_strict))
@@ -3997,7 +4186,7 @@ impl<'a> Parser<'a> {
                 fn_maps: std::cell::OnceCell::new(),
                 name: None,
                 params,
-                body: body.into(),
+                body,
                 is_arrow: true,
                 is_strict: is_strict || self.strict,
                 expr_body: false,
@@ -4010,9 +4199,16 @@ impl<'a> Parser<'a> {
         } else {
             // Concise bodies leave the enclosing formal-parameter context too.
             let saved_in_params = std::mem::replace(&mut self.in_params, false);
+            let offset = self.file_offset();
             let expr = self.parse_assign();
+            self.source.await_ident = None;
             self.in_params = saved_in_params;
-            let expr = expr?;
+            let mut body = FunctionBody::from(vec![Stmt::Return(Some(expr?))]);
+            if let Some(file) = &self.source.file {
+                let mut locations = Locations::nested(file);
+                locations.offsets.push(offset);
+                body.locations = Some(Rc::new(locations));
+            }
             Function {
                 scan: std::cell::Cell::new(0),
                 hoist: std::cell::OnceCell::new(),
@@ -4022,7 +4218,7 @@ impl<'a> Parser<'a> {
                 fn_maps: std::cell::OnceCell::new(),
                 name: None,
                 params,
-                body: vec![Stmt::Return(Some(expr))].into(),
+                body,
                 is_arrow: true,
                 is_strict: self.strict,
                 expr_body: true,
@@ -4394,6 +4590,7 @@ fn validate_class(members: &[ClassMember]) -> Result<(), String> {
 /// class pushes its names (so forward references within the class resolve) and leaving pops them.
 #[derive(Default)]
 struct PrivateNames {
+    invalid: Option<String>,
     scopes: Vec<Vec<String>>,
     // Index each source once, so deeply nested function ranges do not repeatedly scan
     // the same bytes. Hashes in strings/comments are conservative false positives.
@@ -4439,11 +4636,6 @@ fn pn_function(function: &Function, st: &mut PrivateNames) -> Result<(), String>
         pn_stmts(&function.body, st)?;
     }
     Ok(())
-}
-
-fn validate_private_names(stmts: &[Stmt]) -> Result<(), String> {
-    let mut st = PrivateNames::default();
-    pn_stmts(stmts, &mut st)
 }
 
 fn pn_declared(st: &PrivateNames, name: &str) -> bool {
@@ -4638,12 +4830,14 @@ fn pn_expr(expr: &Expr, st: &mut PrivateNames) -> Result<(), String> {
         // A bare private name is only grammatical as `#x in obj` (parsed as PrivateIn); anywhere
         // else — `#x`, `!#x`, `1 + #x` — it is a SyntaxError.
         Expr::Ident(n) if n.starts_with('#') => {
+            st.invalid = Some(n.to_string());
             return Err(format!(
                 "private name '{n}' may only be used in a member access or 'in' expression"
             ));
         }
         Expr::Member { obj, prop, .. } => {
             if prop.starts_with('#') && !pn_declared(st, prop) {
+                st.invalid = Some(prop.to_string());
                 return Err(format!(
                     "Private name '{prop}' is not declared in an enclosing class"
                 ));
@@ -4652,6 +4846,7 @@ fn pn_expr(expr: &Expr, st: &mut PrivateNames) -> Result<(), String> {
         }
         Expr::PrivateIn { name, obj } => {
             if !pn_declared(st, name) {
+                st.invalid = Some(name.to_string());
                 return Err(format!(
                     "Private name '{name}' is not declared in an enclosing class"
                 ));
@@ -4943,7 +5138,7 @@ mod source_text_tests {
             "💡💡💡",
             "/* λ */ function f(){return '💡';}",
         ] {
-            let source = SourceText::new(text);
+            let source = SourceText::new(text, None);
             let chars: Vec<_> = text.chars().collect();
             let offsets: Vec<_> = text
                 .char_indices()

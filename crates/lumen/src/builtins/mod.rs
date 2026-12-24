@@ -45,7 +45,9 @@ mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
 #[cfg(lumen_jit)]
-pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
+pub(crate) use math::{
+    nf_math_abs, nf_math_atan2, nf_math_cos, nf_math_max, nf_math_pow, nf_math_sin,
+};
 pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
 
 /// `args[i]` or `undefined`.
@@ -344,15 +346,9 @@ pub(crate) fn proxy_own_keys(
         if !matches!(res, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "ownKeys trap must return an array-like object"));
         }
-        let keys = ab(i.create_list_from_arraylike(&res))?;
+        let keys = ab(i.create_key_list_from_arraylike(&res))?;
         let mut key_strs: Vec<String> = Vec::with_capacity(keys.len());
         for k in &keys {
-            if !matches!(k, Value::Str(_) | Value::Sym(_)) {
-                return Err(i.make_error(
-                    "TypeError",
-                    "ownKeys trap result must contain only strings and symbols",
-                ));
-            }
             key_strs.push(ab(i.to_property_key(k))?);
         }
         // No duplicate keys.
@@ -363,22 +359,27 @@ pub(crate) fn proxy_own_keys(
         }
         // Invariants relative to the target's own keys / extensibility.
         if let Value::Obj(t) = target {
-            let extensible = t.borrow().extensible;
-            let target_keys: Vec<(String, bool)> = t
-                .borrow()
-                .props
-                .keys()
-                .into_iter()
-                .map(|k| {
-                    let conf = t
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.configurable())
-                        .unwrap_or(true);
-                    (k.to_string(), conf)
-                })
-                .collect();
+            let extensible = js_is_extensible(i, target)?;
+            let keys = if let Some((t2, h2)) = proxy_pair(i, target) {
+                proxy_own_keys(i, &t2, &h2)?
+            } else {
+                ordinary_own_keys_ordered(i, t)
+                    .into_iter()
+                    .map(|k| i.sym_from_key(&k).unwrap_or_else(|| Value::from_string(k)))
+                    .collect()
+            };
+            let mut target_keys = Vec::with_capacity(keys.len());
+            for key in keys {
+                let k = ab(i.to_property_key(&key))?;
+                let desc = own_property_descriptor(i, t, &k)?;
+                let configurable = if matches!(desc, Value::Undefined) {
+                    true
+                } else {
+                    let flag = ab(i.get_member(&desc, "configurable"))?;
+                    i.to_boolean(&flag)
+                };
+                target_keys.push((k, configurable));
+            }
             for (tk, conf) in &target_keys {
                 if !conf && !result_set.contains(tk.as_str()) {
                     return Err(i.make_error(
@@ -684,14 +685,6 @@ fn ta_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value,
     ))
 }
 
-const TA_META_KEYS: [&str; 5] = [
-    "length",
-    "byteLength",
-    "byteOffset",
-    "buffer",
-    "BYTES_PER_ELEMENT",
-];
-
 /// `[[GetPrototypeOf]]`, proxy-aware.
 pub(crate) fn js_get_prototype_of(i: &mut Interp, obj: &Value) -> Result<Value, Value> {
     if let Some((target, handler)) = proxy_pair(i, obj) {
@@ -746,7 +739,8 @@ fn own_property_descriptor(i: &mut Interp, o: &Gc, key: &str) -> Result<Value, V
             return Ok(match i.ta_index_kind(&info, key) {
                 TaIndex::Element(idx) => {
                     let val = i.ta_read(&info, idx);
-                    descriptor_from_prop(i, Property::data(val, true, true, true))
+                    let mutable = !i.immutable_buffers.contains(&info.buffer);
+                    descriptor_from_prop(i, Property::data(val, mutable, true, mutable))
                 }
                 _ => Value::Undefined,
             });
@@ -944,6 +938,14 @@ fn proxy_key_enumerable(
         // Absent gOPD trap over a proxy target: forward to the target's [[GetOwnProperty]].
         proxy_key_enumerable(i, &t2, &h2, key)
     } else if let Value::Obj(t) = target {
+        if let Some(info) = ta_info(i, t) {
+            if i.canonical_numeric_index(key).is_some() {
+                return Ok(matches!(
+                    i.ta_index_kind(&info, key),
+                    TaIndex::Element(_)
+                ));
+            }
+        }
         Ok(t.borrow()
             .props
             .get(key)
@@ -1231,9 +1233,7 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
                     .ordered_keys()
                     .into_iter()
                     .filter(|k| {
-                        !Interp::is_sym_key(k)
-                            && k.parse::<usize>().is_err()
-                            && !TA_META_KEYS.contains(&&**k)
+                        !Interp::is_sym_key(k) && k.parse::<usize>().is_err()
                     })
                     .collect()
             })
@@ -2149,7 +2149,6 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                     let span = caps.get(g).copied().flatten();
                     idx_items.push(pair(i, span));
                 }
-                let arr = i.make_array(idx_items);
                 let igroups = if re.names.is_empty() {
                     Value::Undefined
                 } else {
@@ -2161,16 +2160,20 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                             continue;
                         }
                         seen.push(name.clone());
-                        let span = re
+                        // A name aliases the participating numbered pair, even across alternatives.
+                        let v = re
                             .names
                             .iter()
                             .filter(|(n, _)| n == name)
-                            .find_map(|(_, idx)| caps.get(*idx).copied().flatten());
-                        let v = pair(i, span);
+                            .filter_map(|(_, idx)| idx_items.get(*idx))
+                            .find(|pair| !matches!(pair, Value::Undefined))
+                            .cloned()
+                            .unwrap_or(Value::Undefined);
                         set_data(&g, name, v);
                     }
                     Value::Obj(g)
                 };
+                let arr = i.make_array(idx_items);
                 if let Value::Obj(o) = &arr {
                     set_data(o, "groups", igroups);
                 }
@@ -3770,6 +3773,14 @@ fn install_object(it: &mut Interp) {
     it.def_method(&op, "propertyIsEnumerable", 1, |i, this, args| {
         let key = ab(i.to_property_key(&arg(args, 0)))?;
         let o = to_object_arg(i, this, "Object.prototype.propertyIsEnumerable")?;
+        // Typed array elements are enumerable even when the buffer is immutable.
+        if let Some(info) = ta_info(i, &o) {
+            match i.ta_index_kind(&info, &key) {
+                TaIndex::Element(_) => return Ok(Value::Bool(true)),
+                TaIndex::Exotic => return Ok(Value::Bool(false)),
+                TaIndex::Ordinary => {}
+            }
+        }
         let ptr = Rc::as_ptr(&o) as usize;
         if i.is_namespace(ptr) {
             if let Some(res) = i.namespace_own_property(ptr, &key) {
@@ -3929,7 +3940,7 @@ fn install_object(it: &mut Interp) {
             let n = i.ta_len(&info).unwrap_or(0);
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in ordered_enum_keys(&o) {
-                if k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&*k) {
+                if k.parse::<usize>().is_err() {
                     keys.push(Value::Str(k));
                 }
             }
@@ -3966,10 +3977,7 @@ fn install_object(it: &mut Interp) {
             let n = i.ta_len(&info).unwrap_or(0);
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in o.borrow().props.keys() {
-                if !Interp::is_sym_key(&k)
-                    && k.parse::<usize>().is_err()
-                    && !TA_META_KEYS.contains(&&*k)
-                {
+                if !Interp::is_sym_key(&k) && k.parse::<usize>().is_err() {
                     keys.push(Value::Str(k.into()));
                 }
             }
@@ -4082,24 +4090,16 @@ fn install_object(it: &mut Interp) {
             }
         };
         let key = ab(i.to_property_key(&arg(args, 1)))?;
-        if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
-            if !ab(proxy_define_property(
-                i,
-                &target,
-                &handler,
-                &key,
-                &arg(args, 2),
-            ))? {
-                return Err(
-                    i.make_error("TypeError", "proxy defineProperty returned a falsish value")
-                );
-            }
-            return Ok(Value::Obj(o));
+        let holder = Value::Obj(o);
+        if !ab(define_property_from_object(i, &holder, &key, &arg(args, 2)))? {
+            let message = if proxy_pair(i, &holder).is_some() {
+                "proxy defineProperty returned a falsish value"
+            } else {
+                "Cannot redefine property"
+            };
+            return Err(i.make_error("TypeError", message));
         }
-        if !ab(define_own_property(i, &o, &key, &arg(args, 2)))? {
-            return Err(i.make_error("TypeError", "Cannot redefine property"));
-        }
-        Ok(Value::Obj(o))
+        Ok(holder)
     });
     it.def_method(&ctor, "getOwnPropertyDescriptor", 2, |i, _this, args| {
         // ToObject coerces a primitive target (and throws for null/undefined).
@@ -4189,15 +4189,12 @@ fn install_object(it: &mut Interp) {
                 continue;
             }
             let o = from.as_obj().unwrap();
-            let keys: Vec<Rc<str>> = {
-                let b = o.borrow();
-                b.props
-                    .ordered_keys()
-                    .into_iter()
-                    .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
-                    .collect()
-            };
+            // Snapshot keys, not attributes: a getter or target setter can change a later key.
+            let keys = o.borrow().props.ordered_keys();
             for k in keys {
+                if !o.borrow().props.get(&k).is_some_and(|p| p.enumerable()) {
+                    continue;
+                }
                 let v = ab(i.get_member(&from, &k))?;
                 assign_set(i, &to_val, &k, v)?;
             }
@@ -4427,7 +4424,27 @@ fn create_data_property(
         configurable: Some(true),
         ..PartialDesc::default()
     };
-    let input = DescriptorInput::Internal(&desc);
+    define_property_input(i, holder, key, DescriptorInput::Internal(&desc))
+}
+
+/// `Object.defineProperty` and `Reflect.defineProperty`: ToPropertyDescriptor finishes before
+/// [[DefineOwnProperty]] looks at the object, so a getter on `desc` can still revoke a proxy.
+fn define_property_from_object(
+    i: &mut Interp,
+    holder: &Value,
+    key: &str,
+    desc: &Value,
+) -> Result<bool, Abrupt> {
+    let desc = build_partial(i, desc)?;
+    define_property_input(i, holder, key, DescriptorInput::Internal(&desc))
+}
+
+fn define_property_input(
+    i: &mut Interp,
+    holder: &Value,
+    key: &str,
+    input: DescriptorInput<'_>,
+) -> Result<bool, Abrupt> {
     if let Some((target, handler)) = proxy_pair(i, holder) {
         proxy_define_property_input(i, &target, &handler, key, input)
     } else if let Value::Obj(object) = holder {
@@ -4689,12 +4706,20 @@ fn define_own_property_ordinary(
             None => Ok(false),
         };
     }
-    // TypedArray integer-index [[DefineOwnProperty]]: a valid in-range index accepts only a
-    // configurable+enumerable+writable data descriptor and writes the value; a canonical-numeric
-    // non-index can't be defined; both never touch the property map.
+    // TypedArray indices are backed by the buffer, never the ordinary property map.
     if let Some(info) = ta_info(i, o) {
         match i.ta_index_kind(&info, key) {
             crate::value::TaIndex::Element(idx) => {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    // Only a compatible no-op is allowed. Compare before any element coercion.
+                    return Ok(!d.is_accessor()
+                        && d.configurable != Some(true)
+                        && d.enumerable != Some(false)
+                        && d.writable != Some(true)
+                        && d.value
+                            .as_ref()
+                            .is_none_or(|v| same_value(v, &i.ta_read(&info, idx))));
+                }
                 if d.is_accessor()
                     || d.configurable == Some(false)
                     || d.enumerable == Some(false)
@@ -5461,7 +5486,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let result = match custom_array_species(i, &this, count)? {
+        let ov = Value::Obj(o.clone());
+        let result = match custom_array_species(i, &ov, count)? {
             Some(result) => result,
             None => {
                 // Argument coercion and species getters may have changed the
@@ -5472,14 +5498,13 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 make_sparse_array(i, count)?
             }
         };
-        let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;
         while k < end {
             let key = k.to_string();
             // Preserve holes: only copy indices the source actually has (HasProperty).
             if ab(i.js_has_property(&ov, &key))? {
-                let v = ab(i.get_member(&this, &key))?;
+                let v = ab(i.get_member(&ov, &key))?;
                 cdp_or_throw(i, &result, &to.to_string(), v)?;
             }
             k += 1;
@@ -5826,7 +5851,8 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     });
     it.def_method(ap, "at", 1, |i, this, args| {
         let o = arr_to_object(i, &this)?;
-        let len = ab(i.checked_array_len(&o))? as i64;
+        // Relative indexing only reads one property, even when length exceeds host storage.
+        let len = ab(i.to_length_number(&o))? as i64;
         let mut idx = ab(i.to_number(&arg(args, 0)))? as i64;
         if idx < 0 {
             idx += len;
@@ -6194,19 +6220,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             i.make_array(Vec::new())
         };
         for (k, v) in args.iter().enumerate() {
-            // CreateDataPropertyOrThrow(A, k, v).
-            if let Value::Obj(o) = &arr {
-                let desc = i.new_object();
-                set_data(&desc, "value", v.clone());
-                set_data(&desc, "writable", Value::Bool(true));
-                set_data(&desc, "enumerable", Value::Bool(true));
-                set_data(&desc, "configurable", Value::Bool(true));
-                if !ab(define_own_property(i, o, &k.to_string(), &Value::Obj(desc)))? {
-                    return Err(i.make_error("TypeError", "Array.of: cannot define property"));
-                }
-            }
+            cdp_or_throw(i, &arr, &k.to_string(), v.clone())?;
         }
-        ab(i.set_member(&arr, "length", Value::Num(len as f64)))?;
+        set_length_throw(i, &arr, len as f64)?;
         Ok(arr)
     });
     it.def_method(&ctor, "from", 1, |i, this, args| {
@@ -6306,6 +6322,15 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
 }
 
 pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    // GetPrototypeFromConstructor precedes the single-number length check. A
+    // throwing prototype getter takes precedence over an invalid array length.
+    let proto = match i.new_target.clone() {
+        nt @ Value::Obj(_) if i.constructing => match ab(i.get_member(&nt, "prototype"))? {
+            Value::Obj(p) => Some(p),
+            _ => ctor_realm_proto(i, &nt, "Array")?,
+        },
+        _ => None,
+    };
     let a = if args.len() == 1 && matches!(args[0], Value::Num(_)) {
         // `new Array(len)` sets length without materializing elements; the length setter
         // validates that it is a valid uint32 (else RangeError: Invalid array length).
@@ -6325,20 +6350,9 @@ pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Res
     } else {
         i.make_array(args.to_vec())
     };
-    // GetPrototypeFromConstructor: a subclass / cross-realm new.target redirects the
-    // instance prototype (falling back to new.target's realm's %Array.prototype%).
-    if i.constructing {
-        let nt = i.new_target.clone();
-        if let Value::Obj(_) = &nt {
-            let proto = match ab(i.get_member(&nt, "prototype"))? {
-                Value::Obj(p) => Some(p),
-                _ => ctor_realm_proto(i, &nt, "Array")?,
-            };
-            if let (Value::Obj(o), Some(p)) = (&a, proto) {
-                if !Rc::ptr_eq(&p, &i.array_proto) {
-                    o.borrow_mut().proto = Some(p);
-                }
-            }
+    if let (Value::Obj(o), Some(p)) = (&a, proto) {
+        if !Rc::ptr_eq(&p, &i.array_proto) {
+            o.borrow_mut().proto = Some(p);
         }
     }
     Ok(a)
@@ -7037,55 +7051,15 @@ fn install_iterator(it: &mut Interp) {
             items.push(v.clone());
             methods.push(m);
         }
-        let obj = Object::new(i.extra_protos.get("%IteratorPrototype%").cloned());
-        let items_arr = i.make_array(items);
-        let methods_arr = i.make_array(methods);
-        set_builtin(&obj, "__cc_items", items_arr);
-        set_builtin(&obj, "__cc_methods", methods_arr);
+        let obj = Object::new(i.extra_protos.get("%IteratorHelperPrototype%").cloned());
+        set_builtin(&obj, "__cc_items", i.make_array(items));
+        set_builtin(&obj, "__cc_methods", i.make_array(methods));
         set_builtin(&obj, "__cc_idx", Value::Num(0.0));
-        set_builtin(&obj, "__cc_cur", Value::Undefined);
-        set_builtin(&obj, "__cc_curnext", Value::Undefined);
-        set_builtin(&obj, "__cc_done", Value::Bool(false));
-        i.def_method(&obj, "next", 0, concat_next);
-        // return() closes the currently-open inner iterator (once), then reports done.
-        i.def_method(&obj, "return", 0, |i, this, _a| {
-            let running = ab(i.get_member(&this, "__cc_running"))?;
-            if i.to_boolean(&running) {
-                return Err(
-                    i.make_error("TypeError", "Iterator.concat iterator is already running")
-                );
-            }
-            let done = ab(i.get_member(&this, "__cc_done"))?;
-            if !i.to_boolean(&done) {
-                let o = this.as_obj().unwrap().clone();
-                let cur = ab(i.get_member(&this, "__cc_cur"))?;
-                if matches!(cur, Value::Obj(_)) {
-                    let started = ab(i.get_member(&this, "__cc_gstarted"))?;
-                    let started = i.to_boolean(&started);
-                    if started {
-                        // Suspended at a yield: the close runs in the executing state.
-                        set_internal(&o, "__cc_running", Value::Bool(true));
-                    } else {
-                        set_internal(&o, "__cc_done", Value::Bool(true));
-                    }
-                    let res = i.iterator_close_normal(&cur);
-                    if started {
-                        set_internal(&o, "__cc_running", Value::Bool(false));
-                        set_internal(&o, "__cc_done", Value::Bool(true));
-                    }
-                    ab(res)?;
-                } else {
-                    set_internal(&o, "__cc_done", Value::Bool(true));
-                }
-            }
-            Ok(iter_result(i, Value::Undefined, true))
-        });
-        if let Some(sym) = i.iterator_sym.clone() {
-            let itf = i.make_native("[Symbol.iterator]", 0, return_this);
-            obj.borrow_mut()
-                .props
-                .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(itf)));
-        }
+        set_builtin(&obj, "__ih_kind", Value::str("concat"));
+        set_builtin(&obj, "__ih_done", Value::Bool(false));
+        // The active source is opened lazily and replaced as each input finishes.
+        set_builtin(&obj, "__ih_src", Value::Undefined);
+        set_builtin(&obj, "__ih_next", Value::Undefined);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -7618,9 +7592,8 @@ fn require_iterator_object(i: &Interp, this: &Value) -> Result<(), Value> {
     }
 }
 
-/// Advance an iterator using an already-captured `next` method (iterator helpers read `next` exactly
-/// once at creation per GetIteratorDirect, then reuse it).
-fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
+/// IteratorStep uses the captured next method and checks done without reading value.
+fn step_result_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
     if !next.is_callable() {
         return Err(i.make_error("TypeError", "iterator.next is not a function"));
     }
@@ -7629,11 +7602,14 @@ fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Va
         return Err(i.make_error("TypeError", "iterator result is not an object"));
     }
     let done = ab(i.get_member(&res, "done"))?;
-    if i.to_boolean(&done) {
-        Ok(None)
-    } else {
-        Ok(Some(ab(i.get_member(&res, "value"))?))
-    }
+    Ok((!i.to_boolean(&done)).then_some(res))
+}
+
+/// IteratorStepValue reads value only when the caller consumes a non-done result.
+fn step_iter_with(i: &mut Interp, src: &Value, next: &Value) -> Result<Option<Value>, Value> {
+    step_result_with(i, src, next)?
+        .map(|res| ab(i.get_member(&res, "value")))
+        .transpose()
 }
 
 /// Build a lazy iterator helper wrapping `source`.
@@ -7680,8 +7656,8 @@ fn make_iter_helper(
     } else {
         false
     };
-    // take/drop validate the limit (ToNumber → NaN or negative is a RangeError) before reading the
-    // source's `next`; any validation failure closes the underlying iterator (calls its `return`).
+    // Validate take/drop before reading next. Positive infinity is allowed, and
+    // negative fractions between -1 and 0 truncate to a valid zero limit.
     let limit = if matches!(kind, "take" | "drop") {
         let raw = match i.to_number(&f) {
             Ok(n) => n,
@@ -7690,9 +7666,9 @@ fn make_iter_helper(
                 return Err(crate::interpreter::abrupt_value(e));
             }
         };
-        if raw.is_nan() || raw.trunc() < 0.0 {
+        if raw.is_nan() || raw.trunc() < 0.0 || (raw.is_finite() && raw > 9_007_199_254_740_991.0) {
             i.iterator_close(&source);
-            return Err(i.make_error("RangeError", "limit must be a non-negative number"));
+            return Err(i.make_error("RangeError", "iterator limit is out of range"));
         }
         Some(raw.trunc())
     } else {
@@ -7751,8 +7727,10 @@ fn iter_helper_return(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value
                 ab(i.iterator_close_normal(&inner))?;
             }
             let src = ab(i.get_member(&this, "__ih_src"))?;
-            // A normal return() propagates an error from the source's return method.
-            ab(i.iterator_close_normal(&src))?;
+            // A concat helper returned before its first next() has no open source.
+            if !matches!(src, Value::Undefined) {
+                ab(i.iterator_close_normal(&src))?;
+            }
             Ok(())
         })(i);
         if started {
@@ -8035,7 +8013,27 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
 
 /// OrdinaryOwnPropertyKeys as internal key strings: array indices ascending, then other string
 /// keys in insertion order, then symbol keys in insertion order.
-fn ordinary_own_keys_ordered(_i: &Interp, o: &Gc) -> Vec<String> {
+fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
+    if let Some(info) = ta_info(i, o) {
+        // A TypedArray's own keys are its in-bounds integer indices followed by any string and
+        // symbol expandos; the metadata names are inherited accessors, not own properties.
+        let mut out: Vec<String> = (0..i.ta_len(&info).unwrap_or(0))
+            .map(|k| k.to_string())
+            .collect();
+        let all = o.borrow().props.ordered_keys();
+        let mut strings: Vec<String> = Vec::new();
+        let mut symbols: Vec<String> = Vec::new();
+        for k in all {
+            if Interp::is_sym_key(&k) {
+                symbols.push(k.to_string());
+            } else if i.canonical_numeric_index(k.as_ref()).is_none() {
+                strings.push(k.to_string());
+            }
+        }
+        out.extend(strings);
+        out.extend(symbols);
+        return out;
+    }
     let all = o.borrow().props.ordered_keys();
     let mut indices: Vec<u32> = Vec::new();
     let mut strings: Vec<String> = Vec::new();
@@ -8249,39 +8247,9 @@ fn zip_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 }
 
 /// `Iterator.concat`'s iterator: opens each captured iterable in order and yields its values.
-fn concat_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    // GeneratorValidate: re-entering the running concat iterator throws.
-    let running = ab(i.get_member(&this, "__cc_running"))?;
-    if i.to_boolean(&running) {
-        return Err(i.make_error("TypeError", "Iterator.concat iterator is already running"));
-    }
-    let done = ab(i.get_member(&this, "__cc_done"))?;
-    if i.to_boolean(&done) {
-        return Ok(iter_result(i, Value::Undefined, true));
-    }
-    let Some(o) = this.as_obj().cloned() else {
-        return Err(i.make_error("TypeError", "next called on an incompatible receiver"));
-    };
-    set_internal(&o, "__cc_gstarted", Value::Bool(true));
-    set_internal(&o, "__cc_running", Value::Bool(true));
-    let res = concat_step(i, this);
-    set_internal(&o, "__cc_running", Value::Bool(false));
-    let finished = match &res {
-        Err(_) => true,
-        Ok(r) => matches!(r, Value::Obj(ro) if matches!(
-            ro.borrow().props.get("done").map(|p| p.value()),
-            Some(Value::Bool(true))
-        )),
-    };
-    if finished {
-        set_internal(&o, "__cc_done", Value::Bool(true));
-    }
-    res
-}
-
 fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
     loop {
-        let cur = ab(i.get_member(&this, "__cc_cur"))?;
+        let cur = ab(i.get_member(&this, "__ih_src"))?;
         if matches!(cur, Value::Undefined) {
             // Open the next item's iterator (or finish).
             let idx = ab(i.get_member(&this, "__cc_idx"))?;
@@ -8302,19 +8270,19 @@ fn concat_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 return Err(i.make_error("TypeError", "@@iterator did not return an object"));
             }
             let next = ab(i.get_member(&iter, "next"))?;
-            set_internal(this.as_obj().unwrap(), "__cc_cur", iter);
-            set_internal(this.as_obj().unwrap(), "__cc_curnext", next);
+            set_internal(this.as_obj().unwrap(), "__ih_src", iter);
+            set_internal(this.as_obj().unwrap(), "__ih_next", next);
             set_internal(
                 this.as_obj().unwrap(),
                 "__cc_idx",
                 Value::Num((idx + 1) as f64),
             );
         }
-        let cur = ab(i.get_member(&this, "__cc_cur"))?;
-        let next = ab(i.get_member(&this, "__cc_curnext"))?;
+        let cur = ab(i.get_member(&this, "__ih_src"))?;
+        let next = ab(i.get_member(&this, "__ih_next"))?;
         match step_iter_with(i, &cur, &next)? {
             Some(v) => return Ok(iter_result(i, v, false)),
-            None => set_internal(this.as_obj().unwrap(), "__cc_cur", Value::Undefined),
+            None => set_internal(this.as_obj().unwrap(), "__ih_src", Value::Undefined),
         }
     }
 }
@@ -8387,10 +8355,13 @@ fn iter_helper_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
 }
 
 fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
-    let src = ab(i.get_member(&this, "__ih_src"))?;
-    let inext = ab(i.get_member(&this, "__ih_next"))?;
     let kind_v = ab(i.get_member(&this, "__ih_kind"))?;
     let kind = ab(i.to_string(&kind_v))?;
+    if &*kind == "concat" {
+        return concat_step(i, this);
+    }
+    let src = ab(i.get_member(&this, "__ih_src"))?;
+    let inext = ab(i.get_member(&this, "__ih_next"))?;
     let f = ab(i.get_member(&this, "__ih_fn"))?;
     let count_v = ab(i.get_member(&this, "__ih_count"))?;
     let count = ab(i.to_number(&count_v))?;
@@ -8498,7 +8469,7 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
                 let nv = ab(i.get_member(&this, "__ih_n"))?;
                 let n = ab(i.to_number(&nv))? as usize;
                 for _ in 0..n {
-                    if step_iter_with(i, &src, &inext)?.is_none() {
+                    if step_result_with(i, &src, &inext)?.is_none() {
                         // Exhausted while skipping: the helper completes here — no further
                         // step of the underlying iterator.
                         let o = this.as_obj().unwrap();
@@ -9130,13 +9101,11 @@ pub(crate) fn nf_string_concat(
     Ok(Value::Str(s))
 }
 
+/// RequireObjectCoercible(this), then ToString(this). String wrappers take the generic path:
+/// their `@@toPrimitive`, `toString` and `valueOf` are observable and can be overridden.
 fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value> {
     match this {
         Value::Str(s) => Ok(s.clone()),
-        Value::Obj(o) => match &o.borrow().exotic {
-            Exotic::StrWrap(s) => Ok((**s).clone()),
-            _ => ab(i.to_string(this)),
-        },
         // String.prototype methods RequireObjectCoercible(this): null/undefined → TypeError.
         Value::Undefined | Value::Null => Err(i.make_error(
             "TypeError",
@@ -9146,9 +9115,9 @@ fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value>
     }
 }
 
-/// JS WhiteSpace + LineTerminator (includes U+FEFF, which Rust's char::is_whitespace omits).
+/// ECMAScript WhiteSpace + LineTerminator excludes NEL (U+0085) and includes BOM (U+FEFF).
 fn is_js_ws(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+    (c != '\u{0085}' && c.is_whitespace()) || c == '\u{FEFF}'
 }
 
 /// IsRegExp(arg): true if it has a truthy `@@match`, or (fallback) is a compiled RegExp object.

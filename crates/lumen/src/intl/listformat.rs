@@ -1,8 +1,8 @@
 //! `Intl.ListFormat`.
 
 use super::service::{
-    brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
-    resolve_locale,
+    brand_slot, get_option, install_matching_locales, instance_proto, read_locale_matcher,
+    resolve_matching, supported_language,
 };
 use super::{
     ab, arg, canonicalize_locale_list, data, def_getter, get_options_object as coerce_options,
@@ -11,9 +11,13 @@ use super::{
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Value};
 
+fn list_language(lang: &str) -> bool {
+    lang == "he" || supported_language(lang)
+}
+
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
     let (ctor, proto) = make_service(it, ns, "ListFormat", 0, construct);
-    install_supported_locales(it, &ctor);
+    install_matching_locales(it, &ctor, list_language);
 
     it.def_method(&proto, "format", 1, |i, this, a| {
         format(i, &this, &arg(a, 0), false)
@@ -48,7 +52,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         Some("long"),
     )?
     .unwrap();
-    let resolved = resolve_locale(i, &requested, &[]);
+    let resolved = resolve_matching(&requested, &[], list_language);
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.ListFormat")? {
@@ -90,8 +94,47 @@ fn pat_sep(pat: &str) -> &str {
     pat.trim_start_matches("{0}").trim_end_matches("{1}")
 }
 
+/// ICU's contextual list patterns depend on the beginning of the final element.
+fn final_separator<'a>(lang: &str, sep: &'a str, next: &str) -> &'a str {
+    match (lang, sep) {
+        ("es", " y ") | ("es", " o ") => {
+            let text = next.as_bytes();
+            let first = text.first().map(u8::to_ascii_lowercase);
+            let second = text.get(1).map(u8::to_ascii_lowercase);
+            if sep == " y " {
+                if first == Some(b'i')
+                    || (first == Some(b'h')
+                        && second == Some(b'i')
+                        && !matches!(text.get(2).map(u8::to_ascii_lowercase), Some(b'a' | b'e')))
+                {
+                    return " e ";
+                }
+            } else if matches!(first, Some(b'o' | b'8'))
+                || (first == Some(b'h') && second == Some(b'o'))
+                || next == "11"
+                || next.starts_with("11 ")
+            {
+                return " u ";
+            }
+        }
+        ("he", " ו") => {
+            static HEBREW: std::sync::LazyLock<&[(u32, u32)]> = std::sync::LazyLock::new(|| {
+                crate::unicode_props::lookup("Script", Some("Hebrew")).unwrap()
+            });
+            if let Some(ch) = next.chars().next() {
+                let cp = u32::from(ch);
+                if !HEBREW.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+                    return " ו-";
+                }
+            }
+        }
+        _ => {}
+    }
+    sep
+}
+
 /// CreatePartsFromList: alternating element/literal segments (`true` = element).
-fn assemble_segments(parts: &[String], pats: [&'static str; 4]) -> Vec<(bool, String)> {
+fn assemble_segments(lang: &str, parts: &[String], pats: [&'static str; 4]) -> Vec<(bool, String)> {
     let mut out = Vec::new();
     let n = parts.len();
     for (idx, p) in parts.iter().enumerate() {
@@ -101,6 +144,11 @@ fn assemble_segments(parts: &[String], pats: [&'static str; 4]) -> Vec<(bool, St
                 (_, 1) => pat_sep(pats[1]),               // start
                 (_, i) if i == n - 1 => pat_sep(pats[3]), // end
                 _ => pat_sep(pats[2]),                    // middle
+            };
+            let sep = if idx + 1 == n {
+                final_separator(lang, sep, p)
+            } else {
+                sep
             };
             if !sep.is_empty() {
                 out.push((false, sep.to_string()));
@@ -121,7 +169,7 @@ fn format(i: &mut Interp, this: &Value, list: &Value, to_parts: bool) -> Result<
     let lang = locale.split('-').next().unwrap_or("en");
     let parts = string_list(i, list)?;
     let pats = data::list_patterns(lang, &kind, &style);
-    let segments = assemble_segments(&parts, pats);
+    let segments = assemble_segments(lang, &parts, pats);
     if !to_parts {
         let joined: String = segments.iter().map(|(_, s)| s.as_str()).collect();
         return Ok(Value::from_string(
