@@ -10,35 +10,35 @@ The harness verifies file counts and stable output on every run. Matching Oxlint
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 3.48 | 33.42 | 8.22 | 0 / 0 / 0 | yes |
-| small-js | 100 | 4.84 | 35.89 | 11.15 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 11.28 | 41.34 | 19.33 | 0 / 0 / 0 | yes |
-| large-js | 1 | 9.03 | 39.81 | 12.81 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 10.16 | 41.58 | 19.04 | 0 / 0 / 0 | yes |
-| components | 256 | 5.48 | 35.98 | 12.26 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 5.06 | 37.10 | 11.41 | 900 / 900 / 900 | no |
-| defaults | 13 | 4.31 | 36.23 | 10.24 | 108 / 108 / 90 | no |
-| flow | 2 | 3.97 | 34.80 | 8.95 | 48 / 48 / 23 | no |
-| runtime | 49 | 9.02 | 38.12 | 12.43 | 75 / 75 / 547 | no |
-| web | 65 | 6.21 | 37.16 | 11.48 | 19 / 19 / 105 | no |
-| plugin | 10 | 12.73 | 78.54 | 16.45 | 20 / 20 / 20 | yes |
+| single | 1 | 3.76 | 34.84 | 8.27 | 0 / 0 / 0 | yes |
+| small-js | 100 | 4.85 | 36.85 | 10.92 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.51 | 41.55 | 19.07 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.32 | 38.85 | 13.06 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.24 | 42.06 | 18.92 | 0 / 0 / 0 | yes |
+| components | 256 | 5.60 | 35.81 | 12.55 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.34 | 37.03 | 11.61 | 900 / 900 / 900 | no |
+| defaults | 13 | 4.15 | 34.14 | 9.71 | 108 / 108 / 90 | no |
+| flow | 2 | 3.77 | 34.78 | 8.75 | 48 / 48 / 23 | no |
+| runtime | 49 | 9.16 | 38.54 | 12.26 | 75 / 75 / 547 | no |
+| web | 65 | 6.12 | 36.90 | 11.56 | 19 / 19 / 105 | no |
+| plugin | 10 | 11.90 | 71.28 | 15.07 | 20 / 20 / 20 | yes |
 
 ## Shared Oxlint configuration
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 3.72 | 34.84 | 8.69 | 0 / 0 / 0 | yes |
-| small-js | 100 | 4.99 | 36.44 | 11.07 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 11.26 | 41.65 | 18.19 | 0 / 0 / 0 | yes |
-| large-js | 1 | 9.14 | 38.72 | 11.97 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 10.30 | 41.82 | 18.52 | 0 / 0 / 0 | yes |
-| components | 256 | 5.53 | 36.25 | 11.87 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 5.27 | 36.43 | 11.35 | 900 / 900 / 900 | yes |
-| defaults | 13 | 4.63 | 36.51 | 10.54 | 108 / 108 / 110 | no |
-| flow | 2 | 3.92 | 35.47 | 9.23 | 48 / 48 / 59 | no |
-| runtime | 49 | 9.11 | 38.28 | 11.72 | 75 / 75 / 75 | no |
-| web | 65 | 6.12 | 36.82 | 10.91 | 19 / 19 / 20 | no |
-| plugin | 10 | 12.63 | 74.31 | 15.98 | 20 / 20 / 20 | yes |
+| single | 1 | 3.69 | 35.42 | 8.43 | 0 / 0 / 0 | yes |
+| small-js | 100 | 4.82 | 35.51 | 10.06 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.21 | 41.09 | 18.02 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.39 | 39.22 | 12.00 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.36 | 40.69 | 18.15 | 0 / 0 / 0 | yes |
+| components | 256 | 5.63 | 36.66 | 11.60 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.43 | 36.23 | 11.32 | 900 / 900 / 900 | yes |
+| defaults | 13 | 4.26 | 34.40 | 9.45 | 108 / 108 / 110 | no |
+| flow | 2 | 3.86 | 34.12 | 8.87 | 48 / 48 / 59 | no |
+| runtime | 49 | 9.40 | 37.95 | 11.63 | 75 / 75 / 75 | no |
+| web | 65 | 6.13 | 36.56 | 10.90 | 19 / 19 / 20 | no |
+| plugin | 10 | 11.67 | 70.89 | 15.16 | 20 / 20 / 20 | yes |
 
 The second run adds an empty `.oxlintrc.json` to each project except the plugin project. Both runs use the same explicit rule and module in that project. Bun can differ even with a shared configuration. See the [raw samples, hashes and match flags](lint-samples.json).
 

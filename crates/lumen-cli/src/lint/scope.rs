@@ -319,7 +319,7 @@ impl<'a> Index<'a> {
     }
 }
 impl Checks<'_, '_> {
-    pub fn bindings(&mut self) {
+    pub fn bindings(&mut self) -> super::Result<()> {
         let f = self.f;
         let mut ix = Index::build(f);
         // Assignment patterns and direct eval can write bindings outside
@@ -370,6 +370,34 @@ impl Checks<'_, '_> {
                 continue;
             }
             let Some(id) = ix.lookup(ix.owner[i], name) else {
+                if self.level(Undef) != 0 && self.unbound(i) {
+                    self.emit(Undef, t.range(), format!("'{name}' is not defined."), None)
+                }
+                if name == "Object"
+                    && (f.at(i + 1) == "(" && f.at(i + 2) == ")"
+                        || f.prev(i) == "new" && !matches!(f.at(i + 1), "." | "[" | "("))
+                {
+                    let start = i - usize::from(f.prev(i) == "new");
+                    let end = if f.at(i + 1) == "(" { i + 3 } else { i + 1 };
+                    self.warn(NewObject, f.span(start, end))
+                }
+                if name == "Boolean" {
+                    self.boolean_cast(i)
+                }
+                if name == "console" {
+                    self.console(i)
+                }
+                if matches!(name, "Math" | "JSON" | "Reflect" | "Atomics" | "Intl")
+                    && f.at(i + 1) == "("
+                {
+                    let start = i - usize::from(f.prev(i) == "new");
+                    self.emit(
+                        ObjCalls,
+                        f.span(start, f.after(i + 1)),
+                        format!("`{name}` is not a function and cannot be called"),
+                        None,
+                    )
+                }
                 if matches!(
                     name,
                     "undefined"
@@ -501,6 +529,12 @@ impl Checks<'_, '_> {
                 d.reads += 1
             }
         }
+        let cfg = &self.opts.native.unused;
+        let compile =
+            |s: &Option<String>| s.as_deref().map(lumen_host::TextPattern::new).transpose();
+        let vars = compile(&cfg.vars)?;
+        let params = compile(&cfg.params)?;
+        let caught = compile(&cfg.caught)?;
         let mut used_param = None;
         for d in ix.defs.iter().rev() {
             let name = f.at(d.name);
@@ -527,10 +561,23 @@ impl Checks<'_, '_> {
                 }
                 used_param = Some(d.scope)
             }
-            let ignore = d.exported
-                || d.kind != Binding::Catch && name.starts_with('_')
+            let mut ignore = d.exported
                 || d.kind == Binding::Parameter
-                    && (used_param == Some(d.scope) || name.starts_with('_'));
+                    && (cfg.args == "none" || cfg.args != "all" && used_param == Some(d.scope))
+                || d.kind == Binding::Catch && cfg.skip_catch
+                || cfg.local && d.scope == 0;
+            if !ignore && d.reads == 0 {
+                let pattern = match d.kind {
+                    Binding::Parameter => &params,
+                    Binding::Catch => &caught,
+                    _ => &vars,
+                };
+                ignore = if let Some(re) = pattern {
+                    re.is_match(name)?
+                } else {
+                    d.kind != Binding::Catch && name.starts_with('_')
+                }
+            }
             if d.reads != 0 && d.uninitialized && d.writes == 0 && !d.exported {
                 self.emit(
                     Unassigned,
@@ -552,6 +599,18 @@ impl Checks<'_, '_> {
                     _ if d.writes>0=>format!("Variable '{name}' is assigned a value but never used. Unused variables should start with a '_'."),
                     _=>format!("Variable '{name}' is declared but never used. Unused variables should start with a '_'.")
                 };
+                let message = match d.kind {
+                    Binding::Parameter if cfg.params.is_some() => message.replace(
+                        "start with a '_'",
+                        &format!("match /{}/", cfg.params.as_deref().unwrap()),
+                    ),
+                    Binding::Let | Binding::Const | Binding::Var if cfg.vars.is_some() => message
+                        .replace(
+                            "start with a '_'",
+                            &format!("match /{}/", cfg.vars.as_deref().unwrap()),
+                        ),
+                    _ => message,
+                };
                 if let Some(last) = d.last_write.filter(|_| d.kind != Binding::Import) {
                     self.pair(Unused, span.clone(), f.t[last].range(), message)
                 } else {
@@ -567,5 +626,201 @@ impl Checks<'_, '_> {
                 )
             }
         }
+        Ok(())
+    }
+
+    fn unbound(&self, i: usize) -> bool {
+        let f = self.f;
+        let key = f.at(i);
+        let cfg = &self.opts.native;
+        if f.ts
+            || f.prev(i) == "typeof" && !cfg.typeof_undef
+            || matches!(f.prev(i), "break" | "continue" | "as")
+            || f.at(i + 1) == ":"
+            || f.at(i + 1) == "(" && f.at(f.after(i + 1)) == "{"
+            || f.t[i].kind == Kind::Tag && key.starts_with(|c: char| c.is_ascii_lowercase())
+        {
+            return false;
+        }
+        if let Some(on) = cfg.globals.get(key) {
+            return !on;
+        }
+        let env = |name: &str| cfg.env.get(name).copied().unwrap_or(false);
+        if matches!(
+            key,
+            "console"
+                | "setTimeout"
+                | "clearTimeout"
+                | "setInterval"
+                | "clearInterval"
+                | "fetch"
+                | "URL"
+                | "performance"
+                | "TextDecoder"
+                | "TextEncoder"
+                | "queueMicrotask"
+                | "atob"
+                | "btoa"
+                | "URLSearchParams"
+                | "AbortController"
+        ) && (env("browser") || env("node") || env("worker"))
+        {
+            return false;
+        }
+        if env("browser")
+            && matches!(
+                key,
+                "window"
+                    | "document"
+                    | "alert"
+                    | "confirm"
+                    | "prompt"
+                    | "navigator"
+                    | "location"
+                    | "history"
+                    | "localStorage"
+                    | "sessionStorage"
+                    | "self"
+                    | "Element"
+                    | "HTMLElement"
+                    | "Event"
+                    | "EventTarget"
+                    | "requestAnimationFrame"
+                    | "cancelAnimationFrame"
+                    | "XMLHttpRequest"
+                    | "WebSocket"
+            )
+        {
+            return false;
+        }
+        if (env("node") || env("commonjs"))
+            && matches!(
+                key,
+                "process"
+                    | "require"
+                    | "module"
+                    | "exports"
+                    | "Buffer"
+                    | "global"
+                    | "__dirname"
+                    | "__filename"
+                    | "setImmediate"
+                    | "clearImmediate"
+            )
+        {
+            return false;
+        }
+        if (env("jest") || env("vitest") || env("mocha"))
+            && matches!(
+                key,
+                "expect"
+                    | "describe"
+                    | "it"
+                    | "test"
+                    | "jest"
+                    | "vi"
+                    | "beforeEach"
+                    | "afterEach"
+                    | "beforeAll"
+                    | "afterAll"
+            )
+        {
+            return false;
+        }
+        !matches!(
+            key,
+            "async"
+                | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "extends"
+                | "finally"
+                | "for"
+                | "from"
+                | "in"
+                | "instanceof"
+                | "of"
+                | "static"
+                | "super"
+                | "switch"
+                | "throw"
+                | "try"
+                | "typeof"
+                | "void"
+                | "while"
+                | "with"
+                | "yield"
+                | "get"
+                | "set"
+                | "as"
+                | "arguments"
+                | "globalThis"
+                | "Infinity"
+                | "NaN"
+                | "undefined"
+                | "eval"
+                | "parseInt"
+                | "parseFloat"
+                | "isNaN"
+                | "isFinite"
+                | "decodeURI"
+                | "decodeURIComponent"
+                | "encodeURI"
+                | "encodeURIComponent"
+                | "escape"
+                | "unescape"
+                | "Array"
+                | "ArrayBuffer"
+                | "Atomics"
+                | "BigInt"
+                | "BigInt64Array"
+                | "BigUint64Array"
+                | "Boolean"
+                | "DataView"
+                | "Date"
+                | "Error"
+                | "AggregateError"
+                | "EvalError"
+                | "FinalizationRegistry"
+                | "Float16Array"
+                | "Float32Array"
+                | "Float64Array"
+                | "Function"
+                | "Int8Array"
+                | "Int16Array"
+                | "Int32Array"
+                | "Intl"
+                | "JSON"
+                | "Map"
+                | "Math"
+                | "Number"
+                | "Object"
+                | "Promise"
+                | "Proxy"
+                | "RangeError"
+                | "ReferenceError"
+                | "Reflect"
+                | "RegExp"
+                | "Set"
+                | "SharedArrayBuffer"
+                | "String"
+                | "Symbol"
+                | "SyntaxError"
+                | "TypeError"
+                | "URIError"
+                | "Uint8Array"
+                | "Uint8ClampedArray"
+                | "Uint16Array"
+                | "Uint32Array"
+                | "WeakMap"
+                | "WeakRef"
+                | "WeakSet"
+        )
     }
 }

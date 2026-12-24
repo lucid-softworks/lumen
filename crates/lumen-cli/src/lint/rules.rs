@@ -61,7 +61,8 @@ rules! {
     Sparse "no-sparse-arrays" 1 "Unexpected comma in middle of array";
     Unreachable "no-unreachable" 1 "Unreachable code.";
     AsyncExecutor "no-async-promise-executor" 1 "Promise executor functions should not be `async`.";
-    NewObject "no-new-object" 0 "Use an object literal instead.";
+    NewObject "no-object-constructor" 0 "Disallow calls to the `Object` constructor without an argument";
+    Undef "no-undef" 0 "Undefined identifier.";
     ArrayConstructor "no-array-constructor" 0 "The array literal notation [] is preferable.";
     Wrapper "no-new-wrappers" 0 "Do not use primitive wrapper constructors.";
     FunctionConstructor "no-new-func" 0 "The Function constructor is eval.";
@@ -138,19 +139,90 @@ rules! {
     Increment "no-plusplus" 0 "Unary increment or decrement operator used.";
     Bitwise "no-bitwise" 0 "Unexpected use of bitwise operator.";
     Ternary "no-ternary" 0 "Unexpected use of ternary operator.";
-    Undefined "no-undefined" 0 "Unexpected use of undefined.";
+    Undefined "no-undefined" 0 "Unexpected use of `undefined`";
     ReturnAssign "no-return-assign" 0 "Return statement should not contain assignment.";
     ParameterAssign "no-param-reassign" 0 "Assignment to function parameter.";
     NoLabels "no-labels" 0 "Unexpected labeled statement.";
     ExtraSemi "no-extra-semi" 0 "Unnecessary semicolon.";
+    NoContinue "no-continue" 0 "Unexpected use of `continue` statement.";
+    NoEqNull "no-eq-null" 0 "Do not use `null` comparisons without type-checking operators.";
+    NoNew "no-new" 0 "Do not use 'new' for side effects.";
+    ConstructorReturn "no-constructor-return" 0 "Unexpected return statement in constructor.";
+    NoConcat "no-useless-concat" 0 "Unexpected string concatenation of literals.";
+    NoScriptUrl "no-script-url" 0 "Unexpected `javascript:` url";
+    NoMultiAssign "no-multi-assign" 0 "Do not use chained assignment";
+    NoReturn "no-useless-return" 0 "Unnecessary return statement.";
+    NoNested "no-nested-ternary" 0 "Do not nest ternary expressions.";
+    NoBoolTernary "no-unneeded-ternary" 0 "Unnecessary use of boolean literals in conditional expression";
+    DefaultCase "default-case" 0 "Require `default` cases in `switch` statements.";
+    DefaultLast "default-case-last" 0 "Enforce default clauses in switch statements to be last";
+    DefaultParam "default-param-last" 0 "Default parameters should be last";
+    MaxParams "max-params" 0 "Too many parameters.";
+    NoDuplicateImports "no-duplicate-imports" 0 "Duplicate import.";
+    NoPrototypeCalls "no-prototype-builtins" 0 "Avoid calling prototype methods on the target object.";
+    NoEmptyFn "no-empty-function" 0 "Unexpected empty function";
+    Shorthand "object-shorthand" 0 "Expected property shorthand.";
+    Exponent "prefer-exponentiation-operator" 0 "Prefer `**` over `Math.pow`.";
+    Radix "radix" 0 "Missing radix parameter.";
+    AssignmentOp "operator-assignment" 0 "Use an assignment operator.";
+    NoElse "no-else-return" 0 "Unnecessary `else` after `return`.";
 }
 use Rule::*;
 impl Rule {
+    pub fn category(self) -> &'static str {
+        match self {
+            DecimalEscape | MisleadingClass | BackReference | UnusedLabel | ConstComparisons
+            | Recursive | Uninvoked | MisusedNew | ParameterProperty | Merging | EmptyExport
+            | Namespace | TripleSlash | AwaitPromise | UselessLength | StartsEnds | Debugger
+            | Eval | Unused | ConstAssign | FnAssign | ClassAssign | ImportAssign | Shadow
+            | SelfAssign | Nan | NegZero | Typeof | Condition | CondAssign | Direction
+            | DupeKeys | DupeCase | DupeElse | Sparse | Unreachable | AsyncExecutor | NewSymbol
+            | ObjCalls | Caller | Iterator | DeleteVar | UnsafeNegation | With | EmptyPattern
+            | EmptyStatic | EmptyClass | ControlRegex | UnneededEscape | RegExp | RequireYield
+            | UselessCatch | ExtraBool | RedundantRename | EmptyFile | CtorSuper | SuperOrder
+            | ClassDuplicate | UnusedField | CatchAssign | GlobalAssign | ConstantBinary
+            | Precision | Setter | Unassigned | Finally | Optional | UnusedExpression
+            | Irregular | ArrayArguments | ObjectComparison | CharAt | Sequence | ReplaceAll
+            | MatchAll | MinMax | PrecisionArg | InvalidFetch | InvalidRemove
+            | UnnecessaryAwait | SinglePromise | SetSize | EnumDup | AsConst | AssertChain
+            | GetterReturn | Thenable | FallbackSpread | UselessSpread | NewArray | DoubleBang
+            | ThisAlias | WrapperType | DupAttr | ReactKey | TestOnly | SkipTest | DoubleComp
+            | Erasing | MissingThrow => "correctness",
+            Console | Alert | Empty | Any | Var | Proto | NotNull | NoVoid | Increment
+            | Bitwise | Undefined | ParameterAssign | NoEqNull | DefaultCase | NoEmptyFn => {
+                "restriction"
+            }
+            PreferConst | FunctionConstructor | StringTemplate | Ternary | ReturnAssign
+            | NoLabels | ExtraSemi | NoContinue | NoScriptUrl | NoMultiAssign | NoNested
+            | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
+            | Exponent | AssignmentOp => "style",
+            SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
+            | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
+            | NoElse => "pedantic",
+            Undef => "nursery",
+            NoNew | NoConcat | NoBoolTernary => "suspicious",
+        }
+    }
+    pub fn fix_kind(self) -> &'static str {
+        match self {
+            Debugger => "fixable_suggestion",
+            Console => "conditional_suggestion",
+            ExtraBool => "conditional_safe_fix_or_suggestion",
+            Eq => "conditional_dangerous_fix",
+            RedundantRename | Namespace | EmptyExport | UnneededEscape | WrapperType
+            | DoubleBang | AsConst | PreferConst | NoReturn | Shorthand => "conditional_fix",
+            _ => "none",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         RULES[self as usize].1
     }
     pub fn parse(name: &str) -> Option<Self> {
         let name = name.strip_prefix("eslint/").unwrap_or(name);
+        if name == "no-new-object" {
+            return Some(NewObject);
+        }
         let normalized = name.replace("@typescript-eslint/", "typescript/");
         RULES
             .iter()
@@ -330,10 +402,10 @@ impl Checks<'_, '_> {
                 continue;
             }
             match s {
-                "debugger" if a != "(" => {
-                    self.warn(Debugger, f.span(i, i + 1 + usize::from(a == ";")))
+                "!" if a == "!" && !(f.ts && i > 0 && f.name(i - 1) && !f.newline(i)) => {
+                    self.boolean_cast(i)
                 }
-                "console" if matches!(a, "." | "?.") => self.warn(Console, f.span(i, i + 3)),
+                "debugger" if a != "(" => self.debugger(i),
                 "eval" if !matches!(p, "function" | "let" | "const" | "var") => self.one(Eval, i),
                 "..." => self.spread(i),
                 "get" if f.name(i + 1) && b == "(" && f.at(i + 3) == ")" && f.at(i + 4) == "{" => {
@@ -344,7 +416,7 @@ impl Checks<'_, '_> {
                 "alert" | "confirm" | "prompt" if a == "(" => self.one(Alert, i),
                 "var" => self.one(Var, i),
                 "void" if !f.ts || p != ":" => self.one(NoVoid, i),
-                "undefined" => self.one(Undefined, i),
+                "undefined" if !(a == "(" && f.at(f.after(i + 1)) == "{") => self.one(Undefined, i),
                 "++" | "--" => self.one(Increment, i),
                 "&" | "|" | "^" | "~" | "<<" | ">>" | ">>>" if !f.ts => {
                     self.one(Bitwise, i);
@@ -400,7 +472,7 @@ impl Checks<'_, '_> {
                     "Promise" if b == "(" && f.at(i + 3) == "async" => {
                         self.one(AsyncExecutor, i + 3)
                     }
-                    "Object" => self.one(NewObject, i + 1),
+
                     "Function" => self.one(FunctionConstructor, i + 1),
                     "String" | "Number" | "Boolean" => self.one(Wrapper, i + 1),
                     "Symbol" | "BigInt" => self.emit(
@@ -441,12 +513,6 @@ impl Checks<'_, '_> {
                         }
                     }
                 }
-                "Math" | "JSON" | "Reflect" | "Atomics" | "Intl" if a == "(" => self.emit(
-                    ObjCalls,
-                    f.span(i, f.after(i + 1)),
-                    format!("`{s}` is not a function and cannot be called"),
-                    None,
-                ),
                 "arguments" if a == "." && matches!(b, "caller" | "callee") => self.emit(
                     Caller,
                     f.t[i + 2].range(),
@@ -479,9 +545,7 @@ impl Checks<'_, '_> {
                         self.one(NotNull, i)
                     }
                 }
-                "as" if a == p && f.name(i + 1) && matches!(b, "," | "}") => {
-                    self.one(RedundantRename, i + 1)
-                }
+                "as" if a == p => self.redundant_name(i),
                 "test" | "it" | "describe"
                     if a == "." && matches!(b, "only" | "skip") && f.at(i + 3) == "(" =>
                 {
@@ -584,9 +648,22 @@ impl Checks<'_, '_> {
                     self.warn(Erasing, f.span(i.saturating_sub(1), i + 2))
                 }
                 ";" if p == ";" && f.at(i.wrapping_sub(2)) != "(" => self.one(ExtraSemi, i),
-                ":" if i > 0 && f.name(i - 1) => self.label(i),
+                ":" if i > 0 => {
+                    if p.trim_matches(['\'', '"']) == a {
+                        self.redundant_name(i)
+                    }
+                    if f.name(i - 1) {
+                        self.label(i)
+                    }
+                }
                 _ => {}
             }
+        }
+        if self.opts.levels[NoContinue as usize..]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.optional()
         }
         if has_declarations {
             self.declarations()
@@ -755,17 +832,9 @@ impl Checks<'_, '_> {
         let r = f.at(i + 1);
         let left = i - 1;
         let right = i + 1;
-        if matches!(op, "==" | "!=") {
-            let want = if op == "==" { "===" } else { "!==" };
-            let safe = f.prev(left) == "typeof" && f.t[right].kind == Kind::String
-                || f.t[left].kind == f.t[right].kind
-                    && matches!(f.t[left].kind, Kind::String | Kind::Number);
-            self.emit(
-                Eq,
-                f.t[i].range(),
-                format!("Expected '{want}' and instead saw '{op}'."),
-                safe.then_some((f.t[i].range(), want)),
-            );
+        if matches!(op, "==" | "!=" | "===" | "!==") {
+            self.constant_comparison(i);
+            self.equal_operator(i)
         }
         if l == "NaN" || r == "NaN" || r == "Number" && f.at(i + 2) == "." && f.at(i + 3) == "NaN" {
             let end = if r == "Number" && f.at(i + 3) == "NaN" {
@@ -933,21 +1002,11 @@ impl Checks<'_, '_> {
                 }
             }
             "if" | "while" if n < end => {
-                if f.at(n) == "!" && f.at(n + 1) == "!" {
-                    self.warn(ExtraBool, f.span(n, f.after(n + 2)))
-                }
                 let assign = f.until(n, end, &["="]);
                 if assign < end {
                     self.one(CondAssign, assign)
                 }
-                let k = if assign < end { assign + 1 } else { n };
-                if k + 1 == end
-                    && (matches!(f.at(k), "true" | "false" | "null")
-                        || matches!(f.t[k].kind, Kind::Number | Kind::String))
-                    && !(f.at(i) == "while" && f.at(k) == "true")
-                {
-                    self.warn(Condition, f.span(n, end))
-                }
+                self.condition(n, end, f.at(i) == "while");
                 if f.prev(i) == "else" && f.at(i.wrapping_sub(2)) == "}" {
                     let open = f.t[i - 2].pair;
                     if f.prev(open) == ")" {

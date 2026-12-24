@@ -22,6 +22,48 @@ impl Lines {
         (line, pos - self.starts[line - 1] + 1)
     }
 }
+/// Rule discovery lists only checks implemented by this binary. In particular,
+/// callers must be able to detect unsupported rules before running a project.
+pub(super) fn catalog() -> String {
+    let mut list = Vec::new();
+    for (rule, key, default, _) in RULES {
+        let (scope, value) = key.split_once('/').unwrap_or(("eslint", key));
+        let recommended = *default != 0;
+        let mut row = String::new();
+        write!(row,r#"{{"scope":"{scope}","value":"{value}","category":"{}","type_aware":false,"fix":"{}","default":{recommended},"recommended":{recommended}"#,rule.category(),rule.fix_kind()).unwrap();
+        if *key != "no-extra-semi" {
+            write!(
+                row,
+                r#","docs_url":"https://oxc.rs/docs/guide/usage/linter/rules/{scope}/{value}.html""#
+            )
+            .unwrap()
+        }
+        row.push('}');
+        list.push(row);
+    }
+    list.sort_unstable();
+    format!("[{}]", list.join(","))
+}
+
+fn escape(text: &str, property: bool) -> String {
+    let s = text
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    if property {
+        s.replace(':', "%3A").replace(',', "%2C")
+    } else {
+        s
+    }
+}
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
 pub(super) fn format(
     files: &[Report],
     opt: &Options,
@@ -37,6 +79,7 @@ pub(super) fn format(
     for file in files {
         let path = file.path.to_string_lossy();
         let loc = Lines::new(&file.src);
+        let mut header = false;
         for d in &file.findings {
             if opt.quiet && d.level == 1 {
                 continue;
@@ -67,6 +110,32 @@ pub(super) fn format(
                     write!(out,"{{\"span\":{{\"offset\":{},\"length\":{},\"line\":{line},\"column\":{column}}}}}",range.start,range.len()).unwrap();
                 }
                 out.push_str("]}");
+            } else if matches!(opt.format.as_str(), "github" | "stylish" | "unix") {
+                let (scope, short) = name.rsplit_once('/').unwrap_or(("eslint", name));
+                let code = format!("{scope}({short})");
+                match opt.format.as_str() {
+                    "github" => {
+                        let (last, end) = loc.loc(d.range.end);
+                        let message =
+                            escape(&format!("{path}:{line}:{column}: {}", d.message), false);
+                        writeln!(out,"::{severity} file={},line={line},endLine={last},col={column},endColumn={end},title={}::{message}",escape(&path,true),escape(&code,true)).unwrap()
+                    }
+                    "unix" => {
+                        let kind = if d.level == 2 { "Error" } else { "Warning" };
+                        writeln!(out, "{path}:{line}:{column}: {} [{kind}/{code}]", d.message)
+                            .unwrap()
+                    }
+                    _ => {
+                        if !header {
+                            let full = std::path::absolute(&file.path)
+                                .unwrap_or_else(|_| file.path.clone());
+                            writeln!(out, "\n{}", full.display()).unwrap();
+                            header = true
+                        }
+                        let location = format!("{line}:{column}");
+                        writeln!(out, "  {location:<5}  {severity}  {}  {code}", d.message).unwrap()
+                    }
+                }
             } else {
                 writeln!(
                     out,
@@ -86,6 +155,29 @@ pub(super) fn format(
         + opt.plugin.enabled();
     if opt.json {
         writeln!(out,"],\"number_of_files\":{total},\"number_of_rules\":{enabled},\"threads_count\":{threads}}}").unwrap()
+    } else if opt.format == "unix" {
+        if count > 0 {
+            writeln!(out, "\n{count} problem{}", plural(count)).unwrap()
+        }
+    } else if opt.format == "stylish" {
+        if count > 0 {
+            writeln!(
+                out,
+                "\n✖ {count} problem{} ({errors} error{}, {warnings} warning{})",
+                plural(count),
+                plural(errors),
+                plural(warnings)
+            )
+            .unwrap()
+        }
+    } else if opt.format == "github" {
+        writeln!(
+            out,
+            "\nFound {warnings} warning{} and {errors} error{}.",
+            plural(warnings),
+            plural(errors)
+        )
+        .unwrap()
     } else {
         writeln!(
             out,

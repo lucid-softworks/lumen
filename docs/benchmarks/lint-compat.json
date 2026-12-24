@@ -1,0 +1,1528 @@
+{
+  "additional": [
+    "eslint/no-extra-semi"
+  ],
+  "lumen": "lumen 0.1.13",
+  "missing": [
+    "eslint/accessor-pairs",
+    "eslint/array-callback-return",
+    "eslint/arrow-body-style",
+    "eslint/block-scoped-var",
+    "eslint/capitalized-comments",
+    "eslint/class-methods-use-this",
+    "eslint/complexity",
+    "eslint/curly",
+    "eslint/func-name-matching",
+    "eslint/func-names",
+    "eslint/func-style",
+    "eslint/grouped-accessor-pairs",
+    "eslint/guard-for-in",
+    "eslint/id-denylist",
+    "eslint/id-length",
+    "eslint/id-match",
+    "eslint/init-declarations",
+    "eslint/logical-assignment-operators",
+    "eslint/max-classes-per-file",
+    "eslint/max-depth",
+    "eslint/max-lines",
+    "eslint/max-lines-per-function",
+    "eslint/max-nested-callbacks",
+    "eslint/max-statements",
+    "eslint/new-cap",
+    "eslint/no-await-in-loop",
+    "eslint/no-case-declarations",
+    "eslint/no-div-regex",
+    "eslint/no-extend-native",
+    "eslint/no-extra-bind",
+    "eslint/no-extra-label",
+    "eslint/no-implicit-coercion",
+    "eslint/no-implicit-globals",
+    "eslint/no-implied-eval",
+    "eslint/no-inline-comments",
+    "eslint/no-inner-declarations",
+    "eslint/no-label-var",
+    "eslint/no-lone-blocks",
+    "eslint/no-lonely-if",
+    "eslint/no-loop-func",
+    "eslint/no-magic-numbers",
+    "eslint/no-multi-str",
+    "eslint/no-negated-condition",
+    "eslint/no-promise-executor-return",
+    "eslint/no-redeclare",
+    "eslint/no-regex-spaces",
+    "eslint/no-restricted-exports",
+    "eslint/no-restricted-globals",
+    "eslint/no-restricted-imports",
+    "eslint/no-restricted-properties",
+    "eslint/no-sequences",
+    "eslint/no-shadow",
+    "eslint/no-underscore-dangle",
+    "eslint/no-unexpected-multiline",
+    "eslint/no-unmodified-loop-condition",
+    "eslint/no-unreachable-loop",
+    "eslint/no-use-before-define",
+    "eslint/no-useless-assignment",
+    "eslint/no-useless-call",
+    "eslint/no-useless-computed-key",
+    "eslint/no-useless-constructor",
+    "eslint/no-warning-comments",
+    "eslint/one-var",
+    "eslint/prefer-arrow-callback",
+    "eslint/prefer-destructuring",
+    "eslint/prefer-named-capture-group",
+    "eslint/prefer-numeric-literals",
+    "eslint/prefer-object-has-own",
+    "eslint/prefer-object-spread",
+    "eslint/prefer-promise-reject-errors",
+    "eslint/prefer-regex-literals",
+    "eslint/prefer-rest-params",
+    "eslint/prefer-spread",
+    "eslint/prefer-template",
+    "eslint/preserve-caught-error",
+    "eslint/require-await",
+    "eslint/require-unicode-regexp",
+    "eslint/sort-imports",
+    "eslint/sort-keys",
+    "eslint/sort-vars",
+    "eslint/symbol-description",
+    "eslint/unicode-bom",
+    "eslint/vars-on-top",
+    "eslint/yoda",
+    "import/consistent-type-specifier-style",
+    "import/default",
+    "import/export",
+    "import/exports-last",
+    "import/extensions",
+    "import/first",
+    "import/group-exports",
+    "import/max-dependencies",
+    "import/named",
+    "import/namespace",
+    "import/newline-after-import",
+    "import/no-absolute-path",
+    "import/no-amd",
+    "import/no-anonymous-default-export",
+    "import/no-commonjs",
+    "import/no-cycle",
+    "import/no-default-export",
+    "import/no-duplicates",
+    "import/no-dynamic-require",
+    "import/no-empty-named-blocks",
+    "import/no-mutable-exports",
+    "import/no-named-as-default",
+    "import/no-named-as-default-member",
+    "import/no-named-default",
+    "import/no-named-export",
+    "import/no-namespace",
+    "import/no-nodejs-modules",
+    "import/no-relative-parent-imports",
+    "import/no-self-import",
+    "import/no-unassigned-import",
+    "import/no-webpack-loader-syntax",
+    "import/prefer-default-export",
+    "import/unambiguous",
+    "jest/consistent-test-it",
+    "jest/expect-expect",
+    "jest/max-expects",
+    "jest/max-nested-describe",
+    "jest/no-alias-methods",
+    "jest/no-commented-out-tests",
+    "jest/no-conditional-expect",
+    "jest/no-conditional-in-test",
+    "jest/no-confusing-set-timeout",
+    "jest/no-deprecated-functions",
+    "jest/no-done-callback",
+    "jest/no-duplicate-hooks",
+    "jest/no-export",
+    "jest/no-hooks",
+    "jest/no-identical-title",
+    "jest/no-interpolation-in-snapshots",
+    "jest/no-jasmine-globals",
+    "jest/no-large-snapshots",
+    "jest/no-mocks-import",
+    "jest/no-restricted-jest-methods",
+    "jest/no-restricted-matchers",
+    "jest/no-standalone-expect",
+    "jest/no-test-prefixes",
+    "jest/no-test-return-statement",
+    "jest/no-unneeded-async-expect-function",
+    "jest/no-untyped-mock-factory",
+    "jest/padding-around-after-all-blocks",
+    "jest/padding-around-after-each-blocks",
+    "jest/padding-around-all",
+    "jest/padding-around-before-all-blocks",
+    "jest/padding-around-before-each-blocks",
+    "jest/padding-around-describe-blocks",
+    "jest/padding-around-expect-groups",
+    "jest/padding-around-test-blocks",
+    "jest/prefer-called-with",
+    "jest/prefer-comparison-matcher",
+    "jest/prefer-each",
+    "jest/prefer-ending-with-an-expect",
+    "jest/prefer-equality-matcher",
+    "jest/prefer-expect-assertions",
+    "jest/prefer-expect-resolves",
+    "jest/prefer-hooks-in-order",
+    "jest/prefer-hooks-on-top",
+    "jest/prefer-importing-jest-globals",
+    "jest/prefer-jest-mocked",
+    "jest/prefer-lowercase-title",
+    "jest/prefer-mock-promise-shorthand",
+    "jest/prefer-mock-return-shorthand",
+    "jest/prefer-snapshot-hint",
+    "jest/prefer-spy-on",
+    "jest/prefer-strict-equal",
+    "jest/prefer-to-be",
+    "jest/prefer-to-contain",
+    "jest/prefer-to-have-been-called",
+    "jest/prefer-to-have-been-called-times",
+    "jest/prefer-to-have-length",
+    "jest/prefer-todo",
+    "jest/require-hook",
+    "jest/require-to-throw-message",
+    "jest/require-top-level-describe",
+    "jest/valid-describe-callback",
+    "jest/valid-expect",
+    "jest/valid-expect-in-promise",
+    "jest/valid-title",
+    "jsdoc/check-access",
+    "jsdoc/check-property-names",
+    "jsdoc/check-tag-names",
+    "jsdoc/empty-tags",
+    "jsdoc/implements-on-classes",
+    "jsdoc/no-bad-blocks",
+    "jsdoc/no-blank-blocks",
+    "jsdoc/no-defaults",
+    "jsdoc/require-asterisk-prefix",
+    "jsdoc/require-hyphen-before-param-description",
+    "jsdoc/require-param",
+    "jsdoc/require-param-description",
+    "jsdoc/require-param-name",
+    "jsdoc/require-param-type",
+    "jsdoc/require-property",
+    "jsdoc/require-property-description",
+    "jsdoc/require-property-name",
+    "jsdoc/require-property-type",
+    "jsdoc/require-returns",
+    "jsdoc/require-returns-description",
+    "jsdoc/require-returns-type",
+    "jsdoc/require-template-description",
+    "jsdoc/require-throws-description",
+    "jsdoc/require-throws-type",
+    "jsdoc/require-yields",
+    "jsdoc/require-yields-description",
+    "jsdoc/require-yields-type",
+    "jsx_a11y/alt-text",
+    "jsx_a11y/anchor-ambiguous-text",
+    "jsx_a11y/anchor-has-content",
+    "jsx_a11y/anchor-is-valid",
+    "jsx_a11y/aria-activedescendant-has-tabindex",
+    "jsx_a11y/aria-props",
+    "jsx_a11y/aria-proptypes",
+    "jsx_a11y/aria-role",
+    "jsx_a11y/aria-unsupported-elements",
+    "jsx_a11y/autocomplete-valid",
+    "jsx_a11y/click-events-have-key-events",
+    "jsx_a11y/control-has-associated-label",
+    "jsx_a11y/heading-has-content",
+    "jsx_a11y/html-has-lang",
+    "jsx_a11y/iframe-has-title",
+    "jsx_a11y/img-redundant-alt",
+    "jsx_a11y/interactive-supports-focus",
+    "jsx_a11y/label-has-associated-control",
+    "jsx_a11y/lang",
+    "jsx_a11y/media-has-caption",
+    "jsx_a11y/mouse-events-have-key-events",
+    "jsx_a11y/no-access-key",
+    "jsx_a11y/no-aria-hidden-on-focusable",
+    "jsx_a11y/no-autofocus",
+    "jsx_a11y/no-distracting-elements",
+    "jsx_a11y/no-interactive-element-to-noninteractive-role",
+    "jsx_a11y/no-noninteractive-element-interactions",
+    "jsx_a11y/no-noninteractive-element-to-interactive-role",
+    "jsx_a11y/no-noninteractive-tabindex",
+    "jsx_a11y/no-redundant-roles",
+    "jsx_a11y/no-static-element-interactions",
+    "jsx_a11y/prefer-tag-over-role",
+    "jsx_a11y/role-has-required-aria-props",
+    "jsx_a11y/role-supports-aria-props",
+    "jsx_a11y/scope",
+    "jsx_a11y/tabindex-no-positive",
+    "nextjs/google-font-display",
+    "nextjs/google-font-preconnect",
+    "nextjs/inline-script-id",
+    "nextjs/next-script-for-ga",
+    "nextjs/no-assign-module-variable",
+    "nextjs/no-async-client-component",
+    "nextjs/no-before-interactive-script-outside-document",
+    "nextjs/no-css-tags",
+    "nextjs/no-document-import-in-page",
+    "nextjs/no-duplicate-head",
+    "nextjs/no-head-element",
+    "nextjs/no-head-import-in-document",
+    "nextjs/no-html-link-for-pages",
+    "nextjs/no-img-element",
+    "nextjs/no-page-custom-font",
+    "nextjs/no-script-component-in-head",
+    "nextjs/no-styled-jsx-in-document",
+    "nextjs/no-sync-scripts",
+    "nextjs/no-title-in-document-head",
+    "nextjs/no-typos",
+    "nextjs/no-unwanted-polyfillio",
+    "node/callback-return",
+    "node/exports-style",
+    "node/global-require",
+    "node/handle-callback-err",
+    "node/no-exports-assign",
+    "node/no-mixed-requires",
+    "node/no-new-require",
+    "node/no-path-concat",
+    "node/no-process-env",
+    "node/no-sync",
+    "node/no-top-level-await",
+    "oxc/approx-constant",
+    "oxc/bad-bitwise-operator",
+    "oxc/branches-sharing-code",
+    "oxc/misrefactored-assign-op",
+    "oxc/no-accumulating-spread",
+    "oxc/no-async-await",
+    "oxc/no-async-endpoint-handlers",
+    "oxc/no-barrel-file",
+    "oxc/no-const-enum",
+    "oxc/no-map-spread",
+    "oxc/no-optional-chaining",
+    "oxc/no-rest-spread-properties",
+    "oxc/no-this-in-exported-function",
+    "promise/always-return",
+    "promise/avoid-new",
+    "promise/catch-or-return",
+    "promise/no-callback-in-promise",
+    "promise/no-multiple-resolved",
+    "promise/no-nesting",
+    "promise/no-new-statics",
+    "promise/no-promise-in-callback",
+    "promise/no-return-in-finally",
+    "promise/no-return-wrap",
+    "promise/param-names",
+    "promise/prefer-await-to-callbacks",
+    "promise/prefer-await-to-then",
+    "promise/prefer-catch",
+    "promise/spec-only",
+    "promise/valid-params",
+    "react/button-has-type",
+    "react/capitalized-calls",
+    "react/checked-requires-onchange-or-readonly",
+    "react/display-name",
+    "react/error-boundaries",
+    "react/exhaustive-deps",
+    "react/exhaustive-effect-dependencies",
+    "react/forbid-component-props",
+    "react/forbid-dom-props",
+    "react/forbid-elements",
+    "react/forward-ref-uses-ref",
+    "react/function-component-definition",
+    "react/globals",
+    "react/hook-use-state",
+    "react/hooks",
+    "react/iframe-missing-sandbox",
+    "react/immutability",
+    "react/incompatible-library",
+    "react/invariant",
+    "react/jsx-boolean-value",
+    "react/jsx-curly-brace-presence",
+    "react/jsx-filename-extension",
+    "react/jsx-fragments",
+    "react/jsx-handler-names",
+    "react/jsx-max-depth",
+    "react/jsx-no-comment-textnodes",
+    "react/jsx-no-constructed-context-values",
+    "react/jsx-no-literals",
+    "react/jsx-no-script-url",
+    "react/jsx-no-target-blank",
+    "react/jsx-no-undef",
+    "react/jsx-no-useless-fragment",
+    "react/jsx-pascal-case",
+    "react/jsx-props-no-spread-multi",
+    "react/jsx-props-no-spreading",
+    "react/memo-dependencies",
+    "react/no-array-index-key",
+    "react/no-children-prop",
+    "react/no-clone-element",
+    "react/no-danger",
+    "react/no-danger-with-children",
+    "react/no-deriving-state-in-effects",
+    "react/no-did-mount-set-state",
+    "react/no-did-update-set-state",
+    "react/no-direct-mutation-state",
+    "react/no-find-dom-node",
+    "react/no-is-mounted",
+    "react/no-multi-comp",
+    "react/no-namespace",
+    "react/no-object-type-as-default-prop",
+    "react/no-react-children",
+    "react/no-redundant-should-component-update",
+    "react/no-render-return-value",
+    "react/no-set-state",
+    "react/no-string-refs",
+    "react/no-this-in-sfc",
+    "react/no-unescaped-entities",
+    "react/no-unknown-property",
+    "react/no-unsafe",
+    "react/no-unstable-nested-components",
+    "react/no-will-update-set-state",
+    "react/only-export-components",
+    "react/prefer-es6-class",
+    "react/prefer-function-component",
+    "react/preserve-manual-memoization",
+    "react/purity",
+    "react/react-in-jsx-scope",
+    "react/refs",
+    "react/require-render-return",
+    "react/rule-suppression",
+    "react/rules-of-hooks",
+    "react/self-closing-comp",
+    "react/set-state-in-effect",
+    "react/set-state-in-render",
+    "react/state-in-constructor",
+    "react/static-components",
+    "react/style-prop-object",
+    "react/syntax",
+    "react/todo",
+    "react/unsupported-syntax",
+    "react/use-memo",
+    "react/void-dom-elements-no-children",
+    "react/void-use-memo",
+    "react_perf/jsx-no-jsx-as-prop",
+    "react_perf/jsx-no-new-array-as-prop",
+    "react_perf/jsx-no-new-function-as-prop",
+    "react_perf/jsx-no-new-object-as-prop",
+    "typescript/adjacent-overload-signatures",
+    "typescript/array-type",
+    "typescript/await-thenable",
+    "typescript/ban-tslint-comment",
+    "typescript/ban-types",
+    "typescript/class-literal-property-style",
+    "typescript/consistent-generic-constructors",
+    "typescript/consistent-indexed-object-style",
+    "typescript/consistent-return",
+    "typescript/consistent-type-assertions",
+    "typescript/consistent-type-definitions",
+    "typescript/consistent-type-exports",
+    "typescript/consistent-type-imports",
+    "typescript/dot-notation",
+    "typescript/explicit-function-return-type",
+    "typescript/explicit-member-accessibility",
+    "typescript/explicit-module-boundary-types",
+    "typescript/method-signature-style",
+    "typescript/no-array-delete",
+    "typescript/no-base-to-string",
+    "typescript/no-confusing-non-null-assertion",
+    "typescript/no-confusing-void-expression",
+    "typescript/no-deprecated",
+    "typescript/no-duplicate-type-constituents",
+    "typescript/no-dynamic-delete",
+    "typescript/no-empty-interface",
+    "typescript/no-empty-object-type",
+    "typescript/no-extraneous-class",
+    "typescript/no-floating-promises",
+    "typescript/no-for-in-array",
+    "typescript/no-generated-empty-object-type",
+    "typescript/no-implied-eval",
+    "typescript/no-import-type-side-effects",
+    "typescript/no-inferrable-types",
+    "typescript/no-invalid-void-type",
+    "typescript/no-meaningless-void-operator",
+    "typescript/no-misused-promises",
+    "typescript/no-misused-spread",
+    "typescript/no-mixed-enums",
+    "typescript/no-namespace",
+    "typescript/no-non-null-asserted-nullish-coalescing",
+    "typescript/no-redundant-type-constituents",
+    "typescript/no-require-imports",
+    "typescript/no-restricted-types",
+    "typescript/no-unnecessary-boolean-literal-compare",
+    "typescript/no-unnecessary-condition",
+    "typescript/no-unnecessary-qualifier",
+    "typescript/no-unnecessary-template-expression",
+    "typescript/no-unnecessary-type-arguments",
+    "typescript/no-unnecessary-type-assertion",
+    "typescript/no-unnecessary-type-constraint",
+    "typescript/no-unnecessary-type-conversion",
+    "typescript/no-unnecessary-type-parameters",
+    "typescript/no-unsafe-argument",
+    "typescript/no-unsafe-assignment",
+    "typescript/no-unsafe-call",
+    "typescript/no-unsafe-class-instance-assignment",
+    "typescript/no-unsafe-enum-assignment",
+    "typescript/no-unsafe-enum-comparison",
+    "typescript/no-unsafe-function-type",
+    "typescript/no-unsafe-member-access",
+    "typescript/no-unsafe-return",
+    "typescript/no-unsafe-type-assertion",
+    "typescript/no-unsafe-unary-minus",
+    "typescript/no-useless-default-assignment",
+    "typescript/no-var-requires",
+    "typescript/non-nullable-type-assertion-style",
+    "typescript/only-throw-error",
+    "typescript/parameter-properties",
+    "typescript/prefer-enum-initializers",
+    "typescript/prefer-find",
+    "typescript/prefer-for-of",
+    "typescript/prefer-function-type",
+    "typescript/prefer-includes",
+    "typescript/prefer-literal-enum-member",
+    "typescript/prefer-nullish-coalescing",
+    "typescript/prefer-optional-chain",
+    "typescript/prefer-promise-reject-errors",
+    "typescript/prefer-readonly",
+    "typescript/prefer-readonly-parameter-types",
+    "typescript/prefer-reduce-type-parameter",
+    "typescript/prefer-regexp-exec",
+    "typescript/prefer-return-this-type",
+    "typescript/prefer-string-starts-ends-with",
+    "typescript/prefer-ts-expect-error",
+    "typescript/promise-function-async",
+    "typescript/related-getter-setter-pairs",
+    "typescript/require-array-sort-compare",
+    "typescript/require-await",
+    "typescript/restrict-plus-operands",
+    "typescript/restrict-template-expressions",
+    "typescript/return-await",
+    "typescript/strict-boolean-expressions",
+    "typescript/strict-void-return",
+    "typescript/switch-exhaustiveness-check",
+    "typescript/unbound-method",
+    "typescript/unified-signatures",
+    "typescript/use-unknown-in-catch-callback-variable",
+    "unicorn/catch-error-name",
+    "unicorn/consistent-assert",
+    "unicorn/consistent-date-clone",
+    "unicorn/consistent-empty-array-spread",
+    "unicorn/consistent-existence-index-check",
+    "unicorn/consistent-function-scoping",
+    "unicorn/consistent-template-literal-escape",
+    "unicorn/custom-error-definition",
+    "unicorn/empty-brace-spaces",
+    "unicorn/error-message",
+    "unicorn/escape-case",
+    "unicorn/explicit-length-check",
+    "unicorn/explicit-timer-delay",
+    "unicorn/filename-case",
+    "unicorn/import-style",
+    "unicorn/max-nested-calls",
+    "unicorn/new-for-builtins",
+    "unicorn/no-abusive-eslint-disable",
+    "unicorn/no-accessor-recursion",
+    "unicorn/no-anonymous-default-export",
+    "unicorn/no-array-callback-reference",
+    "unicorn/no-array-fill-with-reference-type",
+    "unicorn/no-array-for-each",
+    "unicorn/no-array-method-this-argument",
+    "unicorn/no-array-reduce",
+    "unicorn/no-array-reverse",
+    "unicorn/no-array-sort",
+    "unicorn/no-await-expression-member",
+    "unicorn/no-confusing-array-with",
+    "unicorn/no-console-spaces",
+    "unicorn/no-document-cookie",
+    "unicorn/no-hex-escape",
+    "unicorn/no-immediate-mutation",
+    "unicorn/no-instanceof-array",
+    "unicorn/no-instanceof-builtins",
+    "unicorn/no-length-as-slice-end",
+    "unicorn/no-lonely-if",
+    "unicorn/no-magic-array-flat-depth",
+    "unicorn/no-negated-condition",
+    "unicorn/no-negation-in-equality-check",
+    "unicorn/no-nested-ternary",
+    "unicorn/no-new-buffer",
+    "unicorn/no-null",
+    "unicorn/no-object-as-default-parameter",
+    "unicorn/no-process-exit",
+    "unicorn/no-static-only-class",
+    "unicorn/no-this-assignment",
+    "unicorn/no-typeof-undefined",
+    "unicorn/no-unnecessary-array-flat-depth",
+    "unicorn/no-unnecessary-array-splice-count",
+    "unicorn/no-unnecessary-slice-end",
+    "unicorn/no-unreadable-array-destructuring",
+    "unicorn/no-unreadable-iife",
+    "unicorn/no-useless-collection-argument",
+    "unicorn/no-useless-error-capture-stack-trace",
+    "unicorn/no-useless-iterator-to-array",
+    "unicorn/no-useless-promise-resolve-reject",
+    "unicorn/no-useless-switch-case",
+    "unicorn/no-useless-undefined",
+    "unicorn/no-zero-fractions",
+    "unicorn/number-literal-case",
+    "unicorn/numeric-separators-style",
+    "unicorn/prefer-add-event-listener",
+    "unicorn/prefer-array-find",
+    "unicorn/prefer-array-flat",
+    "unicorn/prefer-array-flat-map",
+    "unicorn/prefer-array-index-of",
+    "unicorn/prefer-array-some",
+    "unicorn/prefer-at",
+    "unicorn/prefer-bigint-literals",
+    "unicorn/prefer-blob-reading-methods",
+    "unicorn/prefer-class-fields",
+    "unicorn/prefer-classlist-toggle",
+    "unicorn/prefer-code-point",
+    "unicorn/prefer-date-now",
+    "unicorn/prefer-default-parameters",
+    "unicorn/prefer-dom-node-append",
+    "unicorn/prefer-dom-node-dataset",
+    "unicorn/prefer-dom-node-remove",
+    "unicorn/prefer-dom-node-text-content",
+    "unicorn/prefer-event-target",
+    "unicorn/prefer-export-from",
+    "unicorn/prefer-global-this",
+    "unicorn/prefer-import-meta-properties",
+    "unicorn/prefer-includes",
+    "unicorn/prefer-keyboard-event-key",
+    "unicorn/prefer-logical-operator-over-ternary",
+    "unicorn/prefer-math-min-max",
+    "unicorn/prefer-math-trunc",
+    "unicorn/prefer-modern-dom-apis",
+    "unicorn/prefer-modern-math-apis",
+    "unicorn/prefer-module",
+    "unicorn/prefer-native-coercion-functions",
+    "unicorn/prefer-negative-index",
+    "unicorn/prefer-node-protocol",
+    "unicorn/prefer-number-coercion",
+    "unicorn/prefer-number-properties",
+    "unicorn/prefer-object-from-entries",
+    "unicorn/prefer-optional-catch-binding",
+    "unicorn/prefer-prototype-methods",
+    "unicorn/prefer-query-selector",
+    "unicorn/prefer-reflect-apply",
+    "unicorn/prefer-regexp-test",
+    "unicorn/prefer-response-static-json",
+    "unicorn/prefer-set-has",
+    "unicorn/prefer-single-call",
+    "unicorn/prefer-spread",
+    "unicorn/prefer-string-raw",
+    "unicorn/prefer-string-replace-all",
+    "unicorn/prefer-string-slice",
+    "unicorn/prefer-string-trim-start-end",
+    "unicorn/prefer-structured-clone",
+    "unicorn/prefer-ternary",
+    "unicorn/prefer-top-level-await",
+    "unicorn/prefer-type-error",
+    "unicorn/relative-url-style",
+    "unicorn/require-array-join-separator",
+    "unicorn/require-module-attributes",
+    "unicorn/require-module-specifiers",
+    "unicorn/require-number-to-fixed-digits-argument",
+    "unicorn/require-post-message-target-origin",
+    "unicorn/switch-case-braces",
+    "unicorn/switch-case-break-position",
+    "unicorn/text-encoding-identifier-case",
+    "unicorn/throw-new-error",
+    "vitest/consistent-each-for",
+    "vitest/consistent-test-filename",
+    "vitest/consistent-test-it",
+    "vitest/consistent-vitest-vi",
+    "vitest/expect-expect",
+    "vitest/hoisted-apis-on-top",
+    "vitest/max-expects",
+    "vitest/max-nested-describe",
+    "vitest/no-alias-methods",
+    "vitest/no-commented-out-tests",
+    "vitest/no-conditional-expect",
+    "vitest/no-conditional-in-test",
+    "vitest/no-conditional-tests",
+    "vitest/no-disabled-tests",
+    "vitest/no-duplicate-hooks",
+    "vitest/no-focused-tests",
+    "vitest/no-hooks",
+    "vitest/no-identical-title",
+    "vitest/no-import-node-test",
+    "vitest/no-importing-vitest-globals",
+    "vitest/no-interpolation-in-snapshots",
+    "vitest/no-large-snapshots",
+    "vitest/no-mocks-import",
+    "vitest/no-restricted-matchers",
+    "vitest/no-restricted-vi-methods",
+    "vitest/no-standalone-expect",
+    "vitest/no-test-prefixes",
+    "vitest/no-test-return-statement",
+    "vitest/no-unneeded-async-expect-function",
+    "vitest/padding-around-after-all-blocks",
+    "vitest/padding-around-after-each-blocks",
+    "vitest/padding-around-all",
+    "vitest/padding-around-before-all-blocks",
+    "vitest/padding-around-before-each-blocks",
+    "vitest/padding-around-describe-blocks",
+    "vitest/padding-around-expect-groups",
+    "vitest/padding-around-test-blocks",
+    "vitest/prefer-called-exactly-once-with",
+    "vitest/prefer-called-once",
+    "vitest/prefer-called-times",
+    "vitest/prefer-called-with",
+    "vitest/prefer-comparison-matcher",
+    "vitest/prefer-describe-function-title",
+    "vitest/prefer-each",
+    "vitest/prefer-equality-matcher",
+    "vitest/prefer-expect-assertions",
+    "vitest/prefer-expect-resolves",
+    "vitest/prefer-expect-type-of",
+    "vitest/prefer-hooks-in-order",
+    "vitest/prefer-hooks-on-top",
+    "vitest/prefer-import-in-mock",
+    "vitest/prefer-importing-vitest-globals",
+    "vitest/prefer-lowercase-title",
+    "vitest/prefer-mock-promise-shorthand",
+    "vitest/prefer-mock-return-shorthand",
+    "vitest/prefer-snapshot-hint",
+    "vitest/prefer-spy-on",
+    "vitest/prefer-strict-boolean-matchers",
+    "vitest/prefer-strict-equal",
+    "vitest/prefer-to-be",
+    "vitest/prefer-to-be-falsy",
+    "vitest/prefer-to-be-object",
+    "vitest/prefer-to-be-truthy",
+    "vitest/prefer-to-contain",
+    "vitest/prefer-to-have-been-called-times",
+    "vitest/prefer-to-have-length",
+    "vitest/prefer-todo",
+    "vitest/require-awaited-expect-poll",
+    "vitest/require-hook",
+    "vitest/require-local-test-context-for-concurrent-snapshots",
+    "vitest/require-mock-type-parameters",
+    "vitest/require-test-timeout",
+    "vitest/require-to-throw-message",
+    "vitest/require-top-level-describe",
+    "vitest/valid-describe-callback",
+    "vitest/valid-expect",
+    "vitest/valid-expect-in-promise",
+    "vitest/valid-title",
+    "vitest/warn-todo",
+    "vue/component-definition-name-casing",
+    "vue/define-emits-declaration",
+    "vue/define-props-declaration",
+    "vue/define-props-destructuring",
+    "vue/max-props",
+    "vue/next-tick-style",
+    "vue/no-arrow-functions-in-watch",
+    "vue/no-async-in-computed-properties",
+    "vue/no-computed-properties-in-data",
+    "vue/no-deprecated-data-object-declaration",
+    "vue/no-deprecated-delete-set",
+    "vue/no-deprecated-destroyed-lifecycle",
+    "vue/no-deprecated-events-api",
+    "vue/no-deprecated-model-definition",
+    "vue/no-deprecated-props-default-this",
+    "vue/no-deprecated-vue-config-keycodes",
+    "vue/no-dupe-keys",
+    "vue/no-export-in-script-setup",
+    "vue/no-expose-after-await",
+    "vue/no-import-compiler-macros",
+    "vue/no-lifecycle-after-await",
+    "vue/no-multiple-slot-args",
+    "vue/no-required-prop-with-default",
+    "vue/no-reserved-component-names",
+    "vue/no-reserved-keys",
+    "vue/no-reserved-props",
+    "vue/no-shared-component-data",
+    "vue/no-side-effects-in-computed-properties",
+    "vue/no-this-in-before-route-enter",
+    "vue/no-watch-after-await",
+    "vue/prefer-import-from-vue",
+    "vue/prop-name-casing",
+    "vue/require-default-export",
+    "vue/require-default-prop",
+    "vue/require-direct-export",
+    "vue/require-prop-type-constructor",
+    "vue/require-prop-types",
+    "vue/require-render-return",
+    "vue/require-slots-as-functions",
+    "vue/require-typed-ref",
+    "vue/return-in-computed-property",
+    "vue/return-in-emits-validator",
+    "vue/valid-define-emits",
+    "vue/valid-define-options",
+    "vue/valid-define-props",
+    "vue/valid-next-tick"
+  ],
+  "oxlint": "Version: 1.99.0",
+  "registered": 889,
+  "source": "38bae28997efb0ef6d2ff05526a43d10428213e3",
+  "tested": {
+    "eslint/constructor-super": {
+      "diagnostic_different": 35,
+      "diagnostic_equal": 52
+    },
+    "eslint/default-case": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 7,
+      "skipped_dynamic_or_configured": 8
+    },
+    "eslint/default-case-last": {
+      "diagnostic_equal": 37
+    },
+    "eslint/default-param-last": {
+      "diagnostic_equal": 36,
+      "skipped_reference_parse_or_other": 58
+    },
+    "eslint/eqeqeq": {
+      "diagnostic_equal": 10,
+      "fix_different": 1,
+      "fix_equal": 6,
+      "skipped_dynamic_or_configured": 29
+    },
+    "eslint/for-direction": {
+      "diagnostic_different": 7,
+      "diagnostic_equal": 64,
+      "fix_different": 2,
+      "fix_equal": 12
+    },
+    "eslint/getter-return": {
+      "diagnostic_different": 17,
+      "diagnostic_equal": 55,
+      "skipped_dynamic_or_configured": 23,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/max-params": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 17,
+      "skipped_dynamic_or_configured": 46,
+      "skipped_reference_parse_or_other": 10
+    },
+    "eslint/no-alert": {
+      "diagnostic_different": 30,
+      "diagnostic_equal": 9
+    },
+    "eslint/no-array-constructor": {
+      "diagnostic_different": 32,
+      "diagnostic_equal": 26,
+      "skipped_dynamic_or_configured": 30,
+      "skipped_reference_parse_or_other": 6
+    },
+    "eslint/no-async-promise-executor": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 7,
+      "skipped_reference_parse_or_other": 2
+    },
+    "eslint/no-bitwise": {
+      "diagnostic_different": 14,
+      "diagnostic_equal": 10,
+      "skipped_dynamic_or_configured": 4
+    },
+    "eslint/no-caller": {
+      "diagnostic_equal": 6
+    },
+    "eslint/no-class-assign": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 23
+    },
+    "eslint/no-compare-neg-zero": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 64,
+      "fix_different": 23,
+      "fix_equal": 3,
+      "skipped_reference_parse_or_other": 5
+    },
+    "eslint/no-cond-assign": {
+      "diagnostic_different": 3,
+      "diagnostic_equal": 21,
+      "skipped_dynamic_or_configured": 35
+    },
+    "eslint/no-console": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 12,
+      "fix_equal": 34,
+      "skipped_dynamic_or_configured": 24
+    },
+    "eslint/no-const-assign": {
+      "diagnostic_different": 6,
+      "diagnostic_equal": 33,
+      "skipped_reference_parse_or_other": 8
+    },
+    "eslint/no-constant-binary-expression": {
+      "diagnostic_different": 22,
+      "diagnostic_equal": 240
+    },
+    "eslint/no-constant-condition": {
+      "diagnostic_different": 99,
+      "diagnostic_equal": 181,
+      "skipped_dynamic_or_configured": 26
+    },
+    "eslint/no-constructor-return": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 18
+    },
+    "eslint/no-continue": {
+      "diagnostic_equal": 6
+    },
+    "eslint/no-control-regex": {
+      "diagnostic_different": 47,
+      "diagnostic_equal": 70,
+      "skipped_dynamic_or_configured": 14,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-debugger": {
+      "diagnostic_equal": 2,
+      "fix_equal": 9
+    },
+    "eslint/no-delete-var": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 3
+    },
+    "eslint/no-dupe-class-members": {
+      "diagnostic_different": 33,
+      "diagnostic_equal": 46,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-dupe-else-if": {
+      "diagnostic_different": 41,
+      "diagnostic_equal": 48
+    },
+    "eslint/no-dupe-keys": {
+      "diagnostic_different": 35,
+      "diagnostic_equal": 35
+    },
+    "eslint/no-duplicate-case": {
+      "diagnostic_different": 15,
+      "diagnostic_equal": 17
+    },
+    "eslint/no-duplicate-imports": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 14,
+      "skipped_dynamic_or_configured": 77,
+      "skipped_reference_parse_or_other": 17
+    },
+    "eslint/no-else-return": {
+      "diagnostic_different": 20,
+      "diagnostic_equal": 63,
+      "fix_different": 38,
+      "fix_equal": 3,
+      "skipped_dynamic_or_configured": 15
+    },
+    "eslint/no-empty": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 20,
+      "fix_different": 24,
+      "skipped_dynamic_or_configured": 9
+    },
+    "eslint/no-empty-character-class": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 33
+    },
+    "eslint/no-empty-function": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 10,
+      "fix_different": 13,
+      "fix_equal": 3,
+      "skipped_dynamic_or_configured": 136,
+      "skipped_reference_parse_or_other": 98
+    },
+    "eslint/no-empty-pattern": {
+      "diagnostic_different": 14,
+      "diagnostic_equal": 12,
+      "skipped_dynamic_or_configured": 16
+    },
+    "eslint/no-empty-static-block": {
+      "diagnostic_equal": 8,
+      "fix_equal": 5
+    },
+    "eslint/no-eq-null": {
+      "diagnostic_equal": 5,
+      "fix_equal": 3
+    },
+    "eslint/no-eval": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 34,
+      "skipped_dynamic_or_configured": 79,
+      "skipped_reference_parse_or_other": 2
+    },
+    "eslint/no-ex-assign": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 7
+    },
+    "eslint/no-extra-boolean-cast": {
+      "diagnostic_different": 13,
+      "diagnostic_equal": 225,
+      "fix_different": 32,
+      "fix_equal": 170,
+      "skipped_dynamic_or_configured": 444,
+      "skipped_reference_parse_or_other": 2
+    },
+    "eslint/no-fallthrough": {
+      "diagnostic_different": 43,
+      "diagnostic_equal": 42,
+      "skipped_dynamic_or_configured": 20,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-func-assign": {
+      "diagnostic_equal": 16
+    },
+    "eslint/no-global-assign": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 8,
+      "skipped_dynamic_or_configured": 6
+    },
+    "eslint/no-import-assign": {
+      "diagnostic_different": 35,
+      "diagnostic_equal": 86
+    },
+    "eslint/no-invalid-regexp": {
+      "diagnostic_different": 25,
+      "diagnostic_equal": 68,
+      "skipped_dynamic_or_configured": 33,
+      "skipped_reference_parse_or_other": 3
+    },
+    "eslint/no-irregular-whitespace": {
+      "diagnostic_different": 18,
+      "diagnostic_equal": 130,
+      "skipped_dynamic_or_configured": 73
+    },
+    "eslint/no-iterator": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 7,
+      "fix_different": 5,
+      "fix_equal": 2
+    },
+    "eslint/no-labels": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 4,
+      "skipped_dynamic_or_configured": 16
+    },
+    "eslint/no-loss-of-precision": {
+      "diagnostic_equal": 159
+    },
+    "eslint/no-misleading-character-class": {
+      "diagnostic_different": 138,
+      "diagnostic_equal": 59,
+      "fix_different": 35,
+      "fix_equal": 6,
+      "skipped_dynamic_or_configured": 24,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-multi-assign": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 22,
+      "skipped_dynamic_or_configured": 7,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-nested-ternary": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 13,
+      "skipped_reference_parse_or_other": 8
+    },
+    "eslint/no-new": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 5
+    },
+    "eslint/no-new-func": {
+      "diagnostic_different": 12,
+      "diagnostic_equal": 11
+    },
+    "eslint/no-new-native-nonconstructor": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 10
+    },
+    "eslint/no-new-wrappers": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 2,
+      "skipped_dynamic_or_configured": 13
+    },
+    "eslint/no-nonoctal-decimal-escape": {
+      "diagnostic_equal": 85,
+      "skipped_dynamic_or_configured": 1,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-obj-calls": {
+      "diagnostic_different": 23,
+      "diagnostic_equal": 62,
+      "skipped_dynamic_or_configured": 4
+    },
+    "eslint/no-object-constructor": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 47,
+      "skipped_dynamic_or_configured": 1
+    },
+    "eslint/no-param-reassign": {
+      "diagnostic_different": 33,
+      "diagnostic_equal": 15,
+      "skipped_dynamic_or_configured": 62
+    },
+    "eslint/no-plusplus": {
+      "diagnostic_different": 6,
+      "diagnostic_equal": 3,
+      "fix_different": 15,
+      "skipped_dynamic_or_configured": 26,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-proto": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 5
+    },
+    "eslint/no-prototype-builtins": {
+      "diagnostic_different": 14,
+      "diagnostic_equal": 33
+    },
+    "eslint/no-return-assign": {
+      "diagnostic_different": 11,
+      "diagnostic_equal": 9,
+      "skipped_dynamic_or_configured": 15
+    },
+    "eslint/no-script-url": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 15
+    },
+    "eslint/no-self-assign": {
+      "diagnostic_different": 38,
+      "diagnostic_equal": 42,
+      "skipped_dynamic_or_configured": 22
+    },
+    "eslint/no-self-compare": {
+      "diagnostic_different": 18,
+      "diagnostic_equal": 6
+    },
+    "eslint/no-setter-return": {
+      "diagnostic_different": 47,
+      "diagnostic_equal": 131,
+      "skipped_dynamic_or_configured": 2
+    },
+    "eslint/no-shadow-restricted-names": {
+      "diagnostic_different": 21,
+      "diagnostic_equal": 18,
+      "skipped_dynamic_or_configured": 3,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-sparse-arrays": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 4
+    },
+    "eslint/no-template-curly-in-string": {
+      "diagnostic_different": 14,
+      "diagnostic_equal": 15
+    },
+    "eslint/no-ternary": {
+      "diagnostic_different": 3,
+      "diagnostic_equal": 4
+    },
+    "eslint/no-this-before-super": {
+      "diagnostic_different": 21,
+      "diagnostic_equal": 44
+    },
+    "eslint/no-throw-literal": {
+      "diagnostic_different": 19,
+      "diagnostic_equal": 33,
+      "fix_different": 2,
+      "skipped_reference_parse_or_other": 18
+    },
+    "eslint/no-unassigned-vars": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 19,
+      "skipped_reference_parse_or_other": 14
+    },
+    "eslint/no-undef": {
+      "diagnostic_different": 35,
+      "diagnostic_equal": 49,
+      "skipped_dynamic_or_configured": 19,
+      "skipped_reference_parse_or_other": 8
+    },
+    "eslint/no-undefined": {
+      "diagnostic_different": 10,
+      "diagnostic_equal": 43
+    },
+    "eslint/no-unneeded-ternary": {
+      "diagnostic_different": 12,
+      "diagnostic_equal": 15,
+      "fix_different": 15,
+      "fix_equal": 2,
+      "skipped_dynamic_or_configured": 38,
+      "skipped_reference_parse_or_other": 3
+    },
+    "eslint/no-unreachable": {
+      "diagnostic_different": 15,
+      "diagnostic_equal": 60
+    },
+    "eslint/no-unsafe-finally": {
+      "diagnostic_different": 7,
+      "diagnostic_equal": 21,
+      "skipped_dynamic_or_configured": 5
+    },
+    "eslint/no-unsafe-negation": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 18,
+      "fix_different": 3,
+      "fix_equal": 7,
+      "skipped_dynamic_or_configured": 17,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-unsafe-optional-chaining": {
+      "diagnostic_different": 16,
+      "diagnostic_equal": 59,
+      "skipped_dynamic_or_configured": 3,
+      "skipped_reference_parse_or_other": 4
+    },
+    "eslint/no-unused-expressions": {
+      "diagnostic_different": 37,
+      "diagnostic_equal": 34,
+      "skipped_dynamic_or_configured": 31,
+      "skipped_reference_parse_or_other": 14
+    },
+    "eslint/no-unused-labels": {
+      "diagnostic_different": 15,
+      "diagnostic_equal": 18,
+      "fix_different": 30
+    },
+    "eslint/no-unused-private-class-members": {
+      "diagnostic_different": 18,
+      "diagnostic_equal": 64,
+      "skipped_reference_parse_or_other": 10
+    },
+    "eslint/no-unused-vars": {
+      "diagnostic_different": 221,
+      "diagnostic_equal": 381,
+      "fix_different": 1,
+      "fix_equal": 23,
+      "skipped_dynamic_or_configured": 386,
+      "skipped_reference_parse_or_other": 283
+    },
+    "eslint/no-useless-backreference": {
+      "diagnostic_different": 56,
+      "diagnostic_equal": 139
+    },
+    "eslint/no-useless-catch": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 14
+    },
+    "eslint/no-useless-concat": {
+      "diagnostic_different": 13,
+      "diagnostic_equal": 36
+    },
+    "eslint/no-useless-escape": {
+      "diagnostic_different": 85,
+      "diagnostic_equal": 159,
+      "skipped_dynamic_or_configured": 53
+    },
+    "eslint/no-useless-rename": {
+      "diagnostic_different": 26,
+      "diagnostic_equal": 126,
+      "fix_different": 22,
+      "fix_equal": 77,
+      "skipped_dynamic_or_configured": 12,
+      "skipped_reference_parse_or_other": 1
+    },
+    "eslint/no-useless-return": {
+      "diagnostic_different": 24,
+      "diagnostic_equal": 49
+    },
+    "eslint/no-var": {
+      "diagnostic_equal": 44,
+      "fix_different": 10,
+      "fix_equal": 80,
+      "skipped_reference_parse_or_other": 6
+    },
+    "eslint/no-void": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 4,
+      "fix_different": 7,
+      "skipped_dynamic_or_configured": 9
+    },
+    "eslint/no-with": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 11
+    },
+    "eslint/object-shorthand": {
+      "diagnostic_different": 46,
+      "diagnostic_equal": 63,
+      "fix_different": 29,
+      "fix_equal": 8,
+      "skipped_dynamic_or_configured": 246
+    },
+    "eslint/operator-assignment": {
+      "diagnostic_different": 16,
+      "diagnostic_equal": 48,
+      "fix_different": 18,
+      "skipped_dynamic_or_configured": 91
+    },
+    "eslint/prefer-const": {
+      "diagnostic_different": 59,
+      "diagnostic_equal": 90,
+      "fix_different": 25,
+      "fix_equal": 13,
+      "skipped_dynamic_or_configured": 73,
+      "skipped_reference_parse_or_other": 28
+    },
+    "eslint/prefer-exponentiation-operator": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 33,
+      "fix_different": 59,
+      "skipped_reference_parse_or_other": 12
+    },
+    "eslint/radix": {
+      "diagnostic_different": 27,
+      "diagnostic_equal": 36,
+      "skipped_dynamic_or_configured": 30
+    },
+    "eslint/require-yield": {
+      "diagnostic_different": 7,
+      "diagnostic_equal": 19
+    },
+    "eslint/use-isnan": {
+      "diagnostic_different": 43,
+      "diagnostic_equal": 43,
+      "skipped_dynamic_or_configured": 138
+    },
+    "eslint/valid-typeof": {
+      "diagnostic_different": 12,
+      "diagnostic_equal": 46,
+      "skipped_dynamic_or_configured": 18
+    },
+    "jest/no-disabled-tests": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 46
+    },
+    "jest/no-focused-tests": {
+      "diagnostic_different": 3,
+      "diagnostic_equal": 31,
+      "skipped_dynamic_or_configured": 3
+    },
+    "oxc/bad-array-method-on-arguments": {
+      "diagnostic_different": 40,
+      "diagnostic_equal": 41,
+      "skipped_reference_parse_or_other": 3
+    },
+    "oxc/bad-char-at-comparison": {
+      "diagnostic_different": 12,
+      "diagnostic_equal": 16,
+      "skipped_reference_parse_or_other": 1
+    },
+    "oxc/bad-comparison-sequence": {
+      "diagnostic_different": 19,
+      "diagnostic_equal": 50
+    },
+    "oxc/bad-match-all-arg": {
+      "diagnostic_different": 19,
+      "diagnostic_equal": 25,
+      "skipped_reference_parse_or_other": 1
+    },
+    "oxc/bad-min-max-func": {
+      "diagnostic_different": 6,
+      "diagnostic_equal": 8
+    },
+    "oxc/bad-object-literal-comparison": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 16
+    },
+    "oxc/bad-replace-all-arg": {
+      "diagnostic_different": 10,
+      "diagnostic_equal": 18
+    },
+    "oxc/const-comparisons": {
+      "diagnostic_different": 36,
+      "diagnostic_equal": 33,
+      "skipped_reference_parse_or_other": 2
+    },
+    "oxc/double-comparisons": {
+      "diagnostic_different": 16,
+      "diagnostic_equal": 27,
+      "fix_different": 16,
+      "fix_equal": 5
+    },
+    "oxc/erasing-op": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 17,
+      "fix_different": 3,
+      "fix_equal": 2,
+      "skipped_reference_parse_or_other": 5
+    },
+    "oxc/missing-throw": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 3,
+      "fix_different": 2
+    },
+    "oxc/number-arg-out-of-range": {
+      "diagnostic_different": 7,
+      "diagnostic_equal": 13,
+      "skipped_reference_parse_or_other": 1
+    },
+    "oxc/only-used-in-recursion": {
+      "diagnostic_different": 10,
+      "diagnostic_equal": 31,
+      "fix_different": 6,
+      "fix_equal": 11,
+      "skipped_dynamic_or_configured": 2
+    },
+    "oxc/uninvoked-array-callback": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 8
+    },
+    "react/jsx-key": {
+      "diagnostic_different": 31,
+      "diagnostic_equal": 31,
+      "skipped_dynamic_or_configured": 20,
+      "skipped_reference_parse_or_other": 3
+    },
+    "react/jsx-no-duplicate-props": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 12
+    },
+    "typescript/ban-ts-comment": {
+      "diagnostic_different": 13,
+      "diagnostic_equal": 16,
+      "fix_different": 5,
+      "skipped_dynamic_or_configured": 76
+    },
+    "typescript/no-duplicate-enum-values": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 27,
+      "skipped_reference_parse_or_other": 1
+    },
+    "typescript/no-explicit-any": {
+      "diagnostic_different": 38,
+      "diagnostic_equal": 31,
+      "fix_different": 1,
+      "skipped_dynamic_or_configured": 46
+    },
+    "typescript/no-extra-non-null-assertion": {
+      "diagnostic_different": 7,
+      "diagnostic_equal": 7,
+      "fix_different": 7,
+      "fix_equal": 2
+    },
+    "typescript/no-misused-new": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 12,
+      "skipped_reference_parse_or_other": 5
+    },
+    "typescript/no-non-null-asserted-optional-chain": {
+      "diagnostic_different": 14,
+      "diagnostic_equal": 18,
+      "fix_different": 10,
+      "fix_equal": 3,
+      "skipped_dynamic_or_configured": 2
+    },
+    "typescript/no-non-null-assertion": {
+      "diagnostic_different": 22,
+      "diagnostic_equal": 6
+    },
+    "typescript/no-this-alias": {
+      "diagnostic_different": 4,
+      "diagnostic_equal": 9,
+      "skipped_dynamic_or_configured": 12
+    },
+    "typescript/no-unnecessary-parameter-property-assignment": {
+      "diagnostic_different": 35,
+      "diagnostic_equal": 51,
+      "fix_different": 12,
+      "fix_equal": 21
+    },
+    "typescript/no-unsafe-declaration-merging": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 13
+    },
+    "typescript/no-useless-empty-export": {
+      "diagnostic_different": 1,
+      "diagnostic_equal": 27,
+      "fix_equal": 12,
+      "skipped_reference_parse_or_other": 1
+    },
+    "typescript/no-wrapper-object-types": {
+      "diagnostic_different": 9,
+      "diagnostic_equal": 55,
+      "fix_different": 5,
+      "fix_equal": 9
+    },
+    "typescript/prefer-as-const": {
+      "diagnostic_different": 23,
+      "diagnostic_equal": 56,
+      "skipped_dynamic_or_configured": 34
+    },
+    "typescript/prefer-namespace-keyword": {
+      "diagnostic_different": 2,
+      "diagnostic_equal": 8,
+      "fix_equal": 7
+    },
+    "typescript/triple-slash-reference": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 3,
+      "skipped_dynamic_or_configured": 21
+    },
+    "unicorn/no-await-in-promise-methods": {
+      "diagnostic_different": 31,
+      "diagnostic_equal": 45,
+      "fix_different": 6,
+      "fix_equal": 10
+    },
+    "unicorn/no-empty-file": {
+      "diagnostic_different": 22,
+      "diagnostic_equal": 19
+    },
+    "unicorn/no-invalid-fetch-options": {
+      "diagnostic_different": 8,
+      "diagnostic_equal": 60,
+      "skipped_reference_parse_or_other": 14
+    },
+    "unicorn/no-invalid-remove-event-listener": {
+      "diagnostic_different": 11,
+      "diagnostic_equal": 27
+    },
+    "unicorn/no-new-array": {
+      "diagnostic_equal": 67
+    },
+    "unicorn/no-single-promise-in-promise-methods": {
+      "diagnostic_different": 37,
+      "diagnostic_equal": 47,
+      "fix_different": 9,
+      "fix_equal": 7,
+      "skipped_reference_parse_or_other": 6
+    },
+    "unicorn/no-thenable": {
+      "diagnostic_different": 86,
+      "diagnostic_equal": 81
+    },
+    "unicorn/no-unnecessary-await": {
+      "diagnostic_different": 17,
+      "diagnostic_equal": 30,
+      "fix_different": 7,
+      "fix_equal": 5
+    },
+    "unicorn/no-useless-fallback-in-spread": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 38,
+      "fix_different": 7,
+      "fix_equal": 3,
+      "skipped_reference_parse_or_other": 2
+    },
+    "unicorn/no-useless-length-check": {
+      "diagnostic_different": 18,
+      "diagnostic_equal": 92,
+      "fix_different": 28,
+      "skipped_dynamic_or_configured": 1,
+      "skipped_reference_parse_or_other": 9
+    },
+    "unicorn/no-useless-spread": {
+      "diagnostic_different": 96,
+      "diagnostic_equal": 104,
+      "fix_different": 39,
+      "skipped_dynamic_or_configured": 8
+    },
+    "unicorn/prefer-set-size": {
+      "diagnostic_different": 12,
+      "diagnostic_equal": 42,
+      "fix_different": 13,
+      "skipped_reference_parse_or_other": 3
+    },
+    "unicorn/prefer-string-starts-ends-with": {
+      "diagnostic_different": 5,
+      "diagnostic_equal": 74,
+      "fix_different": 16,
+      "fix_equal": 4,
+      "skipped_reference_parse_or_other": 3
+    }
+  },
+  "totals": {
+    "diagnostic_different": 2728,
+    "diagnostic_equal": 6031,
+    "fix_different": 601,
+    "fix_equal": 567,
+    "skipped_dynamic_or_configured": 2737,
+    "skipped_reference_parse_or_other": 690
+  }
+}

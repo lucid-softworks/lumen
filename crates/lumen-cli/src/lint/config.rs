@@ -8,7 +8,149 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Default)]
+pub(super) struct Native {
+    pub console_allow: Vec<String>,
+    pub unused: UnusedOptions,
+    pub globals: std::collections::BTreeMap<String, bool>,
+    pub env: std::collections::BTreeMap<String, bool>,
+    pub typeof_undef: bool,
+    pub smart_eq: bool,
+    pub max_params: Option<usize>,
+    pub inner_bool: bool,
+    pub null_eq: String,
+    pub ignore_export: bool,
+    pub ignore_import: bool,
+    pub ignore_destructuring: bool,
+}
+#[derive(Clone, Default)]
+pub(super) struct UnusedOptions {
+    pub vars: Option<String>,
+    pub params: Option<String>,
+    pub caught: Option<String>,
+    pub local: bool,
+    pub args: String,
+    pub skip_catch: bool,
+}
+impl UnusedOptions {
+    fn parse(value: &Value) -> Result<Self> {
+        let mut opt = Self::default();
+        if let Value::String(mode) = value {
+            opt.local = match mode.as_str() {
+                "local" => true,
+                "all" => false,
+                _ => return Err("invalid no-unused-vars mode".into()),
+            };
+            return Ok(opt);
+        }
+        for (k, v) in value.entries().map_err(|e| e.to_string())? {
+            let s = v
+                .text()
+                .map_err(|_| format!("expected string option {k}"))?;
+            match k.as_str() {
+                "vars" if matches!(s, "all" | "local") => opt.local = s == "local",
+                "args" if matches!(s, "none" | "after-used" | "all") => opt.args = s.to_string(),
+                "caughtErrors" if matches!(s, "none" | "all") => opt.skip_catch = s == "none",
+                "varsIgnorePattern" | "argsIgnorePattern" | "caughtErrorsIgnorePattern" => {
+                    lumen_host::TextPattern::new(s).map_err(|e| format!("{k}: {e}"))?;
+                    let target = match k.as_str() {
+                        "varsIgnorePattern" => &mut opt.vars,
+                        "argsIgnorePattern" => &mut opt.params,
+                        _ => &mut opt.caught,
+                    };
+                    *target = Some(s.to_string())
+                }
+                _ => return Err(format!("invalid or unsupported no-unused-vars option {k}")),
+            }
+        }
+        Ok(opt)
+    }
+}
+impl Native {
+    fn options(&mut self, rule: Rule, args: &[Value]) -> Result<()> {
+        let invalid = || format!("invalid or unsupported options for {}", rule.name());
+        let keys = |obj: &Value, known: &[&str]| -> Result<()> {
+            if obj
+                .entries()
+                .map_err(|_| invalid())?
+                .iter()
+                .all(|(k, _)| known.contains(&k.as_str()))
+            {
+                Ok(())
+            } else {
+                Err(invalid())
+            }
+        };
+        match (rule, args) {
+            (Rule::MaxParams, [value]) => {
+                let v = if let Value::Object(_) = value {
+                    keys(value, &["max", "maximum"])?;
+                    value
+                        .get("max")
+                        .or_else(|| value.get("maximum"))
+                        .ok_or_else(invalid)?
+                } else {
+                    value
+                };
+                if let Value::Literal(n) = v {
+                    self.max_params = Some(n.parse().map_err(|_| invalid())?)
+                } else {
+                    return Err(invalid());
+                }
+            }
+            (Rule::Unused, [value]) => self.unused = UnusedOptions::parse(value)?,
+            (Rule::Undef, [value]) => {
+                keys(value, &["typeof"])?;
+                self.typeof_undef = value["typeof"] == Value::Literal("true".into())
+            }
+            (Rule::ExtraBool, [options]) => {
+                keys(options, &["enforceForInnerExpressions"])?;
+                self.inner_bool = match options.get("enforceForInnerExpressions") {
+                    None => false,
+                    Some(Value::Literal(v)) if v == "true" || v == "false" => v == "true",
+                    _ => return Err(invalid()),
+                };
+            }
+            (Rule::Console, [options]) => {
+                keys(options, &["allow"])?;
+                self.console_allow = strings(options, "allow")?;
+            }
+            (Rule::Eq, [Value::String(mode), rest @ ..])
+                if matches!(mode.as_str(), "always" | "smart") && rest.len() <= 1 =>
+            {
+                self.smart_eq = mode == "smart";
+                self.null_eq = if let Some(obj) = rest.first() {
+                    keys(obj, &["null"])?;
+                    match obj["null"].text().map_err(|_| invalid())? {
+                        v @ ("always" | "never" | "ignore") => v.to_owned(),
+                        _ => return Err(invalid()),
+                    }
+                } else {
+                    String::new()
+                };
+            }
+            (Rule::RedundantRename, [options]) => {
+                keys(
+                    options,
+                    &["ignoreDestructuring", "ignoreImport", "ignoreExport"],
+                )?;
+                let flag = |name: &str| match options.get(name) {
+                    None => Ok(false),
+                    Some(Value::Literal(v)) if v == "true" || v == "false" => Ok(v == "true"),
+                    _ => Err(invalid()),
+                };
+                self.ignore_destructuring = flag("ignoreDestructuring")?;
+                self.ignore_import = flag("ignoreImport")?;
+                self.ignore_export = flag("ignoreExport")?;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Override {
+    root: PathBuf,
     path: PathBuf,
     files: Vec<String>,
     exclude: Vec<String>,
@@ -48,7 +190,14 @@ pub(super) fn groups(
                 .replace('\\', "/");
             let mut keys = vec![];
             for (i, layer) in layers.iter().enumerate() {
-                let matches = |p: &String| paths::matches(p.trim_start_matches("./"), &rel);
+                let file = if layer.root.as_os_str().is_empty() {
+                    rel.as_str()
+                } else {
+                    rel.strip_prefix(&layer.root.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or(&rel)
+                        .trim_start_matches('/')
+                };
+                let matches = |p: &String| paths::matches(p.trim_start_matches("./"), file);
                 if layer.files.iter().any(matches) && !layer.exclude.iter().any(matches) {
                     keys.push(i)
                 }
@@ -73,7 +222,21 @@ impl Options {
     fn set(&mut self, key: &str, v: u8) -> Result<()> {
         let key = key.trim().trim_matches(['"', '\'']);
         match key {
-            "all" | "*" => self.levels.fill(Some(v)),
+            "all" | "*" | "correctness" | "style" | "perf" | "suspicious" | "restriction"
+            | "nursery" | "pedantic" => {
+                for (id, name, ..) in RULES {
+                    let category = id.category();
+                    let selected =
+                        key == "*" || key == "all" && category != "nursery" || category == key;
+                    let enabled = name.split_once('/').is_none_or(|(p, _)| {
+                        matches!(p, "unicorn" | "typescript" | "oxc")
+                            || self.extra_plugins.iter().any(|k| k == p)
+                    });
+                    if selected && (v == 0 || enabled) {
+                        self.levels[*id as usize] = Some(v)
+                    }
+                }
+            }
             _ if key.ends_with("/*") => {
                 let mut found = false;
                 for (id, name, ..) in RULES {
@@ -128,6 +291,7 @@ impl Options {
                 }
                 let exclude = strings(item, "excludeFiles")?;
                 layers.push(Override {
+                    root: PathBuf::new(),
                     path: path.clone(),
                     files,
                     exclude,
@@ -140,8 +304,33 @@ impl Options {
     }
     fn apply(&mut self, path: &Path, config: &Value) -> Result<()> {
         self.plugin.load(path, config)?;
+        for (k, v) in config.section("globals").map_err(|e| e.to_string())? {
+            match v {
+                Value::String(s)
+                    if matches!(
+                        s.as_str(),
+                        "off" | "readonly" | "readable" | "writable" | "writeable"
+                    ) =>
+                {
+                    self.native.globals.insert(k.clone(), s != "off");
+                }
+                Value::Literal(s) if s == "true" || s == "false" => {
+                    self.native.globals.insert(k.clone(), true);
+                }
+                _ => return Err(format!("invalid global setting for {k}")),
+            }
+        }
+        for (k, v) in config.section("env").map_err(|e| e.to_string())? {
+            match v {
+                Value::Literal(s) if s == "true" || s == "false" => {
+                    self.native.env.insert(k.clone(), s == "true");
+                }
+                _ => return Err(format!("invalid environment setting for {k}")),
+            }
+        }
         let names = strings(config, "plugins")?;
         if config.get("plugins").is_some() {
+            self.extra_plugins.extend(names.iter().cloned());
             for (id, name, _, _) in RULES {
                 if let Some((plugin, _)) = name.split_once('/') {
                     if !names.iter().any(|n| n == plugin) {
@@ -156,17 +345,20 @@ impl Options {
                     Value::String(s) | Value::Literal(s) => severity(s)?,
                     _ => return Err(format!("invalid severity for {category}")),
                 };
-                match category.as_str() {
-                    "correctness" => {
-                        for (id, _, default, _) in RULES {
-                            if *default != 0 {
-                                self.levels[*id as usize] = Some(value)
-                            }
-                        }
-                    }
-                    "all" => self.levels.fill(Some(value)),
-                    _ => return Err(format!("unsupported rule category {category}")),
+                if !matches!(
+                    category.as_str(),
+                    "all"
+                        | "correctness"
+                        | "style"
+                        | "suspicious"
+                        | "restriction"
+                        | "nursery"
+                        | "pedantic"
+                        | "perf"
+                ) {
+                    return Err(format!("unsupported rule category {category}"));
                 }
+                self.set(category, value)?;
             }
         }
         for (key, v) in config.section("rules").map_err(|e| e.to_string())? {
@@ -185,13 +377,25 @@ impl Options {
                 continue;
             }
             if !args.is_empty() {
-                return Err(format!("unsupported options for {key}"));
+                self.native.options(
+                    Rule::parse(key).ok_or_else(|| format!("unsupported rule {key}"))?,
+                    args,
+                )?;
             }
             self.set(key, v)?;
         }
         Ok(())
     }
     pub(super) fn cli(&mut self, rules: &[(String, u8)]) -> Result<()> {
+        for (rule, key, _, _) in RULES {
+            if rule.category() == "correctness"
+                && key
+                    .split_once('/')
+                    .is_some_and(|(p, _)| self.extra_plugins.iter().any(|name| name == p))
+            {
+                self.levels[*rule as usize].get_or_insert(1);
+            }
+        }
         for (name, v) in rules {
             if !self.plugin.set_level(name, *v) || name == "all" || name == "*" {
                 self.set(name, *v)?
@@ -199,4 +403,95 @@ impl Options {
         }
         Ok(())
     }
+}
+
+/// A nested project starts with CLI defaults and reads its nearest config.
+/// Only an explicit extends entry imports levels from the parent project.
+pub(super) fn projects(
+    files: Vec<PathBuf>,
+    base: &Options,
+    layers: &[Override],
+    nested: Option<&Options>,
+    rules: &[(String, u8)],
+) -> Result<Vec<(Options, Vec<PathBuf>)>> {
+    let Some(initial) = nested else {
+        return groups(files, layers, base, rules);
+    };
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut roots = BTreeMap::<Option<PathBuf>, Vec<PathBuf>>::new();
+    let mut seen = BTreeMap::<PathBuf, Option<PathBuf>>::new();
+    for file in files {
+        let absolute = cwd.join(&file);
+        let mut found = None;
+        let mut pending = Vec::new();
+        if let Ok(rel) = absolute.strip_prefix(&cwd) {
+            if !rel
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                for dir in rel
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|d| !d.as_os_str().is_empty())
+                {
+                    if let Some(cached) = seen.get(dir) {
+                        found = cached.clone();
+                        break;
+                    }
+                    pending.push(dir);
+                    if dir.join(".oxlintrc.json").is_file() {
+                        found = Some(dir.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        for dir in pending {
+            seen.insert(dir.to_owned(), found.clone());
+        }
+        roots.entry(found).or_default().push(file)
+    }
+    let mut result = Vec::new();
+    for (root, mut batch) in roots {
+        if let Some(dir) = root {
+            let mut opts = initial.clone();
+            opts.ignore.clear();
+            let mut local = Vec::new();
+            opts.configure(&dir.join(".oxlintrc.json"), &mut local, &mut Vec::new())?;
+            let relative = |path: &Path| {
+                let p = path.strip_prefix(&cwd).unwrap_or(path);
+                p.strip_prefix(&dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            };
+            if !opts.no_ignore && !opts.ignore.is_empty() {
+                batch.retain(|file| {
+                    let rel = relative(file);
+                    !opts.ignore.iter().fold(false, |ignored, pattern| {
+                        let negative = pattern.starts_with('!');
+                        let pat = pattern.trim_start_matches('!').trim_matches('/');
+                        if paths::matches(pat, &rel)
+                            || rel
+                                .match_indices('/')
+                                .any(|(i, _)| paths::matches(pat, &rel[..i]))
+                        {
+                            !negative
+                        } else {
+                            ignored
+                        }
+                    })
+                });
+            }
+            for layer in &mut local {
+                layer.root = dir.clone();
+            }
+            if !batch.is_empty() {
+                result.extend(groups(batch, &local, &opts, rules)?)
+            }
+        } else {
+            result.extend(groups(batch, layers, base, rules)?)
+        }
+    }
+    Ok(result)
 }

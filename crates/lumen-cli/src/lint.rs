@@ -1,7 +1,10 @@
 //! Native lint command. Only configured JavaScript plugins need a realm.
 mod additional;
 mod config;
+mod constants;
 mod defaults;
+mod expressions;
+mod optional;
 mod paths;
 mod plugin;
 mod report;
@@ -21,14 +24,20 @@ use std::{
 pub const USAGE: &str = "lumen-cli lint [--fix] [--format json] [paths...]";
 const HELP: &str = "Check JavaScript, TypeScript, JSX and TSX without running the code.
   --rules                  List implemented checks
+  --debug files            Print selected files without loading plugins
+  --no-error-on-unmatched-pattern  Allow unmatched globs
+  --ignore-path FILE       Use an alternate ignore file
   --rule NAME:LEVEL        Set off, warn or error
   -A, -W, -D NAME          Allow, warn or deny a rule or all
   --fix                    Apply supported automatic fixes
+  --fix-suggestions        Include supported suggestions
+  --fix-dangerously        Include changes that may alter behavior
   --quiet                  Show only errors
   --max-warnings N         Fail above N warnings
-  -f, --format FORMAT      text, stylish or json
+  -f, --format FORMAT      text, stylish, unix, github or json
   -c, --config PATH        Read an Oxlint JSON config
   --no-config-lookup       Skip project configuration
+  --disable-nested-config  Use the root configuration throughout
   --no-inline-config       Ignore inline rule directives
   --ignore-pattern GLOB    Skip matching files
   --no-ignore              Skip ignore files
@@ -40,8 +49,13 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Default)]
 struct Options {
     plugin: plugin::Config,
+    native: config::Native,
+    suggest: bool,
+    dangerous: bool,
     fix: bool,
     json: bool,
+    format: String,
+    allow_empty: bool,
     quiet: bool,
     silent: bool,
     no_inline: bool,
@@ -52,6 +66,7 @@ struct Options {
     stdin: String,
     ignore: Vec<String>,
     levels: Vec<Option<u8>>,
+    extra_plugins: Vec<String>,
 }
 #[derive(Debug)]
 struct Finding {
@@ -87,9 +102,12 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
     };
     let mut config = None;
     let mut lookup = true;
+    let mut nested = true;
     let mut rules = Vec::new();
     let mut paths = Vec::new();
     let mut list = false;
+    let mut debug_files = false;
+    let mut ignore_files = Vec::new();
     while let Some(arg) = args.next() {
         let (key, inline) = arg
             .split_once('=')
@@ -110,11 +128,29 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
                 break;
             }
             "--rules" => list = true,
-            "--fix" => opt.fix = true,
+            "--debug" => {
+                if value()? != "files" {
+                    return Err("only --debug files is supported".into());
+                }
+                debug_files = true;
+            }
+            "--ignore-path" => ignore_files.push(PathBuf::from(value()?)),
+            "--no-error-on-unmatched-pattern" => opt.allow_empty = true,
+            "--disable-unicorn-plugin" => rules.push(("unicorn/*".into(), 0)),
+            "--disable-typescript-plugin" => rules.push(("typescript/*".into(), 0)),
+            "--disable-oxc-plugin" => rules.push(("oxc/*".into(), 0)),
+            "--react-plugin" => opt.extra_plugins.push("react".into()),
+            "--jest-plugin" => opt.extra_plugins.push("jest".into()),
+            "--fix" | "--fix-suggestions" | "--fix-dangerously" => {
+                opt.fix = true;
+                opt.suggest |= key != "--fix";
+                opt.dangerous |= key == "--fix-dangerously";
+            }
             "--quiet" => opt.quiet = true,
             "--silent" => opt.silent = true,
             "--no-inline-config" => opt.no_inline = true,
             "--no-config-lookup" => lookup = false,
+            "--disable-nested-config" => nested = false,
             "--no-ignore" => opt.no_ignore = true,
             "--ignore-pattern" => opt.ignore.push(value()?),
             "--stdin" => paths.push("-".into()),
@@ -123,9 +159,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             "--max-warnings" => opt.max = Some(number(&value()?)?),
             "--deny-warnings" => opt.max = Some(0),
             "-f" | "--format" => {
-                opt.json = match value()?.as_str() {
+                opt.format = value()?;
+                opt.json = match opt.format.as_str() {
                     "json" => true,
-                    "stylish" | "text" | "default" => false,
+                    "stylish" | "text" | "default" | "unix" | "github" => false,
                     x => return Err(format!("unsupported format '{x}'")),
                 }
             }
@@ -152,6 +189,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             _ => paths.push(arg),
         }
     }
+    if list && opt.json {
+        println!("{}", report::catalog());
+        return Ok(0);
+    }
     if list {
         let mut names: Vec<_> = RULES
             .iter()
@@ -167,6 +208,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
         println!("{}", names.join("\n"));
         return Ok(0);
     }
+    let initial = (lookup && nested && config.is_none()).then(|| opt.clone());
     if lookup && config.is_none() {
         let p = PathBuf::from(".oxlintrc.json");
         if p.is_file() {
@@ -176,6 +218,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
     let mut layers = Vec::new();
     if let Some(p) = config {
         opt.configure(&p, &mut layers, &mut vec![])?
+    }
+    if opt.no_ignore {
+        opt.ignore.clear()
+    } else {
+        for path in ignore_files {
+            let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            opt.ignore.extend(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                    .map(str::to_owned),
+            )
+        }
     }
     let mut results = Vec::new();
     let mut threads = 1;
@@ -199,7 +254,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8> {
             paths.push(".".into())
         }
         let files = paths::discover(paths, &opt)?;
-        for (mut effective, files) in config::groups(files, &layers, &opt, &rules)? {
+        let batches = config::projects(files, &opt, &layers, initial.as_ref(), &rules)?;
+        if debug_files {
+            let mut files: Vec<_> = batches.iter().flat_map(|(_, batch)| batch).collect();
+            files.sort_unstable();
+            let mut out = io::stdout().lock();
+            for p in files {
+                writeln!(out, "{}", p.display()).map_err(|e| e.to_string())?
+            }
+            return Ok(0);
+        }
+        for (mut effective, files) in batches {
             threads = threads.max(process(files, &mut effective, &mut results)?);
         }
         opt.cli(&rules)?;
@@ -257,15 +322,14 @@ fn analyze(
     let mut native = || {
         checks.directives();
         checks.visit();
-        checks.bindings();
+        checks.bindings()
     };
     if !f.ts && !f.jsx {
         let module = ext == "mjs"
             || ext != "cjs"
-                && f.t
-                    .iter()
-                    .enumerate()
-                    .any(|(i, _)| matches!(f.at(i), "export" | "import") && !f.property(i));
+                && f.t.iter().enumerate().any(|(i, _)| {
+                    matches!(f.at(i), "export" | "import" | "await") && !f.property(i)
+                });
         // File-level concurrency leaves cores idle for a single large input.
         // Overlap independent native checks with parsing. Keep all diagnostics
         // private until the parser succeeds, including before invoking plugins.
@@ -276,7 +340,7 @@ fn analyze(
                     .stack_size(16 << 20)
                     .spawn_scoped(scope, || lumen_host::check_syntax(src, module))
                     .map_err(|e| e.to_string())?;
-                native();
+                native()?;
                 parser.join().map_err(|_| "syntax worker failed".into())
             })?
         } else {
@@ -294,7 +358,7 @@ fn analyze(
             return Ok(error(offset, e.message));
         }
         if !parallel {
-            native()
+            native()?
         }
     } else {
         for (i, t) in f.t.iter().enumerate() {
@@ -309,7 +373,7 @@ fn analyze(
                 return Ok(error(t.end, "Expected expression"));
             }
         }
-        native();
+        native()?;
     }
     if let Some(host) = plugin {
         host.run(&mut checks, path)?

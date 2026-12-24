@@ -192,15 +192,21 @@ pub(super) fn discover(args: Vec<String>, opt: &Options) -> Result<Vec<PathBuf>>
                     .map_or(".", |(s, _)| if s.is_empty() { "/" } else { s });
             let n = walk.found.len();
             let root = Path::new(root);
+            if opt.allow_empty && !root.exists() {
+                continue;
+            }
             if !walk.parents(root)? || walk.skip(root, true) {
                 continue;
             }
             walk.walk(root, Some(arg.trim_start_matches("./")))?;
-            if n == walk.found.len() {
+            if n == walk.found.len() && !opt.allow_empty {
                 return Err(format!("no matches for '{arg}'"));
             }
         } else {
-            let ty = fs::symlink_metadata(path).map_err(|e| format!("{arg}: {e}"))?;
+            let ty = match fs::symlink_metadata(path) {
+                Err(e) if opt.allow_empty && e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result.map_err(|e| format!("{arg}: {e}"))?,
+            };
             if !walk.parents(path)? || walk.skip(path, ty.is_dir()) {
                 continue;
             }

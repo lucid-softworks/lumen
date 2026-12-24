@@ -344,7 +344,7 @@ impl<'a> Scanner<'a> {
                     expr = false;
                     continue;
                 }
-                b'0'..=b'9' => {
+                b'0'..=b'9' | b'.' if c != b'.' || d.is_ascii_digit() => {
                     if c == b'0' && matches!(d, b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
                         self.i += 2;
                         while self.peek(0).is_ascii_hexdigit() || self.peek(0) == b'_' {

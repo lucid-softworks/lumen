@@ -480,3 +480,155 @@ export function combine(x, xs) {
         .run(&["src"], 0)
         .contains("prefer-string-starts-ends-with"));
 }
+
+#[test]
+fn configured_patterns_scopes_and_environment() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{
+      "env":{"browser":true},
+      "globals":{"projectName":"readonly"},
+      "rules":{
+        "no-undef":"error",
+        "no-unused-vars":["error",{"varsIgnorePattern":"^(tmp|scratch)","args":"all","argsIgnorePattern":"^ignored"}],
+        "no-console":["error",{"allow":["info"]}],
+        "eqeqeq":["error","always",{"null":"ignore"}]
+      }
+    }"#);
+    p.put(
+        "a.js",
+        r#"
+const scratch1 = 1;
+export function f(first,ignoredLast,z) {
+  console.info(projectName);
+  console.warn(missing);
+  return z == null || z == 1;
+}
+export function local(console){console.warn('ok')}
+"#,
+    );
+    let out = p.run(&["a.js"], 1);
+    assert_eq!(out.matches("no-console").count(), 1, "{out}");
+    assert_eq!(out.matches("no-undef").count(), 1, "{out}");
+    assert_eq!(out.matches("eqeqeq").count(), 1, "{out}");
+    assert!(
+        out.contains("Parameter 'first'") && out.contains("match /^ignored/"),
+        "{out}"
+    );
+    assert_eq!(out.matches("no-unused-vars").count(), 1, "{out}");
+    p.put(
+        ".oxlintrc.json",
+        r#"{"rules":{"no-unused-vars":["warn",{"varsIgnorePattern":"["}]}}"#,
+    );
+    p.run(&["a.js"], 2);
+}
+
+#[test]
+fn opt_in_rules_and_reporting_formats() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"rules":{"max-params":["error",2],"no-eq-null":"error","no-duplicate-imports":"warn","default-case":"warn"}}"#);
+    p.put(
+        "a.js",
+        r#"import {a} from "lib";
+import {b} from "lib";
+export function test(x,y,z){switch(x){case 1:break;} return y==null ? a : b(z);}"#,
+    );
+    let out = p.run(&["-f", "unix", "a.js"], 1);
+    for id in [
+        "max-params",
+        "no-duplicate-imports",
+        "default-case",
+        "no-eq-null",
+    ] {
+        assert!(out.contains(id), "{out}")
+    }
+    assert!(out.contains("Maximum allowed is 2."));
+    let out = p.run(&["-f", "github", "a.js"], 1);
+    assert!(out.contains("::error file=a.js") && out.contains("title=eslint(no-eq-null)"));
+    assert_eq!(p.run(&["--debug", "files", "."], 0), "a.js\n");
+    p.run(&["--no-error-on-unmatched-pattern", "bad/**/*.js"], 0);
+    let json = p.run(&["--rules", "-f", "json"], 0);
+    assert!(json.contains(r#""value":"no-debugger","category":"correctness""#));
+}
+
+#[test]
+fn fixes_preserve_comments_and_use_separate_suggestion_levels() {
+    let p = Project::new();
+    p.put(
+        "x.js",
+        "export function fn({x:x,y:/*note*/y}){if(Boolean(x)) debugger; return y;}",
+    );
+    p.run(&["--fix", "x.js"], 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("x.js")).unwrap(),
+        "export function fn({x,y:/*note*/y}){if(x) debugger; return y;}"
+    );
+    p.run(&["--fix-suggestions", "x.js"], 0);
+    assert_eq!(
+        fs::read_to_string(p.0.join("x.js")).unwrap(),
+        "export function fn({x,y:/*note*/y}){if(x) {} return y;}"
+    );
+}
+
+#[test]
+fn precision_and_expression_classification() {
+    let p = Project::new();
+    p.put(
+        "a.js",
+        r#"export const literal = 12300000000000000000000000;
+export const big = 0x20000000000001;
+export const decimal = 9007199254740.993e3;
+export const overflow = 2e999;
+export const safe= 9007199254740993n;
+export const fallback = Number(source) ?? 0;
+export const check = (v) => v === new Object();
+export const prefix = !!source ? 1 : 2;
+"#,
+    );
+    let out = p.run(&["a.js"], 0);
+    assert_eq!(out.matches("no-loss-of-precision").count(), 3, "{out}");
+    assert_eq!(
+        out.matches("no-constant-binary-expression").count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("no-extra-boolean-cast"), "{out}");
+}
+
+#[test]
+fn nested_project_config_resolves_locally_and_respects_lookup_flags() {
+    let p = Project::new();
+    p.put(".oxlintrc.json", r#"{"rules":{"no-debugger":"error"}}"#);
+    p.put(
+        "packages/ui/.oxlintrc.json",
+        r#"{
+      "rules":{"no-console":"warn"},
+      "ignorePatterns":["generated/"],
+      "overrides":[{"files":["tests/**/*.js"],"rules":{"no-console":"off"}}]
+    }"#,
+    );
+    p.put("packages/ui/src/main.js", "debugger;console.log(1);");
+    p.put("packages/ui/tests/test.js", "console.log(2);");
+    p.put("packages/ui/generated/file.js", "console.log(3);");
+    let out = p.run(&["packages"], 0);
+    assert!(
+        out.contains("Linted 2 files, 0 errors, 2 warnings"),
+        "{out}"
+    );
+    for args in [
+        vec!["--disable-nested-config", "packages"],
+        vec!["-c", ".oxlintrc.json", "packages"],
+    ] {
+        assert!(p
+            .run(&args, 1)
+            .contains("Linted 3 files, 1 errors, 0 warnings"));
+    }
+    assert!(p
+        .run(&["--no-config-lookup", "packages"], 0)
+        .contains("Linted 3 files, 0 errors, 1 warnings"));
+    p.put(
+        "packages/ui/.oxlintrc.json",
+        r#"{"extends":["../../.oxlintrc.json"]}"#,
+    );
+    p.run(&["packages/ui/src/main.js"], 1);
+    p.run(&["packages", "-A", "no-debugger"], 0);
+}

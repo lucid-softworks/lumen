@@ -20,12 +20,8 @@ impl Checks<'_, '_> {
                 }
             }
         }
-        if t.kind == Kind::Number && s.len() >= 16 && s.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(value) = s.parse::<u128>() {
-                if value as f64 as u128 != value {
-                    self.one(Precision, i)
-                }
-            }
+        if t.kind == Kind::Number && super::expressions::loses_precision(s) {
+            self.one(Precision, i)
         }
         if !matches!(t.kind, Kind::Op | Kind::Name) {
             return;
@@ -67,7 +63,7 @@ impl Checks<'_, '_> {
             "==" | "===" | "!=" | "!==" if i > 0 => {
                 if matches!(a, "{" | "[") && matches!(s, "===" | "!==") {
                     let span = f.span(i - 1, f.after(i + 1));
-                    self.warn(ConstantBinary, span.clone());
+
                     self.emit(
                         ObjectComparison,
                         span,
@@ -94,17 +90,7 @@ impl Checks<'_, '_> {
                     )
                 }
             }
-            "&&" | "||"
-                if (s == "&&" && p == "false" || s == "||" && p == "true")
-                    && !a.is_empty()
-                    && matches!(f.at(i.wrapping_sub(2)), "(" | ";" | "return" | "=") =>
-            {
-                let end = f.until(i + 1, f.t.len(), &[";", ")", ",", "}"]);
-                self.emit(ConstantBinary,f.span(i-1,end),format!("Unexpected constant truthiness on the left-hand side of a \"{s}\" expression"),None);
-                if matches!(f.at(i.wrapping_sub(3)), "if" | "while") {
-                    self.warn(Condition, f.span(i - 1, end))
-                }
-            }
+            "&&" | "||" | "??" => self.logical_constant(i),
             "<" | "<=" | ">" | ">="
                 if !f.ts
                     && i > 0
