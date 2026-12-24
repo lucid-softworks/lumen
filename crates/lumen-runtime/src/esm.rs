@@ -122,7 +122,7 @@ fn resolve(
     };
     let mapped_referrer = if is_file_url_referrer {
         // Strip URL syntax before decoding literal filename characters.
-        Some(decode_percent(raw_referrer.split(['?', '#']).next()?))
+        Some(decode_percent(raw_referrer.split(['?', '#']).next()?)?)
     } else {
         paths.borrow().get(raw_referrer).cloned()
     };
@@ -148,7 +148,11 @@ fn resolve(
     {
         return None;
     }
-    let decoded_specifier = is_file_url_specifier.then(|| decode_percent(specifier));
+    let decoded_specifier = if is_file_url_specifier {
+        Some(decode_percent(specifier)?)
+    } else {
+        None
+    };
     let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
     let with_suffix = |(path, src): (String, String)| {
         if suffix.is_empty() {
@@ -236,7 +240,7 @@ fn resolve(
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
 }
 
-fn decode_percent(s: &str) -> String {
+fn decode_percent(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -247,17 +251,21 @@ fn decode_percent(s: &str) -> String {
         _ => None,
     };
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
             }
+            let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) else {
+                return None;
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8(out).ok()
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).

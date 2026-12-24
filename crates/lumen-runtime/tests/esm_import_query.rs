@@ -131,3 +131,37 @@ fn fragments_and_literal_hashes_have_distinct_keys_in_both_orders() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn malformed_percent_and_invalid_utf8_file_urls_reject() {
+    let dir = std::env::temp_dir().join(format!("lumen-bad-pct-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["%ZZ.mjs", "%FF.mjs"] {
+        fs::write(dir.join(name), format!("export default '{name}';")).unwrap();
+    }
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            const base = new URL("./", import.meta.url).href;
+            for (const bad of ["%ZZ.mjs", "%FF.mjs", "%2.mjs", "trail%"]) {
+              let rejected = false;
+              try {
+                await import(base + bad);
+              } catch {
+                rejected = true;
+              }
+              if (!rejected) throw Error("accepted malformed file URL: " + bad);
+            }
+            const zz = await import(base + "%25ZZ.mjs");
+            const ff = await import(base + "%25FF.mjs");
+            if (zz.default !== "%ZZ.mjs" || ff.default !== "%FF.mjs") {
+              throw Error("literal percent filenames failed: " + zz.default + "," + ff.default);
+            }
+            "#,
+            &dir.join("entry.mjs").to_string_lossy(),
+        )
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
