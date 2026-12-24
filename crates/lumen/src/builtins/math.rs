@@ -170,10 +170,11 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "hypot", 2, |i, _t, a| {
         // Coerce every argument (in order), then: any infinite operand yields +Infinity (even
         // alongside a NaN), otherwise any NaN yields NaN, otherwise the Euclidean norm.
-        // Track the sum of squares in units of the largest finite magnitude. The
-        // squares of the inputs themselves need not be representable as f64.
-        let mut scale = 0.0;
+        // Accumulate normalized squares. A power-of-two scale keeps changes of units
+        // exact for normal values, including when rescaling the compensation.
+        let mut scale = f64::MIN_POSITIVE;
         let mut sum = 0.0_f64;
+        let mut error = 0.0;
         let mut any_inf = false;
         let mut any_nan = false;
         for v in a {
@@ -182,13 +183,21 @@ pub(super) fn install_math(it: &mut Interp) {
                 any_inf = true;
             } else if n.is_nan() {
                 any_nan = true;
-            } else if n > scale {
-                let ratio = scale / n;
-                sum = 1.0 + sum * ratio * ratio;
-                scale = n;
             } else if n != 0.0 {
+                if n >= 2.0 * scale {
+                    // Clear the fraction bits to get the power of two at or below n.
+                    let next_scale = f64::from_bits(n.to_bits() & (0x7ff << 52));
+                    let shift = scale / next_scale;
+                    sum = sum * shift * shift;
+                    error = error * shift * shift;
+                    scale = next_scale;
+                }
                 let ratio = n / scale;
-                sum += ratio * ratio;
+                // Kahan summation carries each addition's rounding error to the next.
+                let term = ratio * ratio - error;
+                let next = sum + term;
+                error = (next - sum) - term;
+                sum = next;
             }
         }
         Ok(Value::Num(if any_inf {
