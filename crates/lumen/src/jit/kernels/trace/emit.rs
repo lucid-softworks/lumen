@@ -1,3 +1,5 @@
+#[cfg(lumen_x64)]
+pub(super) mod batch;
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Math {
     Add,
@@ -7,6 +9,9 @@ pub(super) enum Math {
     Mod,
     Neg,
     Sqrt,
+    Sin,
+    Cos,
+    Atan2,
     Floor,
     Pow,
     Max,
@@ -25,6 +30,8 @@ pub(super) enum Node {
     Input,
     Calc(Math, usize, usize),
     Guard(Test, usize, usize, bool),
+    #[cfg(lumen_x64)]
+    Select(usize, usize, usize, usize),
 }
 extern "C" fn pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1. && y.is_infinite()) {
@@ -48,12 +55,24 @@ extern "C" fn rem(x: f64, y: f64) -> f64 {
 extern "C" fn shr(x: f64, y: f64) -> f64 {
     (crate::eval::to_int32(x) >> (crate::eval::to_int32(y) & 31)) as f64
 }
+extern "C" fn sin(x: f64, _: f64) -> f64 {
+    x.sin()
+}
+extern "C" fn cos(x: f64, _: f64) -> f64 {
+    x.cos()
+}
+extern "C" fn atan2(x: f64, y: f64) -> f64 {
+    x.atan2(y)
+}
 extern "C" fn floor(x: f64, _: f64) -> f64 {
     x.floor()
 }
 impl Math {
     fn helper(self) -> extern "C" fn(f64, f64) -> f64 {
         match self {
+            Self::Sin => sin,
+            Self::Cos => cos,
+            Self::Atan2 => atan2,
             Self::Pow => pow,
             Self::Max => max,
             Self::Mod => rem,
@@ -74,7 +93,7 @@ impl Math {
         }
     }
 }
-pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Option<Vec<u8>> {
+pub(super) fn live_nodes(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Vec<bool> {
     let mut live = vec![false; nodes.len()];
     for out in roots {
         live[out] = true;
@@ -85,6 +104,12 @@ pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Op
                 live[a] = true;
                 live[b] = true
             }
+            #[cfg(lumen_x64)]
+            Node::Select(a, b, x, y) if live[j] => {
+                for k in [a, b, x, y] {
+                    live[k] = true;
+                }
+            }
             Node::Guard(_, a, b, _) => {
                 live[a] = true;
                 live[b] = true;
@@ -93,6 +118,10 @@ pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Op
             _ => {}
         }
     }
+    live
+}
+pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Option<Vec<u8>> {
+    let live = live_nodes(nodes, roots);
     #[cfg(lumen_arm64)]
     return arm64::generate(nodes, &live);
     #[cfg(lumen_x64)]
@@ -139,6 +168,14 @@ pub(super) fn generate(nodes: &[Node], roots: impl Iterator<Item = usize>) -> Op
                         }
                     }
                     mem(&mut code, &[0xf2, 0x0f, 0x11, 0x83], j);
+                }
+                Node::Select(a, b, x, y) => {
+                    // b > a rejects unordered, just like JS numeric a < b.
+                    mem(&mut code, &[0xf2, 0x0f, 0x10, 0x83], b);
+                    mem(&mut code, &[0x66, 0x0f, 0x2e, 0x83], a);
+                    mem(&mut code, &[0x48, 0x8b, 0x83], y);
+                    mem(&mut code, &[0x48, 0x0f, 0x47, 0x83], x);
+                    mem(&mut code, &[0x48, 0x89, 0x83], j);
                 }
                 Node::Guard(op, a, b, yes) => {
                     // Compare b with a. Above and above-or-equal both reject unordered.

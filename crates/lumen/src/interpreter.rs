@@ -8416,9 +8416,15 @@ impl Interp {
             if func.code.get().is_none() {
                 let n = func.calls.get().saturating_add(1);
                 func.calls.set(n);
-                // A body with a loop compiles on its first call: one call can run a million
-                // iterations, so the call-count threshold would leave it on the tree-walker.
-                if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
+                // A single invocation can contain a long loop. Give small
+                // literal loops one interpreted call to avoid compiling
+                // helpers that are used just once.
+                let eager = if n == 1 {
+                    crate::ast::SCAN_EAGER_LOOP
+                } else {
+                    crate::ast::SCAN_HAS_LOOP
+                };
+                if n > self.tier_threshold || func.scan_flags() & eager != 0 {
                     let compiled = crate::bytecode::compile(func);
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let src = func.source.as_deref().unwrap_or("<no source>");
@@ -10250,6 +10256,39 @@ impl Default for Interp {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn small_counted_loops_get_one_cold_call() {
+    let mut engine = crate::Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Bytecode);
+    engine.set_tier_threshold(8);
+    engine
+        .eval(
+            r#"
+        function short() { let s=0; for (let j=1;j<4;j++) s+=j; return s; }
+        function dynamic(n) { for (let j=0;j<n;j++) {} }
+        function nested(n) { for (let j=0;j<2;j++) for (let k=0;k<n;k++) {} }
+        function long() { for (let j=0;j<100;j++) {} }
+        dynamic(1); nested(1); long(); short();
+    "#,
+            false,
+        )
+        .unwrap();
+    let compiled = |e: &crate::Engine, name: &str| {
+        let value = e.interp.global.borrow().props.get(name).unwrap().value();
+        let object = value.as_obj().unwrap().borrow();
+        let Callable::User(u) = &object.call else {
+            panic!()
+        };
+        u.func.code.get().is_some()
+    };
+    assert!(!compiled(&engine, "short"));
+    for name in ["dynamic", "nested", "long"] {
+        assert!(compiled(&engine, name), "{name}");
+    }
+    assert!(matches!(engine.eval("short()",false).unwrap(), crate::Completion::Value(v) if v=="6"));
+    assert!(compiled(&engine, "short"));
 }
 
 #[cfg(test)]

@@ -196,11 +196,13 @@ pub(super) fn emit(
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
     let mut depth = u8::from(table.is_some() || flow.is_some() || extended.is_some());
-    let mut reads_this =
-        (effects.is_some() && argc == 0) || extended.as_ref().is_some_and(|p| p.reads_this);
-    let mut objects = extended
-        .as_ref()
-        .map_or(u8::from(effects.is_some() && argc == 1), |p| p.objects);
+    let returns_this = effects.as_ref().is_some_and(|plan| plan.returns_this);
+    let mut reads_this = (effects.is_some() && (argc == 0 || returns_this))
+        || extended.as_ref().is_some_and(|p| p.reads_this);
+    let mut objects = extended.as_ref().map_or(
+        u8::from(effects.is_some() && !returns_this && argc == 1),
+        |p| p.objects,
+    );
     let mut numbers = 0u8;
     if first != 0 {
         match ops[0] {
@@ -339,7 +341,7 @@ pub(super) fn emit(
         plan.guard(
             a,
             layout,
-            if argc == 0 { receiver } else { argument(0) },
+            if reads_this { receiver } else { argument(0) },
             miss,
         );
     }
@@ -512,6 +514,18 @@ pub(super) fn emit(
     a.bytes(&strong.to_le_bytes());
     a.bytes(&[1]);
     a.jcc(0x86, miss);
+    if let Some(plan) = effects.as_ref().filter(|p| p.returns_this) {
+        // Only the callee is released. The existing receiver owner is
+        // already in the result slot, even when it is the last reference.
+        a.mem(&[0x41, 0x89], 0x83, tick);
+        a.mem(&[0x48, 0xff], 0x8a, strong);
+        plan.commit(a, layout);
+        a.add_sp(callee as i8);
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+        a.bind(miss);
+        a.bytes(&[0x31, 0xc0, 0xc3]);
+        return Some(start);
+    }
     // A decrement is drop-free only while another strong owner remains.
     // If two inputs alias, use the regular call to handle their combined
     // count. Nothing below can invoke JS between checking and committing.

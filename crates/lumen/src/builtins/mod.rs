@@ -45,7 +45,9 @@ mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
 #[cfg(lumen_jit)]
-pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
+pub(crate) use math::{
+    nf_math_abs, nf_math_atan2, nf_math_cos, nf_math_max, nf_math_pow, nf_math_sin,
+};
 pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
 
 /// `args[i]` or `undefined`.
