@@ -37,7 +37,7 @@ rules! {
     Alert "no-alert" 0 "Unexpected alert.";
     Eval "no-eval" 1 "eval can be harmful.";
     Empty "no-empty" 0 "Empty block statement.";
-    Any "typescript/no-explicit-any" 0 "Unexpected any. Specify a different type.";
+    Any "typescript/no-explicit-any" 0 "Unexpected `any`. Specify a different type.";
     Unused "no-unused-vars" 1 "Unused binding.";
     PreferConst "prefer-const" 0 "Use 'const' instead.";
     Var "no-var" 0 "Unexpected var, use let or const instead.";
@@ -125,7 +125,7 @@ rules! {
     DoubleBang "typescript/no-extra-non-null-assertion" 1 "extra non-null assertion";
     ThisAlias "typescript/no-this-alias" 1 "Unexpected aliasing of 'this' to local variable.";
     WrapperType "typescript/no-wrapper-object-types" 1 "Use the primitive type instead of its wrapper object.";
-    TsComment "typescript/ban-ts-comment" 0 "Use '@ts-expect-error' instead of '@ts-ignore'.";
+    TsComment "typescript/ban-ts-comment" 0 "Use \"@ts-expect-error\" instead of @ts-ignore, as \"@ts-ignore\" will do nothing if the following line is error-free.";
     DupAttr "react/jsx-no-duplicate-props" 0 "No duplicate props allowed.";
     ReactKey "react/jsx-key" 0 "Missing key prop for element in iterator.";
     TestOnly "jest/no-focused-tests" 0 "Unexpected focused test.";
@@ -304,6 +304,19 @@ rules! {
     NextTypo "nextjs/no-typos" 0 "Misspelled Next.js data function.";
     Polyfill "nextjs/no-unwanted-polyfillio" 0 "Using polyfill.io is a security risk due to a supply chain attack in 2024.";
     SyncScript "nextjs/no-sync-scripts" 0 "Prevent synchronous scripts.";
+    BanTslint "typescript/ban-tslint-comment" 0 "TSLint directive.";
+    PreferExpect "typescript/prefer-ts-expect-error" 0 "Enforce using `@ts-expect-error` over `@ts-ignore`";
+    DynamicDelete "typescript/no-dynamic-delete" 0 "Do not delete dynamically computed property keys.";
+    NoNamespace "typescript/no-namespace" 0 "ES2015 module syntax is preferred over namespaces.";
+    UnsafeFunction "typescript/no-unsafe-function-type" 0 "The `Function` type accepts any function-like value.";
+    VarRequires "typescript/no-var-requires" 0 "Require statement not part of import statement.";
+    RequireImports "typescript/no-require-imports" 0 "Expected \"import\" statement instead of \"require\" call";
+    ImportTypeEffects "typescript/no-import-type-side-effects" 0 "TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.";
+    TypeConstraint "typescript/no-unnecessary-type-constraint" 0 "Unnecessary constraint.";
+    EnumInitial "typescript/prefer-enum-initializers" 0 "Missing enum initializer.";
+    EnumLiteral "typescript/prefer-literal-enum-member" 0 "Explicit enum values must only be literal values (string, number, boolean, etc.).";
+    NonNullCoalesce "typescript/no-non-null-asserted-nullish-coalescing" 0 "'Disallow non-null assertions in the left operand of a nullish coalescing operator";
+    EmptyInterface "typescript/no-empty-interface" 0 "an empty interface is equivalent to `{}`";
 }
 use Rule::*;
 impl Rule {
@@ -336,7 +349,8 @@ impl Rule {
             | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
             | SpecOnly | BadBitwise | NoAsync | ConstEnum | NoChaining | RestProperties | Amd
             | CommonJs | NoDefaultExport | DynamicRequire | ParentImport | WebpackLoader
-            | Unambiguous | DivRegex | RegexSpaces | Bom => "restriction",
+            | Unambiguous | DivRegex | RegexSpaces | Bom | DynamicDelete | NoNamespace
+            | VarRequires | RequireImports | ImportTypeEffects | EnumLiteral => "restriction",
             PreferConst | FunctionConstructor | StringTemplate | Ternary | ReturnAssign
             | NoLabels | ExtraSemi | NoContinue | NoScriptUrl | NoMultiAssign | NoNested
             | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
@@ -350,16 +364,18 @@ impl Rule {
             | VNodeTest | ImportTypes | ExportsLast | ImportFirst | GroupExports
             | NewlineImport | AnonymousDefault | DuplicateModules | MutableExports
             | NamedDefault | NamedExport | WildcardImport | NodeModules | PreferDefault
-            | MultiStr | NamedCapture | NumericLiterals => "style",
+            | MultiStr | NamedCapture | NumericLiterals | BanTslint | EmptyInterface => "style",
             SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
             | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
             | NoElse | MaxDeps | MaxClasses | MaxLines | InlineComment | WarningComment
-            | UnicodeRegex | SymbolDescription => "pedantic",
+            | UnicodeRegex | SymbolDescription | PreferExpect | UnsafeFunction | EnumInitial => {
+                "pedantic"
+            }
             Undef | ReturnFinally => "nursery",
             NoNew | NoConcat | NoBoolTernary | ExportsAssign | AlwaysReturn | MultipleResolved
             | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis | JCommentTest
             | VCommentTest | AbsolutePath | EmptyNamed | UnassignedImport | ImpliedEval
-            | ExtendNative => "suspicious",
+            | ExtendNative | TypeConstraint | NonNullCoalesce => "suspicious",
             PropJsx | PropArray | PropFunc | PropObject => "perf",
         }
     }
@@ -367,7 +383,11 @@ impl Rule {
         match self {
             DuplicateModules | EmptyNamed | NewlineImport => "conditional_fix",
             NextTypo | Increment | Typeof | UnsafeNegation => "conditional_suggestion",
-            Bom => "fixable_fix",
+            ParameterProperty | TsComment | ImportTypeEffects | TypeConstraint | EnumInitial
+            | NonNullCoalesce => "conditional_suggestion",
+            AssertChain | PreferExpect => "fixable_suggestion",
+            Any => "conditional_fix",
+            BanTslint | Bom => "fixable_fix",
             RegexSpaces => "fixable_suggestion",
             NumericLiterals => "conditional_fix",
             DivRegex => "fixable_suggestion",
@@ -473,7 +493,7 @@ impl Checks<'_, '_> {
     pub(super) fn one(&mut self, r: Rule, i: usize) {
         self.warn(r, self.f.t[i].range())
     }
-    pub fn directives(&mut self) {
+    pub fn directives(&mut self) -> super::Result<()> {
         let f = self.f;
         for range in &f.comments {
             let text = f.src[range.clone()]
@@ -481,11 +501,8 @@ impl Checks<'_, '_> {
                 .trim_matches('*')
                 .trim_end_matches("*/")
                 .trim();
-            if f.ts && f.src[range.clone()].starts_with("///") {
-                self.reference(range.clone(), text)
-            }
-            if f.ts && text.starts_with("@ts-ignore") {
-                self.warn(TsComment, range.clone())
+            if f.ts || self.level(BanTslint) > 0 {
+                self.type_comment(range.clone())?;
             }
             if self.opts.no_inline {
                 continue;
@@ -529,6 +546,7 @@ impl Checks<'_, '_> {
                 }
             }
         }
+        Ok(())
     }
     pub fn visit(&mut self) {
         let f = self.f;
@@ -585,7 +603,8 @@ impl Checks<'_, '_> {
                 continue;
             }
             match s {
-                "!" if a == "!" && !(f.ts && i > 0 && f.name(i - 1) && !f.newline(i)) => {
+                "!" if f.ts && self.postfix_assertion(i) => {}
+                "!" if a == "!" => {
                     if p != "!" {
                         self.negated_relation(i)
                     }
@@ -639,38 +658,22 @@ impl Checks<'_, '_> {
                 }
                 "this"
                     if f.ts
-                        && p == "="
-                        && i >= 3
-                        && matches!(f.at(i - 3), "let" | "const" | "var") =>
+                        && matches!(p, "=" | "||=" | "&&=" | "??=")
+                        && self.level(ThisAlias) > 0 =>
                 {
-                    self.one(ThisAlias, i - 2)
+                    self.alias_this(i)
                 }
-                "any"
-                    if f.ts
-                        && matches!(
-                            p,
-                            ":" | "as" | "=" | "<" | "|" | "&" | "," | "extends" | "=>"
-                        ) =>
-                {
-                    self.one(Any, i)
-                }
+                "any" if f.ts && self.level(Any) > 0 => self.explicit_any(i),
                 "Number" | "String" | "Boolean" | "Object" | "Symbol" | "BigInt"
-                    if f.ts && matches!(p, ":" | "as" | "extends" | "<" | "|") =>
+                    if f.ts && self.level(WrapperType) > 0 =>
                 {
-                    let primitive = match s {
-                        "Number" => "number",
-                        "String" => "string",
-                        "Boolean" => "boolean",
-                        "Symbol" => "symbol",
-                        "BigInt" => "bigint",
-                        _ => "object",
-                    };
-                    self.emit(
-                        WrapperType,
-                        t.range(),
-                        "Do not use wrapper object types.",
-                        Some((t.range(), primitive)),
-                    )
+                    self.wrapper_type(i)
+                }
+                "constructor" if f.ts && a == "(" && f.at(f.after(i + 1)) == ":" => {
+                    let parent = t.parent as usize;
+                    if f.prev(parent) == "=" {
+                        self.one(MisusedNew, i)
+                    }
                 }
                 "new" => match a {
                     "Promise" if b == "(" && f.at(i + 3) == "async" => {
@@ -730,28 +733,7 @@ impl Checks<'_, '_> {
                 "delete" if f.name(i + 1) && !matches!(b, "." | "[" | "?." | "(") => {
                     self.warn(DeleteVar, f.span(i, i + 2))
                 }
-                "!" if !matches!(p, "!" | "typeof" | "void" | "~")
-                    && !(f.ts
-                        && i > 0
-                        && f.name(i - 1)
-                        && !f.newline(i)
-                        && !matches!(p, "return" | "throw" | "case")) =>
-                {
-                    self.negated_relation(i)
-                }
-                "!" if f.ts && i > 0 && f.name(i - 1) && !f.newline(i) => {
-                    if a == "!" {
-                        self.emit(
-                            DoubleBang,
-                            t.range(),
-                            RULES[DoubleBang as usize].3,
-                            Some((t.range(), "")),
-                        )
-                    }
-                    if matches!(a, "." | "[" | ";" | "," | ")" | "!" | "") {
-                        self.one(NotNull, i)
-                    }
-                }
+                "!" if !matches!(p, "!" | "typeof" | "void" | "~") => self.negated_relation(i),
                 "as" if a == p => self.redundant_name(i),
                 "RegExp" if a == "(" => self.regexp_constructor(i + 2),
                 "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">=" if i > 0 && !a.is_empty() => {

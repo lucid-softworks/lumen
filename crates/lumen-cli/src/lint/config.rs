@@ -70,6 +70,31 @@ pub(super) struct Native {
     pub ignore_export: bool,
     pub ignore_import: bool,
     pub ignore_destructuring: bool,
+    pub ts: TypeOptions,
+}
+#[derive(Clone, Default)]
+pub(super) struct TypeOptions {
+    pub directive: [Directive; 4],
+    pub min_desc: Option<usize>,
+    pub triple: [Option<String>; 3],
+    pub fix_unknown: bool,
+    pub ignore_rest: bool,
+    pub deny_destructure: bool,
+    pub aliases: Vec<String>,
+    pub allow_declarations: bool,
+    pub allow_definition: Option<bool>,
+    pub allow_extends: bool,
+    pub allow_bits: bool,
+    pub require: [Vec<String>; 2],
+    pub import_equals: bool,
+}
+#[derive(Clone, Default)]
+pub(super) enum Directive {
+    #[default]
+    Default,
+    Ban,
+    Allow,
+    Description(Option<String>),
 }
 #[derive(Clone, Default)]
 pub(super) struct ShorthandOptions {
@@ -193,6 +218,107 @@ impl Native {
             _ => Err(invalid()),
         };
         match (rule, args) {
+            (Rule::TsComment, [o]) => {
+                keys(
+                    o,
+                    &[
+                        "minimumDescriptionLength",
+                        "ts-check",
+                        "ts-nocheck",
+                        "ts-ignore",
+                        "ts-expect-error",
+                    ],
+                )?;
+                self.ts.min_desc = o.get("minimumDescriptionLength").map(number).transpose()?;
+                for (n, key) in ["ts-check", "ts-nocheck", "ts-ignore", "ts-expect-error"]
+                    .iter()
+                    .enumerate()
+                {
+                    self.ts.directive[n] = match o.get(key) {
+                        None => Directive::Default,
+                        Some(Value::Literal(v)) if v == "true" => Directive::Ban,
+                        Some(Value::Literal(v)) if v == "false" => Directive::Allow,
+                        Some(Value::String(v)) if v == "allow-with-description" => {
+                            Directive::Description(None)
+                        }
+                        Some(v) => {
+                            keys(v, &["descriptionFormat"])?;
+                            let pattern = match v.get("descriptionFormat") {
+                                None => None,
+                                Some(Value::String(pat)) => {
+                                    lumen_host::TextPattern::new(pat)?;
+                                    Some(pat.clone())
+                                }
+                                _ => return Err(invalid()),
+                            };
+                            Directive::Description(pattern)
+                        }
+                    };
+                }
+            }
+            (Rule::TripleSlash, [o]) => {
+                keys(o, &["lib", "path", "types"])?;
+                for (n, key) in ["lib", "path", "types"].iter().enumerate() {
+                    self.ts.triple[n] = match o.get(key) {
+                        None => None,
+                        Some(Value::String(mode))
+                            if matches!(mode.as_str(), "always" | "never")
+                                || n == 2 && mode == "prefer-import" =>
+                        {
+                            Some(mode.clone())
+                        }
+                        _ => return Err(invalid()),
+                    };
+                }
+            }
+            (Rule::Any, [o]) => {
+                keys(o, &["fixToUnknown", "ignoreRestArgs"])?;
+                self.ts.fix_unknown = flag(o, "fixToUnknown")?;
+                self.ts.ignore_rest = flag(o, "ignoreRestArgs")?;
+            }
+            (Rule::ThisAlias, [o]) => {
+                keys(o, &["allowedNames", "allowNames", "allowDestructuring"])?;
+                self.ts.deny_destructure =
+                    o.get("allowDestructuring").is_some() && !flag(o, "allowDestructuring")?;
+                self.ts.aliases = strings(
+                    o,
+                    if o.get("allowNames").is_some() {
+                        "allowNames"
+                    } else {
+                        "allowedNames"
+                    },
+                )?;
+            }
+            (Rule::NoNamespace, [o]) => {
+                keys(o, &["allowDeclarations", "allowDefinitionFiles"])?;
+                self.ts.allow_declarations = flag(o, "allowDeclarations")?;
+                self.ts.allow_definition = o
+                    .get("allowDefinitionFiles")
+                    .map(|_| flag(o, "allowDefinitionFiles"))
+                    .transpose()?;
+            }
+            (Rule::EmptyInterface, [o]) => {
+                keys(o, &["allowSingleExtends", "allow_single_extends"])?;
+                self.ts.allow_extends =
+                    flag(o, "allowSingleExtends")? || flag(o, "allow_single_extends")?;
+            }
+            (Rule::EnumLiteral, [o]) => {
+                keys(o, &["allowBitwiseExpressions"])?;
+                self.ts.allow_bits = flag(o, "allowBitwiseExpressions")?;
+            }
+            (Rule::RequireImports | Rule::VarRequires, [o]) => {
+                if rule == Rule::RequireImports {
+                    keys(o, &["allow", "allowAsImport"])?;
+                    self.ts.import_equals = flag(o, "allowAsImport")?;
+                } else {
+                    keys(o, &["allow"])?
+                }
+                let patterns = strings(o, "allow")?;
+                for pat in &patterns {
+                    lumen_host::TextPattern::new(pat)?;
+                }
+                self.ts.require[usize::from(rule == Rule::VarRequires)] = patterns;
+            }
             (Rule::PropJsx | Rule::PropArray | Rule::PropFunc | Rule::PropObject, [o]) => {
                 keys(o, &["nativeAllowList"])?;
                 self.native_props[rule as usize - Rule::PropJsx as usize] =

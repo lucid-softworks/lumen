@@ -1380,3 +1380,171 @@ export default function App(){return <>
     assert_eq!(out.matches("next(inline-script-id)").count(), 1, "{out}");
     assert_eq!(out.matches("\"code\"").count(), 3, "{out}");
 }
+
+#[test]
+fn typescript_comments_and_declaration_files() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"plugins":["typescript"],"categories":{"correctness":"off"},"rules":{
+        "typescript/ban-ts-comment":["error",{"ts-expect-error":{"descriptionFormat":"^: TS\\d+ because .+$"}}],
+        "typescript/triple-slash-reference":"error",
+        "typescript/no-useless-empty-export":"error",
+        "typescript/ban-tslint-comment":"error"
+    }}"#);
+    p.put("types.d.ts", "export type User = string; export {};");
+    p.run(&["types.d.ts"], 0);
+    p.put(
+        "index.ts",
+        r#"/// <reference types="api" />
+import {fetch} from "api";
+// @ts-expect-error: TS333 because old client
+fetch();
+// @ts-expect-error: unclear
+fetch(1);
+// tslint:disable-next-line
+fetch(2);
+"#,
+    );
+    let out = p.run(&["-f", "json", "--fix", "index.ts"], 1);
+    assert_eq!(
+        out.matches("typescript(ban-ts-comment)").count(),
+        1,
+        "{out}"
+    );
+    assert!(out.contains("typescript(triple-slash-reference)"));
+    assert!(!fs::read_to_string(p.0.join("index.ts"))
+        .unwrap()
+        .contains("tslint:"));
+}
+#[test]
+fn type_keyword_options_and_nested_tsx_generics() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["typescript"],"categories":{"correctness":"off"},"rules":{
+        "typescript/no-explicit-any":["error",{"fixToUnknown":true,"ignoreRestArgs":true}],
+        "typescript/no-unnecessary-type-constraint":"error",
+        "typescript/no-wrapper-object-types":"error"
+    }}"#,
+    );
+    p.put("view.tsx","const render = <T extends unknown>(...args: any[]) => <View />; const list: Array<any> = []; const values = { ctor: Number };");
+    p.run(&["--fix-suggestions", "view.tsx"], 0);
+    assert_eq!(fs::read_to_string(p.0.join("view.tsx")).unwrap(),"const render = <T,>(...args: any[]) => <View />; const list: Array<unknown> = []; const values = { ctor: Number };");
+}
+#[test]
+fn type_import_suggestions_and_dynamic_require_allowlists() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"plugins":["typescript"],"categories":{"correctness":"off"},"rules":{
+        "typescript/no-import-type-side-effects":"error",
+        "typescript/no-require-imports":["error",{"allow":["^local/"]}]
+    }}"#,
+    );
+    p.put("api.ts","import { type Client, type Api as Public } from 'api';\nconst a = require('local/client');\nconst b = require(`local/${id}`);\n");
+    let out = p.run(&["--fix-suggestions", "-f", "json", "api.ts"], 1);
+    assert_eq!(
+        out.matches("typescript(no-require-imports)").count(),
+        1,
+        "{out}"
+    );
+    assert!(fs::read_to_string(p.0.join("api.ts"))
+        .unwrap()
+        .starts_with("import type { Client, Api as Public }"));
+}
+
+#[test]
+fn parameter_property_suggestions_preserve_prior_writes_and_branches() {
+    let p = Project::new();
+    p.put(
+        "item.ts",
+        r#"class Item {
+  constructor(public age: number, public id: string, public title: string) {
+    ++age;
+    this.age = age;
+    if (id) this.id = id; else {}
+    this.title = "before";
+    this.title = title;
+  }
+}"#,
+    );
+    let out = p.run(
+        &[
+            "--fix-suggestions",
+            "-A",
+            "all",
+            "-D",
+            "typescript/no-unnecessary-parameter-property-assignment",
+            "-f",
+            "json",
+            "item.ts",
+        ],
+        1,
+    );
+    assert_eq!(
+        out.matches("typescript(no-unnecessary-parameter-property-assignment)")
+            .count(),
+        1,
+        "{out}"
+    );
+    let text = fs::read_to_string(p.0.join("item.ts")).unwrap();
+    for part in [
+        "this.age = age;",
+        "if (id) {} else {}",
+        "this.title = title;",
+    ] {
+        assert!(text.contains(part), "{text}")
+    }
+}
+
+#[test]
+fn touching_fixes_keep_unapplied_diagnostic_in_original_coordinates() {
+    let p = Project::new();
+    p.put("value.ts", "x!!!.prop;");
+    let out = p.run(
+        &[
+            "--fix",
+            "-A",
+            "all",
+            "-D",
+            "typescript/no-extra-non-null-assertion",
+            "-f",
+            "json",
+            "value.ts",
+        ],
+        1,
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("value.ts")).unwrap(),
+        "x!!.prop;"
+    );
+    assert!(out.contains("\"offset\":2,"), "{out}");
+}
+
+#[test]
+fn literal_annotations_and_enum_values_distinguish_runtime_expressions() {
+    let p = Project::new();
+    p.put(
+        "ids.ts",
+        "const name: 'me' = \"me\"; enum Id { User = 0xff, Admin = 255 } const ok = x < 3 > 3;",
+    );
+    let out = p.run(
+        &[
+            "--fix",
+            "-A",
+            "all",
+            "-D",
+            "typescript/no-duplicate-enum-values",
+            "-D",
+            "typescript/prefer-as-const",
+            "-f",
+            "json",
+            "ids.ts",
+        ],
+        1,
+    );
+    assert!(out.contains("typescript(no-duplicate-enum-values)"));
+    assert_eq!(
+        fs::read_to_string(p.0.join("ids.ts")).unwrap(),
+        "const name = \"me\" as const; enum Id { User = 0xff, Admin = 255 } const ok = x < 3 > 3;"
+    );
+}

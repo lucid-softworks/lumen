@@ -35,7 +35,16 @@ def literal(token):
         n = token.index('"')
         return token[n + 1:-n]
     if token.startswith('"'):
-        # JSON and Rust share these string escapes. Skip Rust-only escapes.
+        # Decode Rust Unicode escapes before passing common escapes to JSON.
+        # An escaped backslash must remain literal.
+        def scalar(match):
+            if match[1] is None:
+                return match[0]
+            value = int(match[1], 16)
+            if value > 0x10ffff or 0xd800 <= value <= 0xdfff:
+                raise ValueError("invalid scalar")
+            return json.dumps(chr(value))[1:-1]
+        token = re.sub(r"\\\\|\\u\{([0-9a-fA-F]{1,6})\}", scalar, token)
         return json.loads(token.replace("\n", "\\n").replace("\t", "\\t"))
     raise ValueError("dynamic source")
 
@@ -53,7 +62,7 @@ def fixture_name(raw):
     parts = raw.replace("\\", "/").split("/")
     start = next((i for i, v in enumerate(parts) if v in ("pages", "app", "components")), len(parts)-1)
     suffix = parts[start:]
-    if (len(suffix) > 10 or not re.fullmatch(r"[\w.-]+\.(?:js|jsx|tsx|ts)", suffix[-1])
+    if (len(suffix) > 10 or not re.fullmatch(r"[\w.-]+\.(?:[cm]?[jt]s|jsx|tsx)", suffix[-1])
             or not all(re.fullmatch(r"[\w-][\w.-]{0,80}", v) for v in suffix)):
         raise ValueError("unsupported fixture name")
     return "/".join(suffix)
@@ -103,6 +112,11 @@ def options(rest, helpers):
             raise ValueError("dynamic JSON")
         pos += 3
         end = rest.index(")", pos)
+        # vec![...] with literal elements encodes the same array as [...].
+        for j in reversed(range(pos, end - 2)):
+            if rest[j:j + 3] == ["vec", "!", "["]:
+                del rest[j:j + 2]
+                end -= 2
         tokens = [json.dumps(literal(v)) if v.startswith(('r"', 'r#', '"')) else v
                   for i, v in enumerate(rest[pos:end], pos)
                   if not (v == "," and rest[i + 1] in ("]", "}", ")"))]
@@ -132,6 +146,14 @@ def cases(path):
         if len(names) == 1:
             helpers["filename"] = [t.group() for t in TOKEN.finditer(names[0]) if t.lastgroup != "space"]
     for vec in START.finditer(text):
+        # A rule can contain separate tests for ordinary source and .d.ts.
+        # Apply an explicit language override only to its own test function.
+        start = text.rfind("#[test]", 0, vec.start())
+        end = text.find("#[test]", vec.end())
+        section = text[max(0, start):end if end != -1 else len(text)]
+        extensions = set(re.findall(
+            r'\.change_rule_path_extension\("\.?((?:d\.)?(?:[cm]?[jt]s|jsx|tsx))"\)', section))
+        extension = extensions.pop() if len(extensions) == 1 else "tsx"
         stack, item = [], []
         for tok in TOKEN.finditer(text, vec.end()):
             if tok.lastgroup == "space":
@@ -171,6 +193,7 @@ def cases(path):
                         if kind == "fix" and rest[0:6] == [",", "None", ",", "Some", "(", "PathBuf"]:
                             rest = [",", "None", *rest]
                         args, settings = options(rest, helpers)
+                        settings["_extension"] = extension
                         src = code
                     except (IndexError, ValueError):
                         pass
@@ -229,15 +252,13 @@ def compare(rule_root, key, commands, examples, vectors, conflicts):
     for path in sorted(sources):
         if not path.is_file():
             continue
-        # Tester::new uses TSX unless the test explicitly switches language.
-        extensions = set(re.findall(r'\.change_rule_path_extension\("\.?(\w+)"\)', path.read_text()))
-        ext = extensions.pop() if len(extensions) == 1 else "tsx"
-        if scope in ("jest", "vitest"):
-            ext = "test." + ext
         for kind, source, args, settings, fixed, mode in cases(path):
             if source is None:
                 stats["skipped_dynamic_or_configured"] += 1
             else:
+                ext = settings.pop("_extension")
+                if scope in ("jest", "vitest"):
+                    ext = "test." + ext
                 fixture = settings.pop("_fixture_path", None)
                 batch = kind == "fix", json.dumps([args, settings, mode], sort_keys=True)
                 group = groups[batch]

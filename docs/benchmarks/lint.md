@@ -10,35 +10,35 @@ The harness verifies file counts and stable output on every run. Matching Oxlint
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 3.89 | 35.52 | 8.72 | 0 / 0 / 0 | yes |
-| small-js | 100 | 4.98 | 36.34 | 11.33 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 11.78 | 42.38 | 19.89 | 0 / 0 / 0 | yes |
-| large-js | 1 | 9.66 | 40.70 | 13.46 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 10.99 | 43.61 | 20.37 | 0 / 0 / 0 | yes |
-| components | 256 | 6.10 | 38.24 | 13.13 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 5.65 | 39.06 | 12.15 | 900 / 900 / 900 | no |
-| defaults | 13 | 4.76 | 37.20 | 10.57 | 108 / 108 / 90 | no |
-| flow | 2 | 4.37 | 36.80 | 9.84 | 48 / 48 / 23 | no |
-| runtime | 49 | 9.61 | 39.16 | 12.92 | 75 / 75 / 547 | no |
-| web | 65 | 6.55 | 38.82 | 12.14 | 19 / 19 / 105 | no |
-| plugin | 10 | 12.64 | 74.19 | 16.48 | 20 / 20 / 20 | yes |
+| single | 1 | 3.96 | 35.39 | 8.89 | 0 / 0 / 0 | yes |
+| small-js | 100 | 5.11 | 36.36 | 11.82 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.91 | 42.55 | 20.14 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.74 | 40.06 | 13.50 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.71 | 42.35 | 19.61 | 0 / 0 / 0 | yes |
+| components | 256 | 6.02 | 38.48 | 13.16 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.61 | 37.87 | 12.09 | 900 / 900 / 900 | no |
+| defaults | 13 | 4.41 | 36.44 | 10.69 | 108 / 108 / 90 | no |
+| flow | 2 | 4.13 | 35.23 | 9.43 | 48 / 48 / 23 | no |
+| runtime | 49 | 9.91 | 39.86 | 13.31 | 75 / 75 / 547 | no |
+| web | 65 | 6.58 | 38.31 | 11.96 | 19 / 19 / 105 | no |
+| plugin | 10 | 12.57 | 74.46 | 16.23 | 20 / 20 / 20 | yes |
 
 ## Shared Oxlint configuration
 
 | Workload | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|
-| single | 1 | 3.73 | 33.93 | 8.18 | 0 / 0 / 0 | yes |
-| small-js | 100 | 4.86 | 34.90 | 10.13 | 0 / 0 / 0 | yes |
-| many-js | 1000 | 11.84 | 42.61 | 19.09 | 0 / 0 / 0 | yes |
-| large-js | 1 | 9.23 | 39.60 | 11.85 | 0 / 0 / 0 | yes |
-| many-ts | 1000 | 10.68 | 41.64 | 18.47 | 0 / 0 / 0 | yes |
-| components | 256 | 5.60 | 35.85 | 11.84 | 0 / 0 / 0 | yes |
-| diagnostics | 100 | 5.18 | 36.11 | 10.91 | 900 / 900 / 900 | yes |
-| defaults | 13 | 4.23 | 35.38 | 9.61 | 108 / 108 / 110 | no |
-| flow | 2 | 4.13 | 35.48 | 9.40 | 48 / 48 / 59 | no |
-| runtime | 49 | 9.37 | 37.98 | 11.67 | 75 / 75 / 75 | no |
-| web | 65 | 5.95 | 36.09 | 10.41 | 19 / 19 / 20 | no |
-| plugin | 10 | 12.22 | 72.49 | 15.93 | 20 / 20 / 20 | yes |
+| single | 1 | 4.05 | 36.70 | 9.00 | 0 / 0 / 0 | yes |
+| small-js | 100 | 5.20 | 37.09 | 10.75 | 0 / 0 / 0 | yes |
+| many-js | 1000 | 11.69 | 42.34 | 18.81 | 0 / 0 / 0 | yes |
+| large-js | 1 | 9.91 | 40.03 | 12.63 | 0 / 0 / 0 | yes |
+| many-ts | 1000 | 10.74 | 41.87 | 18.80 | 0 / 0 / 0 | yes |
+| components | 256 | 6.29 | 39.23 | 13.01 | 0 / 0 / 0 | yes |
+| diagnostics | 100 | 5.85 | 38.46 | 12.20 | 900 / 900 / 900 | yes |
+| defaults | 13 | 4.68 | 36.95 | 10.08 | 108 / 108 / 110 | no |
+| flow | 2 | 4.22 | 34.77 | 9.65 | 48 / 48 / 59 | no |
+| runtime | 49 | 9.80 | 41.05 | 12.59 | 75 / 75 / 75 | no |
+| web | 65 | 6.32 | 36.69 | 10.97 | 19 / 19 / 20 | no |
+| plugin | 10 | 12.55 | 73.90 | 16.25 | 20 / 20 / 20 | yes |
 
 The second run adds an empty `.oxlintrc.json` to each project except the plugin project. Both runs use the same explicit rule and module in that project. Bun can differ even with a shared configuration. See the [raw samples, hashes and match flags](lint-samples.json).
 
@@ -48,13 +48,14 @@ Each project has 100 generated TypeScript or TSX files and its own explicit rule
 
 | Scope | Files | Lumen ms | Oxlint ms | Bun ms | Diagnostics L / O / B | Oxlint matches | Bun matches |
 |---|---:|---:|---:|---:|---:|:---:|:---:|
-| import | 100 | 5.15 | 36.95 | 10.51 | 1000 / 1000 / 1000 | yes | yes |
-| node | 100 | 5.01 | 35.84 | 10.76 | 400 / 400 / 400 | yes | yes |
-| promise | 100 | 4.88 | 35.98 | 10.28 | 300 / 300 / 200 | yes | no |
-| jest | 100 | 4.72 | 35.41 | 10.18 | 400 / 400 / 400 | yes | yes |
-| react_perf | 100 | 5.00 | 35.29 | 10.43 | 400 / 400 / 400 | yes | yes |
-| nextjs | 100 | 5.09 | 36.07 | 10.60 | 400 / 400 / 400 | yes | yes |
-| vitest | 100 | 4.96 | 35.38 | 10.37 | 400 / 400 / 400 | yes | yes |
+| import | 100 | 5.41 | 38.07 | 10.74 | 1000 / 1000 / 1000 | yes | yes |
+| node | 100 | 4.85 | 35.78 | 10.21 | 400 / 400 / 400 | yes | yes |
+| promise | 100 | 5.13 | 36.11 | 10.53 | 300 / 300 / 200 | yes | no |
+| jest | 100 | 5.12 | 36.69 | 10.47 | 400 / 400 / 400 | yes | yes |
+| react_perf | 100 | 4.95 | 35.82 | 10.57 | 400 / 400 / 400 | yes | yes |
+| nextjs | 100 | 4.95 | 36.41 | 10.78 | 400 / 400 / 400 | yes | yes |
+| typescript | 100 | 5.40 | 37.71 | 11.06 | 500 / 500 / 500 | yes | yes |
+| vitest | 100 | 5.06 | 36.18 | 10.56 | 400 / 400 / 400 | yes | yes |
 
 ## Coverage and limitations
 

@@ -289,6 +289,37 @@ impl<'a> Scanner<'a> {
         }
         Err((start, "Unterminated template literal"))
     }
+    /// Distinguish a TSX opening tag from nested generic parameters
+    /// followed by a function parameter list.
+    fn type_parameters(&self) -> bool {
+        let text = self.rest();
+        let mut depth = 0;
+        for (i, c) in text.bytes().enumerate() {
+            match c {
+                b'<' => depth += 1,
+                b'>' if text.as_bytes().get(i.wrapping_sub(1)) != Some(&b'=') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let rest = text[i + 1..].trim_start();
+                        if !rest.starts_with('(') {
+                            return false;
+                        }
+                        let params = &text[..i];
+                        return self.f.prev(self.f.t.len()) == "new"
+                            || params.contains(',')
+                            || params.contains(" extends ")
+                            || rest
+                                .split_once(')')
+                                .is_some_and(|(_, tail)| tail.trim_start().starts_with("=>"));
+                    }
+                }
+                b';' if depth == 1 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn jsx(&mut self) -> Result<(), Error> {
         let start = self.i;
         let mut levels = 0;
@@ -436,11 +467,7 @@ impl<'a> Scanner<'a> {
                 b'<' if expr
                     && self.allow_jsx
                     && (d == b'>' || d.is_ascii_alphabetic())
-                    && !(self.f.ts
-                        && self.rest().split_once('>').is_some_and(|(x, r)| {
-                            (x.ends_with(',') || x.contains(" extends "))
-                                && r.trim_start().starts_with('(')
-                        })) =>
+                    && !(self.f.ts && self.type_parameters()) =>
                 {
                     self.jsx()?;
                     expr = false;

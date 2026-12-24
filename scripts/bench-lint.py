@@ -94,6 +94,16 @@ export const failed = new Promise.reject('failed');
     <body><img src="/logo.png" /><script src="/bundle.js" /></body></html>;
 }
 """),
+    "typescript": (
+        "no-explicit-any no-namespace no-unsafe-function-type no-dynamic-delete no-this-alias",
+        """namespace Metrics {
+  export function update(data: any, key: string, callback: Function) {
+    const owner = this;
+    delete data[key];
+    callback(owner);
+  }
+}
+"""),
     "vitest": (
         "no-focused-tests no-disabled-tests prefer-strict-equal prefer-to-have-length",
         """import {describe, it, test, expect} from 'vitest';

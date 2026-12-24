@@ -3,34 +3,9 @@ use super::{
     rules::{Checks, Rule::*, RULES},
     scan::Kind,
 };
-use std::{collections::HashMap, ops::Range};
+use std::collections::HashMap;
 
 impl Checks<'_, '_> {
-    pub(super) fn reference(&mut self, span: Range<usize>, text: &str) {
-        let Some(attrs) = text.strip_prefix("<reference ") else {
-            return;
-        };
-        let Some((key, value)) = attrs.trim_start().split_once('=') else {
-            return;
-        };
-        let path = value
-            .trim_start()
-            .trim_start_matches(['\'', '"'])
-            .split(['\'', '"'])
-            .next()
-            .unwrap_or("");
-        if key.trim() == "path" && !path.is_empty() {
-            self.emit(
-                TripleSlash,
-                span,
-                format!(
-                    "Do not use a triple slash reference for {path}, use `import` style instead."
-                ),
-                None,
-            )
-        }
-    }
-
     pub(super) fn decimal_escape(&mut self, i: usize) {
         let f = self.f;
         let mut chars = f.at(i).char_indices();
@@ -218,7 +193,9 @@ impl Checks<'_, '_> {
             if t.parent == u32::MAX && matches!(s, "import" | "export") {
                 if s == "export" && name == "{" && f.at(i + 2) == "}" && f.at(i + 3) != "from" {
                     exports.push(i)
-                } else if !matches!(name, "(" | ".") {
+                } else if !matches!(name, "(" | ".")
+                    && !(s == "import" && f.at(i + 2) == "=" && f.at(i + 3) != "require")
+                {
                     module = true
                 }
             }
@@ -232,7 +209,7 @@ impl Checks<'_, '_> {
             if s == "module" {
                 self.emit(
                     Namespace,
-                    f.span(i, f.after(open)),
+                    f.span(i - usize::from(f.prev(i) == "declare"), f.after(open)),
                     RULES[Namespace as usize].3,
                     Some((t.range(), "namespace")),
                 );
@@ -240,14 +217,21 @@ impl Checks<'_, '_> {
             }
             let entry = types.entry((t.parent, name)).or_default();
             if s == "class" {
-                entry.0.push(i + 1)
+                if !matches!(f.prev(i), "=" | "(" | "," | "return" | "[") {
+                    entry.0.push(i + 1)
+                }
             } else {
                 entry.1.push(i + 1)
             }
             let mut j = open + 1;
             while j < f.t[open].pair {
-                if matches!(f.at(j), "constructor" | "new") && f.at(j + 1) == "(" {
-                    let body = f.after(j + 1);
+                let params = if f.at(j) == "new" && f.at(j + 1) == "<" {
+                    f.until(j + 2, f.t[open].pair, &["(", ";"])
+                } else {
+                    j + 1
+                };
+                if matches!(f.at(j), "constructor" | "new") && f.at(params) == "(" {
+                    let body = f.after(params);
                     let returns_self =
                         f.at(j) == "new" && f.at(body) == ":" && f.at(body + 1) == name;
                     if s == "interface" && (f.at(j) == "constructor" || returns_self) {
@@ -275,7 +259,13 @@ impl Checks<'_, '_> {
                 }
             }
         }
-        if module {
+        if module
+            && !self
+                .path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|s| [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| s.ends_with(e)))
+        {
             for i in exports {
                 let span = f.span(i, i + 3 + usize::from(f.at(i + 3) == ";"));
                 self.emit(
@@ -287,43 +277,150 @@ impl Checks<'_, '_> {
             }
         }
     }
+
     fn parameter_properties(&mut self, params: usize, body: usize) {
         let f = self.f;
-        let mut properties = Vec::new();
+        if self.level(ParameterProperty) == 0 {
+            return;
+        }
+        let mut properties = HashMap::new();
         let mut k = params + 1;
         while k < f.t[params].pair {
-            if matches!(f.at(k), "public" | "protected" | "private" | "readonly") {
-                while matches!(
-                    f.at(k),
-                    "public" | "protected" | "private" | "readonly" | "override"
-                ) {
-                    k += 1
-                }
-                if f.name(k) {
-                    properties.push(f.at(k))
-                }
+            let begin = k;
+            while matches!(
+                f.at(k),
+                "public" | "protected" | "private" | "readonly" | "override"
+            ) {
+                k += 1
             }
-            k = f.until(k, f.t[params].pair, &[","]) + 1
+            if begin != k && f.name(k) {
+                properties.insert(f.at(k), ParamState::default());
+            }
+            k = f.until(k, f.t[params].pair, &[","]) + 1;
         }
         if properties.is_empty() {
             return;
         }
-        let mut j = body + 1;
-        while j < f.t[body].pair {
-            let key = f.at(j + 2);
-            if f.at(j) == "this"
-                && f.at(j + 1) == "."
-                && f.at(j + 3) == "="
-                && f.at(j + 4) == key
-                && properties.contains(&key)
-                && matches!(f.at(j + 5), ";" | "}")
-            {
-                self.warn(ParameterProperty, f.span(j, j + 5))
+        let class = f.t[params].parent as usize;
+        if class >= f.t.len() {
+            return;
+        }
+        // Initializers run before the constructor body, even if written later.
+        let mut k = class + 1;
+        while k < f.t[class].pair {
+            if f.at(k) == "=" {
+                let start = k + 1;
+                let end = f.until(start, f.t[class].pair, &[";"]);
+                let mut j = start;
+                while j < end {
+                    if let Some(after) = skip_closure(f, j, end) {
+                        if !(f.at(j) == "function" && f.at(after) == ")" && f.at(after + 1) == "(")
+                        {
+                            j = after;
+                            continue;
+                        }
+                    }
+                    if let Some((_, key, op)) = this_property(f, j) {
+                        if is_write(f.at(op)) {
+                            if let Some(state) = properties.get_mut(key) {
+                                state.changed = true
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                k = end + 1
+            } else {
+                k = f.after(k)
             }
-            j = f.after(j)
+        }
+        let mut j = body + 1;
+        let close = f.t[body].pair;
+        while j < close {
+            if let Some(after) = skip_closure(f, j, close) {
+                j = after;
+                continue;
+            }
+            let name = f.at(j);
+            if f.name(j) && !f.property(j) {
+                if let Some(state) = properties.get_mut(name) {
+                    if matches!(f.prev(j), "const" | "let" | "var" | "catch") {
+                        let parent = f.t[j].parent as usize;
+                        state.shadow_end = f.after(parent);
+                    } else if j >= state.shadow_end {
+                        let mut end = j + 1;
+                        while matches!(f.at(end), "]" | "}" | ")") {
+                            end += 1
+                        }
+                        if is_write(f.at(end))
+                            || matches!(f.prev(j), "++" | "--")
+                            || matches!(f.at(j + 1), "in" | "of")
+                        {
+                            state.changed = true
+                        }
+                    }
+                }
+            }
+            let Some((a, key, op)) = this_property(f, j) else {
+                j += 1;
+                continue;
+            };
+            j += 1;
+            let Some(state) = properties.get_mut(key) else {
+                continue;
+            };
+            if state.changed || !is_write(f.at(op)) {
+                continue;
+            }
+            if !matches!(f.at(op), "=" | "&&=" | "||=" | "??=") {
+                state.changed = true;
+                continue;
+            }
+            let mut end = f.after(op + 1);
+            while f.at(end) == "!" {
+                end += 1
+            }
+            if f.at(end) == "as" {
+                end = f.until(end + 1, close, &[";", ",", ")", "}", "]"])
+            }
+            let mut rhs = op + 1;
+            while f.at(rhs) == "(" {
+                rhs += 1
+            }
+            if rhs >= end
+                || f.at(rhs) != key
+                || rhs < state.shadow_end
+                || !(matches!(f.at(rhs + 1), ")" | "!" | "as") || rhs + 1 == end)
+                || !matches!(f.at(end), ";" | "," | ")" | "}" | "]") && !f.newline(end)
+            {
+                state.written = true;
+                continue;
+            }
+            // A subexpression may supply a value. Only standalone statements
+            // can be removed, and control-flow bodies need a replacement block.
+            let mut control = matches!(f.prev(a), "else" | "do" | ":");
+            if f.prev(a) == ")" {
+                let group = f.t[a - 1].pair;
+                control = matches!(f.prev(group), "if" | "while" | "for" | "with");
+            }
+            let standalone =
+                (control || matches!(f.prev(a), "{" | ";" | "}")) && matches!(f.at(end), ";" | "}");
+            let edit = if self.opts.suggest && standalone && !state.written {
+                Some((
+                    f.span(a, end + usize::from(f.at(end) == ";")),
+                    if control { "{}" } else { "" },
+                ))
+            } else {
+                None
+            };
+            self.emit(
+                ParameterProperty,
+                f.span(a, end),
+                RULES[ParameterProperty as usize].3,
+                edit,
+            );
         }
     }
-
     pub(super) fn regexp_constructor(&mut self, arg: usize) {
         let f = self.f;
         let literal = |i: usize| {
@@ -549,5 +646,77 @@ impl Checks<'_, '_> {
                 None,
             );
         }
+    }
+}
+
+#[derive(Default)]
+struct ParamState {
+    changed: bool,
+    written: bool,
+    shadow_end: usize,
+}
+fn is_write(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "&&="
+            | "||="
+            | "??="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "**="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "++"
+            | "--"
+    )
+}
+fn skip_closure(f: &super::scan::File<'_>, k: usize, end: usize) -> Option<usize> {
+    match f.at(k) {
+        "class" | "function" if !f.property(k) => Some(f.after(f.until(k + 1, end, &["{", ";"]))),
+        "=>" if f.at(k + 1) == "{" => {
+            let after = f.after(k + 1);
+            if f.at(after) == ")" && f.at(after + 1) == "(" {
+                None
+            } else {
+                Some(after)
+            }
+        }
+        "=>" => Some(f.until(k + 1, end, &[";", ",", ")", "]"])),
+        _ => None,
+    }
+}
+fn this_property<'a>(f: &super::scan::File<'a>, j: usize) -> Option<(usize, &'a str, usize)> {
+    if f.at(j) != "this" {
+        return None;
+    }
+    let mut start = j;
+    let mut end = j + 1;
+    while f.prev(start) == "(" && f.at(end) == ")" {
+        start -= 1;
+        end += 1
+    }
+    match f.at(end) {
+        "." if f.name(end + 1) => Some((start, f.at(end + 1), end + 2)),
+        "[" => {
+            let close = f.t[end].pair;
+            let mut a = end + 1;
+            let mut b = close;
+            while f.at(a) == "(" && f.after(a) == b {
+                a += 1;
+                b -= 1
+            }
+            if a + 1 != b || !matches!(f.t[a].kind, Kind::String | Kind::Text) {
+                return None;
+            }
+            Some((start, f.at(a).trim_matches(['\'', '"', '`']), close + 1))
+        }
+        _ => None,
     }
 }

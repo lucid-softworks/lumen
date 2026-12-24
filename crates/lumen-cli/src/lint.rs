@@ -19,6 +19,7 @@ mod scan;
 mod scope;
 mod shorthand;
 mod testsuites;
+mod typescript;
 mod updates;
 use rules::{Checks, Rule, RULES};
 use std::{
@@ -343,7 +344,7 @@ fn analyze(
         disabled: Vec::new(),
     };
     let mut native = || {
-        checks.directives();
+        checks.directives()?;
         checks.visit();
         checks.bindings()
     };
@@ -413,18 +414,27 @@ fn check(
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("js");
     let mut findings = analyze(&src, ext, opt, path, plugin.as_deref_mut())?;
     if opt.fix && findings.iter().any(|d| d.fix.is_some()) {
-        let mut edits: Vec<_> = findings.iter().filter_map(|d| d.fix.clone()).collect();
-        edits.sort_by_key(|e| e.0.start);
+        // A lint run applies one batch of edits. Touching edits conflict.
+        // Retain original positions for diagnostics that could not be fixed.
+        let mut edits: Vec<_> = findings
+            .iter()
+            .enumerate()
+            .filter_map(|(id, d)| d.fix.as_ref().map(|(r, text)| (r, text, id)))
+            .collect();
+        edits.sort_by_key(|(r, _, _)| (r.start, r.end));
+        let mut applied = vec![false; findings.len()];
         let mut next = String::with_capacity(src.len());
-        let mut pos = 0;
-        for (range, text) in edits {
-            if range.start < pos {
+        let mut cursor = None;
+        for (range, text, id) in edits {
+            if cursor.is_some_and(|end| range.start <= end) {
                 continue;
             }
-            next.push_str(&src[pos..range.start]);
-            next.push_str(&text);
-            pos = range.end
+            next.push_str(&src[cursor.unwrap_or(0)..range.start]);
+            next.push_str(text);
+            applied[id] = true;
+            cursor = Some(range.end);
         }
+        let pos = cursor.unwrap_or(0);
         next.push_str(&src[pos..]);
         let updated = analyze(&next, ext, opt, path, plugin)?;
         if updated.iter().any(|d| d.rule.is_none()) {
@@ -437,8 +447,11 @@ fn check(
             return Err(format!("{} changed during lint", path.display()));
         }
         fs::write(path, &next).map_err(|e| format!("{}: {e}", path.display()))?;
-        src = next;
-        findings = updated
+        findings = findings
+            .into_iter()
+            .zip(applied)
+            .filter_map(|(d, fixed)| (!fixed).then_some(d))
+            .collect();
     }
     if findings.is_empty() {
         src = String::new()

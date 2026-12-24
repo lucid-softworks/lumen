@@ -263,49 +263,8 @@ impl Checks<'_, '_> {
             {
                 self.one(SetSize, t.pair + 2)
             }
-            "enum" if f.ts && b == "{" => {
-                let mut values = HashMap::new();
-                let end = f.t[i + 2].pair;
-                let mut j = i + 3;
-                while j < end {
-                    if f.at(j + 1) == "="
-                        && matches!(f.at(j + 3), "," | "}")
-                        && f.t
-                            .get(j + 2)
-                            .is_some_and(|v| matches!(v.kind, Kind::String | Kind::Number))
-                    {
-                        let value = f.at(j + 2);
-                        if let Some(prev) = values.insert(value, f.t[j + 2].range()) {
-                            self.pair(
-                                EnumDup,
-                                prev,
-                                f.t[j + 2].range(),
-                                format!("Duplicate enum value `{value}`"),
-                            )
-                        }
-                    }
-                    j = f.until(j, end, &[","]) + 1
-                }
-            }
-            "as" if f.ts
-                && p == a
-                && !a.is_empty()
-                && (matches!(a, "true" | "false")
-                    || matches!(f.t[i + 1].kind, Kind::Number | Kind::String)) =>
-            {
-                self.emit(
-                    AsConst,
-                    f.t[i + 1].range(),
-                    RULES[AsConst as usize].3,
-                    Some((f.t[i + 1].range(), "const")),
-                )
-            }
-            "!" if f.ts && i >= 3 && f.at(i - 2) == "?." => self.pair(
-                AssertChain,
-                f.span(i - 3, i),
-                t.range(),
-                RULES[AssertChain as usize].3,
-            ),
+            "enum" if f.ts && b == "{" => self.enum_values(i + 2),
+            "as" | ":" | "<" if f.ts => self.literal_assertion(i),
             _ => {}
         }
     }
