@@ -50,6 +50,7 @@ pub(crate) fn apply_field(
         obj: base,
         prop,
         optional: false,
+        ..
     } = target
     else {
         return None;
@@ -130,6 +131,7 @@ pub(super) fn forward_super(
         obj,
         prop,
         optional: false,
+        ..
     } = &**callee
     else {
         return None;

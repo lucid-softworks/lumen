@@ -25374,6 +25374,7 @@ static BINARY_EXACT: &[&str] = &[
     "Variation_Selector",
     "VS",
     "White_Space",
+    "WSpace",
     "space",
     "XID_Continue",
     "XIDC",

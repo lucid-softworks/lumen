@@ -37,9 +37,9 @@ pub fn sha512_core(data: &[u8], init: &[u64; 8], out_len: usize) -> Vec<u8> {
     msg.extend_from_slice(&bitlen.to_be_bytes());
 
     let mut w = [0u64; 80];
-    for block in msg.chunks_exact(128) {
-        for (i, word) in block.chunks_exact(8).enumerate() {
-            w[i] = u64::from_be_bytes(word.try_into().unwrap());
+    for block in msg.as_chunks::<128>().0 {
+        for (i, word) in block.as_chunks::<8>().0.iter().enumerate() {
+            w[i] = u64::from_be_bytes(*word);
         }
         for i in 16..80 {
             let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);

@@ -19,6 +19,7 @@ struct Field {
 }
 
 enum Step {
+    Argument(u8, i32),
     Read(u8, i32),
     Write(u8, i32, Kind),
     Move(u8, u8),
@@ -30,6 +31,7 @@ enum Step {
 }
 
 pub(super) struct Plan {
+    pub(super) returns_this: bool,
     shapes: [u32; 2],
     fields: Vec<Field>,
     steps: Vec<Step>,
@@ -38,10 +40,12 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn build(source: &Source<'_>, argc: usize, layout: &JitLayout) -> Option<Self> {
-        let [body @ .., Op::ReturnUndef] = source.jit_ops() else {
-            return None;
+        let (body, returns_this) = match source.jit_ops() {
+            [body @ .., Op::LoadThis, Op::Return, Op::ReturnUndef] => (body, true),
+            [body @ .., Op::ReturnUndef] if argc <= 1 => (body, false),
+            _ => return None,
         };
-        Self::parse(source, argc, layout, 0, body, None, true)
+        Self::parse(source, argc, layout, 0, body, None, true, returns_this)
     }
 
     fn parse(
@@ -52,11 +56,10 @@ impl Plan {
         body: &[Op],
         scratch: Option<u16>,
         leaf: bool,
+        returns_this: bool,
     ) -> Option<Self> {
-        if argc > 1
-            || !(4..=192).contains(&body.len())
-            || layout.entry_writable != layout.entry_accessor
-        {
+        let on_this = argc == 0 || returns_this;
+        if !(4..=192).contains(&body.len()) || layout.entry_writable != layout.entry_accessor {
             return None;
         }
         let mut fields: Vec<Field> = Vec::new();
@@ -104,8 +107,13 @@ impl Plan {
             };
             let depth = stack.len() as u8;
             match op {
-                Op::LoadThis if argc == 0 => stack.push(Kind::Object),
-                Op::LoadLocal(0) if argc == 1 => stack.push(Kind::Object),
+                Op::LoadThis if on_this => stack.push(Kind::Object),
+                Op::LoadLocal(s) if returns_this && (s as usize) < argc => {
+                    // Arguments stay in the caller's stack through the last write.
+                    steps.push(Step::Argument(depth, 16 * (i32::from(s) - argc as i32) + 8));
+                    stack.push(Kind::Number);
+                }
+                Op::LoadLocal(0) if !on_this => stack.push(Kind::Object),
                 Op::Dup if stack.last() == Some(&Kind::Object) => stack.push(Kind::Object),
                 Op::LoadLocal(s) if s == scratch.unwrap_or(argc as u16) => {
                     stack.push(if scratch.is_some() {
@@ -136,8 +144,8 @@ impl Plan {
                 Op::GetProp(..) | Op::GetPropThis(..) | Op::GetPropLocal(0, ..) => {
                     match op {
                         Op::GetProp(..) if stack.pop()? == Kind::Object => {}
-                        Op::GetPropThis(..) if argc == 0 => {}
-                        Op::GetPropLocal(..) if argc == 1 => {}
+                        Op::GetPropThis(..) if on_this => {}
+                        Op::GetPropLocal(..) if !on_this => {}
                         _ => return None,
                     }
                     let idx = field()?;
@@ -214,8 +222,8 @@ impl Plan {
                     }
                     match op {
                         Op::SetProp(..) | Op::SetPropDrop(..) if stack.pop()? == Kind::Object => {}
-                        Op::SetPropThisDrop(..) if argc == 0 => {}
-                        Op::SetPropLocalDrop(..) if argc == 1 => {}
+                        Op::SetPropThisDrop(..) if on_this => {}
+                        Op::SetPropLocalDrop(..) if !on_this => {}
                         _ => return None,
                     }
                     let idx = field()?;
@@ -295,6 +303,7 @@ impl Plan {
             }
         }
         Some(Self {
+            returns_this,
             preview,
             shapes: shapes?,
             fields,
@@ -450,6 +459,7 @@ impl Plan {
         a.bytes(&[0x66, 0x49, 0x0f, 0x7e, 0xeb]); // r11 = entries
         for step in steps {
             match *step {
+                Step::Argument(dst, off) => a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x85 | dst << 3, off),
                 Step::Read(dst, off) => a.mem(
                     &[0xf2, 0x41, 0x0f, 0x10],
                     0x83 | dst << 3,
@@ -574,7 +584,8 @@ pub(in crate::jit::x64) fn block(
     // A short attempt limit also bounds planner work for incompatible
     // shapes near the end of a long group.
     for &(end, scratch, input, output) in ends.iter().skip(1).rev().take(3) {
-        let Some(plan) = Plan::parse(source, 0, layout, pc, &ops[pc..end], scratch, false) else {
+        let Some(plan) = Plan::parse(source, 0, layout, pc, &ops[pc..end], scratch, false, false)
+        else {
             continue;
         };
         let miss = a.label();
@@ -605,4 +616,44 @@ pub(in crate::jit::x64) fn block(
         return end;
     }
     pc
+}
+
+#[test]
+fn fluent_numeric_methods_keep_the_receiver_and_guard_all_writes() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let script = r#"
+        class Point {
+            constructor(){ this.x = this.y = this.z = 0; }
+            set(x,y,z){ this.x=x; this.y=y; this.z=z; return this; }
+            scale(k){ this.x *= k; this.y *= k; return this; }
+        }
+        function update(p,x,y,z){ return p.set(x,y,z).scale(2); }
+        function fresh(n){ return new Point().set(n,n+1,n+2); }
+        const p = new Point();
+        for (let i=0; i<400; i++) {
+            if (update(p,i,1,-0)!==p || p.x!==2*i || p.y!==2 || !Object.is(p.z,-0))
+                throw "identity";
+            if (fresh(i).z!==i+2) throw "temporary";
+        }
+        const held = {};
+        if (p.set(NaN,Infinity,held)!==p || !Number.isNaN(p.x) || p.z!==held) throw "tags";
+        p.set(1,2,3);
+        let seen = 0;
+        Object.defineProperty(p, "y", { set(v){ seen++; if (this.x===4) throw v; } });
+        try { update(p,4,7,9); } catch(e) { if (e!==7) throw e; }
+        if (seen!==1 || p.x!==4 || p.z!==3) throw "setter";
+        const q = new Point();
+        Object.defineProperty(q,"z",{writable:false});
+        try { update(q,2,3,4); } catch(e) { if (e.name!=="TypeError") throw e; }
+        [q.x,q.y,q.z].join()
+    "#;
+    for tier in [Tier::Interp, Tier::Jit] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(8);
+        match e.eval(script, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "2,3,0"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
 }

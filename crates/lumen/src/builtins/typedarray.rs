@@ -52,19 +52,36 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             .as_obj()
             .cloned()
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))?;
-        let growable = ab(i.get_member(&this, "growable"))?;
-        if !i.to_boolean(&growable) {
+        require_shared_buffer(i, &this)?;
+        // Read the same internal slots as the prototype getters, ignoring own overrides.
+        let slot = |name: &str| o.borrow().props.get(name).map(|p| p.value());
+        if !matches!(slot("__abResizable"), Some(Value::Bool(true))) {
             return Err(i.make_error("TypeError", "SharedArrayBuffer is not growable"));
         }
-        let mv = ab(i.get_member(&this, "maxByteLength"))?;
-        let max = ab(i.to_number(&mv))? as usize;
+        let Some(Value::Num(max)) = slot("__abMaxByteLength") else {
+            return Err(i.make_error("TypeError", "not a SharedArrayBuffer"));
+        };
+        let max = max as usize;
         let new_len = ab(i.to_number(&arg(a, 0)))?;
         let ptr = Rc::as_ptr(&o) as usize;
         let cur = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0);
         if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        i.array_buffers.resize(ptr, new_len as usize);
+        let new_len = new_len as usize;
+        i.array_buffers.resize(ptr, new_len);
+        // Element access goes through the shared block, so grow it too. The local buffer only
+        // records the length.
+        let block = i
+            .shared_buffers
+            .get(&ptr)
+            .and_then(|&id| crate::interpreter::shared_mem_get(id));
+        if let Some(block) = block {
+            let mut bytes = block.lock().unwrap();
+            if bytes.len() < new_len {
+                bytes.resize(new_len, 0);
+            }
+        }
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
@@ -213,7 +230,10 @@ fn ab_transfer_fixed(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, 
 fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Result<Value, Value> {
     let o = this
         .as_obj()
-        .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer) || i.shared_buffers.contains_key(&(Rc::as_ptr(o) as usize)))
+        .filter(|o| {
+            matches!(o.borrow().exotic, Exotic::ArrayBuffer)
+                || i.shared_buffers.contains_key(&(Rc::as_ptr(o) as usize))
+        })
         .cloned()
         .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
     let ptr = Rc::as_ptr(&o) as usize;
@@ -816,8 +836,8 @@ fn byte_sum(i: &Interp, info: &TaInfo, len: usize, args: &[Value]) -> Option<Val
 /// matching block (or the short tail) needs a byte-by-byte position search.
 fn byte_position(bytes: &[u8], needle: u8) -> Option<usize> {
     const BLOCK: usize = 32;
-    let mut blocks = bytes.chunks_exact(BLOCK);
-    for (index, block) in blocks.by_ref().enumerate() {
+    let (blocks, tail) = bytes.as_chunks::<BLOCK>();
+    for (index, block) in blocks.iter().enumerate() {
         if block.iter().fold(false, |hit, &b| hit | (b == needle)) {
             return block
                 .iter()
@@ -825,7 +845,6 @@ fn byte_position(bytes: &[u8], needle: u8) -> Option<usize> {
                 .map(|p| index * BLOCK + p);
         }
     }
-    let tail = blocks.remainder();
     tail.iter()
         .position(|&b| b == needle)
         .map(|p| bytes.len() - tail.len() + p)
@@ -1128,7 +1147,8 @@ fn ta_native(
                 && info.kind.elsize() == 1
                 && !i.shared_buffers.contains_key(&info.buffer)
             {
-                if let (Value::Num(n), Some(buf)) = (&value, i.array_buffers.get_mut(&info.buffer)) {
+                if let (Value::Num(n), Some(buf)) = (&value, i.array_buffers.get_mut(&info.buffer))
+                {
                     let mut bytes = [0; 8];
                     info.kind.write_into(*n, &mut bytes);
                     buf[info.offset + start..info.offset + end].fill(bytes[0]);
@@ -1541,9 +1561,9 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             // TypedArray inputs bypass @@iterator and array-like properties. Same-kind
             // copies preserve raw bits, including NaN payloads, in a fresh backing store.
             let source = i.typed_arrays[&(Rc::as_ptr(o) as usize)];
-            let len = i.ta_len(&source).ok_or_else(|| {
-                i.make_error("TypeError", "TypedArray source is out of bounds")
-            })?;
+            let len = i
+                .ta_len(&source)
+                .ok_or_else(|| i.make_error("TypeError", "TypedArray source is out of bounds"))?;
             if source.kind.is_bigint() != kind.is_bigint() {
                 return Err(i.make_error("TypeError", "TypedArray content types differ"));
             }
@@ -1551,7 +1571,13 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 return Err(i.make_error("RangeError", "Invalid typed array length"));
             }
             let (bv, bp) = make_array_buffer(i, len * es);
-            let target = TaInfo { buffer: bp, offset: 0, len, kind, track: false };
+            let target = TaInfo {
+                buffer: bp,
+                offset: 0,
+                len,
+                kind,
+                track: false,
+            };
             if source.kind == kind {
                 let bytes = i.ta_read_bytes(&source, 0, len).ok_or_else(|| {
                     i.make_error("TypeError", "TypedArray source is out of bounds")

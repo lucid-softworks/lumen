@@ -239,9 +239,8 @@ mod tests {
             engine.set_tier(tier);
             engine.set_tier_threshold(0);
             super::SUCCESSES.with(|n| n.set(0));
-            let compiled = tier != Tier::Interp;
             let script = format!(
-                "function assert(v,n){{if(!v)throw new Error('call spread '+n);}} var compiled={compiled}; {source}; 'passed'"
+                "function assert(v,n){{if(!v)throw new Error('call spread '+n);}} {source}; 'passed'"
             );
             match engine.eval(&script, false).unwrap() {
                 Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
@@ -345,13 +344,13 @@ mod tests {
                 return {next:function(){log.push('next');if(done)return {done:true};done=true;return {done:false,value:8};}};
             }});
             var customResult=invoke([2,3]);
-            assert(compiled?customResult!==5&&log.join(',')==='iterator,next,next':customResult===5&&log.length===0,2);
+            assert(customResult!==5&&log.join(',')==='iterator,next,next',2);
             Object.defineProperty(Array.prototype,Symbol.iterator,{configurable:true,writable:true,value:originalValues});
 
             var iteratorProto=Object.getPrototypeOf([].values());
             var originalNext=iteratorProto.next,steps=0;
             iteratorProto.next=function(){steps++;return originalNext.call(this);};
-            assert(invoke([2,3])===5&&steps===(compiled?3:0),3);
+            assert(invoke([2,3])===5&&steps===3,3);
             iteratorProto.next=originalNext;
 
             var reads=0,a=[2,3];

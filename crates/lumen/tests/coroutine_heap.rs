@@ -1,5 +1,9 @@
 use lumen::{bytecode::Tier, Completion, Engine};
 
+#[allow(
+    unexpected_cfgs,
+    reason = "This test also builds under lumen-host, which has no embed feature"
+)]
 #[test]
 fn objects_scopes_and_symbols_survive_coroutine_handoffs_and_collection() {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

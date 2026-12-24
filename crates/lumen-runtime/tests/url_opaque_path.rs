@@ -1,7 +1,7 @@
 use lumen_runtime::Runtime;
 
 #[test]
-fn opaque_url_spaces_survive_query_and_fragment_removal() {
+fn opaque_paths_encode_controls_and_preserve_spaces() {
     Runtime::new()
         .eval_module(
             include_str!("fixtures/url_opaque_path.mjs"),

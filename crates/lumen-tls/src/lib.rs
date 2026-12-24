@@ -790,6 +790,11 @@ impl Library {
         // Never search the working directory for OpenSSL or its dependencies.
         let root = std::env::var_os("OPENSSL_DIR")
             .map(PathBuf::from)
+            .or_else(|| {
+                let executable = std::env::current_exe().ok()?;
+                let bundled = executable.parent()?.join("openssl");
+                bundled.is_dir().then_some(bundled)
+            })
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\OpenSSL-Win64"));
         if !root.is_absolute() {
             return Err("OPENSSL_DIR must be absolute".into());
