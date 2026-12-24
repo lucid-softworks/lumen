@@ -313,8 +313,7 @@ impl Engine {
             required.push(to.clone());
             // Dynamic imports are recorded by raw path, but the runtime asks with the
             // encoded file:// URL (see file_url_from_path). Store both forms.
-            if from.starts_with('/') {
-                let url = file_url_from_path(&from);
+            if let Some(url) = file_url_from_path(&from) {
                 imports
                     .entry(url)
                     .or_default()

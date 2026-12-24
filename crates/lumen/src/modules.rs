@@ -759,12 +759,9 @@ impl Interp {
     /// plain paths.
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
-        let is_path = key.starts_with('/');
-        let url = if is_path {
-            file_url_from_path(key)
-        } else {
-            key.to_string()
-        };
+        let file_url = file_url_from_path(key);
+        let is_path = file_url.is_some();
+        let url = file_url.unwrap_or_else(|| key.to_string());
         {
             let mut b = meta.borrow_mut();
             b.props.insert(
@@ -2420,9 +2417,29 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
 
 /// Build the `file://` URL for an absolute module path, escaping the characters that
 /// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
-pub(crate) fn file_url_from_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 7);
+pub(crate) fn file_url_from_path(path: &str) -> Option<String> {
+    module_file_url(path, cfg!(windows))
+}
+
+fn module_file_url(path: &str, windows: bool) -> Option<String> {
+    let mut out = String::with_capacity(path.len() + 8);
     out.push_str("file://");
+    let path = if windows && !path.starts_with('/') {
+        // canonicalize returns verbatim drive paths. Keep the native key for the
+        // module cache, but expose the same URL as pathToFileURL.
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+        match drive.as_bytes() {
+            [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => {
+                out.push('/');
+                drive
+            }
+            _ => return None,
+        }
+    } else if path.starts_with('/') {
+        path
+    } else {
+        return None;
+    };
     for ch in path.chars() {
         match ch {
             '%' => out.push_str("%25"),
@@ -2433,9 +2450,30 @@ pub(crate) fn file_url_from_path(path: &str) -> String {
             '\n' => out.push_str("%0A"),
             '\r' => out.push_str("%0D"),
             // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
-            '\\' if !cfg!(windows) => out.push_str("%5C"),
+            '\\' if windows => out.push('/'),
+            '\\' => out.push_str("%5C"),
             c => out.push(c),
         }
     }
-    out
+    Some(out)
+}
+
+#[test]
+fn module_urls_escape_drive_paths_and_preserve_non_file_keys() {
+    for path in [
+        r"C:\dir name\a%20b.mjs",
+        r"\\?\C:\dir name\a%20b.mjs",
+        "C:/dir name/a%20b.mjs",
+    ] {
+        assert_eq!(
+            module_file_url(path, true).as_deref(),
+            Some("file:///C:/dir%20name/a%2520b.mjs")
+        );
+    }
+    assert_eq!(module_file_url("node:fs", true), None);
+    assert_eq!(module_file_url("C:relative.mjs", true), None);
+    assert_eq!(
+        module_file_url(r"/a\b.mjs", false).as_deref(),
+        Some("file:///a%5Cb.mjs")
+    );
 }
