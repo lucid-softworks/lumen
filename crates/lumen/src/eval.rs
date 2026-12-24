@@ -1518,7 +1518,7 @@ impl Interp {
             let collection = self.collection_next_intrinsic(&slots[1]);
             let entry_names = match (left, mode) {
                 (Pattern::Array(elems), BindMode::Lexical(constant))
-                    if collection && dispose.is_none() =>
+                    if collection.is_some() && dispose.is_none() =>
                 {
                     match elems.as_slice() {
                         [ArrayPatElem::Elem {
@@ -1571,8 +1571,8 @@ impl Interp {
                         return Ok(LoopStep::Done(result));
                     }
                 }
-                let step = if collection {
-                    match me.collection_step(&slots[0]).map_err(Abrupt::Throw)? {
+                let step = if let Some(kind) = collection {
+                    match me.collection_step(&slots[0], kind).map_err(Abrupt::Throw)? {
                         Some((k, Some(v))) => {
                             // An entries() array is fresh. Recheck its iterator and
                             // close behavior each time, since the body may change them.
