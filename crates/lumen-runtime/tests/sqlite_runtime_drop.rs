@@ -19,7 +19,8 @@ fn runtime_drop_releases_sqlite_handles_and_rolls_back_unfinished_work() {
                 const insert = db.prepare("INSERT INTO items VALUES (?)");
                 insert.run(7);
                 export { db, insert };
-            "#.replace("FIXTURE_PATH", &path);
+            "#
+            .replace("FIXTURE_PATH", &path);
             runtime.eval_module(&source, "sqlite-with-open-transaction.mjs")?;
         }
         let mut runtime = Runtime::new();
@@ -31,7 +32,8 @@ fn runtime_drop_releases_sqlite_handles_and_rolls_back_unfinished_work() {
                 .all().map(row => row.value).join(",");
             db.close();
             export default values;
-        "#.replace("FIXTURE_PATH", &path);
+        "#
+        .replace("FIXTURE_PATH", &path);
         let mut module = runtime.eval_module(&source, "sqlite-after-drop.mjs")?;
         Ok(matches!(module.get("default").unwrap(), Value::Str(s) if &*s == "9"))
     })();

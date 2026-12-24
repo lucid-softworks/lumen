@@ -866,7 +866,25 @@ pub(crate) enum CapInit {
     Lexical(Rc<str>, bool),
 }
 
+struct StatementMap {
+    locations: crate::diagnostics::Locations,
+    starts: Vec<usize>,
+}
+
+impl StatementMap {
+    // Empty statements and nested expressions can start at the same instruction.
+    fn mark(&mut self, pc: usize, offset: u32) {
+        if self.starts.last() == Some(&pc) {
+            *self.locations.offsets.last_mut().unwrap() = offset;
+        } else if self.locations.offsets.last() != Some(&offset) {
+            self.starts.push(pc);
+            self.locations.offsets.push(offset);
+        }
+    }
+}
+
 pub struct Chunk {
+    statements: Option<Box<StatementMap>>,
     #[cfg(lumen_jit)]
     pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
@@ -1362,6 +1380,9 @@ impl CaptureScan {
         if sc.self_referenced
             && (sc.self_shadowed
                 || (func.is_strict && sc.self_tail)
+                // A generator resumes after its call frame has gone away. LoadCallee
+                // would read the caller's frame (or panic if there is none).
+                || func.is_generator
                 || func.is_async
                 || func.is_arrow
                 || func.params.iter().any(|p| p.default.is_some())
@@ -2506,7 +2527,14 @@ fn compile_inner(
         log_bail("body-lexicals", "unsupported declaration form");
         return None;
     }
-    for stmt in &func.body {
+    c.statements = func.body.locations.as_ref().map(|locations| {
+        Box::new(StatementMap {
+            locations: crate::diagnostics::Locations::nested(&locations.file),
+            starts: Vec::with_capacity(func.body.len()),
+        })
+    });
+    for (index, stmt) in func.body.iter().enumerate() {
+        c.record_statement(func.body.locations.as_deref(), index);
         if c.stmt(stmt).is_err() {
             log_bail_debug("stmt-in", stmt, 80);
             return None;
@@ -2565,6 +2593,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
     let activation_layout =
         activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
     Chunk {
+        statements: c.statements,
         #[cfg(lumen_jit)]
         aot_native: None,
         affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
@@ -2764,6 +2793,7 @@ pub(crate) use inline_plan::plan_inlines;
 
 #[derive(Default)]
 struct Compiler {
+    statements: Option<Box<StatementMap>>,
     /// Root arrow bodies read this from the closure environment.
     lexical_this: bool,
     /// The compiled function's strictness (carried into ops whose runtime behavior forks on it).
@@ -3005,7 +3035,7 @@ impl Compiler {
             .and_then(|(sites, cursor)| {
                 let site = sites.get(*cursor);
                 *cursor += 1;
-                site.filter(|(hot_name, _)| &**hot_name == &*self.names[name as usize])
+                site.filter(|(hot_name, _)| **hot_name == *self.names[name as usize])
                     .map(|(_, states)| *states)
             });
         for way in 0..PROP_IC_WAYS {
@@ -3046,7 +3076,7 @@ impl Compiler {
         let seed = self.name_seed_stack.last_mut().and_then(|(sites, cursor)| {
             let site = sites.get(*cursor);
             *cursor += 1;
-            site.filter(|(hot_name, ..)| &**hot_name == &*self.names[name as usize])
+            site.filter(|(hot_name, ..)| **hot_name == *self.names[name as usize])
                 .cloned()
         });
         let (ic, pin, feedback, bits) = match seed {
@@ -3324,6 +3354,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let n = self.name_idx(prop);
@@ -3334,6 +3365,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -3363,6 +3395,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.opt_chain(obj, shorts)?;
                 if *optional {
@@ -3377,6 +3410,7 @@ impl Compiler {
                 obj,
                 index,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.opt_chain(obj, shorts)?;
                 if *optional {
@@ -3412,6 +3446,7 @@ impl Compiler {
                     obj,
                     prop,
                     optional,
+                    ..
                 } = &**callee
                 else {
                     return Err(Bail);
@@ -4161,10 +4196,34 @@ impl Compiler {
         Ok(())
     }
 
-    fn block_body(&mut self, body: &[Stmt]) -> CResult {
+    fn record_statement(
+        &mut self,
+        locations: Option<&crate::diagnostics::Locations>,
+        index: usize,
+    ) {
+        if let (Some(map), Some(locations)) = (&mut self.statements, locations) {
+            if self.plan_stack.len() == 1 {
+                if let Some(&offset) = locations.offsets.get(index) {
+                    map.mark(self.ops.len(), offset);
+                }
+            }
+        }
+    }
+
+    fn block_body(&mut self, body: &Block) -> CResult {
         self.declare_block_lexicals(body)?;
-        for s in body {
+        let parent = self
+            .statements
+            .as_ref()
+            .and_then(|map| map.locations.offsets.last().copied());
+        for (index, s) in body.iter().enumerate() {
+            self.record_statement(body.locations.as_deref(), index);
             self.stmt(s)?;
+        }
+        if let (Some(map), Some(offset)) = (&mut self.statements, parent) {
+            if self.plan_stack.len() == 1 {
+                map.mark(self.ops.len(), offset);
+            }
         }
         Ok(())
     }
@@ -4384,6 +4443,7 @@ impl Compiler {
                 obj: mobj,
                 prop,
                 optional: false,
+                ..
             } if op == "="
                 && !prop.starts_with('#')
                 && match &**mobj {
@@ -4425,6 +4485,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -4457,6 +4518,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref(), value]) {
                     self.expr(index)?;
@@ -4514,6 +4576,26 @@ impl Compiler {
     }
 
     fn expr(&mut self, e: &Expr) -> CResult {
+        let parent = if let Some(map) = &mut self.statements {
+            let offset = e.continuation();
+            if offset != 0 && self.plan_stack.len() == 1 {
+                let previous = map.locations.offsets.last().copied();
+                map.mark(self.ops.len(), offset);
+                previous
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.expr_inner(e)?;
+        if let (Some(map), Some(offset)) = (&mut self.statements, parent) {
+            map.mark(self.ops.len(), offset);
+        }
+        Ok(())
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> CResult {
         match e {
             Expr::Func(f) => {
                 self.emit_closure(f, None);
@@ -4583,6 +4665,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 // Receiver-direct forms: `this.x` and `slotlocal.x` skip the operand-stack
                 // round trip (push + refcount bump + drop) entirely.
@@ -4623,6 +4706,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref()]) {
                     self.expr(index)?;
@@ -4799,6 +4883,7 @@ impl Compiler {
                         obj,
                         prop,
                         optional: false,
+                        ..
                     } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                         self.expr(obj)?;
                         let i = self.name_idx(prop);
@@ -4823,6 +4908,7 @@ impl Compiler {
                         obj,
                         index,
                         optional: false,
+                        ..
                     } if !matches!(**obj, Expr::Super) => {
                         self.expr(obj)?;
                         self.expr(index)?;
@@ -4937,6 +5023,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -4948,6 +5035,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -5053,6 +5141,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -5074,6 +5163,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref(), value]) {
                     self.expr(index)?;
@@ -5123,6 +5213,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 self.emit(Op::Dup);
@@ -5135,6 +5226,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -5323,11 +5415,15 @@ fn drive_vm(
             Ok(step) => return Ok(step),
             Err(Abrupt::Throw(e)) => match handlers.pop() {
                 Some(h) => {
+                    i.reset_primitive_trace(&e);
                     stack.truncate(h.stack_depth);
                     stack.push(e);
                     *pc = h.catch_pc;
                 }
-                None => return Err(Abrupt::Throw(e)),
+                None => {
+                    chunk.record_throw(i, pc.saturating_sub(1), &e);
+                    return Err(Abrupt::Throw(e));
+                }
             },
             // Return/Break/Continue never escape a compiled body as an Abrupt; propagate defensively.
             Err(other) => return Err(other),
@@ -5469,7 +5565,7 @@ fn run_vm(
                 let name = &chunk.names[n as usize];
                 let old = {
                     let b = env.borrow();
-                    let bd = b.vars.get(&**name).expect("captured binding missing");
+                    let bd = b.vars.get(name).expect("captured binding missing");
                     if !bd.initialized {
                         let msg = format!("cannot access '{name}' before initialization");
                         drop(b);
@@ -5652,13 +5748,10 @@ fn run_vm(
             Op::DeleteElem(strict) => {
                 let idx = pop!();
                 let base = pop!();
-                let key = i.to_property_key(&idx)?;
                 if matches!(base, Value::Undefined | Value::Null) {
-                    return Err(i.throw(
-                        "TypeError",
-                        format!("cannot delete property '{key}' of null or undefined"),
-                    ));
+                    return Err(i.delete_nullish_elem_error(&idx));
                 }
+                let key = i.to_property_key(&idx)?;
                 let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
@@ -5957,6 +6050,8 @@ fn run_vm(
             Op::Jump(t) => {
                 if (t as usize) < *pc {
                     i.check_interrupt()?;
+                    // A loop that allocates cycles without a call has no other safe point.
+                    i.gc_check_amortized()?;
                 }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
@@ -6178,6 +6273,7 @@ fn run_vm(
             }
             Op::Throw => {
                 let v = pop!();
+                i.reset_primitive_trace(&v);
                 return Err(Abrupt::Throw(v));
             }
             Op::Return => return Ok(VmStep::Done(pop!())),
@@ -6211,21 +6307,27 @@ pub struct VmCoro {
     handlers: Vec<Handler>,
     pub done: bool,
     pub started: bool,
-    /// The body's strictness for generator coroutines, installed on every resume and restored on
-    /// suspension, completion or throw (a generator can be resumed from code of either mode).
-    strict: Option<bool>,
+    /// The body's strictness, installed on every resume and restored on suspension, completion or
+    /// throw (a coroutine can be resumed from code of either mode, or from the microtask queue).
+    strict: bool,
 }
 
 impl VmCoro {
-    /// Run every resume of this coroutine with `strict` as the ambient strictness.
-    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
-        self.strict = Some(strict);
-        self
+    /// Fill a slot before the first resume.
+    pub(crate) fn set_slot(&mut self, slot: u16, value: Value) {
+        self.slots[slot as usize] = value;
     }
 
-    /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
-    /// step (run on the first `resume`).
-    pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {
+    /// Build a coroutine for `chunk`, the compiled body of a function whose strictness is `strict`,
+    /// with params seeded from `args`, parked before its first step (run on the first `resume`).
+    pub fn new(
+        i: &Interp,
+        chunk: Rc<Chunk>,
+        strict: bool,
+        env: Env,
+        this_val: Value,
+        args: &[Value],
+    ) -> VmCoro {
         let params = chunk.prepare_parameters(i, args);
         let args = params.as_ref();
         let env = chunk.make_run_env(i, &env, &this_val, args);
@@ -6244,7 +6346,7 @@ impl VmCoro {
             handlers: Vec::new(),
             done: false,
             started: false,
-            strict: None,
+            strict,
         }
     }
 
@@ -6288,7 +6390,7 @@ impl VmCoro {
             }
         };
         self.started = true;
-        let saved_strict = self.strict.map(|s| std::mem::replace(&mut i.strict, s));
+        let saved_strict = std::mem::replace(&mut i.strict, self.strict);
         let step = drive_vm(
             i,
             &self.chunk,
@@ -6301,9 +6403,7 @@ impl VmCoro {
             draining,
             pending_throw,
         );
-        if let Some(s) = saved_strict {
-            i.strict = s;
-        }
+        i.strict = saved_strict;
         match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
             Ok(VmStep::Yield(v)) => Suspend::Yield(v),
@@ -6791,7 +6891,7 @@ impl Chunk {
             if b.with_obj.is_some() {
                 return None;
             }
-            if let Some(bd) = b.vars.get(&*self.names[n as usize]) {
+            if let Some(bd) = b.vars.get(&self.names[n as usize]) {
                 if !bd.initialized || bd.import_ref.is_some() {
                     return None;
                 }
@@ -6815,7 +6915,7 @@ impl Chunk {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj.is_none() {
-                        if let Some(bd) = pb.vars.get(&*self.names[n as usize]) {
+                        if let Some(bd) = pb.vars.get(&self.names[n as usize]) {
                             if bd.initialized && bd.import_ref.is_none() {
                                 let v = bd.value.clone();
                                 self.record_name(i, c as usize, &v);
@@ -7486,6 +7586,30 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    fn record_throw(&self, i: &Interp, pc: usize, value: &Value) {
+        if let Some(map) = &self.statements {
+            let end = map.starts.partition_point(|start| *start <= pc);
+            if let Some(index) = end.checked_sub(1) {
+                i.add_file_frame(value, &map.locations, index, true);
+            }
+        }
+    }
+}
+
+/// Called only on a helper's error path with the active JIT context. A local
+/// catch handler consumes the throw without unwinding this activation.
+unsafe fn jit_error(ctx: &mut crate::jit::JitCtx, pc: u32, error: Abrupt) {
+    if let Abrupt::Throw(value) = &error {
+        if ctx.handlers.len() == ctx.handler_floor {
+            unsafe { (*ctx.chunk).record_throw(&*ctx.interp, pc as usize, value) };
+        } else {
+            unsafe { (*ctx.interp).reset_primitive_trace(value) };
+        }
+    }
+    ctx.error = Some(error);
+}
+
 /// Execute the single (non-control-flow) op at `pc` against the raw operand stack `sp`. Returns
 /// the updated stack top (reflecting any operands consumed *even on a throw* — the unwinder's
 /// cleanup must never re-drop moved-out slots) plus a flag: 1 = threw (stored in `ctx.error`).
@@ -7563,7 +7687,7 @@ pub(crate) unsafe extern "C" fn jit_exec(
     match result {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -7711,7 +7835,7 @@ pub(crate) unsafe extern "C" fn jit_make_regexp(
             }
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -7995,7 +8119,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             unsafe { base.write(value) };
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             return crate::jit::SpFlag { sp: base, flag: 1 };
         }
     }
@@ -8360,7 +8484,7 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             }
         }
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, packed & 0xffff, ab);
             crate::jit::SpFlag { sp: base, flag: 1 }
         }
     }
@@ -8517,14 +8641,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_exec_discard(
     let re = match chunk.compiled_regexp_literal(i, pc, body, flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, literal_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_exec_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, literal_pc, abrupt);
             2
         }
     }
@@ -8613,14 +8737,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_replace_discard(
     let re = match chunk.compiled_regexp_literal(i, pc + 4, *body, *flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_replace_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             2
         }
     }
@@ -8704,14 +8828,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_match_discard(
     let re = match chunk.compiled_regexp_literal(i, pc + 4, *body, *flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_match_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             2
         }
     }
@@ -8763,7 +8887,7 @@ pub(crate) unsafe fn finish_frame(
         if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
             i.frame_pool.0.push(buf);
         } else {
-            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 ctx.slots as *mut std::mem::MaybeUninit<Value>,
                 crate::jit::FRAME_BUF,
             )));
@@ -8780,21 +8904,16 @@ pub(crate) unsafe fn finish_frame(
     }
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
-        loop {
-            match i.pending_tail.take() {
-                Some(bx) => {
-                    let (f, t, a) = *bx;
-                    let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
-                    match r {
-                        Ok(v) => ctx.ret = v,
-                        Err(e) => {
-                            ctx.error = Some(e);
-                            threw = true;
-                            break;
-                        }
-                    }
+        while let Some(bx) = i.pending_tail.take() {
+            let (f, t, a) = *bx;
+            let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
+            match r {
+                Ok(v) => ctx.ret = v,
+                Err(e) => {
+                    ctx.error = Some(e);
+                    threw = true;
+                    break;
                 }
-                None => break,
             }
         }
     }
@@ -8948,7 +9067,7 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
             }
         }
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9117,7 +9236,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
     match result {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9154,7 +9273,7 @@ pub(crate) unsafe extern "C" fn jit_new(
     } {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9188,7 +9307,7 @@ pub(crate) unsafe extern "C" fn jit_instanceof(
             }
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp: base, flag: 1 }
         }
     }
@@ -9359,7 +9478,7 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     match r {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9486,7 +9605,7 @@ pub(crate) unsafe extern "C" fn jit_get_elem(
             }
         }
         Err(error) => {
-            ctx.error = Some(error);
+            jit_error(ctx, pc, error);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9548,7 +9667,7 @@ pub(crate) unsafe extern "C" fn jit_get_prop(
     match r {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9567,7 +9686,7 @@ pub(crate) unsafe extern "C" fn jit_call(
     match jit_call_inner(ctx, pc, &mut sp) {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9698,7 +9817,7 @@ unsafe fn jit_callstat(
     impl Drop for NativeDump {
         fn drop(&mut self) {
             let mut v: Vec<_> = self.0.values().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             for (name, n) in v {
                 eprintln!("[jit-nativestat] {n:>12}  {name}");
             }
@@ -9932,7 +10051,7 @@ unsafe fn jit_exec_inner(
             let name = &chunk.names[n as usize];
             let old = {
                 let b = env.borrow();
-                let bd = b.vars.get(&**name).expect("captured binding missing");
+                let bd = b.vars.get(name).expect("captured binding missing");
                 if !bd.initialized {
                     let msg = format!("cannot access '{name}' before initialization");
                     drop(b);
@@ -10114,13 +10233,10 @@ unsafe fn jit_exec_inner(
         Op::DeleteElem(strict) => {
             let idx = pop!();
             let base = pop!();
-            let key = i.to_property_key(&idx)?;
             if matches!(base, Value::Undefined | Value::Null) {
-                return Err(i.throw(
-                    "TypeError",
-                    format!("cannot delete property '{key}' of null or undefined"),
-                ));
+                return Err(i.delete_nullish_elem_error(&idx));
             }
+            let key = i.to_property_key(&idx)?;
             let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
@@ -10610,6 +10726,7 @@ unsafe fn jit_exec_inner(
         }
         Op::Throw => {
             let v = pop!();
+            i.reset_primitive_trace(&v);
             return Err(Abrupt::Throw(v));
         }
         Op::ResetSlots(start, count) => {

@@ -104,3 +104,30 @@ fn dynamic_import_preserves_query_in_module_identity() {
     );
     assert_eq!(&*res, &expected);
 }
+
+#[test]
+fn fragments_and_literal_hashes_have_distinct_keys_in_both_orders() {
+    let dir = std::env::temp_dir().join(format!("lumen-fragment-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["a.mjs", "a.mjs#x.mjs"] {
+        fs::write(
+            dir.join(name),
+            format!("export default '{name}'; export const file = import.meta.filename;"),
+        )
+        .unwrap();
+    }
+    for reverse in [false, true] {
+        let mut runtime = Runtime::new();
+        runtime.eval_module(&format!(r##"
+            const base = new URL("./a.mjs", import.meta.url).href;
+            const plain = () => import(base + "#x.mjs");
+            const literal = () => import(base + "%23x.mjs");
+            const [a, b] = {reverse} ? [await literal(), await plain()] : [await plain(), await literal()];
+            const [first, second] = {reverse} ? [b, a] : [a, b];
+            if (first.default !== 'a.mjs' || second.default !== 'a.mjs#x.mjs' ||
+                !first.file.endsWith('/a.mjs') || !second.file.endsWith('/a.mjs#x.mjs'))
+                throw Error('module cache collision');
+        "##), &dir.join("entry.mjs").to_string_lossy()).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -176,6 +176,7 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         let pool = ThreadPool::try_new(POOL_SIZE, tx.clone())?;
         let mut engine = Engine::new();
+        engine.settle_async_waits_from_host();
         let tier = tier.or_else(|| {
             // Engine::new already handles explicit LUMEN_TIER settings.
             (cfg!(all(
@@ -194,7 +195,10 @@ impl Runtime {
         // occupy a shared pool worker.
         engine.ctx().op_state().put(CompletionSender::new(tx));
         engine.ctx().op_state().put(TaskRegistry::default());
-        engine.ctx().op_state().put(lumen_node::JsxFileTransform(esm::transform_jsx));
+        engine
+            .ctx()
+            .op_state()
+            .put(lumen_node::JsxFileTransform(esm::transform_jsx));
         if let Some(names) = allowed {
             let global = engine.global_this();
             engine
@@ -522,7 +526,10 @@ impl Runtime {
     /// uncaught error. This is what the CLI uses for `lumen-cli file.js`.
     pub fn run_main(&mut self, path: &str) -> Result<(), String> {
         let result = self.start_main(path);
-        self.run_to_completion();
+        // A fatal entry error must not wait for unrelated work such as an open stdin pipe.
+        if result.is_ok() || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         result
     }
 
@@ -572,7 +579,7 @@ impl Runtime {
             .to_string_lossy()
             .into_owned();
         let result = self.eval_module(&source, &key).map(|_| ());
-        if result.is_err() {
+        if result.is_err() && self.rejections == Rejections::Report {
             if let Err(error) = self.engine.module_namespace(&key) {
                 let ctx = self.engine.ctx();
                 if ctx.is_error_value(&error) {
@@ -692,7 +699,9 @@ impl Runtime {
     pub fn eval_module(&mut self, source: &str, key: &str) -> Result<Module<'_>, String> {
         let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         let result = self.engine.eval_module_attrs(source, key, loader);
-        self.run_to_completion();
+        if matches!(&result, Ok(Completion::Value(_))) || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         match result {
             Ok(Completion::Value(_)) => {
                 let namespace = self
@@ -754,7 +763,15 @@ impl Runtime {
     /// Workers keep a referenced inbox task and poll for cooperative termination
     /// even when the channel has no messages and there is no timer deadline.
     pub fn run_worker_loop(&mut self, stop: &AtomicBool) {
-        self.drive_event_loop(Some(stop));
+        self.run_worker_loop_until(stop, |_| false);
+    }
+
+    fn run_worker_loop_until(
+        &mut self,
+        stop: &AtomicBool,
+        should_stop: impl FnMut(&mut Self) -> bool,
+    ) {
+        self.drive_event_loop(Some(stop), should_stop);
     }
 
     fn builtin_names(&mut self, property: &str) -> String {
@@ -805,7 +822,9 @@ impl Runtime {
     /// work completed, promise queue empty.
     pub fn eval(&mut self, src: &str) -> Result<Completion, lumen_host::ParseError> {
         let result = self.engine.eval(src, false);
-        self.run_to_completion();
+        if matches!(&result, Ok(Completion::Value(_))) || self.rejections == Rejections::Report {
+            self.run_to_completion();
+        }
         result
     }
 
@@ -829,7 +848,7 @@ impl Runtime {
 
     /// Run until no queued callbacks, jobs or referenced handles remain.
     pub fn run_to_completion(&mut self) {
-        self.drive_event_loop(None);
+        self.drive_event_loop(None, |_| false);
     }
 
     fn stopped(&self, stop: Option<&AtomicBool>) -> bool {
@@ -838,7 +857,11 @@ impl Runtime {
             || stop.is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    fn drive_event_loop(&mut self, stop: Option<&AtomicBool>) {
+    fn drive_event_loop(
+        &mut self,
+        stop: Option<&AtomicBool>,
+        mut should_stop: impl FnMut(&mut Self) -> bool,
+    ) {
         let mut first_turn = true;
         let mut callbacks = VecDeque::new();
         if self.stopped(stop) {
@@ -848,6 +871,11 @@ impl Runtime {
         self.rejection_checkpoint();
 
         while !self.stopped(stop) {
+            // Before the timers, which may be due later than a wait that ran out of time.
+            let settled = self.engine.settle_async_waits();
+            if settled {
+                self.rejection_checkpoint();
+            }
             // Swap empty buffers back into the queues. JS can enqueue the next
             // batch while this one runs, without extending the current turn.
             self.take_queued_callbacks(&mut callbacks);
@@ -855,7 +883,7 @@ impl Runtime {
                 metrics.turns += 1;
                 metrics.waiting += callbacks.len() as u64;
             }
-            let mut progressed = !callbacks.is_empty();
+            let mut progressed = settled || !callbacks.is_empty();
             while let Some((cb, args)) = callbacks.pop_front() {
                 if self.stopped(stop) {
                     return;
@@ -903,7 +931,7 @@ impl Runtime {
             if progressed {
                 continue;
             }
-            if self.idle() {
+            if self.stopped(stop) || self.idle() || should_stop(self) {
                 return;
             }
             // Only a timer, completion, signal or worker stop can wake us.
@@ -934,6 +962,10 @@ impl Runtime {
     }
 
     fn idle(&mut self) -> bool {
+        self.idle_with_tasks(TaskRegistry::has_ref_pending)
+    }
+
+    fn idle_with_tasks(&mut self, has_pending: impl FnOnce(&TaskRegistry) -> bool) -> bool {
         if self.engine.has_pending_jobs() {
             return false;
         }
@@ -947,9 +979,7 @@ impl Runtime {
         let timers_pending = state
             .get::<lumen_timers::Timers>()
             .is_some_and(|t| t.has_pending());
-        let tasks_pending = state
-            .get::<TaskRegistry>()
-            .is_some_and(|r| r.has_ref_pending());
+        let tasks_pending = state.get::<TaskRegistry>().is_some_and(has_pending);
         let ports_pending = state.get::<lumen_node::PortRef>().is_some_and(|r| r.0);
         !callbacks_queued
             && !immediates_pending
@@ -1010,8 +1040,10 @@ impl Runtime {
     }
 
     fn next_timer_deadline(&mut self) -> Option<Instant> {
+        let wait = self.engine.next_async_wait_deadline();
         let state = self.engine.ctx().op_state();
-        let deadline = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        let timer = state.get_mut::<lumen_timers::Timers>()?.next_deadline();
+        let deadline = timer.into_iter().chain(wait).min();
         // Bound signal dispatch latency during blocking waits without making
         // a listener keep an otherwise idle runtime alive.
         if state.has::<sigint::Watch>() {
@@ -1173,24 +1205,29 @@ impl Runtime {
             if self.rejections == Rejections::Fatal {
                 return;
             }
-            let pending = self.engine.take_unhandled_rejections_full();
+            let pending = self.engine.take_cli_rejections();
             if pending.is_empty() {
                 return;
             }
-            for (promise, reason) in pending {
+            for (promise, reason, primitive_diagnostic) in pending {
                 // The global `onunhandledrejection` handler runs first; `event.preventDefault()`
                 // suppresses the default report.
                 let fire = self.fire_rejection.clone();
-                let unhandled = match self.engine.call_function(
+                let text = match self.engine.call_function(
                     &fire,
                     Value::Undefined,
                     &[promise, reason.clone(), proc.clone()],
                 ) {
                     Ok(Value::Bool(true)) => continue,
-                    Err(handler_error) => handler_error,
-                    Ok(err) => err,
+                    Err(handler_error) => {
+                        console::describe_error(self.engine.ctx(), &handler_error)
+                    }
+                    Ok(err) => {
+                        let mut text = console::describe_error(self.engine.ctx(), &err);
+                        text.push_str(&primitive_diagnostic);
+                        text
+                    }
                 };
-                let text = console::describe_error(self.engine.ctx(), &unhandled);
                 console::write_err_line(self.engine.ctx(), format!("Uncaught (in promise) {text}"));
                 self.rejections = Rejections::Fatal;
                 let _ = self

@@ -99,6 +99,7 @@ pub enum NsBinding {
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
     statement_lines: Vec<u32>,
+    locations: Option<crate::diagnostics::Locations>,
     importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,
@@ -224,12 +225,23 @@ impl Interp {
     /// can outlive module evaluation, so a process-wide base path is insufficient.
     #[cfg(feature = "embed")]
     pub fn compile_commonjs(&mut self, filename: &str, source: &str) -> Result<Value, Value> {
-        let wrapper = format!(
-            "function anonymous(exports,require,module,__filename,__dirname\n) {{\n{source}\n}}"
-        );
-        let program = self
-            .parse_cached(&wrapper, false)
-            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        const PREFIX: &str =
+            "function anonymous(exports,require,module,__filename,__dirname\n) {\n";
+        let wrapper = format!("{PREFIX}{source}\n}}");
+        let program = if self.file_diagnostics {
+            let mut locations =
+                crate::diagnostics::Locations::new(filename, &wrapper, PREFIX.len(), source.len());
+            crate::compile_cache::parse_file(
+                self.compile_cache.as_ref(),
+                &wrapper,
+                &mut locations,
+                None,
+            )
+            .map_err(|e| self.file_syntax_error(e, &locations))?
+        } else {
+            self.parse_cached(&wrapper, false)
+                .map_err(|e| self.make_error("SyntaxError", e.message))?
+        };
         let Some(Stmt::FuncDecl(function)) = program.into_iter().next() else {
             return Err(self.make_error("SyntaxError", "Invalid CommonJS wrapper"));
         };
@@ -411,14 +423,24 @@ impl Interp {
         key: &str,
         source: String,
         lines: &mut Vec<u32>,
+        locations: &mut Option<crate::diagnostics::Locations>,
     ) -> Result<Vec<Stmt>, Abrupt> {
         let mut parse = |ctx: &mut Self, text: &str| {
-            // Cached bodies predate statement metadata. Keep the file frame
-            // when a line is unavailable instead of inventing a position.
+            if ctx.file_diagnostics {
+                let loc =
+                    locations.insert(crate::diagnostics::Locations::new(key, text, 0, text.len()));
+                return crate::compile_cache::parse_file(
+                    ctx.compile_cache.as_ref(),
+                    text,
+                    loc,
+                    Some(lines),
+                )
+                .map_err(|e| Abrupt::Throw(ctx.file_syntax_error(e, loc)));
+            }
             if ctx.compile_cache.is_some() {
                 ctx.parse_cached(text, true)
             } else {
-                crate::parser::parse_module_with_lines(text, Some(lines))
+                crate::parser::parse_module_with_lines(text, Some(lines), None)
             }
             .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
         };
@@ -460,7 +482,8 @@ impl Interp {
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
         let mut lines = Vec::new();
-        let body = Rc::new(self.parse_module_source(key, src, &mut lines)?);
+        let mut locations = None;
+        let body = Rc::new(self.parse_module_source(key, src, &mut lines, &mut locations)?);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
@@ -498,7 +521,9 @@ impl Interp {
         }
 
         self.register_body(key, body, resolved, dep_keys);
-        self.module_recs.get_mut(key).unwrap().statement_lines = lines;
+        let rec = self.module_recs.get_mut(key).unwrap();
+        rec.statement_lines = lines;
+        rec.locations = locations;
         // Recurse: parse each dependency (fetched during specifier resolution above).
         for (canon, dsrc) in dep_srcs {
             if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
@@ -565,6 +590,7 @@ impl Interp {
             key.to_string(),
             ModuleRec {
                 statement_lines: Vec::new(),
+                locations: None,
                 importer: None,
                 native: None,
                 body: body.clone(),
@@ -742,7 +768,10 @@ impl Interp {
         });
         let url = match &resolved_path {
             Some(path) => {
-                let suffix = key.strip_prefix(path.as_str()).unwrap_or("");
+                let suffix = key
+                    .strip_prefix(path.as_str())
+                    .and_then(|s| s.strip_prefix('\0'))
+                    .unwrap_or("");
                 format!("file://{}{suffix}", encode_file_url_path(path))
             }
             None => key.to_string(),
@@ -877,7 +906,7 @@ impl Interp {
     }
 
     /// The (cached, per canonical key) ModuleSource object a source-phase import binds: an
-    /// ordinary object whose prototype is %AbstractModuleSource%.prototype.
+    /// host module source object whose prototype inherits from %AbstractModuleSource%.prototype.
     pub(crate) fn module_source_of(&mut self, dep: &str) -> Value {
         if let Some(v) = self.module_source_objs.get(dep) {
             return v.clone();
@@ -886,7 +915,7 @@ impl Interp {
             .extra_protos
             .get("%AbstractModuleSourceProto%")
             .cloned();
-        let obj = Object::new(proto);
+        let obj = Object::new(Some(Object::new(proto)));
         let v = Value::Obj(obj);
         self.module_source_objs.insert(dep.to_string(), v.clone());
         v
@@ -1216,20 +1245,17 @@ impl Interp {
     /// Prepend the failing top-level statement and the static import chain.
     /// Work on native frames only, without invoking user-defined stack getters.
     pub(crate) fn add_module_frames(&self, error: &Value, key: &str, index: usize) {
-        let Some(obj) = error.as_obj() else { return };
         let Some(limit) = self.error_stack_limit() else {
             return;
         };
-        let mut object = obj.borrow_mut();
-        let crate::value::Exotic::Error(frames) = &mut object.exotic else {
-            return;
-        };
-        let Some(names) = frames.as_mut() else { return };
         let mut trace = Vec::new();
         let mut current = key;
         let mut position = index;
         while trace.len() < limit {
             let rec = &self.module_recs[current];
+            if let Some(locations) = &rec.locations {
+                self.add_file_frame(error, locations, position, false);
+            }
             let frame = match rec.statement_lines.get(position) {
                 Some(line) => format!("{current}:{line}"),
                 None => current.to_owned(),
@@ -1255,6 +1281,14 @@ impl Interp {
             current = parent;
             position = idx;
         }
+        let Some(obj) = error.as_obj() else { return };
+        let mut object = obj.borrow_mut();
+        let crate::value::Exotic::Error(data) = &mut object.exotic else {
+            return;
+        };
+        let Some(names) = data.frames.as_mut() else {
+            return;
+        };
         trace.extend(names.iter().take(limit - trace.len()).cloned());
         *names = trace.into();
     }
@@ -1972,6 +2006,18 @@ impl Interp {
     /// (which may use top-level await) completes. Dependencies evaluate synchronously first; the
     /// module's own body runs in a coroutine so a top-level await parks it.
     fn evaluate_module_dynamic(&mut self, key: &str) -> Value {
+        // Evaluate() step 1: an already evaluated (or async-evaluating) module redirects to its
+        // [[CycleRoot]] before anything else. A member that finished its own body can still
+        // belong to a cycle whose evaluation failed, and only the root records that error.
+        let root = {
+            let rec = &self.module_recs[key];
+            if rec.evaluated || rec.async_order.is_some() {
+                rec.cycle_root.clone()
+            } else {
+                None
+            }
+        };
+        let key = root.as_deref().unwrap_or(key);
         let (top, err, settled) = {
             let rec = &self.module_recs[key];
             (

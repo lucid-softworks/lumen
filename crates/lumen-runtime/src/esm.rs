@@ -120,11 +120,12 @@ fn resolve(
         Some(rest) => (true, rest),
         None => (false, referrer),
     };
-    let mapped_referrer = paths
-        .borrow()
-        .get(raw_referrer)
-        .cloned()
-        .or_else(|| is_file_url_referrer.then(|| decode_percent(raw_referrer)));
+    let mapped_referrer = if is_file_url_referrer {
+        // Strip URL syntax before decoding literal filename characters.
+        Some(decode_percent(raw_referrer.split(['?', '#']).next()?))
+    } else {
+        paths.borrow().get(raw_referrer).cloned()
+    };
     let referrer = mapped_referrer.as_deref().unwrap_or(raw_referrer);
     let (is_file_url_specifier, specifier) = match specifier.strip_prefix("file://") {
         Some(rest) => (true, rest),
@@ -153,13 +154,10 @@ fn resolve(
         if suffix.is_empty() {
             (path, src)
         } else {
-            let key = format!("{path}{suffix}");
-            let encoded_key = format!("{}{suffix}", encode_file_url_path(&path));
-            let mut map = paths.borrow_mut();
-            map.insert(key.clone(), path.clone());
-            if encoded_key != key {
-                map.insert(encoded_key, path);
-            }
+            // A NUL cannot occur in a filesystem path. Keep the cache key distinct
+            // even from a real file whose name ends in the literal suffix.
+            let key = format!("{path}\0{suffix}");
+            paths.borrow_mut().insert(key.clone(), path);
             (key, src)
         }
     };
@@ -236,21 +234,6 @@ fn resolve(
     let from = Path::new(referrer).parent()?;
     let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
-}
-
-fn encode_file_url_path(path: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        if matches!(b, b'%' | b'#' | b'?') || b <= 0x20 || b >= 0x7f {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
 }
 
 fn decode_percent(s: &str) -> String {

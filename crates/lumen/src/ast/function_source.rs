@@ -49,7 +49,7 @@ impl SharedSource {
         Some(self.validated_range(start, end))
     }
 
-    fn range(&self, start: usize, end: usize) -> &str {
+    pub(crate) fn range(&self, start: usize, end: usize) -> &str {
         match &*self.0 {
             Backing::Text(text) => &text[start..end],
             Backing::Snapshot { .. } => {

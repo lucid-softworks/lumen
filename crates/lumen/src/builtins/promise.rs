@@ -8,6 +8,25 @@ fn intrinsic(i: &Interp, value: &Value, key: &str) -> bool {
         .is_some_and(|o| Rc::ptr_eq(o, &i.extra_protos[key]))
 }
 
+fn promise_resolve(i: &mut Interp, ctor: &Value, v: Value) -> Result<Value, Value> {
+    // A promise whose `constructor` matches the requested constructor is returned unchanged.
+    if i.is_promise_value(&v) {
+        let c = ab(i.get_member(&v, "constructor"))?;
+        if same_value(&c, ctor) {
+            return Ok(v);
+        }
+    }
+    if intrinsic(i, ctor, "%PromiseCtor%") {
+        let promise = i.new_promise();
+        i.resolve_promise(&promise, v);
+        return Ok(promise);
+    }
+    // NewPromiseCapability(C): resolution goes through the capability's own resolve.
+    let (promise, resolve_fn, _reject_fn) = new_promise_capability_full(i, ctor)?;
+    ab(i.call(resolve_fn, Value::Undefined, &[v]))?;
+    Ok(promise)
+}
+
 // Check only own descriptors on known ordinary objects. A miss must leave
 // every observable read (including accessor calls) to the general path.
 fn has_default_constructor(i: &Interp, value: &Value) -> bool {
@@ -286,23 +305,7 @@ pub(super) fn install_promise(it: &mut Interp) {
         if !matches!(t, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.resolve called on a non-object"));
         }
-        let v = arg(a, 0);
-        // A promise whose own `constructor` is `this` is returned unchanged.
-        if i.is_promise_value(&v) {
-            let c = ab(i.get_member(&v, "constructor"))?;
-            if same_value(&c, &t) {
-                return Ok(v);
-            }
-        }
-        if intrinsic(i, &t, "%PromiseCtor%") {
-            let promise = i.new_promise();
-            i.resolve_promise(&promise, v);
-            return Ok(promise);
-        }
-        // NewPromiseCapability(C): resolution goes through the capability's own resolve.
-        let (promise, resolve_fn, _reject_fn) = new_promise_capability_full(i, &t)?;
-        ab(i.call(resolve_fn, Value::Undefined, &[v]))?;
-        Ok(promise)
+        promise_resolve(i, &t, arg(a, 0))
     });
     it.def_method(&ctor, "reject", 1, |i, t, a| {
         if !matches!(t, Value::Obj(_)) {
@@ -729,19 +732,19 @@ pub(super) fn install_promise(it: &mut Interp) {
         promise_keyed_combinator(i, t, arg(a, 0), true)
     });
     it.def_method(&ctor, "try", 1, |i, t, a| {
-        // Promise.try(fn, ...args): NewPromiseCapability(this), call fn synchronously, and settle
-        // through the capability.
         if !matches!(t, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Promise.try called on a non-object"));
         }
-        let (promise, resolve_fn, reject_fn) = new_promise_capability_full(i, &t)?;
-        let func = arg(a, 0);
-        let rest: Vec<Value> = a.iter().skip(1).cloned().collect();
-        match ab(i.call(func, Value::Undefined, &rest)) {
-            Ok(v) => ab(i.call(resolve_fn, Value::Undefined, &[v]))?,
-            Err(e) => ab(i.call(reject_fn, Value::Undefined, &[e]))?,
-        };
-        Ok(promise)
+        // Run the callback before constructing a capability. PromiseResolve can
+        // reuse a matching promise without invoking the constructor at all.
+        match ab(i.call(arg(a, 0), Value::Undefined, a.get(1..).unwrap_or_default())) {
+            Ok(v) => promise_resolve(i, &t, v),
+            Err(e) => {
+                let (promise, _, reject) = new_promise_capability_full(i, &t)?;
+                ab(i.call(reject, Value::Undefined, &[e]))?;
+                Ok(promise)
+            }
+        }
     });
     install_species(it, &ctor);
     #[cfg(lumen_jit)]

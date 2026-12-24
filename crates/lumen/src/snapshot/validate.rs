@@ -38,6 +38,11 @@ fn operator(r: &mut Reader) -> R<()> {
     intern_op(r.str_slice()?).map(|_| ())
 }
 
+fn block(r: &mut Reader) -> R<()> {
+    super::dec_offsets(r, false)?;
+    statements(r)
+}
+
 pub(super) fn statements(r: &mut Reader) -> R<()> {
     sequence(r, statement)
 }
@@ -57,7 +62,7 @@ fn statement(r: &mut Reader) -> R<()> {
                 statement(r)?;
                 optional(r, statement)?;
             }
-            5 => statements(r)?,
+            5 => block(r)?,
             6 => {
                 expression(r)?;
                 statement(r)?;
@@ -82,12 +87,12 @@ fn statement(r: &mut Reader) -> R<()> {
             }
             10 | 11 => optional(r, string)?,
             13 => {
-                statements(r)?;
+                block(r)?;
                 optional(r, |r| {
                     optional(r, pattern)?;
-                    statements(r)
+                    block(r)
                 })?;
-                optional(r, statements)?;
+                optional(r, block)?;
             }
             14 => {
                 expression(r)?;
@@ -138,7 +143,11 @@ fn expression(r: &mut Reader) -> R<()> {
                 crate::bigint::JsBigInt::parse_radix(r.str_slice()?, 16)
                     .ok_or("snapshot: bad bigint")?;
             }
-            3 | 8 => string(r)?,
+            3 => string(r)?,
+            8 => {
+                super::dec_offset(r)?;
+                string(r)?;
+            }
             5 => boolean(r)?,
             6 | 7 | 9 | 17 | 33 | 34 => {}
             10 => {
@@ -182,11 +191,13 @@ fn expression(r: &mut Reader) -> R<()> {
                 sequence(r, array_element)?;
             }
             26 => {
+                super::dec_offset(r)?;
                 expression(r)?;
                 string(r)?;
                 boolean(r)?;
             }
             27 => {
+                super::dec_offset(r)?;
                 expression(r)?;
                 expression(r)?;
                 boolean(r)?;
@@ -283,6 +294,7 @@ fn function(r: &mut Reader) -> R<()> {
             optional(r, expression)?;
             boolean(r)
         })?;
+        super::dec_offsets(r, false)?;
         let start = r.pos;
         statements(r)?;
         r.record_body(start);
