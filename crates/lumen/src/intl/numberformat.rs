@@ -1811,10 +1811,21 @@ fn decompose_parts(
     nan_sym: &str,
 ) -> Vec<(&'static str, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    // Split off the exponent tail, if any.
-    let (main, exp) = match s.split_once('E') {
-        Some((m, e)) => (m, Some(e)),
-        None => (s, None),
+    // Split off the exponent, if any: an E right after a digit. Any other E belongs to a currency
+    // code or a unit. What follows the exponent is the trailing affix.
+    let exponent = s
+        .match_indices('E')
+        .map(|(at, _)| at)
+        .find(|&at| s[..at].ends_with(|c: char| c.is_ascii_digit()));
+    let (main, exp, tail) = match exponent {
+        Some(at) => {
+            let rest = &s[at + 1..];
+            let end = rest
+                .find(|c: char| c != '-' && !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            (&s[..at], Some(&rest[..end]), &rest[end..])
+        }
+        None => (s, None, ""),
     };
     let bytes: Vec<char> = main.chars().collect();
     let nan_chars: Vec<char> = nan_sym.chars().collect();
@@ -1872,12 +1883,14 @@ fn decompose_parts(
         }
     } else if !prefix.is_empty() {
         // A leading currency symbol vs. a stray literal — classify a $ / letters as currency.
-        let t = if prefix.chars().all(|c| c == ' ' || c == '\u{00a0}') {
-            "literal"
-        } else {
-            "currency"
-        };
-        parts.push((t, prefix));
+        // The space between a currency code and the number is its own literal.
+        let symbol = prefix.trim_end_matches(is_space);
+        if !symbol.is_empty() {
+            parts.push(("currency", symbol.to_string()));
+        }
+        if symbol.len() < prefix.len() {
+            parts.push(("literal", prefix[symbol.len()..].to_string()));
+        }
     }
     // Non-finite body: emit a single infinity/nan part, then fall through to any trailing affix.
     if idx < bytes.len() && bytes[idx] == '\u{221e}' {
@@ -1910,8 +1923,20 @@ fn decompose_parts(
         }
         parts.push(("fraction", bytes[frac_start..idx].iter().collect()));
     }
+    // Exponent group.
+    if let Some(e) = exp {
+        parts.push(("exponentSeparator", "E".to_string()));
+        let mut ec = e.chars().peekable();
+        if ec.peek() == Some(&'-') {
+            parts.push(("exponentMinusSign", "-".to_string()));
+            ec.next();
+        }
+        let digits: String = ec.collect();
+        parts.push(("exponentInteger", digits));
+    }
     // Trailing affix (percent sign, unit, compact suffix, or literal).
-    let suffix: String = bytes[idx..].iter().collect();
+    let mut suffix: String = bytes[idx..].iter().collect();
+    suffix.push_str(tail);
     if !suffix.is_empty() {
         if suffix_type == "unit" || suffix_type == "currency" {
             // The leading separator space(s) are a literal; the rest is the unit/currency symbol
@@ -1952,17 +1977,6 @@ fn decompose_parts(
         } else {
             parts.push(("literal", suffix));
         }
-    }
-    // Exponent group.
-    if let Some(e) = exp {
-        parts.push(("exponentSeparator", "E".to_string()));
-        let mut ec = e.chars().peekable();
-        if ec.peek() == Some(&'-') {
-            parts.push(("exponentMinusSign", "-".to_string()));
-            ec.next();
-        }
-        let digits: String = ec.collect();
-        parts.push(("exponentInteger", digits));
     }
     parts
 }
