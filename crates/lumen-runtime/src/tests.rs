@@ -1297,27 +1297,74 @@ fn global_worker_refuses_encoded_separator_paths() {
     // On Windows a backslash is a separator, so an encoded %5C is refused like %2F.
     // %255C decodes once to a literal %5C and stays a file name on every platform.
     let mut refused = vec!["/a%2Fb.mjs", "/a%2fb.mjs"];
+    // Each literal success is (path, message) so a control that loads the wrong file is visible.
+    let mut literal = vec![("/a%252Fb.mjs", "literal")];
     if cfg!(windows) {
-        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('literal'); close();").unwrap();
+        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('percent-5c'); close();").unwrap();
         refused.extend(["/a%5Cb.mjs", "/a%5cb.mjs"]);
+        literal.push(("/a%255Cb.mjs", "percent-5c"));
     }
     let (mut rt, out, _err) = test_runtime();
     let list = refused.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let literal_list = literal.iter().map(|(p, _)| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
     let src = r#"
         const base = "file://{DIR}";
         for (const s of [{LIST}]) {
             try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
             catch (e) { console.log(e.code); }
         }
-        const w = new Worker(base + "/a%252Fb.mjs", { type: "module" });
-        w.onmessage = (e) => console.log("literal", e.data);
+        // Start the literal controls one after another so the output order is fixed.
+        let chain = Promise.resolve();
+        for (const s of [{LITERAL}]) {
+            chain = chain.then(() => new Promise((done) => {
+                const w = new Worker(base + s, { type: "module" });
+                w.onmessage = (e) => { console.log("literal", e.data); done(); };
+            }));
+        }
     "#
     .replace("{DIR}", &dir.0.to_string_lossy())
-    .replace("{LIST}", &list);
+    .replace("{LIST}", &list)
+    .replace("{LITERAL}", &literal_list);
     rt.eval(&src).expect("worker main parses and runs to quiescence");
-    let mut expected: Vec<&str> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH").collect();
-    expected.push("literal literal");
+    let mut expected: Vec<String> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH".to_string()).collect();
+    expected.extend(literal.iter().map(|(_, msg)| format!("literal {msg}")));
     assert_eq!(out.lines(), expected);
+}
+
+/// On POSIX `a\\b.mjs` is one file name next to `a/b.mjs`. Its module URL must escape the
+/// backslash as `%5C` so that `new URL(import.meta.url)` resolves back to the same module.
+#[cfg(unix)]
+#[test]
+fn module_url_round_trips_posix_backslash_names() {
+    use std::fs;
+    let dir = TempDir::new("posix-backslash-module");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export const kind = 'slash';").unwrap();
+    fs::write(
+        root.join("a\\b.mjs"),
+        "export const kind = 'backslash'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const backslash = await import(pathToFileURL({backslash:?}).href);
+            const again = await import(new URL(backslash.url).href);
+            const slash = await import(pathToFileURL({slash:?}).href);
+            console.log(backslash.kind, again === backslash, backslash.url.endsWith("/a%5Cb.mjs"), slash.kind);
+            "#,
+            backslash = root.join("a\\b.mjs").to_string_lossy(),
+            slash = root.join("a").join("b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["backslash true true slash"]);
 }
 
 #[test]

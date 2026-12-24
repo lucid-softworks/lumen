@@ -2389,6 +2389,8 @@ pub(crate) fn file_url_from_path(path: &str) -> String {
             '\t' => out.push_str("%09"),
             '\n' => out.push_str("%0A"),
             '\r' => out.push_str("%0D"),
+            // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
+            '\\' if !cfg!(windows) => out.push_str("%5C"),
             c => out.push(c),
         }
     }
