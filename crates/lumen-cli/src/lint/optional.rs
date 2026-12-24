@@ -227,24 +227,6 @@ impl Checks<'_, '_> {
                         )
                     }
                 }
-                ":" if p == a
-                    && i > 0
-                    && f.name(i - 1)
-                    && matches!(b, "," | "}")
-                    && f.at(parent) == "{"
-                    && matches!(f.prev(parent), "=" | "(" | "," | "return" | "[" | ":")
-                    && f.at(f.after(parent)) != "="
-                    && p != "__proto__" =>
-                {
-                    let span = f.span(i - 1, i + 2);
-                    let edit = f.t[i - 1].end..f.t[i + 1].end;
-                    self.emit(
-                        Shorthand,
-                        span,
-                        RULES[Shorthand as usize].3,
-                        (!f.src[edit.clone()].contains('/')).then_some((edit, "")),
-                    )
-                }
                 "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>="
                 | ">>>="
                     if i > 0 && self.opts.native.no_compound =>

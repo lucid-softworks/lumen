@@ -40,7 +40,14 @@ def literal(token):
     raise ValueError("dynamic source")
 
 
-def options(rest):
+# Some test modules wrap static JSON in a zero-argument Rust helper. Read
+# only that single expression. No calls, macros or file paths are evaluated.
+JSON_HELPER = re.compile(
+    r"fn\s+(\w+)\s*\(\s*\)\s*->\s*Option<(?:serde_json::)?Value>\s*\{\s*"
+    r"(Some\s*\(\s*(?:serde_json::)?json!\s*\([^;]*?\)\s*\))\s*\}")
+
+
+def options(rest, helpers):
     """Allow literal rule arguments and environment settings only.
 
     Never evaluate Rust, follow fixture paths, or load JS plugins.
@@ -57,6 +64,8 @@ def options(rest):
             fields.append(None)
             pos += 1
             continue
+        if rest[pos] in helpers and rest[pos + 1:pos + 3] == ["(", ")"]:
+            rest = rest[:pos] + helpers[rest[pos]] + rest[pos + 3:]
         if rest[pos:pos + 2] != ["Some", "("]:
             raise ValueError("dynamic fixture")
         pos += 2
@@ -86,6 +95,8 @@ def options(rest):
 
 def cases(path):
     text = path.read_text()
+    helpers = {m[1]: [t.group() for t in TOKEN.finditer(m[2]) if t.lastgroup != "space"]
+               for m in JSON_HELPER.finditer(text)}
     for vec in START.finditer(text):
         stack, item = [], []
         for tok in TOKEN.finditer(text, vec.end()):
@@ -123,7 +134,7 @@ def cases(path):
                                 if not mode:
                                     raise ValueError("unrecognized fix level")
                                 rest = rest[:-5]
-                        args, settings = options(rest)
+                        args, settings = options(rest, helpers)
                         src = code
                     except (IndexError, ValueError):
                         pass

@@ -265,6 +265,20 @@ rules! {
     WebpackLoader "import/no-webpack-loader-syntax" 0 "Unexpected webpack loader syntax.";
     PreferDefault "import/prefer-default-export" 0 "Prefer default export on a file with single export.";
     Unambiguous "import/unambiguous" 0 "This module could be mistakenly parsed as script instead of module";
+    MaxClasses "max-classes-per-file" 0 "File has too many classes.";
+    MaxLines "max-lines" 0 "File has too many lines.";
+    InlineComment "no-inline-comments" 0 "Unexpected comment inline with code";
+    MultiStr "no-multi-str" 0 "Unexpected multi string.";
+    WarningComment "no-warning-comments" 0 "Unexpected warning comment.";
+    DivRegex "no-div-regex" 0 "A regular expression literal can be confused with '/='.";
+    RegexSpaces "no-regex-spaces" 0 "Multiple consecutive spaces are hard to count.";
+    NamedCapture "prefer-named-capture-group" 0 "Capture group should be named.";
+    UnicodeRegex "require-unicode-regexp" 0 "Use the 'u' flag.";
+    SymbolDescription "symbol-description" 0 "Expected Symbol to have a description.";
+    Bom "unicode-bom" 0 "Unexpected Unicode BOM (Byte Order Mark)";
+    ImpliedEval "no-implied-eval" 0 "Implied eval. Consider passing a function instead of a string.";
+    ExtendNative "no-extend-native" 0 "Native prototype is read-only.";
+    NumericLiterals "prefer-numeric-literals" 0 "Prefer numeric literals.";
 }
 use Rule::*;
 impl Rule {
@@ -293,7 +307,7 @@ impl Rule {
             | HandleErr | NewRequire | PathConcat | ProcessEnv | TopAwait | CatchOrReturn
             | SpecOnly | BadBitwise | NoAsync | ConstEnum | NoChaining | RestProperties | Amd
             | CommonJs | NoDefaultExport | DynamicRequire | ParentImport | WebpackLoader
-            | Unambiguous => "restriction",
+            | Unambiguous | DivRegex | RegexSpaces | Bom => "restriction",
             PreferConst | FunctionConstructor | StringTemplate | Ternary | ReturnAssign
             | NoLabels | ExtraSemi | NoContinue | NoScriptUrl | NoMultiAssign | NoNested
             | DefaultLast | DefaultParam | MaxParams | NoDuplicateImports | Shorthand
@@ -306,19 +320,27 @@ impl Rule {
             | VEquality | VOnce | VTimes | VStrictBool | VTruthy | VFalsy | VObjectTest
             | VNodeTest | ImportTypes | ExportsLast | ImportFirst | GroupExports
             | NewlineImport | AnonymousDefault | DuplicateModules | MutableExports
-            | NamedDefault | NamedExport | WildcardImport | NodeModules | PreferDefault => "style",
+            | NamedDefault | NamedExport | WildcardImport | NodeModules | PreferDefault
+            | MultiStr | NamedCapture | NumericLiterals => "style",
             SelfCompare | Eq | NewObject | ArrayConstructor | Wrapper | ThrowLiteral
             | TsComment | Fallthrough | ConstructorReturn | NoReturn | NoPrototypeCalls | Radix
-            | NoElse | MaxDeps => "pedantic",
+            | NoElse | MaxDeps | MaxClasses | MaxLines | InlineComment | WarningComment
+            | UnicodeRegex | SymbolDescription => "pedantic",
             Undef | ReturnFinally => "nursery",
             NoNew | NoConcat | NoBoolTernary | ExportsAssign | AlwaysReturn | MultipleResolved
             | PromiseInCallback | ApproxConstant | Misrefactored | ExportThis | JCommentTest
-            | VCommentTest | AbsolutePath | EmptyNamed | UnassignedImport => "suspicious",
+            | VCommentTest | AbsolutePath | EmptyNamed | UnassignedImport | ImpliedEval
+            | ExtendNative => "suspicious",
         }
     }
     pub fn fix_kind(self) -> &'static str {
         match self {
             DuplicateModules | EmptyNamed | NewlineImport => "conditional_fix",
+            Increment | Typeof | UnsafeNegation => "conditional_suggestion",
+            Bom => "fixable_fix",
+            RegexSpaces => "fixable_suggestion",
+            NumericLiterals => "conditional_fix",
+            DivRegex => "fixable_suggestion",
             Debugger => "fixable_suggestion",
             TestOnly | VFocused | JStrictEqual | VStrictEqual | JContain | VContain
             | JCalledWith | VCalledWith | JToBe | VToBe | JEquality | VEquality | VNodeTest
@@ -531,21 +553,28 @@ impl Checks<'_, '_> {
             }
             match s {
                 "!" if a == "!" && !(f.ts && i > 0 && f.name(i - 1) && !f.newline(i)) => {
+                    if p != "!" {
+                        self.negated_relation(i)
+                    }
                     self.boolean_cast(i)
                 }
                 "debugger" if a != "(" => self.debugger(i),
                 "eval" if !matches!(p, "function" | "let" | "const" | "var") => self.one(Eval, i),
                 "..." => self.spread(i),
-                "get" if f.name(i + 1) && b == "(" && f.at(i + 3) == ")" && f.at(i + 4) == "{" => {
-                    if !Self::returns(f, i + 4) {
-                        self.warn(GetterReturn, f.span(i + 2, f.after(i + 4)))
-                    }
+                "get"
+                    if !f.ts
+                        && f.name(i + 1)
+                        && b == "("
+                        && f.at(i + 3) == ")"
+                        && f.at(i + 4) == "{" =>
+                {
+                    self.getter(i + 2, i + 4)
                 }
                 "alert" | "confirm" | "prompt" if a == "(" => self.one(Alert, i),
                 "var" => self.one(Var, i),
                 "void" if !f.ts || p != ":" => self.one(NoVoid, i),
                 "undefined" if !(a == "(" && f.at(f.after(i + 1)) == "{") => self.one(Undefined, i),
-                "++" | "--" => self.one(Increment, i),
+                "++" | "--" if self.level(Increment) > 0 => self.update_operator(i),
                 "&" | "|" | "^" | "~" | "<<" | ">>" | ">>>" if !f.ts => {
                     self.one(Bitwise, i);
                     if s == "&" && a == "0" && matches!(b, ")" | ";" | "," | "}" | "") {
@@ -668,12 +697,15 @@ impl Checks<'_, '_> {
                 "delete" if f.name(i + 1) && !matches!(b, "." | "[" | "?." | "(") => {
                     self.warn(DeleteVar, f.span(i, i + 2))
                 }
-                "!" if matches!(b, "in" | "instanceof") => self.emit(
-                    UnsafeNegation,
-                    f.span(i, i + 2),
-                    format!("Unexpected negation of the left operand of '{b}' operator."),
-                    None,
-                ),
+                "!" if !matches!(p, "!" | "typeof" | "void" | "~")
+                    && !(f.ts
+                        && i > 0
+                        && f.name(i - 1)
+                        && !f.newline(i)
+                        && !matches!(p, "return" | "throw" | "case")) =>
+                {
+                    self.negated_relation(i)
+                }
                 "!" if f.ts && i > 0 && f.name(i - 1) && !f.newline(i) => {
                     if a == "!" {
                         self.emit(
@@ -693,13 +725,35 @@ impl Checks<'_, '_> {
                     self.compare(i)
                 }
                 "=" if i > 0
-                    && p == a
-                    && f.name(i + 1)
-                    && !matches!(
-                        f.at(i.wrapping_sub(2)),
-                        "." | "#" | "?." | "let" | "var" | "const"
-                    )
-                    && matches!(b, ";" | "," | ")" | "}" | "") =>
+                    && matches!(p, "]" | "}")
+                    && matches!(a, "[" | "{")
+                    && self.level(SelfAssign) > 0 =>
+                {
+                    let open = f.t[i - 1].pair;
+                    if f.at(open) == a
+                        && matches!(f.prev(open), "" | ";" | "(" | "{" | "}" | "," | "=")
+                    {
+                        self.assignment_pattern(open, i + 1)
+                    }
+                }
+                "=" | "&&=" | "||=" | "??="
+                    if i > 0
+                        && !self.opts.native.skip_self_props
+                        && (matches!(p, "]")
+                            || matches!(f.at(i.wrapping_sub(2)), "." | "?.")
+                            || f.at(i.wrapping_sub(2)) == "#") =>
+                {
+                    self.self_member(i)
+                }
+                "=" | "&&=" | "||=" | "??="
+                    if i > 0
+                        && p == a
+                        && f.name(i + 1)
+                        && !matches!(
+                            f.at(i.wrapping_sub(2)),
+                            "." | "#" | "?." | "let" | "var" | "const"
+                        )
+                        && matches!(b, ";" | "," | ")" | "}" | "") =>
                 {
                     self.emit(
                         SelfAssign,
@@ -711,7 +765,7 @@ impl Checks<'_, '_> {
                 "if" | "while" | "for" | "switch" if a == "(" => self.control(i),
                 "{" => {
                     if a == "}" {
-                        if matches!(p, "let" | "const" | "var") {
+                        if self.empty_binding(i, true) {
                             self.warn(EmptyPattern, f.span(i, i + 2))
                         }
                         if f.src[t.end..f.t[i + 1].start].trim().is_empty() {
@@ -732,6 +786,12 @@ impl Checks<'_, '_> {
                         self.object(i)
                     }
                 }
+                "[" if a == "]" && self.empty_binding(i, false) => self.emit(
+                    EmptyPattern,
+                    f.span(i, i + 2),
+                    "Empty array binding pattern",
+                    None,
+                ),
                 "[" if matches!(p, "=" | "(" | "," | "return" | "[" | ":" | "=>" | "" | ";") => {
                     let after = t.pair + 1;
                     if f.at(after) == "="
@@ -748,12 +808,6 @@ impl Checks<'_, '_> {
                         j = f.after(j)
                     }
                 }
-                "[" if a == "]" && matches!(p, "var" | "const" | "let") => self.emit(
-                    EmptyPattern,
-                    f.span(i, i + 2),
-                    "Empty array binding pattern",
-                    None,
-                ),
                 "return" | "break" | "continue" | "throw" => self.jump(i),
                 "catch"
                     if a == "("
@@ -922,13 +976,13 @@ impl Checks<'_, '_> {
     }
 
     // True when a block cannot reach its end without a value or throw.
-    fn returns(f: &File<'_>, open: usize) -> bool {
+    pub(super) fn returns(f: &File<'_>, open: usize, implicit: bool) -> bool {
         let end = f.t[open].pair;
         let mut j = open + 1;
         while j < end {
             match f.at(j) {
                 "return" | "throw" if !matches!(f.prev(j), ")" | "else") => {
-                    return !matches!(f.at(j + 1), ";" | "}") && !f.newline(j + 1)
+                    return implicit || !matches!(f.at(j + 1), ";" | "}") && !f.newline(j + 1)
                 }
                 "if" if f.at(j + 1) == "(" => {
                     let yes = f.after(j + 1);
@@ -936,9 +990,38 @@ impl Checks<'_, '_> {
                     if f.at(yes) == "{"
                         && f.at(no - 1) == "else"
                         && f.at(no) == "{"
-                        && Self::returns(f, yes)
-                        && Self::returns(f, no)
+                        && Self::returns(f, yes, implicit)
+                        && Self::returns(f, no, implicit)
                     {
+                        return true;
+                    }
+                }
+                "switch" if f.at(j + 1) == "(" && f.at(f.after(j + 1)) == "{" => {
+                    let body = f.after(j + 1);
+                    let mut k = body + 1;
+                    let mut has_default = false;
+                    let mut exits = false;
+                    let mut complete = true;
+                    while k < f.t[body].pair {
+                        match f.at(k) {
+                            "case" | "default" => {
+                                has_default |= f.at(k) == "default";
+                                exits = false
+                            }
+                            "break" | "continue" if !exits => complete = false,
+                            "return" | "throw" if !matches!(f.prev(k), ")" | "else") => {
+                                if !implicit
+                                    && (matches!(f.at(k + 1), ";" | "}") || f.newline(k + 1))
+                                {
+                                    complete = false
+                                }
+                                exits = true
+                            }
+                            _ => {}
+                        }
+                        k = f.after(k);
+                    }
+                    if has_default && complete && exits {
                         return true;
                     }
                 }
@@ -949,8 +1032,9 @@ impl Checks<'_, '_> {
                     } else {
                         next + 1
                     };
-                    if Self::returns(f, j + 1)
-                        && (f.at(next) != "catch" || f.at(catch) == "{" && Self::returns(f, catch))
+                    if Self::returns(f, j + 1, implicit)
+                        && (f.at(next) != "catch"
+                            || f.at(catch) == "{" && Self::returns(f, catch, implicit))
                     {
                         return true;
                     }
@@ -968,7 +1052,6 @@ impl Checks<'_, '_> {
         let l = f.prev(i);
         let r = f.at(i + 1);
         let left = i - 1;
-        let right = i + 1;
         if matches!(op, "==" | "!=" | "===" | "!==") {
             self.constant_comparison(i);
             self.equal_operator(i)
@@ -993,32 +1076,7 @@ impl Checks<'_, '_> {
             self.one(SelfCompare, i)
         }
         if matches!(op, "===" | "!==" | "==" | "!=") {
-            let tested = if f.prev(left) == "typeof" {
-                Some(right)
-            } else if r == "typeof" {
-                Some(left)
-            } else {
-                None
-            };
-            if let Some(k) = tested {
-                let s = f.at(k);
-                if s == "undefined"
-                    || f.t[k].kind == Kind::String
-                        && !matches!(
-                            &s[1..s.len() - 1],
-                            "undefined"
-                                | "boolean"
-                                | "number"
-                                | "bigint"
-                                | "string"
-                                | "symbol"
-                                | "function"
-                                | "object"
-                        )
-                {
-                    self.one(Typeof, k)
-                }
-            }
+            self.typeof_test(i);
         }
         if f.at(i + 2) == "||"
             && f.at(i + 3) == l

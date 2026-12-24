@@ -4,6 +4,7 @@ mod config;
 mod constants;
 mod defaults;
 mod expressions;
+mod file_rules;
 mod imports;
 mod node;
 mod optional;
@@ -15,7 +16,9 @@ mod report;
 mod rules;
 mod scan;
 mod scope;
+mod shorthand;
 mod testsuites;
+mod updates;
 use rules::{Checks, Rule, RULES};
 use std::{
     borrow::Cow,

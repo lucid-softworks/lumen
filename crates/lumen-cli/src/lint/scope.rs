@@ -314,7 +314,10 @@ impl<'a> Index<'a> {
             if f.at(i) == "..." {
                 i += 1
             }
-            if f.at(i + 1) == ":" && matches!(kind, Binding::Var | Binding::Const | Binding::Let) {
+            if f.at(i + 1) == ":"
+                && (matches!(kind, Binding::Var | Binding::Const | Binding::Let)
+                    || f.at(f.t[i].parent as usize) == "{")
+            {
                 i += 2
             }
             let start = i;
@@ -331,6 +334,8 @@ impl<'a> Index<'a> {
             }
             if f.name(i) {
                 self.declare(f, i, kind, scope, start != i)
+            } else if matches!(f.at(i), "{" | "[") && f.t[i].pair < end {
+                self.params(f, scope, i + 1, f.t[i].pair, kind)
             }
             i = f.until(i, end, &[","]) + 1
         }
@@ -340,6 +345,24 @@ impl Checks<'_, '_> {
     pub fn bindings(&mut self) -> super::Result<()> {
         let f = self.f;
         let mut ix = Index::build(f);
+        if !f.ts && self.level(GetterReturn) > 0 {
+            for (i, t) in f.t.iter().enumerate() {
+                if matches!(t.kind, Kind::Name | Kind::String)
+                    && f.at(i).trim_matches(['\'', '"']) == "get"
+                    && matches!(f.at(i + 1), ":" | "(" | "]")
+                {
+                    self.descriptor_getter(i, &ix)
+                }
+            }
+        }
+
+        let param_patterns = self
+            .opts
+            .native
+            .param_patterns
+            .iter()
+            .map(|pat| lumen_host::TextPattern::new(pat))
+            .collect::<super::Result<Vec<_>>>()?;
         // Assignment patterns and direct eval can write bindings outside
         // simple identifier assignments. Suppress declaration edits when
         // static write tracking would be incomplete.
@@ -462,7 +485,82 @@ impl Checks<'_, '_> {
                     || f.newline(parent))
                 && matches!(f.prev(i), "[" | "{" | "," | ":" | "...")
                 && !matches!(after, "." | "[");
+            let for_target = |k| {
+                matches!(f.at(k), "of" | "in")
+                    && f.at(parent) == "("
+                    && f.prev(parent) == "for"
+                    && f.prev(i) == "("
+            };
+            if d.kind == Binding::Parameter
+                && self.opts.native.param_props
+                && (matches!(after, "." | "[" | "?.")
+                    || f.at(parent) == "("
+                        && matches!(f.prev(i), "?" | ":")
+                        && matches!(after, ":" | ")")
+                        && matches!(f.at(f.after(parent)), "." | "["))
+            {
+                let mut j = if matches!(after, ":" | ")") {
+                    f.after(parent)
+                } else {
+                    i + 1
+                };
+                while j < f.t.len() {
+                    if let Some((_, end)) = f.member(j) {
+                        j = end
+                    } else if f.at(j) == "["
+                        || f.at(j) == "(" && matches!(f.at(f.after(j)), "." | "[")
+                    {
+                        j = f.after(j)
+                    } else {
+                        break;
+                    }
+                }
+                let write = matches!(
+                    f.at(j),
+                    "=" | "+="
+                        | "-="
+                        | "*="
+                        | "/="
+                        | "%="
+                        | "&="
+                        | "|="
+                        | "^="
+                        | "**="
+                        | "&&="
+                        | "||="
+                        | "??="
+                        | "<<="
+                        | ">>="
+                        | ">>>="
+                        | "++"
+                        | "--"
+                ) || matches!(f.prev(i), "++" | "--" | "delete")
+                    || for_target(j)
+                    || matches!(f.at(parent), "[" | "{")
+                        && !matches!(f.prev(parent), "]" | ")")
+                        && !(parent > 0 && f.name(parent - 1))
+                        && matches!(f.at(f.after(parent)), "=" | "of" | "in")
+                        && matches!(f.at(j), "," | "}" | "]");
+                if write && !self.opts.native.param_names.iter().any(|key| key == name) {
+                    let mut ignore = false;
+                    for re in &param_patterns {
+                        if re.is_match(name)? {
+                            ignore = true;
+                            break;
+                        }
+                    }
+                    if !ignore {
+                        self.emit(
+                            ParameterAssign,
+                            t.range(),
+                            format!("Assignment to property of function parameter '{name}'."),
+                            None,
+                        )
+                    }
+                }
+            }
             let assign = pattern_write
+                || for_target(i + 1)
                 || matches!(
                     after,
                     "=" | "+="
@@ -497,7 +595,13 @@ impl Checks<'_, '_> {
                     _ => None,
                 };
                 match rule {
-                    Some(r @ (CatchAssign | ImportAssign | ParameterAssign)) => self.one(r, i),
+                    Some(r @ (CatchAssign | ImportAssign)) => self.one(r, i),
+                    Some(ParameterAssign) if self.level(ParameterAssign) != 0 => self.emit(
+                        ParameterAssign,
+                        t.range(),
+                        format!("Assignment to function parameter '{name}'."),
+                        None,
+                    ),
                     Some(FnAssign) => self.emit(
                         FnAssign,
                         t.range(),
@@ -552,6 +656,31 @@ impl Checks<'_, '_> {
                 }
                 d.reads += 1
             }
+        }
+        if !self.opts.native.typeof_string
+            && self
+                .out
+                .iter()
+                .any(|d| d.rule.as_deref() == Some(Typeof.name()))
+        {
+            self.out.retain(|d| {
+                if d.rule.as_deref() != Some(Typeof.name())
+                    || &f.src[d.range.clone()] != "undefined"
+                {
+                    return true;
+                }
+                let k = f.t.partition_point(|t| t.start < d.range.start);
+                k >= f.t.len() || ix.global(k, "undefined")
+            })
+        }
+        if self.opts.levels[MaxClasses as usize..=NumericLiterals as usize]
+            .iter()
+            .any(|v| matches!(v, Some(1 | 2)))
+        {
+            self.file_rules(&ix)?
+        }
+        if self.level(Shorthand) > 0 {
+            self.check_objects()?
         }
         if self.level(NoDuplicateImports) > 0
             || self.opts.levels[ImportTypes as usize..=Unambiguous as usize]

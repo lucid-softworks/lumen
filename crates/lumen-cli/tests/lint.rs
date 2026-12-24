@@ -1136,3 +1136,103 @@ fn import_duplicate_fix_preserves_line_comments_and_final_newline() {
         "import { a, // attached\nb\n} from 'lib';\n"
     );
 }
+
+#[test]
+fn self_assignment_distinguishes_private_fields_and_destructuring() {
+    let p = Project::new();
+    p.put("app.ts", "class User { #id; set(id) {this.#id = id;} }");
+    let args = ["-A", "all", "-D", "no-self-assign", "-f", "json", "app.ts"];
+    p.run(&args, 0);
+    p.put(
+        "app.ts",
+        "class User { #id; set() {this.#id = this.#id;} } [a,b]=[b,b]; ({x:y}={x:y});",
+    );
+    let out = p.run(&args, 1);
+    assert_eq!(out.matches("eslint(no-self-assign)").count(), 3, "{out}");
+}
+
+#[test]
+fn object_methods_preserve_generators_comments_and_lexical_this() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"categories":{"correctness":"off"},"rules":{"object-shorthand":["error","always",{"avoidExplicitReturnArrows":true,"methodsIgnorePattern":"^skip$"}]}}"#);
+    p.put("a.ts","const x={ foo: foo, go: async function*() { /* keep */ yield 1; }, read: () => {return this.x}, skip: function() {} };");
+    p.run(&["--fix", "a.ts"], 0);
+    assert_eq!(fs::read_to_string(p.0.join("a.ts")).unwrap(),"const x={ foo, async *go() { /* keep */ yield 1; }, read: () => {return this.x}, skip: function() {} };");
+}
+
+#[test]
+fn object_shorthand_never_excludes_destructuring_and_super() {
+    let p = Project::new();
+    p.put(
+        ".oxlintrc.json",
+        r#"{"categories":{"correctness":"off"},"rules":{"object-shorthand":["error","never"]}}"#,
+    );
+    p.put(
+        "a.ts",
+        "const { foo } = input; const copy={ foo, go() {}, read() { return super.read(); } };",
+    );
+    p.run(&["--fix", "a.ts"], 0);
+    assert_eq!(fs::read_to_string(p.0.join("a.ts")).unwrap(),"const { foo } = input; const copy={ foo: foo, go: function() {}, read() { return super.read(); } };");
+}
+
+#[test]
+fn parameter_writes_follow_patterns_and_configured_exceptions() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"categories":{"correctness":"off"},"rules":{"no-param-reassign":["error",{"props":true,"ignorePropertyModificationsForRegex":["^draft"]}],"no-plusplus":["error",{"allowForLoopAfterthoughts":true}]}}"#);
+    p.put("a.ts","function f({name}, value, draftState){ name='';value.x+=2;draftState.x++;for(let i=0;i<2;i++){} }");
+    let out = p.run(&["-f", "json", "a.ts"], 1);
+    assert_eq!(out.matches("eslint(no-param-reassign)").count(), 2, "{out}");
+    assert_eq!(out.matches("eslint(no-plusplus)").count(), 1, "{out}");
+}
+
+#[test]
+fn regex_space_edits_require_suggestions_and_numeric_edits_respect_shadowing() {
+    let p = Project::new();
+    p.put("a.ts","const x=/[  ]a   b/; const n=Number.parseInt('AB',16); function f(parseInt){return parseInt('10',2)}");
+    let args = [
+        "-A",
+        "all",
+        "-D",
+        "no-regex-spaces",
+        "-D",
+        "prefer-numeric-literals",
+        "a.ts",
+    ];
+    p.run(&[&args[..], &["--fix"]].concat(), 1);
+    let path = p.0.join("a.ts");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "const x=/[  ]a   b/; const n=0xAB; function f(parseInt){return parseInt('10',2)}"
+    );
+    p.run(&[&args[..], &["--fix-suggestions"]].concat(), 0);
+    assert!(fs::read_to_string(path).unwrap().contains("/[  ]a {3}b/"));
+}
+
+#[test]
+fn comments_bom_and_multiline_jsx_attributes() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"categories":{"correctness":"off"},"rules":{"unicode-bom":"error","no-multi-str":"error","no-inline-comments":"error","no-warning-comments":["error",{"location":"anywhere","terms":["revisit"]}],"max-lines":["error",{"skipComments":true,"max":3}]}}"#);
+    p.put(
+        "a.tsx",
+        "\u{feff}const x=<h1 title=\"a\nb\"/>; // please revisit\n// body\n",
+    );
+    let out = p.run(&["--fix", "-f", "json", "a.tsx"], 1);
+    assert_eq!(out.matches("eslint(").count(), 2, "{out}");
+    assert!(
+        out.contains("no-inline-comments") && out.contains("no-warning-comments"),
+        "{out}"
+    );
+    assert!(fs::read_to_string(p.0.join("a.tsx"))
+        .unwrap()
+        .starts_with("const"));
+}
+
+#[test]
+fn getter_descriptors_and_eval_aliases_resolve_lexically() {
+    let p = Project::new();
+    p.put(".oxlintrc.json",r#"{"env":{"browser":true},"categories":{"correctness":"off"},"rules":{"no-implied-eval":"error","getter-return":"error"}}"#);
+    p.put("a.js","Object.defineProperty(app,'v',{ get: function (){} });function h(Object,setTimeout){Object.defineProperty(app,'v',{get(){}});setTimeout('ok');} const code='run()';window.setTimeout(code,1);");
+    let out = p.run(&["-f", "json", "a.js"], 1);
+    assert_eq!(out.matches("eslint(getter-return)").count(), 1, "{out}");
+    assert_eq!(out.matches("eslint(no-implied-eval)").count(), 1, "{out}");
+}

@@ -53,7 +53,10 @@ impl Checks<'_, '_> {
     pub(super) fn label(&mut self, i: usize) {
         let f = self.f;
         let name = f.prev(i);
-        if matches!(name, "case" | "default") || !matches!(f.prev(i - 1), "" | ";" | "{" | "}") {
+        if matches!(name, "case" | "default")
+            || !(matches!(f.prev(i - 1), "" | ";" | "{" | "}")
+                || f.prev(i - 1) == ":" && i >= 4 && f.at(i - 4) == "case")
+        {
             return;
         }
         let parent = f.t[i].parent as usize;
@@ -77,17 +80,43 @@ impl Checks<'_, '_> {
             && f.at(j + 1) != "("
             && !matches!(
                 f.at(i + 1),
-                "for" | "do" | "while" | "if" | "switch" | "break" | "continue"
+                "for" | "do" | "while" | "if" | "switch" | "break" | "continue" | "var"
             )
         {
             return;
         }
-        self.one(NoLabels, i);
+
         let end = if f.at(j) == "{" {
             f.after(j)
         } else {
             f.until(j, f.t.len(), &[";", "}"])
         };
+        let allow = match f.at(i + 1) {
+            "while" | "for" | "do" => self.opts.native.label_loop,
+            "switch" => self.opts.native.label_switch,
+            _ => false,
+        };
+        if !allow && self.level(NoLabels) > 0 {
+            self.emit(
+                NoLabels,
+                f.t[i - 1].range(),
+                "Labeled statement is not allowed",
+                None,
+            );
+            for k in j..end {
+                if matches!(f.at(k), "break" | "continue")
+                    && f.at(k + 1) == name
+                    && !f.newline(k + 1)
+                {
+                    self.emit(
+                        NoLabels,
+                        f.t[k + 1].range(),
+                        format!("Label in {} statement is not allowed", f.at(k)),
+                        None,
+                    )
+                }
+            }
+        }
         if !(j..end).any(|k| {
             matches!(f.at(k), "break" | "continue") && f.at(k + 1) == name && !f.newline(k + 1)
         }) {

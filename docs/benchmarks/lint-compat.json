@@ -22,34 +22,26 @@
     "eslint/id-match",
     "eslint/init-declarations",
     "eslint/logical-assignment-operators",
-    "eslint/max-classes-per-file",
     "eslint/max-depth",
-    "eslint/max-lines",
     "eslint/max-lines-per-function",
     "eslint/max-nested-callbacks",
     "eslint/max-statements",
     "eslint/new-cap",
     "eslint/no-await-in-loop",
     "eslint/no-case-declarations",
-    "eslint/no-div-regex",
-    "eslint/no-extend-native",
     "eslint/no-extra-bind",
     "eslint/no-extra-label",
     "eslint/no-implicit-coercion",
     "eslint/no-implicit-globals",
-    "eslint/no-implied-eval",
-    "eslint/no-inline-comments",
     "eslint/no-inner-declarations",
     "eslint/no-label-var",
     "eslint/no-lone-blocks",
     "eslint/no-lonely-if",
     "eslint/no-loop-func",
     "eslint/no-magic-numbers",
-    "eslint/no-multi-str",
     "eslint/no-negated-condition",
     "eslint/no-promise-executor-return",
     "eslint/no-redeclare",
-    "eslint/no-regex-spaces",
     "eslint/no-restricted-exports",
     "eslint/no-restricted-globals",
     "eslint/no-restricted-imports",
@@ -65,12 +57,9 @@
     "eslint/no-useless-call",
     "eslint/no-useless-computed-key",
     "eslint/no-useless-constructor",
-    "eslint/no-warning-comments",
     "eslint/one-var",
     "eslint/prefer-arrow-callback",
     "eslint/prefer-destructuring",
-    "eslint/prefer-named-capture-group",
-    "eslint/prefer-numeric-literals",
     "eslint/prefer-object-has-own",
     "eslint/prefer-object-spread",
     "eslint/prefer-promise-reject-errors",
@@ -80,12 +69,9 @@
     "eslint/prefer-template",
     "eslint/preserve-caught-error",
     "eslint/require-await",
-    "eslint/require-unicode-regexp",
     "eslint/sort-imports",
     "eslint/sort-keys",
     "eslint/sort-vars",
-    "eslint/symbol-description",
-    "eslint/unicode-bom",
     "eslint/vars-on-top",
     "eslint/yoda",
     "import/default",
@@ -687,10 +673,14 @@
       "fix_equal": 12
     },
     "eslint/getter-return": {
-      "diagnostic_different": 17,
-      "diagnostic_equal": 55,
-      "failed_to_run": 23,
+      "diagnostic_equal": 95,
       "skipped_reference_parse_or_other": 1
+    },
+    "eslint/max-classes-per-file": {
+      "diagnostic_equal": 17
+    },
+    "eslint/max-lines": {
+      "diagnostic_equal": 52
     },
     "eslint/max-params": {
       "diagnostic_different": 18,
@@ -738,8 +728,8 @@
       "fix_equal": 34
     },
     "eslint/no-const-assign": {
-      "diagnostic_different": 6,
-      "diagnostic_equal": 34,
+      "diagnostic_different": 5,
+      "diagnostic_equal": 35,
       "skipped_reference_parse_or_other": 7
     },
     "eslint/no-constant-binary-expression": {
@@ -772,6 +762,10 @@
     "eslint/no-delete-var": {
       "diagnostic_different": 2,
       "diagnostic_equal": 3
+    },
+    "eslint/no-div-regex": {
+      "diagnostic_equal": 8,
+      "fix_equal": 3
     },
     "eslint/no-dupe-class-members": {
       "diagnostic_equal": 39,
@@ -816,9 +810,7 @@
       "fix_equal": 19
     },
     "eslint/no-empty-pattern": {
-      "diagnostic_different": 14,
-      "diagnostic_equal": 12,
-      "failed_to_run": 16
+      "diagnostic_equal": 42
     },
     "eslint/no-empty-static-block": {
       "diagnostic_equal": 8,
@@ -829,13 +821,17 @@
       "fix_equal": 3
     },
     "eslint/no-eval": {
-      "diagnostic_different": 3,
-      "diagnostic_equal": 34,
-      "skipped_dynamic_or_configured": 79
+      "diagnostic_different": 6,
+      "diagnostic_equal": 37,
+      "failed_to_run": 45,
+      "skipped_dynamic_or_configured": 28
     },
     "eslint/no-ex-assign": {
-      "diagnostic_different": 1,
-      "diagnostic_equal": 7
+      "diagnostic_equal": 8
+    },
+    "eslint/no-extend-native": {
+      "diagnostic_equal": 52,
+      "skipped_reference_parse_or_other": 2
     },
     "eslint/no-extra-boolean-cast": {
       "diagnostic_different": 52,
@@ -856,9 +852,17 @@
       "diagnostic_equal": 10,
       "failed_to_run": 1
     },
+    "eslint/no-implied-eval": {
+      "diagnostic_equal": 240,
+      "skipped_dynamic_or_configured": 41,
+      "skipped_reference_parse_or_other": 1
+    },
     "eslint/no-import-assign": {
-      "diagnostic_different": 35,
-      "diagnostic_equal": 86
+      "diagnostic_different": 29,
+      "diagnostic_equal": 92
+    },
+    "eslint/no-inline-comments": {
+      "diagnostic_equal": 51
     },
     "eslint/no-invalid-regexp": {
       "diagnostic_different": 27,
@@ -878,9 +882,7 @@
       "fix_equal": 2
     },
     "eslint/no-labels": {
-      "diagnostic_different": 9,
-      "diagnostic_equal": 4,
-      "failed_to_run": 16
+      "diagnostic_equal": 29
     },
     "eslint/no-loss-of-precision": {
       "diagnostic_equal": 159
@@ -896,6 +898,9 @@
       "diagnostic_different": 6,
       "diagnostic_equal": 22,
       "failed_to_run": 7
+    },
+    "eslint/no-multi-str": {
+      "diagnostic_equal": 9
     },
     "eslint/no-nested-ternary": {
       "diagnostic_different": 6,
@@ -934,15 +939,11 @@
       "skipped_reference_parse_or_other": 1
     },
     "eslint/no-param-reassign": {
-      "diagnostic_different": 33,
-      "diagnostic_equal": 15,
-      "failed_to_run": 62
+      "diagnostic_equal": 110
     },
     "eslint/no-plusplus": {
-      "diagnostic_different": 6,
-      "diagnostic_equal": 3,
-      "failed_to_run": 26,
-      "fix_different": 16
+      "diagnostic_equal": 27,
+      "fix_equal": 24
     },
     "eslint/no-proto": {
       "diagnostic_different": 4,
@@ -951,6 +952,10 @@
     "eslint/no-prototype-builtins": {
       "diagnostic_different": 14,
       "diagnostic_equal": 33
+    },
+    "eslint/no-regex-spaces": {
+      "diagnostic_equal": 78,
+      "fix_equal": 30
     },
     "eslint/no-return-assign": {
       "diagnostic_different": 11,
@@ -962,9 +967,7 @@
       "diagnostic_equal": 15
     },
     "eslint/no-self-assign": {
-      "diagnostic_different": 38,
-      "diagnostic_equal": 42,
-      "failed_to_run": 22
+      "diagnostic_equal": 102
     },
     "eslint/no-self-compare": {
       "diagnostic_different": 18,
@@ -975,8 +978,8 @@
       "diagnostic_equal": 133
     },
     "eslint/no-shadow-restricted-names": {
-      "diagnostic_different": 21,
-      "diagnostic_equal": 19,
+      "diagnostic_different": 20,
+      "diagnostic_equal": 20,
       "failed_to_run": 3
     },
     "eslint/no-sparse-arrays": {
@@ -1025,11 +1028,8 @@
       "diagnostic_equal": 26
     },
     "eslint/no-unsafe-negation": {
-      "diagnostic_different": 2,
-      "diagnostic_equal": 19,
-      "failed_to_run": 17,
-      "fix_different": 3,
-      "fix_equal": 7
+      "diagnostic_equal": 33,
+      "fix_equal": 15
     },
     "eslint/no-unsafe-optional-chaining": {
       "diagnostic_different": 14,
@@ -1043,8 +1043,8 @@
       "failed_to_run": 31
     },
     "eslint/no-unused-labels": {
-      "diagnostic_different": 15,
-      "diagnostic_equal": 18,
+      "diagnostic_different": 14,
+      "diagnostic_equal": 19,
       "fix_different": 30
     },
     "eslint/no-unused-private-class-members": {
@@ -1052,11 +1052,11 @@
       "diagnostic_equal": 74
     },
     "eslint/no-unused-vars": {
-      "diagnostic_different": 317,
-      "diagnostic_equal": 676,
+      "diagnostic_different": 264,
+      "diagnostic_equal": 729,
       "failed_to_run": 115,
-      "fix_different": 41,
-      "fix_equal": 115,
+      "fix_different": 37,
+      "fix_equal": 119,
       "skipped_dynamic_or_configured": 25,
       "skipped_reference_parse_or_other": 16
     },
@@ -1102,17 +1102,17 @@
       "failed_to_run": 9,
       "fix_different": 7
     },
+    "eslint/no-warning-comments": {
+      "diagnostic_equal": 63
+    },
     "eslint/no-with": {
       "diagnostic_different": 1,
       "diagnostic_equal": 10,
       "skipped_reference_parse_or_other": 1
     },
     "eslint/object-shorthand": {
-      "diagnostic_different": 46,
-      "diagnostic_equal": 63,
-      "failed_to_run": 246,
-      "fix_different": 29,
-      "fix_equal": 8
+      "diagnostic_equal": 283,
+      "fix_equal": 109
     },
     "eslint/operator-assignment": {
       "diagnostic_different": 21,
@@ -1133,13 +1133,30 @@
       "diagnostic_equal": 39,
       "fix_different": 65
     },
+    "eslint/prefer-named-capture-group": {
+      "diagnostic_equal": 60
+    },
+    "eslint/prefer-numeric-literals": {
+      "diagnostic_equal": 123,
+      "fix_equal": 43
+    },
     "eslint/radix": {
       "diagnostic_equal": 78,
       "fix_equal": 15
     },
+    "eslint/require-unicode-regexp": {
+      "diagnostic_equal": 87
+    },
     "eslint/require-yield": {
       "diagnostic_different": 7,
       "diagnostic_equal": 19
+    },
+    "eslint/symbol-description": {
+      "diagnostic_equal": 9
+    },
+    "eslint/unicode-bom": {
+      "diagnostic_equal": 8,
+      "fix_equal": 3
     },
     "eslint/use-isnan": {
       "diagnostic_equal": 224,
@@ -1147,9 +1164,7 @@
       "skipped_dynamic_or_configured": 6
     },
     "eslint/valid-typeof": {
-      "diagnostic_different": 12,
-      "diagnostic_equal": 46,
-      "failed_to_run": 16,
+      "diagnostic_equal": 74,
       "fix_equal": 2
     },
     "import/consistent-type-specifier-style": {
@@ -1730,21 +1745,21 @@
     }
   },
   "totals": {
-    "diagnostic_different": 2821,
-    "diagnostic_equal": 10915,
-    "failed_to_run": 1097,
-    "fix_different": 855,
-    "fix_equal": 1453,
-    "skipped_dynamic_or_configured": 272,
-    "skipped_reference_parse_or_other": 108
+    "diagnostic_different": 2584,
+    "diagnostic_equal": 12374,
+    "failed_to_run": 698,
+    "fix_different": 803,
+    "fix_equal": 1669,
+    "skipped_dynamic_or_configured": 262,
+    "skipped_reference_parse_or_other": 111
   },
   "vector_totals": {
-    "fail_different": 2205,
-    "fail_equal": 4486,
-    "fix_different": 1114,
-    "fix_equal": 1197,
-    "pass_different": 336,
-    "pass_equal": 6814
+    "fail_different": 2011,
+    "fail_equal": 5332,
+    "fix_different": 1062,
+    "fix_equal": 1413,
+    "pass_different": 332,
+    "pass_equal": 7391
   },
   "vectors": {
     "eslint/constructor-super": {
@@ -1781,10 +1796,17 @@
       "pass_equal": 45
     },
     "eslint/getter-return": {
-      "fail_different": 16,
-      "fail_equal": 13,
-      "pass_different": 2,
-      "pass_equal": 42
+      "fail_equal": 42,
+      "pass_different": 1,
+      "pass_equal": 53
+    },
+    "eslint/max-classes-per-file": {
+      "fail_equal": 8,
+      "pass_equal": 9
+    },
+    "eslint/max-lines": {
+      "fail_equal": 33,
+      "pass_equal": 19
     },
     "eslint/max-params": {
       "fail_different": 3,
@@ -1843,8 +1865,8 @@
       "pass_equal": 14
     },
     "eslint/no-const-assign": {
-      "fail_different": 11,
-      "fail_equal": 15,
+      "fail_different": 10,
+      "fail_equal": 16,
       "pass_equal": 21
     },
     "eslint/no-constant-binary-expression": {
@@ -1882,6 +1904,11 @@
       "fail_different": 2,
       "fail_equal": 1,
       "pass_equal": 2
+    },
+    "eslint/no-div-regex": {
+      "fail_equal": 4,
+      "fix_equal": 3,
+      "pass_equal": 4
     },
     "eslint/no-dupe-class-members": {
       "fail_different": 30,
@@ -1934,9 +1961,8 @@
       "pass_equal": 144
     },
     "eslint/no-empty-pattern": {
-      "fail_different": 14,
-      "fail_equal": 2,
-      "pass_equal": 10
+      "fail_equal": 26,
+      "pass_equal": 16
     },
     "eslint/no-empty-static-block": {
       "fail_equal": 4,
@@ -1949,13 +1975,18 @@
       "pass_equal": 2
     },
     "eslint/no-eval": {
+      "fail_different": 1,
       "fail_equal": 8,
-      "pass_equal": 29
+      "pass_different": 2,
+      "pass_equal": 32
     },
     "eslint/no-ex-assign": {
-      "fail_different": 1,
-      "fail_equal": 4,
+      "fail_equal": 5,
       "pass_equal": 3
+    },
+    "eslint/no-extend-native": {
+      "fail_equal": 26,
+      "pass_equal": 28
     },
     "eslint/no-extra-boolean-cast": {
       "fail_different": 50,
@@ -1980,10 +2011,19 @@
       "fail_equal": 3,
       "pass_equal": 7
     },
+    "eslint/no-implied-eval": {
+      "fail_different": 1,
+      "fail_equal": 117,
+      "pass_equal": 123
+    },
     "eslint/no-import-assign": {
-      "fail_different": 35,
-      "fail_equal": 28,
+      "fail_different": 29,
+      "fail_equal": 34,
       "pass_equal": 58
+    },
+    "eslint/no-inline-comments": {
+      "fail_equal": 35,
+      "pass_equal": 16
     },
     "eslint/no-invalid-regexp": {
       "fail_different": 24,
@@ -2003,9 +2043,8 @@
       "pass_equal": 5
     },
     "eslint/no-labels": {
-      "fail_different": 1,
-      "fail_equal": 8,
-      "pass_equal": 4
+      "fail_equal": 21,
+      "pass_equal": 8
     },
     "eslint/no-loss-of-precision": {
       "fail_equal": 62,
@@ -2023,6 +2062,10 @@
       "fail_different": 5,
       "fail_equal": 11,
       "pass_equal": 12
+    },
+    "eslint/no-multi-str": {
+      "fail_equal": 6,
+      "pass_equal": 3
     },
     "eslint/no-nested-ternary": {
       "fail_different": 4,
@@ -2069,14 +2112,14 @@
       "pass_equal": 5
     },
     "eslint/no-param-reassign": {
-      "fail_different": 8,
-      "fail_equal": 25,
-      "pass_equal": 15
+      "fail_equal": 60,
+      "pass_equal": 50
     },
     "eslint/no-plusplus": {
-      "fail_equal": 6,
-      "fix_different": 16,
-      "pass_equal": 3
+      "fail_equal": 14,
+      "fix_different": 3,
+      "fix_equal": 21,
+      "pass_equal": 13
     },
     "eslint/no-proto": {
       "fail_different": 3,
@@ -2087,6 +2130,11 @@
       "fail_different": 10,
       "fail_equal": 10,
       "pass_equal": 27
+    },
+    "eslint/no-regex-spaces": {
+      "fail_equal": 29,
+      "fix_equal": 30,
+      "pass_equal": 49
     },
     "eslint/no-return-assign": {
       "fail_different": 4,
@@ -2099,9 +2147,8 @@
       "pass_equal": 11
     },
     "eslint/no-self-assign": {
-      "fail_different": 38,
-      "fail_equal": 1,
-      "pass_equal": 41
+      "fail_equal": 46,
+      "pass_equal": 56
     },
     "eslint/no-self-compare": {
       "fail_different": 6,
@@ -2179,10 +2226,10 @@
       "pass_equal": 16
     },
     "eslint/no-unsafe-negation": {
-      "fail_different": 2,
-      "fail_equal": 5,
-      "fix_different": 10,
-      "pass_equal": 14
+      "fail_equal": 12,
+      "fix_different": 1,
+      "fix_equal": 14,
+      "pass_equal": 21
     },
     "eslint/no-unsafe-optional-chaining": {
       "fail_different": 13,
@@ -2196,8 +2243,8 @@
       "pass_equal": 39
     },
     "eslint/no-unused-labels": {
-      "fail_different": 15,
-      "fail_equal": 8,
+      "fail_different": 14,
+      "fail_equal": 9,
       "fix_different": 18,
       "fix_equal": 12,
       "pass_equal": 10
@@ -2208,12 +2255,12 @@
       "pass_equal": 67
     },
     "eslint/no-unused-vars": {
-      "fail_different": 227,
-      "fail_equal": 209,
+      "fail_different": 174,
+      "fail_equal": 262,
       "fix_different": 131,
       "fix_equal": 26,
-      "pass_different": 60,
-      "pass_equal": 512
+      "pass_different": 57,
+      "pass_equal": 515
     },
     "eslint/no-useless-backreference": {
       "fail_different": 39,
@@ -2262,17 +2309,19 @@
       "fix_equal": 3,
       "pass_equal": 4
     },
+    "eslint/no-warning-comments": {
+      "fail_equal": 42,
+      "pass_equal": 21
+    },
     "eslint/no-with": {
       "fail_equal": 1,
       "pass_different": 1,
       "pass_equal": 10
     },
     "eslint/object-shorthand": {
-      "fail_different": 45,
-      "fail_equal": 11,
-      "fix_different": 29,
-      "fix_equal": 8,
-      "pass_equal": 53
+      "fail_equal": 139,
+      "fix_equal": 109,
+      "pass_equal": 144
     },
     "eslint/operator-assignment": {
       "fail_different": 19,
@@ -2296,15 +2345,37 @@
       "pass_different": 6,
       "pass_equal": 15
     },
+    "eslint/prefer-named-capture-group": {
+      "fail_equal": 32,
+      "pass_equal": 28
+    },
+    "eslint/prefer-numeric-literals": {
+      "fail_equal": 95,
+      "fix_equal": 43,
+      "pass_equal": 28
+    },
     "eslint/radix": {
       "fail_equal": 35,
       "fix_equal": 15,
       "pass_equal": 43
     },
+    "eslint/require-unicode-regexp": {
+      "fail_equal": 43,
+      "pass_equal": 44
+    },
     "eslint/require-yield": {
       "fail_different": 4,
       "fail_equal": 7,
       "pass_equal": 15
+    },
+    "eslint/symbol-description": {
+      "fail_equal": 2,
+      "pass_equal": 7
+    },
+    "eslint/unicode-bom": {
+      "fail_equal": 4,
+      "fix_equal": 3,
+      "pass_equal": 4
     },
     "eslint/use-isnan": {
       "fail_equal": 107,
@@ -2313,12 +2384,9 @@
       "pass_equal": 117
     },
     "eslint/valid-typeof": {
-      "fail_different": 10,
-      "fail_equal": 19,
-      "fix_different": 1,
-      "fix_equal": 1,
-      "pass_different": 2,
-      "pass_equal": 27
+      "fail_equal": 38,
+      "fix_equal": 2,
+      "pass_equal": 36
     },
     "import/consistent-type-specifier-style": {
       "fail_equal": 26,

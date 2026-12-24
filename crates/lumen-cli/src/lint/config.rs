@@ -10,6 +10,31 @@ use std::{
 
 #[derive(Clone, Default)]
 pub(super) struct Native {
+    pub max_classes: Option<usize>,
+    pub skip_expr: bool,
+    pub max_lines: Option<usize>,
+    pub skip_blank: bool,
+    pub skip_comments: bool,
+    pub inline_ignore: Option<String>,
+    pub warn_terms: Option<Vec<String>>,
+    pub decoration: String,
+    pub anywhere: bool,
+    pub require_unicode: Option<char>,
+    pub bom: bool,
+    pub allowed_native: Vec<String>,
+
+    pub param_props: bool,
+    pub param_names: Vec<String>,
+    pub param_patterns: Vec<String>,
+    pub label_loop: bool,
+    pub label_switch: bool,
+    pub skip_self_props: bool,
+    pub loop_update: bool,
+    pub negated_order: bool,
+    pub typeof_string: bool,
+    pub empty_params: bool,
+    pub implicit_return: bool,
+    pub shorthand: ShorthandOptions,
     pub imports: ImportOptions,
     pub promise: PromiseOptions,
     pub spread_message: String,
@@ -44,6 +69,14 @@ pub(super) struct Native {
     pub ignore_export: bool,
     pub ignore_import: bool,
     pub ignore_destructuring: bool,
+}
+#[derive(Clone, Default)]
+pub(super) struct ShorthandOptions {
+    pub mode: String,
+    pub avoid_quotes: bool,
+    pub ignore_constructors: bool,
+    pub arrows: bool,
+    pub ignore: Option<String>,
 }
 #[derive(Clone, Default)]
 pub(super) struct ImportOptions {
@@ -159,6 +192,154 @@ impl Native {
             _ => Err(invalid()),
         };
         match (rule, args) {
+            (Rule::MaxClasses, [v @ Value::Literal(_)]) => {
+                self.max_classes = Some(number(v)?);
+                self.skip_expr = false
+            }
+            (Rule::MaxClasses, [o]) => {
+                keys(o, &["max", "ignoreExpressions"])?;
+                self.max_classes = o.get("max").map(number).transpose()?;
+                self.skip_expr = flag(o, "ignoreExpressions")?
+            }
+            (Rule::MaxLines, [v @ Value::Literal(_)]) => {
+                self.max_lines = Some(number(v)?);
+                self.skip_blank = false;
+                self.skip_comments = false
+            }
+            (Rule::MaxLines, [o]) => {
+                keys(o, &["max", "skipComments", "skipBlankLines"])?;
+                self.max_lines = o.get("max").map(number).transpose()?;
+                self.skip_blank = flag(o, "skipBlankLines")?;
+                self.skip_comments = flag(o, "skipComments")?
+            }
+            (Rule::InlineComment, [o]) => {
+                keys(o, &["ignorePattern"])?;
+                self.inline_ignore = o
+                    .get("ignorePattern")
+                    .map(|v| v.text().map(str::to_string).map_err(|_| invalid()))
+                    .transpose()?;
+                if let Some(pat) = &self.inline_ignore {
+                    lumen_host::TextPattern::new(pat)?;
+                }
+            }
+            (Rule::WarningComment, [o]) => {
+                keys(o, &["terms", "location", "decoration"])?;
+                self.warn_terms = if o.get("terms").is_some() {
+                    Some(
+                        strings(o, "terms")?
+                            .into_iter()
+                            .map(|t| t.to_lowercase())
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                self.decoration = strings(o, "decoration")?.concat();
+                self.anywhere = match o.get("location") {
+                    None => false,
+                    Some(Value::String(s)) if s == "anywhere" || s == "start" => s == "anywhere",
+                    _ => return Err(invalid()),
+                }
+            }
+            (Rule::ExtendNative, [o]) => {
+                keys(o, &["exceptions"])?;
+                self.allowed_native = strings(o, "exceptions")?
+            }
+            (Rule::Bom, [Value::String(s)]) if matches!(s.as_str(), "always" | "never") => {
+                self.bom = s == "always"
+            }
+            (Rule::UnicodeRegex, [o]) => {
+                keys(o, &["requireFlag"])?;
+                self.require_unicode = match o.get("requireFlag") {
+                    None => None,
+                    Some(Value::String(s)) if matches!(s.as_str(), "u" | "v") => s.chars().next(),
+                    _ => return Err(invalid()),
+                }
+            }
+
+            (Rule::Increment, [o]) => {
+                keys(o, &["allowForLoopAfterthoughts"])?;
+                self.loop_update = flag(o, "allowForLoopAfterthoughts")?;
+            }
+            (Rule::UnsafeNegation, [o]) => {
+                keys(o, &["enforceForOrderingRelations"])?;
+                self.negated_order = flag(o, "enforceForOrderingRelations")?;
+            }
+            (Rule::Typeof, [o]) => {
+                keys(o, &["requireStringLiterals"])?;
+                self.typeof_string = flag(o, "requireStringLiterals")?;
+            }
+            (Rule::EmptyPattern, [o]) => {
+                keys(o, &["allowObjectPatternsAsParameters"])?;
+                self.empty_params = flag(o, "allowObjectPatternsAsParameters")?;
+            }
+            (Rule::GetterReturn, [o]) => {
+                keys(o, &["allowImplicit"])?;
+                self.implicit_return = flag(o, "allowImplicit")?;
+            }
+            (Rule::SelfAssign, [o]) => {
+                keys(o, &["props"])?;
+                self.skip_self_props = o.get("props").is_some() && !flag(o, "props")?;
+            }
+            (Rule::NoLabels, [o]) => {
+                keys(o, &["allowLoop", "allowSwitch"])?;
+                self.label_loop = flag(o, "allowLoop")?;
+                self.label_switch = flag(o, "allowSwitch")?;
+            }
+            (Rule::ParameterAssign, [o]) => {
+                keys(
+                    o,
+                    &[
+                        "props",
+                        "ignorePropertyModificationsFor",
+                        "ignorePropertyModificationsForRegex",
+                    ],
+                )?;
+                self.param_props = flag(o, "props")?;
+                self.param_names = strings(o, "ignorePropertyModificationsFor")?;
+                self.param_patterns = strings(o, "ignorePropertyModificationsForRegex")?;
+                for pat in &self.param_patterns {
+                    lumen_host::TextPattern::new(pat)?;
+                }
+            }
+
+            (Rule::Shorthand, [Value::String(mode), rest @ ..])
+                if rest.len() <= 1
+                    && matches!(
+                        mode.as_str(),
+                        "always"
+                            | "never"
+                            | "methods"
+                            | "properties"
+                            | "consistent"
+                            | "consistent-as-needed"
+                    ) =>
+            {
+                let mut sh = ShorthandOptions {
+                    mode: mode.clone(),
+                    ..ShorthandOptions::default()
+                };
+                if let Some(o) = rest.first() {
+                    keys(
+                        o,
+                        &[
+                            "avoidQuotes",
+                            "ignoreConstructors",
+                            "avoidExplicitReturnArrows",
+                            "methodsIgnorePattern",
+                        ],
+                    )?;
+                    sh.avoid_quotes = flag(o, "avoidQuotes")?;
+                    sh.ignore_constructors = flag(o, "ignoreConstructors")?;
+                    sh.arrows = flag(o, "avoidExplicitReturnArrows")?;
+                    if let Some(v) = o.get("methodsIgnorePattern") {
+                        let pattern = v.text().map_err(|_| invalid())?;
+                        lumen_host::TextPattern::new(pattern)?;
+                        sh.ignore = Some(pattern.into())
+                    }
+                }
+                self.shorthand = sh;
+            }
             (Rule::NoDuplicateImports, [o]) => {
                 keys(o, &["includeExports", "allowSeparateTypeImports"])?;
                 imports.include_exports = flag(o, "includeExports")?;

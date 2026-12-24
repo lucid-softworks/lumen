@@ -325,7 +325,14 @@ impl<'a> Scanner<'a> {
                             }
                             b'{' => self.group(b'}')?,
                             b'"' | b'\'' => {
-                                self.quote(self.peek(0))?;
+                                // JSX attributes are raw strings. Newlines are valid
+                                // and backslashes have no quote-escaping semantics.
+                                let quote = self.peek(0);
+                                let n = self.b[p + 1..]
+                                    .iter()
+                                    .position(|&b| b == quote)
+                                    .ok_or((p, "Unterminated JSX attribute"))?;
+                                self.i = p + n + 2;
                                 self.push(p, Kind::String);
                             }
                             c if c.is_ascii_whitespace() => self.i += 1,

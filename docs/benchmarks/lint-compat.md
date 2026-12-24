@@ -1,12 +1,12 @@
 # Oxlint compatibility check
 
-**Incomplete.** Of 889 Oxlint 1.99.0 rule IDs, 248 are present and 641 are missing. This compares the command against the [oxlint_v1.99.0 release tag](https://github.com/oxc-project/oxc/tree/e1be2edae9940eec6a257c6ba3b77bc958c16376/crates/oxc_linter/src/rules). Presence means a check exists, with no assertion of identical behavior.
+**Incomplete.** Of 889 Oxlint 1.99.0 rule IDs, 262 are present and 627 are missing. This compares the command against the [oxlint_v1.99.0 release tag](https://github.com/oxc-project/oxc/tree/e1be2edae9940eec6a257c6ba3b77bc958c16376/crates/oxc_linter/src/rules). Presence means a check exists, with no assertion of identical behavior.
 
-The harness found 12,368 matching and 3,676 different outputs in 16,044 comparable cases. It skipped 380 inputs and had 1,097 cases in batches that could not be compared. Unsupported rules and skipped cases receive no credit. The [machine-readable report](lint-compat.json) lists missing rule IDs and per-rule totals.
+The harness found 14,043 matching and 3,387 different outputs in 17,430 comparable cases. It skipped 373 inputs and had 698 cases in batches that could not be compared. Unsupported rules and skipped cases receive no credit. The [machine-readable report](lint-compat.json) lists missing rule IDs and per-rule totals.
 
 | Scope | Rule IDs present | Missing | Matches | Differences | Skipped | Run errors |
 |---|---:|---:|---:|---:|---:|---:|
-| eslint | 103 | 84 | 6784 | 2630 | 298 | 931 |
+| eslint | 117 | 70 | 8459 | 2341 | 291 | 532 |
 | import | 24 | 9 | 1011 | 6 | 11 | 0 |
 | jest | 17 | 49 | 686 | 1 | 19 | 0 |
 | jsdoc | 0 | 27 | 0 | 0 | 0 | 0 |
@@ -28,9 +28,9 @@ As a separate check on the same extracted inputs, the harness compares Lumen aga
 
 | Vector | Expectation met | Different |
 |---|---:|---:|
-| Pass | 6,814 | 336 |
-| Fail | 4,486 | 2,205 |
-| Fix | 1,197 | 1,114 |
+| Pass | 7,391 | 332 |
+| Fail | 5,332 | 2,011 |
+| Fix | 1,413 | 1,062 |
 
 The published Oxlint CLI disagreed with the pass or fail label in 33 cases. See `reference_label_conflicts` in the JSON report for counts by rule.
 
@@ -49,4 +49,4 @@ The check exits with 1 when it encounters missing rules, differences or skipped 
 
 The harness extracts literal strings in Rust `pass`, `fail` and `fix` vectors and writes isolated temporary inputs. It runs each tool with one rule active and compares rule ID, message, severity and span locations. Fix cases also compare the final bytes after ordinary `--fix`. That mode does not request suggestions or dangerous edits. For example, two tools leaving a suggestion untouched can agree in this comparison. Each CLI comparison runs both tools on the same input. These counts do not represent the upstream Rust test suite passing.
 
-The reader handles static JSON rule options, globals and env in isolated project configs. It skips dynamic fixtures and other project settings and cannot discover inputs generated outside those vectors. It uses the upstream tester’s TSX default or an unambiguous file extension override from the source file. Jest and Vitest cases use test filenames. Cases with reference parse errors or extraneous diagnostics are excluded. This test does not cover every parser option, diagnostic help, configuration hierarchy, plugin interface or type-aware service. The [timing suite](lint.md) is a separate, smaller set of CLI workloads.
+The reader handles static JSON rule options, globals and env in isolated project configs. This includes literal JSON returned by simple zero-argument helpers. It never executes upstream Rust code. It skips dynamic fixtures and other project settings and cannot discover inputs generated outside those vectors. It uses the upstream tester’s TSX default or an unambiguous file extension override from the source file. Jest and Vitest cases use test filenames. Cases with reference parse errors or extraneous diagnostics are excluded. This test does not cover every parser option, diagnostic help, configuration hierarchy, plugin interface or type-aware service. The [timing suite](lint.md) is a separate, smaller set of CLI workloads.
